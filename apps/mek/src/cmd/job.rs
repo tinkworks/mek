@@ -26,7 +26,7 @@ use anyhow::Context as _;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::{ClientOptions, HttpClient};
-use mek_machines::job::{Ending, MAX_PIECE, Phases, Report, Source, Spec};
+use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec};
 
 mod checkout;
 mod egress;
@@ -315,8 +315,16 @@ impl Mek {
     }
 
     async fn report(&self, report: &Report) -> anyhow::Result<()> {
-        // What a prepare command left: a broken job's log ends with the command that failed.
-        let _ = tokio::time::timeout(FLUSH_WAIT, send(&self.held, self)).await;
+        // What a prepare command left: a broken job's log ends with the command that failed. Through a restart, like
+        // the report below: the log's end is what says how the job ended.
+        let flushing = Instant::now();
+        loop {
+            let _ = tokio::time::timeout(FLUSH_WAIT, send(&self.held, self)).await;
+            if mek_core::clock::lock(&self.held).is_empty() || flushing.elapsed() >= GONE_AFTER {
+                break;
+            }
+            tokio::time::sleep(REPORT_AGAIN).await;
+        }
         // Where the job ran, too: a runner's terminal or a machine's log shows how it ended.
         tracing::info!(ending = ?report.ending, exit = ?report.exit, summary = report.summary, phases = ?report.phases, "reporting");
         let url = format!("{}/report", self.base);
@@ -1170,6 +1178,14 @@ async fn run_logged(
         send(&log, mek).await;
     })
     .await;
+    // What mek didn't take goes with the next command's log or the report, which wait for a restart.
+    let rest = std::mem::take(&mut *mek_core::clock::lock(&log));
+    if !rest.is_empty() {
+        let mut held = mek_core::clock::lock(&mek.held);
+        held.extend_from_slice(&rest);
+        let over = held.len().saturating_sub(MAX_LOG);
+        held.drain(..over);
+    }
     Ok(Ran { exit: if timed_out { None } else { status.code() }, timed_out })
 }
 
@@ -1177,22 +1193,41 @@ fn kill(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Sends what the log holds, in pieces of at most [`MAX_PIECE`]; a piece mek refuses is dropped, as
-/// the report still counts. False when mek answered that it doesn't know the job.
+/// Sends what the log holds, in pieces of at most [`MAX_PIECE`]. A piece mek doesn't take (it is restarting, or
+/// doesn't know the job until it resumes it) goes back to the log's front with what follows it, for the next send:
+/// a deploy during a job no longer loses the log's end, where a test run's failures are. False when mek answered
+/// that it doesn't know the job.
 async fn send(log: &Mutex<Vec<u8>>, mek: &Mek) -> bool {
     let held = std::mem::take(&mut *mek_core::clock::lock(log));
+    let mut at = 0;
     let mut known = true;
     for piece in held.chunks(MAX_PIECE) {
         match mek.log(Bytes::copy_from_slice(piece)).await {
-            Ok(true) => {}
+            Ok(true) => {
+                at += piece.len();
+                continue;
+            }
             Ok(false) => {
-                tracing::warn!("mek doesn't know this job: a log piece wasn't taken");
+                tracing::warn!("mek doesn't know this job: the log waits");
                 known = false;
             }
-            Err(e) => tracing::warn!(error = %e, "a log piece wasn't taken"),
+            Err(e) => tracing::warn!(error = %e, "a log piece wasn't taken: the log waits"),
         }
+        break;
+    }
+    if let Some(rest) = held.get(at..).filter(|rest| !rest.is_empty()) {
+        unsent(&mut mek_core::clock::lock(log), rest);
     }
     known
+}
+
+/// Puts `rest`, the part of the log mek hasn't taken, back before what came since, keeping at most [`MAX_LOG`]
+/// bytes: past it mek drops the rest anyway, so the oldest go first and the end, the part that says how it ended,
+/// stays.
+fn unsent(log: &mut Vec<u8>, rest: &[u8]) {
+    log.splice(0..0, rest.iter().copied());
+    let over = log.len().saturating_sub(MAX_LOG);
+    log.drain(..over);
 }
 
 /// Since when mek has answered, without a break, that it doesn't know the job.
@@ -1217,6 +1252,17 @@ mod tests {
 
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_log_mek_didnt_take_goes_back_before_what_came_since_and_keeps_its_end() {
+        let mut log = b"later".to_vec();
+        unsent(&mut log, b"earlier ");
+        assert_eq!(log, b"earlier later");
+        let mut big = vec![b'b'; MAX_LOG];
+        unsent(&mut big, b"aa");
+        assert_eq!(big.len(), MAX_LOG);
+        assert!(big.iter().all(|&b| b == b'b'), "the oldest bytes go first");
     }
 
     #[test]
