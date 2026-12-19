@@ -101,6 +101,14 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
 # jq, which repositories' shell scripts and their tests read JSON with (simee's scripts/ci). Its own layer after the
 # others, so a warm machine pulls only this one.
 RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
+# repo-rules on PATH, at ci/tools.txt's version, checked against ci/tools.sha256: a repository's own tests of its rules
+# (simee's scripts/test-repo-rules.sh) run it, and a job has no network to download it.
+ARG REPO_RULES=0.5.1
+RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
+    && f="repo-rules-x86_64-unknown-linux-musl-v${REPO_RULES}.tar.gz" \
+    && curl -fsSL -o "$f" "https://github.com/tinkworks/repo-rules/releases/download/v${REPO_RULES}/$f" \
+    && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
+    && tar xzf "$f" -C /usr/local/bin repo-rules && rm "$f"
 
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work
