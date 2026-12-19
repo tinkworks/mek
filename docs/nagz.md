@@ -209,12 +209,14 @@ API, or mek's git mirror) would read only those. Not measured.
 
 ## mek's side
 
-One function, `lint()`, beside `lockRules` and `repoRules`: a function that needs no machine. mek links the tool as a
-crate (design.md: "mek links its tools as crates ... It doesn't download them"), gives it the merged files, and
-posts the findings as one check. Its inputs are the `.rs` and `Cargo.toml` files of the merge and the arguments, so
-a job with the same inputs gets its earlier answer ([design.md](design.md#from-a-push-to-a-result) item 3); the tool's own per-file
-cache makes the next run, with different inputs, cost only the files that changed. Nothing here exists yet:
-there is no function and no check. It waits for the repository.
+One function, `nagz({ allowWarnings })`, beside `lockRules` and `repoRules`: a function that needs no machine
+([#367](https://github.com/tinkworks/mek/issues/367)). It is named `nagz`, not `lint`, because `lint()` is already clippy on
+a machine, and both stay until nagz matches clippy. mek links the tool as a crate (`crates/mek-github/src/nagz.rs`, nagz
+pinned by git rev until its first release is on crates.io), reads the merge's `.rs` and `Cargo.toml` files from its git
+mirror into nagz's `Memory`, and posts the findings as one check: a `deny` fails, a `warn` fails unless `allowWarnings`.
+Without a mirror it is neutral; it never reads a tree file by file through GitHub's API. Its inputs are those files'
+blobs and mek's version (which pins nagz's), so a job with the same inputs gets its earlier answer
+([design.md](design.md#from-a-push-to-a-result) item 3).
 
 The one-unit part, an interface hash so `plan({ reach })` stops at a dependent whose dependency's public items
 didn't change, is [tinkworks/one-unit#63](https://github.com/tinkworks/one-unit/issues/63).
@@ -226,7 +228,7 @@ Done ([#364](https://github.com/tinkworks/mek/issues/364)): the crate is at the 
 and winnow came with it), its own CI and a parity scoreboard that runs nagz and real clippy over a pinned corpus
 (the fixtures, and simee at a pinned commit; its README has the last numbers). mek lost the crate, the three skips, its
 `MODULE.bazel` and `BUILD.bazel` entries, the `ra_ap_syntax` workspace dependency and 24 packages of `Cargo.lock` (the crate and its 23 dependencies).
-Nothing in mek imports it. When mek links the tool, it links the released crate, and the skips come back with the reason.
+Nothing in mek imports it. `nagz()` links the crate again, and the three skips came back with the reason.
 The work from here (tier 2, the tier 3 spike, every lint) is in that repository's issues, measured against clippy by its
 scoreboard: the owner's decision of 2026-12-19 is to keep iterating until nagz matches clippy and to trade no coverage for
 speed ([#363](https://github.com/tinkworks/mek/issues/363)).

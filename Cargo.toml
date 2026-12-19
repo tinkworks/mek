@@ -86,6 +86,9 @@ erk-scan = { version = "=0.1.0", default-features = false }
 # reseetz's check receipts: a local check's signed result that mek verifies before it reuses it (mek#46). From
 # git, at the commit that added them: reseetz publishes no crate yet.
 reseetz-receipt = { git = "https://github.com/tinkworks/reseetz", rev = "88ba03dbd8a78abff8104120bbb3aebf9d9d8e3d", default-features = false }
+# nagz, the clippy-parity linter (mek-github's `nagz()`, #367): lints a merge's files in memory. From git, at a
+# commit of its main: nagz publishes no crate yet. No features.
+nagz = { git = "https://github.com/tinkworks/nagz", rev = "91aa72e3d126c8e2de896fe9e19acf256a8d243e", default-features = false }
 # The known-secret store (`mek daemon --erk-state-dir`); keyed hashes only, never a secret in clear.
 erk-store = { version = "=0.1.0", default-features = false }
 # Database backends: only compiled with the `postgres` / `valkey` features.

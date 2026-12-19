@@ -2707,6 +2707,70 @@ mod tests {
         assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
     }
 
+    /// `nagz()` lints the merge's Rust files from the mirror in memory: a warning fails, `allowWarnings` lets it pass,
+    /// the finding names the file, line and lint, and nothing of the merge but the pipeline comes from the API (#367).
+    #[tokio::test]
+    async fn nagz_lints_the_merge_from_the_mirror() {
+        let scratch = mek_testkit::Scratch::new("nagz-mirror");
+        let source = scratch.join("remote");
+        std::fs::create_dir(&source).expect("dir");
+        let git = |args: &[&str]| {
+            #[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(&source).args(args);
+            command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            command.env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com");
+            command.env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com");
+            let output = command.output().expect("git");
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(source.join("Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n").expect("write");
+        std::fs::write(source.join("Cargo.lock"), lockfile("three")).expect("write");
+        std::fs::create_dir_all(source.join("src")).expect("dir");
+        std::fs::write(source.join("src/lib.rs"), "pub fn a() -> u8 {\n    1\n}\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "--quiet", "-b", "topic"]);
+        std::fs::write(source.join("src/lib.rs"), "pub fn a() -> u8 {\n    return 1;\n}\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "merge"]);
+        let merge = git(&["rev-parse", "HEAD"]);
+        let store = mek_git::Store::new(scratch.join("mirror"));
+        let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
+        store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
+
+        let mut app = app();
+        app.github.pull(5, &sha(2), &base, &base);
+        app.github.file_at(&merge, crate::pipeline::FILE, "await nagz(); await nagz({ allowWarnings: true });");
+        app.github.merge(5, &merge);
+        app.worker = app.worker.with_mirror(store);
+        app.deliver("opened");
+        app.work().await;
+        let named = app.named();
+        assert!(
+            named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz [{\"allowWarnings\":true}] success".to_owned()),
+            "{named:?}"
+        );
+        let found = app.started("mek / nagz").2;
+        assert!(found.contains("src/lib.rs:2:5") && found.contains("clippy::needless_return"), "{found}");
+        let reads = app.github.reads();
+        let from_api: Vec<&String> =
+            reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
+        assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
+    }
+
+    /// Without a mirror, `nagz()` is skipped: it never reads a tree file by file through GitHub's API.
+    #[tokio::test]
+    async fn nagz_without_a_mirror_is_skipped() {
+        let app = pipeline_app("await nagz();", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.started("mek / nagz").1, "neutral", "{:?}", app.named());
+    }
+
     /// `plan({ reach: true })` with a mirror: `reach.platforms.macos` names the crates with macOS-specific code and those
     /// that use them, read from the mirror, not from GitHub's API (#232).
     #[tokio::test]
