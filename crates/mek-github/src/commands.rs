@@ -271,6 +271,12 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         }
         _ => return Err(format!("mek has no machine function {function:.100}")),
     };
+    if needs_git(function) {
+        // It takes a slot for the slot's `.git`, not its build: the slot's warm `CARGO_TARGET_DIR` is no business of a
+        // test that may clean a target (simee's `scripts/test-cargo-recover.sh --clean-all` tried to remove the
+        // slot's `/cache/target` on 4547). A target of its own, in the job's home.
+        env.insert("CARGO_TARGET_DIR".to_owned(), format!("{}target", mek_machines::fetch::HOME));
+    }
     Ok(Command { prepare, argv, env, limit_secs })
 }
 
@@ -808,6 +814,9 @@ mod tests {
             assert!(is_machine(f) && warms(f), "{f} waits for a slot's checkout, so it must be able to take one");
         }
         assert!(needs_git("shellTest") && !needs_git("shellLint"), "shellcheck reads files, not git");
+        let target = |f: &str, o: Value| command(f, o.as_object()).expect("a command").env.get("CARGO_TARGET_DIR").cloned();
+        assert_eq!(target("shellTest", json!({})), Some("~/target".to_owned()), "never the slot's warm target");
+        assert_eq!(target("lint", json!({})), None, "a build keeps the slot's");
     }
 
     #[test]
