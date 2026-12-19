@@ -120,6 +120,8 @@ now almost all before the command: the push reaching mek, the machine's start an
   against `ci/tools.sha256`, and Ubuntu's yamllint.
 - Ubuntu's jq, in a layer of its own after those: shell scripts and their tests read JSON with it (simee's
   `scripts/ci`, which `shellTest` runs).
+- repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
+  repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
 - A `job` user (uid 1001). `mek job` starts as root, hands the source to `job`, and runs every command
   as `job`; the command also gets a network namespace with only loopback (`unshare --net`, then `ip link set lo up`: a new namespace's loopback is down, and Bazel's client reaches its server over it).
 
