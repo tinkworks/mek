@@ -1603,7 +1603,7 @@ mod tests {
                 let (job, mark, title) = table.lines().skip(2).map_while(|row| row.strip_prefix("| `")).find_map(|row| {
                     let (job, rest) = row.split_once("` | ")?;
                     let (mark, rest) = rest.split_once(" | ")?;
-                    let title = rest.strip_suffix(" |").unwrap_or(rest).trim_end();
+                    let (title, _time) = rest.split_once(" | ")?;
                     (if prefix { job.starts_with(short) } else { job == short }).then(|| (job.to_owned(), mark, title.to_owned()))
                 })?;
                 let conclusion = match mark {

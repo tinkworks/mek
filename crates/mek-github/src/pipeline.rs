@@ -217,12 +217,13 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     if jobs.is_empty() {
         return verdict;
     }
-    let mut table = String::from("| Job | Result | |\n| --- | --- | --- |\n");
+    let mut table = String::from("| Job | Result | | Time |\n| --- | --- | --- | --- |\n");
     let (mut failed, mut folded) = (String::new(), String::new());
     for job in jobs {
         let name = job_name(job);
         let shown = job_verdict(job);
-        table.push_str(&format!("| `{}` | {} | {} |\n", cell(&name), mark(shown.conclusion), cell(&shown.title)));
+        let time = job_time(job).unwrap_or_default();
+        table.push_str(&format!("| `{}` | {} | {} | {time} |\n", cell(&name), mark(shown.conclusion), cell(&shown.title)));
         if shown.summary.is_empty() {
             continue;
         }
@@ -253,6 +254,17 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     }
     verdict.summary = summary;
     verdict
+}
+
+/// How long a machine job took this run, start to settle, for the verdict's table: the job's own section can be cut
+/// past GitHub's limit, the table never is. `None` for a job with no machine timing or an answer from elsewhere.
+fn job_time(job: &Job) -> Option<String> {
+    if job.source() != Source::Mek {
+        return None;
+    }
+    let timing = job.answer.as_ref()?.value.get("timing")?;
+    let ms = ["start_ms", "report_ms", "settle_ms"].iter().try_fold(0u64, |sum, key| sum.checked_add(timing.get(key)?.as_u64()?))?;
+    Some(format!("{}.{:02} s", ms / 1000, ms % 1000 / 10))
 }
 
 /// A job's name in the verdict: its check's name without the verdict's.
@@ -2071,12 +2083,19 @@ mod tests {
         };
         // Characters of 3 and 4 bytes, as cargo's and lychee's logs have: the cap is GitHub's, in bytes.
         let long = "✅ a line of the log 🔍\n".repeat(2_000);
-        let jobs = [job(1, Outcome::Passed, "Fine."), job(2, Outcome::Failed, &long), job(3, Outcome::Failed, &long)];
+        let mut timed = job(1, Outcome::Passed, "Fine.");
+        let timing = json!({ "timing": { "start_ms": 1_000, "report_ms": 10_000, "settle_ms": 1_340 } });
+        timed.answer = Some(Answer::new(Outcome::Passed, timing, "Fine.").expect("an answer"));
+        let jobs = [timed, job(2, Outcome::Failed, &long), job(3, Outcome::Failed, &long)];
         let verdict = run_verdict_with_jobs(&run, &jobs);
         assert_eq!(verdict.conclusion, Conclusion::Failure);
         let summary = &verdict.summary;
         assert!(summary.len() <= MAX_SUMMARY, "{} bytes", summary.len());
-        assert!(summary.starts_with("Why.\n\n## Jobs\n\n| Job | Result | |\n"), "{summary:.200}");
+        assert!(summary.starts_with("Why.\n\n## Jobs\n\n| Job | Result | | Time |\n"), "{summary:.200}");
+        assert!(
+            summary.contains("| passed | passed | 12.34 s |"),
+            "a machine job's time is in the table, which is never cut: {summary:.400}"
+        );
         let rows = summary.lines().filter(|line| line.starts_with("| `")).count();
         assert_eq!(rows, 3, "a row for each job");
         assert!(summary.contains("\\|x"), "a `|` in a name doesn't end its cell");
