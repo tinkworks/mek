@@ -989,8 +989,15 @@ impl Context<'_> {
     /// A machine function's spec, from its command: the merge's tarball, in the call's workspace. A command whose
     /// `prepare` downloads what the crates don't name (`commands::kept`: cargo-xwin's SDK) keeps it in the fetch cache.
     fn spec(&self, function: &str, arguments: &Value, command: commands::Command) -> Spec {
-        let cache = commands::kept(&command.prepare)
-            .and_then(|(paths, fills)| self.fetch_cache_for(&fetch::key(&BTreeMap::new(), &[], &fills), &paths, command.limit_secs));
+        // What mek's own tools download before any of the repository's code runs is the same for every run: one level
+        // for all of them, so only the repository's first such job downloads it (docs/design.md, "Who may write the cache").
+        let cache = commands::kept(&command.prepare).and_then(|(paths, fills)| {
+            let life = fetch::url_life(std::time::Duration::from_secs(command.limit_secs));
+            let key = fetch::key(&BTreeMap::new(), &[], &fills);
+            self.fetch_cache
+                .as_deref()
+                .map(|bucket| fetch::cache(bucket, &self.repository, fetch::Level::Shared, &key, &paths, self.clock.unix(), life))
+        });
         Spec {
             id: String::new(),
             function: function.to_owned(),

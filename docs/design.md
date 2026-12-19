@@ -423,6 +423,11 @@ A machine runs dependencies that nobody here wrote, and they could leave a bad f
 - **Files,** compiled or downloaded: only a run of main writes main's level. A pull request reads that,
   and writes a level of its own that nobody else reads and that goes when it closes. The key has the level
   from the start.
+- **Files mek's own tools download** before any code of the repository or its dependencies runs, such as
+  cargo-xwin's Windows SDK (`cargo xwin cache xwin`, 1,064 s on a machine without it, simee 2026-12-19): one
+  `shared` level that every run of the repository reads and writes. No run can make them differ, and a pull
+  request's first push no longer pays for the download (2026-12-19, at the owner's direction to make simee's
+  mek CI as fast as it can be).
 - **Answers from a machine:** only main's are shared. One from a pull request's machine is for that pull
   request only, whether the job has ended or another run waits for it, and for the layer above it in a stack
   whose files have its newest commit in them, from runs of that commit (owner, 2026-12-19; [stacks.md](stacks.md)):

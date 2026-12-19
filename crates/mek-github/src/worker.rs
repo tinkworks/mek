@@ -2138,8 +2138,8 @@ mod tests {
         }
     }
 
-    /// A Windows lint keeps cargo-xwin's SDK in the fetch phase's cache, read from the pull request's level then
-    /// main's and written to its own; a Linux lint has nothing to keep beyond the crates.
+    /// A Windows lint keeps cargo-xwin's SDK in the fetch phase's cache, in the repository's shared level that every
+    /// run reads and writes; a Linux lint has nothing to keep beyond the crates.
     #[tokio::test]
     async fn a_windows_lint_keeps_its_sdk_in_the_fetch_cache() {
         let program = "await lint({ target: \"x86_64-pc-windows-msvc\" }); await lint();";
@@ -2163,8 +2163,8 @@ mod tests {
         let windows = specs.iter().map(|(_, s)| s).find(|s| s.argv.contains(&"xwin".to_owned())).expect("the Windows lint");
         let cache = windows.fetch.cache.as_ref().expect("a cache");
         assert_eq!(cache.paths, [".cache/cargo-xwin"]);
-        assert_eq!(cache.levels.len(), 2, "its own level, then main's");
-        assert!(cache.put.as_ref().is_some_and(|put| put.manifest.contains("/pr-5/")), "written to its own level");
+        assert!(cache.levels.len() == 1 && cache.levels[0].manifest.contains("/shared/"), "one level for every run");
+        assert!(cache.put.as_ref().is_some_and(|put| put.manifest.contains("/shared/")), "written for the next pull request");
         let linux = specs.iter().map(|(_, s)| s).find(|s| !s.argv.contains(&"xwin".to_owned())).expect("the Linux lint");
         assert!(linux.fetch.cache.is_none());
     }
