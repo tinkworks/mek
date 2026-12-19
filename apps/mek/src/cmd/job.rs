@@ -946,7 +946,8 @@ fn has_job_user() -> bool {
 }
 
 /// The command's environment: `PATH` with the job's `~/bin` first, `HOME`, the toolchains' `RUSTUP_HOME`
-/// when this process has one, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded.
+/// when this process has one, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded (an empty one
+/// unsets the variable).
 /// Nothing else of this process's.
 fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&Path>) -> Vec<(String, String)> {
     let mut env = vec![("HOME".to_owned(), home.display().to_string())];
@@ -966,7 +967,14 @@ fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&
     }
     // `DEVELOPER_DIR` picks the Xcode a Mac's jobs build with.
     env.extend(std::env::var("DEVELOPER_DIR").ok().map(|v| ("DEVELOPER_DIR".to_owned(), v)));
-    env.extend(spec_env.iter().map(|(k, v)| (k.clone(), expand(v, home))));
+    // An empty value in the spec unsets the variable: a test that takes a slot only for its `.git` gets no
+    // `CARGO_TARGET_DIR`, so scripts that default to `./target` see what they would anywhere else.
+    for (k, v) in spec_env {
+        env.retain(|(name, _)| name != k);
+        if !v.is_empty() {
+            env.push((k.clone(), expand(v, home)));
+        }
+    }
     // The fetch phase's programs (`~/bin`) next: after a runner's cargo, before the host's.
     let fetched = home.join(mek_machines::fetch::BIN).display().to_string();
     if let Some((_, path)) = env.iter_mut().find(|(k, _)| k == "PATH") {
@@ -1560,6 +1568,10 @@ mod tests {
         let env = environment(&BTreeMap::new(), Path::new("/w/home"), None);
         assert!(env.contains(&("CARGO_HOME".to_owned(), "/w/home/.cargo".to_owned())));
         assert!(!env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"));
+        let unset = BTreeMap::from([("CARGO_TARGET_DIR".to_owned(), String::new())]);
+        let env = environment(&unset, Path::new("/w/home"), Some(Path::new("/var/mek/1/cache")));
+        assert!(!env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"), "an empty value unsets it: {env:?}");
+        assert!(env.contains(&("CARGO_HOME".to_owned(), "/var/mek/1/cache/cargo".to_owned())));
     }
 
     #[test]
