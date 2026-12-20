@@ -59,11 +59,20 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let runs = crate::backend::run_store(&a.db)?;
     // One settings store for the worker that reads `trust` and the routes that write it.
     let settings_store = crate::backend::settings_store(&a.db)?;
+    let tokens = api_tokens();
+    // One trust store for the receiver that records an installation's first owner and the routes that read it.
+    let people_stores =
+        if github.is_some() || tokens.is_some() { Some(crate::backend::people_stores(&a.db, clock.clone())?) } else { None };
     let (github, github_worker) = match github {
         Some(settings) => {
             let repositories: Vec<String> = settings.repositories().iter().map(ToString::to_string).collect();
             tracing::info!(?repositories, "GitHub App: taking deliveries at /github/webhook");
             let (receiver, worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
+            // Whoever installs the App is the tenant's first owner (docs/platform.md).
+            let receiver = match &people_stores {
+                Some((trust, _, _)) => receiver.with_founding(trust.clone(), mek_client::TokioSleeper),
+                None => receiver,
+            };
             (Some(receiver), Some(worker))
         }
         None => (None, None),
@@ -160,17 +169,15 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         _ => None,
     };
-    let tokens = api_tokens();
     let settings = tokens.as_ref().map(|tokens| mek_server::settings::SettingsApi::new(tokens.clone(), settings_store.clone()));
-    let people = match &tokens {
-        Some(tokens) => {
-            let (trust, vouches, actions) = crate::backend::people_stores(&a.db, clock.clone())?;
+    let people = match (&tokens, people_stores) {
+        (Some(tokens), Some((trust, vouches, actions))) => {
             tracing::info!(
                 "the trust ladder and vouches on /api/owners/*/people and /api/repos/*/statements, authorized by MEK_API_TOKENS"
             );
             Some(mek_server::people::PeopleApi::new(tokens.clone(), trust, vouches, actions).for_repositories(&served))
         }
-        None => None,
+        _ => None,
     };
     let requests = match &tokens {
         Some(tokens) => {
