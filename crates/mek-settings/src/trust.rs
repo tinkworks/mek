@@ -36,7 +36,7 @@
 //! tenant's advisory lock, so changes in one tenant are serialized and a level never moves without its
 //! entry.
 //!
-//! An org's ownership moves by a transfer ([`transfer`] module, docs/platform.md): the owner starts one to a
+//! An org's ownership moves by a transfer (`transfer.rs`, docs/platform.md): the owner starts one to a
 //! maintainer, who accepts it, and then the old owner is a maintainer and the new one the owner, in one step
 //! under the same lock, so the tenant never has two owners or none. The rules of [`check`] stand: no change
 //! or undo sets an owner.
