@@ -1937,9 +1937,71 @@ async fn settings_on_test_backend() {
             test_migrator(Some(db)).up_all().await.expect("migrations");
             let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
             let conn = pool.get().await.expect("conn");
-            conn.execute("TRUNCATE mek_setting, mek_setting_audit", &[]).await.expect("truncate");
+            conn.execute("TRUNCATE mek_setting, mek_setting_audit, mek_setting_owner", &[]).await.expect("truncate");
             drop(conn);
             mek_settings::store::conformance::run(&mek_settings::store::PgStore::new(pool)).await;
+        }
+    }
+}
+
+/// Two repositories of different tenants get two grotz apps and two different keys from their tenants' `grotz`
+/// settings, and one with no tenant grotz the fallback: on memory always, on Postgres when a test database is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grotz_on_test_backend() {
+    use mek_settings::Key;
+    use mek_settings::store::{Actor, Scope, Store, StoreError, Write};
+
+    async fn run(store: Arc<dyn Store>) {
+        let owner = Actor::new("user:alice").expect("an actor");
+        let set = |tenant: &str, app: &str| Write::set(Scope::tenant(tenant).expect("tenant"), Key::Grotz, app, owner.clone(), 1);
+        store.write(&set("acme", "grotz-acme").expect("write")).await.expect("stored");
+        store.write(&set("other", "grotz-other").expect("write")).await.expect("stored");
+        // One tenant's app is never another's, so no key opens two tenants' caches.
+        assert_eq!(store.write(&set("third", "grotz-acme").expect("write")).await, Err(StoreError::Taken));
+        // Nor is a name once held: not after the tenant moved on, and not by the next one to ask at once.
+        store.write(&Write::unset(Scope::tenant("other").expect("tenant"), Key::Grotz, owner.clone(), 2)).await.expect("unset");
+        assert_eq!(store.write(&set("third", "grotz-other").expect("write")).await, Err(StoreError::Taken));
+        store.write(&set("other", "grotz-other").expect("write")).await.expect("its own back");
+        let race = |tenant: &'static str| {
+            let (store, write) = (store.clone(), set(tenant, "grotz-race").expect("write"));
+            tokio::spawn(async move { store.write(&write).await })
+        };
+        let (one, two) = (race("racer-one"), race("racer-two"));
+        let results = [one.await.expect("task"), two.await.expect("task")];
+        assert_eq!(results.iter().filter(|r| matches!(r, Ok(Some(_)))).count(), 1, "one wins: {results:?}");
+        assert_eq!(results.iter().filter(|r| **r == Err(StoreError::Taken)).count(), 1, "one is refused: {results:?}");
+        let root = "0123456789abcdef0123456789abcdef";
+        let env = |name: &str| match name {
+            "MEK_GROTZ_ROOT" => Some(root.to_owned()),
+            "GROTZ_APP" => Some("grotz".to_owned()),
+            "GROTZ_KEY" => Some("fallback-key".to_owned()),
+            _ => None,
+        };
+        let grotz = mek_machines::grotz::Grotz::from_env(env).with_apps(Arc::new(mek_github::grotz::SettingsApps::new(store.clone())));
+        let key = |cache: &mek_machines::grotz::RemoteCache| cache.headers.get("x-grotz-key").cloned().unwrap_or_default();
+        let acme = grotz.remote_cache("acme/widgets", false).await.expect("acme's");
+        let other = grotz.remote_cache("other/widgets", false).await.expect("other's");
+        let third = grotz.remote_cache("third/widgets", false).await.expect("the fallback");
+        assert_eq!((acme.upstream.as_str(), other.upstream.as_str()), ("grotz-acme.flycast:8081", "grotz-other.flycast:8081"));
+        assert_eq!(key(&acme), "2386795e57849a7012d0e7a38a864a24eed3506cd2a8c6b24757edfb03f9c3c0");
+        assert_eq!(key(&other), "7348ccfc14797ac9cbb2f1fcc35e773d2bab2e4ae8e996982fc69e5401f38fe4");
+        assert_eq!((third.upstream.as_str(), key(&third).as_str()), ("grotz.flycast:8081", "fallback-key"));
+        // The key is nowhere in what the store keeps: a row is the app's name, never a key.
+        let log = store.log(&Scope::tenant("acme").expect("tenant"), 100).await.expect("log");
+        assert!(log.iter().all(|e| !format!("{e:?}").contains(&key(&acme))));
+    }
+
+    run(Arc::new(mek_settings::store::MemStore::new())).await;
+    #[cfg(feature = "postgres")]
+    {
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+            let conn = pool.get().await.expect("conn");
+            conn.execute("TRUNCATE mek_setting, mek_setting_audit, mek_setting_owner", &[]).await.expect("truncate");
+            drop(conn);
+            run(Arc::new(mek_settings::store::PgStore::new(pool))).await;
         }
     }
 }
@@ -2388,7 +2450,7 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let set = ok(settings_command(&server, SETTINGS_ADMIN, &["set", "trust", "local", "--owner", "acme"]));
     assert_eq!(set, "acme: trust unset -> local; trust is local (from tenant)\n");
     let list = ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets"]));
-    assert_eq!(list, "boxes  off    server\ntrust  local  tenant\nnav    solo   server\n");
+    assert_eq!(list, "boxes  off    server\ntrust  local  tenant\nnav    solo   server\ngrotz  -      server\n");
     let json: Value =
         serde_json::from_str(&ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets", "--json", "settings"])))
             .expect("json");

@@ -52,6 +52,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+mek-settings = { workspace = true, features = ["conformance"] }
 mek-testkit.workspace = true
 tear-pbt.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

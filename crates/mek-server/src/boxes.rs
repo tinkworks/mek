@@ -126,7 +126,10 @@ async fn boxes_setting(store: Option<&dyn Store>, repository: &str) -> &'static 
         }
     };
     match Settings::read(Settings::builtin_server(), stored, Change { message: "", fork: false }) {
-        Ok(settings) => settings.get(Key::Boxes).value.as_str(),
+        Ok(settings) => {
+            let value = settings.get(Key::Boxes).value;
+            Key::Boxes.choices().iter().copied().find(|c| *c == value.as_str()).unwrap_or(off)
+        }
         Err(_) => off,
     }
 }

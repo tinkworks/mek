@@ -172,8 +172,8 @@ impl Write {
         self.key
     }
 
-    pub fn value(&self) -> Option<Value> {
-        self.value
+    pub fn value(&self) -> Option<&Value> {
+        self.value.as_ref()
     }
 
     pub fn actor(&self) -> &Actor {
@@ -192,7 +192,7 @@ impl Write {
             scope: self.scope.clone(),
             key: self.key.name().to_owned(),
             old,
-            new: self.value.map(|v| v.as_str().to_owned()),
+            new: self.value.as_ref().map(|v| v.as_str().to_owned()),
         }
     }
 }
@@ -217,6 +217,9 @@ pub struct Entry {
 pub enum StoreError {
     #[error("settings store: {0}")]
     Store(String),
+    /// Another tenant holds, or once held, that value, and the key's values are unique ([`Key::unique_across_tenants`]).
+    #[error("another tenant holds that value")]
+    Taken,
 }
 
 /// Where stored values and their audit log live.
@@ -243,6 +246,8 @@ pub struct MemStore {
 struct MemState {
     /// `(tenant, repository or "", key)` → value, as the table is keyed.
     values: BTreeMap<(String, String, String), String>,
+    /// `(key, value)` → the tenant that first wrote it, for a key whose values are unique. Unsetting keeps it.
+    owners: BTreeMap<(String, String), String>,
     log: Vec<Entry>,
 }
 
@@ -289,13 +294,25 @@ impl Store for MemStore {
             let mut state = self.state.lock().expect("settings lock");
             let at = row_key(&write.scope, write.key.name());
             let old = state.values.get(&at).cloned();
-            if old.as_deref() == write.value.map(Value::as_str) {
+            if old.as_deref() == write.value.as_ref().map(Value::as_str) {
                 return Ok(None);
             }
-            match write.value {
+            let claim = write
+                .value
+                .as_ref()
+                .filter(|_| write.key.unique_across_tenants())
+                .map(|v| (write.key.name().to_owned(), v.as_str().to_owned()));
+            let held = |claim: &(String, String)| state.owners.get(claim).is_some_and(|owner| *owner != write.scope.tenant);
+            if claim.as_ref().is_some_and(held) {
+                return Err(StoreError::Taken);
+            }
+            match &write.value {
                 Some(v) => state.values.insert(at, v.as_str().to_owned()),
                 None => state.values.remove(&at),
             };
+            if let Some(claim) = claim {
+                state.owners.entry(claim).or_insert_with(|| write.scope.tenant.clone());
+            }
             let id =
                 u64::try_from(state.log.len()).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| StoreError::Store("log full".into()))?;
             let entry = write.entry(id, old);
@@ -317,7 +334,7 @@ impl Store for MemStore {
 /// The [`Store`] contract, for the e2e suite to run on memory and on Postgres. It expects an empty store.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{Actor, Entry, MAX_LOG, Scope, Store, Write};
+    use super::{Actor, Entry, MAX_LOG, Scope, Store, StoreError, Write};
     use crate::{Key, Source};
 
     fn actor(name: &str) -> Actor {
@@ -325,7 +342,7 @@ pub mod conformance {
     }
 
     fn values(layer: &crate::Layer) -> Vec<(&'static str, &'static str)> {
-        layer.values().map(|(k, v)| (k.name(), v.as_str())).collect()
+        layer.values().map(|(k, v)| (k.name(), &*Box::leak(v.as_str().to_owned().into_boxed_str()))).collect()
     }
 
     /// Writes land at their scope, are read back as their layer, and each one that changes something
@@ -384,6 +401,32 @@ pub mod conformance {
         assert_eq!(store.log(&gadgets, MAX_LOG).await.expect("log"), Vec::<Entry>::new());
         assert_eq!(store.log(&other.owner(), MAX_LOG).await.expect("log"), Vec::<Entry>::new());
         assert_eq!(store.log(&acme, MAX_LOG).await.expect("log")[0], third);
+
+        // A tenant's grotz is free text, `grotz-*`, and one tenant's alone: the name is all its key comes from.
+        let grotz = |scope: &Scope, raw: &str| Write::set(scope.clone(), Key::Grotz, raw, alice.clone(), 20);
+        assert!(grotz(&acme, "other-app").is_err());
+        assert!(grotz(&widgets, "grotz-acme").is_err(), "a repository can't set it");
+        let mine = store.write(&grotz(&acme, "grotz-acme").expect("a write")).await.expect("write").expect("a change");
+        assert_eq!(mine.new.as_deref(), Some("grotz-acme"));
+        let read = store.stored(&widgets).await.expect("stored");
+        assert_eq!(read.tenant.get(Key::Grotz).as_ref().map(crate::Value::as_str), Some("grotz-acme"));
+        let theirs = other.owner();
+        assert_eq!(store.write(&grotz(&theirs, "grotz-acme").expect("a write")).await, Err(StoreError::Taken));
+        assert_eq!(store.write(&grotz(&acme, "grotz-acme").expect("a write")).await, Ok(None), "its own again changes nothing");
+        assert_eq!(values(&store.stored(&other).await.expect("stored").tenant), vec![]);
+        let moved = store.write(&grotz(&acme, "grotz-acme-2").expect("a write")).await.expect("write").expect("a change");
+        assert_eq!(moved.old.as_deref(), Some("grotz-acme"));
+        // A name once held stays its tenant's: after a change, after unsetting, and for the tenant to take back.
+        assert_eq!(store.write(&grotz(&theirs, "grotz-acme").expect("a write")).await, Err(StoreError::Taken), "left by a change");
+        store.write(&Write::unset(acme.clone(), Key::Grotz, alice.clone(), 21)).await.expect("write").expect("a change");
+        assert_eq!(store.stored(&acme).await.expect("stored").tenant.get(Key::Grotz), None);
+        assert_eq!(store.write(&grotz(&theirs, "grotz-acme").expect("a write")).await, Err(StoreError::Taken), "left by unsetting");
+        assert_eq!(store.write(&grotz(&theirs, "grotz-acme-2").expect("a write")).await, Err(StoreError::Taken), "left by unsetting");
+        assert_eq!(store.stored(&theirs).await.expect("stored").tenant.get(Key::Grotz), None);
+        store.write(&grotz(&acme, "grotz-acme").expect("a write")).await.expect("its own back").expect("a change");
+        store.write(&Write::unset(acme.clone(), Key::Grotz, alice.clone(), 22)).await.expect("write");
+        store.write(&grotz(&theirs, "grotz-theirs").expect("a write")).await.expect("a name of its own").expect("a change");
+        store.write(&Write::unset(theirs, Key::Grotz, alice.clone(), 23)).await.expect("write");
 
         // The limit is capped.
         for at in 0..=u64::try_from(MAX_LOG).expect("small") {
@@ -449,7 +492,8 @@ mod tests {
         store.insert_raw(&widgets, "retired", "on");
         store.insert_raw(&widgets, "trust", "local");
         let stored = store.stored(&widgets).await.expect("stored");
-        assert_eq!(stored.repository.get(Key::Trust).map(Value::as_str), Some("local"));
+        assert_eq!(stored.repository.get(Key::Trust).as_ref().map(Value::as_str), Some("local"));
         assert_eq!(stored.repository.warnings().len(), 1);
+        assert!(stored.repository.was_dropped("retired") && !stored.repository.was_dropped("trust"));
     }
 }

@@ -41,6 +41,7 @@ keeps them in memory (a server without a database, and tests); `PgStore` keeps t
 - A write (`store::Write`) is checked when it is made: a known key, one of its choices, a layer in the
   key's scope, and an actor. Unsetting is always allowed, so a value another version of mek left can be
   cleared.
+- A key whose values are unique across tenants (`Key::unique_across_tenants`: `grotz`) is refused with `StoreError::Taken` when another tenant holds, or once held, the value. The first tenant to write a value owns it, in a row unsetting or changing the setting doesn't delete (`mek_setting_owner`, migration `000027_grotz_app`, which the version before ignores, as it never writes the key): the same tenant may take it back, no other may, until the issue that destroys the app (#270) releases it. mek doesn't check that the app is the tenant's: the first to write a name gets it, to be settled with #270. `MemStore` checks; Postgres takes a lock and the table's primary key is the last word.
 - A store changes the value and appends the log entry in one transaction: both or neither. Postgres
   takes an advisory lock per tenant, so two writers never log the same old value.
 - A write that changes nothing (the same value, or unsetting what isn't set) writes nothing, the log
@@ -170,10 +171,11 @@ outside its setting's scope. It never fails the read.
 | Name | Trailer | Choices | Server default | Set by | Meaning |
 | --- | --- | --- | --- | --- | --- |
 | `boxes` | `Mek-Boxes` | `off`, `maintain`, `write` | `off` | server, tenant, repository | Who may run a command on the repository's box with their own sign-in, by their GitHub role at the run ([boxes.md](boxes.md#who-may)). A CR never sets it. |
+| `grotz` | `Mek-Grotz` | free text: an app named `grotz-*` | none | server, tenant | The tenant's grotz, the Bazel remote cache of its jobs: the name of its Fly app, in mek's own organization ([machines.md](machines.md#the-remote-cache)). Never a repository's or a CR's: they don't choose which app a key goes to. A name is lowercase letters, digits and hyphens after `grotz-`, 30 bytes at most, and one tenant's alone, also once unset (a second tenant's write answers 409; the first tenant to write a name gets it). Its key isn't a setting: it is derived from the name and `MEK_GROTZ_ROOT` ([hosting.md](hosting.md)). Anyone who may read the tenant's settings sees the name, not a key. |
 | `nav` | `Mek-Nav` | `solo`, `team`, `admin`, `all` | `solo` | server, tenant | The app's tab list a new member starts on: a preset of `mek_ux::nav`. Each person can change their own from there; theirs is kept in their session (docs/sessions.md). |
 | `trust` | `Mek-Trust` | `remote`, `local` | `remote` | server, tenant, repository, CR | Whether a result from the owner's own machine counts. |
 
-Choices are listed most restrictive first; the first is the server's default and what a read falls back to.
+Choices are listed most restrictive first; the first is the server's default and what a read falls back to. A free text setting (`grotz`) has no choices, is checked by its own rule when written and when read, and its default is not set.
 
 The box routes read `boxes` at each run. The app reads `nav` for a person who hasn't chosen their own tab list. The worker reads `trust` for each pull request from the repository itself, without the CR's
 trailer yet: with `local`, a neutral machine function takes an answer from the owner's machine (design.md,

@@ -1462,12 +1462,11 @@ mod tests {
     #[test]
     fn a_box_runs_bazel_reads_the_remote_cache_from_its_home_rc_and_never_writes() {
         let scratch = mek_testkit::Scratch::new("bazel-rc");
-        let grotz = mek_machines::grotz::Grotz::from_env(|name| match name {
-            "GROTZ_APP" => Some("grotz-x".to_owned()),
-            "GROTZ_KEY" => Some("a-key".to_owned()),
-            _ => None,
-        })
-        .expect("grotz");
+        let remote = mek_machines::grotz::RemoteCache {
+            upstream: "grotz-x.flycast:8081".to_owned(),
+            headers: std::collections::BTreeMap::from([("x-grotz-key".to_owned(), "a-key".to_owned())]),
+            action_results: false,
+        };
         let host = Host {
             mac: false,
             mac_no_network: false,
@@ -1478,7 +1477,7 @@ mod tests {
             setpriv: false,
             job_user: false,
         };
-        bazel_rc(scratch.path(), &grotz.remote_cache("acme/app", false), &host).expect("written");
+        bazel_rc(scratch.path(), &remote, &host).expect("written");
         let rc = std::fs::read_to_string(scratch.path().join(".bazelrc")).expect("an rc");
         let socket = format!("--remote_proxy=unix:{}/{}", scratch.path().display(), mek_machines::grotz::SOCKET);
         let line = rc.lines().find(|l| l.starts_with("build ")).expect("a line");

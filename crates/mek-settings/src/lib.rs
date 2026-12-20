@@ -17,7 +17,8 @@
 //! [`vouch`] records vouches and reports per project, for its maintainers to read.
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub mod action;
@@ -44,6 +45,10 @@ pub enum Key {
     Trust,
     /// The app's tab list a new member of the tenant starts on: one of `mek_ux::nav::PRESETS`.
     Nav,
+    /// The tenant's grotz, the Bazel remote cache of its jobs: the name of its Fly app, which is `grotz-*` and in
+    /// mek's own organization (docs/hosting.md). Free text, not a choice; unset is "". Its key is never stored:
+    /// mek derives it from the app's name and its own root secret (`mek_machines::grotz`).
+    Grotz,
     /// Only in tests: a setting any layer may set, to check the layers' order.
     #[cfg(test)]
     Sample,
@@ -57,9 +62,9 @@ pub enum Key {
 
 impl Key {
     #[cfg(not(test))]
-    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav];
+    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz];
     #[cfg(test)]
-    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Sample, Key::Fixed, Key::Local];
+    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz, Key::Sample, Key::Fixed, Key::Local];
 
     /// The name the API, the CLI and the store use. Never `log`: the routes use that word.
     pub fn name(self) -> &'static str {
@@ -67,6 +72,7 @@ impl Key {
             Key::Boxes => "boxes",
             Key::Trust => "trust",
             Key::Nav => "nav",
+            Key::Grotz => "grotz",
             #[cfg(test)]
             Key::Sample => "sample",
             #[cfg(test)]
@@ -87,6 +93,7 @@ impl Key {
             Key::Boxes => "Mek-Boxes",
             Key::Trust => "Mek-Trust",
             Key::Nav => "Mek-Nav",
+            Key::Grotz => "Mek-Grotz",
             #[cfg(test)]
             Key::Sample => "Mek-Sample",
             #[cfg(test)]
@@ -104,6 +111,8 @@ impl Key {
             Key::Trust => &["remote", "local"],
             // The presets' ids, a new person's first (mek-ux's tests check they agree).
             Key::Nav => &["solo", "team", "admin", "all"],
+            // Free text: see `Key::is_text`.
+            Key::Grotz => &[],
             #[cfg(test)]
             Key::Sample | Key::Fixed | Key::Local => &["a", "b"],
         }
@@ -118,6 +127,8 @@ impl Key {
             Key::Trust => &[Source::Server, Source::Tenant, Source::Repository, Source::Cr],
             // Where a person starts in the app is the tenant's, not a repository's or a change's.
             Key::Nav => &[Source::Server, Source::Tenant],
+            // The tenant's alone: a repository's maintainer or a CR's author doesn't choose which app a key goes to.
+            Key::Grotz => &[Source::Server, Source::Tenant],
             #[cfg(test)]
             Key::Sample => &[Source::Server, Source::Tenant, Source::Repository, Source::Cr],
             #[cfg(test)]
@@ -127,6 +138,22 @@ impl Key {
         }
     }
 
+    /// Whether the setting is free text, checked by its own rule when written and read, and not one of [`Key::choices`].
+    pub fn is_text(self) -> bool {
+        matches!(self, Key::Grotz)
+    }
+
+    /// Whether no two tenants may hold the same value: an app's key is derived from its name alone, so a name
+    /// two tenants hold would give each of them the other's cache.
+    pub fn unique_across_tenants(self) -> bool {
+        self == Key::Grotz
+    }
+
+    /// The server's default: the first choice, or "" (not set) for free text.
+    fn default_value(self) -> &'static str {
+        self.choices().first().copied().unwrap_or("")
+    }
+
     /// Whether `layer` may set the setting.
     pub fn allows(self, layer: Source) -> bool {
         self.scope().contains(&layer)
@@ -134,8 +161,24 @@ impl Key {
 
     fn parse(self, layer: Source, raw: &str) -> Result<Value, Error> {
         let raw = raw.trim();
+        if self == Key::Grotz {
+            return if mek_core::grotz::valid_app(raw) {
+                Ok(Value(raw.to_owned().into()))
+            } else {
+                Err(Error::BadValue {
+                    layer,
+                    key: self.name(),
+                    value: raw.to_owned(),
+                    allowed: format!(
+                        "the name of an app: `{}` and then lowercase letters, digits and hyphens, at most {} bytes",
+                        mek_core::grotz::PREFIX,
+                        mek_core::grotz::MAX_APP
+                    ),
+                })
+            };
+        }
         match self.choices().iter().find(|c| **c == raw) {
-            Some(c) => Ok(Value(c)),
+            Some(c) => Ok(Value(Cow::Borrowed(c))),
             None => Err(Error::BadValue { layer, key: self.name(), value: raw.to_owned(), allowed: self.choices().join(", ") }),
         }
     }
@@ -145,19 +188,19 @@ impl Key {
     }
 }
 
-/// A value one of the key's [`Key::choices`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Value(&'static str);
+/// A value one of the key's [`Key::choices`], or, for free text, one its rule took.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Value(Cow<'static, str>);
 
 impl Value {
-    pub fn as_str(self) -> &'static str {
-        self.0
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -186,7 +229,7 @@ impl fmt::Display for Source {
 }
 
 /// A setting's value and the layer that decided it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub value: Value,
     pub source: Source,
@@ -227,11 +270,13 @@ pub struct Layer {
     source: Source,
     values: BTreeMap<Key, Value>,
     warnings: Vec<Warning>,
+    /// The names of stored rows [`Layer::from_stored`] skipped.
+    dropped: BTreeSet<String>,
 }
 
 impl Layer {
     pub fn new(source: Source) -> Layer {
-        Layer { source, values: BTreeMap::new(), warnings: Vec::new() }
+        Layer { source, values: BTreeMap::new(), warnings: Vec::new(), dropped: BTreeSet::new() }
     }
 
     pub fn source(&self) -> Source {
@@ -254,17 +299,23 @@ impl Layer {
     }
 
     pub fn get(&self, key: Key) -> Option<Value> {
-        self.values.get(&key).copied()
+        self.values.get(&key).cloned()
     }
 
     /// Every key the layer sets, with its value.
-    pub fn values(&self) -> impl Iterator<Item = (Key, Value)> + '_ {
-        self.values.iter().map(|(k, v)| (*k, *v))
+    pub fn values(&self) -> impl Iterator<Item = (Key, &Value)> + '_ {
+        self.values.iter().map(|(k, v)| (*k, v))
     }
 
     /// What was ignored while reading the layer.
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
+    }
+
+    /// Whether a stored row named `name` was skipped when the layer was read ([`Layer::from_stored`]): the layer has
+    /// no value for it, but not because none was stored.
+    pub fn was_dropped(&self, name: &str) -> bool {
+        self.dropped.contains(name)
     }
 
     fn warn(&mut self, message: String) {
@@ -280,6 +331,7 @@ impl Layer {
             let result = lookup(source, &name, |k| k.name() == name).and_then(|key| out.set(key, &raw));
             if let Err(e) = result {
                 out.warn(format!("stored `{name}` skipped: {e}"));
+                out.dropped.insert(name);
             }
         }
         out
@@ -365,7 +417,7 @@ impl Settings {
     pub fn builtin_server() -> Layer {
         let mut l = Layer::new(Source::Server);
         for key in Key::ALL {
-            l.values.insert(*key, Value(key.choices()[0]));
+            l.values.insert(*key, Value(Cow::Borrowed(key.default_value())));
         }
         l
     }
@@ -416,8 +468,14 @@ impl Settings {
             }
         }
         // `new` checked it; the fallback is the most restrictive choice.
-        let value = self.server.get(key).unwrap_or(Value(key.choices()[0]));
+        let value = self.server.get(key).unwrap_or(Value(Cow::Borrowed(key.default_value())));
         Resolved { value, source: Source::Server }
+    }
+
+    /// The Fly app of the tenant's grotz, if the tenant has one: its stored value, checked again here.
+    pub fn grotz(&self) -> Option<String> {
+        let r = self.get(Key::Grotz);
+        (r.source != Source::Server && mek_core::grotz::valid_app(r.value.as_str())).then(|| r.value.as_str().to_owned())
     }
 
     /// Whether a result from the owner's own machine counts.
@@ -457,7 +515,7 @@ mod tests {
 
     fn get(s: &Settings, key: Key) -> (&'static str, Source) {
         let r = s.get(key);
-        (r.value.as_str(), r.source)
+        (Box::leak(r.value.as_str().to_owned().into_boxed_str()), r.source)
     }
 
     fn trust(s: &Settings) -> (&'static str, Source) {
@@ -481,9 +539,31 @@ mod tests {
     #[test]
     fn the_default_of_every_key_is_its_most_restrictive_choice() {
         for key in Key::ALL {
-            assert_eq!(Settings::builtin_server().get(*key).expect("a value").as_str(), key.choices()[0]);
+            assert_eq!(Settings::builtin_server().get(*key).expect("a value").as_str(), key.choices().first().copied().unwrap_or(""));
         }
         assert_eq!(Key::Trust.choices()[0], "remote");
+    }
+
+    #[test]
+    fn a_tenant_sets_its_grotz_to_an_app_named_grotz_and_nothing_else_counts() {
+        let none = settings(empty(Source::Tenant), empty(Source::Repository), empty(Source::Cr));
+        assert_eq!(none.grotz(), None);
+        assert_eq!(get(&none, Key::Grotz), ("", Source::Server));
+        let some = settings(tenant(&[("grotz", "grotz-acme")]), empty(Source::Repository), empty(Source::Cr));
+        assert_eq!(some.grotz().as_deref(), Some("grotz-acme"));
+        assert_eq!(get(&some, Key::Grotz), ("grotz-acme", Source::Tenant));
+        // An app that isn't `grotz-*` is skipped with a warning when read, as it was refused when stored.
+        for bad in ["other-app", "grotz", "grotz-a.b", "grotz-A", "grotz-"] {
+            let s = settings(tenant(&[("grotz", bad)]), empty(Source::Repository), empty(Source::Cr));
+            assert_eq!((s.grotz(), s.warnings().count()), (None, 1), "{bad}");
+            assert!(matches!(empty(Source::Tenant).set(Key::Grotz, bad), Err(Error::BadValue { .. })), "{bad}");
+        }
+        // Neither a repository nor a CR sets it.
+        let s = settings(empty(Source::Tenant), repo(&[("grotz", "grotz-acme")]), cr("S\n\nMek-Grotz: grotz-acme\n"));
+        assert_eq!(s.grotz(), None);
+        assert_eq!(s.warnings().count(), 2);
+        assert!(matches!(empty(Source::Repository).set(Key::Grotz, "grotz-acme"), Err(Error::NotAllowed { .. })));
+        assert!(matches!(empty(Source::Cr).set(Key::Grotz, "grotz-acme"), Err(Error::NotAllowed { .. })));
     }
 
     #[test]
@@ -534,7 +614,7 @@ mod tests {
         assert_eq!(get(&s, Key::Fixed), ("b", Source::Repository));
         // Even a layer built by hand can't smuggle it in.
         let mut forged = empty(Source::Cr);
-        forged.values.insert(Key::Fixed, Value("b"));
+        forged.values.insert(Key::Fixed, Value(Cow::Borrowed("b")));
         assert_eq!(get(&settings(empty(Source::Tenant), empty(Source::Repository), forged), Key::Fixed), ("a", Source::Server));
         assert!(matches!(empty(Source::Cr).set(Key::Fixed, "b"), Err(Error::NotAllowed { .. })));
     }
@@ -545,7 +625,7 @@ mod tests {
         assert_eq!(l.get(Key::Local), None);
         assert_eq!(l.warnings().len(), 1);
         let mut forged = empty(Source::Tenant);
-        forged.values.insert(Key::Local, Value("b"));
+        forged.values.insert(Key::Local, Value(Cow::Borrowed("b")));
         assert_eq!(get(&settings(forged, empty(Source::Repository), empty(Source::Cr)), Key::Local), ("a", Source::Server));
         assert_eq!(
             get(&settings(empty(Source::Tenant), repo(&[("local", "b")]), empty(Source::Cr)), Key::Local),
@@ -557,13 +637,13 @@ mod tests {
     fn a_stored_row_this_build_does_not_read_is_skipped_with_a_warning() {
         // Another version of mek wrote it: an unknown key, a value since removed. The rest still counts.
         let l = repo(&[("trsut", "local"), ("sample", "c"), ("fixed", "b")]);
-        assert_eq!(l.get(Key::Fixed).map(Value::as_str), Some("b"));
+        assert_eq!(l.get(Key::Fixed).as_ref().map(Value::as_str), Some("b"));
         assert_eq!(l.get(Key::Sample), None);
         let messages: Vec<String> = l.warnings().iter().map(ToString::to_string).collect();
         assert_eq!(
             messages,
             [
-                "repository: stored `trsut` skipped: repository: unknown setting `trsut` (known: boxes, trust, nav, sample, fixed, local)",
+                "repository: stored `trsut` skipped: repository: unknown setting `trsut` (known: boxes, trust, nav, grotz, sample, fixed, local)",
                 "repository: stored `sample` skipped: repository: `sample` can't be `c` (allowed: a, b)",
             ]
         );
@@ -617,7 +697,7 @@ mod tests {
         assert_eq!(l.get(Key::Sample).expect("a value").as_str(), "b");
         assert_eq!(l.warnings().len(), 1);
         assert!(l.warnings()[0].message.contains("unknown setting `Mek-Trsut`"), "{:?}", l.warnings());
-        assert!(l.warnings()[0].message.contains("known: Mek-Boxes, Mek-Trust, Mek-Nav, Mek-Sample"), "{:?}", l.warnings());
+        assert!(l.warnings()[0].message.contains("known: Mek-Boxes, Mek-Trust, Mek-Nav, Mek-Grotz, Mek-Sample"), "{:?}", l.warnings());
         let l = cr("S\n\nMek-Sample: sometimes\nMek-Sample:\n");
         assert_eq!(l.get(Key::Sample), None);
         assert_eq!(l.warnings().len(), 2);

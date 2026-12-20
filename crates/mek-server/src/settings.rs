@@ -21,7 +21,7 @@ use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use mek_settings::store::{Actor, Entry, MAX_LOG, Scope, Store, Write};
+use mek_settings::store::{Actor, Entry, MAX_LOG, Scope, Store, StoreError, Write};
 use mek_settings::{Change, Key, Layer, Settings, Source};
 use serde_json::{Value as JsonValue, json};
 use std::fmt;
@@ -444,6 +444,9 @@ async fn change(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option
     };
     let logged = match asked.api.store.write(&write).await {
         Ok(logged) => logged,
+        Err(StoreError::Taken) => {
+            return refuse(StatusCode::CONFLICT, "taken", format!("that value of `{}` can't be used: choose another", key.name()));
+        }
         Err(e) => return store_failed(&e),
     };
     if let Some(e) = &logged {
@@ -580,6 +583,44 @@ mod tests {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         (status, serde_json::from_slice(&bytes).unwrap_or(JsonValue::Null))
+    }
+
+    #[tokio::test]
+    async fn a_tenants_grotz_is_an_app_named_grotz_that_no_other_tenant_holds() {
+        let (app, _) = app();
+        let put = |owner: &'static str, token: &'static str, value: &'static str| {
+            let app = app.clone();
+            async move {
+                call(&app, "PUT", &format!("/api/owners/{owner}/settings/grotz"), Some(token), &json!({ "value": value }).to_string()).await
+            }
+        };
+        let (status, body) = put("acme", ALICE, "grotz-acme").await;
+        assert_eq!(
+            (status, body["setting"]["value"].as_str(), body["setting"]["source"].as_str()),
+            (StatusCode::OK, Some("grotz-acme"), Some("tenant"))
+        );
+        for bad in ["other-app", "grotz", "grotz-a.b", "GROTZ-a", ""] {
+            let (status, body) = put("acme", ALICE, bad).await;
+            assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_value")), "{bad:?}");
+        }
+        // Not another tenant's, and not for a repository.
+        let (status, body) = put("other", OTHER, "grotz-acme").await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("taken")));
+        let (status, _) =
+            call(&app, "PUT", "/api/repos/acme/widgets/settings/grotz", Some(ALICE), &json!({ "value": "grotz-w" }).to_string()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Only who may change the tenant's settings: not a person who writes code, nor a reader.
+        for token in [BOB, READER] {
+            let (status, _) = put("acme", token, "grotz-acme-2").await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (status, _) = put("acme", OTHER, "grotz-acme-2").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "another tenant's admin");
+        let (status, body) = call(&app, "GET", "/api/owners/acme/settings/grotz", Some(READER), "").await;
+        assert_eq!(
+            (status, body["value"].as_str(), body["choices"].as_array().map(Vec::len)),
+            (StatusCode::OK, Some("grotz-acme"), Some(0))
+        );
     }
 
     #[tokio::test]
