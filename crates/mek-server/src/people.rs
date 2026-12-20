@@ -1176,33 +1176,62 @@ mod tests {
     }
 
     /// What an agent can reach on these routes, pinned: an agent its person raised to maintainer reads the
-    /// levels and the logs of who changed them, reports, and nothing else. A new route has to be put in
-    /// one of the three lists, or this fails.
+    /// levels and the logs of who changed them, reports, and nothing else. The three lists are compared
+    /// with the routes `people_routes` (api.rs) registers, read from its source, so a route added there
+    /// and not put in one of them fails this.
     #[tokio::test]
     async fn what_an_agent_at_maintainer_can_and_cannot_reach_is_pinned() {
         const READS: &[(&str, &str)] = &[
-            ("GET", "/api/owners/acme/people"),
-            ("GET", "/api/owners/acme/people/sam"),
-            ("GET", "/api/owners/acme/people/sam/log"),
-            ("GET", "/api/repos/acme/widgets/statements/1/log"),
+            ("GET", "/api/owners/{owner}/people"),
+            ("GET", "/api/owners/{owner}/people/{who}"),
+            ("GET", "/api/owners/{owner}/people/{who}/log"),
+            ("GET", "/api/repos/{owner}/{repo}/statements/{id}/log"),
         ];
-        const REPORTS: &[(&str, &str)] = &[("POST", "/api/repos/acme/widgets/reports")];
+        const REPORTS: &[(&str, &str)] = &[("POST", "/api/repos/{owner}/{repo}/reports")];
         const REFUSED: &[(&str, &str)] = &[
-            ("PUT", "/api/owners/acme/people/sam"),
-            ("PUT", "/api/owners/acme/people/sam/agents/waaagh"),
-            ("POST", "/api/owners/acme/actions/1/undo"),
-            ("POST", "/api/repos/acme/widgets/vouches"),
-            ("GET", "/api/repos/acme/widgets/people/sam/statements"),
-            ("GET", "/api/repos/acme/widgets/queue"),
-            ("POST", "/api/repos/acme/widgets/statements/1/retract"),
-            ("POST", "/api/repos/acme/widgets/statements/1/hide"),
-            ("POST", "/api/repos/acme/widgets/statements/1/unhide"),
+            ("PUT", "/api/owners/{owner}/people/{who}"),
+            ("PUT", "/api/owners/{owner}/people/{who}/agents/{agent}"),
+            ("POST", "/api/owners/{owner}/actions/{id}/undo"),
+            ("POST", "/api/repos/{owner}/{repo}/vouches"),
+            ("GET", "/api/repos/{owner}/{repo}/people/{who}/statements"),
+            ("GET", "/api/repos/{owner}/{repo}/queue"),
+            ("POST", "/api/repos/{owner}/{repo}/statements/{id}/retract"),
+            ("POST", "/api/repos/{owner}/{repo}/statements/{id}/hide"),
+            ("POST", "/api/repos/{owner}/{repo}/statements/{id}/unhide"),
         ];
-        let mut listed: Vec<_> = READS.iter().chain(REPORTS).chain(REFUSED).copied().collect();
+        // The routes as registered: each `.route("PATH", get(..).put(..))` of `people_routes`.
+        let source = include_str!("api.rs");
+        let body = source.split("fn people_routes(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("people_routes");
+        let mut registered: Vec<(String, String)> = Vec::new();
+        for line in body.lines().filter_map(|l| l.split_once(".route(\"").map(|(_, rest)| rest)) {
+            let (path, methods) = line.split_once('"').expect("a path");
+            for (word, method) in [("get(", "GET"), ("put(", "PUT"), ("post(", "POST"), ("delete(", "DELETE"), ("patch(", "PATCH")] {
+                // A method's own call, not the end of a handler's name (`...get(`): the one before it is `(` or `.`.
+                let own = methods.match_indices(word).any(|(i, _)| !methods[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                if own {
+                    registered.push((method.to_owned(), path.to_owned()));
+                }
+            }
+        }
+        assert!(registered.len() >= 13, "read the routes: {registered:?}");
+        let mut listed: Vec<(String, String)> =
+            READS.iter().chain(REPORTS).chain(REFUSED).map(|(m, p)| ((*m).to_owned(), (*p).to_owned())).collect();
         listed.sort_unstable();
-        let mut routes = ROUTES.to_vec();
-        routes.sort_unstable();
-        assert_eq!(listed, routes, "every route is in exactly one list: put a new one in READS, REPORTS or REFUSED");
+        registered.sort_unstable();
+        assert_eq!(listed, registered, "every registered route is in exactly one list: put a new one in READS, REPORTS or REFUSED");
+        // The concrete paths the rest of the test calls.
+        let concrete = |path: &str| {
+            path.replace("{owner}", "acme")
+                .replace("{repo}", "widgets")
+                .replace("{who}", "sam")
+                .replace("{agent}", "waaagh")
+                .replace("{id}", "1")
+        };
+        let (listed_reads, listed_reports, listed_refused): (Vec<_>, Vec<_>, Vec<_>) = (
+            READS.iter().map(|(m, p)| (*m, concrete(p))).collect(),
+            REPORTS.iter().map(|(m, p)| (*m, concrete(p))).collect(),
+            REFUSED.iter().map(|(m, p)| (*m, concrete(p))).collect(),
+        );
 
         let (app, _) = app().await;
         for to in ["vetted", "contributor", "collaborator", "maintainer"] {
@@ -1214,11 +1243,11 @@ mod tests {
             ("PUT", _) => level("vetted"),
             _ => String::new(),
         };
-        for (method, path) in READS.iter().chain(REPORTS) {
+        for (method, path) in listed_reads.iter().chain(&listed_reports) {
             let (status, answer) = call(&app, method, path, Some(BOT), &body(method, path)).await;
             assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
         }
-        for (method, path) in REFUSED {
+        for (method, path) in &listed_refused {
             let (status, answer) = call(&app, method, path, Some(BOT), &body(method, path)).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
         }

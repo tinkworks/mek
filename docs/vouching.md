@@ -84,8 +84,8 @@ token's grant decide, the lower of the two: a `read` token writes nothing here):
   - **refused (403) at any level:** the report queue (`GET .../queue`), what was said about someone
     (`GET .../people/{who}/statements`), every change of a level (`PUT .../people/{who}`,
     `PUT .../agents/{agent}`, `POST .../actions/{id}/undo`), vouching, retracting, hiding and showing.
-  - **allowed:** `POST .../reports`, which is queued. A test pins these lists: a new route has to be put
-    in one of them.
+  - **allowed:** `POST .../reports`, which is queued. A test pins these lists against the routes `people_routes` registers
+    (it reads them from `api.rs`): a new route has to be put in one of them.
   The header can only lower what a token may do. The same goes for settings, which such an agent may
   change if its person may, recorded as `agent:mek for user:NAME`. **The header is sent by `mek` itself:**
   an agent that sends its person's token to the server directly (curl, its own HTTP client) is that person
