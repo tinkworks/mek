@@ -96,6 +96,16 @@ pub(super) fn drop_state(target: &Path, stale: &Stale) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Drops every `incremental/` under `target`, to make room (`super::room`): the next build compiles again what it
+/// held. Whether there was any.
+pub(super) fn drop_all(target: &Path) -> std::io::Result<bool> {
+    let states = states(target);
+    for state in &states {
+        discard(state, state)?;
+    }
+    Ok(!states.is_empty())
+}
+
 /// Deletes `path`, an `incremental/` directory (`state`) or a crate's in it, so that it is there whole or not at all
 /// whenever this is cut off. What an earlier one left goes first.
 fn discard(path: &Path, state: &Path) -> std::io::Result<()> {
@@ -177,7 +187,7 @@ fn directories(dir: &Path) -> Vec<(PathBuf, String)> {
 }
 
 /// The bytes of the files under `dir`.
-fn size(dir: &Path) -> u64 {
+pub(super) fn size(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     entries.flatten().fold(0u64, |sum, entry| {
         sum.saturating_add(match entry.metadata() {

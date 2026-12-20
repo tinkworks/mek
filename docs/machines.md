@@ -86,7 +86,16 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   time. Before the command, the oldest crates' state goes until `incremental/` is at most 10 GiB (a choice, not a
   measurement). sccache refuses to run with it: a repository whose cargo config has sccache as its `rustc-wrapper`
   says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it.
-- **Full:** at 80% of the volume, the job drops `target/` first and builds cold once.
+- **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, and a `bazel` job
+  16 GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`). Short of it, it drops one rung at a time and
+  stops when there is room: a cargo job drops `target/`'s incremental state, then Bazel's output base
+  (`~/.cache/bazel`), then all of `~/.cache`, then `target/`; a `bazel` job drops the incremental state, then
+  `target/`, then Bazel's output base, then `~/.cache`: what the job reads goes last, the cheapest to build again
+  first. Before #456 the rule counted a percentage only and dropped `target/` and all of `~/.cache` together at 80%.
+  A `bazel` job with less than 16 GiB free after every rung doesn't start: its report, `Broken`, names mek's limit,
+  the free and total bytes and what was dropped, and says a larger volume is the owner's decision. The job's log has
+  `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` (root file system and volume,
+  used and free), and a fetch phase that fails with either under 1 GiB free says the disk filled.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine.
 - **Paid for:** each job its own run, from its `start` event to the `exit` after it. The volumes every month, run

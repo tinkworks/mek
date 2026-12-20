@@ -35,6 +35,7 @@ mod fetching;
 mod incremental;
 mod overlay;
 mod proxy;
+mod room;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -108,14 +109,17 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let fetched = match sourced {
         Ok(src) => {
             let readying = Instant::now();
-            let ready = host
-                .hand_over(&a.dir, &home)
-                .and_then(|()| job_cache().map_or(Ok(()), |c| host.ready_cache(&c).and_then(|()| host.keep_home_cache(&c, &home))));
+            let ready = host.hand_over(&a.dir, &home).and_then(|()| match job_cache() {
+                Some(c) => host.ready_cache(&c, &spec).and_then(|note| host.keep_home_cache(&c, &home).map(|()| note)),
+                None => Ok(String::new()),
+            });
             phases.ready_ms = ms(readying.elapsed());
+            let cache = job_cache().filter(|_| host.switches_user());
+            let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
             match ready {
-                Ok(()) => {
-                    let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
-                    fetch_phase(&spec, &src.join(&spec.workspace), &tools, &mut phases).await.map(|()| src)
+                Ok(note) => {
+                    fetching::say(&tools, note).await;
+                    fetch_with_figures(&spec, &src.join(&spec.workspace), &tools, cache.as_deref(), &mut phases).await.map(|()| src)
                 }
                 Err(e) => Err(e),
             }
@@ -529,6 +533,20 @@ fn unpack(tarball: &[u8], dir: &Path, commit: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// [`fetch_phase`] with the disk's figures in the log before and after, whichever way it ends (#456), and a failure
+/// with a file system almost full said to be the machine's limit.
+async fn fetch_with_figures(spec: &Spec, dir: &Path, t: &Tools<'_>, cache: Option<&Path>, phases: &mut Phases) -> anyhow::Result<()> {
+    fetching::say(t, room::figures("before the fetch phase", cache)).await;
+    let done = fetch_phase(spec, dir, t, phases).await;
+    fetching::say(t, room::figures("after the fetch phase", cache)).await;
+    match done {
+        Err(e) if room::is_full(cache) => {
+            Err(e.context("the machine's disk filled during the fetch phase (mek's limit, not the repository's; the log has the figures)"))
+        }
+        done => done,
+    }
+}
+
 /// What the fetch phase works with.
 struct Tools<'a> {
     host: &'a Host,
@@ -854,23 +872,18 @@ impl Host {
     }
 
     /// Readies a warm slot's cache on a machine where this runs as root (a Fly slot's volume, [`job_cache`]):
-    /// its build is dropped when the volume is over [`FULL_PERCENT`] full, the image's toolchains are copied in
-    /// once, so a job installs none, and the volume's root is given to `job`. A runner's slot does this itself.
-    fn ready_cache(&self, cache: &Path) -> anyhow::Result<()> {
+    /// room is made on the volume ([`room::make_room`]), the image's toolchains are copied in once, so a job
+    /// installs none, and the volume's root is given to `job`. A runner's slot does this itself. The line for the
+    /// job's log says what was dropped.
+    fn ready_cache(&self, cache: &Path, spec: &Spec) -> anyhow::Result<String> {
         if !self.switches_user() {
-            return Ok(());
+            return Ok(String::new());
         }
         std::fs::create_dir_all(cache).with_context(|| format!("making {}", cache.display()))?;
-        if used_percent(cache).is_some_and(|used| used >= FULL_PERCENT) {
-            for built in [cache.join("target"), cache.join(HOME_CACHE)] {
-                match std::fs::remove_dir_all(&built) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(anyhow::Error::new(e).context(format!("emptying {}", built.display())));
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let works_in_home_cache = spec.fetch.cache.as_ref().is_some_and(|c| c.paths.iter().any(|p| p.starts_with(".cache")));
+        let need = if spec.function == "bazel" { room::BAZEL_FREE } else { 0 };
+        let made = room::make_room(cache, &room::ladder(works_in_home_cache), need, &mut || room::space(cache))?;
+        let note = made.map_or_default(|m| m.line());
         let rustup = cache.join("rustup");
         let seeded = match std::env::var_os("RUSTUP_HOME").map(PathBuf::from) {
             Some(image) if image.is_dir() && !rustup.exists() => {
@@ -886,7 +899,7 @@ impl Host {
         if !owned_by_job(cache) {
             chown_one(cache)?;
         }
-        Ok(())
+        Ok(note)
     }
 
     /// Gives the job's directory to the `job` user, once the source is in it.
@@ -916,21 +929,6 @@ const PF_ANCHOR: &str = "/etc/pf.anchors/mek";
 
 /// The directory on a slot's volume that is the job's `~/.cache` ([`Host::keep_home_cache`]).
 const HOME_CACHE: &str = "home-cache";
-
-/// How full a slot's volume may be before its build is dropped: a cold build once, not a full disk.
-const FULL_PERCENT: u8 = 80;
-
-/// How full the file system holding `dir` is, from `df -P`.
-#[expect(clippy::disallowed_methods, reason = "once per job on a slot: how full its volume is")]
-fn used_percent(dir: &Path) -> Option<u8> {
-    let out = Command::new("df").arg("-P").arg(dir).output().ok()?;
-    df_percent(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// The capacity column of `df -P`'s second line, such as `81%`.
-fn df_percent(text: &str) -> Option<u8> {
-    text.lines().nth(1)?.split_whitespace().nth(4)?.strip_suffix('%')?.parse().ok()
-}
 
 /// Copies `from` to `to` as it is (`cp -a`), into a new directory beside `to` first, so a copy cut off
 /// halfway is never taken for a whole one.
@@ -1615,15 +1613,6 @@ mod tests {
             job_user: false,
         };
         assert!(mac.refusal().is_some_and(|why| why.contains("_meknonet")));
-    }
-
-    #[test]
-    fn dfs_capacity_is_its_fifth_column() {
-        let df =
-            "Filesystem     1024-blocks     Used Available Capacity Mounted on\n/dev/vdb  103081248 84541216  13280768      87% /cache\n";
-        assert_eq!(df_percent(df), Some(87));
-        assert_eq!(df_percent("Filesystem\n"), None);
-        assert_eq!(df_percent(""), None);
     }
 
     #[test]
