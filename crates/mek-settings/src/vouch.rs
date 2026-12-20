@@ -285,7 +285,7 @@ pub struct Statement {
 
 impl Statement {
     /// `by` vouches for `subject` in `project`, with why if they say. Whether `by` is vetted is for the
-    /// store to say ([`Statement::judged`]), on their level as it is when it records.
+    /// store to say (when it records), on their level as it is when it records.
     pub fn vouch(project: Project, by: &Principal, subject: &Name, why: Option<&str>) -> Result<Statement, Invalid> {
         let reason = match why {
             Some(text) => reason(text)?,
@@ -295,7 +295,7 @@ impl Statement {
     }
 
     /// `by` reports `subject` in `project`, saying why. An agent's is queued from the start; a person's
-    /// is queued or not as the store judges ([`Statement::judged`]).
+    /// is queued or not as the store judges (when it records).
     pub fn report(project: Project, by: &Principal, subject: &Name, why: &str) -> Result<Statement, Invalid> {
         let queued = matches!(by, Principal::Agent { .. });
         Statement::checked(project, Kind::Report, by, subject, reason(why)?, queued)
