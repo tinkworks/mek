@@ -28,26 +28,6 @@ const CARGO_LINTS: &[&str] = &[
     "wildcard_dependencies",
 ];
 
-/// Words whose meaning can change with the platform: an operating system's family, the standard library's platform
-/// modules under whatever name they are imported, C's types (its `long` is 32 bits on Windows), linking and ABIs.
-const PLATFORM_WORDS: &[&str] = &[
-    "MAIN_SEPARATOR",
-    "arch",
-    "c_char",
-    "c_long",
-    "c_ulong",
-    "consts",
-    "extern",
-    "libc",
-    "link",
-    "link_section",
-    "os",
-    "unix",
-    "winapi",
-    "windows",
-    "windows_sys",
-];
-
 pub(super) fn digest() -> Digest {
     Digest::new(&SHA256)
 }
@@ -87,11 +67,10 @@ pub(super) struct Source {
 }
 
 impl Source {
-    /// Whether the package's own source can mean something else on another target, or under `set`'s cfgs or
-    /// environment. Wide on purpose: a word in a comment is enough.
+    /// Whether the package's own source can mean something else under `set`'s cfgs or environment. Wide on purpose: a
+    /// word in a comment is enough.
     pub(super) fn sensitive(&self, set: &Set) -> bool {
-        self.words.iter().any(|w| w.starts_with("target_") || w.ends_with("_feature_detected") || PLATFORM_WORDS.contains(&w.as_str()))
-            || set.cfg.iter().any(|c| self.words.contains(c.split('=').next().unwrap_or(c).trim()))
+        set.cfg.iter().any(|c| self.words.contains(c.split('=').next().unwrap_or(c).trim()))
             || set.env.keys().any(|k| self.words.contains(k))
     }
 
@@ -234,7 +213,7 @@ pub(super) struct Base {
     locked: BTreeMap<(String, String), Vec<String>>,
     /// Where cargo keeps what it downloaded.
     downloads: Vec<PathBuf>,
-    /// Flags that can differ per target: no crate is the same on two.
+    /// Flags that a set's `--cfg`s can replace: no crate is the same in two sets that differ in those.
     pub sensitive: bool,
     /// Why no crate can have a stamp.
     pub unprovable: Option<&'static str>,
@@ -453,25 +432,16 @@ mod tests {
         }
     }
 
-    /// A word decides, wherever it is: no import or macro hides the platform.
+    /// A word decides, wherever it is: no macro hides a cfg or a variable.
     #[test]
-    fn a_platform_word_anywhere_makes_source_sensitive() {
+    fn a_sets_cfg_or_variable_anywhere_makes_source_sensitive() {
         let set = Set::parse(r#"{"name": "s", "cfg": ["no_sdk"], "env": {"PKG": "1"}}"#).expect("set");
         let sensitive = |text: &str| {
             let mut source = Source::default();
             source.text(Path::new("lib.rs"), text.as_bytes());
             source.sensitive(&set)
         };
-        for text in [
-            "use std::{fs, os::unix::fs::PermissionsExt};",
-            "use std::os as platform;",
-            "cfg_select! { target_pointer_width = \"64\" => {} }",
-            "only_on!(windows);",
-            "#[cfg(no_sdk)]",
-            "std::env!( \"PKG\" )",
-            "pub extern \"C\" fn f() {}",
-            "std::is_x86_feature_detected!(\"avx\")",
-        ] {
+        for text in ["#[cfg(no_sdk)]", "only_with!(no_sdk);", "std::env!( \"PKG\" )"] {
             assert!(sensitive(text), "{text}");
         }
         assert!(!sensitive("use std::fs;\n#[cfg(feature = \"x\")]\npub fn f(x: &[u8]) -> usize { x.len() }"));

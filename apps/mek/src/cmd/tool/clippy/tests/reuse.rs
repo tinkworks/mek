@@ -29,10 +29,10 @@ fn log(at: &Path) -> Vec<String> {
     std::fs::read_to_string(at.join("clippy.log")).expect("log").lines().map(str::to_owned).collect()
 }
 
-/// What was linted on this machine's target and then on another: cargo's arguments for each.
-fn on_this_and_a_foreign_target(root: &Path) -> Vec<String> {
-    let on = |name: &str, target: &str| logged(root, root, &json!({"name": name, "target": target}));
-    assert_eq!(clippy(root, &[on("here", &host()), on("windows", "x86_64-pc-windows-msvc")], &[], None).expect("ran"), 0);
+/// What was linted without and then with a `--cfg` that no source names: cargo's arguments for each.
+fn without_and_with_a_cfg(root: &Path) -> Vec<String> {
+    let on = |name: &str, cfg: &[&str]| logged(root, root, &json!({"name": name, "target": host(), "cfg": cfg}));
+    assert_eq!(clippy(root, &[on("without", &[]), on("with", &["mek_unnamed"])], &[], None).expect("ran"), 0);
     let lines = log(root);
     assert_eq!(lines.len(), 2, "{lines:?}");
     lines
@@ -165,14 +165,14 @@ fn with_cargo_source_outside_the_package_is_never_taken_as_unchanged() {
     }
 }
 
-/// A file outside the package isn't scanned for what a target changes, so no other set is answered from its lint.
+/// A file outside the package isn't scanned for what a cfg changes, so no other set is answered from its lint.
 #[test]
 fn with_cargo_source_outside_the_package_is_linted_in_every_set() {
     let scratch = mek_testkit::Scratch::new("clippy-outside-sets");
     let root = scratch.path();
     workspace(root);
     write(root, &[("shared/s.rs", ONE), ("plain/src/lib.rs", "#[path = \"../../shared/s.rs\"]\npub mod s;\n")]);
-    let lines = on_this_and_a_foreign_target(root);
+    let lines = without_and_with_a_cfg(root);
     assert!(lines[1].contains("-p plain") && !lines[1].contains("-p app"), "{}", lines[1]);
 }
 
@@ -206,21 +206,6 @@ fn with_cargo_the_directory_clippy_conf_dir_names_is_an_input() {
     assert_eq!(after(root, &[set(root, json!({"env": env}))], &[("conf/clippy.toml", "too-many-arguments-threshold = 0\n")]), 1);
 }
 
-#[test]
-fn with_cargo_a_platform_api_is_seen_however_it_is_imported() {
-    for source in [
-        "use std::{fs, os::fd::AsRawFd as _};\npub fn fd(f: &fs::File) -> i32 {\n    f.as_raw_fd()\n}\n",
-        "use std::{fs, os as platform};\nuse platform::fd::AsRawFd as _;\npub fn fd(f: &fs::File) -> i32 {\n    f.as_raw_fd()\n}\n",
-    ] {
-        let scratch = mek_testkit::Scratch::new("clippy-platform");
-        let root = scratch.path();
-        workspace(root);
-        write(root, &[("plain/src/lib.rs", source)]);
-        let lines = on_this_and_a_foreign_target(root);
-        assert!(lines[1].contains("-p plain") && !lines[1].contains("-p app"), "{source}: {}", lines[1]);
-    }
-}
-
 /// `option_env!` of a variable that is no set's: its value is the machine's, so only that crate is linted each time.
 #[test]
 fn with_cargo_a_crate_that_reads_the_machines_environment_is_linted_each_time() {
@@ -238,11 +223,14 @@ fn with_cargo_a_crate_that_reads_the_machines_environment_is_linted_each_time() 
 
 /// A name no set's workspace has must not turn into a pass that linted nothing.
 #[test]
-fn with_cargo_naming_only_crates_no_set_has_is_not_a_pass() {
+fn with_cargo_naming_a_crate_no_set_has_is_not_a_pass() {
     let scratch = mek_testkit::Scratch::new("clippy-no-crate");
     let root = scratch.path();
     workspace(root);
     let sets = [logged(root, root, &json!({}))];
-    assert_eq!(clippy(root, &sets, &["elsewhere".to_owned()], None).expect("ran"), 2);
+    for named in [&["elsewhere"][..], &["plain", "elsewhere"]] {
+        let named: Vec<String> = named.iter().map(|n| (*n).to_owned()).collect();
+        assert_eq!(clippy(root, &sets, &named, None).expect("ran"), 2, "{named:?}");
+    }
     assert!(!root.join("clippy.log").exists(), "nothing was linted");
 }

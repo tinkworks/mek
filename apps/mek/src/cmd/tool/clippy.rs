@@ -6,9 +6,10 @@
 //! it and of every path dependency, the locked commit or checksum of every other one, the toolchain's and clippy's
 //! version, and the files and variables that configure them (`inputs`). A crate is then linted in the first set
 //! that reaches its key and skipped in the later ones whose key is the same; a key that passed before, in a stamp
-//! the machine kept, is not linted again. A crate's key holds the target, the `--cfg` names and the environment
-//! unless the crate surely can't tell them apart: it and its path dependencies name no platform, cfg or variable of
-//! the set (`Source::sensitive`), and nothing below it is a build script or a package from elsewhere.
+//! the machine kept, is not linted again. A crate's key always holds the target: types of the standard library have
+//! other sizes on another one, and lints go by size. It holds the `--cfg` names and the environment unless the crate
+//! surely can't tell them apart: it and its path dependencies name no cfg or variable of the set
+//! (`Source::sensitive`), and nothing below it is a build script or a package from elsewhere.
 //!
 //! What mek can't prove unchanged it lints. A crate above a build script or a procedural macro of the repository,
 //! which can read anything, has no stamp. Nor has one that read something its key doesn't hold (`#[path]`,
@@ -213,16 +214,10 @@ fn hex(bytes: &[u8]) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Key {
     pub digest: String,
-    /// Whether the key holds the target, the cfgs and the environment.
+    /// Whether the key holds the cfgs and the environment.
     pub sensitive: bool,
     /// Why the key can't hold all that the lint reads, so that no stamp says it passed.
     pub unprovable: Option<&'static str>,
-}
-
-/// Whether a set's target is like the others but for its operating system: 64 bits, with the whole standard library.
-/// Sizes decide lints, so no crate is the same on `wasm32` as elsewhere.
-fn usual(target: Option<&str>) -> bool {
-    target.is_none_or(|t| t.starts_with("x86_64-") || t.starts_with("aarch64-"))
 }
 
 /// Each workspace crate's key in `set`, by name: the crates are the packages of the graph's root units.
@@ -263,7 +258,7 @@ fn crate_keys(graph: &Graph, set: &Set, sources: &mut Sources, base: &Base) -> a
                     sensitive = source.sensitive(self.set);
                 }
             } else {
-                // A package from elsewhere can have another interface on another target, and isn't read to find out.
+                // A package from elsewhere can have another interface under another cfg, and isn't read to find out.
                 feed(&mut ctx, &u.pkg);
                 let version = u.pkg.rsplit(['#', '@']).next().unwrap_or_default();
                 match self.base.locked(&name, version, &u.src) {
@@ -274,7 +269,7 @@ fn crate_keys(graph: &Graph, set: &Set, sources: &mut Sources, base: &Base) -> a
             for part in [&u.target, &u.mode, &u.profile, &u.features.join(",")] {
                 feed(&mut ctx, part);
             }
-            // Built for the target or for the machine: not which target.
+            // Built for the target, which the key holds, or for the machine.
             feed(&mut ctx, if u.host { "host" } else { "target" });
             let mut deps = Vec::new();
             for (extern_name, index) in &u.deps {
@@ -306,7 +301,7 @@ fn crate_keys(graph: &Graph, set: &Set, sources: &mut Sources, base: &Base) -> a
         units.sort_unstable_by_key(|u| u.hash);
         let (name, dir) = package(&pkg);
         let dir = dir.with_context(|| format!("{name} is linted and is no path package"))?;
-        let sensitive = set.exhaustive || base.sensitive || !usual(set.target.as_deref()) || units.iter().any(|u| u.sensitive);
+        let sensitive = set.exhaustive || base.sensitive || units.iter().any(|u| u.sensitive);
         let unprovable = base
             .unprovable
             .or_else(|| units.iter().find_map(|u| u.unprovable))
@@ -318,8 +313,8 @@ fn crate_keys(graph: &Graph, set: &Set, sources: &mut Sources, base: &Base) -> a
         for unit in &units {
             ctx.update(&unit.hash);
         }
+        feed(&mut ctx, set.target.as_deref().unwrap_or("host"));
         if sensitive {
-            feed(&mut ctx, set.target.as_deref().unwrap_or("host"));
             feed(&mut ctx, set.cfg.join(","));
             for (k, v) in &set.env {
                 feed(&mut ctx, k);
@@ -613,17 +608,13 @@ fn asked(set: &Set, plan: &Plan, keys: &BTreeMap<String, Key>) -> Vec<String> {
     names.into_iter().collect()
 }
 
-/// Whether a set's workspace has one of `packages` (or none is named): linting nothing is not a pass.
-fn any_known(packages: &[String], keys: &[BTreeMap<String, Key>]) -> bool {
+/// Whether every one of `packages` is in a set's workspace: a crate nothing linted is not a pass.
+fn all_known(packages: &[String], keys: &[BTreeMap<String, Key>]) -> bool {
     let unknown: Vec<&str> = packages.iter().filter(|p| !keys.iter().any(|k| k.contains_key(*p))).map(String::as_str).collect();
     if !unknown.is_empty() {
-        println!("no set's workspace has: {}", unknown.join(", "));
+        println!("clippy linted nothing: no set's workspace has {}", unknown.join(", "));
     }
-    let any = packages.is_empty() || unknown.len() < packages.len();
-    if !any {
-        println!("clippy linted nothing: none of the crates named is in a set's workspace");
-    }
-    any
+    unknown.is_empty()
 }
 
 /// [`super::Command::Clippy`]: see the module's comment. `stamps` is the directory a warm machine keeps.
@@ -644,7 +635,7 @@ pub(super) fn clippy(root: &Path, sets: &[String], packages: &[String], stamps: 
         sets.iter().map(|set| inputs::target_dir(&root.join(&set.workspace), set)),
     );
     let Some((keys, bases)) = keys_of(root, &sets, &graphs, &mut sources)? else { return Ok(2) };
-    if !any_known(packages, &keys) {
+    if !all_known(packages, &keys) {
         return Ok(2);
     }
     let wanted: Option<BTreeSet<String>> = (!packages.is_empty()).then(|| packages.iter().cloned().collect());
@@ -841,16 +832,16 @@ mod tests {
     }
 
     #[test]
-    fn with_cargo_a_crate_that_cant_tell_the_targets_apart_is_linted_once_and_one_that_can_is_linted_on_each() {
+    fn with_cargo_every_crate_is_linted_on_every_target() {
         let scratch = mek_testkit::Scratch::new("clippy-targets");
         let root = scratch.path();
         workspace(root);
-        // `core` reads a cfg of the operating system; `app` depends on it; `plain` reads nothing.
+        // Names no platform, but `PathBuf` is larger on Windows: `result_large_err` fails there and not here.
         write(
             root,
             &[(
-                "core/src/lib.rs",
-                "#[cfg(unix)]\npub fn id(x: i32) -> i32 {\n    x\n}\n#[cfg(not(unix))]\npub fn id(x: i32) -> i32 {\n    x\n}\n",
+                "plain/src/lib.rs",
+                "use std::path::PathBuf;\npub struct Moved {\n    pub from: PathBuf,\n    pub to: PathBuf,\n    pub cwd: PathBuf,\n    pub home: PathBuf,\n}\npub fn f(x: u8) -> Result<u8, Moved> {\n    Ok(x)\n}\n",
             )],
         );
         let log = root.join("clippy.log");
@@ -867,12 +858,8 @@ mod tests {
         let lines: Vec<String> = std::fs::read_to_string(&log).expect("log").lines().map(str::to_owned).collect();
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[0].contains("--workspace") && lines[0].contains(&format!("--target {}", host())), "{}", lines[0]);
-        for line in &lines[1..] {
-            assert!(
-                line.contains("-p app") && line.contains("-p core") && !line.contains("plain"),
-                "plain is the same on every target: {line}"
-            );
-            assert!(line.contains("--no-deps") && line.contains("--keep-going"), "{line}");
+        for line in &lines {
+            assert!(line.contains("--workspace") && line.contains("--no-deps") && line.contains("--keep-going"), "{line}");
         }
         assert!(lines[1].contains("--target x86_64-pc-windows-msvc") && lines[2].contains("--target aarch64-unknown-linux-musl"));
     }
@@ -982,9 +969,9 @@ mod tests {
             root,
             json!({"program": [program], "env": {"LOG": log.display().to_string(), "CARGO_TARGET_DIR": root.join("target").display().to_string()}}),
         )];
-        assert_eq!(clippy(root, &sets, &["plain".to_owned(), "elsewhere".to_owned()], None).expect("ran"), 0);
+        assert_eq!(clippy(root, &sets, &["plain".to_owned()], None).expect("ran"), 0);
         let lines = std::fs::read_to_string(&log).expect("log");
-        assert!(lines.contains("-p plain") && !lines.contains("-p core") && !lines.contains("elsewhere"), "{lines}");
+        assert!(lines.contains("-p plain") && !lines.contains("-p core"), "{lines}");
     }
 
     /// A lint that fails today fails here, in the set it fails in and in no other: one fixture for each way a set

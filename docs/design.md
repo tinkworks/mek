@@ -360,7 +360,7 @@ await clippy({
 A set takes `lint`'s options (`features`, `noDefaultFeatures`, `profile`, `target`, `cfg`, `env`, `workspace`) and a `name`,
 which diagnostics carry (`= mek: in crate `x`, set `mac` (aarch64-apple-darwin, ...)` after clippy's own text). `exhaustive:
 true` lints every crate in that set. `packages` is the crates to lint; without it, the workspace's. An empty list is refused
-unless `when` is false, and a call whose crates are in no set's workspace exits 2: linting nothing is never a pass. A set's
+unless `when` is false, and a name that is in no set's workspace exits 2: a crate nothing linted is never a pass. A set's
 `env` is the set's own, so two sets can differ in it.
 
 What it does, in `mek tool clippy` on one machine and one target directory:
@@ -383,14 +383,13 @@ What it does, in `mek tool clippy` on one machine and one target directory:
   later sets that give it the same, and not at all when a stamp (a file named by the key, in the warm slot's `CARGO_HOME`)
   says it passed with this key. A stamp is written only when the set's whole clippy passed, so a failure is never reused.
   The sets share one target directory, so a unit that two graphs have in common is built once.
-- **A target only where it can't differ.** The key holds the target, the `--cfg` names and the set's environment unless the
-  crate surely can't tell them apart: it and everything below it are packages of the repository with no build script, whose
-  files nowhere have a word such as `unix`, `windows`, `os`, `arch`, `extern`, `c_long` or `target_*`, or a cfg or variable
-  of the set. A downloaded dependency can have another interface on another target, so a crate that has one is linted on
-  each; so is every crate on `wasm32`, or when cargo's configuration has `rustflags`. The other crates have one key on every
-  target *named*: cargo plans a set without a `target` differently (its dependencies are built for the machine), so such a
-  set, as `linux` above, shares no key with one that has a target, only with other sets without one. one-unit's `platforms`
-  answers the same question for macOS and Linux (`plan({ reach })`).
+- **Every target is linted.** The key always holds the target, so no crate is answered on one target from its lint on
+  another. Source that names no platform can still differ: `PathBuf` is larger on Windows, so `result_large_err` can fail
+  there and pass on macOS.
+- **A cfg or variable only where it can't differ.** Sets with the same target share a crate's key across their `--cfg` names
+  and environments when the crate surely can't tell them apart: it and everything below it are packages of the repository
+  with no build script, whose files nowhere name a cfg or variable of the set. A crate with a downloaded dependency is linted
+  for each, and so is every crate when cargo's configuration has `rustflags`.
 - **Features.** A crate whose unit graph is the same with and without a feature set is linted once, by the same rule. The
   default run is not redundant beside the codec run in general: features add code, and a lint can be in the code the
   default run compiles and not in the codec run's (an import only a feature uses, `cfg(not(feature = ...))`). What is
