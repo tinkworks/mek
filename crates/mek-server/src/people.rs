@@ -32,7 +32,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::error::ApiError;
-use crate::settings::{ApiTokens, Grant, Principal as TokenPrincipal, Role, presented};
+use crate::settings::{Access, ApiTokens, Grant, May, Principal as TokenPrincipal, Role, presented};
 use crate::state::AppState;
 use axum::Json;
 use axum::body::Body;
@@ -469,7 +469,11 @@ async fn say(s: AppState, headers: HeaderMap, owner: String, repo: String, reque
     if asked.is_agent() && !report {
         return refuse(StatusCode::FORBIDDEN, "refused", vouch::Invalid::Agent.to_string());
     }
-    let may = if asked.is_agent() { matches!(asked.grant, Grant::WriteSettings) } else { asked.granted(Role::Triage) };
+    let may = if asked.is_agent() {
+        matches!(asked.grant, Grant::Agent(May { settings: Some(Access::Write), .. }))
+    } else {
+        asked.granted(Role::Triage)
+    };
     if !may {
         return denied();
     }
