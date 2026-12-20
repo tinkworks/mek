@@ -225,8 +225,9 @@ mek follows the id: the run's own commit is the branch's, whatever it tests.
 
 **A limit that only warns** (owner, 2026-12-20, for simee's budget): an entry `owner=cents:warn` in
 `MEK_MACHINE_BUDGETS` books past the limit, with no upper bound. The month's sum counts everything as before;
-each check booked past the limit says how much is spent or booked, and mek logs a warning. Every entry
-without the word stays a cap.
+a check booked past the limit says how much was spent or booked (unless mek restarted while it ran), and mek
+logs a warning. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
+at the limit stored last. `MEK_BOX_BUDGETS` takes the word as well; there only the log tells.
 
 The server's $6.70 for 30 days leaves $18.30 a month ($18.07 in a 31-day month). That buys about 200 hours with 2 CPUs or 50 with 8.
 

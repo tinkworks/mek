@@ -70,14 +70,15 @@ pub struct Booked {
 /// A month's sum past a limit that only warns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Over {
-    /// What is spent or booked this month.
+    pub month: Month,
+    /// What was spent or booked in it, with the new booking.
     pub committed: Cents,
     pub limit: Cents,
 }
 
 impl std::fmt::Display for Over {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} is spent or booked this month, past the limit of {}", self.committed, self.limit)
+        write!(f, "{} was spent or booked in {}, past the limit of {}", self.committed, self.month, self.limit)
     }
 }
 
@@ -126,6 +127,10 @@ pub trait Bookings: Send + Sync {
     /// Sets `tenant`'s budget: its limit and its server's price for 30 days.
     fn set_budget<'a>(&'a self, tenant: &'a str, budget: Budget) -> BoxFut<'a, Result<(), BookingError>>;
 
+    /// Makes every stored limit a cap again. A start of mek calls it before it sets the budgets it was given,
+    /// so a tenant whose entry is gone or mistyped never keeps a limit that only warns.
+    fn caps(&self) -> BoxFut<'_, Result<(), BookingError>>;
+
     /// Books the most `ask`'s machine can cost. When that passes its tenant's limit this month it is
     /// refused, or booked with [`Booked::over`] when the budget only [warns](Budget::warns).
     fn book<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Booked, BookingError>>;
@@ -160,11 +165,11 @@ fn most(ask: &Ask) -> Result<Cents, BookingError> {
 }
 
 /// Whether `asked` fits under `spent`'s limit; past a limit that only warns, by how much.
-fn fits(spent: &Spent, asked: Cents) -> Result<Option<Over>, BookingError> {
+fn fits(spent: &Spent, month: Month, asked: Cents) -> Result<Option<Over>, BookingError> {
     let committed = spent.committed();
     match committed.checked_add(asked) {
         Some(sum) if sum <= spent.limit => Ok(None),
-        Some(sum) if spent.warns => Ok(Some(Over { committed: sum, limit: spent.limit })),
+        Some(sum) if spent.warns => Ok(Some(Over { month, committed: sum, limit: spent.limit })),
         Some(_) => Err(BookingError::Refused(Refusal::AtLimit { committed, asked, limit: spent.limit })),
         None => Err(BookingError::Refused(Refusal::Overflow)),
     }
@@ -219,6 +224,13 @@ impl Bookings for MemBookings {
         Box::pin(std::future::ready(Ok(())))
     }
 
+    fn caps(&self) -> BoxFut<'_, Result<(), BookingError>> {
+        for budget in lock(&self.inner).budgets.values_mut() {
+            budget.warns = false;
+        }
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn book<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Booked, BookingError>> {
         let result = (|| {
             let mut inner = lock(&self.inner);
@@ -227,7 +239,7 @@ impl Bookings for MemBookings {
             }
             let month = Month::of(ask.now);
             let most = most(ask)?;
-            let over = fits(&inner.month(&ask.tenant, month)?, most)?;
+            let over = fits(&inner.month(&ask.tenant, month)?, month, most)?;
             let booked = Booked {
                 id: ask.id.clone(),
                 tenant: ask.tenant.clone(),
@@ -346,13 +358,16 @@ pub mod conformance {
         store.set_budget("t7", warns).await.expect("budget");
         assert_eq!(store.book(&ask("ggggggg1", "t7", 1)).await.expect("under it").over, None);
         let over = store.book(&ask("ggggggg2", "t7", 1)).await.expect("past it").over;
-        assert_eq!(over, Some(Over { committed: Cents(74), limit: Cents(50) }));
+        assert_eq!(over, Some(Over { month: Month::of(NOW), committed: Cents(74), limit: Cents(50) }));
         let month = store.month("t7", Month::of(NOW)).await.expect("month");
         assert_eq!((month.booked, month.warns), (Cents(74), true), "the sum counts what passed the limit");
-        // The same tenant set back to a cap refuses again.
+        // Set back to a cap, it refuses again; so it does after `caps`, when nothing sets it anew.
+        let at_limit = Err(BookingError::Refused(Refusal::AtLimit { committed: Cents(74), asked: Cents(37), limit: Cents(50) }));
         store.set_budget("t7", Budget { warns: false, ..warns }).await.expect("budget");
-        let refused = store.book(&ask("ggggggg3", "t7", 1)).await;
-        assert_eq!(refused, Err(BookingError::Refused(Refusal::AtLimit { committed: Cents(74), asked: Cents(37), limit: Cents(50) })));
+        assert_eq!(store.book(&ask("ggggggg3", "t7", 1)).await, at_limit);
+        store.set_budget("t7", warns).await.expect("budget");
+        store.caps().await.expect("caps");
+        assert_eq!(store.book(&ask("ggggggg3", "t7", 1)).await, at_limit);
     }
 
     async fn a_release_costs_nothing_and_closing_twice_changes_nothing(store: &dyn Bookings) {

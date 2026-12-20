@@ -354,6 +354,11 @@ async fn machines(
     let box_budgets = var("MEK_BOX_BUDGETS").unwrap_or_default();
     let box_budgets = box_budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(|e| format!("box:{e}"));
     let budgets: Vec<String> = budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned).chain(box_budgets).collect();
+    // A limit only warns while its entry says so: whatever becomes of an entry, its tenant has a cap until then.
+    if let Err(error) = bookings.caps().await {
+        tracing::error!(%error, "no machines: couldn't make the stored budgets caps before reading the new ones");
+        return Ok(None);
+    }
     for entry in &budgets {
         let Some((tenant, budget)) = mek_machines::Budget::parse(entry) else {
             tracing::warn!(

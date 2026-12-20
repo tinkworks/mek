@@ -751,7 +751,7 @@ fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, 
     let said = done.report.as_ref().map_or("", |r| r.summary.as_str());
     let cut = if start > 0 || done.dropped > 0 { "Only the log's end is here.\n\n" } else { "" };
     let time = time_line(&done.timing, done.report.as_ref().map(|r| &r.phases));
-    let over = done.over.map_or_else(String::new, |over| format!("Over budget: {over}.\n\n"));
+    let over = done.over.map_or_else(String::new, |over| format!("Booked past the budget: {over}.\n\n"));
     let summary = format!("{said}\n\n{over}{time}\n\n{cut}```\n{tail}\n```\n");
     Answer::new(outcome, value, &summary)
 }
@@ -2315,9 +2315,13 @@ mod tests {
             over,
             timing: mek_machines::dispatch::Timing::default(),
         };
-        let over = mek_machines::Over { committed: mek_machines::Cents(21_020), limit: mek_machines::Cents(20_000) };
+        let over = mek_machines::Over {
+            month: mek_machines::Month { year: 2026, month: 12 },
+            committed: mek_machines::Cents(21_020),
+            limit: mek_machines::Cents(20_000),
+        };
         let said = machine_answer("test", Ok(done(Some(over)))).expect("an answer");
-        let line = "Over budget: $210.20 is spent or booked this month, past the limit of $200.00.";
+        let line = "Booked past the budget: $210.20 was spent or booked in 2026-12, past the limit of $200.00.";
         assert!(said.summary.contains(line), "{}", said.summary);
         assert!(!machine_answer("test", Ok(done(None))).expect("an answer").summary.contains("budget"));
     }

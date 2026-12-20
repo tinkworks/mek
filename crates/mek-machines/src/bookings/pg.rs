@@ -91,6 +91,14 @@ impl Bookings for PgBookings {
         })
     }
 
+    fn caps(&self) -> BoxFut<'_, Result<(), BookingError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            client.execute("UPDATE mek_machine_budget SET warns = false WHERE warns", &[]).await.map_err(store)?;
+            Ok(())
+        })
+    }
+
     fn book<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Booked, BookingError>> {
         Box::pin(async move {
             if !valid_id(&ask.id) {
@@ -106,7 +114,7 @@ impl Bookings for PgBookings {
                 .map_err(store)?;
             let b = budget(&row.ok_or_else(|| BookingError::NoTenant(ask.tenant.clone()))?)?;
             let row = tx.query_one(SPENT, &[&ask.tenant, &month.to_string()]).await.map_err(store)?;
-            let over = fits(&spent(&row, b, month)?, most)?;
+            let over = fits(&spent(&row, b, month)?, month, most)?;
             let made = tx
                 .execute(
                     "INSERT INTO mek_machine_booking (id, tenant, job, size, most_cents, month) VALUES ($1, $2, $3, $4, $5, $6) \
