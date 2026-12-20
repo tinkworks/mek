@@ -17,7 +17,9 @@ rustdoc({
 })
 ```
 
-The options of the call are every run's, and a run's own replace them. Each run is one `cargo doc --no-deps
+`cfg` reaches rustdoc, as `--cfg` in its flags, and the compiler (cargo's `rustflags`, which builds the dependencies' metadata), in
+`rustdoc()` and in `docs()`: cargo gives `rustflags` to the compiler and never to rustdoc, so until 2026-12-20 an item behind such a
+`cfg` was not read, and a broken link on it passed. The options of the call are every run's, and a run's own replace them. Each run is one `cargo doc --no-deps
 --keep-going` for its target, so the host and the cross targets are one job, and one log that names each run.
 
 ## Why the old check is slow
@@ -42,12 +44,21 @@ Nobody reads the HTML. The check needs the lints.
   document `crate``, and the run's label, `the host target` or the target's name, above it.
 - **Only the crates named.** `packages` is `-p` for each; none is the workspace. With `plan({ reach: true })` that is
   the crates a change reaches. It takes up to 512, and refuses more rather than check some of them.
-- **Reuse.** A crate that passed is recorded in `<target dir>/mek-rustdoc/` under a key of the toolchain, mek's
-  version, rustdoc's arguments (the target, features, `--cfg`s and lints, but not where cargo writes or looks) and
-  the bytes of each dependency's metadata, with every file and environment variable rustdoc read (its dep-info).
-  The next run answers at once while all of them are as they were. cargo looks at mtimes, so a fresh checkout makes
-  it document every crate again; this looks at what the files hold. A crate with an error is never recorded, nor is
-  one with a file that was written while rustdoc ran.
+- **Reuse.** A crate that passed is recorded in `<target dir>/mek-rustdoc/`, one record for each crate and set of rustdoc's
+  arguments (the target, features, `--cfg`s and lints, but not where cargo writes or looks), so the host's and a target's are
+  both kept and a new state replaces the old one: nothing piles up. A record answers while its state is the one now: the
+  toolchain, mek's version, those arguments, the bytes of each dependency's metadata and of every file of the package (below),
+  and every file and environment variable rustdoc read (its dep-info) as they were. cargo looks at mtimes, so a fresh checkout
+  makes it document every crate again; this looks at what the files hold. A crate with an error is never recorded, nor is one
+  with a file that was written while rustdoc ran.
+- **A package's files.** rustdoc's dep-info names the files it read, and not one that a proc macro reads on its own (`cargo check`
+  misses it too), so a change to such a file kept the old pass. So any change to any file of the package runs rustdoc again for
+  that package, and the owner accepts the reruns (2026-12-20). The files are the ones cargo and git say a package has: below the
+  directory of its `Cargo.toml` (`CARGO_MANIFEST_DIR`), those git tracks and those it doesn't track and wouldn't ignore (`git
+  ls-files --cached --others --exclude-standard`), the ones deleted from the tree not included; with no git repository to ask, every file but
+  `.git` and the package's own `target/`, so more than git would count. Never the cargo target directory, nor the files of a nested package,
+  a directory below it with a `Cargo.toml` of its own, as cargo has it: those are that package's. A package whose files can't be listed is
+  linted every time and never recorded.
 - **Only a record answers for a crate, never cargo's freshness.** cargo calls a crate fresh when the mtimes in its
   directory and `RUSTDOCFLAGS` are those of the last `cargo doc` in that target directory. It doesn't look at which
   program `RUSTDOC` named, so after `docs()` it would start no rustdoc and the private items would go unread; and it
@@ -110,6 +121,8 @@ Commands, in `/tmp/simee` with simee at 4e5dbd7 and `CARGO_INCREMENTAL=0 CARGO_B
 
 ## What it does not do
 
+- It lints a crate again for a change to any of its package's files, so a change to a README or to test data that the docs never
+  read runs rustdoc for that crate too: that is the price of not trusting dep-info alone.
 - It checks no doc test and no HTML: nothing is rendered, and doc tests are `cargo test --doc`, which no function of
   mek runs.
 - Both flags it relies on are rustdoc's unstable ones. A toolchain that drops `--output-format json` or
