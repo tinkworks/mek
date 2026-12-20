@@ -2,6 +2,7 @@
 //! further than [`Receiver::receive`]'s first line.
 
 use crate::queue::{GroupJob, Job, Kind, PullJob, Queue, RunEvent};
+use crate::rerun::{self, Remembered, RerunJob};
 use crate::settings::Repository;
 use crate::time;
 use mek_core::clock::SharedClock;
@@ -139,7 +140,7 @@ struct PushEvent {
 }
 
 #[derive(Deserialize)]
-struct EventRepository {
+pub(crate) struct EventRepository {
     full_name: String,
     /// What the event says is the default branch: a hint, which the worker checks with GitHub.
     #[serde(default)]
@@ -147,7 +148,7 @@ struct EventRepository {
 }
 
 #[derive(Deserialize)]
-struct Installation {
+pub(crate) struct Installation {
     id: u64,
 }
 
@@ -157,6 +158,10 @@ pub struct Receiver {
     pub(crate) repositories: Vec<Repository>,
     pub(crate) queue: Arc<Queue>,
     pub(crate) clock: SharedClock,
+    /// The App's own number: another App's checks aren't mek's to run again.
+    pub(crate) app_id: u64,
+    /// The worker forgets one that it could do nothing with.
+    pub(crate) suites: Arc<Remembered>,
 }
 
 impl Receiver {
@@ -171,6 +176,8 @@ impl Receiver {
             Some(b"workflow_run") => self.receive_workflow_run(body),
             Some(b"merge_group") => self.receive_merge_group(body),
             Some(b"push") => self.receive_push(body),
+            Some(b"check_run") => self.receive_rerun(None, body),
+            Some(b"check_suite") => self.receive_rerun(Some(signature.0), body),
             _ => Answer::Ignored,
         }
     }
@@ -254,6 +261,28 @@ impl Receiver {
         if queued { Answer::Queued } else { Answer::Busy }
     }
 
+    /// "Re-run" on one check, or on all of a commit's: then `suite` is the event's signature, as nothing else tells
+    /// a copy of it from another click.
+    fn receive_rerun(&self, suite: Option<[u8; 32]>, body: &[u8]) -> Answer {
+        let (head, pressed, repository, installation) = match rerun::read(suite.is_some(), body, self.app_id) {
+            rerun::Event::NotOurs => return Answer::Ignored,
+            rerun::Event::Malformed => return Answer::Malformed,
+            rerun::Event::Rerun { head, pressed, repository, installation } => (head, pressed, repository, installation),
+        };
+        let Some(repository) = self.repositories.iter().find(|r| r.is(&repository.full_name)) else { return Answer::Ignored };
+        if suite.is_some_and(|signature| self.suites.has(&signature)) {
+            return Answer::Ignored;
+        }
+        let kind = Kind::Rerun(RerunJob { head, pressed, receipt: time::unix_ms(&*self.clock), suite });
+        if !self.queue.push(Job { repository: repository.clone(), kind, installation: installation.id }) {
+            return Answer::Busy;
+        }
+        if let Some(signature) = suite {
+            self.suites.add(signature);
+        }
+        Answer::Queued
+    }
+
     /// How many deliveries wait for the worker.
     pub fn waiting(&self) -> usize {
         self.queue.len()
@@ -272,6 +301,8 @@ mod tests {
             repositories: vec![fake::repository()],
             queue: Arc::default(),
             clock: Arc::new(mek_core::clock::Fake::default()),
+            app_id: fake::APP_ID,
+            suites: Arc::default(),
         }
     }
 
@@ -332,7 +363,7 @@ mod tests {
     #[test]
     fn everything_else_is_ignored() {
         let receiver = receiver();
-        for event in ["ping", "check_run", "pull_request_review"] {
+        for event in ["ping", "status", "pull_request_review"] {
             assert_eq!(send(&receiver, event, &delivery("opened", 5)), Answer::Ignored, "{event}");
         }
         for action in ["closed", "labeled", "assigned", ""] {
@@ -525,6 +556,61 @@ mod tests {
         assert_eq!(receiver.waiting(), 2, "the mirror's fetch and main's run");
         assert_eq!(send(&receiver, "push", &fake::push_delivery("refs/tags/trunk", &sha(3))), Answer::Queued);
         assert_eq!(receiver.waiting(), 2, "a tag of that name isn't the branch");
+    }
+
+    #[test]
+    fn a_rerun_of_meks_own_check_is_queued_once() {
+        let receiver = receiver();
+        for body in [fake::rerun_delivery(&sha(2), 1, "mek"), fake::rerun_delivery(&sha(2), 2, "mek / windows")] {
+            assert_eq!(send(&receiver, "check_run", &body), Answer::Queued);
+            assert_eq!(send(&receiver, "check_run", &body), Answer::Queued, "a duplicate is fine");
+        }
+        assert_eq!(receiver.waiting(), 2);
+        let suite = fake::suite_delivery(&sha(2), "2026-12-20T10:00:00Z");
+        assert_eq!(send(&receiver, "check_suite", &suite), Answer::Queued);
+        while receiver.queue.take(false).is_some() {}
+        assert_eq!(send(&receiver, "check_suite", &suite), Answer::Ignored, "the same delivery, also after it was looked at");
+        assert_eq!(send(&receiver, "check_suite", &fake::suite_delivery(&sha(2), "2026-12-20T10:05:00Z")), Answer::Queued);
+    }
+
+    #[test]
+    fn a_rerun_that_isnt_meks_is_ignored() {
+        let receiver = receiver();
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut body: serde_json::Value = serde_json::from_slice(&fake::rerun_delivery(&sha(2), 1, "mek")).expect("json");
+            change(&mut body);
+            body.to_string().into_bytes()
+        };
+        let bodies = [
+            with(&|b| b["check_run"]["app"]["id"] = json!(fake::APP_ID + 1)),
+            with(&|b| b["check_run"]["name"] = json!("ci")),
+            with(&|b| b["repository"]["full_name"] = json!("octo/other")),
+            with(&|b| b["action"] = json!("completed")),
+            json!({"action": "created"}).to_string().into_bytes(),
+        ];
+        for body in bodies {
+            assert_eq!(send(&receiver, "check_run", &body), Answer::Ignored, "{}", String::from_utf8_lossy(&body));
+        }
+        let mut suite: serde_json::Value = serde_json::from_slice(&fake::suite_delivery(&sha(2), "x")).expect("json");
+        suite["check_suite"]["app"]["id"] = json!(fake::APP_ID + 1);
+        assert_eq!(send(&receiver, "check_suite", suite.to_string().as_bytes()), Answer::Ignored);
+        assert_eq!(receiver.waiting(), 0);
+    }
+
+    #[test]
+    fn a_rerun_is_read_only_with_the_right_signature_and_shape() {
+        let receiver = receiver();
+        let other = Signature::parse(sign(b"something else").as_bytes()).expect("a signature");
+        for event in [b"check_run".as_slice(), b"check_suite"] {
+            for body in [fake::rerun_delivery(&sha(2), 1, "mek"), b"{".to_vec()] {
+                assert_eq!(receiver.receive(&other, Some(event), &body), Answer::Unsigned);
+            }
+        }
+        for body in [b"{".to_vec(), json!({"action": "rerequested"}).to_string().into_bytes(), fake::rerun_delivery("x", 1, "mek")] {
+            assert_eq!(send(&receiver, "check_run", &body), Answer::Malformed);
+        }
+        assert_eq!(send(&receiver, "check_suite", &fake::suite_delivery("x", "x")), Answer::Malformed);
+        assert_eq!(receiver.waiting(), 0);
     }
 
     /// Property (tear-pbt): no bytes panic, and nothing but the right signature gets past the check.

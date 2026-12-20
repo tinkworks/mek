@@ -186,6 +186,7 @@ mod tests {
             packages: None,
             network: crate::job::Network::None,
             handoff: None,
+            round: 0,
         }
     }
 

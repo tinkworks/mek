@@ -3,7 +3,7 @@
 //! 2). A repository without a pipeline gets one check, about its `Cargo.lock`.
 //!
 //! - [`Receiver`] takes a delivery. It checks the signature before it parses anything, ignores all but
-//!   pull requests, main's runs and merge-queue groups of the allowed repositories, and queues the rest.
+//!   pull requests, pushes, main's runs, merge-queue groups and re-runs of mek's checks in the allowed repositories.
 //! - [`Worker`] takes them from the queue, one at a time.
 //! - `pipeline.rs` runs a pipeline: each call of a function is a job in `mek_runs`.
 //! - `lock.rs` decides, with lock-rules, within limits of size and time, on what Cargo could have written.
@@ -36,6 +36,7 @@ mod pipeline;
 mod provenance;
 mod queue;
 mod red_main;
+mod rerun;
 mod scrub;
 mod settings;
 mod sources;
@@ -52,6 +53,7 @@ pub use machines::{Machines, Running, booking_id};
 pub use pipeline::{PLACES, VERDICT, check_name, external_id, job_verdict, run_verdict};
 pub use provenance::{Logged, ProvenanceLog};
 pub use red_main::{Cause, RedMain, Reported};
+pub use rerun::with_round;
 pub use settings::{Repository, Settings, SettingsError};
 pub use webhook::{Answer, MAX_DELIVERY, Receiver, Signature};
 pub use worker::{Worker, start};
@@ -64,7 +66,8 @@ pub const PERMISSIONS: &[(&str, &str)] = &[
     ("pull_requests", "read"),
 ];
 
-/// The events the App subscribes to.
+/// The events the App subscribes to. `check_run` and `check_suite`, for "Re-run", aren't here: GitHub sends them to every
+/// App that may write to Checks (docs/design.md, "When someone presses Re-run").
 pub const EVENTS: &[&str] = &["pull_request", "push"];
 
 /// The commands of a partitioned `test()` call: what builds its archive and what runs its share. For the e2e suite's

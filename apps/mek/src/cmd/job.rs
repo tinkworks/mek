@@ -693,7 +693,7 @@ async fn drop_kept(cache: &mek_machines::fetch::Cache, fetch: &mek_machines::fet
 }
 
 /// Removes a file, a link (not what it points to) or a directory; nothing there is fine.
-fn remove_any(path: &Path) -> anyhow::Result<()> {
+pub(super) fn remove_any(path: &Path) -> anyhow::Result<()> {
     let gone = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
@@ -1178,9 +1178,9 @@ fn writes_main(spec: &Spec) -> bool {
 
 /// The slot's volume as the job's command and its source may use it: all of it for a job of a pull request, none for
 /// one that writes main's level. What a slot keeps is writable by the `job` user and outlives its job, so a job whose
-/// output every pull request restores takes nothing from it that it reads before it saves: not the kept checkout (its
-/// files are moved with `core.checkStat=minimal`), not `cargo/bin` first on `PATH`, not `CARGO_HOME`, `RUSTUP_HOME`
-/// or the target directory. The volume's `~/.cache` is the one thing it takes, emptied ([`drop_kept`]), for its room.
+/// output every pull request restores takes nothing from it that it reads before it saves: not the kept checkout (git
+/// looks only at a file's size and time there, with `core.checkStat=minimal`, never at its contents), not `cargo/bin`
+/// first on `PATH`, not `CARGO_HOME`, `RUSTUP_HOME` or the target directory. The volume's `~/.cache` is the one thing it takes, emptied ([`drop_kept`]), for its room.
 fn slot_for(spec: &Spec) -> Option<PathBuf> {
     slot_of(job_cache(), spec)
 }

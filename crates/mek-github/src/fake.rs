@@ -26,7 +26,7 @@ pub const SECRET: &str = "a-webhook-secret-for-tests";
 const DEFAULT_BRANCH: &str = "trunk";
 /// The repository's number.
 pub(crate) const REPOSITORY_ID: u64 = 9001;
-const APP_ID: u64 = 4242;
+pub(crate) const APP_ID: u64 = 4242;
 /// The App's installation.
 pub(crate) const INSTALLATION: u64 = 77;
 
@@ -98,6 +98,30 @@ pub fn push_delivery(pushed: &str, after: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The body of the `check_run` event of someone asking for mek's check `id` again: the fake's nth check, from 1.
+pub fn rerun_delivery(head_sha: &str, id: u64, name: &str) -> Vec<u8> {
+    json!({
+        "action": "rerequested",
+        "check_run": {"id": id, "name": name, "head_sha": head_sha, "app": {"id": APP_ID}, "pull_requests": []},
+        "repository": {"full_name": REPOSITORY},
+        "installation": {"id": INSTALLATION},
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The body of the `check_suite` event of someone asking for all of mek's checks on a commit again.
+pub fn suite_delivery(head_sha: &str, updated_at: &str) -> Vec<u8> {
+    json!({
+        "action": "rerequested",
+        "check_suite": {"id": 1, "head_sha": head_sha, "updated_at": updated_at, "app": {"id": APP_ID}, "pull_requests": []},
+        "repository": {"full_name": REPOSITORY},
+        "installation": {"id": INSTALLATION},
+    })
+    .to_string()
+    .into_bytes()
+}
+
 /// The body of a `merge_group` event.
 pub fn group_delivery(action: &str, head_sha: &str, base_sha: &str, base_ref: &str) -> Vec<u8> {
     json!({
@@ -144,7 +168,7 @@ pub enum Trouble {
     Limited(u16, Vec<(&'static str, u64)>),
     /// The next check that is posted comes just after this one, from another mek.
     Overtaken(Value),
-    /// Every request for a path that starts like this fails from now on.
+    /// Every request for a path that starts like this fails, until [`FakeGithub::unbreak`].
     Broken(&'static str),
     /// The next token comes as bare text, which a careless error message would quote.
     TokenAsText,
@@ -193,6 +217,8 @@ struct State {
     tokens: Vec<String>,
     credentials: Vec<String>,
     trouble: VecDeque<Trouble>,
+    /// Only checks that are posted, how many requests still work, and how many after those fail.
+    refuse: Option<(bool, usize, usize)>,
     broken: Vec<&'static str>,
     /// The tokens that may write to Actions.
     actions_tokens: Vec<String>,
@@ -444,6 +470,18 @@ impl FakeGithub {
         }
     }
 
+    /// Lets `after` more requests work, then fails `times`: all requests, or only the checks that are posted.
+    pub fn refuse(&self, only_posted_checks: bool, after: usize, times: usize) {
+        lock(&self.state).refuse = Some((only_posted_checks, after, times));
+    }
+
+    /// Every path works again.
+    pub fn unbreak(&self) {
+        let mut state = lock(&self.state);
+        state.broken.clear();
+        state.refuse = None;
+    }
+
     /// Every check posted, oldest first, as it was sent.
     pub fn checks(&self) -> Vec<Value> {
         lock(&self.state).checks.clone()
@@ -592,6 +630,17 @@ impl FakeGithub {
         state.credentials.push(bearer.clone());
         if state.broken.iter().any(|start| path.starts_with(start)) {
             return Some(refused(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        let posts = *method == Method::POST && path.ends_with("/check-runs");
+        if let Some((only_posts, after, times)) = &mut state.refuse
+            && (posts || !*only_posts)
+        {
+            if *after > 0 {
+                *after = after.saturating_sub(1);
+            } else if *times > 0 {
+                *times = times.saturating_sub(1);
+                return Some(refused(StatusCode::INTERNAL_SERVER_ERROR));
+            }
         }
         let refusal = match state.trouble.front() {
             Some(Trouble::Status(status)) => Some((*status, HeaderMap::new())),
@@ -798,16 +847,23 @@ impl State {
             return self.label(headers, &body);
         }
         if let Some(at) = path.strip_prefix("/commits/").and_then(|p| p.strip_suffix("/pulls?per_page=10")) {
-            let pulls: Vec<Value> = self.merged.get(at).into_iter().map(|n| json!({"number": n, "html_url": format!("https://github.com/{REPOSITORY}/pull/{n}"), "merged_at": "2026-12-01T00:00:00Z"})).collect();
-            return ok(&json!(pulls));
+            let open = self.pulls.iter().filter(|(_, p)| p.open && p.head == at);
+            let open = open.map(|(n, p)| json!({"number": n, "state": "open", "head": {"sha": p.head}, "merged_at": null}));
+            let merged: Vec<Value> = self.merged.get(at).into_iter().map(|n| json!({"number": n, "html_url": format!("https://github.com/{REPOSITORY}/pull/{n}"), "state": "closed", "head": {"sha": ""}, "merged_at": "2026-12-01T00:00:00Z"})).collect();
+            return ok(&json!(open.chain(merged).collect::<Vec<_>>()));
         }
+        self.check_runs(path)
+    }
+
+    /// `/commits/{sha}/check-runs`: the App's checks on a commit, newest first.
+    fn check_runs(&self, path: &str) -> Answered {
         let listed = path.strip_prefix("/commits/").and_then(|p| p.strip_suffix("&per_page=100"));
         let listed = listed.and_then(|p| p.split_once(&format!("/check-runs?app_id={APP_ID}&filter=")));
         // `latest` is the latest check of each name.
         let Some((at, latest)) =
             listed.and_then(|(at, filter)| Some((at, *[("latest", true), ("all", false)].iter().find(|f| f.0 == filter)?)))
         else {
-            return missing();
+            return refused(StatusCode::NOT_FOUND);
         };
         let mut names = Vec::new();
         let mut newest = |c: &&Value| {
@@ -817,7 +873,15 @@ impl State {
                     true
                 })
         };
-        let runs: Vec<_> = self.checks.iter().rev().filter(|c| c["head_sha"] == at).filter(|c| newest(c)).take(100).collect();
+        let runs = self.checks.iter().enumerate().rev().filter(|(_, c)| c["head_sha"] == at).filter(|(_, c)| newest(c)).take(100);
+        // Each check's number is its place among all that were posted, from 1.
+        let runs: Vec<Value> = runs
+            .map(|(at, check)| {
+                let mut check = check.clone();
+                check["id"] = json!(at.saturating_add(1));
+                check
+            })
+            .collect();
         ok(&json!({"total_count": runs.len(), "check_runs": runs}))
     }
 }

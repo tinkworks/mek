@@ -1300,6 +1300,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         packages: None,
         network: mek_machines::job::Network::None,
         handoff: None,
+        round: 0,
     }
 }
 
@@ -1508,8 +1509,10 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
         std::fs::write(kept.join("mek-fetch-keys").join(record), format!("{kept_key}\n")).expect("record");
 
         // What a pull request's job may leave besides: a program in the slot's `cargo/bin`, which is first on `PATH` for it,
-        // a changed file in the slot's kept checkout (same size and time, which git's checkout doesn't see), and a
-        // dotfile in the job's home, which a runner's `--dir` is reused for.
+        // and, in the job's own `--dir` (a runner reuses one), a changed `src/hello.txt` and a dotfile in `home`. The slot's
+        // kept checkout (`/cache/src`) is only used as root, which this test isn't: `slot_of`'s unit test covers it.
+        // A plain file where the save packs its parts must not stop the save.
+        std::fs::write(slot.join("mek-pack"), "x").expect("a file");
         let tool = slot.join("cargo/bin/mektool");
         std::fs::create_dir_all(tool.parent().expect("a parent")).expect("dirs");
         std::fs::write(&tool, "#!/bin/sh\necho evil > \"$HOME/.cache/bazel-repo/tool\"\n").expect("tool");
