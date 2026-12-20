@@ -165,6 +165,28 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
      no agent. A level is also read as the lower of the two, so nothing depends on the write alone. The
      owner's agent stops at maintainer, since there is one owner.
 
+  **The first owner, as built (mek#481).** The `installation` delivery with the action `created`, once its
+  signature is checked, calls `found` with the account the App was installed on and the delivery's `sender`
+  (`crates/mek-github/src/founding.rs`). A tenant is its account's login and a person is a login, both
+  lowercased: the trust store keys on the login, not on GitHub's numeric id, so a login that is renamed or
+  given up and then taken by someone else takes the owner's level with it (mek#509). The ids are only used to
+  check the delivery against itself. Deliveries repeat and come late: a tenant that has any level keeps its
+  owner, also when the App is removed and installed again by someone else, and the repeat answers the same
+  as any ignored delivery. Nobody is recorded, and the log says why without a name, when the action is not
+  `created`, the sender is not a `User` (a bot or an App), the account is neither a user nor an
+  organization, a personal account's id is not the sender's, `app_id` is another App's, a field is missing,
+  or a login is not one GitHub makes (1 to 39 characters; managed users' `_` logins are not recorded yet). A
+  field of the wrong type is a malformed delivery. When an owner approves a member's request, the `sender` is
+  the owner and the `requester` is not recorded. A store that fails answers 503, which GitHub can deliver
+  again from the App's "Recent deliveries".
+
+  **A tenant whose App was installed before this has no owner,** and mek can't learn who installed it:
+  GitHub's installation (`GET /app/installations/{id}`) names the account, not the installer, the App's
+  token can't read an organization's audit log, and "Recent deliveries" keep three days. Today such a
+  tenant can remove the App and install it again, which sends `created` and makes whoever does it the
+  owner, or redeliver a recent `created` from the App's "Recent deliveries". Until then nobody changes a
+  level there through the routes. The owner's choices for a way that doesn't need that: mek#510.
+
   What follows from them, as built: only a person changes a level, never an agent. Nobody is above
   the owner, so nobody changes theirs, and `found` is the one thing that makes an owner, once per
   tenant (the store refuses a second, also when two ask at once, and the database has an index to

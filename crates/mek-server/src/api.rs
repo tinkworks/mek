@@ -406,7 +406,7 @@ async fn github_webhook(State(s): State<AppState>, headers: HeaderMap, body: Bod
         Err(Unread::TooSlow) => return refuse(StatusCode::REQUEST_TIMEOUT, "too_slow", "the body took too long"),
         Err(Unread::GaveWay) => return busy(),
     };
-    match receiver.receive(&signature, header("x-github-event"), &body) {
+    match receiver.deliver(&signature, header("x-github-event"), &body).await {
         Answer::Queued => (StatusCode::ACCEPTED, Json(DeliveryStatus { status: "queued" })).into_response(),
         Answer::Ignored => Json(DeliveryStatus { status: "ignored" }).into_response(),
         Answer::Unsigned => unsigned(),

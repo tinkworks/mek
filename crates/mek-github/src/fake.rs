@@ -65,6 +65,21 @@ pub fn delivery_with_time(action: &str, number: u64, updated_at: Option<&str>) -
     .into_bytes()
 }
 
+/// An `installation` event as GitHub documents it: the App installed on the organization `acme` by its owner
+/// `olive`, with no requester. Tests change what a case is about, then serialize it.
+pub fn installation_event(action: &str) -> Value {
+    json!({
+        "action": action,
+        "installation": {
+            "id": INSTALLATION,
+            "app_id": APP_ID,
+            "account": {"login": "acme", "id": 1, "type": "Organization"},
+        },
+        "requester": null,
+        "sender": {"login": "olive", "id": 2, "type": "User"},
+    })
+}
+
 /// The body of a `workflow_run` event.
 pub fn run_delivery(action: &str, run: u64, head_branch: &str, head_sha: &str, conclusion: Option<&str>) -> Vec<u8> {
     json!({

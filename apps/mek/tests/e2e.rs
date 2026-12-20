@@ -2617,6 +2617,94 @@ async fn trust_ladder_on_test_backend() {
     }
 }
 
+/// Who installs the App is the tenant's first owner, once: deliveries repeat, come late, and a tenant that
+/// has an owner keeps it. Runs on the stores the contract suite runs on.
+async fn installation_founds_the_first_owner(trust: Arc<dyn mek_settings::trust::Store>) {
+    use mek_github::fake::{FakeGithub, installation_event, sign};
+    use mek_github::{Answer, Signature};
+    use mek_settings::action::Name;
+    use mek_settings::trust::Level;
+    use serde_json::json;
+    let pem = mek_testkit::rsa_key();
+    let github = Arc::new(FakeGithub::new(&pem, Arc::new(mek_core::clock::System)));
+    let settings = FakeGithub::settings(&pem, "https://api.github.com");
+    let (receiver, _worker) = mek_github::start(settings, github, Arc::new(mek_core::clock::System), mek_core::retry::Instant::default());
+    let receiver = receiver.with_founding(trust.clone());
+    let deliver = async |event: &serde_json::Value| {
+        let body = event.to_string().into_bytes();
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        receiver.deliver(&signature, Some(b"installation"), &body).await
+    };
+    let level = async |tenant: &str, who: &str| {
+        trust.level(&Name::new(tenant).expect("name"), &Name::new(who).expect("name")).await.expect("a level")
+    };
+    let sender = |login: &str, id: u64, kind: &str| json!({"login": login, "id": id, "type": kind});
+
+    // Only a `created` installation makes an owner; a bot, or a body that is no installation, makes nobody.
+    assert_eq!(deliver(&installation_event("deleted")).await, Answer::Ignored);
+    let mut bot = installation_event("created");
+    bot["sender"] = sender("some-app[bot]", 5, "Bot");
+    assert_eq!(deliver(&bot).await, Answer::Ignored);
+    let mut wrong = installation_event("created");
+    wrong["sender"]["id"] = json!("two");
+    assert_eq!(deliver(&wrong).await, Answer::Malformed);
+    assert_eq!(level("acme", "olive").await, Level::Stranger);
+
+    // The installer is the owner; the owner who approves a member's request, not the member.
+    let mut approved = installation_event("created");
+    approved["requester"] = sender("max", 9, "User");
+    assert_eq!(deliver(&approved).await, Answer::Ignored);
+    assert_eq!(level("acme", "olive").await, Level::Owner);
+    assert_eq!(level("acme", "max").await, Level::Stranger);
+
+    // A repeat changes nothing, and the tenant keeps its owner when the App is installed again by another.
+    assert_eq!(deliver(&installation_event("created")).await, Answer::Ignored);
+    let mut again = installation_event("created");
+    again["sender"] = sender("oscar", 3, "User");
+    assert_eq!(deliver(&installation_event("deleted")).await, Answer::Ignored);
+    assert_eq!(deliver(&again).await, Answer::Ignored);
+    assert_eq!(level("acme", "olive").await, Level::Owner);
+    assert_eq!(level("acme", "oscar").await, Level::Stranger);
+    let members = trust.members(&Name::new("acme").expect("name")).await.expect("members");
+    assert_eq!(members, vec![(Name::new("olive").expect("name"), Level::Owner)]);
+
+    // Another tenant is its own.
+    let mut other = installation_event("created");
+    other["installation"]["account"] = sender("zed", 4, "User");
+    other["sender"] = sender("zed", 4, "User");
+    assert_eq!(deliver(&other).await, Answer::Ignored);
+    assert_eq!(level("zed", "zed").await, Level::Owner);
+
+    // The signature comes first: a delivery that isn't signed makes nobody.
+    let unsigned = Signature::parse(format!("sha256={}", "0".repeat(64)).as_bytes()).expect("a signature");
+    let mut third = installation_event("created");
+    third["installation"]["account"] = sender("late", 6, "User");
+    third["sender"] = sender("late", 6, "User");
+    let third = third.to_string().into_bytes();
+    assert_eq!(receiver.deliver(&unsigned, Some(b"installation"), &third).await, Answer::Unsigned);
+    assert_eq!(level("late", "late").await, Level::Stranger);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installation_founds_the_first_owner_on_test_backend() {
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    installation_founds_the_first_owner(Arc::new(trust::MemStore::new(actions))).await;
+    #[cfg(feature = "postgres")]
+    {
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+            let conn = pool.get().await.expect("conn");
+            conn.execute("TRUNCATE mek_trust, mek_action RESTART IDENTITY", &[]).await.expect("truncate");
+            drop(conn);
+            let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+            installation_founds_the_first_owner(Arc::new(trust::PgStore::new(pool, clock))).await;
+        }
+    }
+}
+
 /// Waits until `n` sessions of this test database wait on a lock (a row's or an advisory one), polling
 /// `pg_stat_activity`: the way the overlap tests know their contenders are queued before letting go.
 #[cfg(feature = "postgres")]

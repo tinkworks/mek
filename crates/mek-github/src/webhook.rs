@@ -162,9 +162,58 @@ pub struct Receiver {
     pub(crate) app_id: u64,
     /// The worker forgets one that it could do nothing with.
     pub(crate) suites: Arc<Remembered>,
+    /// Where an installation's first owner is recorded. Without one, installations are ignored.
+    pub(crate) founding: Option<Arc<dyn mek_settings::trust::Store>>,
 }
 
 impl Receiver {
+    /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder").
+    #[must_use]
+    pub fn with_founding(mut self, store: Arc<dyn mek_settings::trust::Store>) -> Self {
+        self.founding = Some(store);
+        self
+    }
+
+    /// [`receive`](Self::receive), and an `installation` delivery too: recording its first owner waits on
+    /// the store, so this is async. A store that fails answers [`Answer::Busy`], and GitHub can deliver again.
+    pub async fn deliver(&self, signature: &Signature, event: Option<&[u8]>, body: &[u8]) -> Answer {
+        if event != Some(b"installation") {
+            return self.receive(signature, event, body);
+        }
+        if hmac::verify(&self.secret, body, &signature.0).is_err() {
+            return Answer::Unsigned;
+        }
+        self.receive_installation(body).await
+    }
+
+    async fn receive_installation(&self, body: &[u8]) -> Answer {
+        use crate::founding::{Founder, Recorded};
+        let Ok(event) = serde_json::from_slice::<crate::founding::InstallationEvent>(body) else { return Answer::Malformed };
+        let Some(store) = &self.founding else { return Answer::Ignored };
+        let (tenant, owner) = match event.founder(self.app_id) {
+            Founder::NotCreated => return Answer::Ignored,
+            Founder::Unknown(why) => {
+                tracing::info!(why, "an installation's installer can't be told: no owner is recorded");
+                return Answer::Ignored;
+            }
+            Founder::Owner { tenant, owner } => (tenant, owner),
+        };
+        if event.approved_for_another() {
+            tracing::info!("an installation was approved for a requester: its approver is the owner");
+        }
+        match crate::founding::record(store.as_ref(), &tenant, &owner).await {
+            Recorded::New => {
+                tracing::info!("an installation made its tenant's first owner");
+                Answer::Ignored
+            }
+            Recorded::Kept => Answer::Ignored,
+            Recorded::Failed => {
+                tracing::error!("the trust store failed while recording an installation's first owner");
+                Answer::Busy
+            }
+        }
+    }
+
     /// Checks the signature over the exact bytes, then reads them. `event` is the `X-GitHub-Event`
     /// header, which the signature doesn't cover: it can only make mek ignore a delivery.
     pub fn receive(&self, signature: &Signature, event: Option<&[u8]>, body: &[u8]) -> Answer {
@@ -303,6 +352,7 @@ mod tests {
             clock: Arc::new(mek_core::clock::Fake::default()),
             app_id: fake::APP_ID,
             suites: Arc::default(),
+            founding: None,
         }
     }
 
