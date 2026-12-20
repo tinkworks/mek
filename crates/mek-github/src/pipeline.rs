@@ -263,6 +263,38 @@ fn job_time(job: &Job) -> Option<String> {
     Some(format!("{}.{:02} s", ms / 1000, ms % 1000 / 10))
 }
 
+/// Where a machine job's time went this run, as its check's `Time:` line says, read back from its answer: for
+/// the runs page, which shows it for a job that passed as for one that failed. Only what the answer's `timing`
+/// and `phases` hold, the same numbers as that line without the provider's calls by kind. `None` for a job with
+/// no machine timing or an answer from elsewhere.
+pub fn job_time_line(job: &Job) -> Option<String> {
+    if job.source() != Source::Mek {
+        return None;
+    }
+    let value = &job.answer.as_ref()?.value;
+    let number = |from: &Value, key: &str| from.get(key)?.as_u64();
+    let timing = value.get("timing")?;
+    let timing = mek_machines::dispatch::Timing {
+        start_ms: number(timing, "start_ms")?,
+        start_steps: String::new(),
+        report_ms: number(timing, "report_ms")?,
+        settle_ms: number(timing, "settle_ms")?,
+    };
+    let phases = value.get("phases").filter(|p| p.is_object()).map(|p| {
+        let ms = |key| number(p, key).unwrap_or(0);
+        machine::Phases {
+            spec_ms: ms("spec_ms"),
+            fetch_ms: ms("fetch_ms"),
+            source_ms: ms("source_ms"),
+            ready_ms: ms("ready_ms"),
+            run_ms: ms("run_ms"),
+            publish_ms: ms("publish_ms"),
+            ..machine::Phases::default()
+        }
+    });
+    Some(time_line(&timing, phases.as_ref()))
+}
+
 /// A job's name in the verdict: its check's name without the verdict's.
 pub(crate) fn job_name(job: &Job) -> String {
     let name = check_name(job);
@@ -740,7 +772,7 @@ fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, 
         "exit": done.report.as_ref().and_then(|r| r.exit),
         "phases": {
             "spec_ms": phases.spec_ms, "fetch_ms": phases.fetch_ms, "source_ms": phases.source_ms, "ready_ms": phases.ready_ms,
-            "run_ms": phases.run_ms,
+            "run_ms": phases.run_ms, "publish_ms": phases.publish_ms,
         },
         "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms},
         "cents": done.cost.0,
