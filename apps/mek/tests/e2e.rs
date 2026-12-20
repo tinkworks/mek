@@ -3681,6 +3681,74 @@ fn mek_tool_rustdoc_lints_a_crate_again_when_a_file_its_macro_reads_changed() {
     assert_eq!(kept.len(), 1, "{kept:?}");
 }
 
+/// A symlink is its own text and what it leads to: a link changed to another directory is a change, a dangling link
+/// and a loop don't stop the crate, and a link to a directory outside the package leaves no record.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_when_a_symlink_of_its_package_changed() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-link");
+    let root = scratch.join("fixture");
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, text).expect("write");
+    };
+    let link = |to: &str, name: &str| {
+        let path = root.join(name);
+        drop(std::fs::remove_file(&path));
+        std::os::unix::fs::symlink(to, path).expect("symlink");
+    };
+    write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n");
+    write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"user\"\nversion = \"0.1.0\"\ndependencies = [\"macros\"]\n",
+    );
+    write(
+        "crates/macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        "crates/macros/src/lib.rs",
+        "//! Macros.\n\n/// An item, or an error when `data/words.txt` says so: a file rustdoc is never told about.\n#[proc_macro]\npub fn words(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \
+         let dir = std::env::var(\"CARGO_MANIFEST_DIR\").expect(\"cargo sets it\");\n    \
+         let text = std::fs::read_to_string(format!(\"{dir}/data/words.txt\")).expect(\"words\");\n    \
+         let code = if text.trim() == \"bad\" { \"compile_error!(\\\"bad words\\\");\" } else { \"/// Fine.\\npub fn f() {}\" };\n    \
+         code.parse().expect(\"tokens\")\n}\n",
+    );
+    write(
+        "crates/user/Cargo.toml",
+        "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+    );
+    write("crates/user/src/lib.rs", "//! Crate.\n\nmacros::words!();\n");
+    write("crates/user/data-v1/words.txt", "Words.");
+    write("crates/user/data-v2/words.txt", "bad");
+    link("data-v1", "crates/user/data");
+    link("nowhere", "crates/user/dangling");
+    link("loop", "crates/user/loop");
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let first = rustdoc_calls(&log, "user");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "user"), first, "a dangling link and a loop are a package that is not run again");
+
+    link("data-v2", "crates/user/data");
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert_eq!(out.status.code(), Some(1), "the link leads to other words: {}", text_of(&out));
+
+    link("data-v1", "crates/user/data");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let before = rustdoc_calls(&log, "user");
+    // A link to a directory outside the package: nothing lists its files, so no answer is kept.
+    write("outside/notes.txt", "x");
+    link("../../outside", "crates/user/outside");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let after_first = rustdoc_calls(&log, "user");
+    assert!(after_first > before);
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert!(rustdoc_calls(&log, "user") > after_first, "no record for a package with such a link");
+}
+
 /// With a repository to ask, a package's files are the ones git tracks or would not ignore: an untracked file counts
 /// and an ignored one doesn't.
 #[cfg(unix)]
@@ -3703,4 +3771,24 @@ fn mek_tool_rustdoc_counts_the_untracked_files_of_a_package_and_not_the_ignored_
     std::fs::write(root.join("crates/clean/untracked.txt"), "one").expect("untracked");
     assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
     assert_eq!(rustdoc_calls(&log, "clean"), 4, "a file git doesn't track yet");
+}
+
+/// A package in a directory an outer repository ignores gets an empty list from git: its files are walked instead.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_walks_a_package_that_the_repository_around_it_ignores() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-ignored-package");
+    let root = rustdoc_fixture(&scratch);
+    std::fs::write(root.join(".gitignore"), "target\ncrates/clean/\n").expect("ignore");
+    #[expect(clippy::disallowed_methods, reason = "makes the repository the fixture is in")]
+    let mut git = std::process::Command::new("git");
+    let init = in_fixture(git.arg("init").arg("--quiet"), &root).output().expect("git init");
+    assert!(init.status.success(), "{}", text_of(&init));
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "clean"), 2);
+    std::fs::write(root.join("crates/clean/data.txt"), "one").expect("data");
+    assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "clean"), 4, "a file of a package that git lists nothing of");
 }

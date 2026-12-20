@@ -400,11 +400,27 @@ struct Package {
 fn package_files(dir: &Path, out: Option<&Path>) -> Option<Package> {
     let dir = std::fs::canonicalize(dir).ok()?;
     let target = out.and_then(|out| out.ancestors().find(|a| a.join("CACHEDIR.TAG").is_file())).and_then(|t| std::fs::canonicalize(t).ok());
-    let listed = git_files(&dir).or_else(|| {
+    let walked = || {
         let mut found = Vec::new();
         walk(&dir, Path::new(""), &mut found).ok()?;
         Some(found)
-    })?;
+    };
+    // git's list is trusted when it names the package's own `Cargo.toml`: an empty one is a directory an outer
+    // repository ignores. A submodule is a directory in it, and its files are walked.
+    let listed = match git_files(&dir) {
+        Some(listed) if listed.iter().any(|f| f == Path::new("Cargo.toml")) => {
+            let mut all = Vec::new();
+            for relative in listed {
+                if std::fs::symlink_metadata(dir.join(&relative)).is_ok_and(|m| m.is_dir()) {
+                    walk(&dir, &relative, &mut all).ok()?;
+                } else {
+                    all.push(relative);
+                }
+            }
+            all
+        }
+        _ => walked()?,
+    };
     let mut nested: BTreeMap<PathBuf, bool> = BTreeMap::new();
     let mut files = std::collections::BTreeSet::new();
     for relative in listed {
@@ -420,25 +436,51 @@ fn package_files(dir: &Path, out: Option<&Path>) -> Option<Package> {
         }
     }
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buffer = vec![0u8; 64 << 10];
     for relative in &files {
         ctx.update(relative.to_string_lossy().as_bytes());
         ctx.update(b"\0");
-        match std::fs::File::open(dir.join(relative)) {
-            Ok(mut file) if file.metadata().is_ok_and(|m| m.is_file()) => loop {
-                match std::io::Read::read(&mut file, &mut buffer) {
-                    Ok(0) => break,
-                    Ok(n) => ctx.update(buffer.get(..n)?),
-                    Err(_) => return None,
-                }
-            },
-            // A submodule or a directory: what is in it is not this package's.
-            _ => ctx.update(b"-"),
-        }
+        digest_entry(&mut ctx, &dir, &dir.join(relative))?;
         ctx.update(b"\0");
     }
     let files = files.into_iter().map(|f| dir.join(f)).filter(|f| f.is_file()).collect();
     Some(Package { files, digest: hex(ctx.finish().as_ref()) })
+}
+
+/// Adds what a file of the package holds to `ctx`. A symlink counts as its own text and as what it leads to: a file's
+/// bytes; a directory inside the package is its files, which are listed on their own; a link that is dangling or loops
+/// is its text alone. `None` for what can't be told: a read that failed, or a link to a directory outside the package,
+/// whose files nothing lists.
+fn digest_entry(ctx: &mut ring::digest::Context, dir: &Path, path: &Path) -> Option<()> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        ctx.update(b"link:");
+        ctx.update(std::fs::read_link(path).ok()?.to_string_lossy().as_bytes());
+        ctx.update(b"\0");
+        return match std::fs::canonicalize(path) {
+            Ok(real) if real.is_dir() => real.starts_with(dir).then(|| ctx.update(b"dir")),
+            Ok(real) => digest_bytes(ctx, &real),
+            Err(_) => {
+                ctx.update(b"unresolved");
+                Some(())
+            }
+        };
+    }
+    if meta.is_file() {
+        return digest_bytes(ctx, path);
+    }
+    ctx.update(b"-");
+    Some(())
+}
+
+fn digest_bytes(ctx: &mut ring::digest::Context, path: &Path) -> Option<()> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buffer = vec![0u8; 64 << 10];
+    loop {
+        match std::io::Read::read(&mut file, &mut buffer).ok()? {
+            0 => return Some(()),
+            n => ctx.update(buffer.get(..n)?),
+        }
+    }
 }
 
 /// Paths below `dir`, relative to it, that git tracks or would not ignore; `None` outside a repository or without git.

@@ -57,8 +57,11 @@ Nobody reads the HTML. The check needs the lints.
   directory of its `Cargo.toml` (`CARGO_MANIFEST_DIR`), those git tracks and those it doesn't track and wouldn't ignore (`git
   ls-files --cached --others --exclude-standard`), the ones deleted from the tree not included; with no git repository to ask, every file but
   `.git` and the package's own `target/`, so more than git would count. Never the cargo target directory, nor the files of a nested package,
-  a directory below it with a `Cargo.toml` of its own, as cargo has it: those are that package's. A package whose files can't be listed is
-  linted every time and never recorded.
+  a directory below it with a `Cargo.toml` of its own, as cargo has it: those are that package's. A symlink counts as its own text and what it
+  leads to (a file's bytes; a directory inside the package is its files); a dangling or looping one, as its text. A link to a
+  directory outside the package leaves the files unlisted, so that package is linted every time and never recorded, as is one
+  whose files can't be listed. git's list is used when it names the package's `Cargo.toml` (an empty one is a directory an outer
+  repository ignores: the walk is used); a submodule's files are walked.
 - **Only a record answers for a crate, never cargo's freshness.** cargo calls a crate fresh when the mtimes in its
   directory and `RUSTDOCFLAGS` are those of the last `cargo doc` in that target directory. It doesn't look at which
   program `RUSTDOC` named, so after `docs()` it would start no rustdoc and the private items would go unread; and it
@@ -137,6 +140,8 @@ crate, 2.6 s. Command: `mek tool rustdoc --run '{"label":"mac","argv":["cargo","
 
 ## What it does not do
 
+- A file outside the package, a nested package's file or an ignored file that a proc macro reads without declaring it still
+  keeps the old pass: only the package's own files (above) are looked at.
 - It lints a crate again for a change to any of its package's files, so a change to a README or to test data that the docs never
   read runs rustdoc for that crate too: that is the price of not trusting dep-info alone.
 - It checks no doc test and no HTML: nothing is rendered, and doc tests are `cargo test --doc`, which no function of
