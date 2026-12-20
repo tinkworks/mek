@@ -70,6 +70,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         machines: None,
         places: std::collections::BTreeMap::new(),
         fetch_cache: None,
+        presence: None,
         grotz: None,
         trust: None,
         packages: None,
@@ -130,6 +131,8 @@ pub struct Worker<S> {
     places: std::collections::BTreeMap<&'static str, Arc<dyn crate::Machines>>,
     /// The bucket a fetch phase's cache is kept in (`bazel()`), when one is configured.
     fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
+    /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
+    presence: Option<Arc<dyn crate::archive::Presence>>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
@@ -992,6 +995,18 @@ impl<S: Sleeper> Worker<S> {
         }
     }
 
+    /// Makes a source token for `job`'s repository whenever it is called: a share's, as its machine is dispatched.
+    fn mint_for(&self, job: &Job) -> crate::archive::Mint {
+        let (github, installation, repository) = (self.github.clone(), job.installation, job.repository.clone());
+        Arc::new(move || {
+            let (github, repository) = (github.clone(), repository.clone());
+            Box::pin(async move {
+                let api = github.installation(installation, &repository).await.map_err(|e| e.to_string())?;
+                Ok(api.token())
+            })
+        })
+    }
+
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
     /// recorded when it first ended, or can't be measured.
@@ -1095,6 +1110,8 @@ impl<S: Sleeper> Worker<S> {
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
             grotz: self.grotz.clone(),
+            presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
+            mint: self.mint_for(job),
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
@@ -2131,6 +2148,151 @@ mod tests {
         assert_eq!(named.last().map(String::as_str), Some("mek success"), "{named:?}");
         let all = app.summary("mek");
         assert_eq!(all.matches("built once for every share").count(), 1, "the build's time and cost are on one share: {all}");
+    }
+
+    /// A store with an answer for every question about an archive, counting them.
+    struct Holds(bool, std::sync::Mutex<u32>);
+
+    impl crate::archive::Presence for Holds {
+        fn present(&self, _url: String) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
+            let mut asked = mek_core::clock::lock(&self.1);
+            *asked = asked.saturating_add(1);
+            Box::pin(std::future::ready(Ok(self.0)))
+        }
+    }
+
+    /// A provider two dispatchers (two starts of mek) share.
+    #[derive(Clone)]
+    struct Shared(Arc<mek_machines::FakeProvider>);
+
+    impl mek_machines::Provider for Shared {
+        fn start(
+            &self,
+            job: &mek_machines::Job,
+        ) -> impl Future<Output = Result<mek_machines::MachineId, mek_machines::ProviderError>> + Send {
+            self.0.start(job)
+        }
+        fn stop(&self, id: &mek_machines::MachineId) -> impl Future<Output = Result<(), mek_machines::ProviderError>> + Send {
+            self.0.stop(id)
+        }
+        fn status(
+            &self,
+            id: &mek_machines::MachineId,
+        ) -> impl Future<Output = Result<mek_machines::Status, mek_machines::ProviderError>> + Send {
+            self.0.status(id)
+        }
+    }
+
+    /// Machines over a real [`mek_machines::dispatch::Dispatcher`], bookings and provider for the archive's build, and
+    /// scripted ones for the shares, which a restart test has no use to run for real.
+    struct Real {
+        dispatcher: Arc<mek_machines::dispatch::Dispatcher<Shared>>,
+        shares: Arc<Scripted>,
+    }
+
+    impl crate::Machines for Real {
+        fn run(
+            &self,
+            tenant: String,
+            pool: Option<mek_machines::provider::Pool>,
+            job: String,
+            size: mek_machines::Size,
+            spec: mek_machines::job::Spec,
+        ) -> crate::Running {
+            if spec.handoff.as_ref().is_some_and(|h| h.put.is_some()) {
+                return crate::Machines::run(&self.dispatcher, tenant, pool, job, size, spec);
+            }
+            crate::Machines::run(&*self.shares, tenant, pool, job, size, spec)
+        }
+
+        fn settle_earlier(
+            &self,
+            tenant: String,
+            spec: &mek_machines::job::Spec,
+        ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+            crate::Machines::settle_earlier(&self.dispatcher, tenant, spec)
+        }
+    }
+
+    /// #478: a mek that stops while the build runs, and starts again after the archive was put, asks the store and
+    /// starts the shares only. The earlier build's booking, which nothing else would close, is settled at what its
+    /// machine cost, and the machine is stopped. Both starts run over the same real bookings and provider.
+    #[tokio::test]
+    async fn a_restart_after_the_archive_was_put_starts_the_shares_only_and_settles_the_earlier_build() {
+        use mek_machines::job::Ending;
+        use mek_machines::{Bookings as _, Cents, MemBookings};
+        let clock = Arc::new(mek_core::clock::Fake::at_unix(1_766_000_000));
+        let bookings = Arc::new(MemBookings::new());
+        let budget = mek_machines::ledger::Budget { limit: Cents(1000), server: Cents::ZERO, warns: false };
+        bookings.set_budget("octo", budget).await.expect("budget");
+        let provider = Arc::new(mek_machines::FakeProvider::new(clock.clone()));
+        let dispatcher = || {
+            let ids: Arc<dyn mek_core::idgen::IdGen> = Arc::new(mek_core::idgen::Sequence::new("job"));
+            let board = Arc::new(mek_machines::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+            Arc::new(mek_machines::dispatch::Dispatcher::new(
+                Shared(provider.clone()),
+                bookings.clone(),
+                board,
+                clock.clone(),
+                ids,
+                "https://mek.example",
+            ))
+        };
+        let real = |shares: Arc<Scripted>| Arc::new(Real { dispatcher: dispatcher(), shares });
+
+        // The first mek: no archive yet, so it builds, and stops while the build's machine runs.
+        let (mut first, shares) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
+        first.worker.presence = Some(Arc::new(Holds(false, std::sync::Mutex::default())));
+        first.worker.machines = Some(real(shares.clone()));
+        first.deliver("opened");
+        {
+            let work = first.work();
+            let machine_runs = async {
+                while provider.running().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! { () = work => panic!("the build ended"), () = machine_runs => {} }
+        }
+        assert!(mek_core::clock::lock(&shares.specs).is_empty(), "no share ran before the build");
+        let open = bookings.open("octo").await.expect("open");
+        assert_eq!(open.len(), 1, "the build's booking is open");
+        drop(first);
+
+        // The archive's PUT lands while mek is down, and the build's machine runs on for 20 minutes.
+        clock.advance(std::time::Duration::from_mins(20));
+        let (mut second, shares) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
+        let store = Arc::new(Holds(true, std::sync::Mutex::default()));
+        second.worker.presence = Some(store.clone());
+        second.worker.machines = Some(real(shares.clone()));
+        second.deliver("opened");
+        second.work().await;
+        let specs = mek_core::clock::lock(&shares.specs).clone();
+        assert_eq!(specs.len(), 2, "the two shares: {:?}", specs.iter().map(|s| s.argv.join(" ")).collect::<Vec<_>>());
+        assert!(specs.iter().all(|s| !is_build(s) && s.handoff.as_ref().is_some_and(|h| h.get.is_some())), "no build");
+        assert_eq!(*mek_core::clock::lock(&store.1), 1, "the store is asked once for the run's archive");
+        assert_eq!(second.named().last().map(String::as_str), Some("mek success"), "{:?}", second.named());
+        // The settle runs in a task of its own, not waited for by the shares.
+        while !bookings.open("octo").await.expect("open").is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(provider.running().is_empty(), "the earlier build's machine is stopped");
+        let id = open.into_iter().next().expect("one");
+        let booked = bookings.get(&id).await.expect("store").expect("booked");
+        assert!(booked.closed, "settled");
+        let paid = booked.cost.expect("paid").0;
+        assert!(paid > 0 && paid < booked.most.0, "20 minutes of the machine ({paid} ¢), not its maximum ({} ¢)", booked.most.0);
+    }
+
+    /// #478: with no archive in the store the build runs, as before.
+    #[tokio::test]
+    async fn without_the_archive_in_the_store_the_build_runs() {
+        use mek_machines::job::Ending;
+        let (mut app, machines) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
+        app.worker.presence = Some(Arc::new(Holds(false, std::sync::Mutex::default())));
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(mek_core::clock::lock(&machines.specs).len(), 3);
     }
 
     /// A build that fails is one failure: the share that started it shows the build's own result, and the other says it

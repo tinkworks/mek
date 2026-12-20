@@ -293,6 +293,12 @@ pub fn handoff_object(repository: &str, commit: &str, key: &str) -> String {
     format!("handoff/{repository}/{commit}/{key}")
 }
 
+/// A URL that lets its holder ask whether the handoff `key`'s object is there (`HEAD`), and nothing else: for the first
+/// share of a run, before it builds what an earlier start of the same run may have put already.
+pub fn handoff_head(bucket: &Bucket, repository: &str, commit: &str, key: &str, now: Duration, life: Duration) -> String {
+    bucket.presign("HEAD", &handoff_object(repository, commit, key), now, life)
+}
+
 /// The two ends of one handoff of `path` (relative to the job's home): what the job that builds it puts, and what
 /// the jobs that use it get. URLs live for `life` from `now` (since the Unix epoch).
 pub fn handoff(

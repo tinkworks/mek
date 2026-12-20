@@ -5,6 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use mek_machines::dispatch::{Dispatcher, Done, Request};
 use mek_machines::job::Spec;
 use mek_machines::provider::{Pool, Provider};
@@ -17,6 +18,13 @@ pub type Running = Pin<Box<dyn Future<Output = Result<Done, String>> + Send + 's
 /// the machine may be a warm slot that keeps its build between jobs (`MEK_MACHINE_SLOTS`).
 pub trait Machines: Send + Sync + 'static {
     fn run(&self, tenant: String, pool: Option<Pool>, job: String, size: Size, spec: Spec) -> Running;
+
+    /// Settles what an earlier start of mek left of the job `spec` (its booking and machine) when its answer is no
+    /// longer wanted, and starts nothing ([`Dispatcher::settle_earlier`]). The error says why, with no secret in it.
+    /// A provider with no bookings has nothing to settle.
+    fn settle_earlier(&self, _tenant: String, _spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// The tenant's own runners (`on: "mac"`): nothing is booked, as a runner costs mek nothing.
@@ -38,6 +46,11 @@ impl<P: Provider + 'static> Machines for Arc<Dispatcher<P>> {
             let key = Some(dispatch_key(&spec));
             Dispatcher::run(&dispatcher, Request { key, tenant, job, size, spec, pool }).await.map_err(|e| e.to_string())
         })
+    }
+
+    fn settle_earlier(&self, tenant: String, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
+        let (dispatcher, key) = (self.clone(), dispatch_key(spec));
+        Box::pin(async move { Dispatcher::settle_earlier(&dispatcher, &tenant, &key).await.map(drop).map_err(|e| e.to_string()) })
     }
 }
 

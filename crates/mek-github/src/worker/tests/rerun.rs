@@ -830,3 +830,84 @@ async fn a_passed_job_named_beside_all_runs() {
     assert_eq!(machines.ran(), ["docs", "test"]);
     assert!(app.verdict().ends_with(" round 2"), "{}", app.verdict());
 }
+
+/// Machines for a partitioned `test()`: they note each spec (its round and its archive's object), end the share of
+/// `count:1/2` in round 1 as failed, and everything else as passed.
+#[derive(Default)]
+struct Archived {
+    specs: Mutex<Vec<Spec>>,
+}
+
+impl crate::Machines for Archived {
+    fn run(
+        &self,
+        _tenant: String,
+        _pool: Option<mek_machines::provider::Pool>,
+        _job: String,
+        _size: mek_machines::Size,
+        spec: Spec,
+    ) -> crate::Running {
+        let failing = spec.round <= 1 && spec.argv.last().is_some_and(|a| a == "count:1/2");
+        lock(&self.specs).push(spec);
+        let ending = if failing { Ending::Failed } else { Ending::Passed };
+        Box::pin(async move {
+            Ok(mek_machines::dispatch::Done {
+                id: "job00001".to_owned(),
+                machine: mek_machines::MachineId("m1".to_owned()),
+                report: Some(Report { ending, exit: Some(1), summary: "it ran".to_owned(), phases: Phases::default() }),
+                log: Vec::new(),
+                dropped: 0,
+                cost: mek_machines::Cents(3),
+                timing: mek_machines::dispatch::Timing::default(),
+                over: None,
+            })
+        })
+    }
+}
+
+/// The store holds what its builds put: a share's `HEAD` finds an object only once some build put it.
+struct Put(Arc<Archived>);
+
+impl crate::archive::Presence for Put {
+    fn present(&self, url: String) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
+        let object = |u: &str| u.split('?').next().unwrap_or_default().to_owned();
+        let found =
+            lock(&self.0.specs).iter().filter_map(|s| s.handoff.as_ref()?.put.as_deref().map(object)).any(|put| put == object(&url));
+        Box::pin(std::future::ready(Ok(found)))
+    }
+}
+
+/// #477/#478 with a re-run: round 2 never takes round 1's archive from the store: it builds its own, its shares read
+/// that one, and a restart inside round 2 (the store holds its archive, as the first look is made again) builds nothing.
+#[tokio::test]
+async fn a_rerun_builds_its_own_archive_and_its_shares_read_it() {
+    let program = r#"await Promise.all([test({ partition: "1/2", archive: true }), test({ partition: "2/2", archive: true })]);"#;
+    let (mut app, _) = super::archiving_app(program, true, |_| None);
+    let machines = Arc::new(Archived::default());
+    app.worker.machines = Some(machines.clone());
+    app.worker.presence = Some(Arc::new(Put(machines.clone())));
+    app.deliver("opened");
+    app.work().await;
+    let builds = |round: i32| -> Vec<String> {
+        lock(&machines.specs)
+            .iter()
+            .filter(|s| s.round.max(1) == round)
+            .filter_map(|s| s.handoff.as_ref()?.put.as_deref().map(|u| u.split('?').next().unwrap_or_default().to_owned()))
+            .collect()
+    };
+    let gets = |round: i32| -> Vec<String> {
+        lock(&machines.specs)
+            .iter()
+            .filter(|s| s.round.max(1) == round)
+            .filter_map(|s| s.handoff.as_ref()?.get.as_deref().map(|u| u.split('?').next().unwrap_or_default().to_owned()))
+            .collect()
+    };
+    assert_eq!(builds(1).len(), 1, "round 1 built once");
+    app.press("mek").await;
+    let (first, second) = (builds(1), builds(2));
+    assert_eq!(second.len(), 1, "round 2 built its own archive though round 1's was in the store");
+    assert_ne!(first, second, "another object");
+    assert!(gets(2).iter().all(|g| *g == second[0]), "round 2's shares read round 2's archive: {:?}", gets(2));
+    assert!(!gets(2).is_empty(), "a share ran in round 2");
+    assert!(gets(1).iter().all(|g| *g == first[0]));
+}
