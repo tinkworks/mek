@@ -167,7 +167,8 @@ struct Subject<'a> {
     scope: Scope,
     /// What the program gets as `change`.
     change: serde_json::Value,
-    /// Whether the change comes from the repository itself, not a fork: only then does `actions()` start a workflow.
+    /// Whether the change comes from the repository itself, not a fork: only then does a job get a machine or
+    /// `actions()` start a workflow.
     own: bool,
     /// The layer below in a stack, whose machine answers its jobs may take (`mek_runs::Below`).
     below: Option<mek_runs::Below>,
@@ -913,6 +914,7 @@ impl<S: Sleeper> Worker<S> {
         };
         let context = pipeline::Context {
             trust_local,
+            own: subject.own,
             below: subject.below.clone(),
             workflows: Some(&workflows),
             github,
@@ -2089,6 +2091,72 @@ mod tests {
                 assert!(spec.argv.starts_with(&["cargo".to_owned(), "nextest".to_owned(), "run".to_owned()]));
             }
         }
+    }
+
+    /// No machine runs a fork's code, mek's or the tenant's own runner: every machine function has no answer, so the
+    /// verdict is red. The same program gets its machines for the repository's own pull request.
+    #[tokio::test]
+    async fn a_fork_starts_no_machine() {
+        let program = "await test(); await lint(); await test({ on: \"mac\" }); await bazel({ targets: [\"//a\"] });";
+        for fork in [true, false] {
+            let mut app = pipeline_app(program, &lockfile("three"));
+            app.github.file_at(&sha(3), crate::pipeline::FILE, program);
+            app.github.file_at(&sha(9), ".bazelversion", "9.3.3\n");
+            app.github.file_at(&sha(9), "MODULE.bazel", "module(name = \"x\")\n");
+            let (fly, mac) = (Arc::new(Counted::default()), Arc::new(Counted::default()));
+            app.worker.machines = Some(fly.clone());
+            app.worker = app.worker.with_machines_on("mac", mac.clone());
+            if fork {
+                app.github.fork(5);
+            }
+            app.deliver("opened");
+            app.work().await;
+            let started = (mek_core::clock::lock(&fly.0).len(), mek_core::clock::lock(&mac.0).len());
+            // Two attempts each: `Counted` gives no answer.
+            assert_eq!(started, if fork { (0, 0) } else { (6, 2) }, "fork: {fork}");
+            assert_eq!(app.summary("mek / test").contains("a fork's code gets no machine"), fork, "{}", app.summary("mek / test"));
+            assert!(app.named().contains(&"mek failure".to_owned()), "{:?}", app.named());
+        }
+    }
+
+    /// A partitioned `test()` that builds once goes through the same refusal: a fork's, and a merge group's, get neither
+    /// the build's machine nor a share's, though the archive is only a way of running its tests.
+    #[tokio::test]
+    async fn a_fork_or_a_merge_group_gets_no_archive_build_and_no_share() {
+        let (mut app, machines) = archiving_app(TWO_SHARES, true, |_| Some(mek_machines::job::Ending::Passed));
+        app.github.file_at(&sha(3), crate::pipeline::FILE, TWO_SHARES);
+        app.github.fork(5);
+        app.deliver("opened");
+        app.work().await;
+        assert!(mek_core::clock::lock(&machines.specs).is_empty(), "a fork's pull request");
+        assert!(app.named().contains(&"mek failure".to_owned()), "{:?}", app.named());
+        let mut app = group_app(&lockfile("three"));
+        app.github.file_at(&sha(3), crate::pipeline::FILE, TWO_SHARES);
+        let machines = Arc::new(Scripted { ending: |_| Some(mek_machines::job::Ending::Passed), specs: std::sync::Mutex::default() });
+        app.worker.machines = Some(machines.clone());
+        app.worker.fetch_cache = Some(Arc::new(
+            mek_machines::store::Bucket::from_env(|n| {
+                Some(if n == "MEK_CACHE_ENDPOINT" { "https://a.r2.cloudflarestorage.com" } else { "x" }.to_owned())
+            })
+            .expect("a bucket"),
+        ));
+        app.deliver_group(&sha(0x30), &sha(3), "refs/heads/trunk");
+        app.work().await;
+        assert!(mek_core::clock::lock(&machines.specs).is_empty(), "a merge group");
+        assert!(app.named().iter().any(|n| n.starts_with("mek failure")), "{:?}", app.named());
+    }
+
+    /// A merge group can hold a fork's pull request, and mek doesn't ask whose commits it has: no machine.
+    #[tokio::test]
+    async fn a_merge_group_starts_no_machine() {
+        let mut app = group_app(&lockfile("three"));
+        app.github.file_at(&sha(3), crate::pipeline::FILE, "await test();");
+        let machines = Arc::new(Counted::default());
+        app.worker.machines = Some(machines.clone());
+        app.deliver_group(&sha(0x30), &sha(3), "refs/heads/trunk");
+        app.work().await;
+        assert_eq!(mek_core::clock::lock(&machines.0).len(), 0);
+        assert!(app.summary("mek / test").contains("a fork's code gets no machine"), "{}", app.summary("mek / test"));
     }
 
     /// A [`crate::trust::Trust`] with one answer for every repository.

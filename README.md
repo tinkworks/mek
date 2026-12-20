@@ -176,6 +176,7 @@ scripts/prepush.sh  # before pushing: CI's commands for what you changed, fastes
 
 More: [docs/development.md](docs/development.md). CI and what it leaves out:
 [docs/ci.md](docs/ci.md). The second build, with Bazel: [docs/bazel.md](docs/bazel.md).
+A Cranelift backend, measured on simee: [docs/brrrlift.md](docs/brrrlift.md).
 
 ## License
 

@@ -75,10 +75,16 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   come: a second over the 90th percentile of the repository's last 100 acquisitions (a free slot counts as zero;
   `Slots::patience`, the owner's rule of 2026-12-19), and never past 90 s (`commands::WARM_PATIENCE`, before any is
   seen): on simee a warm slot's clippy answers in 1.4 s and a clean machine's in about 2 minutes. So a clean machine
-  starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, it gets a clean machine. A `bazel` job,
-  which a clean machine's disk can't hold, waits for as long as it takes (`commands::needs_room`); a repository with
-  no slots gives every job a clean machine at once. A start that got no answer may be running the job, so it gets
-  no second machine.
+  starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, or its
+  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it gets a spare or a clean machine.
+  A `bazel` job or a box, which a clean machine's disk can't hold (`commands::needs_room`, `Wait::Always`), never does:
+  it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 60 s, an
+  update or a start Fly refuses) it takes one again, this slot or another, after 5 s. All its tries together wait at
+  most 5 minutes (`fly::SLOT_LIMIT`, a choice: simee's own check waits 900 s). Past it the job has no machine and its
+  check says "no slot came in 5 minutes: mek's own limit", not a failure of the repository. A repository with no slots
+  gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
+  machine and no second try, whatever its `Wait`. The log's `the slot's machine was still running` line has the
+  machine's state and how long it waited.
 - **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
   (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
   kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state
@@ -97,7 +103,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` (root file system and volume,
   used and free), and a fetch phase that fails with either under 1 GiB free says the disk filled.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
-  repository. A fork never gets a machine.
+  repository. A fork never gets a machine: a machine function in its pull request has no answer, so `mek` is red. Nor
+  does a merge group, as it can hold a fork's pull request and mek doesn't ask whose commits it has.
 - **Paid for:** each job its own run, from its `start` event to the `exit` after it. The volumes every month, run
   or not: Fly's $0.15 per GB, booked in the owner's budget when mek starts (`auto-mobile-oss/simee=2:100` is
   $30 of a month).
@@ -187,8 +194,9 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    report says "mek handoff failed" and the call runs as it would without `archive`: its own machine builds and runs (on a
    warm slot, as before). The build's cost is then spent for nothing, and it is on the first share's check.
 7. **A run that ends** (a newer push replaced it) while the build is on its machine starts no share. The build ends as it was.
-8. **Without a store**, with `on: "mac"`, with no `partition`, or without `archive: true`: every machine builds and runs as before.
-9. **Cost and time:** when the share that started the build ran on its own machine, the build's time line and cents are on its
+8. **A fork's change and a merge group get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("a fork's code gets no machine").
+9. **Without a store**, with `on: "mac"`, with no `partition`, or without `archive: true`: every machine builds and runs as before.
+10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line and cents are on its
    check ("built once for every share") and its cost is the sum of both. When that machine failed to start or the run ended
    first, the build's cost is in mek's booking ledger only and in no check. The ledger is exact either way.
 
