@@ -81,6 +81,11 @@ pub struct Cache {
     pub part_bytes: u64,
     /// The directories it holds, relative to the job's home.
     pub paths: Vec<String>,
+    /// The job writes a level that pull requests read (main's own run): it trusts nothing a warm slot kept, as another
+    /// job may have left anything there. Its home cache and its downloads are dropped first, then the levels are
+    /// restored or fetched anew, and the cache is saved when no level had it (docs/design.md, "Main's own run").
+    #[serde(default)]
+    pub clean: bool,
 }
 
 fn part_bytes() -> u64 {
@@ -89,7 +94,7 @@ fn part_bytes() -> u64 {
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { key: String::new(), levels: Vec::new(), put: None, part_bytes: PART_BYTES, paths: Vec::new() }
+        Cache { key: String::new(), levels: Vec::new(), put: None, part_bytes: PART_BYTES, paths: Vec::new(), clean: false }
     }
 }
 
@@ -101,6 +106,7 @@ impl std::fmt::Debug for Cache {
             .field("put", &self.put.is_some())
             .field("part_bytes", &self.part_bytes)
             .field("paths", &self.paths)
+            .field("clean", &self.clean)
             .finish()
     }
 }
@@ -277,6 +283,7 @@ pub fn cache(bucket: &Bucket, repository: &str, level: Level, key: &str, paths: 
         put: Some(signed(bucket, "PUT", &object(repository, level, key), now, life)),
         part_bytes: PART_BYTES,
         paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+        clean: false,
     }
 }
 

@@ -148,6 +148,31 @@ impl<S: Sleeper> Worker<S> {
         self.reruns.asked(&job.repository.to_string(), pull.number, head).is_some_and(|asked| asked.round.is_none())
     }
 
+    /// Opens the run of `about`, in the round of a pull request's files that someone asked for again, if any: `about`'s
+    /// round is then that one. Only a pull request's files have rounds; a push to main is always its own.
+    pub(super) async fn open_round(
+        &self,
+        boot: mek_runs::Boot,
+        repository: &str,
+        subject: &super::Subject<'_>,
+        about: &mut NewRun,
+    ) -> Result<(mek_runs::Opened, Option<Again>), Error> {
+        let mut opened = self.runs.open(boot, about).await.map_err(Error::Runs)?;
+        let mut again = None;
+        if let Scope::Pull(number) = subject.scope {
+            if matches!(opened, mek_runs::Opened::New(_)) {
+                // New files: an ordinary run, also when someone asked for it again.
+                self.reruns.answers(repository, number, 1);
+            } else {
+                (about.round, again) = self.round(repository, number, subject.head, about).await?;
+                if about.round > 1 {
+                    opened = self.runs.open(boot, about).await.map_err(Error::Runs)?;
+                }
+            }
+        }
+        Ok((opened, again))
+    }
+
     /// The round of `about`'s files to run, when there is a first one already, and what it keeps of the one before:
     /// the newest, or with a question that has no answer yet and the newest at its end, the next.
     pub(super) async fn round(&self, repository: &str, number: u64, head: &Sha, about: &NewRun) -> Result<(i32, Option<Again>), Error> {
