@@ -90,20 +90,20 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         };
         (Mek::new(&server, &seat.job, &seat.token)?, seat.spec)
     };
+    let mut spec = spec;
+    let writes_main = writes_main(&spec);
+    if writes_main {
+        // Nothing of the machine's shared `/tmp`: a job of a pull request may have left anything there.
+        spec.env.entry("TMPDIR".to_owned()).or_insert_with(|| "~/.tmp".to_owned());
+    }
     let mut phases = Phases { spec_ms: ms(began.elapsed()), ..Phases::default() };
 
     let host = Host::here();
     host.refusal().map_or(Ok(()), |why| Err(anyhow::anyhow!("mek job: {why}")))?;
     let (src, home) = (a.dir.join("src"), a.dir.join("home"));
-    if a.clean {
-        for d in [&src, &home] {
-            match std::fs::remove_dir_all(d) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(anyhow::Error::new(e).context(format!("emptying {}", d.display())));
-                }
-                _ => {}
-            }
-        }
+    // A job that writes main's level starts in directories made for it, whatever a runner or a slot left in them.
+    if a.clean || writes_main {
+        empty(&[&src, &home])?;
     }
     let fetching = Instant::now();
     let sourced = with_overlay(source(&spec, &src, &host).await, &spec, &mek, &host, &mut phases).await;
@@ -139,7 +139,6 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
 
     // Bazel's remote cache, through a socket in the job's home (#59): it lives as long as the command. One
     // that doesn't answer is left out, flags and all, so the job builds without it rather than not at all.
-    let mut spec = spec;
     if let Some(remote) = spec.fetch.remote_cache.clone()
         && let Err(why) = proxy::answers(&remote).await
     {
@@ -176,11 +175,13 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
 }
 
 /// [`execute_kept`] in the target directory this build gets where one is kept ([`incremental::where_kept`]), readied first.
+/// A job that writes main's level has no slot ([`slot_for`]): it neither reads nor drops what a slot's builds left, and its
+/// own output stays below its source, which was made for it.
 async fn execute_in_target(spec: &mut Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<Ran> {
-    let cranelift = cranelift_target(spec, job_cache().as_deref(), dir, home, host, mek)
-        .await
-        .context("dropping the Cranelift output of other backends")?;
-    let target = incremental::where_kept(spec, job_cache().as_deref(), cranelift.as_deref());
+    let slot = slot_for(spec);
+    let cranelift =
+        cranelift_target(spec, slot.as_deref(), dir, home, host, mek).await.context("dropping the Cranelift output of other backends")?;
+    let target = incremental::where_kept(spec, slot.as_deref(), cranelift.as_deref());
     // Before the command and not after the report, which is when mek stops a slot's machine.
     if let Some(target) = &target {
         prune(target, host);
@@ -204,17 +205,17 @@ const ASK_BACKEND: Duration = Duration::from_secs(60);
 /// run: what answers may be what an earlier job left on the slot.
 async fn cranelift_target(
     spec: &Spec,
-    cache: Option<&Path>,
+    slot: Option<&Path>,
     dir: &Path,
     home: &Path,
     host: &Host,
     mek: &Mek,
 ) -> anyhow::Result<Option<PathBuf>> {
     const SUMS: &str = ".mek-backend";
-    let Some(cache) = cache else { return Ok(None) };
+    let Some(cache) = slot else { return Ok(None) };
     let Some(ask) = incremental::ask_backend(spec, &format!("~/{SUMS}")) else { return Ok(None) };
     let shown = ["brrrlift".to_owned(), "path".to_owned()];
-    let ran = run_logged(&host.jailed(&ask).0, &shown, dir, &spec.env, home, "", ASK_BACKEND, mek, Flush::Later).await;
+    let ran = run_logged(&host.jailed(&ask).0, &shown, dir, &spec.env, home, "", ASK_BACKEND, mek, Flush::Later, Some(cache)).await;
     // A process the command left could still write there.
     host.end_job_processes();
     let sums = home.join(SUMS);
@@ -228,6 +229,19 @@ async fn cranelift_target(
     }
     let target = incremental::ready_cranelift(&cache.join("target"), name.as_deref())?;
     Ok(Some(target))
+}
+
+/// Removes each directory; one that isn't there is fine.
+fn empty(dirs: &[&Path]) -> anyhow::Result<()> {
+    for d in dirs {
+        match std::fs::remove_dir_all(d) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(anyhow::Error::new(e).context(format!("emptying {}", d.display())));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Holds the incremental state in `target` under its limit; a failure is only logged.
@@ -461,7 +475,7 @@ impl Mek {
 async fn source(spec: &Spec, dir: &Path, host: &Host) -> anyhow::Result<PathBuf> {
     let Source::Tarball { url, token, commit } = &spec.source;
     let repo = checkout::github_repo(url);
-    if let (Some(cache), Some((owner, name))) = (job_cache().filter(|_| host.switches_user()), repo) {
+    if let (Some(cache), Some((owner, name))) = (slot_for(spec).filter(|_| host.switches_user()), repo) {
         let moved = {
             let (cache, owner, name, token, commit) = (cache.clone(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
             tokio::task::spawn_blocking(move || checkout::checkout(&cache, &owner, &name, &token, &commit)).await?
@@ -614,10 +628,16 @@ struct Tools<'a> {
 /// runs after, without it, so nothing it does reaches the cache.
 async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases) -> anyhow::Result<()> {
     let fetch = &spec.fetch;
+    if writes_main(spec) {
+        remove_any(t.scratch)?;
+    }
     if !fetch.is_empty() {
         make_private(t.scratch)?;
     }
     let restoring = Instant::now();
+    if let Some(cache) = fetch.cache.as_ref().filter(|c| c.clean) {
+        drop_kept(cache, fetch, t).await?;
+    }
     let kept = fetch.cache.as_ref().map(|cache| kept(cache, t.home));
     let restored = match (&fetch.cache, kept) {
         (Some(cache), Some(Kept::Nothing)) => fetching::restore(cache, t).await?,
@@ -674,6 +694,66 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         phases.save_ms = ms(saving.elapsed());
     }
     Ok(())
+}
+
+/// Before a job that writes a level pull requests read ([`Cache::clean`](mek_machines::fetch::Cache)): the job gets
+/// nothing a pull request's job could have written. A machine's disk is reset to the image at each start, so what
+/// outlives a job is the slot's volume, and that is writable by the `job` user. What this job reads before it saves,
+/// and who can write it:
+///
+/// - The source (`/cache/src`'s kept checkout, `HOME`, the checkout's `.git`): the volume's. Not used: [`slot_for`]
+///   is `None`, the source is unpacked into an empty `src` ([`run`]) and `home` is made for the job.
+/// - `PATH` (`cargo/bin` on the volume first), `CARGO_HOME` and its `config.toml`, `RUSTUP_HOME`, `CARGO_TARGET_DIR`:
+///   the volume's. Not used: [`environment`] gets no slot and gives the image's `PATH`, a `CARGO_HOME` in the job's
+///   home and the image's `RUSTUP_HOME`.
+/// - `~/.cache` (the repository cache, Bazel's output base and install, the record of keys): the volume's, and the only
+///   thing of it the job takes, for its room. Emptied here, and a failure to empty it fails the job.
+/// - The cache's directories, the downloads and their markers (a marker says "this file is the pinned one"): in the
+///   home, which is new; dropped here all the same.
+/// - Dotfiles (`~/.bazelrc`, `~/.gitconfig`, `~/.config`) and `~/bin`: in the new home. `/etc` and the image's tools:
+///   root's. The workspace's own `.bazelrc` and the like come with the source at the commit.
+/// - Temp files: `TMPDIR` is `~/.tmp`, in the new home; `/tmp` is the machine's own, reset at each start.
+/// - Processes an earlier job left: ended here (`pkill -u job`) before anything is dropped.
+/// - The fetch phase's own scratch (signed URLs, the packed parts): this program's, emptied here.
+/// - The record that the slot holds the key: in `~/.cache`, so gone, and the job is a restore or a fetch.
+async fn drop_kept(cache: &mek_machines::fetch::Cache, fetch: &mek_machines::fetch::Fetch, t: &Tools<'_>) -> anyhow::Result<()> {
+    t.host.end_job_processes();
+    // Through the link, which on a slot is the volume's directory: its children go, not the link or the directory.
+    let link = t.home.join(".cache");
+    match std::fs::read_dir(&link) {
+        Ok(entries) => {
+            for entry in entries {
+                remove_any(&entry.with_context(|| format!("reading {}", link.display()))?.path())?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("emptying {}", link.display()))),
+    }
+    for p in cache.paths.iter().filter(|p| mek_machines::fetch::inside(p)) {
+        remove_any(&t.home.join(p))?;
+    }
+    for d in fetch.downloads.iter().filter(|d| mek_machines::fetch::inside(&d.to)) {
+        remove_any(&t.home.join(&d.to))?;
+        remove_any(&t.home.join(format!("{}.mek-sha256", d.to)))?;
+    }
+    let tmp = t.home.join(".tmp");
+    std::fs::create_dir_all(&tmp).with_context(|| format!("making {}", tmp.display()))?;
+    t.host.give(&tmp)?;
+    fetching::say(t, "mek job: this job writes a level pull requests read: it uses nothing the slot kept but its room\n".to_owned()).await;
+    Ok(())
+}
+
+/// Removes a file, a link (not what it points to) or a directory; nothing there is fine.
+pub(super) fn remove_any(path: &Path) -> anyhow::Result<()> {
+    let gone = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match gone {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::Error::new(e).context(format!("dropping {}", path.display()))),
+        _ => Ok(()),
+    }
 }
 
 /// What a warm slot's volume holds of a fetch phase's cache, from the key it recorded ([`KEPT`]).
@@ -738,7 +818,8 @@ fn make_private(dir: &Path) -> anyhow::Result<()> {
 async fn prepare(spec: &Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<()> {
     for argv in &spec.prepare {
         let limit = Duration::from_secs(spec.time_limit_secs);
-        let ran = run_logged(&host.as_job(argv), argv, dir, &spec.env, home, "", limit, mek, Flush::Later).await?;
+        let ran =
+            run_logged(&host.as_job(argv), argv, dir, &spec.env, home, "", limit, mek, Flush::Later, slot_for(spec).as_deref()).await?;
         anyhow::ensure!(ran.exit == Some(0), "preparing with `{}` failed: {ran:?}", argv.join(" "));
     }
     Ok(())
@@ -1144,6 +1225,24 @@ shift 3; exec \"$@\"";
 /// Brings the namespace's loopback up, then runs its arguments in its place (`sh -c LOOPBACK_UP sh <argv>`).
 const LOOPBACK_UP: &str = "ip link set lo up && exec \"$@\"";
 
+/// Whether the job writes a level that pull requests read (main's own run, [`Cache::clean`](mek_machines::fetch::Cache)).
+fn writes_main(spec: &Spec) -> bool {
+    spec.fetch.cache.as_ref().is_some_and(|c| c.clean)
+}
+
+/// The slot's volume as the job's command and its source may use it: all of it for a job of a pull request, none for
+/// one that writes main's level. What a slot keeps is writable by the `job` user and outlives its job, so a job whose
+/// output every pull request restores takes nothing from it that it reads before it saves: not the kept checkout (git
+/// looks only at a file's size and time there, with `core.checkStat=minimal`, never at its contents), not `cargo/bin`
+/// first on `PATH`, not `CARGO_HOME`, `RUSTUP_HOME` or the target directory. The volume's `~/.cache` is the one thing it takes, emptied ([`drop_kept`]), for its room.
+fn slot_for(spec: &Spec) -> Option<PathBuf> {
+    slot_of(job_cache(), spec)
+}
+
+fn slot_of(volume: Option<PathBuf>, spec: &Spec) -> Option<PathBuf> {
+    volume.filter(|_| !writes_main(spec))
+}
+
 /// The runner slot's cache, `MEK_JOB_CACHE`, when it names an absolute path.
 fn job_cache() -> Option<PathBuf> {
     std::env::var_os("MEK_JOB_CACHE").map(PathBuf::from).filter(|p| p.is_absolute())
@@ -1158,12 +1257,12 @@ async fn execute(spec: &Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -
     let tier = match spec.network {
         Network::None => {
             let (argv, note) = host.jailed(&spec.argv);
-            return run_logged(&argv, &spec.argv, dir, &spec.env, home, note, limit, mek, Flush::Now).await;
+            return run_logged(&argv, &spec.argv, dir, &spec.env, home, note, limit, mek, Flush::Now, slot_for(spec).as_deref()).await;
         }
         // A box run's command has the network (the owner's decision, 2026-12-19), as `job`, without Fly's private one.
         Network::Full => {
             let (argv, note) = host.open(&spec.argv).map_err(|why| anyhow::anyhow!(why))?;
-            return run_logged(&argv, &spec.argv, dir, &spec.env, home, note, limit, mek, Flush::Now).await;
+            return run_logged(&argv, &spec.argv, dir, &spec.env, home, note, limit, mek, Flush::Now, slot_for(spec).as_deref()).await;
         }
         Network::Registries => Tier::Registries,
         Network::Source => Tier::Source,
@@ -1183,7 +1282,7 @@ async fn execute(spec: &Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -
         env.insert(name.to_owned(), proxy.clone());
     }
     env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1,::1".to_owned());
-    let ran = run_logged(&argv, &spec.argv, dir, &env, home, note, limit, mek, Flush::Now).await;
+    let ran = run_logged(&argv, &spec.argv, dir, &env, home, note, limit, mek, Flush::Now, slot_for(spec).as_deref()).await;
     let summary = egress.summary();
     drop(egress);
     if !summary.is_empty() {
@@ -1209,6 +1308,7 @@ async fn run_logged(
     limit: Duration,
     mek: &Mek,
     flush: Flush,
+    slot: Option<&Path>,
 ) -> anyhow::Result<Ran> {
     let began = Instant::now();
     let argv: Vec<String> = argv.iter().map(|a| expand(a, home)).collect();
@@ -1217,7 +1317,7 @@ async fn run_logged(
         .args(args)
         .current_dir(dir)
         .env_clear()
-        .envs(environment(env, home, job_cache().as_deref()))
+        .envs(environment(env, home, slot))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1404,16 +1504,7 @@ mod tests {
         let write = |name: &str, text: &str| std::fs::write(bin.join(name), text).expect("written");
         write("brrrlift", "#!/bin/sh\nb=\"${0%/*}/backend\"\n[ \"$1\" = path ] && [ -s \"$b\" ] && echo \"$b\"\n");
         std::fs::set_permissions(bin.join("brrrlift"), std::fs::Permissions::from_mode(0o755)).expect("executable");
-        let host = Host {
-            mac: false,
-            mac_no_network: false,
-            enters_no_network: false,
-            linux_root: false,
-            unshare: false,
-            ip: false,
-            setpriv: false,
-            job_user: false,
-        };
+        let host = plain_host();
         let mek = Mek::new("http://127.0.0.1:1", "a", "t").expect("a client nothing is sent with");
         let spec = |argv: &[&str]| -> Spec {
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
@@ -1438,6 +1529,15 @@ mod tests {
         build(&two);
         assert_ne!(one, two, "another backend builds elsewhere");
         assert!(!one.expect("a directory").exists(), "the old one is gone");
+        // A job that writes main's level, on the same slot: no folder of the slot's, and none dropped.
+        let mut main = cranelift.clone();
+        main.fetch.cache = Some(mek_machines::fetch::Cache { clean: true, ..Default::default() });
+        let slot = slot_of(Some(cache.clone()), &main);
+        let readied = cranelift_target(&main, slot.as_deref(), scratch.path(), &home, &host, &mek).await.expect("readied");
+        let env = main.env.clone();
+        assert_eq!((readied.clone(), incremental::where_kept(&mut main, slot.as_deref(), readied.as_deref())), (None, None));
+        assert_eq!(main.env, env, "brrrlift's own folder, below the source");
+        assert!(two.as_ref().is_some_and(|dir| dir.join("debug").is_dir()), "the slot's stays for its own builds");
         // It answered before, and what was written then is still in the home.
         write("backend", "");
         assert_eq!(ready(&cranelift).await, Some(cache.join("target/brrrlift-unnamed")), "`brrrlift path` failed");
@@ -1465,6 +1565,60 @@ mod tests {
         assert_eq!(expand("--x=a~/b", home), "--x=a~/b");
         assert_eq!(expand("a=~/b", home), "a=~/b");
         assert_eq!(expand("build", home), "build");
+    }
+
+    fn plain_host() -> Host {
+        Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        }
+    }
+
+    /// A job that writes main's level gets none of the slot's volume to run with: not its checkout, not `cargo/bin` on
+    /// `PATH`, not its `CARGO_HOME`, `RUSTUP_HOME` or target directory. Another job gets all of it.
+    #[test]
+    fn a_job_that_writes_mains_level_has_no_slot_to_run_with() {
+        let volume = Some(PathBuf::from("/var/mek/1/cache"));
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "id": "",
+            "function": "bazel",
+            "workspace": "",
+            "env": {},
+            "source": { "kind": "tarball", "url": "", "token": "", "commit": "" },
+            "argv": ["true"],
+            "time_limit_secs": 1,
+        }))
+        .expect("a spec");
+        assert_eq!(slot_of(volume.clone(), &spec), volume, "a pull request's job");
+        spec.fetch.cache = Some(mek_machines::fetch::Cache { clean: true, ..Default::default() });
+        assert_eq!(slot_of(volume, &spec), None, "main's");
+        let env = environment(&BTreeMap::new(), Path::new("/w/home"), slot_of(Some(PathBuf::from("/c")), &spec).as_deref());
+        assert!(env.iter().all(|(_, v)| !v.contains("/c/")), "{env:?}");
+        assert!(env.contains(&("CARGO_HOME".to_owned(), "/w/home/.cargo".to_owned())), "{env:?}");
+    }
+
+    /// A `~/.cache` that can't be read isn't taken for an empty one: the job fails rather than save what is in it.
+    #[tokio::test]
+    async fn a_home_cache_that_cannot_be_emptied_fails_the_job() {
+        let scratch = mek_testkit::Scratch::new("drop-kept");
+        let home = scratch.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::write(home.join(".cache"), "not a directory").expect("a file");
+        let (host, mek) = (plain_host(), Mek::new("http://127.0.0.1:1", "aaaaaaa1", "t").expect("mek"));
+        let tools = Tools { host: &host, mek: &mek, home: &home, scratch: scratch.path() };
+        let fetch = mek_machines::fetch::Fetch::default();
+        let cache = mek_machines::fetch::Cache { clean: true, ..Default::default() };
+        let failed = drop_kept(&cache, &fetch, &tools).await.expect_err("fails");
+        assert!(format!("{failed:#}").contains("emptying"), "{failed:#}");
+        // Nothing there is fine.
+        std::fs::remove_file(home.join(".cache")).expect("removed");
+        drop_kept(&cache, &fetch, &tools).await.expect("a home with no .cache");
     }
 
     #[cfg(unix)]

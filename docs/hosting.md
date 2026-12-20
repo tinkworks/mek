@@ -428,6 +428,9 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
   in the machine's region the first time. If a deploy says the machine has no volume, create it once by
   hand: `fly volumes create mek_git --size 10 --region iad --app mek`. GitHub has every ref too, so a lost
   volume is fetched again on the next push.
+- **Main's run.** The same `push` delivery, when it is for the default branch, also queues a run of the pipeline's jobs that
+  write the fetch cache ([design.md](design.md#mains-own-run)). It is in memory like the rest of the queue, so a push lost in a
+  restart is made up by the next one; a run left open is continued or ended at start. Nothing asks the database while idle.
 - **The App.** It must be subscribed to `push` events (`EVENTS` in `crates/mek-github`); its
   `contents: read` permission is all a fetch needs.
 - **Where the time goes.** Each fetch logs `mirrored` with `token_ms` (asking GitHub for the token),
