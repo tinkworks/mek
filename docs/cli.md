@@ -12,7 +12,8 @@
 - It is an MCP server over stdio too, adapted from the rust-build template's.
 - Only the owner reads mek's results, for now.
 - An agent may rerun and cancel runs without a flag, within [limits](#what-an-agent-may-change) that hold
-  for all its sessions. Any other change by an agent needs the owner's word first.
+  for all its sessions, and may report a person but its own with `vouch report` (owner, mek#482: it goes
+  to a queue). Any other change by an agent needs the owner's word first.
 - The MCP server implements the whole of [MCP's version 2](#mcp-version-2).
 
 **Decided by the coordinator,** which the owner can overrule: [two programs](#two-programs), the
@@ -49,8 +50,9 @@ no command and tool, or a command has no action. The commands of mek's own surfa
 server, with `MEK_TOKEN`, and that token decides who may change what (docs/settings.md). So are `trust`
 (the trust ladder: levels, agents' levels, undo, log) and `vouch` (vouches and reports, hiding a report):
 they ask mek's server the same way, the asker's level on the ladder and the token's grant decide (the
-lower of the two), and every operation that changes something is a person's, never an agent's, as is
-`vouch list`, whose reasons are strangers' text (docs/platform.md, docs/vouching.md).
+lower of the two), and every operation that changes something is a person's, never an agent's, except
+`vouch report` (about someone but its own person, and queued); so are `vouch list` and `vouch queue`,
+whose reasons are strangers' text (docs/platform.md, docs/vouching.md).
 
 **Every operation is a tool, also one only a person may do,** such as `review approve` or `billing
 limit`: the caller's credential decides, not whether the tool exists. Until mek has credentials, every

@@ -222,6 +222,7 @@ pub static ACTIONS: &[Action] = &[
     action("people.history", "Who set a level", None, ("trust", "log")),
     action("people.level", "Set level", None, ("trust", "set")),
     action("people.levels", "Trust levels", None, ("trust", "list")),
+    action("people.queue", "Queued reports", None, ("vouch", "queue")),
     action("people.report", "Report a person", None, ("vouch", "report")),
     action("people.retract", "Retract what I said", None, ("vouch", "retract")),
     action("people.said", "What was said about them", None, ("vouch", "list")),

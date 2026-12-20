@@ -2618,7 +2618,8 @@ async fn vouches_on_test_backend() {
     #[cfg(feature = "postgres")]
     {
         use mek_settings::action::{Name, Principal};
-        use mek_settings::vouch::{MAX_LIST, PgStore, Project, RecordError, Refused, Statement, Store};
+        use mek_settings::trust::Level;
+        use mek_settings::vouch::{MAX_LIST, MAX_REPORTS, PgStore, Project, RecordError, Refused, Statement, Store};
         let Some(db) = test_database().await else { return };
         test_migrator(Some(&db)).up_all().await.expect("migrations");
         let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
@@ -2629,7 +2630,8 @@ async fn vouches_on_test_backend() {
 
         let project = Project::parse("acme/race").expect("project");
         let bob = Name::new("bob").expect("name");
-        let vouch = Statement::vouch(project.clone(), &Principal::person(Name::new("alice").expect("name")), &bob, None).expect("ok");
+        let vouch = Statement::vouch(project.clone(), &Principal::person(Name::new("alice").expect("name")), &bob, None, Level::Vetted)
+            .expect("ok");
         let tries: Vec<_> = (0..8)
             .map(|_| {
                 let (store, vouch) = (Arc::clone(&store), vouch.clone());
@@ -2662,6 +2664,42 @@ async fn vouches_on_test_backend() {
         assert_eq!(about.iter().map(|e| e.id).collect::<Vec<_>>(), won);
         let carol = Principal::person(Name::new("carol").expect("name"));
         assert_eq!(store.retract(&project, newer, &carol).await, Err(RecordError::Refused(Refused::Unknown(newer))));
+
+        // A queued report is a row of a kind the version before doesn't know, so that version skips it
+        // and never shows it as a normal report; this one reads it in the queue only.
+        let stranger = Principal::person(Name::new("sam").expect("name"));
+        let queued = Statement::report(project.clone(), &stranger, &bob, "spam", Level::Stranger).expect("ok");
+        let queued = store.record(&queued).await.expect("recorded");
+        let kind: String =
+            c.query_one("SELECT kind FROM mek_vouch WHERE id = $1", &[&i64::try_from(queued.id).expect("id")]).await.expect("row").get(0);
+        assert_eq!(kind, "queued-report");
+        assert!(!store.about(&project, &bob, MAX_LIST, true).await.expect("about").iter().any(|e| e.id == queued.id));
+        assert_eq!(store.queue(&project, MAX_LIST).await.expect("queue"), vec![queued.clone()]);
+
+        // At the limit of reports, six at once: one more passes, whoever they are.
+        for (author, level) in [("zoe", Level::Stranger), ("vic", Level::Vetted)] {
+            let by = Principal::person(Name::new(author).expect("name"));
+            let report =
+                |i: usize| Statement::report(project.clone(), &by, &Name::new(&format!("t{i}")).expect("name"), "why", level).expect("ok");
+            for i in 0..MAX_REPORTS - 1 {
+                store.record(&report(i)).await.expect("recorded");
+            }
+            let tries: Vec<_> = (100..106)
+                .map(|i| {
+                    let (store, report) = (Arc::clone(&store), report(i));
+                    tokio::spawn(async move { store.record(&report).await })
+                })
+                .collect();
+            let mut passed = 0;
+            for t in tries {
+                match t.await.expect("task") {
+                    Ok(_) => passed += 1,
+                    Err(RecordError::Refused(Refused::TooManyReports)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            assert_eq!(passed, 1, "{author}: exactly one more");
+        }
     }
 }
 
@@ -2738,6 +2776,7 @@ async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
     }
     let owning: Vec<_> = trust.members(&owners).await.expect("members").into_iter().filter(|(_, l)| *l == Level::Owner).collect();
     assert_eq!(owning, vec![(name("olive"), Level::Owner)]);
+    trust_agent_and_person_at_once(trust.clone()).await;
     // Nobody changes their own level, however many ask at once.
     let selves: Vec<_> = (0..8)
         .map(|i| {
@@ -2751,6 +2790,47 @@ async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
         assert!(matches!(refused, ChangeError::Refused(Refused::OwnLevel | Refused::Unchanged { .. })), "{refused:?}");
     }
     assert_eq!(trust.level(&owners, &name("mia")).await.expect("level"), Level::Maintainer);
+}
+
+/// An agent's level and its person's at once: lowering the person, raising the agent. Whichever goes
+/// first, the agent ends no higher than the person, stored so, and raising the person raises nobody's.
+async fn trust_agent_and_person_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
+    use mek_settings::action::{Name, Principal};
+    use mek_settings::trust::{ChangeError, Level, Refused};
+    fn name(n: &str) -> Name {
+        Name::new(n).expect("name")
+    }
+    fn person(n: &str) -> Principal {
+        Principal::person(name(n))
+    }
+    let ladder = async |tenant: &Name, who: &Name, to: &[Level]| {
+        for level in to {
+            trust.change(tenant, &person("olive"), who, *level).await.expect("one step");
+        }
+    };
+    let agents = name("agents");
+    trust.found(&agents, &name("olive")).await.expect("found");
+    ladder(&agents, &name("sam"), &[Level::Vetted, Level::Contributor, Level::Collaborator]).await;
+    let kept = mek_settings::trust::agent_subject(&name("waaagh"), &name("sam")).expect("name");
+    ladder(&agents, &kept, &[Level::Vetted, Level::Contributor]).await;
+    let (lower, raise) = {
+        let (a, b, agents2, kept) = (trust.clone(), trust.clone(), agents.clone(), kept.clone());
+        let agents = agents.clone();
+        (
+            tokio::spawn(async move { a.change(&agents, &person("olive"), &name("sam"), Level::Vetted).await }),
+            tokio::spawn(async move { b.change(&agents2, &person("olive"), &kept, Level::Collaborator).await }),
+        )
+    };
+    lower.await.expect("join").expect("lowered sam");
+    match raise.await.expect("join") {
+        Ok(_) | Err(ChangeError::Refused(Refused::AboveItsPerson { .. } | Refused::Skips { .. })) => {}
+        other => panic!("raised the agent, or found it above its person: {other:?}"),
+    }
+    assert_eq!(trust.level(&agents, &kept).await.expect("level"), Level::Vetted);
+    for to in [Level::Contributor, Level::Collaborator] {
+        trust.change(&agents, &person("olive"), &name("sam"), to).await.expect("raise sam");
+    }
+    assert_eq!(trust.level(&agents, &kept).await.expect("level"), Level::Vetted, "raising the person raises nobody's agent");
 }
 
 /// Changes of level at once, in memory and on Postgres.

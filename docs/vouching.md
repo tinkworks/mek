@@ -7,14 +7,33 @@ recorded now and how scoring is meant to work once it comes with tot.
 ## What is recorded
 
 `mek_settings::vouch`, in memory or in Postgres (`mek_vouch`, migrations `000024_vouches` and
-`000028_vouch_hidden`). The owner decided its rules on 2026-12-20 (issues #76 and #476):
+`000028_vouch_hidden`). The owner decided its rules on 2026-12-20 (issues #76 and #476) and on mek#482:
 
 - **A statement** is a vouch or a report: who made it, about whom, in which project, when (the
   store's clock) and why, in the author's own words. A report must say why; a vouch may.
-- **People only.** An agent never vouches, reports or retracts, even on a person's behalf, so it can't
-  vouch for or report its own person, which is what the owner decided. The owner's words allow an agent
-  to speak about someone else; until the owner says so, it doesn't (an open question). Nobody vouches
-  for or reports themselves.
+- **Who may say what.** To vouch, a person is vetted or above (`may_vouch`; levels are kept per
+  tenant, so "in that project" is the tenant's level). Any person who can sign in to the tenant may
+  report, a stranger on the ladder included; no route is open to someone with no token. An agent never
+  vouches or retracts. It may report someone other than its own person (as `agent@person`, as its level
+  is kept), and its report is always queued, whatever its own or its person's level: it never has an
+  effect on its own. Nobody vouches for or reports themselves.
+- **Vouched and queued.** A report by someone who counts as vouched (`counts_as_vouched`) is handled as
+  reports always were: it is among what maintainers read about the person. Every other report goes
+  to a **queue** ("vetted to vouch, anyone to report, but vouched reporters carry actual
+  consequences whereas others should just go in a queue for tot to decide whether to surface it to repo
+  or organization owners/maintainers", mek#482). A queued report is stored whole like any other, marked
+  `queued` in every answer a maintainer or the owner reads, left out of the usual read, never counted or
+  announced, and not hidden by hand. Nothing surfaces it by itself: that is tot's, in a later issue
+  (#494). Its author is told that it was received, and not whether it was queued: the answer is the
+  same, and so is the refusal at the limit below. **Open with the owner:** whether "vouched" means the
+  ladder level vetted or above, as built, or having a vouch that stands. It is one function
+  (`counts_as_vouched`), so the answer is one line. The result is decided when the report is made and
+  stored with it, so a later change of level moves no old report.
+- **Bounds on what is stored.** One standing statement per author and person; reasons of at most 2,048
+  bytes; and **at most 50 reports by one author in one project**, counting every report they made there,
+  queued or not, retracted or not. The limit is on all of an author's reports, not on the queued ones
+  alone, so that a refusal at it says nothing of the queue. (A retraction frees no place: the report is
+  stored still.) Vouches are not reports; they need a vetted person, who a maintainer promoted.
 - **One current statement per author and person in a project,** either kind. A second vouch, or a report while
   the author's vouch stands, is refused with the id of the one that stands. Names are compared without
   case, as GitHub's are.
@@ -36,16 +55,27 @@ recorded now and how scoring is meant to work once it comes with tot.
 On mek's server (`MEK_API_TOKENS` names the tenants; the asker's level on the trust ladder and their
 token's grant decide, the lower of the two: a `read` token writes nothing here):
 
-- Any person with a token of `triage` or more for the tenant vouches or reports (`mek vouch
-  add|report`), and retracts their own statement. A refusal to retract says only that the asker has no such statement, whether
-  it exists or not.
+- Any person with a token of `triage` or more for the tenant reports (`mek vouch report`), vouches if
+  vetted or above (`mek vouch add`), and retracts their own statement. A refusal to retract says only
+  that the asker has no such statement, whether it exists or not. An agent with a grant that writes
+  (`settings:write`) may report, not vouch; a `read` token writes nothing.
 - A maintainer or an owner reads what was said about someone (`mek vouch list`), hides and shows
-  reports (with a token of `triage` or more) and reads who did (`mek vouch hide|unhide|log`). An agent
-  never reads them: a reason may be a stranger's text, so `vouch list` is a person's operation and
-  `mek mcp` refuses it. Who hid a report is told to maintainers only, not to its author.
+  reports (with a token of `triage` or more) and reads who did (`mek vouch hide|unhide|log`), and opens
+  the queue (`mek vouch queue`, `GET .../queue`, the app's "Queued reports"). An agent never reads them,
+  over MCP or a route: a reason may be a stranger's text, so `vouch list` and `vouch queue` are a
+  person's operations and `mek mcp` refuses them. Who hid a report, and whether one is queued, are told to
+  maintainers only, not to its author.
 - Anyone else gets one answer, a 403 that names nothing, whichever repository, person or statement
   they asked about.
 
+
+## The version before
+
+A queued report is stored under the kind `queued-report`, which the version before this one doesn't know:
+that version skips the row (as it does any kind it doesn't know), so a rollback never shows a queued report
+as a normal one, and it can't be retracted there. The row still holds its author's place. There is no
+migration for it. The migrations are only `000028_vouch_hidden` (two nullable columns, ignored by the
+version before) and `000029_trust_one_owner` (an index only).
 
 ## Scoring (design, not built)
 

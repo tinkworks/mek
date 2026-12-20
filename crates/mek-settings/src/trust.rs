@@ -150,6 +150,8 @@ pub enum Refused {
     OneOwner,
     #[error("{agent}'s level can't be {to}: its person {person} is {above}")]
     AboveItsPerson { agent: Name, person: Name, to: Level, above: Level },
+    #[error("{by} is {level}: only a maintainer or the owner changes a level, and a person their own agent's")]
+    NotAMaintainer { by: Name, level: Level },
     #[error("{who} is {level} already")]
     Unchanged { who: Name, level: Level },
     #[error("a promotion goes one step at a time: {from} to {to} skips a level")]
@@ -216,9 +218,18 @@ pub fn check(by: &Principal, level: Level, who: &Name, from: Level, to: Level, u
     if from == Level::Owner {
         return Err(Refused::OwnerStays);
     }
+    // The exception to the rules below (owner, mek#482): a person sets the level of their own agent, up
+    // to their own level and as any change a step at a time. Never an agent for itself (an agent
+    // doesn't act here) or another agent of the same person, nobody else's, and no person's level.
+    if split(who).is_some_and(|(_, person)| person == user.as_str()) && to <= level {
+        return Ok(());
+    }
     let needs = from.max(to);
     if level <= needs {
         return Err(Refused::NotAbove { by: user.clone(), level, from, to, needs });
+    }
+    if level < Level::Maintainer {
+        return Err(Refused::NotAMaintainer { by: user.clone(), level });
     }
     Ok(())
 }
@@ -284,6 +295,38 @@ struct Plan {
     who: Name,
     action: Action,
     to: Level,
+    /// The stored levels of the person's agents that this change lowers with it, each an entry of its
+    /// own in the same transaction (owner, mek#482): they stay lowered until someone raises them.
+    lowered: Vec<Lowered>,
+}
+
+/// One of a person's agents, lowered to the person's new level.
+struct Lowered {
+    who: Name,
+    action: Action,
+    to: Level,
+}
+
+/// What a change reads around its subject: for an agent's name, its person's level; for a person's, the
+/// stored levels of their agents.
+#[derive(Default)]
+struct Seen {
+    person: Option<Level>,
+    agents: Vec<(Name, Level)>,
+}
+
+/// The agents of a person whose stored level is above `to`, lowered to it by `by`, as entries of the log.
+fn lower_agents(tenant: &Name, by: &Principal, to: Level, seen: &Seen) -> Result<Vec<Lowered>, ChangeError> {
+    let mut out = Vec::new();
+    for (agent, stored) in &seen.agents {
+        if *stored == Level::Unknown || *stored <= to {
+            continue;
+        }
+        let undo = Reversal { from: to, to: *stored }.text();
+        let action = Action::done(by.clone(), VERB, &target(tenant, agent), &undo).map_err(action::Refused::from).map_err(Refused::from)?;
+        out.push(Lowered { who: agent.clone(), action, to });
+    }
+    Ok(out)
 }
 
 /// Refuses `to` for an agent's name `who` when it is above its person's level `person`.
@@ -297,8 +340,7 @@ fn above_its_person(who: &Name, to: Level, person: Option<Level>) -> Result<(), 
     Ok(())
 }
 
-/// A change of `who` to `to`, read from the levels as they are. `person` is the level of the person an
-/// agent's name belongs to, for the name of an agent.
+/// A change of `who` to `to`, read from the levels as they are (`seen`).
 fn plan_change(
     tenant: &Name,
     by: &Principal,
@@ -306,7 +348,7 @@ fn plan_change(
     who: &Name,
     from: Level,
     to: Level,
-    person: Option<Level>,
+    seen: &Seen,
 ) -> Result<Plan, ChangeError> {
     if to == Level::Unknown {
         return Err(Refused::NotARung.into());
@@ -318,23 +360,24 @@ fn plan_change(
         return Err(Refused::Unchanged { who: who.clone(), level: to }.into());
     }
     check(by, by_level, who, from, to, false)?;
-    above_its_person(who, to, person)?;
+    above_its_person(who, to, seen.person)?;
     let undo = Reversal { from: to, to: from }.text();
     let action = Action::done(by.clone(), VERB, &target(tenant, who), &undo).map_err(action::Refused::from).map_err(Refused::from)?;
-    Ok(Plan { who: who.clone(), action, to })
+    let lowered = lower_agents(tenant, by, to, seen)?;
+    Ok(Plan { who: who.clone(), action, to, lowered })
 }
 
 /// The change that reverses `entry`, given the subject's level now and the actor's, and `later`: the
 /// first change of the subject's level after `entry` (its undo included), if there is one. A change is
 /// undone only while nothing has changed that level since, even back to the same level. `person` is the
-/// level of the person an agent's name belongs to, as for [`plan_change`]: restoring an agent's level
-/// above it is refused, as setting it would be.
+/// level of the person an agent's name belongs to (in `seen`), as for [`plan_change`]: restoring an agent's
+/// level above it is refused, as setting it would be.
 fn plan_undo(
     tenant: &Name,
     by: &Principal,
     entry: &Entry,
     later: Option<u64>,
-    person: Option<Level>,
+    seen: &Seen,
     level_of: impl Fn(&Name) -> Level,
 ) -> Result<Plan, ChangeError> {
     let not_one = || ChangeError::from(Refused::NotAChange(entry.id));
@@ -353,10 +396,12 @@ fn plan_undo(
         return Err(ChangeError::Store(format!("{who} is {now}, but action {} set {}", entry.id, back.from)));
     }
     check(by, level_of(by.user()), &who, back.from, back.to, true)?;
-    above_its_person(&who, back.to, person)?;
+    above_its_person(&who, back.to, seen.person)?;
     let redo = Reversal { from: back.to, to: back.from }.text();
     let action = Action::undo(by.clone(), entry, &redo).map_err(action::Refused::from).map_err(Refused::from)?;
-    Ok(Plan { who, action, to: back.to })
+    // An undo that lowers a person lowers their agents too; one that raises them raises nobody's.
+    let lowered = lower_agents(tenant, by, back.to, seen)?;
+    Ok(Plan { who, action, to: back.to, lowered })
 }
 
 /// The first owner's entry.
@@ -368,7 +413,7 @@ fn plan_found(tenant: &Name, owner: &Name) -> Result<Plan, ChangeError> {
     let action = Action::done(Principal::person(owner.clone()), VERB, &target(tenant, owner), &undo)
         .map_err(action::Refused::from)
         .map_err(Refused::from)?;
-    Ok(Plan { who: owner.clone(), action, to: Level::Owner })
+    Ok(Plan { who: owner.clone(), action, to: Level::Owner, lowered: Vec::new() })
 }
 
 /// Where each person's level in a tenant lives. Every change also appends to the action log, which
@@ -406,10 +451,15 @@ impl MemStore {
         mek_core::clock::lock(&self.levels)
     }
 
-    /// Appends the plan's entry and sets the level, under the lock the plan was read under.
+    /// Appends the plan's entry and sets the level, and lowers its agents the same way, under the lock
+    /// the plan was read under.
     fn apply(&self, levels: &mut BTreeMap<(Name, Name), Level>, tenant: &Name, plan: Plan) -> Result<Entry, ChangeError> {
         let entry = self.actions.append_now(&plan.action)?;
         levels.insert((tenant.clone(), plan.who), plan.to);
+        for agent in plan.lowered {
+            self.actions.append_now(&agent.action)?;
+            levels.insert((tenant.clone(), agent.who), agent.to);
+        }
         Ok(entry)
     }
 }
@@ -423,6 +473,20 @@ fn level_in(levels: &BTreeMap<(Name, Name), Level>, tenant: &Name, who: &Name) -
 fn person_in(levels: &BTreeMap<(Name, Name), Level>, tenant: &Name, who: &Name) -> Option<Level> {
     let (_, person) = split(who)?;
     Some(Name::new(person).map_or(Level::Unknown, |p| level_in(levels, tenant, &p)))
+}
+
+/// What a change of `who` reads: its person's level for an agent's name, else its agents' stored levels.
+fn seen_in(levels: &BTreeMap<(Name, Name), Level>, tenant: &Name, who: &Name) -> Seen {
+    let agents = match split(who) {
+        Some(_) => Vec::new(),
+        None => agents_of(levels.iter().filter(|((t, _), _)| t == tenant).map(|((_, w), l)| (w, *l)), who),
+    };
+    Seen { person: person_in(levels, tenant, who), agents }
+}
+
+/// The agents among `subjects` that belong to `person`, with the levels stored for them.
+fn agents_of<'a>(subjects: impl Iterator<Item = (&'a Name, Level)>, person: &Name) -> Vec<(Name, Level)> {
+    subjects.filter(|(w, _)| split(w).is_some_and(|(_, p)| p == person.as_str())).map(|(w, l)| (w.clone(), l)).collect()
 }
 
 /// What `who` may do: the stored level, and for an agent no more than its person's.
@@ -459,7 +523,7 @@ impl Store for MemStore {
         Box::pin(async move {
             let mut levels = self.levels();
             let by_level = level_in(&levels, tenant, by.user());
-            let plan = plan_change(tenant, by, by_level, who, level_in(&levels, tenant, who), to, person_in(&levels, tenant, who))?;
+            let plan = plan_change(tenant, by, by_level, who, level_in(&levels, tenant, who), to, &seen_in(&levels, tenant, who))?;
             self.apply(&mut levels, tenant, plan)
         })
     }
@@ -469,8 +533,8 @@ impl Store for MemStore {
             let mut levels = self.levels();
             let entry = self.actions.get_now(id).ok_or(Refused::NotAChange(id))?;
             let later = self.actions.later_now(VERB, &entry.action.target, entry.id);
-            let person = subject(tenant, &entry.action.target).and_then(|who| person_in(&levels, tenant, &who));
-            let plan = plan_undo(tenant, by, &entry, later, person, |w| level_in(&levels, tenant, w))?;
+            let seen = subject(tenant, &entry.action.target).map_or_else(Seen::default, |who| seen_in(&levels, tenant, &who));
+            let plan = plan_undo(tenant, by, &entry, later, &seen, |w| level_in(&levels, tenant, w))?;
             self.apply(&mut levels, tenant, plan)
         })
     }
@@ -595,6 +659,7 @@ pub mod conformance {
         nobody_changes_their_own_level(store).await;
         agents_have_levels_never_above_their_person(store, actions).await;
         an_agent_stays_below_owner_and_an_undo_keeps_it_below_its_person(store).await;
+        a_person_sets_their_own_agent_and_lowering_the_person_lowers_it(store, actions).await;
         an_undo_overtaken_back_to_the_same_level_is_refused(store).await;
         a_name_is_one_person_whatever_its_case(store).await;
     }
@@ -743,11 +808,12 @@ pub mod conformance {
         );
         let by_itself = Principal::agent(bot.clone(), sam.clone(), name("g1"));
         assert_eq!(refused(store.change(&tenant, &by_itself, &kept, Level::Owner).await), Refused::NotAPerson);
+        // Their own person lowers it, though they are no higher than it: the exception for one's own agent.
         let by_sam = store.change(&tenant, &Principal::person(sam.clone()), &kept, Level::Contributor).await;
-        assert!(by_sam.is_err(), "sam is no higher than the agent's level: {by_sam:?}");
+        assert!(by_sam.is_ok(), "{by_sam:?}");
         // Its entry is in the action log under its own name, by whoever changed it.
         let log = actions.log(&target(&tenant, &kept), action::MAX_LOG).await.expect("log");
-        assert_eq!(log.len(), 3);
+        assert_eq!(log.len(), 4);
         assert_eq!(log.last(), Some(&first));
         // Lowering the person lowers the agent with them, and nothing has to be written for it.
         store.change(&tenant, &max, &sam, Level::Vetted).await.expect("demote");
@@ -794,6 +860,71 @@ pub mod conformance {
         store.change(&tenant, &olive, &sam, Level::Collaborator).await.expect("raise sam");
         store.undo(&tenant, &olive, lowered.id).await.expect("undo");
         assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Collaborator);
+    }
+
+    /// Decided on mek#482: any person sets the level of their own agent, up to their own level, logged like
+    /// any change; nobody else's, no person's, not an agent for itself. Lowering a person lowers the stored
+    /// level of each of their agents to theirs, in the same step, and it stays there: raising the person
+    /// again, by a change or an undo, raises no agent.
+    pub async fn a_person_sets_their_own_agent_and_lowering_the_person_lowers_it(store: &dyn Store, actions: &dyn action::Store) {
+        let (tenant, olive, max) = ladder(store, "ownagents").await;
+        let (sam, bot, tim) = (name("sam"), name("waaagh"), name("tim"));
+        let person = Principal::person(sam.clone());
+        for to in [Level::Vetted, Level::Contributor, Level::Collaborator] {
+            store.change(&tenant, &olive, &sam, to).await.expect("one step");
+        }
+        // sam, a collaborator, sets their own agent's level a step at a time, up to their own.
+        let kept = super::agent_subject(&bot, &sam).expect("a name");
+        let first = store.change(&tenant, &person, &kept, Level::Vetted).await.expect("their own agent");
+        assert_eq!(first.action.principal, person, "logged by who did it");
+        assert_eq!(first.action.target, target(&tenant, &kept));
+        assert_eq!(
+            refused(store.change(&tenant, &person, &kept, Level::Collaborator).await),
+            Refused::Skips { from: Level::Vetted, to: Level::Collaborator }
+        );
+        for to in [Level::Contributor, Level::Collaborator] {
+            store.change(&tenant, &person, &kept, to).await.expect("up to their own level");
+        }
+        assert!(matches!(refused(store.change(&tenant, &person, &kept, Level::Maintainer).await), Refused::NotAbove { .. }));
+        assert_eq!(actions.log(&target(&tenant, &kept), action::MAX_LOG).await.expect("log").len(), 3);
+        // Not somebody else's agent, not a person's level, not their own, not through an agent.
+        let theirs = super::agent_subject(&bot, max.user()).expect("a name");
+        assert!(matches!(refused(store.change(&tenant, &person, &theirs, Level::Vetted).await), Refused::NotAMaintainer { .. }));
+        assert!(matches!(refused(store.change(&tenant, &person, &tim, Level::Vetted).await), Refused::NotAMaintainer { .. }));
+        assert_eq!(refused(store.change(&tenant, &person, &sam, Level::Maintainer).await), Refused::OwnLevel);
+        let by_agent = Principal::agent(bot.clone(), sam.clone(), name("g1"));
+        assert_eq!(refused(store.change(&tenant, &by_agent, &kept, Level::Vetted).await), Refused::NotAPerson);
+        let other_agent = super::agent_subject(&name("grot"), &sam).expect("a name");
+        assert_eq!(refused(store.change(&tenant, &by_agent, &other_agent, Level::Vetted).await), Refused::NotAPerson);
+        // The owner's agent stops at maintainer: there is one owner.
+        let owners = super::agent_subject(&bot, olive.user()).expect("a name");
+        for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
+            store.change(&tenant, &olive, &owners, to).await.expect("their own agent");
+        }
+        assert_eq!(refused(store.change(&tenant, &olive, &owners, Level::Owner).await), Refused::OneOwner);
+
+        // A maintainer lowers sam: the agent goes down with them, as an entry of its own, by the same one.
+        store.change(&tenant, &max, &sam, Level::Contributor).await.expect("lower sam");
+        assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Contributor);
+        let log = actions.log(&target(&tenant, &kept), action::MAX_LOG).await.expect("log");
+        assert_eq!((log.len(), log[0].action.principal.clone()), (4, max.clone()));
+        // Raising sam again, by a change, raises nobody's agent.
+        let raised = store.change(&tenant, &olive, &sam, Level::Collaborator).await.expect("raise sam");
+        assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Contributor);
+        // Nor does an undo that raises sam: lower them again, then undo it.
+        let lowered = store.change(&tenant, &max, &sam, Level::Vetted).await.expect("lower sam");
+        assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Vetted);
+        store.undo(&tenant, &olive, lowered.id).await.expect("undo raises sam");
+        assert_eq!(store.level(&tenant, &sam).await.expect("level"), Level::Collaborator);
+        assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Vetted, "stays where it was lowered to");
+        let _ = raised;
+        // Only someone raises it, and never above its person.
+        store.change(&tenant, &person, &kept, Level::Contributor).await.expect("raised by sam");
+        assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Contributor);
+        // An undo of the agent's own lowering is refused when it would put it above its person.
+        store.change(&tenant, &max, &sam, Level::Stranger).await.expect("lower sam to stranger");
+        assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Stranger);
+        assert!(!store.members(&tenant).await.expect("members").iter().any(|(w, _)| *w == kept));
     }
 
     /// Review F3: D demotes sam, E promotes and F demotes back to the level D set. Undoing D is refused,
@@ -874,6 +1005,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_person_sets_their_own_agent_and_lowering_the_person_lowers_it() {
+        let (store, actions) = stores();
+        conformance::a_person_sets_their_own_agent_and_lowering_the_person_lowers_it(&store, actions.as_ref()).await;
+    }
+
+    #[tokio::test]
     async fn agents_have_levels_never_above_their_person() {
         let (store, actions) = stores();
         conformance::agents_have_levels_never_above_their_person(&store, actions.as_ref()).await;
@@ -890,13 +1027,17 @@ mod tests {
                 for to in Level::ALL.iter().filter(|t| *t != from) {
                     let got = check(&person(&olive), *by, &sam, *from, *to, false);
                     let one_step = to < from || from.up() == Some(*to);
-                    let above = from != &Level::Owner && by > from && by > to;
+                    let above = from != &Level::Owner && by > from && by > to && by >= &Level::Maintainer;
                     let allowed = one_step && above;
                     assert_eq!(got.is_ok(), allowed, "{by} moving {from} to {to}: {got:?}");
-                    // No exception for anyone: nobody is made an owner, an agent included.
+                    // Someone else's agent is a level like any other, nobody is made an owner, an agent included.
                     let agent = name("waaagh@olive");
                     let for_agent = check(&person(&name("max")), *by, &agent, *from, *to, false);
                     assert_eq!(for_agent.is_ok(), allowed, "{by} moving the agent {from} to {to}: {for_agent:?}");
+                    // Their own agent: up to their own level, one step up, never to or from owner.
+                    let own = check(&person(&olive), *by, &agent, *from, *to, false);
+                    let mine = one_step && to != &Level::Owner && from != &Level::Owner && to <= by;
+                    assert_eq!(own.is_ok(), mine, "{by} moving their own agent {from} to {to}: {own:?}");
                     assert!(
                         *to != Level::Owner || got == Err(Refused::OneOwner) || got == Err(Refused::OwnLevel),
                         "{by} to owner: {got:?}"
@@ -927,9 +1068,9 @@ mod tests {
         assert!(!Level::Unknown.may(Ability::Request));
         let (tenant, sam) = (name("acme"), name("sam"));
         let olive = Principal::person(name("olive"));
-        let change = plan_change(&tenant, &olive, Level::Owner, &sam, Level::Unknown, Level::Vetted, None).map(|p| p.to);
+        let change = plan_change(&tenant, &olive, Level::Owner, &sam, Level::Unknown, Level::Vetted, &Seen::default()).map(|p| p.to);
         assert_eq!(change, Err(Refused::UnknownLevel { who: sam.clone() }.into()));
-        let to_unknown = plan_change(&tenant, &olive, Level::Owner, &sam, Level::Vetted, Level::Unknown, None).map(|p| p.to);
+        let to_unknown = plan_change(&tenant, &olive, Level::Owner, &sam, Level::Vetted, Level::Unknown, &Seen::default()).map(|p| p.to);
         assert_eq!(to_unknown, Err(Refused::NotARung.into()));
         // An actor at an unknown level changes nobody.
         assert!(matches!(check(&olive, Level::Unknown, &sam, Level::Stranger, Level::Vetted, false), Err(Refused::NotAbove { .. })));
@@ -938,7 +1079,8 @@ mod tests {
             at_ms: 0,
             action: Action::done(olive.clone(), VERB, &target(&tenant, &sam), "from vetted to stranger").expect("ok"),
         };
-        let undo = plan_undo(&tenant, &olive, &entry, None, None, |w| if *w == sam { Level::Unknown } else { Level::Owner }).map(|p| p.to);
+        let undo = plan_undo(&tenant, &olive, &entry, None, &Seen::default(), |w| if *w == sam { Level::Unknown } else { Level::Owner })
+            .map(|p| p.to);
         assert_eq!(undo, Err(Refused::UnknownLevel { who: sam }.into()));
     }
 
@@ -1040,7 +1182,7 @@ mod tests {
         fn allowed(by: &Principal, by_level: Level, who: &Name, from: Level, to: Level, restoring: bool) -> bool {
             let person = matches!(by, Principal::Person { .. });
             let step = restoring || to <= from || rank(to) == rank(from) + 1;
-            let above = from != Level::Owner && rank(by_level) > rank(from).max(rank(to));
+            let above = from != Level::Owner && rank(by_level) > rank(from).max(rank(to)) && by_level >= Level::Maintainer;
             person && by.user() != who && from != to && step && above && to != Level::Owner
         }
 

@@ -4,9 +4,10 @@
 //! the server's to decide, on the asker's level: these commands check nothing of their own but the shape
 //! of what is typed.
 //!
-//! Everything that changes a level, a vouch or a report is a person's: an agent is refused here before
-//! any request, as it is by the server. Reading a vouch's reason is a person's too, since a stranger may
-//! have written it.
+//! Everything that changes a level or makes a vouch is a person's: an agent is refused here before any
+//! request, as it is by the server. So is reading a reason or the queue, since a stranger may have
+//! written it. An agent may report someone other than its own person (owner, mek#482), and its report is
+//! queued; it may not change a level, not even its own.
 #![deny(clippy::arithmetic_side_effects)]
 
 use super::settings::{SERVER, call, utc};
@@ -51,7 +52,7 @@ pub(super) const TRUST_LIST: Operation = Operation {
 };
 pub(super) const TRUST_SET: Operation = Operation {
     command: ("trust", "set"),
-    help: "Change a person's level. Only someone above both the old and the new level does, never for themselves; nobody is made the owner, who is the one who installed the App. The action log keeps who.",
+    help: "Change a person's level. Only a maintainer or the owner does, above both the old and the new level, never for themselves; nobody is made the owner, who is the one who installed the App. The action log keeps who.",
     safety: Safety::Person { instead: None },
     params: &[WHO, LEVEL, OWNER, SERVER],
     fields: &["entry", "person"],
@@ -59,7 +60,7 @@ pub(super) const TRUST_SET: Operation = Operation {
 };
 pub(super) const TRUST_AGENT: Operation = Operation {
     command: ("trust", "agent"),
-    help: "Change an agent's own level, never above its person's. The same rules as a person's level.",
+    help: "Change an agent's own level, never above its person's. A person sets their own agent's up to their own level; anyone else's agent follows the rules of a person's level. Lowering a person lowers their agents with them, and raising them raises nobody's.",
     safety: Safety::Person { instead: None },
     params: &[WHO, AGENT, LEVEL, OWNER, SERVER],
     fields: &["entry", "person"],
@@ -83,19 +84,27 @@ pub(super) const TRUST_LOG: Operation = Operation {
 };
 pub(super) const VOUCH_ADD: Operation = Operation {
     command: ("vouch", "add"),
-    help: "Vouch for a person in this repository. One standing statement per person you speak about, a vouch or a report. An agent never vouches.",
+    help: "Vouch for a person in this repository, if you are vetted or above. One standing statement per person you speak about, a vouch or a report. An agent never vouches.",
     safety: Safety::Person { instead: None },
     params: &[ABOUT, REASON, SERVER],
-    fields: &["statement"],
+    fields: &["received", "statement"],
     handler: vouch_add,
 };
 pub(super) const VOUCH_REPORT: Operation = Operation {
     command: ("vouch", "report"),
-    help: "Report a person in this repository, saying why. One standing statement per person you speak about. An agent never reports.",
-    safety: Safety::Person { instead: None },
+    help: "Report a person in this repository, saying why: anyone who can sign in may. You are told it was received, not where it goes: a vouched reporter's is read by maintainers, any other, an agent's always, waits in a queue. One standing statement per person you speak about; at most 50 reports by you in a repository. An agent never reports its own person.",
+    safety: Safety::Limited { idempotent: false },
     params: &[ABOUT, REPORT_REASON, SERVER],
-    fields: &["statement"],
+    fields: &["received", "statement"],
     handler: vouch_report,
+};
+pub(super) const VOUCH_QUEUE: Operation = Operation {
+    command: ("vouch", "queue"),
+    help: "The reports that wait in the queue of this repository, newest first, for a maintainer or the owner. Nothing surfaces them by itself. The reasons are other people's text, so an agent never reads them.",
+    safety: Safety::Person { instead: None },
+    params: &[LIMIT, SERVER],
+    fields: &["note", "project", "queue"],
+    handler: vouch_queue,
 };
 pub(super) const VOUCH_RETRACT: Operation = Operation {
     command: ("vouch", "retract"),
@@ -160,6 +169,9 @@ enum Shape {
     Log,
     Statements,
     Statement,
+    /// What was said, as told to its author: that it was received.
+    Said,
+    Queue,
 }
 
 impl PeopleView {
@@ -172,6 +184,8 @@ impl PeopleView {
             Shape::Log => logged(&answer),
             Shape::Statements => statements(&answer),
             Shape::Statement => statement(&answer["statement"]),
+            Shape::Said => format!("received\n{}", statement(&answer["statement"])),
+            Shape::Queue => queue(&answer),
         }
     }
 }
@@ -272,14 +286,14 @@ fn said(ctx: &Context, p: &Params, kind: &str, reason: Option<String>) -> Result
 fn vouch_add(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let (path, body) = said(ctx, &p, "vouches", p.text(REASON.name))?;
-        ask(ctx, &p, Method::POST, path, Some(body), Shape::Statement).await
+        ask(ctx, &p, Method::POST, path, Some(body), Shape::Said).await
     })
 }
 
 fn vouch_report(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let (path, body) = said(ctx, &p, "reports", p.text(REPORT_REASON.name))?;
-        ask(ctx, &p, Method::POST, path, Some(body), Shape::Statement).await
+        ask(ctx, &p, Method::POST, path, Some(body), Shape::Said).await
     })
 }
 
@@ -316,6 +330,13 @@ fn vouch_list(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
         let hidden = if p.0.get("hidden").and_then(Value::as_bool).unwrap_or(false) { "&hidden=true" } else { "" };
         let path = format!("/api/repos/{}/people/{about}/statements?limit={}{hidden}", p.repo(ctx)?, limit(&p)?);
         ask(ctx, &p, Method::GET, path, None, Shape::Statements).await
+    })
+}
+
+fn vouch_queue(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let path = format!("/api/repos/{}/queue?limit={}", p.repo(ctx)?, limit(&p)?);
+        ask(ctx, &p, Method::GET, path, None, Shape::Queue).await
     })
 }
 
@@ -380,6 +401,9 @@ fn statement(s: &Value) -> String {
     if !s["retracted_at_ms"].is_null() {
         out.push_str(&format!("  retracted {}", time(&s["retracted_at_ms"])));
     }
+    if s["queued"].as_bool() == Some(true) {
+        out.push_str("  queued");
+    }
     if let Some(hidden) = s["hidden"].as_object() {
         out.push_str(&format!("  hidden by {}", hidden.get("by").map_or("-", text)));
     }
@@ -388,6 +412,10 @@ fn statement(s: &Value) -> String {
         out.push_str(&format!("    {}\n", reason.replace('\n', "\n    ")));
     }
     out
+}
+
+fn queue(answer: &Value) -> String {
+    answer["queue"].as_array().into_iter().flatten().map(statement).collect()
 }
 
 fn statements(answer: &Value) -> String {

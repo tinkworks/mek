@@ -6,11 +6,17 @@
 //! Hiding a report locks its row too, checks it with [`Entry::hideable_by`], appends the action log's
 //! entry in the same transaction and stamps who and when: both or neither.
 //!
+//! A queued report is stored under the kind `queued-report`, which the version before doesn't know: it
+//! skips the row, so it never shows one as a normal report. [`Store::about`] asks for the kinds it knows,
+//! which leaves queued ones out; [`Store::queue`] asks for that one. One author's reports in a project are
+//! counted under an advisory lock of the author, so two at once can't both pass the limit.
+//!
 //! A row of a kind this build doesn't know (a newer mek wrote it) is skipped by [`Store::about`] and
 //! is unknown to [`Store::retract`]. While it stands it still holds its author's place.
 
 use super::{
-    Entry, Hidden, Kind, MAX_LIST, Name, Principal, Project, RecordError, Refused, Statement, Store, StoreError, author, now_ms, person,
+    Entry, Hidden, Kind, MAX_LIST, MAX_REPORTS, Name, Principal, Project, QUEUED, RecordError, Refused, Statement, Store, StoreError,
+    author, now_ms, person,
 };
 use crate::action;
 use crate::store::Scope;
@@ -18,6 +24,9 @@ use mek_core::cache::BoxFut;
 use mek_core::clock::SharedClock;
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::Row;
+
+/// The first key of an author's advisory lock in a project; the second is the `hashtext` of their name.
+const LOCK: i32 = 1_505_733_266;
 
 const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms, hidden_by, hidden_at_ms";
 
@@ -46,7 +55,7 @@ fn signed(n: u64) -> Result<i64, String> {
 
 /// The entry in `row`; `None` if a newer mek wrote a kind this build doesn't know.
 fn entry(row: &Row) -> Result<Option<Entry>, String> {
-    let Some(kind) = Kind::named(row.get("kind")) else { return Ok(None) };
+    let Some((kind, queued)) = Statement::from_stored(row.get("kind")) else { return Ok(None) };
     let name = |column: &str| Name::new(row.get(column)).map_err(|e| e.to_string());
     let scope = Scope::repository(row.get("tenant"), row.get("repository")).map_err(|e| e.to_string())?;
     let statement = Statement {
@@ -55,6 +64,7 @@ fn entry(row: &Row) -> Result<Option<Entry>, String> {
         author: name("author")?,
         subject: name("subject")?,
         reason: row.get("reason"),
+        queued,
     };
     let retracted: Option<i64> = row.get("retracted_at_ms");
     let hidden = match (row.get::<_, Option<&str>>("hidden_by"), row.get::<_, Option<i64>>("hidden_at_ms")) {
@@ -77,9 +87,24 @@ impl Store for PgStore {
         Box::pin(async move {
             statement.check()?;
             let s = statement;
-            let client = self.pool.get().await.map_err(failed)?;
+            let mut client = self.pool.get().await.map_err(failed)?;
             let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
-            let row = client
+            let tx = client.transaction().await.map_err(failed)?;
+            let key = format!("{}/{}/{}", s.project.owner(), s.project.name(), s.author);
+            tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &key]).await.map_err(failed)?;
+            if s.kind == Kind::Report {
+                let reports = tx
+                    .query_one(
+                        "SELECT count(*) FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND author = $3 AND kind IN ('report', $4)",
+                        &[&s.project.owner(), &s.project.name(), &s.author.as_str(), &QUEUED],
+                    )
+                    .await
+                    .map_err(failed)?;
+                if usize::try_from(reports.get::<_, i64>(0)).map_err(failed)? >= MAX_REPORTS {
+                    return Err(Refused::TooManyReports.into());
+                }
+            }
+            let row = tx
                 .query_opt(
                     "INSERT INTO mek_vouch (at_ms, tenant, repository, kind, author, subject, reason) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -88,7 +113,7 @@ impl Store for PgStore {
                         &signed(at_ms).map_err(RecordError::Store)?,
                         &s.project.owner(),
                         &s.project.name(),
-                        &s.kind.name(),
+                        &s.stored_kind(),
                         &s.author.as_str(),
                         &s.subject.as_str(),
                         &s.reason,
@@ -97,6 +122,7 @@ impl Store for PgStore {
                 .await
                 .map_err(failed)?;
             if let Some(row) = row {
+                tx.commit().await.map_err(failed)?;
                 return Ok(Entry {
                     id: unsigned(&row, "id").map_err(RecordError::Store)?,
                     at_ms,
@@ -105,7 +131,7 @@ impl Store for PgStore {
                     hidden: None,
                 });
             }
-            let standing = client
+            let standing = tx
                 .query_opt(
                     "SELECT id FROM mek_vouch \
                      WHERE tenant = $1 AND repository = $2 AND author = $3 AND subject = $4 AND retracted_at_ms IS NULL",
@@ -204,6 +230,28 @@ impl Store for PgStore {
                          ORDER BY id DESC LIMIT $5"
                     ),
                     &[&project.owner(), &project.name(), &subject.as_str(), &kinds, &limit],
+                )
+                .await
+                .map_err(|e| err(e.to_string()))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.extend(entry(row).map_err(err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn queue<'a>(&'a self, project: &'a Project, limit: usize) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
+        Box::pin(async move {
+            let err = |e: String| StoreError::Store(e);
+            let limit = i64::try_from(limit.min(MAX_LIST)).map_err(|e| err(e.to_string()))?;
+            let client = self.pool.get().await.map_err(|e| err(e.to_string()))?;
+            let rows = client
+                .query(
+                    &format!(
+                        "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND kind = $3 ORDER BY id DESC LIMIT $4"
+                    ),
+                    &[&project.owner(), &project.name(), &QUEUED, &limit],
                 )
                 .await
                 .map_err(|e| err(e.to_string()))?;
