@@ -3,16 +3,23 @@
 //!
 //! For each set the tool reads cargo's unit graph (nothing is compiled), and keys each workspace crate by what
 //! its lint depends on: the unit graph below it (every dependency's version, features and profile), the source of
-//! it and of every path dependency, the toolchain's and clippy's version, and the files that configure them. A
-//! crate is then linted in the first set that reaches its key and skipped in the later ones whose key is the same;
-//! a key that passed before, in a stamp the machine kept, is not linted again. A crate's key holds the target, the
-//! `--cfg` names and the environment only when the crate can tell them apart (`Source::sensitive`): its source
-//! reads a cfg that names an operating system, a family or one of the set's own cfgs, it has a build script, an
-//! environment macro of the set's environment, a target-specific table, or an API whose types change with the
-//! platform. The sets run in order, each as one `cargo clippy --no-deps` over its crates, so they share one
-//! target directory and every unit their graphs have in common is built once.
+//! it and of every path dependency, the locked commit or checksum of every other one, the toolchain's and clippy's
+//! version, and the files and variables that configure them (`inputs`). A crate is then linted in the first set
+//! that reaches its key and skipped in the later ones whose key is the same; a key that passed before, in a stamp
+//! the machine kept, is not linted again. A crate's key holds the target, the `--cfg` names and the environment
+//! unless the crate surely can't tell them apart: it and its path dependencies name no platform, cfg or variable of
+//! the set (`Source::sensitive`), and nothing below it is a build script or a package from elsewhere.
+//!
+//! What mek can't prove unchanged it lints. A crate above a build script or a procedural macro of the repository,
+//! which can read anything, has no stamp. Nor has one that read something its key doesn't hold (`#[path]`,
+//! `include!`, a variable of the machine): rustc lists what it read, so that is known after the lint, and no
+//! later set is answered from that lint either.
+//!
+//! The sets run in order, each as one `cargo clippy --no-deps` over its crates, so they share one target directory
+//! and every unit their graphs have in common is built once.
 //!
 //! Exit codes are `mek tool`'s: 0 passed, 1 a lint failed, 2 couldn't check.
+#![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::BufRead as _;
@@ -23,13 +30,12 @@ use anyhow::{Context as _, bail};
 use serde_json::Value;
 
 use super::process;
+use inputs::{Base, Sources, digest, feed, finish};
+
+mod inputs;
 
 /// Part of every key: a change to how keys are made starts every stamp over.
-const KEY_VERSION: &str = "mek-clippy-1";
-
-/// The names a source file only has when its types change with the platform: C's `long` is 32 bits on Windows and
-/// 64 on Linux, so a cast of one is useless on one and needed on the other.
-const PLATFORM_API: &[&str] = &["libc::", "c_long", "c_ulong", "c_char", "std::os::", "winapi", "windows_sys", "core::arch", "std::arch"];
+const KEY_VERSION: &str = "mek-clippy-2";
 
 /// One target and feature set, as `commands.rs` writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +116,10 @@ impl Set {
 /// The units of cargo's `--unit-graph`, as much of each as can change a lint.
 struct Unit {
     pkg: String,
+    /// Its target's kind and name, as [`target_id`] has them.
+    id: String,
+    /// The file the target starts at.
+    src: PathBuf,
     target: String,
     mode: String,
     profile: String,
@@ -122,6 +132,12 @@ struct Unit {
 struct Graph {
     units: Vec<Unit>,
     roots: Vec<usize>,
+}
+
+/// What names a target of a package, the same in a unit graph and in cargo's messages.
+fn target_id(target: Option<&Value>) -> String {
+    let part = |k: &str| target.and_then(|t| t.get(k)).map_or_else(String::new, Value::to_string);
+    format!("{}|{}", part("kind"), part("name"))
 }
 
 fn parse_graph(v: &Value) -> anyhow::Result<Graph> {
@@ -145,6 +161,8 @@ fn parse_graph(v: &Value) -> anyhow::Result<Graph> {
         });
         out.push(Unit {
             pkg: text("/pkg_id"),
+            id: target_id(unit.get("target")),
+            src: PathBuf::from(text("/target/src_path")),
             target,
             mode: text("/mode"),
             // `split_debuginfo` defaults per target and changes no lint.
@@ -180,239 +198,78 @@ fn package(id: &str) -> (String, Option<PathBuf>) {
         let name = named.or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
         (name, Some(dir))
     } else {
-        let name = named.or_else(|| location.rsplit('/').next().map(str::to_owned)).unwrap_or_default();
+        // A git source can end in `?rev=...`.
+        let url = location.split('?').next().unwrap_or(location);
+        let name = named.or_else(|| url.rsplit('/').next().map(str::to_owned)).unwrap_or_default();
         (name, None)
     }
-}
-
-/// What reading a path package's directory says.
-#[derive(Clone, Default)]
-struct Source {
-    digest: [u8; 32],
-    /// Every name inside a `cfg(...)`, `cfg_attr(...)` or `cfg!(...)`.
-    cfg_names: BTreeSet<String>,
-    /// The variables an `env!` or `option_env!` names.
-    env_names: BTreeSet<String>,
-    build_script: bool,
-    target_tables: bool,
-    platform_api: bool,
-}
-
-impl Source {
-    /// Whether the package's lint can differ between the base target and `set`'s: see the module's comment.
-    fn sensitive(&self, set: &Set) -> bool {
-        self.build_script
-            || self.target_tables
-            || self.platform_api
-            || self.cfg_names.iter().any(|n| n == "unix" || n == "windows" || n.starts_with("target_") || set.cfg.contains(n))
-            || self.env_names.iter().any(|n| set.env.contains_key(n))
-    }
-}
-
-/// The names inside every `cfg(`, `cfg_attr(` and `cfg!(` of `text`, strings left out.
-fn scan_cfg(text: &str, names: &mut BTreeSet<String>) {
-    let bytes = text.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut at = 0;
-    while let Some(found) = text.get(at..).and_then(|rest| rest.find("cfg")) {
-        let start = at + found;
-        at = start + 3;
-        if start > 0 && bytes.get(start - 1).is_some_and(|b| ident(*b)) {
-            continue;
-        }
-        let mut i = at;
-        if text.get(i..).is_some_and(|r| r.starts_with("_attr")) {
-            i += 5;
-        }
-        if bytes.get(i) == Some(&b'!') {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b'(') {
-            continue;
-        }
-        // The predicate: up to the matching parenthesis, at most 4 KB.
-        let (mut depth, mut quoted, mut word) = (0usize, false, String::new());
-        for (n, b) in bytes.iter().enumerate().skip(i).take(4096) {
-            if quoted {
-                quoted = *b != b'"';
-                continue;
-            }
-            if ident(*b) {
-                word.push(char::from(*b));
-                continue;
-            }
-            if !word.is_empty() {
-                names.insert(std::mem::take(&mut word));
-            }
-            match b {
-                b'"' => quoted = true,
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        at = n + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !word.is_empty() {
-            names.insert(word);
-        }
-    }
-}
-
-/// The variables named by `env!("NAME")` and `option_env!("NAME")` in `text`.
-fn scan_env(text: &str, names: &mut BTreeSet<String>) {
-    for marker in ["env!(\"", "env!( \""] {
-        for part in text.split(marker).skip(1) {
-            if let Some((name, _)) = part.split_once('"') {
-                names.insert(name.to_owned());
-            }
-        }
-    }
-}
-
-/// Reads path packages' directories once each.
-struct Sources {
-    /// Every path package's directory in the graphs: a directory below one that is another's is not part of it.
-    packages: BTreeSet<PathBuf>,
-    read: HashMap<PathBuf, Source>,
-}
-
-impl Sources {
-    fn new(packages: BTreeSet<PathBuf>) -> Sources {
-        Sources { packages, read: HashMap::new() }
-    }
-
-    fn get(&mut self, dir: &Path) -> anyhow::Result<Source> {
-        if let Some(read) = self.read.get(dir) {
-            return Ok(read.clone());
-        }
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-        let mut source = Source::default();
-        self.walk(dir, dir, &mut ctx, &mut source).with_context(|| format!("reading {}", dir.display()))?;
-        source.digest.copy_from_slice(ctx.finish().as_ref());
-        self.read.insert(dir.to_path_buf(), source.clone());
-        Ok(source)
-    }
-
-    fn walk(&self, root: &Path, dir: &Path, ctx: &mut ring::digest::Context, source: &mut Source) -> anyhow::Result<()> {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-        for entry in entries {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let kind = entry.file_type()?;
-            let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-            if kind.is_dir() {
-                if name != "target" && name != ".git" && !self.packages.contains(&path) {
-                    self.walk(root, &path, ctx, source)?;
-                }
-                continue;
-            }
-            ctx.update(relative.as_bytes());
-            if kind.is_symlink() {
-                ctx.update(b"\x01");
-                ctx.update(std::fs::read_link(&path)?.to_string_lossy().as_bytes());
-                continue;
-            }
-            let bytes = std::fs::read(&path)?;
-            ctx.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-            ctx.update(&bytes);
-            let rust = path.extension().is_some_and(|e| e == "rs");
-            if rust || name == "Cargo.toml" {
-                let text = String::from_utf8_lossy(&bytes);
-                if rust {
-                    scan_cfg(&text, &mut source.cfg_names);
-                    scan_env(&text, &mut source.env_names);
-                    source.platform_api |= PLATFORM_API.iter().any(|api| text.contains(api));
-                    if name == "build.rs" && path.parent() == Some(root) {
-                        source.build_script = true;
-                    }
-                } else {
-                    source.target_tables |= text.contains("[target.") || text.contains("[target ") || text.contains("\ntarget.");
-                    source.build_script |=
-                        text.lines().any(|l| l.trim_start().starts_with("build") && l.contains('=') && path.parent() == Some(root));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The files that configure cargo, rustc and clippy for a workspace, from its directory up to the repository's
-/// root (the one with `.git`), by name and bytes.
-fn config_digest(workspace: &Path) -> anyhow::Result<[u8; 32]> {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut dir = Some(workspace);
-    while let Some(d) = dir {
-        for name in
-            ["Cargo.toml", "clippy.toml", ".clippy.toml", "rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"]
-        {
-            ctx.update(name.as_bytes());
-            match std::fs::read(d.join(name)) {
-                Ok(bytes) => {
-                    ctx.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-                    ctx.update(&bytes);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => ctx.update(b"\x02"),
-                Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {name}"))),
-            }
-        }
-        if d.join(".git").exists() {
-            break;
-        }
-        dir = d.parent();
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(ctx.finish().as_ref());
-    Ok(out)
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn feed(ctx: &mut ring::digest::Context, text: &str) {
-    ctx.update(&u64::try_from(text.len()).unwrap_or(u64::MAX).to_le_bytes());
-    ctx.update(text.as_bytes());
-}
-
 /// What `crate_keys` knows about one set's crate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Key {
-    pub key: String,
+    pub digest: String,
     /// Whether the key holds the target, the cfgs and the environment.
     pub sensitive: bool,
+    /// Why the key can't hold all that the lint reads, so that no stamp says it passed.
+    pub unprovable: Option<&'static str>,
+}
+
+/// Whether a set's target is like the others but for its operating system: 64 bits, with the whole standard library.
+/// Sizes decide lints, so no crate is the same on `wasm32` as elsewhere.
+fn usual(target: Option<&str>) -> bool {
+    target.is_none_or(|t| t.starts_with("x86_64-") || t.starts_with("aarch64-"))
 }
 
 /// Each workspace crate's key in `set`, by name: the crates are the packages of the graph's root units.
-fn crate_keys(graph: &Graph, set: &Set, sources: &mut Sources, base: &[u8; 32]) -> anyhow::Result<BTreeMap<String, Key>> {
+fn crate_keys(graph: &Graph, set: &Set, sources: &mut Sources, base: &Base) -> anyhow::Result<BTreeMap<String, Key>> {
+    /// What a unit and everything below it come to.
+    #[derive(Clone, Copy)]
+    struct Below {
+        hash: [u8; 32],
+        sensitive: bool,
+        unprovable: Option<&'static str>,
+    }
     struct Walk<'a> {
         graph: &'a Graph,
         set: &'a Set,
-        hashes: Vec<Option<([u8; 32], bool)>>,
+        base: &'a Base,
+        done: Vec<Option<Below>>,
     }
     impl Walk<'_> {
-        fn unit(&mut self, i: usize, sources: &mut Sources) -> anyhow::Result<([u8; 32], bool)> {
-            if let Some(Some(done)) = self.hashes.get(i) {
+        fn unit(&mut self, i: usize, sources: &mut Sources) -> anyhow::Result<Below> {
+            if let Some(Some(done)) = self.done.get(i) {
                 return Ok(*done);
             }
             let graph = self.graph;
             let u = graph.units.get(i).context("a unit graph names a unit it doesn't have")?;
-            let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut ctx = digest();
             let (name, dir) = package(&u.pkg);
-            let mut sensitive = u.mode == "run-custom-build" && dir.is_some();
-            match dir {
-                Some(dir) => {
-                    let source = sources.get(&dir)?;
-                    feed(&mut ctx, &format!("path {name}"));
-                    ctx.update(&source.digest);
-                    sensitive |= source.sensitive(self.set);
+            let (mut sensitive, mut unprovable) = (true, None);
+            if let Some(dir) = dir {
+                let source = sources.get(&dir)?;
+                feed(&mut ctx, format!("path {name}"));
+                ctx.update(&source.digest);
+                // These run, and can read anything.
+                if u.mode == "run-custom-build" {
+                    unprovable = Some("a build script of the repository can read anything");
+                } else if u.id.contains("proc-macro") {
+                    unprovable = Some("a procedural macro of the repository can read anything");
+                } else {
+                    sensitive = source.sensitive(self.set);
                 }
-                None => feed(&mut ctx, &u.pkg),
+            } else {
+                // A package from elsewhere can have another interface on another target, and isn't read to find out.
+                feed(&mut ctx, &u.pkg);
+                let version = u.pkg.rsplit(['#', '@']).next().unwrap_or_default();
+                match self.base.locked(&name, version, &u.src) {
+                    Some(sources) => sources.iter().for_each(|source| feed(&mut ctx, source)),
+                    None => unprovable = Some("a dependency's source isn't pinned by Cargo.lock and downloaded by cargo"),
+                }
             }
             for part in [&u.target, &u.mode, &u.profile, &u.features.join(",")] {
                 feed(&mut ctx, part);
@@ -421,55 +278,87 @@ fn crate_keys(graph: &Graph, set: &Set, sources: &mut Sources, base: &[u8; 32]) 
             feed(&mut ctx, if u.host { "host" } else { "target" });
             let mut deps = Vec::new();
             for (extern_name, index) in &u.deps {
-                let (hash, dep_sensitive) = self.unit(*index, sources)?;
-                sensitive |= dep_sensitive;
-                deps.push((extern_name.clone(), hash));
+                let below = self.unit(*index, sources)?;
+                sensitive |= below.sensitive;
+                unprovable = unprovable.or(below.unprovable);
+                deps.push((extern_name.clone(), below.hash));
             }
             deps.sort();
             for (extern_name, hash) in deps {
                 feed(&mut ctx, &extern_name);
                 ctx.update(&hash);
             }
-            let mut out = [0u8; 32];
-            out.copy_from_slice(ctx.finish().as_ref());
-            if let Some(slot) = self.hashes.get_mut(i) {
-                *slot = Some((out, sensitive));
+            let below = Below { hash: finish(ctx), sensitive, unprovable };
+            if let Some(slot) = self.done.get_mut(i) {
+                *slot = Some(below);
             }
-            Ok((out, sensitive))
+            Ok(below)
         }
     }
-    let mut walk = Walk { graph, set, hashes: vec![None; graph.units.len()] };
-    let mut roots: BTreeMap<String, Vec<([u8; 32], bool)>> = BTreeMap::new();
+    let mut walk = Walk { graph, set, base, done: vec![None; graph.units.len()] };
+    let mut roots: BTreeMap<String, Vec<Below>> = BTreeMap::new();
     for root in &graph.roots {
         let unit = graph.units.get(*root).context("a root unit")?;
         roots.entry(unit.pkg.clone()).or_default().push(walk.unit(*root, sources)?);
     }
     let mut keys = BTreeMap::new();
     for (pkg, mut units) in roots {
-        units.sort_unstable();
-        let sensitive = set.exhaustive || units.iter().any(|(_, s)| *s);
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        units.sort_unstable_by_key(|u| u.hash);
+        let (name, dir) = package(&pkg);
+        let dir = dir.with_context(|| format!("{name} is linted and is no path package"))?;
+        let sensitive = set.exhaustive || base.sensitive || !usual(set.target.as_deref()) || units.iter().any(|u| u.sensitive);
+        let unprovable = base
+            .unprovable
+            .or_else(|| units.iter().find_map(|u| u.unprovable))
+            .or(sources.get(&dir)?.cargo_lints.then_some(inputs::READS_METADATA));
+        let mut ctx = digest();
         feed(&mut ctx, KEY_VERSION);
-        ctx.update(base);
-        for (hash, _) in &units {
-            ctx.update(hash);
+        ctx.update(&base.digest);
+        ctx.update(base.clippy(&dir)?);
+        for unit in &units {
+            ctx.update(&unit.hash);
         }
         if sensitive {
             feed(&mut ctx, set.target.as_deref().unwrap_or("host"));
-            feed(&mut ctx, &set.cfg.join(","));
+            feed(&mut ctx, set.cfg.join(","));
             for (k, v) in &set.env {
                 feed(&mut ctx, k);
                 feed(&mut ctx, v);
             }
         }
-        let (name, _) = package(&pkg);
-        keys.insert(name, Key { key: hex(ctx.finish().as_ref()), sensitive });
+        keys.insert(name, Key { digest: hex(&finish(ctx)), sensitive, unprovable });
     }
     Ok(keys)
 }
 
+/// What a set's lint read of each unit, by package and target: `Some` is something no key holds.
+type Read = HashMap<(String, String), Option<String>>;
+
+/// Why a lint of the crate `name` can't have a stamp after it passed: a unit of it, or of a path package below it,
+/// read something its key doesn't hold, or cargo didn't say what it read.
+fn read_outside(graph: &Graph, name: &str, read: &Read) -> Option<String> {
+    let mut seen = BTreeSet::new();
+    let mut next: Vec<usize> =
+        graph.roots.iter().copied().filter(|r| graph.units.get(*r).is_some_and(|u| package(&u.pkg).0 == name)).collect();
+    while let Some(i) = next.pop() {
+        let Some(unit) = graph.units.get(i).filter(|_| seen.insert(i)) else { continue };
+        next.extend(unit.deps.iter().map(|(_, i)| *i));
+        let (package, dir) = package(&unit.pkg);
+        // A crate above a build script has no stamp anyway.
+        if dir.is_none() || unit.mode == "run-custom-build" {
+            continue;
+        }
+        match read.get(&(unit.pkg.clone(), unit.id.clone())) {
+            Some(None) => {}
+            Some(Some(what)) => return Some(format!("`{package}` read {what}")),
+            None => return Some(format!("cargo didn't say what `{package}` read")),
+        }
+    }
+    None
+}
+
 /// What one set does.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Plan {
     /// Crates to lint here, with their keys.
     pub lint: BTreeMap<String, String>,
@@ -495,14 +384,14 @@ pub(super) fn assign(
             if wanted.is_some_and(|w| !w.contains(name)) {
                 continue;
             }
-            if let Some(earlier) = first.get(&key.key).filter(|_| !set.exhaustive) {
+            if let Some(earlier) = first.get(&key.digest).filter(|_| !set.exhaustive) {
                 plan.same.push((name.clone(), earlier.clone()));
             } else {
-                first.entry(key.key.clone()).or_insert_with(|| set.name.clone());
-                if passed(&key.key) {
+                first.entry(key.digest.clone()).or_insert_with(|| set.name.clone());
+                if key.unprovable.is_none() && passed(&key.digest) {
                     plan.reused.push(name.clone());
                 } else {
-                    plan.lint.insert(name.clone(), key.key.clone());
+                    plan.lint.insert(name.clone(), key.digest.clone());
                 }
             }
         }
@@ -514,6 +403,31 @@ pub(super) fn assign(
 /// The stamp of a key: a file named by it.
 fn stamped(dir: Option<&Path>, key: &str) -> bool {
     dir.is_some_and(|d| d.join(key).is_file())
+}
+
+/// Stamps the crates of `plan` that passed and whose key held all that was linted: `linted` is their keys as cargo
+/// built them (`graph`), and `read` what rustc read. The keys that say nothing about another set with the same key.
+fn stamp(plan: &Plan, linted: &BTreeMap<String, Key>, graph: &Graph, read: &Read, stamps: Option<&Path>) -> Vec<String> {
+    let mut unproven = Vec::new();
+    for (name, key) in &plan.lint {
+        let Some(of) = linted.get(name).filter(|k| k.digest == *key) else {
+            unproven.push(key.clone());
+            continue;
+        };
+        let outside = read_outside(graph, name, read);
+        // What was read outside was the same for a set with the same target, cfgs and environment.
+        if outside.is_some() && !of.sensitive {
+            unproven.push(key.clone());
+        }
+        if let Some(why) = of.unprovable.map(str::to_owned).or(outside) {
+            println!("   {name}: linted every time: {why}");
+        } else if let Some(dir) = stamps {
+            // Best effort: a stamp that can't be written only means the crate is linted again.
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join(key), b"");
+        }
+    }
+    unproven
 }
 
 fn selection(names: &[String], all: usize) -> Vec<String> {
@@ -556,22 +470,61 @@ fn toolchain(dir: &Path, set: &Set) -> anyhow::Result<Option<String>> {
     Ok(Some(said))
 }
 
+/// What one `cargo clippy` came to.
+struct Linted {
+    code: i32,
+    /// The crates that had an error.
+    failed: BTreeSet<String>,
+    /// What cargo has of each path package's target, built now or before: its package, target and first file.
+    artifacts: Vec<(String, String, PathBuf)>,
+}
+
+impl Linted {
+    /// What each unit read that no key holds, by the dep-info rustc wrote beside its artifact
+    /// (`lib<name>-<hash>.rmeta`, `<name>-<hash>.d`).
+    fn read(&self, set: &Set, base: &Base, sources: &mut Sources) -> anyhow::Result<Read> {
+        let mut out = Read::new();
+        for (pkg, id, file) in &self.artifacts {
+            let Some(dir) = package(pkg).1 else { continue };
+            let stem = file.file_stem().map_or_default(|s| s.to_string_lossy().into_owned());
+            let dep_info = file.with_file_name(format!("{}.d", stem.strip_prefix("lib").unwrap_or(&stem)));
+            let outside = match std::fs::read_to_string(&dep_info) {
+                Ok(text) => base.read_outside(&dir, &*sources.get(&dir)?, set, &text),
+                Err(_) => Some("something: rustc's list of it is missing".to_owned()),
+            };
+            let known = out.entry((pkg.clone(), id.clone())).or_default();
+            // A library and its tests are one target.
+            *known = known.take().or(outside);
+        }
+        Ok(out)
+    }
+}
+
 /// Runs `cargo clippy` over `names` for `set`; what it said in diagnostics goes to stdout with the crate and the
-/// set named. The exit code, and the crates that had an error.
-fn lint(root: &Path, set: &Set, names: &[String], all: usize) -> anyhow::Result<(i32, BTreeSet<String>)> {
+/// set named. Cargo takes a crate it has linted as fresh although a `clippy.toml` was added, so clippy is also given
+/// `configuration` as a cfg nothing reads: cargo lints again when clippy's own arguments change.
+fn lint(root: &Path, set: &Set, names: &[String], all: usize, configuration: &[u8; 32]) -> anyhow::Result<Linted> {
     let mut cmd = process(set.program.first().map_or("cargo", String::as_str));
     cmd.args(set.program.get(1..).unwrap_or_default()).arg("clippy").args(set.cargo_args(&selection(names, all)));
     cmd.args(["--keep-going", "--message-format=json", "--no-deps", "--", "-D", "warnings"]);
+    cmd.args(["--cfg".to_owned(), format!("mek_configuration=\"{}\"", hex(configuration))]);
     cmd.envs(&set.env).current_dir(root.join(&set.workspace)).stdin(Stdio::null()).stdout(Stdio::piped());
     let mut child = cmd.spawn().context("running cargo clippy")?;
-    let mut failed = BTreeSet::new();
+    let (mut failed, mut artifacts) = (BTreeSet::new(), Vec::new());
     let describe = set.describe();
     for line in std::io::BufReader::new(child.stdout.take().context("cargo's output")?).lines() {
         let Ok(message) = serde_json::from_str::<Value>(&line?) else { continue };
-        if message.get("reason").and_then(Value::as_str) != Some("compiler-message") {
-            continue;
+        let pkg = message.get("package_id").and_then(Value::as_str).unwrap_or_default();
+        match message.get("reason").and_then(Value::as_str) {
+            Some("compiler-message") => {}
+            Some("compiler-artifact") => {
+                let file = message.pointer("/filenames/0").and_then(Value::as_str).unwrap_or_default();
+                artifacts.push((pkg.to_owned(), target_id(message.get("target")), PathBuf::from(file)));
+                continue;
+            }
+            _ => continue,
         }
-        let name = package(message.get("package_id").and_then(Value::as_str).unwrap_or_default()).0;
+        let name = package(pkg).0;
         let level = message.pointer("/message/level").and_then(Value::as_str).unwrap_or_default();
         if let Some(rendered) = message.pointer("/message/rendered").and_then(Value::as_str) {
             println!("{}", rendered.trim_end());
@@ -584,17 +537,12 @@ fn lint(root: &Path, set: &Set, names: &[String], all: usize) -> anyhow::Result<
         }
     }
     let status = child.wait().context("waiting for cargo clippy")?;
-    let code = status.code().unwrap_or(1);
-    Ok((
-        if code == 0 {
-            0
-        } else if failed.is_empty() {
-            2
-        } else {
-            1
-        },
-        failed,
-    ))
+    let code = match (status.success(), failed.is_empty()) {
+        (true, _) => 0,
+        (false, true) => 2,
+        (false, false) => 1,
+    };
+    Ok(Linted { code, failed, artifacts })
 }
 
 /// The packages a set's `--features` qualify (`package/feature`, `package?/feature`).
@@ -631,22 +579,21 @@ fn unit_graphs(root: &Path, sets: &[Set], over: &[Option<&[String]>]) -> Vec<any
 /// What each set's crates are keyed on, and the key's base: the toolchain and the configuration. `None` when a
 /// toolchain can't be read.
 fn keys_of(root: &Path, sets: &[Set], graphs: &[Graph], sources: &mut Sources) -> anyhow::Result<Option<Keyed>> {
-    let mut toolchains: HashMap<String, String> = HashMap::new();
+    // A toolchain is a workspace's, unless the set's own variables pick another.
+    let mut toolchains: HashMap<(String, BTreeMap<String, String>), String> = HashMap::new();
     let (mut keys, mut bases) = (Vec::new(), Vec::new());
     for (set, graph) in sets.iter().zip(graphs) {
         let dir = root.join(&set.workspace);
-        let said = if let Some(said) = toolchains.get(&set.workspace) {
+        let which = (set.workspace.clone(), inputs::configuring(set));
+        let said = if let Some(said) = toolchains.get(&which) {
             said.clone()
         } else {
             let Some(said) = toolchain(&dir, set)? else { return Ok(None) };
-            toolchains.insert(set.workspace.clone(), said.clone());
+            toolchains.insert(which, said.clone());
             said
         };
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-        feed(&mut ctx, &said);
-        ctx.update(&config_digest(&dir.canonicalize().unwrap_or(dir))?);
-        let mut base = [0u8; 32];
-        base.copy_from_slice(ctx.finish().as_ref());
+        let packages = graph.roots.iter().filter_map(|r| package(&graph.units.get(*r)?.pkg).1).collect();
+        let base = Base::new(&dir, set, &said, &packages)?;
         keys.push(crate_keys(graph, set, sources, &base)?);
         bases.push(base);
     }
@@ -654,7 +601,30 @@ fn keys_of(root: &Path, sets: &[Set], graphs: &[Graph], sources: &mut Sources) -
 }
 
 /// Each set's crates' keys, and each set's base.
-type Keyed = (Vec<BTreeMap<String, Key>>, Vec<[u8; 32]>);
+type Keyed = (Vec<BTreeMap<String, Key>>, Vec<Base>);
+
+/// The crates cargo is asked for, to lint `plan`'s: cargo takes `package/feature` only for a package it is asked to
+/// build, so those are linted too.
+fn asked(set: &Set, plan: &Plan, keys: &BTreeMap<String, Key>) -> Vec<String> {
+    let mut names: BTreeSet<String> = plan.lint.keys().cloned().collect();
+    if !names.is_empty() {
+        names.extend(qualified(&set.args).into_iter().filter(|name| keys.contains_key(name)));
+    }
+    names.into_iter().collect()
+}
+
+/// Whether a set's workspace has one of `packages` (or none is named): linting nothing is not a pass.
+fn any_known(packages: &[String], keys: &[BTreeMap<String, Key>]) -> bool {
+    let unknown: Vec<&str> = packages.iter().filter(|p| !keys.iter().any(|k| k.contains_key(*p))).map(String::as_str).collect();
+    if !unknown.is_empty() {
+        println!("no set's workspace has: {}", unknown.join(", "));
+    }
+    let any = packages.is_empty() || unknown.len() < packages.len();
+    if !any {
+        println!("clippy linted nothing: none of the crates named is in a set's workspace");
+    }
+    any
+}
 
 /// [`super::Command::Clippy`]: see the module's comment. `stamps` is the directory a warm machine keeps.
 pub(super) fn clippy(root: &Path, sets: &[String], packages: &[String], stamps: Option<&Path>) -> anyhow::Result<i32> {
@@ -669,24 +639,17 @@ pub(super) fn clippy(root: &Path, sets: &[String], packages: &[String], stamps: 
             None => return Ok(2),
         }
     }
-    let dirs: BTreeSet<PathBuf> = graphs.iter().flat_map(|g| g.units.iter()).filter_map(|u| package(&u.pkg).1).collect();
-    let mut sources = Sources::new(dirs);
+    let mut sources = Sources::new(
+        graphs.iter().flat_map(|g| g.units.iter()).filter_map(|u| package(&u.pkg).1),
+        sets.iter().map(|set| inputs::target_dir(&root.join(&set.workspace), set)),
+    );
     let Some((keys, bases)) = keys_of(root, &sets, &graphs, &mut sources)? else { return Ok(2) };
+    if !any_known(packages, &keys) {
+        return Ok(2);
+    }
     let wanted: Option<BTreeSet<String>> = (!packages.is_empty()).then(|| packages.iter().cloned().collect());
     let plans = assign(&sets, &keys, wanted.as_ref(), &|key| stamped(stamps, key));
-    // Cargo takes `package/feature` only for a package it is asked to build, so those are linted too.
-    let selected: Vec<Vec<String>> = sets
-        .iter()
-        .zip(&plans)
-        .zip(&keys)
-        .map(|((set, plan), keys)| {
-            let mut names: BTreeSet<String> = plan.lint.keys().cloned().collect();
-            if !names.is_empty() {
-                names.extend(qualified(&set.args).into_iter().filter(|name| keys.contains_key(name)));
-            }
-            names.into_iter().collect()
-        })
-        .collect();
+    let selected: Vec<Vec<String>> = sets.iter().zip(&plans).zip(&keys).map(|((set, plan), keys)| asked(set, plan, keys)).collect();
     // Cargo resolves features for the crates it is asked about: fewer than the workspace's may get other features
     // than the whole did, and then a key made from the workspace's graph is not what was linted. So the graph of
     // each selection is read as well (again at once), and a crate is stamped only when both give it one key.
@@ -698,12 +661,27 @@ pub(super) fn clippy(root: &Path, sets: &[String], packages: &[String], stamps: 
     let narrow = unit_graphs(root, &sets, &over);
     let mut failed: Vec<String> = Vec::new();
     let mut code = 0;
+    // The keys whose lint passed here without saying so for another set with the same key.
+    let mut unproven: BTreeSet<String> = BTreeSet::new();
     for (n, narrow) in narrow.into_iter().enumerate() {
-        let (Some(set), Some(plan), Some(keys), Some(base), Some(names)) =
-            (sets.get(n), plans.get(n), keys.get(n), bases.get(n), selected.get(n))
+        let (Some(set), Some(mut plan), Some(keys), Some(base), Some(mut names), Some(whole)) =
+            (sets.get(n), plans.get(n).cloned(), keys.get(n), bases.get(n), selected.get(n).cloned(), graphs.get(n))
         else {
             continue;
         };
+        let mut narrow = narrow?;
+        let again: BTreeMap<String, String> = plan
+            .same
+            .iter()
+            .filter_map(|(name, _)| Some((name.clone(), keys.get(name)?.digest.clone())))
+            .filter(|(_, key)| unproven.contains(key))
+            .collect();
+        if !again.is_empty() {
+            plan.same.retain(|(name, _)| !again.contains_key(name));
+            plan.lint.extend(again);
+            names = asked(set, &plan, keys);
+            narrow = if names.len() == keys.len() { None } else { unit_graph(root, set, &names)? };
+        }
         println!("== clippy {}: {}", set.name, set.describe());
         println!(
             "   {} of {} crates to lint: {} passed before with these inputs, {} the same as another set's",
@@ -718,24 +696,19 @@ pub(super) fn clippy(root: &Path, sets: &[String], packages: &[String], stamps: 
         if names.is_empty() {
             continue;
         }
-        let linted = match narrow? {
-            Some(graph) => crate_keys(&graph, set, &mut sources, base)?,
-            None => keys.clone(),
+        // With no graph of a narrower selection (cargo couldn't say), nothing shows that a key is what was linted.
+        let linted = match &narrow {
+            Some(graph) => crate_keys(graph, set, &mut sources, base)?,
+            None if names.len() == keys.len() => keys.clone(),
+            None => BTreeMap::new(),
         };
-        let (set_code, bad) = lint(root, set, names, keys.len())?;
-        if set_code == 0 {
-            // Best effort: a stamp that can't be written only means the crate is linted again.
-            let agreed: Vec<&String> =
-                plan.lint.iter().filter(|(name, key)| linted.get(*name).is_some_and(|k| k.key == **key)).map(|(_, key)| key).collect();
-            if let Some(dir) = stamps.filter(|_| !agreed.is_empty()) {
-                let _ = std::fs::create_dir_all(dir);
-                for key in agreed {
-                    let _ = std::fs::write(dir.join(key), b"");
-                }
-            }
+        let result = lint(root, set, &names, keys.len(), &base.configuration())?;
+        if result.code == 0 {
+            let read = result.read(set, base, &mut sources)?;
+            unproven.extend(stamp(&plan, &linted, narrow.as_ref().unwrap_or(whole), &read, stamps));
         } else {
-            code = if code == 1 { 1 } else { set_code };
-            failed.extend(bad.into_iter().map(|c| format!("{c} ({})", set.name)));
+            code = if code == 1 { 1 } else { result.code };
+            failed.extend(result.failed.into_iter().map(|c| format!("{c} ({})", set.name)));
         }
     }
     if code != 0 {
@@ -751,6 +724,8 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt as _;
+
+    mod reuse;
 
     fn write(root: &Path, files: &[(&str, &str)]) {
         for (path, text) in files {
@@ -786,14 +761,16 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 
-    /// A `cargo` that only records each `clippy` it is asked for (one line each in `clippy.log`) and answers the
-    /// rest, the unit graphs, as cargo does: a target this machine has no standard library for can be linted.
+    /// A `cargo` that records each `clippy` it is asked for (one line each in `clippy.log`) and is cargo otherwise,
+    /// except that clippy for another target than this machine's does nothing and passes: a machine needn't have
+    /// that target's standard library.
     fn recording_cargo(root: &Path) -> String {
         let path = root.join("recording-cargo");
-        write(
-            root,
-            &[("recording-cargo", "#!/bin/sh\nif [ \"$1\" = clippy ]; then echo \"$*\" >> \"$LOG\"; exit 0; fi\nexec cargo \"$@\"\n")],
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = clippy ]; then\n  echo \"$*\" >> \"$LOG\"\n  case \"$*\" in\n    *\"--target {}\"*) ;;\n    *--target*) exit 0 ;;\n  esac\nfi\nexec cargo \"$@\"\n",
+            host()
         );
+        write(root, &[("recording-cargo", &script)]);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         path.display().to_string()
     }
@@ -812,22 +789,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cfg_names_what_it_reads() {
-        let mut names = BTreeSet::new();
-        scan_cfg(
-            "#[cfg(all(unix, not(feature = \"windows\")))]\nfn a() {}\n#[cfg_attr(target_os = \"linux\", derive(Debug))] struct S;\nif cfg!(simee_no_sdk) {}\nfn my_cfg(x: u8) {}",
-            &mut names,
-        );
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        assert!(names.contains(&"unix") && names.contains(&"target_os") && names.contains(&"simee_no_sdk"), "{names:?}");
-        assert!(!names.contains(&"windows"), "a string is not a name: {names:?}");
-        assert!(!names.contains(&"x"), "`my_cfg(` is not a cfg: {names:?}");
-        let mut env = BTreeSet::new();
-        scan_env("const A: &str = env!(\"CARGO_PKG_NAME\"); let b = option_env!(\"MY_VAR\");", &mut env);
-        assert_eq!(env.iter().map(String::as_str).collect::<Vec<_>>(), ["CARGO_PKG_NAME", "MY_VAR"]);
-    }
-
-    #[test]
     fn features_name_the_packages_they_qualify() {
         let args: Vec<String> =
             ["--features", "simee/openh264,dep?/x plain", "--profile", "ci", "--features=b/y"].iter().map(|s| (*s).to_owned()).collect();
@@ -843,13 +804,14 @@ mod tests {
         );
         assert_eq!(package("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.1").0, "serde");
         assert_eq!(package("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.1").1, None);
+        assert_eq!(package("git+https://example.com/org/dep?rev=a/b#1.0.0").0, "dep");
     }
 
     #[test]
     fn a_crate_is_assigned_to_the_first_set_with_its_inputs_unless_that_set_is_exhaustive() {
         let sets: Vec<Set> =
             ["a", "b", "c"].iter().map(|n| Set::parse(&json!({"name": n, "exhaustive": *n == "c"}).to_string()).expect("set")).collect();
-        let key = |k: &str| Key { key: k.to_owned(), sensitive: false };
+        let key = |k: &str| Key { digest: k.to_owned(), sensitive: false, unprovable: None };
         let keys = vec![
             BTreeMap::from([("x".to_owned(), key("1")), ("y".to_owned(), key("2"))]),
             BTreeMap::from([("x".to_owned(), key("1")), ("y".to_owned(), key("3"))]),
@@ -873,7 +835,7 @@ mod tests {
             .iter()
             .map(|(n, e)| Set::parse(&json!({"name": n, "exhaustive": e}).to_string()).expect("set"))
             .collect();
-        let keys = vec![BTreeMap::from([("x".to_owned(), Key { key: "1".to_owned(), sensitive: false })]); 2];
+        let keys = vec![BTreeMap::from([("x".to_owned(), Key { digest: "1".to_owned(), sensitive: false, unprovable: None })]); 2];
         let plans = assign(&sets, &keys, None, &|_| false);
         assert!(plans[0].lint.contains_key("x") && plans[1].lint.contains_key("x"));
     }
@@ -899,7 +861,8 @@ mod tests {
                 json!({"name": name, "target": target, "program": [program], "env": {"LOG": log.display().to_string(), "CARGO_TARGET_DIR": root.join("target").display().to_string()}}),
             )
         };
-        let sets = [on("linux", &host()), on("windows", "x86_64-pc-windows-msvc"), on("mac", "aarch64-apple-darwin")];
+        // A third target that is no machine's this runs on.
+        let sets = [on("here", &host()), on("windows", "x86_64-pc-windows-msvc"), on("arm", "aarch64-unknown-linux-musl")];
         assert_eq!(clippy(root, &sets, &[], None).expect("ran"), 0);
         let lines: Vec<String> = std::fs::read_to_string(&log).expect("log").lines().map(str::to_owned).collect();
         assert_eq!(lines.len(), 3, "{lines:?}");
@@ -911,7 +874,7 @@ mod tests {
             );
             assert!(line.contains("--no-deps") && line.contains("--keep-going"), "{line}");
         }
-        assert!(lines[1].contains("--target x86_64-pc-windows-msvc") && lines[2].contains("--target aarch64-apple-darwin"));
+        assert!(lines[1].contains("--target x86_64-pc-windows-msvc") && lines[2].contains("--target aarch64-unknown-linux-musl"));
     }
 
     #[test]
@@ -956,12 +919,12 @@ mod tests {
         assert_eq!(clippy(root, &sets, &[], Some(&stamps)).expect("ran"), 0);
         assert_eq!(runs().len(), 1, "everything passed with these inputs: nothing to lint");
         // A change to `core` lints it and `app`, which uses it; `plain` stays.
-        write(root, &[("core/src/lib.rs", "pub fn id(x: i32) -> i32 {\n    x + 0\n}\n")]);
+        write(root, &[("core/src/lib.rs", "pub fn id(x: i32) -> i32 {\n    x + 1\n}\n")]);
         assert_eq!(clippy(root, &sets, &[], Some(&stamps)).expect("ran"), 0);
         let last = runs().pop().expect("a run");
         assert!(last.contains("-p core") && last.contains("-p app") && !last.contains("plain"), "{last}");
         // A change to `app` lints `app` alone.
-        write(root, &[("app/src/lib.rs", "pub fn id(x: i32) -> i32 {\n    core::id(x) + 0\n}\n")]);
+        write(root, &[("app/src/lib.rs", "pub fn id(x: i32) -> i32 {\n    core::id(x) + 1\n}\n")]);
         assert_eq!(clippy(root, &sets, &[], Some(&stamps)).expect("ran"), 0);
         let last = runs().pop().expect("a run");
         assert!(last.contains("-p app") && !last.contains("-p core") && !last.contains("plain"), "{last}");
@@ -1022,8 +985,6 @@ mod tests {
         assert_eq!(clippy(root, &sets, &["plain".to_owned(), "elsewhere".to_owned()], None).expect("ran"), 0);
         let lines = std::fs::read_to_string(&log).expect("log");
         assert!(lines.contains("-p plain") && !lines.contains("-p core") && !lines.contains("elsewhere"), "{lines}");
-        assert_eq!(clippy(root, &sets, &["elsewhere".to_owned()], None).expect("ran"), 0, "no crate here is reached");
-        assert_eq!(std::fs::read_to_string(&log).expect("log").lines().count(), 1);
     }
 
     /// A lint that fails today fails here, in the set it fails in and in no other: one fixture for each way a set

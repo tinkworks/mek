@@ -341,7 +341,7 @@ whole workspace, so a change to one crate built every dependency again per targe
 
 ```js
 await clippy({
-  when: linux,
+  when: p.linux.run && p.reach.crates.length > 0, // an empty `packages` is refused, not taken for a pass
   packages: p.reach.crates, // the crates the change reaches: `plan({ reach: true })`
   sets: [
     { name: "linux", profile: "ci" },
@@ -354,26 +354,38 @@ await clippy({
 
 A set takes `lint`'s options (`features`, `noDefaultFeatures`, `profile`, `target`, `cfg`, `env`, `workspace`) and a `name`,
 which diagnostics carry (`= mek: in crate `x`, set `mac` (aarch64-apple-darwin, ...)` after clippy's own text). `exhaustive:
-true` lints every crate in that set. `packages` is the crates to lint; without it, the workspace's. A set's `env` is the
-set's own, so two sets can differ in it.
+true` lints every crate in that set. `packages` is the crates to lint; without it, the workspace's. An empty list is refused
+unless `when` is false, and a call whose crates are in no set's workspace exits 2: linting nothing is never a pass. A set's
+`env` is the set's own, so two sets can differ in it.
 
 What it does, in `mek tool clippy` on one machine and one target directory:
 
 - **Keys.** For each set, cargo's unit graph (`--unit-graph`, compiles nothing) gives every unit below a crate: each
-  dependency's version, features, profile and target. A crate's key is that graph, the source of the crate and of every path
-  dependency below it, rustc's and clippy's version, and `Cargo.toml`, `clippy.toml`, `rust-toolchain` and
-  `.cargo/config.toml` of the workspace and above it.
+  dependency's version, features, profile and target. A crate's key is that graph, every file in the directory of the crate
+  and of each path dependency below it, `Cargo.lock`'s commit or checksum of every other dependency, rustc's and clippy's
+  version, `Cargo.toml`, `rust-toolchain` and `.cargo/config.toml` of the workspace and every directory above it, every
+  `clippy.toml` and `.clippy.toml` from the crate's directory (and `CLIPPY_CONF_DIR`) up, and the variables that configure
+  cargo, rustc and clippy.
+- **What can't be proved unchanged is linted.** A crate above a build script or a procedural macro of the repository has no
+  stamp, as these can read anything; nor has one above a vendored dependency, one whose lints include clippy's `cargo`
+  group, or any when a cargo configuration file includes another. A lint can also read what no key holds: `#[path]`,
+  `include!` or a macro that names a file outside the package, or `env!` of a variable of the machine. rustc lists every file
+  and variable it read (its dep-info), so after a pass the tool compares that list with what it hashed, for the crate and
+  every path dependency; on any difference there is no stamp, and no other target is answered from that lint. It prints
+  `linted every time:` and the reason. A scan of the source for such names would miss a path that a macro puts together.
+  Not seen: what a downloaded dependency's build script or procedural macro reads from the machine without telling rustc.
 - **One lint per key.** The sets run in order; a crate is linted in the first set that gives it its key and skipped in the
   later sets that give it the same, and not at all when a stamp (a file named by the key, in the warm slot's `CARGO_HOME`)
   says it passed with this key. A stamp is written only when the set's whole clippy passed, so a failure is never reused.
   The sets share one target directory, so a unit that two graphs have in common is built once.
-- **A target only where it can differ.** The key holds the target, the `--cfg` names and the set's environment only for a
-  crate that can tell them apart: its source or a path dependency's names an operating system, `unix`, `windows`, a
-  `target_*` or one of the set's own cfgs inside a `cfg`, `cfg_attr` or `cfg!`, or reads a variable of the set's `env` with
-  `env!`; or it has a build script, a `[target.*]` table, or names an API whose types change with the platform (`libc::`,
-  `c_long`, `std::os::`). Every other crate has the same key on every target, and its unit graph is the same unless a
-  target-specific dependency differs, which is in the key too. one-unit's `platforms` answers the same question for macOS and
-  Linux (`plan({ reach })`); the scan here has no target list, so Windows and aarch64 Linux are covered the same way.
+- **A target only where it can't differ.** The key holds the target, the `--cfg` names and the set's environment unless the
+  crate surely can't tell them apart: it and everything below it are packages of the repository with no build script, whose
+  files nowhere have a word such as `unix`, `windows`, `os`, `arch`, `extern`, `c_long` or `target_*`, or a cfg or variable
+  of the set. A downloaded dependency can have another interface on another target, so a crate that has one is linted on
+  each; so is every crate on `wasm32`, or when cargo's configuration has `rustflags`. The other crates have one key on every
+  target *named*: cargo plans a set without a `target` differently (its dependencies are built for the machine), so such a
+  set, as `linux` above, shares no key with one that has a target, only with other sets without one. one-unit's `platforms`
+  answers the same question for macOS and Linux (`plan({ reach })`).
 - **Features.** A crate whose unit graph is the same with and without a feature set is linted once, by the same rule. The
   default run is not redundant beside the codec run in general: features add code, and a lint can be in the code the
   default run compiles and not in the codec run's (an import only a feature uses, `cfg(not(feature = ...))`). What is

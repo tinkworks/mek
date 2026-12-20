@@ -643,11 +643,10 @@ impl Options<'_> {
                     .collect::<Result<Vec<_>, _>>()?
             }
         };
-        // An empty `packages` is a change that reaches no crate: nothing to lint, not the whole workspace.
-        if self.fields.contains_key("packages") && packages.is_empty() {
-            return Err(
-                self.refuse("`packages` names the crates to lint; leave it out for the workspace, skip the call with `when` for none")
-            );
+        // An empty `packages` is a change that reaches no crate: nothing to lint, not the whole workspace, and never a
+        // pass. A call that `when` skips is checked too, and runs nothing.
+        if self.fields.contains_key("packages") && packages.is_empty() && self.fields.get("when") != Some(&Value::Bool(false)) {
+            return Err(self.refuse("`packages` is empty: leave it out for the workspace, or skip the call with `when: false`"));
         }
         for package in packages {
             argv.extend(["--package".to_owned(), package]);
@@ -968,6 +967,14 @@ mod tests {
         for options in refused {
             assert!(run("clippy", options.clone()).is_err(), "{options}");
         }
+    }
+
+    /// `when: p.reach.crates.length > 0` skips the call, whose options are checked all the same.
+    #[test]
+    fn clippy_takes_no_crates_only_when_it_is_skipped() {
+        let of = |when: bool| run("clippy", json!({"sets": [{"name": "a"}], "packages": [], "when": when}));
+        assert!(of(false).is_ok());
+        assert!(of(true).expect_err("refused").contains("`packages` is empty"));
     }
 
     #[test]
