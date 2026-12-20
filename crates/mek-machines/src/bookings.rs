@@ -62,6 +62,24 @@ pub struct Booked {
     pub cost: Option<Cents>,
     /// Whether it is closed: settled or released.
     pub closed: bool,
+    /// The month past its limit with this booking in it. Only [`Bookings::book`] gives it, for a
+    /// budget that [warns](Budget::warns); it isn't kept.
+    pub over: Option<Over>,
+}
+
+/// A month's sum past a limit that only warns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Over {
+    pub month: Month,
+    /// What was spent or booked in it, with the new booking.
+    pub committed: Cents,
+    pub limit: Cents,
+}
+
+impl std::fmt::Display for Over {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} was spent or booked in {}, past the limit of {}", self.committed, self.month, self.limit)
+    }
 }
 
 /// A month's spending for one tenant.
@@ -73,6 +91,8 @@ pub struct Spent {
     pub settled: Cents,
     /// The most that open bookings may cost.
     pub booked: Cents,
+    /// Whether the limit only warns ([`Budget::warns`]).
+    pub warns: bool,
 }
 
 impl Spent {
@@ -107,7 +127,12 @@ pub trait Bookings: Send + Sync {
     /// Sets `tenant`'s budget: its limit and its server's price for 30 days.
     fn set_budget<'a>(&'a self, tenant: &'a str, budget: Budget) -> BoxFut<'a, Result<(), BookingError>>;
 
-    /// Books the most `ask`'s machine can cost, unless that passes its tenant's limit this month.
+    /// Makes every stored limit a cap again. A start of mek calls it before it sets the budgets it was given,
+    /// so a tenant whose entry is gone or mistyped never keeps a limit that only warns.
+    fn caps(&self) -> BoxFut<'_, Result<(), BookingError>>;
+
+    /// Books the most `ask`'s machine can cost. When that passes its tenant's limit this month it is
+    /// refused, or booked with [`Booked::over`] when the budget only [warns](Budget::warns).
     fn book<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Booked, BookingError>>;
 
     /// Records the machine the provider made for booking `id`.
@@ -139,11 +164,12 @@ fn most(ask: &Ask) -> Result<Cents, BookingError> {
     ask.size.cost(ask.time_limit).ok_or(BookingError::Refused(Refusal::Overflow))
 }
 
-/// Whether `asked` fits under `spent`'s limit.
-fn fits(spent: &Spent, asked: Cents) -> Result<(), BookingError> {
+/// Whether `asked` fits under `spent`'s limit; past a limit that only warns, by how much.
+fn fits(spent: &Spent, month: Month, asked: Cents) -> Result<Option<Over>, BookingError> {
     let committed = spent.committed();
     match committed.checked_add(asked) {
-        Some(sum) if sum <= spent.limit => Ok(()),
+        Some(sum) if sum <= spent.limit => Ok(None),
+        Some(sum) if spent.warns => Ok(Some(Over { month, committed: sum, limit: spent.limit })),
         Some(_) => Err(BookingError::Refused(Refusal::AtLimit { committed, asked, limit: spent.limit })),
         None => Err(BookingError::Refused(Refusal::Overflow)),
     }
@@ -170,7 +196,8 @@ impl MemBookings {
 impl Mem {
     fn month(&self, tenant: &str, month: Month) -> Result<Spent, BookingError> {
         let budget = self.budgets.get(tenant).ok_or_else(|| BookingError::NoTenant(tenant.to_owned()))?;
-        let mut m = Spent { limit: budget.limit, server: budget.server_in(month), settled: Cents::ZERO, booked: Cents::ZERO };
+        let mut m =
+            Spent { limit: budget.limit, server: budget.server_in(month), settled: Cents::ZERO, booked: Cents::ZERO, warns: budget.warns };
         for b in self.bookings.values().filter(|b| b.tenant == tenant && b.month == month) {
             match (b.closed, b.cost) {
                 (false, _) => m.booked = Cents(m.booked.0.saturating_add(b.most.0)),
@@ -197,6 +224,13 @@ impl Bookings for MemBookings {
         Box::pin(std::future::ready(Ok(())))
     }
 
+    fn caps(&self) -> BoxFut<'_, Result<(), BookingError>> {
+        for budget in lock(&self.inner).budgets.values_mut() {
+            budget.warns = false;
+        }
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn book<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Booked, BookingError>> {
         let result = (|| {
             let mut inner = lock(&self.inner);
@@ -205,7 +239,7 @@ impl Bookings for MemBookings {
             }
             let month = Month::of(ask.now);
             let most = most(ask)?;
-            fits(&inner.month(&ask.tenant, month)?, most)?;
+            let over = fits(&inner.month(&ask.tenant, month)?, month, most)?;
             let booked = Booked {
                 id: ask.id.clone(),
                 tenant: ask.tenant.clone(),
@@ -216,9 +250,10 @@ impl Bookings for MemBookings {
                 machine: None,
                 cost: None,
                 closed: false,
+                over: None,
             };
             inner.bookings.insert(ask.id.clone(), booked.clone());
-            Ok(booked)
+            Ok(Booked { over, ..booked })
         })();
         Box::pin(std::future::ready(result))
     }
@@ -262,7 +297,7 @@ impl Bookings for MemBookings {
 pub mod conformance {
     use std::time::Duration;
 
-    use super::{Ask, BookingError, Bookings};
+    use super::{Ask, BookingError, Bookings, Over};
     use crate::ledger::{Budget, Refusal};
     use crate::money::{Cents, Month, Size};
 
@@ -283,6 +318,7 @@ pub mod conformance {
     pub async fn run(store: &dyn Bookings) {
         a_booking_counts_its_most_until_settled(store).await;
         past_the_limit_nothing_is_booked(store).await;
+        past_a_limit_that_warns_it_books_and_says_so(store).await;
         a_release_costs_nothing_and_closing_twice_changes_nothing(store).await;
         ids_are_checked_and_unique(store).await;
         a_tenant_without_a_budget_gets_no_machine(store).await;
@@ -290,7 +326,7 @@ pub mod conformance {
     }
 
     async fn a_booking_counts_its_most_until_settled(store: &dyn Bookings) {
-        store.set_budget("t1", Budget { limit: Cents(2_500), server: Cents(0) }).await.expect("budget");
+        store.set_budget("t1", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
         let b = store.book(&ask("aaaaaaa1", "t1", 1)).await.expect("book");
         assert_eq!((b.most, b.closed, b.machine.as_deref()), (Cents(37), false, None));
         store.placed("aaaaaaa1", "148e21ea7e5089").await.expect("placed");
@@ -306,8 +342,8 @@ pub mod conformance {
 
     async fn past_the_limit_nothing_is_booked(store: &dyn Bookings) {
         // $1.00 with a $0.20 server: 37 cents twice fits, a third time doesn't.
-        store.set_budget("t2", Budget { limit: Cents(100), server: Cents(20) }).await.expect("budget");
-        let server = Budget { limit: Cents(100), server: Cents(20) }.server_in(Month::of(NOW));
+        store.set_budget("t2", Budget { limit: Cents(100), server: Cents(20), warns: false }).await.expect("budget");
+        let server = Budget { limit: Cents(100), server: Cents(20), warns: false }.server_in(Month::of(NOW));
         store.book(&ask("bbbbbbb1", "t2", 1)).await.expect("first");
         store.book(&ask("bbbbbbb2", "t2", 1)).await.expect("second");
         let refused = store.book(&ask("bbbbbbb3", "t2", 1)).await;
@@ -317,8 +353,25 @@ pub mod conformance {
         assert_eq!(store.open("t2").await.expect("open").len(), 2);
     }
 
+    async fn past_a_limit_that_warns_it_books_and_says_so(store: &dyn Bookings) {
+        let warns = Budget { limit: Cents(50), server: Cents(0), warns: true };
+        store.set_budget("t7", warns).await.expect("budget");
+        assert_eq!(store.book(&ask("ggggggg1", "t7", 1)).await.expect("under it").over, None);
+        let over = store.book(&ask("ggggggg2", "t7", 1)).await.expect("past it").over;
+        assert_eq!(over, Some(Over { month: Month::of(NOW), committed: Cents(74), limit: Cents(50) }));
+        let month = store.month("t7", Month::of(NOW)).await.expect("month");
+        assert_eq!((month.booked, month.warns), (Cents(74), true), "the sum counts what passed the limit");
+        // Set back to a cap, it refuses again; so it does after `caps`, when nothing sets it anew.
+        let at_limit = Err(BookingError::Refused(Refusal::AtLimit { committed: Cents(74), asked: Cents(37), limit: Cents(50) }));
+        store.set_budget("t7", Budget { warns: false, ..warns }).await.expect("budget");
+        assert_eq!(store.book(&ask("ggggggg3", "t7", 1)).await, at_limit);
+        store.set_budget("t7", warns).await.expect("budget");
+        store.caps().await.expect("caps");
+        assert_eq!(store.book(&ask("ggggggg3", "t7", 1)).await, at_limit);
+    }
+
     async fn a_release_costs_nothing_and_closing_twice_changes_nothing(store: &dyn Bookings) {
-        store.set_budget("t3", Budget { limit: Cents(2_500), server: Cents(0) }).await.expect("budget");
+        store.set_budget("t3", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("ccccccc1", "t3", 1)).await.expect("book");
         store.release("ccccccc1").await.expect("release");
         store.settle("ccccccc1", Cents(9)).await.expect("settle after release");
@@ -330,7 +383,7 @@ pub mod conformance {
     }
 
     async fn ids_are_checked_and_unique(store: &dyn Bookings) {
-        store.set_budget("t4", Budget { limit: Cents(2_500), server: Cents(0) }).await.expect("budget");
+        store.set_budget("t4", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("ddddddd1", "t4", 1)).await.expect("book");
         assert_eq!(store.book(&ask("ddddddd1", "t4", 1)).await, Err(BookingError::BadId("ddddddd1".to_owned())));
         assert_eq!(store.book(&ask("a-b", "t4", 1)).await, Err(BookingError::BadId("a-b".to_owned())));
@@ -341,8 +394,8 @@ pub mod conformance {
     }
 
     async fn tenants_are_apart(store: &dyn Bookings) {
-        store.set_budget("t5", Budget { limit: Cents(40), server: Cents(0) }).await.expect("budget");
-        store.set_budget("t6", Budget { limit: Cents(40), server: Cents(0) }).await.expect("budget");
+        store.set_budget("t5", Budget { limit: Cents(40), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t6", Budget { limit: Cents(40), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("fffffff1", "t5", 1)).await.expect("t5");
         store.book(&ask("fffffff2", "t6", 1)).await.expect("t6 has its own limit");
         assert_eq!(store.open("t5").await.expect("open").len(), 1);

@@ -15,18 +15,35 @@ const SIMEE: &str = "apps/mek/tests/pipelines/simee.js";
 
 /// What a pipeline may call, and the options each call takes. `plan` takes one more argument.
 const ACTIONS: &[(&str, &[&str])] = &[
-    ("check", &["when", "features", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
+    ("check", &["when", "features", "incremental", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
     ("checkUnsafe", &["when"]),
+    ("clippy", &["when", "sets", "packages"]),
     ("dependencyPolicy", &["when"]),
-    ("docs", &["when", "features", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
+    ("docs", &["when", "features", "incremental", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
     ("format", &["when", "files", "workspace"]),
-    ("lint", &["when", "features", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
+    ("lint", &["when", "features", "incremental", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
     ("lockRules", &["when", "warn", "allowDuplicate", "second"]),
     ("publicApi", &["when"]),
     ("repoRules", &["when"]),
+    ("rustdoc", &["when", "features", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace", "runs"]),
     ("shellLint", &["when"]),
     ("shellTest", &["when", "paths"]),
-    ("test", &["when", "features", "noDefaultFeatures", "packages", "env", "profile", "threads", "ignored", "filter", "workspace"]),
+    (
+        "test",
+        &[
+            "when",
+            "features",
+            "incremental",
+            "noDefaultFeatures",
+            "packages",
+            "env",
+            "profile",
+            "threads",
+            "ignored",
+            "filter",
+            "workspace",
+        ],
+    ),
     ("textLint", &["when"]),
     ("unusedDependencies", &["when"]),
     ("verify", &["when", "check"]),
@@ -66,8 +83,28 @@ fn value_of(name: &str, key: &str, value: &Value) -> Result<(), String> {
                     None => crate_name(f),
                 })
         }
-        "noDefaultFeatures" => value.is_boolean(),
-        "packages" => strings(&crate_name),
+        "incremental" | "noDefaultFeatures" => value.is_boolean(),
+        // Up to the 512 mek takes, as `packages: p.reach.crates` can name every crate. For the functions that run one
+        // cargo command, an empty list is the workspace, as in mek.
+        "packages" => value.as_array().is_some_and(|crates| {
+            (!crates.is_empty() || matches!(name, "check" | "docs" | "lint" | "rustdoc" | "test"))
+                && crates.len() <= 512
+                && crates.iter().all(|c| c.as_str().is_some_and(crate_name))
+        }),
+        // `clippy`: each set is a `lint`'s options with a name of its own, checked as `lint`'s are.
+        "sets" => value.as_array().is_some_and(|sets| {
+            let known = ["name", "exhaustive", "features", "target", "noDefaultFeatures", "cfg", "env", "profile", "workspace"];
+            (1..=8).contains(&sets.len())
+                && sets.iter().all(|set| {
+                    let Some(fields) = set.as_object() else { return false };
+                    fields.get("name").and_then(Value::as_str).is_some_and(crate_name)
+                        && fields.keys().all(|k| known.contains(&k.as_str()))
+                        && fields
+                            .iter()
+                            .filter(|(k, _)| !matches!(k.as_str(), "name" | "exhaustive"))
+                            .all(|(k, v)| value_of(name, k, v).is_ok())
+                })
+        }),
         "profile" => value
             .as_str()
             .is_some_and(|p| named(p, |c| c.is_ascii_lowercase(), |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')),
@@ -418,6 +455,9 @@ async fn simees_linux_jobs_run_as_mek_calls() {
             r#""cfg":["simee_no_apple_sdk"],"env":{"LIBSQLITE3_SYS_USE_PKG_CONFIG":"1"},"noDefaultFeatures":true,"profile":"ci","target":"aarch64-apple-darwin""#,
         ),
         ("lint", r#""workspace":"desktop""#),
+        // The doc lints of the crates the change reaches, on Linux and for the Mac.
+        ("rustdoc", r#""packages":["simee","simee-core"],"profile":"ci""#),
+        ("rustdoc", r#""target":"aarch64-apple-darwin""#),
         ("lint", r#""target":"x86_64-pc-windows-msvc""#),
         ("check", r#""packages":["simee-core","simee-body"],"target":"wasm32-unknown-unknown""#),
     ] {
@@ -438,9 +478,46 @@ async fn simee_compiles_nothing_when_no_crate_is_reached() {
     mek.until("all 18 jobs are known", |jobs| jobs.len() == 18).await;
     let begun = mek.begun();
     assert_eq!(begun.len(), 7, "{begun:#?}");
-    assert!(!begun.iter().any(|key| ["lint ", "docs ", "test ", "check "].iter().any(|name| key.starts_with(name))), "{begun:#?}");
+    assert!(!begun.iter().any(|key| ["lint ", "rustdoc ", "test ", "check "].iter().any(|name| key.starts_with(name))), "{begun:#?}");
     mek.finish(true, |_| true);
     assert!(mek.green(&run.await.expect("the run")));
+}
+
+/// `clippy` takes the crates a change reaches and every target and feature set in one call: one job, however many sets.
+#[tokio::test]
+async fn clippy_takes_the_reached_crates_and_all_its_sets_in_one_job() {
+    let mek = Mek { reached: Arc::new(vec!["simee", "simee-core"]), ..Mek::new(&["linux"]) };
+    let code = r#"
+      const p = await plan({ check: { linux: { paths: ["**"] } }, reach: true });
+      await clippy({
+        when: p.linux,
+        packages: p.reach.crates,
+        sets: [
+          { name: "linux", profile: "ci" },
+          { name: "codecs", profile: "ci", features: ["simee/openh264"] },
+          { name: "mac", target: "aarch64-apple-darwin", noDefaultFeatures: true, cfg: ["simee_no_apple_sdk"] },
+        ],
+      });
+    "#;
+    let run = mek.run(code, &[]);
+    mek.until("the job is known", |jobs| jobs.len() == 1).await;
+    let begun = mek.begun();
+    assert_eq!(begun.len(), 1, "{begun:#?}");
+    assert!(begun[0].starts_with("clippy ") && begun[0].contains(r#""packages":["simee","simee-core"]"#), "{begun:#?}");
+    mek.finish(true, |_| true);
+    assert!(mek.green(&run.await.expect("the run")));
+    for (code, message) in [
+        ("await clippy({ sets: [] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a', version: '1' }] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a', target: 'x86_64-unknown-freebsd' }] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a b' }] })", "`sets` can't be"),
+    ] {
+        let mek = Mek::new(&["rust"]);
+        let outcome = mek.run(code, &[]).await.expect("the run");
+        let error = outcome.result.as_ref().expect_err(code);
+        assert!(error.message_lossy().contains(message), "{code}: {error:?}");
+        assert!(mek.begun().is_empty(), "{code}");
+    }
 }
 
 /// The options simee needs take data only: no command, URL, version, path out of the repository or toolchain variable.

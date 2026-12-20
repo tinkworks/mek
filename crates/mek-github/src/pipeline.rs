@@ -9,6 +9,7 @@
 //! work, with GitHub's token, is done by the worker that runs the program.
 
 use crate::api::{Error, File, InstallationApi, Sha, TreeEntry};
+use crate::archive;
 use crate::commands;
 use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
@@ -25,7 +26,7 @@ use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId
 use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramOptions, Runtime};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -59,19 +60,19 @@ pub(crate) const MAX_SOURCE: usize = 64 << 10;
 /// What a pipeline may call, and the options each takes. Only the functions that need no machine are here.
 /// Every function but `plan` takes `when`; `plan`'s one object is its config, whose keys are listed here.
 const FUNCTIONS: &[(&str, &[&str])] = &[
-    ("actions", &["inputs", "when", "workflow"]),
-    ("lockRules", &["allowDuplicate", "second", "stale", "warn", "when"]),
-    ("nagz", &["allowWarnings", "when"]),
+    ("actions", &["inputs", "report", "when", "workflow"]),
+    ("lockRules", &["allowDuplicate", "report", "second", "stale", "warn", "when"]),
+    ("nagz", &["allowWarnings", "report", "when"]),
     ("plan", &["check", "full", "nothing", "reach", "strict"]),
-    ("provenance", &["when"]),
-    ("repoRules", &["when"]),
+    ("provenance", &["report", "when"]),
+    ("repoRules", &["report", "when"]),
 ];
 
 /// The most files a `bazel()` fetch phase's key reads: `MODULE.bazel` and what it includes.
 const MAX_BAZEL_FILES: usize = 32;
 
 /// The options every machine function ([`commands::MACHINE`]) takes besides its own.
-const MACHINE_OPTIONS: &[&str] = &["on", "when"];
+const MACHINE_OPTIONS: &[&str] = &["on", "report", "when"];
 
 /// The options `function` takes: a function that needs no machine's, or a machine function's with
 /// [`MACHINE_OPTIONS`]. A function mek doesn't have takes none.
@@ -313,6 +314,9 @@ fn refuse(message: String) -> HostValue {
     HostError::located("TypeError", message)
 }
 
+/// Why a machine function has no answer for a fork's pull request, or for a merge group, which can hold one.
+const NOT_FOR_A_FORK: &str = "a fork's code gets no machine: this is a fork's pull request, or a merge group, which can hold one";
+
 /// What the program gets when mek, not the program, failed: the run isn't judged, and is run again.
 const MEK_FAILED: &str = "mek failed to do this, and will run the pipeline again";
 
@@ -357,10 +361,37 @@ fn arguments(name: &str, options: &[&str], arguments: Option<Value>) -> Result<V
             {
                 return Err(format!("{name}: `when` must be true or false"));
             }
+            if let Some(report) = fields.get("report") {
+                report.as_str().and_then(report_name).ok_or_else(|| {
+                    format!("{name}: `report` must be a name of 1 to {MAX_REPORT} letters, digits, `.`, `_` or `-`, not `{VERDICT}`")
+                })?;
+            }
         }
         _ => return Err(format!("{name}: takes one object of options")),
     }
     Ok(arguments)
+}
+
+/// The longest name a call's `report` may have.
+const MAX_REPORT: usize = 64;
+
+/// `name` if a call's `report` may be it: it becomes the check `mek / <name>`, so it is short, plain and never the
+/// verdict's own name.
+fn report_name(name: &str) -> Option<&str> {
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    (plain && !name.is_empty() && name.len() <= MAX_REPORT && name != VERDICT).then_some(name)
+}
+
+/// A call's arguments without its `report`, and the name it gave. The name isn't part of what the job is: adding
+/// one to a call keeps the job's name, its inputs and every answer reused for it.
+pub(crate) fn take_report(arguments: Value) -> (Value, Option<String>) {
+    let Value::Array(mut list) = arguments else { return (arguments, None) };
+    let Some(Value::Object(fields)) = list.first_mut() else { return (Value::Array(list), None) };
+    let report = fields.remove("report").and_then(|name| name.as_str().map(str::to_owned));
+    if fields.is_empty() {
+        list.clear();
+    }
+    (Value::Array(list), report)
 }
 
 /// The one object of options a call took, or none when it took none.
@@ -566,6 +597,13 @@ fn workspace_manifests(entries: &[TreeEntry]) -> Vec<&TreeEntry> {
     manifests
 }
 
+/// The packages by path of the workspace whose `Cargo.lock` is `lock`: a manifest of any other name belongs to no
+/// member, such as a standalone crate with no lockfile. `None` when the lockfile can't be read.
+fn locked_by_path(lock: &str) -> Option<BTreeSet<String>> {
+    let graph = one_unit::deps::graph(lock)?;
+    Some(graph.into_iter().filter(|uses| uses.package.source.is_none()).map(|uses| uses.package.name).collect())
+}
+
 /// Whether `reach.platforms` can depend on the file at `path`: a source one-unit's `platforms` reads or names, or a
 /// manifest, which says where a package's files end.
 fn platform_input(path: &str) -> bool {
@@ -644,7 +682,12 @@ fn validate_call(function: &str, arguments: &Value) -> Result<(), String> {
         "lockRules" => lock_options(function, arguments).map(|_| ()),
         "actions" => crate::actions::options(options_of(arguments)).map(|_| ()),
         f if commands::is_machine(f) => {
-            workspace(arguments).and_then(|_| place(arguments)).and_then(|_| commands::command(f, options_of(arguments))).map(|_| ())
+            workspace(arguments)
+                .and_then(|_| place(arguments))
+                .and_then(|_| commands::command(f, options_of(arguments)))
+                // `archive: "yes"` is refused here, not read as no `archive` at the job's dispatch.
+                .and_then(|_| commands::archived(f, options_of(arguments)))
+                .map(|_| ())
         }
         _ => Ok(()),
     }
@@ -714,19 +757,20 @@ fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, 
     let said = done.report.as_ref().map_or("", |r| r.summary.as_str());
     let cut = if start > 0 || done.dropped > 0 { "Only the log's end is here.\n\n" } else { "" };
     let time = time_line(&done.timing, done.report.as_ref().map(|r| &r.phases));
-    let summary = format!("{said}\n\n{time}\n\n{cut}```\n{tail}\n```\n");
+    let over = done.over.map_or_else(String::new, |over| format!("Booked past the budget: {over}.\n\n"));
+    let summary = format!("{said}\n\n{over}{time}\n\n{cut}```\n{tail}\n```\n");
     Answer::new(outcome, value, &summary)
 }
 
 /// Where a machine job's time went, from its dispatch to its answer, as one line of its check: mek's calls,
 /// then the machine's phases. What the machine reports leaves its boot and the report's way back, which is
 /// the rest of `report_ms`.
-fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<&machine::Phases>) -> String {
+pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<&machine::Phases>) -> String {
     let secs = |ms: u64| format!("{}.{:02} s", ms / 1000, ms % 1000 / 10);
     let steps = if timing.start_steps.is_empty() { String::new() } else { format!(" ({})", timing.start_steps) };
     let mut parts = vec![format!("start {}{steps}", secs(timing.start_ms))];
     if let Some(p) = phases {
-        let on_machine = p.spec_ms.saturating_add(p.fetch_ms).saturating_add(p.run_ms);
+        let on_machine = p.spec_ms.saturating_add(p.fetch_ms).saturating_add(p.run_ms).saturating_add(p.publish_ms);
         parts.push(format!("boot and report {}", secs(timing.report_ms.saturating_sub(on_machine))));
         parts.push(format!("spec {}", secs(p.spec_ms)));
         parts.push(format!("source {}", secs(p.source_ms)));
@@ -734,6 +778,9 @@ fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<&machine::P
         let rest = p.fetch_ms.saturating_sub(p.source_ms).saturating_sub(p.ready_ms);
         parts.push(format!("fetch phase {}", secs(rest)));
         parts.push(format!("command {}", secs(p.run_ms)));
+        if p.publish_ms > 0 {
+            parts.push(format!("publish {}", secs(p.publish_ms)));
+        }
     } else {
         parts.push(format!("waiting {}", secs(timing.report_ms)));
     }
@@ -827,11 +874,15 @@ pub(crate) struct Context<'a> {
     pub(crate) base: &'a Sha,
     /// GitHub's merge: the files tested.
     pub(crate) merge: &'a Sha,
+    /// The commit the checks are on: the branch's, or the merge group's.
+    pub(crate) head: &'a Sha,
     /// What the program gets as `change`.
     pub(crate) change: Value,
     /// Whether a job of this change may take an answer from the owner's machine (the `trust` setting, mek#46): only
     /// for a pull request from the repository itself, and only a [neutral](commands::is_neutral) function's.
     pub(crate) trust_local: bool,
+    /// Whether the change comes from the repository itself, not a fork: only then does a job get a machine.
+    pub(crate) own: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
     /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
@@ -877,6 +928,8 @@ struct Ran {
     failure: Option<Error>,
     /// Machine jobs on their way, by job: started when the call is made, so a program's calls run at once.
     machines: BTreeMap<JobId, tokio::task::JoinHandle<Result<Done, String>>>,
+    /// The builds a partitioned `test()`'s shares wait for, by [`archive::key`] (#407).
+    builds: archive::Builds,
     /// The specs computed at the call (`bazel()`'s, with its fetch phase), by job: a second attempt runs the same.
     prepared: BTreeMap<JobId, Spec>,
     /// Jobs answered from an earlier result.
@@ -885,6 +938,10 @@ struct Ran {
     computed: i64,
     /// The time spent computing jobs, in milliseconds.
     computed_ms: i64,
+    /// The jobs whose call named a `report`, by that name: each gets its own check, `mek / <name>`, as it ends.
+    reports: BTreeMap<String, JobId>,
+    /// The names in `reports` whose check is on GitHub, by this run.
+    reported: BTreeSet<String>,
 }
 
 impl Context<'_> {
@@ -923,6 +980,9 @@ impl Context<'_> {
         if let Some(failure) = ran.failure {
             return Err(failure);
         }
+        // A job the program never waited on, or whose check GitHub refused above: its check goes up before the run
+        // ends, and a failure now leaves the run open to be tried again, as any other failure of GitHub's.
+        self.report_rest(&mut ran).await?;
         let error = match &outcome {
             Ok(outcome) => outcome.result.as_ref().err().map(|e| format!("{}: {}", e.kind.name(), e.message_lossy())),
             Err(interrupted) => Some(format!("interrupted: {interrupted:?}")),
@@ -934,19 +994,96 @@ impl Context<'_> {
         let run = self.store.end(self.held, ending, &summary).await.map_err(Error::Runs)?;
         let timing = Timing {
             push_to_verdict_ms: None,
-            webhook_ms: self.push_time.map(|push| self.receipt.saturating_sub(push)),
+            webhook_ms: self.push_time.map(|push| self.receipt.saturating_sub(push).max(0)),
             run_ms: end_at.saturating_sub(self.receipt),
             reused_jobs: ran.reused,
             computed_jobs: ran.computed,
             open_jobs,
             computed_ms: ran.computed_ms,
+            api_calls: None,
         };
         Ok((run, timing))
     }
 
-    /// Starts `job` on a machine, unless this mek has none: then waiting on it answers so. `prepared` is
-    /// its spec when the call already made it (`bazel()`'s, which reads files).
-    fn dispatch(&self, job: &Job, prepared: Option<Spec>) -> tokio::task::JoinHandle<Result<Done, String>> {
+    /// The check `mek / <name>` of a call that named a `report`.
+    fn report_check(name: &str) -> String {
+        format!("{VERDICT} / {name}")
+    }
+
+    /// What identifies a job's checks of this run, the answer apart: the same files give the same id.
+    fn report_id(&self, name: &str) -> String {
+        format!("{} {name}", external_id(&self.merge.to_string()))
+    }
+
+    /// A job that reports and has no answer yet: if the newest `mek / <name>` on the commit is another run's (the
+    /// target moved, and the same commit is judged again on new files), it is covered by one saying "running", so a
+    /// reader never takes the old answer for this one. One write, and only then: no check is posted for a job that
+    /// has nothing earlier on the commit.
+    async fn supersede(&self, name: &str, ran: &mut Ran) {
+        let (check, id) = (Self::report_check(name), self.report_id(name));
+        let done = async {
+            match self.github.newest_check(self.head, &check).await? {
+                Some(newest) if !newest.starts_with(&format!("{id} ")) => {
+                    let running = Verdict::new(Conclusion::Neutral, "Running", "mek is running this job for the commit's newest files.");
+                    self.github.post_running(self.head, &check, &format!("{id} running"), &running, Some(self.receipt)).await
+                }
+                _ => Ok(()),
+            }
+        };
+        if let Err(error) = done.await {
+            tracing::warn!(%error, check, "could not mark a reported job as running");
+            ran.reported.remove(name);
+        }
+    }
+
+    /// Posts the check of each name that `job` reports, the moment it ends. A failure is logged and tried again
+    /// when the run ends ([`Self::report_rest`]).
+    async fn report_ended(&self, job: &Job, ran: &mut Ran) {
+        let names: Vec<String> = ran.reports.iter().filter(|(_, id)| **id == job.id).map(|(name, _)| name.clone()).collect();
+        for name in names {
+            if let Err(error) = self.report(&name, job, ran).await {
+                tracing::warn!(%error, check = Self::report_check(&name), "could not post a job's own check");
+            }
+        }
+    }
+
+    /// Posts what is left of the reported jobs' checks when the program has ended.
+    async fn report_rest(&self, ran: &mut Ran) -> Result<(), Error> {
+        let rest: Vec<(String, JobId)> = ran.reports.iter().map(|(name, id)| (name.clone(), *id)).collect();
+        for (name, id) in rest {
+            if let Some(job) = ran.jobs.get(&id).cloned() {
+                self.report(&name, &job, ran).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One reported job's check, unless the newest of its name on the commit is this run's answer already: after a
+    /// restart the program asks again, and nothing is written twice. Its id says the answer, so a later answer of
+    /// the same job (another run of the same files) replaces it.
+    async fn report(&self, name: &str, job: &Job, ran: &mut Ran) -> Result<(), Error> {
+        if ran.reported.contains(name) {
+            return Ok(());
+        }
+        let check = Self::report_check(name);
+        let shown = job_verdict(job);
+        let outcome = job.answer.as_ref().map_or("none", |answer| answer.outcome.as_str());
+        let id = format!("{} {outcome}", self.report_id(name));
+        if self.github.newest_check(self.head, &check).await?.as_deref() != Some(&id) {
+            self.github.post_check(self.head, &check, &id, &shown, Some(self.receipt)).await?;
+        }
+        ran.reported.insert(name.to_owned());
+        Ok(())
+    }
+
+    /// Starts `job` on a machine, unless this mek has none or the change isn't the repository's own: then waiting on it
+    /// answers so. `prepared` is its spec when the call already made it (`bazel()`'s, which reads files). A partitioned
+    /// `test()`'s build and shares start below this check, so a fork gets neither.
+    fn dispatch(&self, job: &Job, prepared: Option<Spec>, builds: &mut archive::Builds) -> tokio::task::JoinHandle<Result<Done, String>> {
+        // Before anything else: a machine would run the fork's code, whosever machine it is.
+        if !self.own {
+            return tokio::spawn(async { Err(NOT_FOR_A_FORK.to_owned()) });
+        }
         let place = place(&job.arguments).unwrap_or_default();
         let machines = match place {
             None => self.machines.clone(),
@@ -967,23 +1104,34 @@ impl Context<'_> {
         // A runner is the tenant's own: it costs mek nothing.
         let size = if place.is_some() { Size::OWN } else { Size::PERFORMANCE_8X };
         let tenant = self.repository.split('/').next().unwrap_or_default().to_owned();
+        // A partitioned `test()` builds once for its shares, where mek has a store to hand the archive through (#407).
+        if place.is_none()
+            && let Some(plan) = self.archive_plan(job)
+        {
+            return archive::dispatch(builds, &machines, tenant, job.id.to_string(), size, plan);
+        }
         let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
-        // Only a build gains from a warm slot (`commands::warms`): anything else takes a clean machine and leaves the slots free.
-        // A build waits a while for a busy slot (`commands::WARM_PATIENCE`), and one that outgrows a clean machine's disk
-        // (`commands::needs_room`) waits for as long as it takes. One that reads git (`commands::needs_git`) waits too and never takes anything
-        // but a slot: only a slot's source has a `.git`. It takes the slot that last ran its kind (`commands::kind`).
-        let pool = commands::warms(&job.function).then(|| Pool {
-            repo: self.repository.clone(),
-            kind: commands::kind(&job.function, &job.arguments),
-            wait: if commands::needs_git(&job.function) {
-                Wait::Slot
-            } else if commands::needs_room(&job.function) {
-                Wait::Always
-            } else {
-                Wait::For(commands::WARM_PATIENCE)
-            },
-        });
+        // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
+        // commit with a `.git`, `Spec::git`), takes a spare or a clean machine and leaves the slots free.
+        let pool = pool_for(&self.repository, &job.function, &job.arguments);
         tokio::spawn(machines.run(tenant, pool, job.id.to_string(), size, spec))
+    }
+
+    /// A partitioned `test()` call as a build its shares take between them and its own run from the archive; `None`
+    /// for any other call, and for one on a mek without a bucket, which builds on every share's machine as before.
+    fn archive_plan(&self, job: &Job) -> Option<archive::Plan> {
+        let bucket = self.fetch_cache.as_deref()?;
+        let archived = commands::archived(&job.function, options_of(&job.arguments)).ok().flatten()?;
+        let workspace = workspace(&job.arguments).unwrap_or_default();
+        let key = archive::key(&archived.group, self.merge.as_str(), &workspace);
+        // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
+        let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
+        let (put, get) = fetch::handoff(bucket, &self.repository, self.merge.as_str(), &key, commands::ARCHIVE, self.clock.unix(), life);
+        let build = Spec { handoff: Some(put), ..self.spec(&job.function, &job.arguments, archived.build) };
+        let run = Spec { handoff: Some(get), ..self.spec(&job.function, &job.arguments, archived.run) };
+        let fallback = self.spec(&job.function, &job.arguments, commands::command(&job.function, options_of(&job.arguments)).ok()?);
+        let fallback_pool = pool_for(&self.repository, &job.function, &job.arguments);
+        Some(archive::Plan { key, build, run, fallback, fallback_pool })
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
@@ -1028,7 +1176,9 @@ impl Context<'_> {
             env: command.env,
             time_limit_secs: command.limit_secs,
             overlay: Vec::new(),
+            git: commands::needs_git(function),
             network: mek_machines::job::Network::None,
+            handoff: None,
         }
     }
 
@@ -1048,7 +1198,10 @@ impl Context<'_> {
         let key = fetch::key(&files, &planned.downloads, &planned.prepare);
         let cache = self.fetch_cache_for(&key, &planned.paths, command.limit_secs);
         // No pipeline writes action results yet: a pull request's job reads what main's builds left.
-        let remote_cache = self.grotz.as_deref().map(|grotz| grotz.remote_cache(&self.repository, false));
+        let remote_cache = match self.grotz.as_deref() {
+            Some(grotz) => grotz.remote_cache(&self.repository, false).await,
+            None => None,
+        };
         let mut spec = self.spec("bazel", arguments, command);
         if let Some(remote) = &remote_cache {
             let at = spec.argv.iter().position(|a| a == "--").unwrap_or(spec.argv.len());
@@ -1147,6 +1300,13 @@ impl Context<'_> {
     async fn start(&self, function: &str, given: Option<Value>, ran: &mut Ran) -> Result<JobId, String> {
         let options = options_for(function);
         let checked = arguments(function, &options, given).and_then(|a| validate_call(function, &a).map(|()| a));
+        let (checked, report) = match checked {
+            Ok(args) => {
+                let (args, report) = take_report(args);
+                (Ok(args), report)
+            }
+            Err(refused) => (Err(refused), None),
+        };
         // `bazel()`'s spec reads the repository's module files: a call mek can't run is refused here, where the
         // verdict says why.
         let mut prepared = None;
@@ -1188,8 +1348,19 @@ impl Context<'_> {
                     if let Some(spec) = &prepared {
                         ran.prepared.insert(id, spec.clone());
                     }
-                    let running = self.dispatch(&job, prepared);
+                    let running = self.dispatch(&job, prepared, &mut ran.builds);
                     ran.machines.insert(id, running);
+                }
+                if let Some(name) = report {
+                    if ran.reports.get(&name).is_some_and(|other| *other != id) {
+                        let refused = format!("`report: \"{name}\"` names two different jobs");
+                        ran.refused.push(refused.clone());
+                        return Err(refused);
+                    }
+                    ran.reports.insert(name.clone(), id);
+                    if job.answer.is_none() {
+                        self.supersede(&name, ran).await;
+                    }
                 }
                 ran.jobs.insert(id, job);
                 Ok(id)
@@ -1209,7 +1380,9 @@ impl Context<'_> {
         let Some(job) = id.and_then(|id| ran.jobs.get(&id)).cloned() else { return Err(MEK_FAILED.to_owned()) };
         if let Some(answer) = &job.answer {
             // Answered at its call (an earlier run's answer, reused).
-            return Ok(answer.value.clone());
+            let value = answer.value.clone();
+            self.report_ended(&job, ran).await;
+            return Ok(value);
         }
         let answer = if when_false(&job) {
             // Generically, for every function but `plan` (which takes no `when`): no work, and no reads.
@@ -1252,13 +1425,15 @@ impl Context<'_> {
                 if again.machine {
                     // The same spec as the first: `bazel()`'s fetch phase isn't rebuilt from the command alone.
                     let prepared = ran.prepared.get(&job.id).cloned();
-                    ran.machines.insert(again.id, self.dispatch(&again, prepared));
+                    let running = self.dispatch(&again, prepared, &mut ran.builds);
+                    ran.machines.insert(again.id, running);
                 }
                 ran.jobs.insert(again.id, again);
                 Box::pin(self.wait(id, ran)).await
             }
             Ok(job) => {
                 let value = job.answer.as_ref().map_or(Value::Null, |answer| answer.value.clone());
+                self.report_ended(&job, ran).await;
                 ran.jobs.insert(job.id, job);
                 Ok(value)
             }
@@ -1611,6 +1786,13 @@ impl Context<'_> {
                 }
             }
         }
+        let lock = match self.text_at(self.merge, "Cargo.lock").await? {
+            Text::Read(text) => Some(text),
+            Text::Missing | Text::Unreadable(_) => None,
+        };
+        if let Some(members) = lock.as_deref().and_then(locked_by_path) {
+            packages.retain(|(name, _, _)| members.contains(name));
+        }
         let mut all: Vec<String> = packages.iter().map(|(name, _, _)| name.clone()).collect();
         all.sort();
         all.dedup();
@@ -1624,10 +1806,7 @@ impl Context<'_> {
         if let Some(why) = unread {
             return Ok(everything(why));
         }
-        let lock = match self.text_at(self.merge, "Cargo.lock").await? {
-            Text::Read(text) => text,
-            Text::Missing | Text::Unreadable(_) => return Ok(everything("Cargo.lock can't be read".to_owned())),
-        };
+        let Some(lock) = lock else { return Ok(everything("Cargo.lock can't be read".to_owned())) };
         let old_lock = if reaching.iter().any(|path| path == "Cargo.lock") {
             match self.text_at(self.base, "Cargo.lock").await? {
                 Text::Read(text) => Some(text),
@@ -2106,9 +2285,44 @@ fn job_list<'a>(jobs: impl Iterator<Item = &'a Job>) -> String {
     findings(&[("Jobs", &lines)])
 }
 
+/// Where a machine function's job may run: a slot of `repository`'s for a build, none for the rest. A build waits a
+/// while for a busy slot ([`commands::WARM_PATIENCE`]), one that outgrows a clean machine's disk
+/// ([`commands::needs_room`]) as long as it takes.
+fn pool_for(repository: &str, function: &str, arguments: &Value) -> Option<Pool> {
+    commands::warms(function).then(|| Pool {
+        repo: repository.to_owned(),
+        kind: commands::kind(function, options_of(arguments)),
+        wait: if commands::needs_room(function) { Wait::Always } else { Wait::For(commands::WARM_PATIENCE) },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_that_reads_git_takes_no_slot_and_asks_for_a_git_source() {
+        let none = json!([]);
+        assert_eq!(pool_for("o/r", "shellTest", &none), None, "a spare or a clean machine, at once, never waiting for a slot");
+        assert_eq!(pool_for("o/r", "format", &none), None);
+        let build = pool_for("o/r", "test", &none).expect("a build takes a slot");
+        assert_eq!((build.repo.as_str(), build.wait), ("o/r", Wait::For(commands::WARM_PATIENCE)));
+        assert_eq!(pool_for("o/r", "bazel", &none).map(|p| p.wait), Some(Wait::Always));
+        assert!(commands::needs_git("shellTest") && !commands::needs_git("test"));
+    }
+
+    /// A job's arguments are a list of one object, which the kind once didn't look into (#451's review).
+    #[test]
+    fn a_jobs_kind_reads_its_options() {
+        let kind = |options: Value| {
+            let given = arguments("lint", &["incremental", "target"], Some(json!([options]))).expect("options");
+            commands::kind("lint", options_of(&given))
+        };
+        assert_eq!(kind(json!({})), "lint");
+        assert_eq!(kind(json!({"incremental": true})), "lint");
+        assert_eq!(kind(json!({"incremental": false})), r#"lint {"incremental":false}"#);
+        assert_ne!(kind(json!({"target": "wasm32-unknown-unknown"})), "lint");
+    }
 
     #[test]
     fn a_machine_jobs_time_line_attributes_every_millisecond() {
@@ -2127,6 +2341,40 @@ mod tests {
         );
         let bare = mek_machines::dispatch::Timing { start_steps: String::new(), ..timing };
         assert_eq!(time_line(&bare, None), "Time: 7.54 s in all: start 1.23 s, waiting 6.00 s, settle 0.31 s.");
+    }
+
+    /// A build that puts its archive (#407) says how long that took, and the time line still adds up.
+    #[test]
+    fn a_build_that_puts_a_file_says_how_long_it_took() {
+        let timing = mek_machines::dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 10_000, settle_ms: 500 };
+        let phases = machine::Phases { fetch_ms: 2_000, run_ms: 6_000, publish_ms: 1_500, ..machine::Phases::default() };
+        let line = time_line(&timing, Some(&phases));
+        assert!(line.contains("command 6.00 s, publish 1.50 s, settle 0.50 s"), "{line}");
+        assert!(line.contains("boot and report 0.50 s"), "10 s less 2 + 6 + 1.5 on the machine: {line}");
+        assert!(!time_line(&timing, Some(&machine::Phases { run_ms: 1, ..machine::Phases::default() })).contains("publish"));
+    }
+
+    #[test]
+    fn a_job_booked_past_a_budget_that_warns_says_so_on_its_check() {
+        let done = |over| Done {
+            id: "job00001".to_owned(),
+            machine: mek_machines::MachineId("m1".to_owned()),
+            report: None,
+            log: Vec::new(),
+            dropped: 0,
+            cost: mek_machines::Cents(3),
+            over,
+            timing: mek_machines::dispatch::Timing::default(),
+        };
+        let over = mek_machines::Over {
+            month: mek_machines::Month { year: 2026, month: 12 },
+            committed: mek_machines::Cents(21_020),
+            limit: mek_machines::Cents(20_000),
+        };
+        let said = machine_answer("test", Ok(done(Some(over)))).expect("an answer");
+        let line = "Booked past the budget: $210.20 was spent or booked in 2026-12, past the limit of $200.00.";
+        assert!(said.summary.contains(line), "{}", said.summary);
+        assert!(!machine_answer("test", Ok(done(None))).expect("an answer").summary.contains("budget"));
     }
 
     #[test]
@@ -2219,6 +2467,14 @@ mod tests {
         assert!(check_name(&long).chars().count() <= 255, "{}", check_name(&long));
         assert!(check_name(&long).starts_with("mek / plan "), "{}", check_name(&long));
         assert_ne!(check_name(&long), check_name(&other));
+    }
+
+    #[test]
+    fn a_call_with_an_archive_that_isnt_true_or_false_is_refused() {
+        let call = |archive: Value| validate_call("test", &json!([{"partition": "1/2", "archive": archive}]));
+        assert!(call(json!(true)).is_ok() && call(json!(false)).is_ok());
+        let refused = call(json!("yes")).expect_err("a string");
+        assert!(refused.contains("archive"), "{refused}");
     }
 
     #[test]

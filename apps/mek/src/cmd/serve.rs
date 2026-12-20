@@ -127,13 +127,19 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             worker
         }
     });
-    let github_worker = github_worker.map(|worker| match mek_machines::grotz::Grotz::from_env(|name| std::env::var(name).ok()) {
-        Ok(grotz) => {
+    let github_worker = github_worker.map(|worker| {
+        // Each tenant's `grotz` setting names its app and `MEK_GROTZ_ROOT` makes its key; `GROTZ_APP` and
+        // `GROTZ_KEY` serve the repositories whose tenant has none. Only variable names are logged.
+        let grotz = mek_machines::grotz::Grotz::from_env(|name| std::env::var(name).ok())
+            .with_apps(Arc::new(mek_github::grotz::SettingsApps::new(settings_store.clone())));
+        for variable in grotz.unusable() {
+            tracing::info!(variable, "grotz: not set or malformed, what needs it is left off");
+        }
+        if grotz.is_on() {
             tracing::info!(?grotz, "bazel() jobs use grotz as their remote cache over Fly's private network");
             worker.with_grotz(grotz)
-        }
-        Err(variable) => {
-            tracing::info!(variable, "no grotz: bazel() jobs build without a remote cache");
+        } else {
+            tracing::info!("no grotz: bazel() jobs build without a remote cache");
             worker
         }
     });
@@ -179,7 +185,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let runs_page = runs.clone();
     let checks = match (&tokens, runs) {
         (Some(tokens), Some(runs)) => {
-            tracing::info!("GitHub's check-runs and status on /repos/*, authorized by MEK_API_TOKENS");
+            tracing::info!(
+                agent_tokens_with_checks_read = tokens.checks_readers(),
+                "GitHub's check-runs and status on /repos/*, authorized by MEK_API_TOKENS"
+            );
             Some(mek_server::checks::ChecksApi::new(tokens.clone(), runs))
         }
         (Some(_), None) => {
@@ -351,13 +360,20 @@ async fn machines(
     let box_budgets = var("MEK_BOX_BUDGETS").unwrap_or_default();
     let box_budgets = box_budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(|e| format!("box:{e}"));
     let budgets: Vec<String> = budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned).chain(box_budgets).collect();
+    // A limit only warns while its entry says so: whatever becomes of an entry, its tenant has a cap until then.
+    if let Err(error) = bookings.caps().await {
+        tracing::error!(%error, "no machines: couldn't make the stored budgets caps before reading the new ones");
+        return Ok(None);
+    }
     for entry in &budgets {
-        let Some((tenant, cents)) = entry.split_once('=').and_then(|(t, c)| Some((t.trim(), c.trim().parse::<u64>().ok()?))) else {
-            tracing::warn!("MEK_MACHINE_BUDGETS or MEK_BOX_BUDGETS has an entry that isn't tenant=cents; it is skipped");
+        let Some((tenant, budget)) = mek_machines::Budget::parse(entry) else {
+            tracing::warn!(
+                "MEK_MACHINE_BUDGETS or MEK_BOX_BUDGETS has an entry that isn't tenant=cents or tenant=cents:warn; it is skipped"
+            );
             continue;
         };
         // A tenant's warm slots cost their volumes every month, run or not: booked like a server.
-        let budget = mek_machines::Budget { limit: mek_machines::Cents(cents), server: mek_machines::slots::monthly(&plans, tenant) };
+        let budget = mek_machines::Budget { server: mek_machines::slots::monthly(&plans, tenant), ..budget };
         if let Err(error) = bookings.set_budget(tenant, budget).await {
             tracing::error!(tenant, %error, "couldn't store a machine budget");
         }

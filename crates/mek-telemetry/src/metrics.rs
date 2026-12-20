@@ -70,6 +70,17 @@ pub struct PartLabels {
     pub part: String,
 }
 
+/// What a look judged: `pull` or `group`. A closed set.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct LookLabels {
+    pub kind: String,
+}
+
+/// Buckets for GitHub API requests per verdict: 4 … 512.
+fn calls_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(4.0, 2.0, 8))
+}
+
 fn latency_histogram() -> Histogram {
     // 0.25 ms … ~8 s.
     Histogram::new(exponential_buckets(0.000_25, 2.0, 16))
@@ -97,6 +108,10 @@ pub struct Metrics {
     pub job_compute: Histogram,
     pub verdict_part: Family<PartLabels, Histogram>,
     pub unattributed: Family<SpanLabels, Histogram>,
+    pub queue_verdict: Histogram,
+    pub queue_run: Histogram,
+    pub queue_job_compute: Histogram,
+    pub api_calls: Family<LookLabels, Histogram>,
 }
 
 impl Metrics {
@@ -134,6 +149,19 @@ impl Metrics {
             unattributed.clone(),
         );
 
+        let queue_verdict = verdict_histogram();
+        let queue_run = verdict_histogram();
+        let queue_job_compute = verdict_histogram();
+        root.register("queue_verdict_seconds", "Merge-queue group made to the `mek` verdict", queue_verdict.clone());
+        root.register("queue_run_seconds", "Merge-queue group run: receipt to the run's end", queue_run.clone());
+        root.register("queue_job_compute_seconds", "Time computing jobs in a merge-queue group's run", queue_job_compute.clone());
+        let api_calls = Family::<LookLabels, Histogram>::new_with_constructor(calls_histogram as fn() -> Histogram);
+        root.register(
+            "github_api_calls",
+            "GitHub API requests made by the look that posted a verdict, by kind: pull, group",
+            api_calls.clone(),
+        );
+
         Metrics {
             registry: Mutex::new(root),
             http_requests,
@@ -145,6 +173,10 @@ impl Metrics {
             job_compute,
             verdict_part,
             unattributed,
+            queue_verdict,
+            queue_run,
+            queue_job_compute,
+            api_calls,
         }
     }
 
@@ -166,6 +198,21 @@ impl Metrics {
         }
         self.run.observe(seconds(run_ms));
         self.job_compute.observe(seconds(computed_ms));
+    }
+
+    /// Records one posted `mek` verdict on a merge-queue group: from when the queue made the group's commit, when
+    /// the event said, the run, and its computed-job time.
+    pub fn observe_queue_verdict(&self, made_to_verdict_ms: Option<i64>, run_ms: i64, computed_ms: i64) {
+        if let Some(made_to_verdict) = made_to_verdict_ms {
+            self.queue_verdict.observe(seconds(made_to_verdict));
+        }
+        self.queue_run.observe(seconds(run_ms));
+        self.queue_job_compute.observe(seconds(computed_ms));
+    }
+
+    /// Records the GitHub API requests of the look that posted a verdict. `kind` is `pull` or `group`.
+    pub fn observe_api_calls(&self, kind: &str, calls: i64) {
+        self.api_calls.get_or_create(&LookLabels { kind: kind.to_owned() }).observe(calls.max(0) as f64);
     }
 
     /// Records the time in one span of a run's trace that none of its children covers.
@@ -209,6 +256,23 @@ mod tests {
         assert!(text.contains(r#"mek_http_request_duration_seconds_count{method="GET",route="/healthz"} 2"#), "{text}");
         assert!(text.contains("mek_http_requests_in_flight 1"), "{text}");
         assert!(text.trim_end().ends_with("# EOF"));
+    }
+
+    #[test]
+    fn a_queue_verdict_and_its_api_calls_are_apart_from_the_pull_requests() {
+        let m = Metrics::new("mek", "1.2.3");
+        m.observe_queue_verdict(Some(1_200), 300, 0);
+        m.observe_queue_verdict(None, 200, 0);
+        m.observe_api_calls("group", 9);
+        m.observe_api_calls("pull", 600);
+        let text = m.render();
+        assert!(text.contains(r#"mek_queue_verdict_seconds_bucket{le="1.5"} 1"#), "{text}");
+        assert!(text.contains("mek_queue_verdict_seconds_count 1"), "an unknown start is no observation: {text}");
+        assert!(text.contains("mek_queue_run_seconds_count 2"), "{text}");
+        assert!(text.contains("mek_push_to_verdict_seconds_count 0"), "{text}");
+        assert!(text.contains(r#"mek_github_api_calls_bucket{le="16.0",kind="group"} 1"#), "{text}");
+        assert!(text.contains(r#"mek_github_api_calls_bucket{le="512.0",kind="pull"} 0"#), "past the last bucket: {text}");
+        assert!(text.contains(r#"mek_github_api_calls_count{kind="pull"} 1"#), "{text}");
     }
 
     #[test]

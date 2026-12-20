@@ -6,6 +6,7 @@ use super::{Entry, MAX_LOG, Scope, Store, StoreError, Write, stored_from};
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::Row;
+use mek_db::pg::tokio_postgres::error::SqlState;
 
 /// The lock's first half: every settings write in this database. The second is the tenant's hash.
 const LOCK: i32 = 1_505_733_262;
@@ -66,7 +67,7 @@ impl Store for PgStore {
             let tenant = &write.scope.tenant;
             let repository = write.scope.repository.clone().unwrap_or_default();
             let key = write.key.name();
-            let new = write.value.map(crate::Value::as_str);
+            let new = write.value.as_ref().map(crate::Value::as_str);
             let at_ms = i64::try_from(write.at_ms).map_err(store)?;
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
@@ -78,6 +79,29 @@ impl Store for PgStore {
                 .map(|row| row.get(0));
             if old.as_deref() == new {
                 return Ok(None);
+            }
+            if let Some(value) = new.filter(|_| write.key.unique_across_tenants()) {
+                // Two tenants' writes take different tenant locks, so a second lock, taken after the tenant's
+                // in every write, serializes the writes of a key whose values are unique across tenants.
+                tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &format!("unique:{key}")]).await.map_err(store)?;
+                let owner: Option<String> = tx
+                    .query_opt("SELECT tenant FROM mek_setting_owner WHERE key = $1 AND value = $2", &[&key, &value])
+                    .await
+                    .map_err(store)?
+                    .map(|row| row.get(0));
+                match owner {
+                    Some(owner) if owner != *tenant => return Err(StoreError::Taken),
+                    Some(_) => {}
+                    None => {
+                        // The primary key is the last word on who owns a value, whatever the locks did.
+                        let claim = tx
+                            .execute("INSERT INTO mek_setting_owner (key, value, tenant) VALUES ($1, $2, $3)", &[&key, &value, tenant])
+                            .await;
+                        if let Err(e) = claim {
+                            return Err(if e.code() == Some(&SqlState::UNIQUE_VIOLATION) { StoreError::Taken } else { store(e) });
+                        }
+                    }
+                }
             }
             if let Some(value) = new {
                 tx.execute(

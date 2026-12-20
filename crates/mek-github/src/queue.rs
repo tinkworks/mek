@@ -53,6 +53,9 @@ pub(crate) struct GroupJob {
     pub(crate) base: Commit,
     /// The branch the queue lands on, as `refs/heads/<name>`.
     pub(crate) base_ref: String,
+    /// When the queue made the group's commit (`merge_group.head_commit.timestamp`), milliseconds since the
+    /// Unix epoch, when the event had it.
+    pub(crate) made: Option<i64>,
     /// When mek accepted the delivery, milliseconds since the Unix epoch.
     pub(crate) receipt: i64,
 }
@@ -177,6 +180,7 @@ mod tests {
                     head: Commit::new(&format!("{id:040x}")).expect("a commit"),
                     base: Commit::new(&format!("{:040x}", 0)).expect("a commit"),
                     base_ref: "refs/heads/trunk".to_owned(),
+                    made: None,
                     receipt: 0,
                 }),
             };

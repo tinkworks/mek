@@ -57,6 +57,11 @@ pub struct Spec {
     /// restored before and saved after `prepare` (#230, [`crate::fetch`]).
     #[serde(default, skip_serializing_if = "Fetch::is_empty")]
     pub fetch: Fetch,
+    /// Whether the source needs a `.git` (`commands::needs_git`): HEAD at the commit, the index and the commit's
+    /// objects, for tests that read git (`git ls-files`, `git archive HEAD`). A machine with no slot's checkout
+    /// fetches the commit with git instead of the tarball, and says so as its own failure when that fails.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git: bool,
     /// The command and its arguments, run with no shell and no network. In `prepare`, `argv` and `env`'s
     /// values, a leading `~/` is the job's home ([`crate::fetch::HOME`]). mek's functions build it; no
     /// pipeline writes it.
@@ -74,7 +79,35 @@ pub struct Spec {
     /// 2026-12-19; tiers between the two are #288).
     #[serde(default, skip_serializing_if = "Network::is_none")]
     pub network: Network,
+    /// A file the jobs of one run pass to each other, such as a partitioned `test()`'s archive of test binaries (#407).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Handoff>,
 }
+
+/// A file handed from one job to others of the same run, through the store ([`crate::fetch::handoff`]): the job that
+/// builds it puts it after its command passed, the jobs that use it get it before theirs. Nothing but the jobs of that
+/// one run knows its name, so it is not main's cache ([docs/design.md], "Who may write the cache").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handoff {
+    /// Names the file in the run, as its object does: the same for every job that puts or gets it, so two jobs of one
+    /// run with different archives are two dispatches (`mek-github`'s `dispatch_key`).
+    pub key: String,
+    /// Where the file is, relative to the job's home, inside it (no `..`): the command writes or reads it there.
+    pub path: String,
+    /// A signed URL to fetch it from before the command; the machine checks nothing but that it came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub get: Option<String>,
+    /// A signed URL to put it to once the command has passed. A command that fails puts nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub put: Option<String>,
+}
+
+/// What a report's summary starts with when a job could not put or get its [`Handoff`]: not the command's fault, so mek
+/// builds the call on its own machine as it would without one.
+pub const HANDOFF_FAILED: &str = "mek handoff failed";
+
+/// The largest file a handoff puts: one `PUT` to the store, whose single upload ends at 5 GiB.
+pub const MAX_HANDOFF: u64 = 4 << 30;
 
 /// One file of a [`Spec::overlay`]: written with its content and mode, or deleted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +212,7 @@ pub struct Phases {
     /// Of `fetch_ms`, handing the files to the job's user and readying a slot's cache.
     #[serde(default)]
     pub ready_ms: u64,
-    /// Of `fetch_ms`, restoring the cache, whether it was there or not.
+    /// Of `fetch_ms`, restoring the cache, whether it was there or not, and fetching a [`Handoff`] file.
     #[serde(default)]
     pub restore_ms: u64,
     /// Of `fetch_ms`, the pinned downloads.
@@ -190,6 +223,9 @@ pub struct Phases {
     pub save_ms: u64,
     /// The command.
     pub run_ms: u64,
+    /// After the command: putting its [`Handoff`] to the store.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub publish_ms: u64,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if passes a reference")]
@@ -284,12 +320,22 @@ mod tests {
             env: BTreeMap::from([("RUST_BACKTRACE".to_owned(), "1".to_owned())]),
             time_limit_secs: 1800,
             overlay: Vec::new(),
+            git: false,
             network: crate::job::Network::None,
+            handoff: None,
         };
         let json = serde_json::to_string(&spec).expect("json");
         assert!(json.contains(r#""kind":"tarball""#));
         assert!(!json.contains(r#""fetch":"#), "a spec with no fetch phase reads as before: {json}");
+        assert!(!json.contains("handoff"), "a spec with no handoff reads as before: {json}");
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), spec);
+        let handed = Spec {
+            handoff: Some(Handoff { key: "k".to_owned(), path: "a.tar.zst".to_owned(), get: None, put: Some("https://x/y".to_owned()) }),
+            ..spec
+        };
+        let json = serde_json::to_string(&handed).expect("json");
+        assert!(json.contains(r#""put":"https://x/y""#) && !json.contains(r#""get""#), "{json}");
+        assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), handed);
         let report = Report { ending: Ending::TimedOut, exit: None, summary: "killed at 30 min".to_owned(), phases: Phases::default() };
         let json = serde_json::to_string(&report).expect("json");
         assert!(json.contains(r#""ending":"timed_out""#));

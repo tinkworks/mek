@@ -47,13 +47,14 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_MACHINE_SECRET` | the key that signs each machine job's token (32 characters or more); no default | the machine job routes are off, and the boot log names `MEK_MACHINE_SECRET` |
 | `MEK_MACHINE_IMAGE` | the image machines start from; deploy.yml sets it to the one it just pushed; not a secret | no machines start |
 | `MEK_APP_KEY` | mek reads nothing from it: deploy.yml sets it to a hash of the web app's inputs (app/, the Rune and wasm-bindgen versions), and the next deploy with the same key reuses the live image's `/app` instead of building it (`--build-arg APP_FROM`) | the next deploy builds the web app |
-| `GROTZ_APP`, `GROTZ_KEY` | grotz, `bazel()`'s remote cache, reached at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
+| `MEK_GROTZ_ROOT` | the one secret every tenant's grotz key comes from (32 printable characters or more; no default). A tenant's grotz is its `grotz` setting, the name of a `grotz-*` app in mek's own Fly organization, and its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex, derived when needed and never stored, logged or returned ([machines.md](machines.md#the-remote-cache), [settings.md](settings.md)). Changing it changes every tenant's key: set the new value on each tenant's app too (`GROTZ_KEY` there), so rotate by bumping `v1` or by a planned reset, never by accident | tenants' grotz is off (a tenant that has one gets no remote cache, never the shared one); `mek serve` starts and the boot log names `MEK_GROTZ_ROOT` |
+| `GROTZ_APP`, `GROTZ_KEY` | the fallback grotz, for repositories whose tenant has none: `bazel()`'s remote cache at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | those repositories' `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
 | `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)); the key's secret is a secret, no default | every `bazel()` job downloads everything; the boot log names the first missing variable |
 | `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN` | the Fly app machines start in, and a token that may create machines there (a secret, no default) | no machines start; the boot log names the missing variable |
 | `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked in the owner's box budget every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
 | `MEK_GITHUB_CLIENT_ID` | the GitHub App's client id (public; the App's settings, with "Enable Device Flow" ticked): developers sign in for boxes with `mek box login`, and their tokens are signed under `MEK_MACHINE_SECRET` ([boxes.md](boxes.md#who-may)) | only `MEK_DAEMON_TOKEN` runs boxes |
 | `MEK_BOX_BUDGETS` | each tenant's monthly limit for boxes, `owner=cents` separated by commas (`auto-mobile-oss=5000`), apart from its CI budget | a box run is refused for want of money |
-| `MEK_MACHINE_BUDGETS` | each tenant's monthly limit for machines, `owner=cents` separated by commas (`tinkworks=500`); stored on boot | no machines start |
+| `MEK_MACHINE_BUDGETS` | each tenant's monthly limit for machines, `owner=cents` separated by commas (`tinkworks=500`); stored on boot. Past it no machine starts; `owner=cents:warn` makes it a warning instead: machines start past it with no upper bound, the checks say by how much, and mek logs it ([design.md](design.md#the-25-limit)) | no machines start |
 | `MEK_MACHINE_REGION` | the Fly region machines start in | `iad` |
 | `MEK_MACHINE_SLOTS` | warm slots: `owner/name=count:gb` separated by commas (`auto-mobile-oss/simee=2:100`); their volumes are booked in the owner's budget every month ([machines.md](machines.md#warm-slots)) | every job gets a clean machine |
 | `MEK_MACHINE_SPARES` | how many stopped machines with no volume mek keeps for jobs with no slot, with the machine image already on their host; made and moved to each new image at start ([machines.md](machines.md#spare-machines)) | a job with no slot gets a new machine, and on a host that never pulled the image waits about 20 s for it |
@@ -435,7 +436,9 @@ other branch. An e2e test keeps the first two true.
 
 To roll back, re-run the Deploy run of the last good commit: it deploys that commit again. The
 next merge to main deploys forward. Migrations are not rolled back, so a migration must leave the
-previous version working.
+previous version working. One effect a migration can't hide: the version before the tenants' grotz (#268) doesn't
+know the `grotz` setting, so after a rollback to it a tenant with a grotz builds against the shared one
+(`GROTZ_APP`, `GROTZ_KEY`), or with no remote cache where those aren't set. Deploying forward again restores its own.
 
 ## Push to verdict, in parts
 
@@ -465,6 +468,22 @@ Per-repository numbers are not yet measured: the labels carry no repository, so 
 table needs another way to read them.
 
 | Repository | push to verdict | slowest part |
+| --- | --- | --- |
+| not yet measured | not yet measured | not yet measured |
+
+### Merge-queue groups
+
+A merge-queue group has no push: its clock starts when the queue made the group's commit
+(`merge_group.head_commit.timestamp`). Its verdicts go to `mek_queue_verdict_seconds`,
+`mek_queue_run_seconds` and `mek_queue_job_compute_seconds`, never to the pull requests' histograms above, so a
+queue that reuses every answer can't make pull requests look faster. Its parts still go to
+`mek_push_to_verdict_part_seconds`.
+
+`mek_github_api_calls{kind=pull|group}` is how many requests to GitHub's API the attempt that posted a verdict
+made, a new token's included. A retry's earlier attempts aren't in it, so it is a floor. The run's stored timing has the same number as `api_calls`, so a group's cost
+can be read back per run.
+
+| Repository | group made to verdict | API calls per group |
 | --- | --- | --- |
 | not yet measured | not yet measured | not yet measured |
 

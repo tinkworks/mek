@@ -21,7 +21,7 @@ use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use mek_settings::store::{Actor, Entry, MAX_LOG, Scope, Store, Write};
+use mek_settings::store::{Actor, Entry, MAX_LOG, Scope, Store, StoreError, Write};
 use mek_settings::{Change, Key, Layer, Settings, Source};
 use serde_json::{Value as JsonValue, json};
 use std::fmt;
@@ -46,14 +46,56 @@ pub enum Role {
     Admin,
 }
 
+/// What an agent may do with settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// What an agent's grant names: settings, and apart from them, reading checks. A grant is made when the
+/// token is; a token made before `checks:read` existed has none, and an agent never gets one from another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct May {
+    pub settings: Option<Access>,
+    /// `checks:read`: read a commit's checks (docs/github-api.md). Read only, and no other grant implies it.
+    pub checks: bool,
+}
+
 /// What a principal may do in its tenant: a person's role, or the actions an agent's grant names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grant {
     Role(Role),
-    /// An agent may read settings.
-    ReadSettings,
-    /// An agent may read and change settings.
-    WriteSettings,
+    Agent(May),
+}
+
+impl Grant {
+    /// An agent may read settings (`settings:read`).
+    pub const READ_SETTINGS: Grant = Grant::Agent(May { settings: Some(Access::Read), checks: false });
+    /// An agent may read and change settings (`settings:write`).
+    pub const WRITE_SETTINGS: Grant = Grant::Agent(May { settings: Some(Access::Write), checks: false });
+    /// An agent may read checks and nothing else (`checks:read`).
+    pub const READ_CHECKS: Grant = Grant::Agent(May { settings: None, checks: true });
+}
+
+impl fmt::Display for Grant {
+    /// As `MEK_API_TOKENS` writes it: a role, or an agent's grants joined by `+`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Grant::Role(role) => f.write_str(match role {
+                Role::Read => "read",
+                Role::Triage => "triage",
+                Role::Write => "write",
+                Role::Maintain => "maintain",
+                Role::Admin => "admin",
+            }),
+            Grant::Agent(may) => {
+                let settings = may.settings.map(|a| if a == Access::Write { "settings:write" } else { "settings:read" });
+                let checks = may.checks.then_some("checks:read");
+                f.write_str(&settings.into_iter().chain(checks).collect::<Vec<_>>().join("+"))
+            }
+        }
+    }
 }
 
 /// What a request asks to do.
@@ -96,11 +138,14 @@ pub fn allows(tenant: &Scope, grant: Grant, action: Action, scope: &Scope) -> bo
     }
     match (grant, action) {
         (Grant::Role(role), Action::WriteSettings | Action::ReadRequests) => role >= Role::Maintain,
-        // A person with any role reads the checks; no agent's grant names them yet. Strangers' requests
-        // never reach an agent, so no agent's grant reads them (docs/platform.md).
-        (Grant::ReadSettings, Action::WriteSettings)
-        | (Grant::ReadSettings | Grant::WriteSettings, Action::ReadChecks | Action::ReadRequests) => false,
-        (_, Action::ReadSettings) | (Grant::WriteSettings, Action::WriteSettings) | (Grant::Role(_), Action::ReadChecks) => true,
+        // A person with any role reads settings and checks. An agent reads checks only with `checks:read`,
+        // which reads nothing else, and settings only with a settings grant. Strangers' requests never
+        // reach an agent, so no agent's grant reads them (docs/platform.md).
+        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks) => true,
+        (Grant::Agent(may), Action::ReadSettings) => may.settings.is_some(),
+        (Grant::Agent(may), Action::WriteSettings) => may.settings == Some(Access::Write),
+        (Grant::Agent(may), Action::ReadChecks) => may.checks,
+        (Grant::Agent(_), Action::ReadRequests) => false,
     }
 }
 
@@ -134,7 +179,7 @@ pub enum TokensError {
     #[error("MEK_API_TOKENS entry {0}: the tenant isn't a GitHub owner")]
     Tenant(usize),
     #[error(
-        "MEK_API_TOKENS entry {0}: a user's grant is a role (read, triage, write, maintain, admin), an agent's `settings:read` or `settings:write`"
+        "MEK_API_TOKENS entry {0}: a user's grant is a role (read, triage, write, maintain, admin), an agent's `settings:read` or `settings:write`, `checks:read`, or `settings:read+checks:read`, `settings:write+checks:read`"
     )]
     Grant(usize),
     #[error("MEK_API_TOKENS entry {0}: the token is shorter than {MIN_TOKEN} characters")]
@@ -147,6 +192,22 @@ fn name(text: &str) -> Option<String> {
     let ok =
         !text.is_empty() && text.len() <= MAX_NAME && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
     ok.then(|| text.to_owned())
+}
+
+/// An agent's grants, joined by `+`: at most one of `settings:read` and `settings:write`, and
+/// `checks:read`, each once. None for anything else, an empty part included.
+fn agent_grant(names: &str) -> Option<Grant> {
+    let mut may = May::default();
+    for part in names.split('+') {
+        match part {
+            "settings:read" | "settings:write" if may.settings.is_none() => {
+                may.settings = Some(if part == "settings:write" { Access::Write } else { Access::Read });
+            }
+            "checks:read" if !may.checks => may.checks = true,
+            _ => return None,
+        }
+    }
+    Some(Grant::Agent(may))
 }
 
 impl ApiTokens {
@@ -175,8 +236,7 @@ impl ApiTokens {
                 (Principal::User(_), "write") => Grant::Role(Role::Write),
                 (Principal::User(_), "maintain") => Grant::Role(Role::Maintain),
                 (Principal::User(_), "admin") => Grant::Role(Role::Admin),
-                (Principal::Agent { .. }, "settings:read") => Grant::ReadSettings,
-                (Principal::Agent { .. }, "settings:write") => Grant::WriteSettings,
+                (Principal::Agent { .. }, names) => agent_grant(names).ok_or(TokensError::Grant(n))?,
                 _ => return Err(TokensError::Grant(n)),
             };
             if secret.len() < MIN_TOKEN {
@@ -219,6 +279,11 @@ impl ApiTokens {
     /// Who holds the token `presented`, its tenant and grant, if it is one.
     pub(crate) fn holder(&self, presented: &[u8]) -> Option<(&Principal, &Scope, Grant)> {
         self.find(presented).map(|token| (&token.principal, &token.tenant, token.grant))
+    }
+
+    /// How many agent tokens hold `checks:read`, for the boot log: a count, never a token or a name.
+    pub fn checks_readers(&self) -> usize {
+        self.0.iter().filter(|t| matches!(t.grant, Grant::Agent(May { checks: true, .. }))).count()
     }
 
     /// Whether some token names `tenant`: a tenant mek serves.
@@ -379,6 +444,9 @@ async fn change(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option
     };
     let logged = match asked.api.store.write(&write).await {
         Ok(logged) => logged,
+        Err(StoreError::Taken) => {
+            return refuse(StatusCode::CONFLICT, "taken", format!("that value of `{}` can't be used: choose another", key.name()));
+        }
         Err(e) => return store_failed(&e),
     };
     if let Some(e) = &logged {
@@ -515,6 +583,44 @@ mod tests {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         (status, serde_json::from_slice(&bytes).unwrap_or(JsonValue::Null))
+    }
+
+    #[tokio::test]
+    async fn a_tenants_grotz_is_an_app_named_grotz_that_no_other_tenant_holds() {
+        let (app, _) = app();
+        let put = |owner: &'static str, token: &'static str, value: &'static str| {
+            let app = app.clone();
+            async move {
+                call(&app, "PUT", &format!("/api/owners/{owner}/settings/grotz"), Some(token), &json!({ "value": value }).to_string()).await
+            }
+        };
+        let (status, body) = put("acme", ALICE, "grotz-acme").await;
+        assert_eq!(
+            (status, body["setting"]["value"].as_str(), body["setting"]["source"].as_str()),
+            (StatusCode::OK, Some("grotz-acme"), Some("tenant"))
+        );
+        for bad in ["other-app", "grotz", "grotz-a.b", "GROTZ-a", ""] {
+            let (status, body) = put("acme", ALICE, bad).await;
+            assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_value")), "{bad:?}");
+        }
+        // Not another tenant's, and not for a repository.
+        let (status, body) = put("other", OTHER, "grotz-acme").await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("taken")));
+        let (status, _) =
+            call(&app, "PUT", "/api/repos/acme/widgets/settings/grotz", Some(ALICE), &json!({ "value": "grotz-w" }).to_string()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Only who may change the tenant's settings: not a person who writes code, nor a reader.
+        for token in [BOB, READER] {
+            let (status, _) = put("acme", token, "grotz-acme-2").await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (status, _) = put("acme", OTHER, "grotz-acme-2").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "another tenant's admin");
+        let (status, body) = call(&app, "GET", "/api/owners/acme/settings/grotz", Some(READER), "").await;
+        assert_eq!(
+            (status, body["value"].as_str(), body["choices"].as_array().map(Vec::len)),
+            (StatusCode::OK, Some("grotz-acme"), Some(0))
+        );
     }
 
     #[tokio::test]
@@ -668,13 +774,13 @@ mod tests {
             assert!(allows(&acme, Grant::Role(role), Action::ReadSettings, &widgets));
             assert_eq!(allows(&acme, Grant::Role(role), Action::WriteSettings, &widgets), role >= Role::Maintain, "{role:?}");
         }
-        assert!(!allows(&acme, Grant::ReadSettings, Action::WriteSettings, &acme));
-        assert!(allows(&acme, Grant::WriteSettings, Action::WriteSettings, &acme));
+        assert!(!allows(&acme, Grant::READ_SETTINGS, Action::WriteSettings, &acme));
+        assert!(allows(&acme, Grant::WRITE_SETTINGS, Action::WriteSettings, &acme));
         assert!(!allows(&acme, Grant::Role(Role::Admin), Action::ReadSettings, &Scope::tenant("other").expect("ok")));
     }
 
-    /// Any role reads a repository's checks in its own tenant only; an agent's grant names settings,
-    /// not checks.
+    /// Any role reads a repository's checks in its own tenant only; an agent's settings grants don't
+    /// name checks, and `checks:read` names nothing else.
     #[test]
     fn a_person_with_a_role_reads_the_checks() {
         let acme = Scope::tenant("acme").expect("ok");
@@ -682,11 +788,56 @@ mod tests {
         for role in [Role::Read, Role::Triage, Role::Write, Role::Maintain, Role::Admin] {
             assert!(allows(&acme, Grant::Role(role), Action::ReadChecks, &widgets), "{role:?}");
         }
-        for grant in [Grant::ReadSettings, Grant::WriteSettings] {
+        for grant in [Grant::READ_SETTINGS, Grant::WRITE_SETTINGS] {
             assert!(!allows(&acme, grant, Action::ReadChecks, &widgets), "{grant:?}");
         }
         let other = Scope::repository("other", "widgets").expect("ok");
         assert!(!allows(&acme, Grant::Role(Role::Admin), Action::ReadChecks, &other));
+    }
+
+    /// `checks:read` is its own grant: it reads checks in its tenant, and changes and reads nothing else;
+    /// the settings grants never read checks, with or without it beside them.
+    #[test]
+    fn checks_read_is_a_separate_read_only_grant() {
+        let acme = Scope::tenant("acme").expect("ok");
+        let widgets = Scope::repository("acme", "widgets").expect("ok");
+        let other = Scope::repository("other", "widgets").expect("ok");
+        let both = agent_grant("settings:write+checks:read").expect("a grant");
+        assert!(allows(&acme, Grant::READ_CHECKS, Action::ReadChecks, &widgets));
+        assert!(allows(&acme, both, Action::ReadChecks, &widgets));
+        assert!(!allows(&acme, Grant::READ_CHECKS, Action::ReadChecks, &other), "never another tenant");
+        for action in [Action::ReadSettings, Action::WriteSettings, Action::ReadRequests] {
+            assert!(!allows(&acme, Grant::READ_CHECKS, action, &widgets), "{action:?}");
+        }
+        assert!(allows(&acme, both, Action::WriteSettings, &widgets), "settings:write still writes");
+        assert!(!allows(&acme, Grant::READ_SETTINGS, Action::ReadChecks, &widgets));
+        assert!(!allows(&acme, Grant::WRITE_SETTINGS, Action::ReadChecks, &widgets));
+    }
+
+    /// The grant is off unless the entry names it: the entries that worked before read as they did.
+    #[test]
+    fn an_entry_has_checks_read_only_when_it_names_it() {
+        let long = "t".repeat(40);
+        let grant = |g: &str| {
+            let tokens = ApiTokens::parse(&format!("agent:bot@alice acme {g} {long}")).expect("parsed");
+            tokens.grant(long.as_bytes()).map(|(_, grant)| grant)
+        };
+        assert_eq!(grant("settings:read"), Some(Grant::READ_SETTINGS));
+        assert_eq!(grant("settings:write"), Some(Grant::WRITE_SETTINGS));
+        assert_eq!(grant("checks:read"), Some(Grant::READ_CHECKS));
+        let both = Grant::Agent(May { settings: Some(Access::Read), checks: true });
+        assert_eq!(grant("settings:read+checks:read"), Some(both));
+        assert_eq!(grant("checks:read+settings:read"), Some(both), "in either order");
+        assert_eq!(both.to_string(), "settings:read+checks:read");
+        assert_eq!(Grant::READ_CHECKS.to_string(), "checks:read");
+        assert_eq!(Grant::Role(Role::Maintain).to_string(), "maintain");
+        for bad in ["checks:write", "checks", "checks:read+checks:read", "settings:read+settings:write", "+", "checks:read+", "Checks:read"]
+        {
+            let entry = format!("agent:bot@alice acme {bad} {long}");
+            assert_eq!(ApiTokens::parse(&entry).err(), Some(TokensError::Grant(1)), "{bad}");
+        }
+        let person = ApiTokens::parse(&format!("user:alice acme checks:read {long}"));
+        assert_eq!(person.err(), Some(TokensError::Grant(1)), "a person has a role");
     }
 
     /// Strangers' requests: a person with `maintain` or `admin`, in their own tenant; never an agent's
@@ -696,10 +847,10 @@ mod tests {
         let acme = Scope::tenant("acme").expect("ok");
         let widgets = Scope::repository("acme", "widgets").expect("ok");
         let roles = [Role::Read, Role::Triage, Role::Write, Role::Maintain, Role::Admin].map(Grant::Role);
-        for grant in roles.into_iter().chain([Grant::ReadSettings, Grant::WriteSettings]) {
+        for grant in roles.into_iter().chain([Grant::READ_SETTINGS, Grant::WRITE_SETTINGS, Grant::READ_CHECKS]) {
             let person = match grant {
                 Grant::Role(role) => role >= Role::Maintain,
-                Grant::ReadSettings | Grant::WriteSettings => false,
+                Grant::Agent(_) => false,
             };
             assert_eq!(allows(&acme, grant, Action::ReadRequests, &widgets), person, "{grant:?}");
         }

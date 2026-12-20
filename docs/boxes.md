@@ -19,7 +19,8 @@ mek box run --size 16x-64gb --limit 45m -- cargo build --release
    holds the run.
 2. `POST /api/v1/box/runs` records that manifest, then books the repository's box: a warm slot
    (`box:<owner>/<name>`) with its own volume, in the tenant's box budget (`box:<owner>`), apart from
-   CI's.
+   CI's. A run waits for the box's slot, never taking a clean machine, for at most 5 minutes
+   (`fly::SLOT_LIMIT`, [machines.md](machines.md)); past that it has no machine and says no slot came.
 3. On the machine, `mek job` fetches the base commit's tarball from GitHub, writes the overlay over
    it (`GET /machine/jobs/{id}/blobs/{hash}`, 16 at a time, every blob's SHA-256 checked before
    anything is written; never through a symlink, never under `.git`), and runs the command.
@@ -56,7 +57,7 @@ Not yet: `services` (hosts and ports a tenant lists in its settings), a tenant's
 
 ## Bazel on a box
 
-With grotz configured (`GROTZ_APP`, `GROTZ_KEY`), a box run reads grotz as Bazel's remote cache, as the repository's
+With grotz configured (the repository's tenant has a `grotz` setting and `MEK_GROTZ_ROOT` is set, or else `GROTZ_APP` and `GROTZ_KEY` are: [machines.md](machines.md#the-remote-cache)), a box run reads grotz as Bazel's remote cache, as the repository's
 pull requests do (#281): `mek job` serves the cache's socket (`~/.mek-cache.sock`), adding grotz's key outside the
 command, and writes `~/.bazelrc` with `build --remote_cache=grpc://mek-cache --remote_proxy=unix:...
 --remote_upload_local_results=false`, so a plain `mek box run -- bazel test //...` reads what CI and main built and
