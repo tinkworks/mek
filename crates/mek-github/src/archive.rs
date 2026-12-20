@@ -366,10 +366,11 @@ mod tests {
 
     impl Machines for Held {
         fn settle_earlier(&self, _tenant: String, _spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
-            *self.settles.lock().expect("lock") += 1;
+            let mut asked = self.settles.lock().expect("lock");
+            *asked = asked.saturating_add(1);
             let mut fails = self.settle_fails.lock().expect("lock");
             let answer = if *fails > 0 {
-                *fails -= 1;
+                *fails = fails.saturating_sub(1);
                 Err("the store of bookings is down".to_owned())
             } else {
                 Ok(())

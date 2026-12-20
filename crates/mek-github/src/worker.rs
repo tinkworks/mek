@@ -2054,7 +2054,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_after_the_archive_was_put_starts_the_shares_only_and_settles_the_earlier_build() {
         use mek_machines::job::Ending;
-        use mek_machines::{Bookings as _, Cents, MemBookings, Provider as _};
+        use mek_machines::{Bookings as _, Cents, MemBookings};
         let clock = Arc::new(mek_core::clock::Fake::at_unix(1_766_000_000));
         let bookings = Arc::new(MemBookings::new());
         let budget = mek_machines::ledger::Budget { limit: Cents(1000), server: Cents::ZERO, warns: false };
