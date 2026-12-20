@@ -213,10 +213,29 @@ One function, `nagz({ allowWarnings })`, beside `lockRules` and `repoRules`: a f
 ([#367](https://github.com/tinkworks/mek/issues/367)). It is named `nagz`, not `lint`, because `lint()` is already clippy on
 a machine, and both stay until nagz matches clippy. mek links the tool as a crate (`crates/mek-github/src/nagz.rs`, nagz
 pinned by git rev until its first release is on crates.io), reads the merge's `.rs`, `Cargo.toml` and `clippy.toml` files from its git
-mirror into nagz's `Memory`, and posts the findings as one check: a `deny` fails, a `warn` fails unless `allowWarnings`.
+mirror into nagz's `Memory`, and posts the findings as one check: a `deny` fails, a `warn` fails unless `allowWarnings`
+(nagz's `-D warnings`, so a crate's own `#![allow(warnings)]` holds as it does for clippy).
 Without a mirror it is neutral; it never reads a tree file by file through GitHub's API. Its inputs are those files'
-blobs and mek's version (which pins nagz's), so a job with the same inputs gets its earlier answer
-([design.md](design.md#from-a-push-to-a-result) item 3).
+blobs, the links and submodules it doesn't follow, and the commit of nagz that mek links, so a job with the same inputs
+gets its earlier answer ([design.md](design.md#from-a-push-to-a-result) item 3), and a new nagz answers anew.
+
+It is green only for what nagz checked:
+
+| What nagz says | mek's check |
+| --- | --- |
+| A crate's file isn't UTF-8 text, or is in its crates in more ways than nagz follows (the command's exit 4) | fails, and names the file |
+| A crate needs a symbolic link or a submodule, which nagz doesn't follow | fails, and names it |
+| A `Cargo.toml` or `clippy.toml` above a Rust file isn't text or is a link, so the levels aren't known | fails, and names it |
+| No Rust file to lint (the command's exit 2) | neutral |
+| A file it couldn't read that no crate uses, such as a test's data | passes, and names it |
+| Rust files of another workspace, or that the root's `Cargo.toml` excludes | passes, and says how many |
+
+It names at most 20 files of each kind, each cut at 200 characters. It doesn't count the files in `target/`, `vendor/`,
+`node_modules/` and hidden directories, which nagz leaves out.
+
+nagz has no release until it covers all of clippy (the owner's rule), so a repository that runs the command itself pins a
+commit. On a pull request it runs beside a `cargo check` that fails on the compiler's warnings, and clippy stays
+on main until then.
 
 The one-unit part, an interface hash so `plan({ reach })` stops at a dependent whose dependency's public items
 didn't change, is [tinkworks/one-unit#63](https://github.com/tinkworks/one-unit/issues/63).

@@ -3899,6 +3899,7 @@ mod tests {
         app.work().await;
         assert_eq!(app.started("mek / repoRules").1, "success", "{}", app.started("mek / repoRules").2);
         assert_eq!(app.started("mek / lockRules").1, "neutral", "{:?}", app.named());
+        assert_eq!(app.started("mek / nagz").1, "neutral", "{:?}", app.named());
         assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
     }
 

@@ -866,6 +866,16 @@ fn digest(function: &str, arguments: &Value, facts: &[(String, String)], files: 
     )
 }
 
+/// The inputs of a `nagz()` call: every file nagz reads, by path, kind and blob id, the links and submodules that it
+/// doesn't follow, and `nagz`, the one mek links.
+fn nagz_digest(arguments: &Value, nagz: &str, entries: &[TreeEntry]) -> Inputs {
+    let facts = [("mek".to_owned(), MEK_VERSION.to_owned()), ("nagz".to_owned(), nagz.to_owned())];
+    let read = |entry: &&TreeEntry| crate::nagz::wanted(&entry.path, entry.kind) || crate::nagz::unfollowed(&entry.path, entry.kind);
+    let slots: Vec<(String, Kind, String)> =
+        entries.iter().filter(read).map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone())).collect();
+    digest("nagz", arguments, &facts, &slots)
+}
+
 /// What a run needs from the worker.
 pub(crate) struct Context<'a> {
     pub(crate) github: &'a InstallationApi<'a>,
@@ -1637,20 +1647,13 @@ impl Context<'_> {
         Ok(Some(digest("repoRules", arguments, &facts, &slots)))
     }
 
-    /// `nagz` inputs: every `.rs` file and `Cargo.toml` of the merge by path, kind and blob id, and the nagz mek
-    /// links. Without a mirror there is no answer to reuse: the job is skipped.
+    /// `nagz` inputs: [`nagz_digest`] of the merge's tree. Without a mirror there is no answer to reuse: the job is skipped.
     async fn nagz_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
         if self.mirror.is_none() {
             return Ok(None);
         }
         let entries = self.tree_entries(self.merge).await?;
-        let facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("nagz".to_owned(), crate::nagz::NAGZ.to_owned())];
-        let slots: Vec<(String, Kind, String)> = entries
-            .iter()
-            .filter(|entry| crate::nagz::wanted(&entry.path, entry.kind))
-            .map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone()))
-            .collect();
-        Ok(Some(digest("nagz", arguments, &facts, &slots)))
+        Ok(Some(nagz_digest(arguments, crate::nagz::NAGZ, &entries)))
     }
 
     /// The tree of `at`, listed once in this run.
@@ -2010,13 +2013,14 @@ impl Context<'_> {
             )
             .map_err(Error::Runs);
         };
-        let wanted: Vec<(String, String)> = self
-            .tree_entries(self.merge)
-            .await?
-            .into_iter()
-            .filter(|entry| crate::nagz::wanted(&entry.path, entry.kind))
-            .map(|entry| (entry.path, entry.sha))
+        let entries = self.tree_entries(self.merge).await?;
+        let unfollowed: Vec<(String, Kind)> = entries
+            .iter()
+            .filter(|entry| crate::nagz::unfollowed(&entry.path, entry.kind))
+            .map(|entry| (entry.path.clone(), entry.kind))
             .collect();
+        let wanted: Vec<(String, String)> =
+            entries.into_iter().filter(|entry| crate::nagz::wanted(&entry.path, entry.kind)).map(|entry| (entry.path, entry.sha)).collect();
         let failed = |why: String| {
             let value = json!({"ok": false, "conclusion": "failure", "title": "Not linted"});
             Answer::new(Outcome::Failed, value, &findings(&[("Why", &[why])])).map_err(Error::Runs)
@@ -2024,7 +2028,7 @@ impl Context<'_> {
         if wanted.len() > MAX_MIRROR_FILES {
             return failed(format!("The merge has over {MAX_MIRROR_FILES} Rust files and manifests, more than mek reads."));
         }
-        let work = tokio::task::spawn_blocking(move || -> Result<nagz::Report, String> {
+        let work = tokio::task::spawn_blocking(move || -> Result<crate::nagz::Linted, String> {
             let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
             let blobs = mirror.blobs(&ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the files: {error}"))?;
             let mut total = 0usize;
@@ -2036,17 +2040,17 @@ impl Context<'_> {
                         if total > MAX_REPO_TEXT {
                             return Err(format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20));
                         }
-                        files.push((std::path::PathBuf::from(path), bytes));
+                        files.push((path.clone(), bytes));
                     }
                     mek_git::Blob::TooLarge(_) => return Err(format!("`{path}` is over {} KiB, the most mek reads of it", MAX_TEXT >> 10)),
                     mek_git::Blob::Missing => return Err(format!("the mirror has no `{path}` at the merge")),
                 }
             }
             let threads = std::thread::available_parallelism().map_or(1, usize::from);
-            Ok(nagz::lint_files(&nagz::Memory::new(files), &nagz::Config::default(), &mut nagz::Cache::default(), threads))
+            crate::nagz::lint(files, unfollowed, allow, threads)
         });
         match work.await {
-            Ok(Ok(report)) => crate::nagz::answer(&report, allow).map_err(Error::Runs),
+            Ok(Ok(linted)) => crate::nagz::answer(&linted).map_err(Error::Runs),
             Ok(Err(why)) => failed(why),
             Err(_) => failed("mek's nagz run stopped".to_owned()),
         }
@@ -2369,6 +2373,29 @@ fn pool_for(repository: &str, function: &str, arguments: &Value) -> Option<Pool>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An earlier `nagz()` answer is reused only for the same nagz, options and files, and the links and submodules that
+    /// it doesn't follow are among them; a file it never reads isn't.
+    #[test]
+    fn nagz_inputs_change_with_nagz_its_files_and_what_it_does_not_follow() {
+        let entry = |path: &str, kind: Kind, sha: &str| TreeEntry { path: path.to_owned(), kind, sha: sha.to_owned() };
+        let tree = |lib: &str, link: &str, module: &str, readme: &str| {
+            [
+                entry("src/lib.rs", Kind::File, lib),
+                entry("tests", Kind::Link, link),
+                entry("third-party", Kind::Submodule, module),
+                entry("README.md", Kind::File, readme),
+            ]
+        };
+        let of = |arguments: &Value, nagz: &str, entries: &[TreeEntry]| nagz_digest(arguments, nagz, entries);
+        let first = of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "1", "1"));
+        assert_eq!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "1", "2")), first, "nagz never reads the README");
+        assert_ne!(of(&json!([]), "nagz 0.1.0", &tree("1", "1", "1", "1")), first, "another nagz");
+        assert_ne!(of(&json!([{"allowWarnings": true}]), crate::nagz::NAGZ, &tree("1", "1", "1", "1")), first, "other options");
+        assert_ne!(of(&json!([]), crate::nagz::NAGZ, &tree("2", "1", "1", "1")), first, "a Rust file");
+        assert_ne!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "2", "1", "1")), first, "a link");
+        assert_ne!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "2", "1")), first, "a submodule");
+    }
 
     #[test]
     fn a_job_that_reads_git_takes_no_slot_and_asks_for_a_git_source() {
