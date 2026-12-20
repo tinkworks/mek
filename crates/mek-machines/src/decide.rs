@@ -1,8 +1,11 @@
 //! Who gets a machine (docs/design.md, "Forks" and "The $25 limit").
 //!
-//! A fork never does: its jobs take the answer of the `ci.yml` run GitHub starts for it. When the
-//! machine's booking would pass the month's limit, mek starts the repository's `ci.yml` on
+//! A fork never does: its jobs are to take the answer of the `ci.yml` run GitHub starts for it. When the
+//! machine's booking would pass the month's limit, mek is to start the repository's `ci.yml` on
 //! GitHub's runners instead. Otherwise the job gets a machine, its most possible cost booked first.
+//!
+//! Planned, not built: the pipeline doesn't call this. It books through `Dispatcher`, which refuses a
+//! booking past a cap, so the job has no answer; and it starts no machine for a fork or a merge group.
 
 use crate::ledger::{Booking, Ledger, Refusal};
 use crate::money::Cents;
