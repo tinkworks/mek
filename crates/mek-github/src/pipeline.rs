@@ -176,8 +176,18 @@ pub fn job_verdict(job: &Job) -> Verdict {
         Outcome::Skipped => Conclusion::Neutral,
         Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled => Conclusion::Failure,
     };
-    let title = answer.value["title"].as_str().map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
+    let mut title = answer.value["title"].as_str().map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
+    if on_cranelift(job) {
+        title.push_str(" (Cranelift, not LLVM)");
+    }
     Verdict::new(conclusion, title, with_source(&answer.summary, answer.outcome, job.source()))
+}
+
+/// Whether `job` ran a build by another compiler than the one that ships, `codegen: "cranelift"`: its check and the
+/// verdict say so, as nothing keeps a repository from having no LLVM `test()` beside it.
+fn on_cranelift(job: &Job) -> bool {
+    let asked = options_of(&job.arguments).and_then(|o| o.get("codegen")).is_some_and(|c| c == "cranelift");
+    asked && job.answer.as_ref().is_some_and(|a| a.outcome != Outcome::Skipped)
 }
 
 /// The summary, then where the answer came from. A skipped job was not run, so it has no source to show.
@@ -220,6 +230,11 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     let mut verdict = run_verdict(run);
     if jobs.is_empty() {
         return verdict;
+    }
+    match jobs.iter().filter(|job| on_cranelift(job)).count() {
+        0 => {}
+        1 => verdict.title.push_str(", 1 job on Cranelift, not LLVM"),
+        n => verdict.title.push_str(&format!(", {n} jobs on Cranelift, not LLVM")),
     }
     let mut table = String::from("| Job | Result | | Time |\n| --- | --- | --- | --- |\n");
     let (mut failed, mut folded) = (String::new(), String::new());
@@ -2550,6 +2565,14 @@ mod tests {
         assert!(summary.contains("\\|x"), "a `|` in a name doesn't end its cell");
         assert!(summary.find("### `").expect("a failed job's part") < summary.find("<details>").unwrap_or(usize::MAX));
         assert!(summary.ends_with("Every job's answer is in mek's app."), "cut with a note");
+        assert_eq!(verdict.title, "Failed");
+
+        let on = |id, outcome, codegen: &str| Job { arguments: json!([{ "codegen": codegen }]), ..job(id, outcome, "") };
+        let jobs = [on(1, Outcome::Passed, "cranelift"), on(2, Outcome::Skipped, "cranelift"), on(3, Outcome::Passed, "llvm")];
+        assert_eq!(jobs.each_ref().map(|j| job_verdict(j).title), ["passed (Cranelift, not LLVM)", "skipped", "passed"]);
+        let verdict = run_verdict_with_jobs(&run, &jobs);
+        assert_eq!(verdict.title, "Failed, 1 job on Cranelift, not LLVM");
+        assert!(verdict.summary.contains("| passed | passed (Cranelift, not LLVM) |"), "{}", verdict.summary);
     }
 
     #[test]
