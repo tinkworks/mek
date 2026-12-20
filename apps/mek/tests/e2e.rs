@@ -3379,6 +3379,11 @@ fn rustdoc_fixture(scratch: &mek_testkit::Scratch) -> std::path::PathBuf {
 /// `mek tool rustdoc --run` of one `cargo doc` over `packages` (all when none), in `root`; with `shim` first on
 /// `PATH`, a directory holding a `rustdoc` that logs its calls.
 fn mek_rustdoc(root: &std::path::Path, packages: &[&str], path: Option<&std::ffi::OsStr>) -> std::process::Output {
+    mek_rustdoc_cfg(root, packages, path, &[])
+}
+
+/// [`mek_rustdoc`] with `cfg`, the `--cfg`s the run asks rustdoc for.
+fn mek_rustdoc_cfg(root: &std::path::Path, packages: &[&str], path: Option<&std::ffi::OsStr>, cfg: &[&str]) -> std::process::Output {
     let mut argv = vec!["cargo", "doc", "--locked", "--offline", "--no-deps", "--keep-going"];
     if packages.is_empty() {
         argv.push("--workspace");
@@ -3386,7 +3391,7 @@ fn mek_rustdoc(root: &std::path::Path, packages: &[&str], path: Option<&std::ffi
     for package in packages {
         argv.extend(["-p", package]);
     }
-    let run = serde_json::json!({"label": "host", "argv": argv, "env": {}});
+    let run = serde_json::json!({"label": "host", "argv": argv, "env": {}, "cfg": cfg});
     #[expect(clippy::disallowed_methods, reason = "runs the built `mek tool rustdoc`, which runs cargo, as a machine would")]
     let mut mek = std::process::Command::new(mek_bin());
     mek.args(["tool", "rustdoc", "--run"]).arg(run.to_string());
@@ -3408,6 +3413,8 @@ fn cargo_doc(root: &std::path::Path, packages: &[&str], flags: &str) -> std::pro
 /// `command` in the fixture at `root`, without what the outer cargo set.
 fn in_fixture<'a>(command: &'a mut std::process::Command, root: &std::path::Path) -> &'a mut std::process::Command {
     command.current_dir(root).env("CARGO_TERM_COLOR", "never");
+    // The host's git settings are not the fixture's.
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
     // Not the outer cargo's: its target directory, flags and jobserver are not the fixture's.
     for name in [
         "CARGO_TARGET_DIR",
@@ -3455,19 +3462,16 @@ fn mek_tool_rustdoc_fails_each_rustdoc_lint_and_only_the_crates_that_break_one()
     assert!(!doc.exists() || std::fs::read_dir(&doc).expect("doc").next().is_none(), "nothing is rendered");
 }
 
-/// A crate that passed isn't linted again while its sources, its flags and the toolchain are the same, even when
-/// every file is new to cargo; and it is when one of them changes.
+/// A `PATH` whose first directory holds a `rustdoc` that logs its calls to the returned file, then runs the
+/// toolchain's.
 #[cfg(unix)]
-#[test]
-fn mek_tool_rustdoc_lints_a_crate_again_only_when_something_it_reads_changed() {
-    let scratch = mek_testkit::Scratch::new("rustdoc-reuse");
-    let root = rustdoc_fixture(&scratch);
+fn rustdoc_shim(scratch: &mek_testkit::Scratch, root: &std::path::Path) -> (std::ffi::OsString, std::path::PathBuf) {
     let shim = scratch.join("shim");
     std::fs::create_dir_all(&shim).expect("shim dir");
     let log = scratch.join("rustdoc.log");
     let real = {
         #[expect(clippy::disallowed_methods, reason = "finds the toolchain's rustdoc to put a logging one before it")]
-        let out = std::process::Command::new("rustup").args(["which", "rustdoc"]).current_dir(&root).output().expect("rustup which");
+        let out = std::process::Command::new("rustup").args(["which", "rustdoc"]).current_dir(root).output().expect("rustup which");
         String::from_utf8(out.stdout).expect("utf-8").trim().to_owned()
     };
     let script = shim.join("rustdoc");
@@ -3478,9 +3482,23 @@ fn mek_tool_rustdoc_lints_a_crate_again_only_when_something_it_reads_changed() {
     }
     let path =
         std::env::join_paths(std::iter::once(shim).chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH")))).expect("PATH");
-    let linted = |name: &str| {
-        std::fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| l.contains(&format!("--crate-name {name} "))).count()
-    };
+    (path, log)
+}
+
+/// How many times the shim's log says rustdoc ran for crate `name`: two for a crate that was linted.
+fn rustdoc_calls(log: &std::path::Path, name: &str) -> usize {
+    std::fs::read_to_string(log).unwrap_or_default().lines().filter(|l| l.contains(&format!("--crate-name {name} "))).count()
+}
+
+/// A crate that passed isn't linted again while its sources, its flags and the toolchain are the same, even when
+/// every file is new to cargo; and it is when one of them changes.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_only_when_something_it_reads_changed() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-reuse");
+    let root = rustdoc_fixture(&scratch);
+    let (path, log) = rustdoc_shim(&scratch, &root);
+    let linted = |name: &str| rustdoc_calls(&log, name);
 
     let out = mek_rustdoc(&root, &["clean"], Some(&path));
     assert!(out.status.success(), "{}", text_of(&out));
@@ -3564,4 +3582,377 @@ fn mek_tool_rustdoc_lints_a_crate_again_when_a_file_outside_it_changed() {
     std::fs::write(root.join("README.md"), "See [`nothing`].\n").expect("readme");
     let out = mek_rustdoc(&root, &["clean"], None);
     assert_eq!(out.status.code(), Some(1), "{}", text_of(&out));
+}
+
+/// `cfg` is the compiler's rustflags for cargo and never rustdoc's, so a broken link on an item behind it went
+/// unread. `rustdoc()` gives rustdoc the `--cfg`s, and a crate that passed without one is linted again with it.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_reads_the_items_behind_a_cfg_and_keeps_a_record_for_each_set() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-cfg");
+    let root = rustdoc_fixture(&scratch);
+    let lib = root.join("crates/clean/src/lib.rs");
+    std::fs::write(&lib, "//! Crate.\n#![allow(unexpected_cfgs)]\n\n#[cfg(flag)]\n/// See [`nothing`].\npub fn f() {}\n").expect("source");
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    let out = mek_rustdoc_cfg(&root, &["clean"], Some(&path), &[]);
+    assert!(out.status.success(), "the item isn't there without the cfg: {}", text_of(&out));
+    assert_eq!(rustdoc_calls(&log, "clean"), 2);
+    let out = mek_rustdoc_cfg(&root, &["clean"], Some(&path), &["flag"]);
+    let text = text_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("could not document `clean`") && text.contains("rustdoc::broken_intra_doc_links"), "{text}");
+    assert_eq!(rustdoc_calls(&log, "clean"), 4, "the pass without the cfg doesn't answer for it");
+
+    // Each set of flags has its record: the one without the cfg still answers, and the failed one was never kept.
+    assert!(mek_rustdoc_cfg(&root, &["clean"], Some(&path), &[]).status.success());
+    assert_eq!(rustdoc_calls(&log, "clean"), 4);
+    assert_eq!(mek_rustdoc_cfg(&root, &["clean"], Some(&path), &["flag"]).status.code(), Some(1));
+    assert_eq!(rustdoc_calls(&log, "clean"), 6);
+
+    // What `docs()` runs: the cfg in RUSTDOCFLAGS.
+    assert!(cargo_doc(&root, &["clean"], "-D warnings").status.success());
+    let docs = cargo_doc(&root, &["clean"], "-D warnings --cfg flag");
+    assert!(!docs.status.success() && text_of(&docs).contains("broken_intra_doc_links"), "{}", text_of(&docs));
+}
+
+/// A proc macro that reads a file without declaring it leaves it out of rustdoc's dep-info. Every file of the
+/// package is in the record's state, so a change to one is linted again, and a file of a package nested in it is
+/// that package's.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_when_a_file_its_macro_reads_changed() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-macro");
+    let root = scratch.join("fixture");
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, text).expect("write");
+    };
+    write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n");
+    write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"user\"\nversion = \"0.1.0\"\ndependencies = [\"macros\"]\n",
+    );
+    write(
+        "crates/macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        "crates/macros/src/lib.rs",
+        "//! Macros.\n\n/// An item, or an error when `words.txt` says so: a file rustdoc is never told about.\n#[proc_macro]\npub fn words(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \
+         let dir = std::env::var(\"CARGO_MANIFEST_DIR\").expect(\"cargo sets it\");\n    \
+         let text = std::fs::read_to_string(format!(\"{dir}/words.txt\")).expect(\"words\");\n    \
+         let code = if text.trim() == \"bad\" { \"compile_error!(\\\"bad words\\\");\" } else { \"/// Fine.\\npub fn f() {}\" };\n    \
+         code.parse().expect(\"tokens\")\n}\n",
+    );
+    write(
+        "crates/user/Cargo.toml",
+        "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+    );
+    write("crates/user/src/lib.rs", "//! Crate.\n\nmacros::words!();\n");
+    write("crates/user/words.txt", "Words.");
+    write("crates/user/inner/Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write("crates/user/inner/notes.txt", "one");
+    let (path, log) = rustdoc_shim(&scratch, &root);
+    let words = |text: &str| write("crates/user/words.txt", text);
+
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert!(out.status.success(), "{}", text_of(&out));
+    assert_eq!(rustdoc_calls(&log, "user"), 2);
+    // Unchanged, and with the nested package's file changed: not linted again.
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    write("crates/user/inner/notes.txt", "two");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "user"), 2, "nothing of this package changed");
+
+    words("bad");
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert_eq!(out.status.code(), Some(1), "the macro read the new words: {}", text_of(&out));
+    assert_eq!(rustdoc_calls(&log, "user"), 4);
+    words("Words.");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "user"), 4, "back as it was: the record answers");
+    // Only one record for the crate's flags, and no scratch file: nothing piles up in the target directory.
+    let kept: Vec<String> = std::fs::read_dir(root.join("target/mek-rustdoc"))
+        .expect("cache")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+}
+
+/// A symlink is its own text and what it leads to: a link changed to another directory is a change, a dangling link
+/// and a loop don't stop the crate, and a link to a directory outside the package leaves no record.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_when_a_symlink_of_its_package_changed() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-link");
+    let root = scratch.join("fixture");
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, text).expect("write");
+    };
+    let link = |to: &str, name: &str| {
+        let path = root.join(name);
+        drop(std::fs::remove_file(&path));
+        std::os::unix::fs::symlink(to, path).expect("symlink");
+    };
+    write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n");
+    write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"user\"\nversion = \"0.1.0\"\ndependencies = [\"macros\"]\n",
+    );
+    write(
+        "crates/macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        "crates/macros/src/lib.rs",
+        "//! Macros.\n\n/// An item, or an error when `data/words.txt` says so: a file rustdoc is never told about.\n#[proc_macro]\npub fn words(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \
+         let dir = std::env::var(\"CARGO_MANIFEST_DIR\").expect(\"cargo sets it\");\n    \
+         let text = std::fs::read_to_string(format!(\"{dir}/data/words.txt\")).expect(\"words\");\n    \
+         let code = if text.trim() == \"bad\" { \"compile_error!(\\\"bad words\\\");\" } else { \"/// Fine.\\npub fn f() {}\" };\n    \
+         code.parse().expect(\"tokens\")\n}\n",
+    );
+    write(
+        "crates/user/Cargo.toml",
+        "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+    );
+    write("crates/user/src/lib.rs", "//! Crate.\n\nmacros::words!();\n");
+    write("crates/user/data-v1/words.txt", "Words.");
+    write("crates/user/data-v2/words.txt", "bad");
+    link("data-v1", "crates/user/data");
+    link("nowhere", "crates/user/dangling");
+    link("loop", "crates/user/loop");
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let first = rustdoc_calls(&log, "user");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "user"), first, "a dangling link and a loop are a package that is not run again");
+
+    link("data-v2", "crates/user/data");
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert_eq!(out.status.code(), Some(1), "the link leads to other words: {}", text_of(&out));
+
+    link("data-v1", "crates/user/data");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let before = rustdoc_calls(&log, "user");
+    // A link to a directory outside the package: nothing lists its files, so no answer is kept.
+    write("outside/notes.txt", "x");
+    link("../../outside", "crates/user/outside");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let after_first = rustdoc_calls(&log, "user");
+    assert!(after_first > before);
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert!(rustdoc_calls(&log, "user") > after_first, "no record for a package with such a link");
+}
+
+/// With a repository to ask, a package's files are the ones git tracks or would not ignore: an untracked file counts
+/// and an ignored one doesn't.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_counts_the_untracked_files_of_a_package_and_not_the_ignored_ones() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-git");
+    let root = rustdoc_fixture(&scratch);
+    std::fs::write(root.join(".gitignore"), "target\ncrates/clean/ignored.txt\n").expect("ignore");
+    #[expect(clippy::disallowed_methods, reason = "makes the repository the fixture is in")]
+    let mut git = std::process::Command::new("git");
+    let init = in_fixture(git.arg("init").arg("--quiet"), &root).output().expect("git init");
+    assert!(init.status.success(), "{}", text_of(&init));
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "clean"), 2);
+    std::fs::write(root.join("crates/clean/ignored.txt"), "one").expect("ignored");
+    assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "clean"), 2, "an ignored file, and the target directory, are not the package's");
+    std::fs::write(root.join("crates/clean/untracked.txt"), "one").expect("untracked");
+    assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "clean"), 4, "a file git doesn't track yet");
+}
+
+/// A package in a directory an outer repository ignores gets an empty list from git: its files are walked instead.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_walks_a_package_that_the_repository_around_it_ignores() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-ignored-package");
+    let root = rustdoc_fixture(&scratch);
+    std::fs::write(root.join(".gitignore"), "target\ncrates/clean/\n").expect("ignore");
+    #[expect(clippy::disallowed_methods, reason = "makes the repository the fixture is in")]
+    let mut git = std::process::Command::new("git");
+    let init = in_fixture(git.arg("init").arg("--quiet"), &root).output().expect("git init");
+    assert!(init.status.success(), "{}", text_of(&init));
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "clean"), 2);
+    std::fs::write(root.join("crates/clean/data.txt"), "one").expect("data");
+    assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "clean"), 4, "a file of a package that git lists nothing of");
+}
+
+/// A workspace whose package `user` calls a proc macro that reads `data/words.txt`, a file nothing declares: the
+/// macro makes an error of the words `bad`. `user` has no `data` yet.
+#[cfg(unix)]
+fn macro_fixture(scratch: &mek_testkit::Scratch) -> std::path::PathBuf {
+    let root = scratch.join("fixture");
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, text).expect("write");
+    };
+    write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n");
+    write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"user\"\nversion = \"0.1.0\"\ndependencies = [\"macros\"]\n",
+    );
+    write(
+        "crates/macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        "crates/macros/src/lib.rs",
+        "//! Macros.\n\n/// An item, or an error when `data/words.txt` says so: a file rustdoc is never told about.\n#[proc_macro]\npub fn words(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \
+         let dir = std::env::var(\"CARGO_MANIFEST_DIR\").expect(\"cargo sets it\");\n    \
+         let text = std::fs::read_to_string(format!(\"{dir}/data/words.txt\")).expect(\"words\");\n    \
+         let code = if text.trim() == \"bad\" { \"compile_error!(\\\"bad words\\\");\" } else { \"/// Fine.\\npub fn f() {}\" };\n    \
+         code.parse().expect(\"tokens\")\n}\n",
+    );
+    write(
+        "crates/user/Cargo.toml",
+        "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+    );
+    write("crates/user/src/lib.rs", "//! Crate.\n\nmacros::words!();\n");
+    root
+}
+
+/// Writes `text` to `name` below `root`, with its directories.
+#[cfg(unix)]
+fn put(root: &std::path::Path, name: &str, text: &str) {
+    let path = root.join(name);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+    std::fs::write(path, text).expect("write");
+}
+
+/// `git init` in `root`, with `ignore` as its `.gitignore`.
+#[cfg(unix)]
+fn git_init(root: &std::path::Path, ignore: &str) {
+    std::fs::write(root.join(".gitignore"), ignore).expect("ignore");
+    #[expect(clippy::disallowed_methods, reason = "makes the repository the fixture is in")]
+    let mut git = std::process::Command::new("git");
+    let init = in_fixture(git.arg("init").arg("--quiet"), root).output().expect("git init");
+    assert!(init.status.success(), "{}", text_of(&init));
+}
+
+/// The directory a link leads to has files that nothing lists for the package: a nested package's, an ignored
+/// directory's. A change there is not seen, so no record is kept and the crate is run again.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_runs_again_for_a_link_to_files_the_package_does_not_list() {
+    for case in ["nested package", "ignored directory", "out of the package and back"] {
+        let scratch = mek_testkit::Scratch::new("rustdoc-link-unlisted");
+        let root = macro_fixture(&scratch);
+        let target = match case {
+            "nested package" => {
+                put(&root, "crates/user/inner/Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+                "inner/data"
+            }
+            "ignored directory" => {
+                git_init(&root, "target\nstore/\n");
+                "store"
+            }
+            _ => {
+                put(&root, "crates/user/inner/Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+                "../../crates/user/inner/data"
+            }
+        };
+        let words = |text: &str| {
+            let real = root.join("crates/user").join(target.trim_start_matches("../../crates/user/"));
+            put(&real, "words.txt", text);
+        };
+        words("Words.");
+        std::os::unix::fs::symlink(target, root.join("crates/user/data")).expect("symlink");
+        let (path, _) = rustdoc_shim(&scratch, &root);
+
+        let out = mek_rustdoc(&root, &["user"], Some(&path));
+        assert!(out.status.success(), "{case}: {}", text_of(&out));
+        words("bad");
+        let out = mek_rustdoc(&root, &["user"], Some(&path));
+        assert_eq!(out.status.code(), Some(1), "{case}: the macro reads other words: {}", text_of(&out));
+    }
+}
+
+/// A target directory that existed has no `CACHEDIR.TAG`, so a tag above it, at the workspace root, is not the
+/// target directory's: the package's files are still its own.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_when_a_cache_tag_is_above_the_workspace() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-tag-above");
+    let root = macro_fixture(&scratch);
+    put(&root, "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
+    std::fs::create_dir_all(root.join("target")).expect("target");
+    put(&root, "crates/user/data/words.txt", "Words.");
+    let (path, _) = rustdoc_shim(&scratch, &root);
+
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert!(out.status.success(), "{}", text_of(&out));
+    put(&root, "crates/user/data/words.txt", "bad");
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert_eq!(out.status.code(), Some(1), "a plain changed file: {}", text_of(&out));
+}
+
+/// A FIFO and a link to a device are not files to hash, and reading them would hang or never end: the crate is
+/// linted again each time and nothing is read from them.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_does_not_read_a_pipe_or_a_device_in_a_package() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-special");
+    let root = macro_fixture(&scratch);
+    put(&root, "crates/user/data/words.txt", "Words.");
+    #[expect(clippy::disallowed_methods, reason = "makes a FIFO in the fixture")]
+    let made = std::process::Command::new("mkfifo").arg(root.join("crates/user/pipe")).status().expect("mkfifo");
+    assert!(made.success());
+    std::os::unix::fs::symlink("/dev/zero", root.join("crates/user/zero")).expect("symlink");
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let first = rustdoc_calls(&log, "user");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert!(rustdoc_calls(&log, "user") > first, "what can't be hashed keeps no record");
+}
+
+/// A submodule is a directory git lists as one entry: its files are the package's, and a change in it is seen.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_walks_the_files_of_a_submodule() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-submodule");
+    let root = macro_fixture(&scratch);
+    put(&root, "crates/user/data/words.txt", "Words.");
+    git_init(&root, "target\n");
+    // The submodule has a repository of its own, as a checkout of one does: git lists nothing in it.
+    #[expect(clippy::disallowed_methods, reason = "makes the submodule's repository")]
+    let mut inner = std::process::Command::new("git");
+    let init = in_fixture(inner.arg("init").arg("--quiet"), &root.join("crates/user/data")).output().expect("git init");
+    assert!(init.status.success(), "{}", text_of(&init));
+    // Registers `crates/user/data` as a submodule's entry, as `git submodule add` leaves it.
+    #[expect(clippy::disallowed_methods, reason = "registers the submodule entry")]
+    let mut git = std::process::Command::new("git");
+    let added = in_fixture(
+        git.args(["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,crates/user/data"]),
+        &root,
+    )
+    .output()
+    .expect("git update-index");
+    assert!(added.status.success(), "{}", text_of(&added));
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let first = rustdoc_calls(&log, "user");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "user"), first, "its files are listed, so a record is kept");
+    put(&root, "crates/user/data/words.txt", "bad");
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert_eq!(out.status.code(), Some(1), "a file in the submodule: {}", text_of(&out));
 }
