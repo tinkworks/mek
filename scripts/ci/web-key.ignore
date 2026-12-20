@@ -2,9 +2,9 @@
 # scripts/ci/web-key.sh hashes every tracked file that ci/Dockerfile's `first` and `web` stages copy
 # (`COPY . .`, so the whole repository) except these. A file not named here is an input: a new one moves
 # the key, which costs a rebuild and never an old app. The script refuses a pattern that covers a crate the
-# app compiles, and a COPY line in those stages whose source is covered by one.
+# app compiles, and a COPY line in those stages whose source is covered by one. `.dockerignore` and `fly.toml` are inputs on purpose:
+# the first decides what `COPY . .` copies, the second's `[build.args]` override the stages' ARGs.
 ^\.(git|github|githooks|devcontainer|config|bazel[a-z]*|editorconfig|shellcheckrc|template\.toml|typos)([/.]|$) :: tooling for contributors and CI, outside the image's build context
-^\.dockerignore$ :: names what the context leaves out, none of it tracked
 ^\.gitignore$ :: not read by a build
 ^(AGENTS|CLAUDE|CONTRIBUTING|PRODUCT|README|LICENSE-FSL)\.md$ :: prose
 ^docs/ :: prose
@@ -17,7 +17,7 @@
 ^Cargo\.lock$ :: the root workspace's lock; app/ is a workspace of its own with its own Cargo.lock
 ^(bacon|clippy|deny|rustfmt|_typos)\.toml$ :: lint and format settings; no effect on the compiled output
 ^(ci-verdict|repo-rules)\.toml$ :: which CI jobs run
-^(Makefile|docker-compose\.yml|fly\.toml)$ :: local development and hosting; not read by a build
+^(Makefile|docker-compose\.yml)$ :: local development; not read by a build
 ^mek/ :: mek's own pipeline files, run by the service
 ^scripts/ :: CI and development scripts; the stages run none of them
 ^ci/ :: the Dockerfile's stages are hashed as text below; the rest is for the server's stage and machines

@@ -460,11 +460,14 @@ every package its image has.
 `ci/Dockerfile`'s `first` and `web` stages build the app (app/README.md, "Build"); deploy.yml skips both
 when the live machine has the same `MEK_APP_KEY`. `scripts/ci/web-key.sh` computes that key from what the
 stages copy (`COPY . .`: every tracked file) less the files `scripts/ci/web-key.ignore` names, each with its
-reason (prose, Bazel's files, lint settings, scripts, the crates only the server uses), and the two stages' own
-text, which holds the Rune and wasm-bindgen versions. So `rust-toolchain.toml`, `.cargo/config.toml` and the root
-`Cargo.toml` are inputs, and so is a new file until the list says it isn't. The script refuses a pattern over a
-crate the app compiles and a `COPY` of a source a pattern covers; if git or the script fails it prints nothing and
-exits 1, and deploy.yml then builds the web app and sets no key. Before 2026-12-20 the key was
+reason (prose, Bazel's files, lint settings, scripts, the crates only the server uses), and the Dockerfile's text
+from its first line to the end of the `app` stage, without the `build` stage. So `rust-toolchain.toml`,
+`.cargo/config.toml`, `.dockerignore`, `fly.toml` (its `[build.args]` override the stages' ARGs) and the whole root
+`Cargo.toml` are inputs, and so is a new file, a new server crate included, until the list names it: some
+server-only changes rebuild the app. The script refuses a pattern that covers a family of files in a crate the app
+compiles, a `COPY` of a source a pattern covers, and `ADD`, a bind `--mount` or a `COPY --from` of another image
+in those stages. If git or the script fails it prints nothing and exits 1, and deploy.yml then builds the web app
+and sets no key. Before 2026-12-20 the key was
 `git rev-parse HEAD:app` and the Dockerfile's versions: a change to `crates/mek-ux` rebuilt nothing, and the
 live app kept the old surfaces.
 
