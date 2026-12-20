@@ -172,6 +172,7 @@ mod tests {
             log: b"log".to_vec(),
             dropped: 0,
             cost: Cents(cents),
+            over: None,
             timing: Timing::default(),
         }
     }
