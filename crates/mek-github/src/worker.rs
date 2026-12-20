@@ -816,7 +816,8 @@ impl<S: Sleeper> Worker<S> {
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
         let verdict = pipeline::run_verdict_with_jobs(&run, &jobs);
         github.post_check(subject.head, VERDICT, &id, &verdict, receipt(job)).await?;
-        if let Some(timing) = timing {
+        if let Some(mut timing) = timing {
+            timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
             self.record_verdict(job, run_id, timing, stages).await;
         }
         Ok(Some(verdict.conclusion))
@@ -825,16 +826,30 @@ impl<S: Sleeper> Worker<S> {
     /// Fills in the push-to-verdict time at the moment the verdict was posted, stores the run's
     /// timing (once: a verdict posted again never overwrites it), and observes the metrics. Best
     /// effort: a store that won't take the timing must not turn a posted verdict into a failure.
+    ///
+    /// For a merge group, push-to-verdict is from when the queue made the group's commit, and its metrics are the
+    /// queue's own, apart from the pull requests'.
     async fn record_verdict(&self, job: &Job, run: RunId, mut timing: Timing, stages: &Stages) {
-        if let Kind::Pull(pull) = &job.kind
-            && let Some(push_time) = pull.push_time
-        {
-            timing.push_to_verdict_ms = Some(time::unix_ms(&*self.clock).saturating_sub(push_time));
+        let (kind, start) = match &job.kind {
+            Kind::Pull(pull) => ("pull", pull.push_time),
+            Kind::Group(group) => ("group", group.made),
+            Kind::Run(_) | Kind::Mirror => ("pull", None),
+        };
+        if let Some(start) = start {
+            // A timestamp from GitHub ahead of mek's clock is no time, never a negative one.
+            timing.push_to_verdict_ms = Some(time::unix_ms(&*self.clock).saturating_sub(start).max(0));
         }
         match self.runs.record_timing(run, timing.clone()).await {
             Ok(true) => {
                 if let Some(metrics) = &self.metrics {
-                    metrics.observe_verdict(timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms, timing.computed_ms);
+                    if kind == "group" {
+                        metrics.observe_queue_verdict(timing.push_to_verdict_ms, timing.run_ms, timing.computed_ms);
+                    } else {
+                        metrics.observe_verdict(timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms, timing.computed_ms);
+                    }
+                    if let Some(calls) = timing.api_calls {
+                        metrics.observe_api_calls(kind, calls);
+                    }
                     let trace = stages.observe(metrics, &*self.clock);
                     tracing::info!(run, trace = %trace, "push to verdict");
                 }
@@ -874,7 +889,7 @@ impl<S: Sleeper> Worker<S> {
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),
-            Kind::Group(group) => (None, group.receipt),
+            Kind::Group(group) => (group.made, group.receipt),
             Kind::Run(_) | Kind::Mirror => (None, 0),
         };
         let change = subject.change.clone();
@@ -1047,7 +1062,9 @@ async fn has_pipeline(github: &InstallationApi<'_>, pull: &Pull, base: &Sha) -> 
 mod tests {
     use super::*;
     use crate::api::MAX_ANSWER;
-    use crate::fake::{FakeGithub, REPOSITORY_ID, Trouble, delivery, delivery_with_time, group_delivery, run_delivery, sha, sign};
+    use crate::fake::{
+        FakeGithub, REPOSITORY_ID, Trouble, delivery, delivery_with_time, group_delivery, group_delivery_at, run_delivery, sha, sign,
+    };
     use crate::lock::{MAX_LOCK, Report};
     use crate::webhook::{Answer, Signature};
     use mek_core::clock::{Clock as _, Fake};
@@ -3598,5 +3615,54 @@ mod tests {
         app.work().await;
         assert_eq!(app.named(), [format!("mek failure on {}", sha(0x30))]);
         assert_eq!(app.checks(), [format!("{} failure {JUDGE} gave up", sha(0x30))]);
+    }
+    /// A group's verdict is timed from when the queue made its commit, counts its GitHub requests, and goes to the
+    /// queue's own metrics, not the pull requests'.
+    #[tokio::test]
+    async fn a_merge_group_verdict_is_timed_and_its_github_requests_counted() {
+        let fake = Fake::at_unix(1_700_000_000);
+        let clock: SharedClock = Arc::new(fake.clone());
+        let pem = mek_testkit::rsa_key();
+        let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
+        github.lock_at(&sha(3), &lockfile("three"));
+        github.pull(5, &sha(2), &sha(3), &sha(1));
+        github.file_at(&sha(3), crate::pipeline::FILE, "await lockRules();");
+        github.main_line(&[sha(3), sha(0x30)]);
+        github.lock_at(&sha(0x30), &lockfile("three"));
+        let settings = FakeGithub::settings(&pem, "https://api.github.com");
+        let (receiver, worker) = start(settings, github.clone(), clock.clone(), Instant::default());
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let metrics = Arc::new(Metrics::new("mek", "test"));
+        let worker = worker.with_runs(store.clone()).with_metrics(metrics.clone());
+        let app = App { github: github.clone(), receiver, worker, pem, clock: clock.clone() };
+
+        // The queue makes the group at T; mek has it 200 ms later; its run takes 300 ms.
+        fake.advance(Duration::from_millis(200));
+        let body = group_delivery_at("checks_requested", &sha(0x30), &sha(3), "refs/heads/trunk", "2023-11-14T22:13:20Z");
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(app.receiver.receive(&signature, Some(b"merge_group"), &body), Answer::Queued);
+        fake.advance(Duration::from_millis(300));
+        let before = github.requests();
+        app.work().await;
+        let requests = i64::try_from(github.requests() - before).expect("few");
+
+        let boot = store.boot().await.expect("boot");
+        let about = NewRun {
+            repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: Scope::Main,
+            files: commit(&sha(0x30)),
+            head: Some(commit(&sha(0x30))),
+            round: 1,
+        };
+        let Opened::Known(run) = store.open(boot, &about).await.expect("open") else { panic!("the group's run has ended") };
+        let timing = store.look(run).await.expect("look").expect("the run").0.timing.expect("timing");
+        assert_eq!((timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms), (Some(500), Some(200), 300));
+        assert_eq!(timing.api_calls, Some(requests), "every request of the look, the token's included");
+
+        let text = metrics.render();
+        assert!(text.contains(r#"mek_queue_verdict_seconds_bucket{le="0.5"} 1"#), "{text}");
+        assert!(text.contains("mek_queue_verdict_seconds_count 1"), "{text}");
+        assert!(text.contains("mek_push_to_verdict_seconds_count 0"), "a group is not a pull request's push: {text}");
+        assert!(text.contains(r#"mek_github_api_calls_count{kind="group"} 1"#), "{text}");
     }
 }

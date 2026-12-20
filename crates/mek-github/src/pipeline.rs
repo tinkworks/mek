@@ -934,12 +934,13 @@ impl Context<'_> {
         let run = self.store.end(self.held, ending, &summary).await.map_err(Error::Runs)?;
         let timing = Timing {
             push_to_verdict_ms: None,
-            webhook_ms: self.push_time.map(|push| self.receipt.saturating_sub(push)),
+            webhook_ms: self.push_time.map(|push| self.receipt.saturating_sub(push).max(0)),
             run_ms: end_at.saturating_sub(self.receipt),
             reused_jobs: ran.reused,
             computed_jobs: ran.computed,
             open_jobs,
             computed_ms: ran.computed_ms,
+            api_calls: None,
         };
         Ok((run, timing))
     }

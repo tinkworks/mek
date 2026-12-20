@@ -113,6 +113,15 @@ struct MergeGroup {
     head_sha: String,
     base_sha: String,
     base_ref: String,
+    #[serde(default)]
+    head_commit: Option<HeadCommit>,
+}
+
+/// The group's commit as the event shows it: only its time, when the queue made it.
+#[derive(Deserialize)]
+struct HeadCommit {
+    #[serde(default)]
+    timestamp: Option<String>,
 }
 
 /// The `merge_group` action that asks for checks. The other, `destroyed`, needs nothing: a group's checks
@@ -217,7 +226,8 @@ impl Receiver {
         let (Some(head), Some(base)) = (Commit::new(&group.head_sha), Commit::new(&group.base_sha)) else { return Answer::Malformed };
         let Some(repository) = self.repositories.iter().find(|r| r.is(&event.repository.full_name)) else { return Answer::Ignored };
         let receipt = time::unix_ms(&*self.clock);
-        let kind = Kind::Group(GroupJob { head, base, base_ref: group.base_ref, receipt });
+        let made = group.head_commit.and_then(|commit| commit.timestamp).as_deref().and_then(time::rfc3339_ms);
+        let kind = Kind::Group(GroupJob { head, base, base_ref: group.base_ref, made, receipt });
         let job = Job { repository: repository.clone(), kind, installation: event.installation.id };
         if self.queue.push(job) { Answer::Queued } else { Answer::Busy }
     }

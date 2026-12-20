@@ -102,6 +102,13 @@ pub fn group_delivery(action: &str, head_sha: &str, base_sha: &str, base_ref: &s
     .into_bytes()
 }
 
+/// [`group_delivery`] for a group whose commit the queue made at `timestamp`.
+pub fn group_delivery_at(action: &str, head_sha: &str, base_sha: &str, base_ref: &str, timestamp: &str) -> Vec<u8> {
+    let mut body: Value = serde_json::from_slice(&group_delivery(action, head_sha, base_sha, base_ref)).unwrap_or_default();
+    body["merge_group"]["head_commit"] = json!({"id": head_sha, "timestamp": timestamp});
+    body.to_string().into_bytes()
+}
+
 /// The `X-Hub-Signature-256` header GitHub sends with `body`.
 pub fn sign(body: &[u8]) -> String {
     let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, SECRET.as_bytes()), body);
@@ -529,6 +536,11 @@ impl FakeGithub {
     /// How many installation tokens the fake gave out.
     pub fn tokens_issued(&self) -> usize {
         lock(&self.state).tokens.len()
+    }
+
+    /// How many requests the fake has answered, or refused.
+    pub fn requests(&self) -> usize {
+        lock(&self.state).credentials.len()
     }
 
     /// Every token the fake gave out or was shown: what must not be in a log.

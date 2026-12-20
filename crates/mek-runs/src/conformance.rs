@@ -570,6 +570,7 @@ pub async fn timing_round_trips(s: &dyn Store) {
         computed_jobs: 2,
         open_jobs: 0,
         computed_ms: 40,
+        api_calls: Some(12),
     };
     assert_eq!(s.record_timing(held.run(), timing.clone()).await, Ok(true), "the first write stores");
     assert_eq!(s.record_timing(held.run(), Timing::default()).await, Ok(false), "a later write loses");
