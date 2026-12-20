@@ -70,6 +70,12 @@ for people, scoped grants for agents. Until then `mek_server::settings::allows` 
 | a person | `maintain` or `admin` | yes | yes |
 | an agent, for a person | `settings:read` | yes | no |
 | an agent, for a person | `settings:write` | yes | yes |
+| an agent, for a person | `checks:read` | no | no |
+
+`checks:read` is a separate grant, read-only and off unless named: it reads a commit's checks
+([github-api.md](github-api.md#who-may-read)) and settings nothing. Written beside a settings grant with
+`+` (`settings:read+checks:read`), each keeps its own meaning; neither implies the other, and a token
+made without it never has it.
 
 A grant covers one tenant and its repositories, never another tenant. The principals and their grants
 come from the Fly secret `MEK_API_TOKENS` ([hosting.md](hosting.md)): entries separated by commas or
@@ -78,6 +84,7 @@ newlines, each `PRINCIPAL TENANT GRANT TOKEN`:
 ```
 user:alice acme maintain <token>
 agent:waaagh@alice acme settings:write <token>
+agent:scout@alice acme checks:read <token>
 ```
 
 A token is at least 32 characters and belongs to one entry. A malformed entry turns the routes off and

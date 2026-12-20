@@ -13,6 +13,7 @@ mek_library(
         "src/account_pages/page.html",
         "src/admin.html",
         "src/index.html",
+        "testdata/github-check-runs.json",
     ],
     dev_deps = ["//crates/mek-testkit"],
     deps = [

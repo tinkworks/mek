@@ -14,7 +14,7 @@ use mek_core::clock::SharedClock;
 use mek_core::idgen::IdGen;
 
 use crate::board::{Board, Posted};
-use crate::bookings::{Ask, BookingError, Bookings};
+use crate::bookings::{Ask, BookingError, Bookings, Over};
 use crate::job::{Report, Spec};
 use crate::money::{Cents, Size};
 use crate::provider::{Job, MachineId, Provider, ProviderError, State};
@@ -65,6 +65,9 @@ pub struct Done {
     pub dropped: usize,
     /// What the booking was settled at.
     pub cost: Cents,
+    /// The tenant's month past its limit when this was booked, for a budget that only warns; `None` too
+    /// for a job taken over from a mek that stopped.
+    pub over: Option<Over>,
     /// Where mek's own part of the time went, beside the machine's [`Report::phases`].
     pub timing: Timing,
 }
@@ -160,7 +163,10 @@ impl<P: Provider> Dispatcher<P> {
         let starting = self.clock.now();
         let ask =
             Ask { id: id.clone(), tenant: request.tenant, job: request.job, size: request.size, time_limit: limit, now: self.clock.unix() };
-        self.bookings.book(&ask).await?;
+        let over = self.bookings.book(&ask).await?.over;
+        if let Some(over) = over {
+            tracing::warn!(tenant = ask.tenant, job = ask.job, "{over}; this budget only warns, so the machine starts");
+        }
         let mut spec = request.spec;
         spec.id.clone_from(&id);
         let posted = self.board.post(spec);
@@ -188,6 +194,7 @@ impl<P: Provider> Dispatcher<P> {
         let _ = self.bookings.placed(&id, &machine.0).await;
         let start_ms = ms(self.clock.now().saturating_duration_since(starting));
         let mut done = self.finish(id, machine, posted, request.size, limit).await;
+        done.over = over;
         done.timing.start_ms = start_ms;
         done.timing.start_steps = crate::provider::steps_text(&steps);
         Ok(done)
@@ -212,7 +219,7 @@ impl<P: Provider> Dispatcher<P> {
         };
         let _ = self.bookings.settle(&id, cost).await;
         let settle_ms = ms(self.clock.now().saturating_duration_since(settling));
-        Done { id, machine, report, log, dropped, cost, timing: Timing { report_ms, settle_ms, ..Timing::default() } }
+        Done { id, machine, report, log, dropped, cost, over: None, timing: Timing { report_ms, settle_ms, ..Timing::default() } }
     }
 }
 
@@ -260,7 +267,7 @@ mod tests {
     async fn world(budget_cents: u64) -> World {
         let clock = Arc::new(Fake::at_unix(T0));
         let bookings = Arc::new(MemBookings::new());
-        bookings.set_budget("tinkworks", Budget { limit: Cents(budget_cents), server: Cents::ZERO }).await.expect("budget");
+        bookings.set_budget("tinkworks", Budget { limit: Cents(budget_cents), server: Cents::ZERO, warns: false }).await.expect("budget");
         let board = Arc::new(Board::new(b"a secret of thirty-two characters".to_vec()));
         let provider = Arc::new(FakeProvider::new(clock.clone()));
         let ids: Arc<dyn IdGen> = Arc::new(Sequence::new("job"));
@@ -352,6 +359,20 @@ mod tests {
         let refused = w.dispatcher.run(request(600)).await;
         assert!(matches!(refused, Err(DispatchError::Booking(BookingError::Refused(_)))), "{refused:?}");
         assert_eq!(w.provider.list().await.expect("list"), vec![]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn past_a_budget_that_warns_the_machine_starts_and_the_answer_says_so() {
+        let w = world(0).await;
+        w.bookings.set_budget("tinkworks", Budget { limit: Cents(1), server: Cents::ZERO, warns: true }).await.expect("budget");
+        let d = w.dispatcher.clone();
+        let run = tokio::spawn(async move { d.run(request(3600)).await });
+        machine(&w, Duration::from_hours(1), Some(passed())).await;
+        let done = run.await.expect("joined").expect("dispatched");
+        assert_eq!(done.report, Some(passed()));
+        let over = done.over.expect("past the limit");
+        assert_eq!(over.limit, Cents(1));
+        assert!(over.committed > over.limit, "{over}");
     }
 
     #[tokio::test(start_paused = true)]
