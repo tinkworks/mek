@@ -49,6 +49,17 @@ pub(crate) const TARGETS: &[&str] =
 /// CI does with `XWIN_ACCEPT_LICENSE`.
 const XWIN: &str = "x86_64-pc-windows-msvc";
 
+/// What cargo-xwin keeps of the MSVC CRT and Windows SDK, relative to the job's home: `cargo xwin cache xwin` took
+/// 1,064 s of a 20-minute Windows lint on a machine without it (simee, 2026-12-19), so it goes in the fetch phase's cache.
+const XWIN_CACHE: &str = ".cache/cargo-xwin";
+
+/// The fetch phase's cache a command's `prepare` gains from, beyond the crates: the directories it keeps, relative to
+/// the job's home, and the commands that fill them, which make its key. `None` when only cargo's own downloads.
+pub(crate) fn kept(prepare: &[Vec<String>]) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
+    let xwin = words(&["cargo", "xwin", "cache", "xwin"]);
+    prepare.contains(&xwin).then(|| (vec![XWIN_CACHE], vec![xwin]))
+}
+
 /// The tools `shellLint` runs, in order; `tools` picks some of them.
 pub(crate) const SHELL_TOOLS: &[&str] = &["shellcheck", "shfmt", "actionlint", "zizmor", "yamllint"];
 
@@ -57,6 +68,10 @@ pub(crate) const TEXT_TOOLS: &[&str] = &["typos", "lychee"];
 
 /// The longest most commands run.
 const LIMIT_SECS: u64 = 30 * 60;
+
+/// The longest `test({ filter })`: a filterset joined from `plan`'s `reach.platforms.macos.tests` for a few dozen crates
+/// (simee's 31 macOS crates: 1,055 bytes on 2026-12-19) fits with room.
+const MAX_FILTER: usize = 8 << 10;
 
 /// Coverage builds everything instrumented and runs every test: longer.
 const COVERAGE_LIMIT_SECS: u64 = 60 * 60;
@@ -92,9 +107,20 @@ pub(crate) struct Command {
 /// hold a slot a build could use.
 const WARM: &[&str] = &["bazel", "check", "clippy", "coverage", "docs", "features", "lint", "test"];
 
-/// Whether `function` builds with cargo and so may run on a warm slot.
+/// The functions whose commands read the repository's git (`git ls-files`, `git archive HEAD`, the history):
+/// shell tests do, as simee's `scripts/test-repo-rules.sh` and `scripts/ci/test-job-scope.sh` do. A clean machine's
+/// source is a tarball with no `.git`, a slot's is a checkout with one, so these wait for a slot. Until mek serves
+/// a checkout to every machine ([#185](https://github.com/tinkworks/mek/issues/185)).
+const GIT: &[&str] = &["shellTest"];
+
+/// Whether `function` reads the repository's git, and so waits for a slot's checkout.
+pub(crate) fn needs_git(function: &str) -> bool {
+    GIT.contains(&function)
+}
+
+/// Whether `function` may run on a slot: it builds with cargo, or it needs the slot's git checkout.
 pub(crate) fn warms(function: &str) -> bool {
-    WARM.contains(&function)
+    WARM.contains(&function) || needs_git(function)
 }
 
 /// The functions that outgrow a clean machine's 8 GB root file system: Bazel's output base for an Android build
@@ -280,6 +306,13 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         }
         _ => return Err(format!("mek has no machine function {function:.100}")),
     };
+    if needs_git(function) {
+        // It takes a slot for the slot's `.git`, not its build: the slot's warm `CARGO_TARGET_DIR` is no business of a
+        // test that may clean a target (simee's `scripts/test-cargo-recover.sh --clean-all` tried to remove the
+        // slot's `/cache/target` on 4547). None at all, as on any other runner (an empty value unsets it in `mek
+        // job`): simee's cargo-recover and low-disk tests expect `./target` and fail with any other.
+        env.insert("CARGO_TARGET_DIR".to_owned(), String::new());
+    }
     Ok(Command { prepare, argv, env, limit_secs })
 }
 
@@ -446,10 +479,10 @@ impl Options<'_> {
         }
         match fields.get("filter") {
             None => {}
-            Some(Value::String(f)) if !f.is_empty() && f.len() <= 500 && !f.contains(char::is_control) => {
+            Some(Value::String(f)) if !f.is_empty() && f.len() <= MAX_FILTER && !f.contains(char::is_control) => {
                 argv.extend(["-E".to_owned(), f.clone()]);
             }
-            Some(_) => return Err(self.refuse("`filter` is a nextest filterset, as one line")),
+            Some(_) => return Err(self.refuse(&format!("`filter` is a nextest filterset, as one line of at most {MAX_FILTER} bytes"))),
         }
         Ok(argv)
     }
@@ -770,6 +803,7 @@ mod tests {
             "cargo xwin clippy --locked --offline --all-targets --workspace --no-default-features --target x86_64-pc-windows-msvc -- -D warnings"
         );
         assert_eq!(cmd.prepare.last(), Some(&words(&["cargo", "xwin", "cache", "xwin"])));
+        assert_eq!(kept(&cmd.prepare).map(|(paths, _)| paths), Some(vec![XWIN_CACHE]), "the SDK is kept between machines");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
         let arm = run("lint", json!({"target": "aarch64-unknown-linux-gnu"})).expect("arm");
         assert!(arm.argv.starts_with(&words(&["cargo", "clippy"])));
@@ -973,7 +1007,7 @@ mod tests {
         for f in WARM {
             assert!(is_machine(f), "{f}");
         }
-        for f in ["format", "shellLint", "shellTest", "pythonTest", "plan"] {
+        for f in ["format", "shellLint", "pythonTest", "plan"] {
             assert!(!warms(f), "{f}");
         }
         assert!(warms("lint") && warms("test") && warms("bazel"));
@@ -981,6 +1015,13 @@ mod tests {
             assert!(warms(f), "{f} waits for a slot, so it must be able to take one");
         }
         assert!(needs_room("bazel") && !needs_room("test"), "cargo fits a clean machine; it doesn't wait");
+        for f in GIT {
+            assert!(is_machine(f) && warms(f), "{f} waits for a slot's checkout, so it must be able to take one");
+        }
+        assert!(needs_git("shellTest") && !needs_git("shellLint"), "shellcheck reads files, not git");
+        let target = |f: &str, o: Value| command(f, o.as_object()).expect("a command").env.get("CARGO_TARGET_DIR").cloned();
+        assert_eq!(target("shellTest", json!({})), Some(String::new()), "unset: never the slot's warm target");
+        assert_eq!(target("lint", json!({})), None, "a build keeps the slot's");
     }
 
     #[test]

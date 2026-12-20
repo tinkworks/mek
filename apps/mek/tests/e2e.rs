@@ -1300,6 +1300,16 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
     }
 }
 
+/// Whether `mek job` refused to run here: a runner Mac whose no-network group this user can't enter
+/// (`Host::refusal`), as on a runner's own owner. The test then has nothing to check on this host.
+fn refused_here(out: &std::process::Output) -> bool {
+    let refused = !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("start `mek job` as a runner slot's user");
+    if refused {
+        eprintln!("skipped: this Mac runs jobs in `_meknonet` and this user can't enter it");
+    }
+    refused
+}
+
 /// Runs the built `mek job` as a machine would, off the runtime's threads.
 async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, token: &str) -> std::process::Output {
     let (url, dir, id, token) = (server.url("http", ""), scratch.join(format!("work-{id}")), id.to_owned(), token.to_owned());
@@ -1329,6 +1339,9 @@ async fn mek_job_runs_its_command_on_the_source_and_reports() {
     let posted = board.post(job_spec(&server, "aaaaaaa1", &["sh", "-c", script], 60));
     let token = posted.token.clone();
     let out = run_job(&server, &scratch, "aaaaaaa1", &token).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!((report.ending, report.exit), (mek_machines::job::Ending::Failed, Some(3)), "{report:?}");
@@ -1377,6 +1390,9 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
     first.env.insert("ANDROID_HOME".to_owned(), "~/android-sdk".to_owned());
     let posted = board.post(first);
     let out = run_job(&server, &scratch, "aaaaaaa3", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     let (log, _) = board.log("aaaaaaa3").expect("log");
@@ -1429,6 +1445,9 @@ async fn mek_job_refuses_a_download_that_isnt_the_pinned_file() {
     };
     let posted = board.post(spec);
     let out = run_job(&server, &scratch, "aaaaaaa5", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!(report.ending, mek_machines::job::Ending::Broken, "{report:?}");
@@ -1445,6 +1464,9 @@ async fn mek_job_kills_a_command_past_its_limit() {
     let (server, board) = job_server(&scratch).await;
     let posted = board.post(job_spec(&server, "aaaaaaa2", &["sleep", "600"], 1));
     let out = run_job(&server, &scratch, "aaaaaaa2", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!(report.ending, mek_machines::job::Ending::TimedOut, "{report:?}");
@@ -1943,6 +1965,215 @@ async fn actions_on_test_backend() {
     }
 }
 
+/// The trust ladder's contract runs in memory always, and on Postgres when a test database is set:
+/// each change of level and its entry in the action log are written together, and undone together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_ladder_on_test_backend() {
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    trust::conformance::run(&trust::MemStore::new(actions.clone()), actions.as_ref()).await;
+    #[cfg(feature = "postgres")]
+    {
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+            let conn = pool.get().await.expect("conn");
+            conn.execute("TRUNCATE mek_trust, mek_action RESTART IDENTITY", &[]).await.expect("truncate");
+            drop(conn);
+            let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+            let actions = action::PgStore::new(pool.clone(), clock.clone());
+            trust::conformance::run(&trust::PgStore::new(pool, clock), &actions).await;
+        }
+    }
+}
+
+/// Waits until `n` sessions of this test database wait on a lock (a row's or an advisory one), polling
+/// `pg_stat_activity`: the way the overlap tests know their contenders are queued before letting go.
+#[cfg(feature = "postgres")]
+async fn pg_lock_waiters(pool: &mek_db::pg::Pool, n: i64, what: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let blocked = Arc::new(AtomicBool::new(false));
+    let poller = {
+        let (pool, blocked) = (pool.clone(), blocked.clone());
+        tokio::spawn(async move {
+            let c = pool.get().await.expect("conn");
+            loop {
+                let sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+                if c.query_one(sql, &[]).await.expect("activity").get::<_, i64>(0) >= n {
+                    blocked.store(true, Ordering::SeqCst);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    mek_core::wait::until(&mek_core::clock::System, &mek_client::TokioSleeper, what, mek_core::wait::Budget::TEST, || {
+        blocked.load(Ordering::SeqCst).then_some(())
+    })
+    .await
+    .expect(what);
+    poller.await.expect("poller");
+}
+
+/// A fresh, migrated test database and a trust store over it, or `None` without one.
+#[cfg(feature = "postgres")]
+async fn trust_on_test_backend() -> Option<(TestDb, mek_db::pg::Pool, Arc<mek_settings::trust::PgStore>, mek_settings::action::PgStore)> {
+    let db = test_database().await?;
+    test_migrator(Some(&db)).up_all().await.expect("migrations");
+    let pool = mek_db::pg::pool(db.url(), 6).expect("pool");
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+    let trust = Arc::new(mek_settings::trust::PgStore::new(pool.clone(), clock.clone()));
+    Some((db, pool.clone(), trust, mek_settings::action::PgStore::new(pool, clock)))
+}
+
+/// Holds tenant `tenant`'s trust lock, the way a change takes it, until the transaction ends.
+#[cfg(feature = "postgres")]
+async fn hold_trust_lock(tx: &mek_db::pg::tokio_postgres::Transaction<'_>, tenant: &str) {
+    // The first key is `LOCK` in mek-settings' `trust/pg.rs`.
+    tx.execute("SELECT pg_advisory_xact_lock(1505733265, hashtext($1))", &[&tenant]).await.expect("lock");
+}
+
+/// Two `found` of one tenant at once on Postgres, made to overlap on the tenant's lock: one owner.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_trust_founds_at_once_one_wins_on_test_backend() {
+    use mek_settings::action::Name;
+    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    let Some((db, pool, trust, _)) = trust_on_test_backend().await else { return };
+    if db.skips_wait_observation("two founds waiting on the tenant's lock") {
+        return;
+    }
+    let acme = Name::new("acme").expect("name");
+    let mut holder = pool.get().await.expect("conn");
+    let tx = holder.transaction().await.expect("tx");
+    hold_trust_lock(&tx, "acme").await;
+    let spawn = |owner: &str| {
+        let (trust, acme, owner) = (trust.clone(), acme.clone(), Name::new(owner).expect("name"));
+        tokio::spawn(async move { trust.found(&acme, &owner).await })
+    };
+    let (a, b) = (spawn("olive"), spawn("oscar"));
+    pg_lock_waiters(&pool, 2, "both founds to wait on the tenant's lock").await;
+    tx.commit().await.expect("let go");
+    let won = match (a.await.expect("join"), b.await.expect("join")) {
+        (Ok(e), Err(ChangeError::Refused(Refused::Founded(_)))) | (Err(ChangeError::Refused(Refused::Founded(_))), Ok(e)) => e,
+        other => panic!("expected exactly one owner: {other:?}"),
+    };
+    let members = trust.members(&acme).await.expect("members");
+    assert_eq!(members, vec![(won.action.principal.user().clone(), Level::Owner)]);
+}
+
+/// Two undos of one change at once on Postgres, made to overlap on the tenant's lock: one passes, the
+/// other finds it overtaken, and the level is the one before the change.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_trust_undos_at_once_one_wins_on_test_backend() {
+    use mek_settings::action::{Name, Principal, State, Store as _};
+    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    let Some((db, pool, trust, actions)) = trust_on_test_backend().await else { return };
+    if db.skips_wait_observation("two undos waiting on the tenant's lock") {
+        return;
+    }
+    let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
+    trust.found(&acme, &olive).await.expect("found");
+    let change = trust.change(&acme, &Principal::person(olive.clone()), &sam, Level::Vetted).await.expect("promote");
+    let mut holder = pool.get().await.expect("conn");
+    let tx = holder.transaction().await.expect("tx");
+    hold_trust_lock(&tx, "acme").await;
+    let spawn = || {
+        let (trust, acme, olive) = (trust.clone(), acme.clone(), olive.clone());
+        tokio::spawn(async move { trust.undo(&acme, &Principal::person(olive), change.id).await })
+    };
+    let (a, b) = (spawn(), spawn());
+    pg_lock_waiters(&pool, 2, "both undos to wait on the tenant's lock").await;
+    tx.commit().await.expect("let go");
+    let (won, lost) = match (a.await.expect("join"), b.await.expect("join")) {
+        (Ok(e), Err(ChangeError::Refused(why))) | (Err(ChangeError::Refused(why)), Ok(e)) => (e, why),
+        other => panic!("expected exactly one undo: {other:?}"),
+    };
+    assert_eq!(lost, Refused::Overtaken { who: sam.clone(), by: won.id });
+    assert_eq!(trust.level(&acme, &sam).await.expect("level"), Level::Stranger);
+    assert_eq!(actions.state(change.id).await.expect("state"), Some(State::Reversible { undone_by: Some(won.id) }));
+}
+
+/// A change of level and a plain action append at once on Postgres, each made to wait (on the tenant's
+/// lock and on the action's row lock): both pass and each log agrees with what it records. A plain undo
+/// of the change, meanwhile, is refused at once without waiting: only the trust store writes those.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trust_change_and_a_plain_append_at_once_on_test_backend() {
+    use mek_settings::action::{self, Action, AppendError, Name, Principal, State, Store as _};
+    use mek_settings::trust::{Level, Store, VERB, target};
+    let Some((db, pool, trust, actions)) = trust_on_test_backend().await else { return };
+    if db.skips_wait_observation("a change and an append waiting on their locks") {
+        return;
+    }
+    let actions = Arc::new(actions);
+    let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
+    let person = Principal::person(olive.clone());
+    trust.found(&acme, &olive).await.expect("found");
+    let promoted = trust.change(&acme, &person, &sam, Level::Vetted).await.expect("promote");
+    let set = actions.append(&Action::done(person.clone(), "settings.set", "acme/widgets", "trust=local").expect("ok")).await.expect("set");
+
+    let mut holder = pool.get().await.expect("conn");
+    let tx = holder.transaction().await.expect("tx");
+    hold_trust_lock(&tx, "acme").await;
+    let key = i64::try_from(set.id).expect("id");
+    tx.execute("UPDATE mek_action SET followers = followers WHERE id = $1", &[&key]).await.expect("row lock");
+    let change = {
+        let (trust, acme, person, sam) = (trust.clone(), acme.clone(), person.clone(), sam.clone());
+        tokio::spawn(async move { trust.change(&acme, &person, &sam, Level::Contributor).await })
+    };
+    let plain = {
+        let (actions, undo) = (actions.clone(), Action::undo(person.clone(), &set, "trust=local").expect("ok"));
+        tokio::spawn(async move { actions.append(&undo).await })
+    };
+    pg_lock_waiters(&pool, 2, "the change and the append to wait").await;
+    let forged = Action::undo(person.clone(), &promoted, "from stranger to vetted").expect("ok");
+    assert_eq!(actions.append(&forged).await, Err(AppendError::Refused(action::Refused::Reserved(VERB.into()))));
+    tx.commit().await.expect("let go");
+
+    let changed = change.await.expect("join").expect("change");
+    let undone = plain.await.expect("join").expect("append");
+    assert_ne!(changed.id, undone.id);
+    assert_eq!(trust.level(&acme, &sam).await.expect("level"), Level::Contributor);
+    assert_eq!(actions.state(set.id).await.expect("state"), Some(State::Reversible { undone_by: Some(undone.id) }));
+    assert_eq!(actions.state(promoted.id).await.expect("state"), Some(State::Reversible { undone_by: None }));
+    let log = actions.log(&target(&acme, &sam), action::MAX_LOG).await.expect("log");
+    assert_eq!(log, vec![changed, promoted], "the level's log holds its two changes, newest first");
+}
+
+/// A level a newer mek stored reads as unknown on Postgres, not as stranger: it is listed, its person
+/// is neither changed nor has a change undone here, and a tenant holding only such a level isn't
+/// founded again.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_level_from_a_newer_mek_on_test_backend() {
+    use mek_settings::action::{Name, Principal};
+    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    let Some((_db, pool, trust, _)) = trust_on_test_backend().await else { return };
+    let name = |n: &str| Name::new(n).expect("name");
+    let (acme, olive, sam) = (name("acme"), name("olive"), name("sam"));
+    let person = Principal::person(olive.clone());
+    trust.found(&acme, &olive).await.expect("found");
+    let promoted = trust.change(&acme, &person, &sam, Level::Vetted).await.expect("promote");
+    let c = pool.get().await.expect("conn");
+    c.execute("UPDATE mek_trust SET level = 'architect' WHERE tenant = 'acme' AND subject = 'sam'", &[]).await.expect("newer level");
+    c.execute("INSERT INTO mek_trust (tenant, subject, level) VALUES ('newer', 'zed', 'architect')", &[]).await.expect("newer tenant");
+    drop(c);
+    let refused = |r: Result<_, ChangeError>| match r {
+        Err(ChangeError::Refused(why)) => why,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert_eq!(trust.level(&acme, &sam).await.expect("level"), Level::Unknown);
+    assert!(trust.members(&acme).await.expect("members").contains(&(sam.clone(), Level::Unknown)));
+    assert_eq!(refused(trust.change(&acme, &person, &sam, Level::Contributor).await), Refused::UnknownLevel { who: sam.clone() });
+    assert_eq!(refused(trust.change(&acme, &person, &sam, Level::Stranger).await), Refused::UnknownLevel { who: sam.clone() });
+    assert_eq!(refused(trust.undo(&acme, &person, promoted.id).await), Refused::UnknownLevel { who: sam.clone() });
+    assert_eq!(refused(trust.found(&name("newer"), &olive).await), Refused::Founded(name("newer")));
+    assert_eq!(trust.level(&name("newer"), &olive).await.expect("level"), Level::Stranger);
+}
+
 /// Two steps on one action at once on Postgres, made to overlap: a third connection holds the
 /// action's lock until both appends wait on it. Exactly one passes, two completes or a complete and a
 /// cancel, with the server's default isolation set to REPEATABLE READ, under which a plain row lock
@@ -2062,6 +2293,63 @@ async fn actions_from_a_newer_mek_are_skipped_on_test_backend() {
     store.append(&Action::confirm(alice, &other)).await.expect("a thread without them is judged as before");
 }
 
+/// Vouches and reports keep one contract on memory and on Postgres. On Postgres, too: the same vouch
+/// recorded eight times at once stands once, the others refused with the one that won; and a row of a
+/// kind a newer mek wrote is skipped by the maintainers' read and unknown to a retraction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vouches_on_test_backend() {
+    use mek_settings::vouch::{MemStore, conformance};
+    let clock = mek_core::clock::Fake::default();
+    conformance::run(&MemStore::new(Arc::new(clock.clone())), &clock).await;
+    #[cfg(feature = "postgres")]
+    {
+        use mek_settings::action::{Name, Principal};
+        use mek_settings::vouch::{MAX_LIST, PgStore, Project, RecordError, Refused, Statement, Store};
+        let Some(db) = test_database().await else { return };
+        test_migrator(Some(&db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
+        let clock = mek_core::clock::Fake::default();
+        let store = Arc::new(PgStore::new(pool.clone(), Arc::new(clock.clone())));
+        conformance::run(store.as_ref(), &clock).await;
+
+        let project = Project::parse("acme/race").expect("project");
+        let bob = Name::new("bob").expect("name");
+        let vouch = Statement::vouch(project.clone(), &Principal::person(Name::new("alice").expect("name")), &bob, None).expect("ok");
+        let tries: Vec<_> = (0..8)
+            .map(|_| {
+                let (store, vouch) = (Arc::clone(&store), vouch.clone());
+                tokio::spawn(async move { store.record(&vouch).await })
+            })
+            .collect();
+        let mut won = Vec::new();
+        let mut refused = Vec::new();
+        for t in tries {
+            match t.await.expect("task") {
+                Ok(entry) => won.push(entry.id),
+                Err(RecordError::Refused(Refused::Standing(id))) => refused.push(id),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(won.len(), 1, "{won:?}");
+        assert_eq!(refused, vec![won[0]; 7]);
+
+        let c = pool.get().await.expect("conn");
+        let row = c
+            .query_one(
+                "INSERT INTO mek_vouch (at_ms, tenant, repository, kind, author, subject) \
+                 VALUES (0, 'acme', 'race', 'endorse', 'carol', 'bob') RETURNING id",
+                &[],
+            )
+            .await
+            .expect("a newer kind");
+        let newer = u64::try_from(row.get::<_, i64>(0)).expect("id");
+        let about = store.about(&project, &bob, MAX_LIST).await.expect("the read skips rows it doesn't know");
+        assert_eq!(about.iter().map(|e| e.id).collect::<Vec<_>>(), won);
+        let carol = Principal::person(Name::new("carol").expect("name"));
+        assert_eq!(store.retract(&project, newer, &carol).await, Err(RecordError::Refused(Refused::Unknown(newer))));
+    }
+}
+
 const SETTINGS_ADMIN: &str = "e2e-admin-token-aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SETTINGS_READER: &str = "e2e-reader-token-bbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -2099,11 +2387,11 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let set = ok(settings_command(&server, SETTINGS_ADMIN, &["set", "trust", "local", "--owner", "acme"]));
     assert_eq!(set, "acme: trust unset -> local; trust is local (from tenant)\n");
     let list = ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets"]));
-    assert_eq!(list, "trust  local  tenant\n");
+    assert_eq!(list, "boxes  off    server\ntrust  local  tenant\nnav    solo   server\n");
     let json: Value =
         serde_json::from_str(&ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets", "--json", "settings"])))
             .expect("json");
-    assert_eq!(json["settings"][0]["source"], "tenant");
+    assert_eq!(json["settings"][1]["source"], "tenant");
 
     let refused = settings_command(&server, SETTINGS_READER, &["set", "trust", "remote", "-R", "acme/widgets"]);
     assert!(!refused.status.success());
@@ -2111,13 +2399,22 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let bad = settings_command(&server, SETTINGS_ADMIN, &["set", "trust", "maybe", "-R", "acme/widgets"]);
     assert!(String::from_utf8_lossy(&bad.stderr).contains("can't be `maybe`"), "{bad:?}");
 
+    // Where a new member starts in the app is the tenant's to say, never a repository's.
+    let nav = settings_command(&server, SETTINGS_ADMIN, &["set", "nav", "team", "-R", "acme/widgets"]);
+    assert!(String::from_utf8_lossy(&nav.stderr).contains("can't be set here"), "{nav:?}");
+    let nav = ok(settings_command(&server, SETTINGS_ADMIN, &["set", "nav", "team", "--owner", "acme"]));
+    assert_eq!(nav, "acme: nav unset -> team; nav is team (from tenant)\n");
+    ok(settings_command(&server, SETTINGS_ADMIN, &["delete", "nav", "--owner", "acme"]));
+
     let deleted = ok(settings_command(&server, SETTINGS_ADMIN, &["delete", "trust", "--owner", "acme"]));
     assert_eq!(deleted, "acme: trust local -> unset; trust is remote (from server)\n");
     let log = ok(settings_command(&server, SETTINGS_READER, &["log", "--owner", "acme"]));
     let lines: Vec<&str> = log.lines().collect();
+    let lines: Vec<&str> = lines.into_iter().filter(|l| l.contains(" trust ")).collect();
     assert_eq!(lines.len(), 2, "{log}");
     assert!(lines.iter().all(|l| l.contains("  user:alice  acme  trust ")), "{log}");
     assert!(lines[0].ends_with("local -> unset") && lines[1].ends_with("unset -> local"), "{log}");
+    assert_eq!(log.lines().filter(|l| l.contains("  acme  nav ")).count(), 2, "{log}");
     srv.shutdown().await;
 }
 
@@ -2337,7 +2634,10 @@ async fn stranger_requests_on_test_backend() {
             let conn = pool.get().await.expect("conn");
             conn.execute("TRUNCATE mek_stranger_request", &[]).await.expect("truncate");
             drop(conn);
-            mek_server::requests::conformance::run(&mek_server::requests::PgRequests::new(pool)).await;
+            // Small caps: filling a tenant to the server's 3,000 took 27 s on pgmem (#357). Memory, above
+            // and in mek-server's unit tests, checks the server's own caps.
+            let small = mek_server::requests::conformance::SMALL;
+            mek_server::requests::conformance::run(&mek_server::requests::PgRequests::with_caps(pool, small)).await;
         }
     }
 }

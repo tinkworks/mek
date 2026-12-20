@@ -23,7 +23,11 @@ pub trait Machines: Send + Sync + 'static {
 impl Machines for Arc<RunnerDispatcher> {
     fn run(&self, tenant: String, _pool: Option<Pool>, _job: String, _size: Size, spec: Spec) -> Running {
         let dispatcher = self.clone();
-        Box::pin(async move { RunnerDispatcher::run(&dispatcher, &tenant, spec).await.map_err(|e| e.to_string()) })
+        Box::pin(async move {
+            // Keyed like a Fly machine's job, so a mek that starts again finds the job its runner still runs.
+            let key = dispatch_key(&spec);
+            RunnerDispatcher::run(&dispatcher, &tenant, spec, Some(&key)).await.map_err(|e| e.to_string())
+        })
     }
 }
 

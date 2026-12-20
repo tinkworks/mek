@@ -1,0 +1,160 @@
+//! Postgres [`Store`], over `mek-db`'s pool (migration `000024_vouches`). One standing statement per
+//! author and person in a project is a partial unique index, so two records at once can't both stand:
+//! the second insert does nothing and is refused with the one that won. A retraction locks the row
+//! (`FOR UPDATE`), checks it with [`Entry::retractable_by`] and stamps it in one transaction.
+//!
+//! A row of a kind this build doesn't know (a newer mek wrote it) is skipped by [`Store::about`] and
+//! is unknown to [`Store::retract`]. While it stands it still holds its author's place.
+
+use super::{Entry, Kind, MAX_LIST, Name, Principal, Project, RecordError, Refused, Statement, Store, StoreError, now_ms, person};
+use crate::store::Scope;
+use mek_core::cache::BoxFut;
+use mek_core::clock::SharedClock;
+use mek_db::pg::Pool;
+use mek_db::pg::tokio_postgres::Row;
+
+const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms";
+
+pub struct PgStore {
+    pool: Pool,
+    clock: SharedClock,
+}
+
+impl PgStore {
+    pub fn new(pool: Pool, clock: SharedClock) -> Self {
+        PgStore { pool, clock }
+    }
+}
+
+fn failed(e: impl std::fmt::Display) -> RecordError {
+    RecordError::Store(e.to_string())
+}
+
+fn unsigned(row: &Row, column: &str) -> Result<u64, String> {
+    u64::try_from(row.get::<_, i64>(column)).map_err(|e| e.to_string())
+}
+
+fn signed(n: u64) -> Result<i64, String> {
+    i64::try_from(n).map_err(|e| e.to_string())
+}
+
+/// The entry in `row`; `None` if a newer mek wrote a kind this build doesn't know.
+fn entry(row: &Row) -> Result<Option<Entry>, String> {
+    let Some(kind) = Kind::named(row.get("kind")) else { return Ok(None) };
+    let name = |column: &str| Name::new(row.get(column)).map_err(|e| e.to_string());
+    let scope = Scope::repository(row.get("tenant"), row.get("repository")).map_err(|e| e.to_string())?;
+    let statement = Statement {
+        project: Project::new(scope).map_err(|e| e.to_string())?,
+        kind,
+        author: name("author")?,
+        subject: name("subject")?,
+        reason: row.get("reason"),
+    };
+    let retracted: Option<i64> = row.get("retracted_at_ms");
+    Ok(Some(Entry {
+        id: unsigned(row, "id")?,
+        at_ms: unsigned(row, "at_ms")?,
+        statement,
+        retracted_at_ms: retracted.map(u64::try_from).transpose().map_err(|e| e.to_string())?,
+    }))
+}
+
+impl Store for PgStore {
+    fn record<'a>(&'a self, statement: &'a Statement) -> BoxFut<'a, Result<Entry, RecordError>> {
+        Box::pin(async move {
+            statement.check()?;
+            let s = statement;
+            let client = self.pool.get().await.map_err(failed)?;
+            let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
+            let row = client
+                .query_opt(
+                    "INSERT INTO mek_vouch (at_ms, tenant, repository, kind, author, subject, reason) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                     ON CONFLICT (tenant, repository, author, subject) WHERE retracted_at_ms IS NULL DO NOTHING RETURNING id",
+                    &[
+                        &signed(at_ms).map_err(RecordError::Store)?,
+                        &s.project.owner(),
+                        &s.project.name(),
+                        &s.kind.name(),
+                        &s.author.as_str(),
+                        &s.subject.as_str(),
+                        &s.reason,
+                    ],
+                )
+                .await
+                .map_err(failed)?;
+            if let Some(row) = row {
+                return Ok(Entry {
+                    id: unsigned(&row, "id").map_err(RecordError::Store)?,
+                    at_ms,
+                    statement: s.clone(),
+                    retracted_at_ms: None,
+                });
+            }
+            let standing = client
+                .query_opt(
+                    "SELECT id FROM mek_vouch \
+                     WHERE tenant = $1 AND repository = $2 AND author = $3 AND subject = $4 AND retracted_at_ms IS NULL",
+                    &[&s.project.owner(), &s.project.name(), &s.author.as_str(), &s.subject.as_str()],
+                )
+                .await
+                .map_err(failed)?;
+            match standing {
+                Some(row) => Err(Refused::Standing(unsigned(&row, "id").map_err(RecordError::Store)?).into()),
+                // It was retracted between the insert and this read: the author may try again.
+                None => Err(RecordError::Store("the standing statement changed while recording; try again".into())),
+            }
+        })
+    }
+
+    fn retract<'a>(&'a self, project: &'a Project, id: u64, by: &'a Principal) -> BoxFut<'a, Result<Entry, RecordError>> {
+        Box::pin(async move {
+            let Ok(key) = i64::try_from(id) else { return Err(Refused::Unknown(id).into()) };
+            let mut client = self.pool.get().await.map_err(failed)?;
+            let tx = client.transaction().await.map_err(failed)?;
+            let row = tx
+                .query_opt(
+                    &format!("SELECT {COLUMNS} FROM mek_vouch WHERE id = $1 AND tenant = $2 AND repository = $3 FOR UPDATE"),
+                    &[&key, &project.owner(), &project.name()],
+                )
+                .await
+                .map_err(failed)?;
+            let found = row.as_ref().map(entry).transpose().map_err(RecordError::Store)?.flatten();
+            let Some(mut entry) = found else { return Err(Refused::Unknown(id).into()) };
+            entry.retractable_by(by)?;
+            let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
+            tx.execute("UPDATE mek_vouch SET retracted_at_ms = $2 WHERE id = $1", &[&key, &signed(at_ms).map_err(RecordError::Store)?])
+                .await
+                .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
+            entry.retracted_at_ms = Some(at_ms);
+            Ok(entry)
+        })
+    }
+
+    fn about<'a>(&'a self, project: &'a Project, subject: &'a Name, limit: usize) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
+        Box::pin(async move {
+            let err = |e: String| StoreError::Store(e);
+            let subject = person(subject).map_err(|e| err(e.to_string()))?;
+            let limit = i64::try_from(limit.min(MAX_LIST)).map_err(|e| err(e.to_string()))?;
+            let client = self.pool.get().await.map_err(|e| err(e.to_string()))?;
+            // Rows of a kind this build doesn't know are skipped, so ask for the kinds it does.
+            let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
+            let rows = client
+                .query(
+                    &format!(
+                        "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND subject = $3 AND kind = ANY($4) \
+                         ORDER BY id DESC LIMIT $5"
+                    ),
+                    &[&project.owner(), &project.name(), &subject.as_str(), &kinds, &limit],
+                )
+                .await
+                .map_err(|e| err(e.to_string()))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.extend(entry(row).map_err(err)?);
+            }
+            Ok(out)
+        })
+    }
+}

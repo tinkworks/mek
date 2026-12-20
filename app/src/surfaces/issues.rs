@@ -155,8 +155,17 @@ fn render(s: &State, cx: &mut Cx<State>) -> El {
     TAKER.with(|c| c.set(taker_in(s.repo())));
     // Outside reports to accept or decline first, then what is ready to take. Claimed work is
     // being done and blocked work waits: both fold.
+    let want = s.saved().and_then(|v| v.arg("state"));
     let f = fold::fold(COUNT, usize::MAX, |i| {
         let it = issue(i);
+        // A saved view: its issues lead, the rest wait behind one line.
+        if let Some(state) = want {
+            return if it.state == state {
+                Class::Decide(0)
+            } else {
+                Class::Fold { group: "outside this view", why: "Show all lists every issue again." }
+            };
+        }
         if it.outside {
             Class::Decide(0)
         } else {
@@ -172,7 +181,7 @@ fn render(s: &State, cx: &mut Cx<State>) -> El {
     col().key("issues").w_full().h_full().gap(ui::sp::X4).child(ui::head(s, "Issues", "ready", "issues", &p)).child(ui::ask(
         s,
         "issues",
-        None,
+        ui::saved_line(s, ("issue", "list"), &p),
         || ui::split(s, "issues-body", list, detail(s, sel, &p), 400.0, 520.0, false, &p),
         &p,
     ))

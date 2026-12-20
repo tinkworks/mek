@@ -26,9 +26,10 @@ use anyhow::Context as _;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::{ClientOptions, HttpClient};
-use mek_machines::job::{Ending, MAX_PIECE, Phases, Report, Source, Spec};
+use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec};
 
 mod checkout;
+mod egress;
 mod fetching;
 mod overlay;
 mod proxy;
@@ -87,6 +88,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let mut phases = Phases { spec_ms: ms(began.elapsed()), ..Phases::default() };
 
     let host = Host::here();
+    host.refusal().map_or(Ok(()), |why| Err(anyhow::anyhow!("mek job: {why}")))?;
     let (src, home) = (a.dir.join("src"), a.dir.join("home"));
     if a.clean {
         for d in [&src, &home] {
@@ -99,7 +101,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
     }
     let fetching = Instant::now();
-    let sourced = with_overlay(source(&spec.source, &src, &host).await, &spec, &mek, &host).await;
+    let sourced = with_overlay(source(&spec.source, &src, &host).await, &spec, &mek, &host, &mut phases).await;
     phases.source_ms = ms(fetching.elapsed());
     let fetched = match sourced {
         Ok(src) => {
@@ -153,6 +155,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         },
         None => None,
     };
+    box_bazel_rc(&spec, &home, &host, &mek).await;
     let running = Instant::now();
     let workdir = src.join(&spec.workspace);
     let executed = execute(&spec, &workdir, &home, &host, &mek).await;
@@ -170,14 +173,65 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     mek.report(&Report { ending, exit, summary, phases }).await
 }
 
+/// [`bazel_rc`] for a box run with a remote cache; a failure is a line in the log, and the run goes on without it.
+/// Without one (none configured, or it didn't answer), an rc an earlier run wrote is taken away: Bazel stops a build
+/// whose remote cache doesn't answer.
+async fn box_bazel_rc(spec: &Spec, home: &Path, host: &Host, mek: &Mek) {
+    if spec.function != "box" {
+        return;
+    }
+    let written = if let Some(remote) = &spec.fetch.remote_cache {
+        bazel_rc(home, remote, host)
+    } else {
+        let path = home.join(".bazelrc");
+        let ours = std::fs::read_to_string(&path).is_ok_and(|rc| rc.starts_with(BAZEL_RC_MARK));
+        if ours { std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display())) } else { Ok(()) }
+    };
+    if let Err(e) = written {
+        let _ = mek.log(Bytes::from(format!("mek job: ~/.bazelrc: {e:#}\n"))).await;
+    }
+}
+
+/// The first line of the `~/.bazelrc` [`bazel_rc`] writes, by which a later run knows it is mek's.
+const BAZEL_RC_MARK: &str = "# mek: grotz as the remote cache";
+
+/// A box run's Bazel reads the remote cache with no flags of the developer's (#281): `~/.bazelrc`, the user's own
+/// rc file Bazel reads after the workspace's, names `mek job`'s socket. A box's home is its own, so the file is
+/// written each run, for the `job` user.
+fn bazel_rc(home: &Path, remote: &mek_machines::grotz::RemoteCache, host: &Host) -> anyhow::Result<()> {
+    let flags = mek_machines::grotz::bazel_flags(remote)
+        .iter()
+        .map(|f| f.replace(mek_machines::fetch::HOME, &format!("{}/", home.display())))
+        .collect::<Vec<_>>();
+    // `build`'s options are also test's, run's, coverage's, cquery's and aquery's; `query` takes none of them.
+    let rc = format!("build {}\n", flags.join(" "));
+    let path = home.join(".bazelrc");
+    std::fs::write(&path, format!("{BAZEL_RC_MARK}, through mek job's socket (read only)\n{rc}"))
+        .with_context(|| format!("writing {}", path.display()))?;
+    if host.switches_user() {
+        chown_one(&path)?;
+    }
+    Ok(())
+}
+
 /// A box run's working tree over the commit (#278), written as root before the files change hands, each written file
 /// then given to `job`; nothing for a job with no overlay.
-async fn with_overlay(sourced: anyhow::Result<PathBuf>, spec: &Spec, mek: &Mek, host: &Host) -> anyhow::Result<PathBuf> {
+/// Its time is `phases.overlay_ms`.
+async fn with_overlay(
+    sourced: anyhow::Result<PathBuf>,
+    spec: &Spec,
+    mek: &Mek,
+    host: &Host,
+    phases: &mut Phases,
+) -> anyhow::Result<PathBuf> {
     let src = sourced?;
     if spec.overlay.is_empty() {
         return Ok(src);
     }
-    let written = overlay::apply(&src, &spec.overlay, |hash| mek.blob(hash)).await.context("the overlay didn't apply")?;
+    let overlaying = Instant::now();
+    let written = overlay::apply(&src, &spec.overlay, |hash| mek.blob(hash)).await;
+    phases.overlay_ms = ms(overlaying.elapsed());
+    let written = written.context("the overlay didn't apply")?;
     if host.switches_user() {
         written.iter().try_for_each(|p| chown_one(p))?;
     }
@@ -261,8 +315,16 @@ impl Mek {
     }
 
     async fn report(&self, report: &Report) -> anyhow::Result<()> {
-        // What a prepare command left: a broken job's log ends with the command that failed.
-        let _ = tokio::time::timeout(FLUSH_WAIT, send(&self.held, self)).await;
+        // What a prepare command left: a broken job's log ends with the command that failed. Through a restart, like
+        // the report below: the log's end is what says how the job ended.
+        let flushing = Instant::now();
+        loop {
+            let _ = tokio::time::timeout(FLUSH_WAIT, send(&self.held, self)).await;
+            if mek_core::clock::lock(&self.held).is_empty() || flushing.elapsed() >= GONE_AFTER {
+                break;
+            }
+            tokio::time::sleep(REPORT_AGAIN).await;
+        }
         // Where the job ran, too: a runner's terminal or a machine's log shows how it ended.
         tracing::info!(ending = ?report.ending, exit = ?report.exit, summary = report.summary, phases = ?report.phases, "reporting");
         let url = format!("{}/report", self.base);
@@ -495,15 +557,22 @@ enum Kept {
     Nothing,
 }
 
-/// Where a slot records the key of the cache its volume holds: in `~/.cache`, which is the volume's
-/// (`Host::keep_home_cache`), so it goes when the volume's cache does.
-const KEPT: &str = ".cache/mek-fetch-key";
+/// Where a slot records the keys of the caches its volume holds, one file for each set of directories: in `~/.cache`,
+/// which is the volume's (`Host::keep_home_cache`), so they go when the volume's cache does. One file for all let a
+/// cargo-xwin job on Bazel's slot take Bazel's key for an earlier cache of its own, and restore nothing.
+const KEPT: &str = ".cache/mek-fetch-keys";
+
+/// The file that records which key of `cache`'s directories the slot holds.
+fn kept_file(cache: &mek_machines::fetch::Cache, home: &Path) -> PathBuf {
+    let name: String = cache.paths.join(",").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    home.join(KEPT).join(name)
+}
 
 fn kept(cache: &mek_machines::fetch::Cache, home: &Path) -> Kept {
     if cache.key.is_empty() || job_cache().is_none() {
         return Kept::Nothing;
     }
-    match std::fs::read_to_string(home.join(KEPT)) {
+    match std::fs::read_to_string(kept_file(cache, home)) {
         Ok(key) if key.trim() == cache.key => Kept::This,
         Ok(_) => Kept::Other,
         Err(_) => Kept::Nothing,
@@ -515,7 +584,9 @@ fn keep(cache: &mek_machines::fetch::Cache, home: &Path) {
     if cache.key.is_empty() || job_cache().is_none() {
         return;
     }
-    if let Err(e) = std::fs::write(home.join(KEPT), format!("{}\n", cache.key)) {
+    let file = kept_file(cache, home);
+    let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, format!("{}\n", cache.key)));
+    if let Err(e) = written {
         tracing::warn!(error = %e, "the slot's cache key wasn't recorded");
     }
 }
@@ -558,8 +629,14 @@ struct Ran {
 
 /// What this host lets `mek job` do to keep a command in: who it is, and which tools it has.
 struct Host {
-    /// macOS with the runner's no-network group ([`NO_NETWORK_GROUP`]) and its pf rules ([`PF_ANCHOR`]).
+    /// macOS. The logic below reads this, never the build's own platform, so its tests run anywhere.
+    mac: bool,
+    /// macOS with the runner's no-network group ([`NO_NETWORK_GROUP`]) and its pf rules ([`PF_ANCHOR`]): a
+    /// runner, whose commands only ever run in that group.
     mac_no_network: bool,
+    /// Whether sudo lets this user into [`NO_NETWORK_GROUP`] without a password. On a runner Mac where it
+    /// doesn't, the job is refused ([`Host::refusal`]): never run with the network in its place.
+    enters_no_network: bool,
     linux_root: bool,
     unshare: bool,
     /// iproute2's `ip`, to bring loopback up in the new namespace: `unshare --net` leaves it down, and a
@@ -571,14 +648,26 @@ struct Host {
 
 impl Host {
     fn here() -> Host {
+        let mac = cfg!(target_os = "macos");
+        let mac_no_network = mac && Path::new(PF_ANCHOR).is_file();
         Host {
-            mac_no_network: cfg!(target_os = "macos") && Path::new(PF_ANCHOR).is_file(),
+            mac,
+            mac_no_network,
+            enters_no_network: mac_no_network && may_enter_no_network_group(),
             linux_root: cfg!(target_os = "linux") && is_root(),
             unshare: on_path("unshare"),
             ip: on_path("ip"),
             setpriv: on_path("setpriv"),
             job_user: has_job_user(),
         }
+    }
+
+    /// Why this host must run no job at all: a runner Mac whose no-network group this user can't enter, as
+    /// when `mek job` was started as another user than the slot's (scripts/mac-runner-setup.sh).
+    fn refusal(&self) -> Option<&'static str> {
+        (self.mac_no_network && !self.enters_no_network).then_some(
+            "this Mac runs jobs in the `_meknonet` group, and sudo doesn't let this user into it: start `mek job` as a runner slot's user",
+        )
     }
 
     /// Whether commands run as the `job` user.
@@ -606,10 +695,10 @@ impl Host {
             out.extend(argv.iter().cloned());
             return (out, "mek job: the command runs in the group pf cuts off from all but loopback\n");
         }
-        if cfg!(target_os = "macos") {
+        if self.mac {
             return (
                 argv.to_vec(),
-                "mek job: the command runs with this host's network: no `_meknonet` group (scripts/mac-runner-setup.sh)\n",
+                "mek job: the command runs with this host's network: no `_meknonet` group for this user (scripts/mac-runner-setup.sh)\n",
             );
         }
         if !self.linux_root || !self.unshare {
@@ -628,6 +717,40 @@ impl Host {
             (false, false) => "mek job: the command runs with no network, loopback down, as root: no `ip` or `job` user here\n",
         };
         (out, note)
+    }
+
+    /// `argv` with the network, for a box run, but never Fly's private network (#288): as root, policy routing rules
+    /// for the `job` user's uid alone make every `fdaa::/16` address unreachable for its sockets but DNS to Fly's
+    /// resolver (`fdaa::3`, the machine's only one), then the command runs as `job`. `mek job` itself, as root, still
+    /// reaches mek and grotz. Where the command can't run as another user than `mek job`, on a Linux host where `mek
+    /// job` is root, it doesn't run: nothing else here could tell its sockets from `mek job`'s.
+    fn open(&self, argv: &[String]) -> Result<(Vec<String>, &'static str), &'static str> {
+        if !self.linux_root {
+            return Ok((argv.to_vec(), "mek job: the command runs with this host's network (a box run)\n"));
+        }
+        if !self.switches_user() || !self.ip {
+            return Err("a box run needs the `job` user, setpriv and iproute2's `ip` to keep its command off Fly's private network");
+        }
+        let mut out: Vec<String> = ["sh", "-c", PRIVATE_CUT, "sh"].iter().map(|s| (*s).to_owned()).collect();
+        out.extend(self.as_job(argv));
+        Ok((out, "mek job: the command runs as `job` with the network but not Fly's private network (a box run)\n"))
+    }
+
+    /// `argv` with loopback only and one way out, `mek job`'s proxy at `socket`, through `mek tool bridge` on
+    /// `127.0.0.1:`[`PROXY_PORT`] (#288): in a namespace of its own, as root, loopback comes up and the bridge starts
+    /// in the background with no output; once it listens (`ready`), the command runs as `job`.
+    fn proxied(&self, argv: &[String], mek: &Path, socket: &Path, ready: &Path) -> Result<(Vec<String>, &'static str), &'static str> {
+        if !self.linux_root {
+            return Err("a box run's listed network tier needs Linux and root, to give the command a namespace of its own");
+        }
+        if !self.unshare || !self.ip || !self.switches_user() {
+            return Err("a box run's listed network tier needs unshare, iproute2's `ip`, setpriv and the `job` user");
+        }
+        let mut out: Vec<String> = ["unshare", "--net", "--", "sh", "-c", BRIDGE_UP].iter().map(|s| (*s).to_owned()).collect();
+        out.extend([mek, socket, ready].iter().map(|p| p.display().to_string()));
+        out.push(PROXY_PORT.to_string());
+        out.extend(self.as_job(argv));
+        Ok((out, "mek job: the command runs as `job` with only loopback and mek's HTTPS proxy for its tier's hosts\n"))
     }
 
     /// Gives `dir` to the `job` user again, after the fetch phase put files in it as root.
@@ -804,13 +927,27 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether this user may run a command in [`NO_NETWORK_GROUP`] without a password: the runner's sudo rule
+/// names each slot's user (scripts/mac-runner-setup.sh), so a Mac with the group may still not let this one in.
+#[expect(clippy::disallowed_methods, reason = "once per job, on a Mac with the group: sudo alone can tell")]
+fn may_enter_no_network_group() -> bool {
+    Command::new(SUDO)
+        .args(["-n", "-g", NO_NETWORK_GROUP, "--", "/usr/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Whether this host has a `job` user.
 fn has_job_user() -> bool {
     std::fs::read_to_string("/etc/passwd").is_ok_and(|p| p.lines().any(|l| l.starts_with("job:")))
 }
 
 /// The command's environment: `PATH` with the job's `~/bin` first, `HOME`, the toolchains' `RUSTUP_HOME`
-/// when this process has one, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded.
+/// when this process has one, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded (an empty one
+/// unsets the variable).
 /// Nothing else of this process's.
 fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&Path>) -> Vec<(String, String)> {
     let mut env = vec![("HOME".to_owned(), home.display().to_string())];
@@ -830,7 +967,14 @@ fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&
     }
     // `DEVELOPER_DIR` picks the Xcode a Mac's jobs build with.
     env.extend(std::env::var("DEVELOPER_DIR").ok().map(|v| ("DEVELOPER_DIR".to_owned(), v)));
-    env.extend(spec_env.iter().map(|(k, v)| (k.clone(), expand(v, home))));
+    // An empty value in the spec unsets the variable: a test that takes a slot only for its `.git` gets no
+    // `CARGO_TARGET_DIR`, so scripts that default to `./target` see what they would anywhere else.
+    for (k, v) in spec_env {
+        env.retain(|(name, _)| name != k);
+        if !v.is_empty() {
+            env.push((k.clone(), expand(v, home)));
+        }
+    }
     // The fetch phase's programs (`~/bin`) next: after a runner's cargo, before the host's.
     let fetched = home.join(mek_machines::fetch::BIN).display().to_string();
     if let Some((_, path)) = env.iter_mut().find(|(k, _)| k == "PATH") {
@@ -865,6 +1009,22 @@ fn expand(arg: &str, home: &Path) -> String {
     arg.to_owned()
 }
 
+/// As root: the `job` user's sockets may reach Fly's resolver for DNS and nothing else of `fdaa::/16`, Fly's private
+/// network; then the arguments run in its place (`sh -c PRIVATE_CUT sh <argv>`). Each rule is taken away before it is
+/// added, so a reused machine keeps one of each.
+const PRIVATE_CUT: &str = "u=$(id -u job) || exit 1; \
+for r in \"pref 100 uidrange $u-$u to fdaa::3/128 ipproto udp dport 53 lookup main\" \
+\"pref 101 uidrange $u-$u to fdaa::3/128 ipproto tcp dport 53 lookup main\" \
+\"pref 102 uidrange $u-$u to fdaa::/16 prohibit\"; do \
+while ip -6 rule del $r 2>/dev/null; do :; done; ip -6 rule add $r || exit 1; done; exec \"$@\"";
+
+/// In the namespace, as root: loopback up, the bridge in the background with no output, a wait of at most 5 s for it
+/// to listen, then the command in its place. `sh -c BRIDGE_UP <mek> <socket> <ready> <port> <argv>`.
+const BRIDGE_UP: &str = "ip link set lo up || exit 1; \
+\"$0\" tool bridge --socket \"$1\" --port \"$3\" --ready \"$2\" </dev/null >/dev/null 2>&1 & \
+i=0; while [ ! -e \"$2\" ]; do i=$((i+1)); if [ $i -gt 500 ]; then echo 'mek job: the bridge to the proxy did not start' >&2; exit 1; fi; sleep 0.01; done; \
+shift 3; exec \"$@\"";
+
 /// Brings the namespace's loopback up, then runs its arguments in its place (`sh -c LOOPBACK_UP sh <argv>`).
 const LOOPBACK_UP: &str = "ip link set lo up && exec \"$@\"";
 
@@ -876,13 +1036,48 @@ fn job_cache() -> Option<PathBuf> {
 /// Runs the spec's command in `dir`, cut off from the network where the host allows, sending its
 /// output to mek as it comes.
 async fn execute(spec: &Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<Ran> {
-    let (argv, note) = match spec.network {
-        mek_machines::job::Network::None => host.jailed(&spec.argv),
-        // A box run's command has the machine's network (the owner's decision, 2026-12-19), still as `job`.
-        mek_machines::job::Network::Full => (host.as_job(&spec.argv), "mek job: the command runs with the network (a box run)\n"),
+    use mek_machines::job::Network;
+    use mek_machines::net::Tier;
+    let limit = Duration::from_secs(spec.time_limit_secs);
+    let tier = match spec.network {
+        Network::None => {
+            let (argv, note) = host.jailed(&spec.argv);
+            return run_logged(&argv, &spec.argv, dir, &spec.env, home, note, limit, mek, Flush::Now).await;
+        }
+        // A box run's command has the network (the owner's decision, 2026-12-19), as `job`, without Fly's private one.
+        Network::Full => {
+            let (argv, note) = host.open(&spec.argv).map_err(|why| anyhow::anyhow!(why))?;
+            return run_logged(&argv, &spec.argv, dir, &spec.env, home, note, limit, mek, Flush::Now).await;
+        }
+        Network::Registries => Tier::Registries,
+        Network::Source => Tier::Source,
     };
-    run_logged(&argv, &spec.argv, dir, &spec.env, home, note, Duration::from_secs(spec.time_limit_secs), mek, Flush::Now).await
+    // A listed tier (#288): loopback only, and mek's proxy outside as the one way out.
+    let net = home.join(".mek-net");
+    std::fs::create_dir_all(&net).with_context(|| format!("making {}", net.display()))?;
+    let socket = net.join("egress.sock");
+    let ready = net.join("bridge.ready");
+    let _ = std::fs::remove_file(&ready);
+    let egress = egress::serve(tier, &socket)?;
+    let mek_exe = std::env::current_exe().context("finding mek's own path")?;
+    let (argv, note) = host.proxied(&spec.argv, &mek_exe, &socket, &ready).map_err(|why| anyhow::anyhow!(why))?;
+    let mut env = spec.env.clone();
+    let proxy = format!("http://127.0.0.1:{PROXY_PORT}");
+    for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+        env.insert(name.to_owned(), proxy.clone());
+    }
+    env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1,::1".to_owned());
+    let ran = run_logged(&argv, &spec.argv, dir, &env, home, note, limit, mek, Flush::Now).await;
+    let summary = egress.summary();
+    drop(egress);
+    if !summary.is_empty() {
+        let _ = mek.log(Bytes::from(summary)).await;
+    }
+    ran
 }
+
+/// The port a listed tier's bridge listens on, inside the command's namespace.
+const PROXY_PORT: u16 = 3128;
 
 /// Runs `argv` in `dir` with [`environment`], sending `note` and then its output
 /// to mek as it comes, and kills it after `limit`.
@@ -991,6 +1186,14 @@ async fn run_logged(
         send(&log, mek).await;
     })
     .await;
+    // What mek didn't take goes with the next command's log or the report, which wait for a restart.
+    let rest = std::mem::take(&mut *mek_core::clock::lock(&log));
+    if !rest.is_empty() {
+        let mut held = mek_core::clock::lock(&mek.held);
+        held.extend_from_slice(&rest);
+        let over = held.len().saturating_sub(MAX_LOG);
+        held.drain(..over);
+    }
     Ok(Ran { exit: if timed_out { None } else { status.code() }, timed_out })
 }
 
@@ -998,22 +1201,41 @@ fn kill(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Sends what the log holds, in pieces of at most [`MAX_PIECE`]; a piece mek refuses is dropped, as
-/// the report still counts. False when mek answered that it doesn't know the job.
+/// Sends what the log holds, in pieces of at most [`MAX_PIECE`]. A piece mek doesn't take (it is restarting, or
+/// doesn't know the job until it resumes it) goes back to the log's front with what follows it, for the next send:
+/// a deploy during a job no longer loses the log's end, where a test run's failures are. False when mek answered
+/// that it doesn't know the job.
 async fn send(log: &Mutex<Vec<u8>>, mek: &Mek) -> bool {
     let held = std::mem::take(&mut *mek_core::clock::lock(log));
+    let mut at = 0;
     let mut known = true;
     for piece in held.chunks(MAX_PIECE) {
         match mek.log(Bytes::copy_from_slice(piece)).await {
-            Ok(true) => {}
+            Ok(true) => {
+                at += piece.len();
+                continue;
+            }
             Ok(false) => {
-                tracing::warn!("mek doesn't know this job: a log piece wasn't taken");
+                tracing::warn!("mek doesn't know this job: the log waits");
                 known = false;
             }
-            Err(e) => tracing::warn!(error = %e, "a log piece wasn't taken"),
+            Err(e) => tracing::warn!(error = %e, "a log piece wasn't taken: the log waits"),
         }
+        break;
+    }
+    if let Some(rest) = held.get(at..).filter(|rest| !rest.is_empty()) {
+        unsent(&mut mek_core::clock::lock(log), rest);
     }
     known
+}
+
+/// Puts `rest`, the part of the log mek hasn't taken, back before what came since, keeping at most [`MAX_LOG`]
+/// bytes: past it mek drops the rest anyway, so the oldest go first and the end, the part that says how it ended,
+/// stays.
+fn unsent(log: &mut Vec<u8>, rest: &[u8]) {
+    log.splice(0..0, rest.iter().copied());
+    let over = log.len().saturating_sub(MAX_LOG);
+    log.drain(..over);
 }
 
 /// Since when mek has answered, without a break, that it doesn't know the job.
@@ -1041,6 +1263,17 @@ mod tests {
     }
 
     #[test]
+    fn a_log_mek_didnt_take_goes_back_before_what_came_since_and_keeps_its_end() {
+        let mut log = b"later".to_vec();
+        unsent(&mut log, b"earlier ");
+        assert_eq!(log, b"earlier later");
+        let mut big = vec![b'b'; MAX_LOG];
+        unsent(&mut big, b"aa");
+        assert_eq!(big.len(), MAX_LOG);
+        assert!(big.iter().all(|&b| b == b'b'), "the oldest bytes go first");
+    }
+
+    #[test]
     fn home_expands_at_the_start_and_in_a_flags_value_only() {
         let home = Path::new("/home/job");
         assert_eq!(expand("~/bin/bazel", home), "/home/job/bin/bazel");
@@ -1057,7 +1290,16 @@ mod tests {
         let scratch = mek_testkit::Scratch::new("home-cache");
         let (cache, home) = (scratch.path().join("cache"), scratch.path().join("home"));
         std::fs::create_dir_all(home.join(".cache/old")).expect("home");
-        let host = Host { mac_no_network: false, linux_root: false, unshare: false, ip: false, setpriv: false, job_user: false };
+        let host = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        };
         host.keep_home_cache(&cache, &home).expect("linked");
         std::fs::write(home.join(".cache/kept"), "x").expect("write through the link");
         assert!(cache.join(HOME_CACHE).join("kept").is_file());
@@ -1069,7 +1311,16 @@ mod tests {
     #[test]
     fn as_root_on_linux_the_command_gets_no_network_and_the_job_user() {
         let cmd = argv(&["cargo", "nextest", "run"]);
-        let all = Host { mac_no_network: false, linux_root: true, unshare: true, ip: false, setpriv: true, job_user: true };
+        let all = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: true,
+            unshare: true,
+            ip: false,
+            setpriv: true,
+            job_user: true,
+        };
         let (out, note) = all.jailed(&cmd);
         assert_eq!(
             out,
@@ -1112,6 +1363,112 @@ mod tests {
     }
 
     #[test]
+    fn a_box_run_runs_as_job_off_flys_private_network_or_not_at_all() {
+        let cmd = argv(&["cargo", "test"]);
+        let all = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: true,
+            unshare: true,
+            ip: true,
+            setpriv: true,
+            job_user: true,
+        };
+        {
+            let (out, note) = all.open(&cmd).expect("runs");
+            assert_eq!(
+                out,
+                argv(&["sh", "-c", PRIVATE_CUT, "sh", "setpriv", "--reuid=job", "--regid=job", "--init-groups", "--", "cargo", "test"]),
+                "the rules go in as root, before the switch to `job`"
+            );
+            assert!(note.contains("not Fly's private network"));
+            assert!(PRIVATE_CUT.contains("to fdaa::/16 prohibit") && PRIVATE_CUT.contains("uidrange $u-$u"));
+            for missing in [Host { ip: false, ..all }, Host { setpriv: false, ..all }, Host { job_user: false, ..all }] {
+                assert!(missing.open(&cmd).is_err(), "root that can't tell the command's sockets apart runs nothing");
+            }
+        }
+        let not_root = Host { linux_root: false, ..all };
+        assert_eq!(not_root.open(&cmd).expect("runs").0, cmd, "not root: a developer's own host, as it is");
+    }
+
+    #[test]
+    fn a_box_runs_bazel_reads_the_remote_cache_from_its_home_rc_and_never_writes() {
+        let scratch = mek_testkit::Scratch::new("bazel-rc");
+        let grotz = mek_machines::grotz::Grotz::from_env(|name| match name {
+            "GROTZ_APP" => Some("grotz-x".to_owned()),
+            "GROTZ_KEY" => Some("a-key".to_owned()),
+            _ => None,
+        })
+        .expect("grotz");
+        let host = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        };
+        bazel_rc(scratch.path(), &grotz.remote_cache("acme/app", false), &host).expect("written");
+        let rc = std::fs::read_to_string(scratch.path().join(".bazelrc")).expect("an rc");
+        let socket = format!("--remote_proxy=unix:{}/{}", scratch.path().display(), mek_machines::grotz::SOCKET);
+        let line = rc.lines().find(|l| l.starts_with("build ")).expect("a line");
+        assert!(line.contains("--remote_cache=grpc://mek-cache") && line.contains(&socket), "{line}");
+        assert!(line.contains("--remote_upload_local_results=false"), "{line}");
+        assert!(!rc.contains("a-key") && !rc.contains("grotz-x"), "the key and the app stay with mek job");
+    }
+
+    #[test]
+    fn a_listed_tier_runs_as_job_with_loopback_and_the_bridge_or_not_at_all() {
+        let cmd = argv(&["cargo", "fetch"]);
+        let all = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: true,
+            unshare: true,
+            ip: true,
+            setpriv: true,
+            job_user: true,
+        };
+        let (mek, socket, ready) =
+            (Path::new("/usr/local/bin/mek"), Path::new("/h/.mek-net/egress.sock"), Path::new("/h/.mek-net/bridge.ready"));
+        {
+            let (out, note) = all.proxied(&cmd, mek, socket, ready).expect("runs");
+            assert_eq!(
+                out,
+                argv(&[
+                    "unshare",
+                    "--net",
+                    "--",
+                    "sh",
+                    "-c",
+                    BRIDGE_UP,
+                    "/usr/local/bin/mek",
+                    "/h/.mek-net/egress.sock",
+                    "/h/.mek-net/bridge.ready",
+                    "3128",
+                    "setpriv",
+                    "--reuid=job",
+                    "--regid=job",
+                    "--init-groups",
+                    "--",
+                    "cargo",
+                    "fetch"
+                ])
+            );
+            assert!(note.contains("only loopback"));
+            assert!(BRIDGE_UP.contains("shift 3; exec \"$@\""), "the command replaces the shell");
+            for missing in [Host { unshare: false, ..all }, Host { ip: false, ..all }, Host { job_user: false, ..all }] {
+                assert!(missing.proxied(&cmd, mek, socket, ready).is_err());
+            }
+        }
+        assert!(Host { linux_root: false, ..all }.proxied(&cmd, mek, socket, ready).is_err(), "never open in place of a tier");
+    }
+
+    #[test]
     fn a_job_mek_stopped_knowing_is_stopped_only_after_the_limit_without_a_break() {
         let limit = Duration::from_secs(60);
         let t0 = Instant::now();
@@ -1134,13 +1491,61 @@ mod tests {
     #[test]
     fn on_a_mac_runner_the_command_runs_in_the_group_pf_cuts_off() {
         let cmd = argv(&["cargo", "nextest", "run"]);
-        let mac = Host { mac_no_network: true, linux_root: false, unshare: false, ip: false, setpriv: false, job_user: false };
+        let mac = Host {
+            mac: true,
+            mac_no_network: true,
+            enters_no_network: true,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        };
+        assert_eq!(mac.refusal(), None);
         let (out, note) = mac.jailed(&cmd);
         assert_eq!(out[..6], argv(&[SUDO, "-n", "-E", "-g", NO_NETWORK_GROUP, "--"])[..]);
         assert_eq!(out[6..], cmd[..]);
         assert!(note.contains("pf"));
         // The runner already made the job its own user: prepare commands, which fetch, keep the network.
         assert_eq!(mac.as_job(&cmd), cmd);
+    }
+
+    /// A Mac that isn't a runner (a developer's own) runs the command as it is and says so, whatever the
+    /// build's own platform.
+    #[test]
+    fn on_a_mac_without_the_group_the_command_runs_as_it_is() {
+        let cmd = argv(&["cargo", "nextest", "run"]);
+        let mac = Host {
+            mac: true,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: true,
+            ip: true,
+            setpriv: false,
+            job_user: false,
+        };
+        assert_eq!(mac.refusal(), None);
+        let (out, note) = mac.jailed(&cmd);
+        assert_eq!(out, cmd);
+        assert!(note.contains("this host's network"), "{note}");
+    }
+
+    /// A runner Mac whose sudo rule doesn't let this user into the group runs no job: never one with the
+    /// network in place of the group.
+    #[test]
+    fn a_runner_mac_this_user_cant_jail_refuses_the_job() {
+        let mac = Host {
+            mac: true,
+            mac_no_network: true,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        };
+        assert!(mac.refusal().is_some_and(|why| why.contains("_meknonet")));
     }
 
     #[test]
@@ -1163,6 +1568,10 @@ mod tests {
         let env = environment(&BTreeMap::new(), Path::new("/w/home"), None);
         assert!(env.contains(&("CARGO_HOME".to_owned(), "/w/home/.cargo".to_owned())));
         assert!(!env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"));
+        let unset = BTreeMap::from([("CARGO_TARGET_DIR".to_owned(), String::new())]);
+        let env = environment(&unset, Path::new("/w/home"), Some(Path::new("/var/mek/1/cache")));
+        assert!(!env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"), "an empty value unsets it: {env:?}");
+        assert!(env.contains(&("CARGO_HOME".to_owned(), "/var/mek/1/cache/cargo".to_owned())));
     }
 
     #[test]

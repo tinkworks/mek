@@ -18,8 +18,13 @@ use ring::digest;
 
 use super::Tools;
 
-/// zstd on every core: `tar` adds `-d` to unpack.
-const ZSTD: &str = "zstd -T0";
+/// zstd packs on every core, in a pipe of its own after `tar`, never through tar's own options: macOS's
+/// bsdtar reads `-I` as a list of files, and pads what its compressor writes to whole records, which
+/// zstd then refuses to unpack.
+const PACK: [&str; 3] = ["-T0", "-q", "-c"];
+
+/// zstd unpacks, in a pipe of its own before `tar`.
+const UNPACK: [&str; 3] = ["-d", "-q", "-c"];
 
 /// Restores the first of the cache's levels that answers into the job's home, and says which. A level
 /// that is missing, or that breaks partway, leaves nothing of itself behind.
@@ -108,16 +113,25 @@ impl std::fmt::Display for Missed {
 #[expect(clippy::disallowed_methods, reason = "once per cache level: curl and tar stream the cache, which no library here does")]
 fn unpack_from(configs: &[PathBuf], lengths: &[u64], home: &Path) -> Result<u64, Missed> {
     let broken = |e: anyhow::Error| Missed::Broken(e);
-    let mut tar = Command::new("tar")
-        .args(["-I", ZSTD, "-xf", "-", "--no-same-owner", "-C"])
-        .arg(home)
+    let mut zstd = Command::new("zstd")
+        .args(UNPACK)
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting zstd")
+        .map_err(broken)?;
+    let unpacked = zstd.stdout.take().context("zstd's stdout").map_err(broken)?;
+    let tar = Command::new("tar")
+        .args(["-xf", "-", "--no-same-owner", "-C"])
+        .arg(home)
+        .stdin(unpacked)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .context("starting tar")
         .map_err(broken)?;
-    let mut to = tar.stdin.take().context("tar's stdin").map_err(broken)?;
+    let mut to = zstd.stdin.take().context("zstd's stdin").map_err(broken)?;
     let mut total = 0u64;
     let mut failed = None;
     for (n, (config, &want)) in configs.iter().zip(lengths).enumerate() {
@@ -131,9 +145,13 @@ fn unpack_from(configs: &[PathBuf], lengths: &[u64], home: &Path) -> Result<u64,
         }
     }
     drop(to);
+    let zstd = zstd.wait_with_output().context("waiting for zstd").map_err(broken)?;
     let tar = tar.wait_with_output().context("waiting for tar").map_err(broken)?;
     if let Some(e) = failed {
         return Err(Missed::Broken(e));
+    }
+    if !zstd.status.success() {
+        return Err(Missed::Broken(anyhow::anyhow!("zstd failed: {}", String::from_utf8_lossy(&zstd.stderr).trim())));
     }
     if !tar.status.success() {
         return Err(Missed::Broken(anyhow::anyhow!("tar failed: {}", String::from_utf8_lossy(&tar.stderr).trim())));
@@ -252,7 +270,7 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
     let _ = std::fs::remove_dir_all(dir);
     super::make_private(dir)?;
     let mut tar = Command::new("tar")
-        .args(["-I", ZSTD, "-cf", "-", "-C"])
+        .args(["-cf", "-", "-C"])
         .arg(t.home)
         .args(paths)
         .stdin(Stdio::null())
@@ -260,7 +278,10 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
         .stderr(Stdio::piped())
         .spawn()
         .context("starting tar")?;
-    let packed = tar.stdout.take().context("tar's stdout")?;
+    let archive = tar.stdout.take().context("tar's stdout")?;
+    let mut zstd =
+        Command::new("zstd").args(PACK).stdin(archive).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting zstd")?;
+    let packed = zstd.stdout.take().context("zstd's stdout")?;
     // Suffixes 0 to 9: more than MAX_PARTS, so one too many is seen and refused.
     let split = Command::new("split")
         .args(["-b", &part_bytes.to_string(), "-d", "-a", "1", "-", "part."])
@@ -269,6 +290,9 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
         .output()
         .context("starting split")?;
     let tar = tar.wait_with_output().context("waiting for tar")?;
+    let zstd = zstd.wait_with_output().context("waiting for zstd")?;
+    // zstd first: when it fails, tar only sees a broken pipe.
+    anyhow::ensure!(zstd.status.success(), "zstd failed: {}", String::from_utf8_lossy(&zstd.stderr).trim());
     anyhow::ensure!(tar.status.success(), "tar failed: {}", String::from_utf8_lossy(&tar.stderr).trim());
     anyhow::ensure!(split.status.success(), "split failed: {}", String::from_utf8_lossy(&split.stderr).trim());
     let mut parts = Vec::new();

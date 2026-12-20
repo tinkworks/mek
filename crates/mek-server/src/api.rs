@@ -153,7 +153,11 @@ pub fn router(state: AppState) -> Router {
         }
     }
     if state.0.boxes.is_some() && state.0.daemon.is_some() {
-        app = app.route("/api/v1/box/runs", post(crate::boxes::start)).route("/api/v1/box/runs/{id}/log", get(crate::boxes::log));
+        app = app
+            .route("/api/v1/box/login", get(crate::boxes::login))
+            .route("/api/v1/box/runs", post(crate::boxes::start))
+            .route("/api/v1/box/runs/{id}/log", get(crate::boxes::log))
+            .route("/api/v1/box/token", post(crate::boxes::token));
     }
     if state.0.runners.is_some() {
         app = app.route("/runner/claim", post(crate::runners::claim));

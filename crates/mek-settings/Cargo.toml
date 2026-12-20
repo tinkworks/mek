@@ -1,6 +1,6 @@
 [package]
 name = "mek-settings"
-description = "Settings: a default on the server, values stored on it for a tenant and a repository with an audit log, a CR's trailers, and which of them won; the action log with its irreversible exceptions."
+description = "Settings: a default on the server, values stored on it for a tenant and a repository with an audit log, a CR's trailers, and which of them won; the action log with its irreversible exceptions; vouches and reports per project."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -507,6 +507,7 @@ pub fn button(id: &'static str, p: &Pal, kind: Btn) -> El {
 pub const NAVIGATES: &[&str] = &[
     "change.diff",
     "change.list",
+    "change.stack",
     "ci.log",
     "ci.runs",
     "ci.view",
@@ -956,6 +957,24 @@ pub fn untrusted(from: &str, body_text: &str, p: &Pal) -> El {
         .help("never sent to an agent")
         .child(row().gap(sp::X2).center_y().w_full().child(t("Untrusted", meta(), p.stranger)).child(t(from, small(), p.stranger).shrink()))
         .child(para(body_text, p.ink))
+}
+
+/// The saved view the pane being drawn shows (a pin of `mek_ux::nav::VIEWS`), under its surface's
+/// question: its name, the command that lists the same, and "Show all", which drops the filter.
+pub fn saved_line(s: &State, reads: (&str, &str), p: &Pal) -> Option<El> {
+    let v = s.saved()?;
+    Some(
+        row()
+            .key("saved-view")
+            .w_full()
+            .gap(sp::X2)
+            .center_y()
+            .flex_wrap()
+            .child(t(v.title, strong(), p.ink))
+            .child(t(v.cli(reads), mono(), p.fact).shrink())
+            .child(spacer())
+            .child(btn("saved-clear".into(), "Show all", Btn::Secondary, p).label("Show all").on_press(|s: &mut State| s.saved = None)),
+    )
 }
 
 /// A thin meter: `frac` of the width filled. Flat color, no gradient.

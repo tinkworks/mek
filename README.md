@@ -46,12 +46,13 @@ is no pooler. `sslmode` is `disable`, `prefer` (the default) or `require`.
 
 `mek --help` lists them; `mek <command> --help` gives the flags. Only `serve` and `migrate` matter
 to the hosted service. The first three ask about CI, on github.com or a GitHub Enterprise Server, with
-the token `gh` has; only `rerun` and `cancel` change anything ([crates/mek-cli](crates/mek-cli/README.md)).
+the token `gh` has; only `rerun`, `cancel` and `pr land` change anything ([crates/mek-cli](crates/mek-cli/README.md)).
 
 | Command | |
 | --- | --- |
 | `mek run list\|view\|why\|wait\|log\|rerun\|cancel` | runs on GitHub, one run, why it is red, waiting for it, a job's log; starting one again, stopping one |
 | `mek pr checks` | a pull request's checks, and whether they are green |
+| `mek pr stack\|land` | a stack of pull requests, each layer's verdict; landing all of it at once, with no push and no check run again ([docs/stacks.md](docs/stacks.md)) |
 | `mek pr list\|view\|diff\|create\|merge\|close`, `mek review view\|approve\|comment\|claim\|handoff\|resolve` | changes and review on mek: designed, and not served yet |
 | `mek inbox list\|done\|snooze\|delegate`, `mek queue list`, `mek flaky list`, `mek pipeline view` | what needs you, main and the queue, flaky tests, the pipeline: designed, not served yet |
 | `mek issue list\|view\|create\|claim\|close\|import`, `mek milestone list`, `mek alert list\|view\|delegate\|dismiss`, `mek advisory list\|view\|report\|publish` | issues, milestones, security alerts, private advisories: designed, not served yet |
@@ -69,8 +70,8 @@ the token `gh` has; only `rerun` and `cancel` change anything ([crates/mek-cli](
 | `mek session list\|view` | your app sessions on mek's server: where each window was, and the address that opens it, to pick up where you left off; the token is `MEK_TOKEN` |
 | `mek daemon` | watch a worktree and send each tracked change to mek, before the push (`--once`, `--poll`, `--server`, `--repo`, `--send-redacted`, `--erk-state-dir`) |
 | `mek job` | run the job a machine was started for (`MEK_JOB`, `MEK_JOB_TOKEN`): fetch its source, run its command with no shell and no network where the host allows, send the log and the report to mek (`--server`, `--dir`) |
-| `mek tool shell-lint\|shell-test\|python-test\|coverage\|features\|fmt\|keep-lock\|locked\|once` | on a machine: what a pipeline function runs when one command isn't enough, with only the tools mek's image pins (docs/design.md) |
-| `mek box run` | run a command on a box, a Fly machine of up to 16 CPUs kept for you with its cache: send the worktree's unpushed files, then follow the log (`--size`, `--limit`, `--base`, `--trace`; [docs/boxes.md](docs/boxes.md)) |
+| `mek tool shell-lint\|shell-test\|python-test\|coverage\|features\|fmt\|keep-lock\|locked\|once\|bridge` | on a machine: what a pipeline function runs when one command isn't enough, with only the tools mek's image pins (docs/design.md) |
+| `mek box run\|login\|logout` | run a command on a box, a Fly machine of up to 16 CPUs kept for you with its cache: send the worktree's unpushed files, then follow the log (`--size`, `--limit`, `--base`, `--net`, `--trace`); sign in for boxes with your GitHub account ([docs/boxes.md](docs/boxes.md)) |
 | `mek runner run\|token` | a machine you keep yourself, such as your Mac: ask mek for jobs over an outgoing connection and run each with `mek job`, as each slot's own user, only for the repositories named (`--name`, `--repo`, `--slots`, `--root`, `--user-prefix`, `--max-load`; [docs/runners.md](docs/runners.md)); print a runner's token from `MEK_RUNNER_SECRET` |
 | `mek devup up\|down\|ps\|logs\|restart\|env` | the local stack in [docker-compose.yml](docker-compose.yml) |
 | `mek scaffold crate\|command <name>` | generate a new crate or subcommand (`--dry-run`; never overwrites) |
@@ -101,8 +102,10 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /machine/jobs/{id}/log` | public | the next piece of the job's log, at most 256 KiB; the job's token, as above |
 | `POST /machine/jobs/{id}/report` | public | the job's end: how it ended, its exit code, a summary and each phase's time; the first report counts. The job's token, as above |
 | `GET /machine/jobs/{id}/blobs/{hash}` | public | a box job's overlay file, by its SHA-256, only when the job's spec names it; the job's token, as above |
-| `POST /api/v1/box/runs` | public | `{"manifest": ..., "argv": [...], "size": "16x", "limit_secs": 1800}`: run a command on the repository's box over the manifest's files ([docs/boxes.md](docs/boxes.md)); the daemon token, a 404 until `MEK_DAEMON_TOKEN`, `MEK_BOXES` and machines are set |
-| `GET /api/v1/box/runs/{id}/log` | public | the run's log from `?from=N`, held up to 8 s for more, and its end when it has one; the daemon token, as above |
+| `GET /api/v1/box/login` | public | the GitHub App's client id, for `mek box login`'s device flow with GitHub; a 404 until `MEK_GITHUB_CLIENT_ID` and boxes are set |
+| `POST /api/v1/box/token` | public | `{"github_token": "..."}`, the App's user token from that flow: mek asks GitHub whose it is, keeps it nowhere, and answers a box token for that login, good for 30 days; rate-limited, a 404 as above |
+| `POST /api/v1/box/runs` | public | `{"manifest": ..., "argv": [...], "size": "16x", "limit_secs": 1800, "network": "full"}`: run a command on the repository's box over the manifest's files ([docs/boxes.md](docs/boxes.md)); the daemon token, or a developer's box token whose GitHub role the repository's `boxes` setting allows; a 404 until `MEK_DAEMON_TOKEN`, `MEK_BOXES` and machines are set |
+| `GET /api/v1/box/runs/{id}/log` | public | the run's log from `?from=N`, held up to 8 s for more, and its end when it has one; the daemon token, or the box token of the developer who started it |
 | `POST /runner/claim` | public | a runner asks for work: `{"free": n, "running": [ids]}`, held up to 25 s (less than the request timeout), answered with a job's id and environment and the jobs to stop; the runner's token (`Bearer name:hmac`), and a 404 for any other, and until `MEK_RUNNER_SECRET` and `MEK_RUNNERS` are set |
 | `GET /api/owners/{owner}/settings` | public | every setting of a tenant, its value and the layer that decided it; a bearer token from `MEK_API_TOKENS` with a role in the tenant, a 404 until it is set |
 | `GET /api/owners/{owner}/settings/log` | public | the tenant's audit log, its repositories' included, newest first (`?limit=`, at most 100); the same token |

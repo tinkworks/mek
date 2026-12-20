@@ -189,11 +189,7 @@ fn render(s: &State, cx: &mut Cx<State>) -> El {
         let main = f.on_main.map_or("passes".to_string(), |(by, _)| format!("fails the same since #{by}"));
         ui::facts(
             &format!("why {} fails", f.job),
-            &[
-                ("Failing", format!("{} · {}", f.job, f.at)),
-                ("On main", main),
-                ("Cause", mek_ux::verdict::cause(f).to_string()),
-            ],
+            &[("Failing", format!("{} · {}", f.job, f.at)), ("On main", main), ("Cause", mek_ux::verdict::cause(f).to_string())],
             &p,
         )
         .key("ci-why")

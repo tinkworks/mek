@@ -33,6 +33,7 @@ pub mod grotz;
 pub mod job;
 pub mod ledger;
 pub mod money;
+pub mod net;
 pub mod provider;
 pub mod runner;
 pub mod slots;

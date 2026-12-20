@@ -4,6 +4,10 @@
 //! The working tree goes as the daemon sends it: the tracked files that differ from the newest commit the remote has,
 //! scanned with erk first, then only the blobs mek lacks, then the manifest with the command. Untracked files and their
 //! names stay here. The exit code is the command's.
+//!
+//! `mek box login` signs a developer in with GitHub's device flow for mek's App (#284): GitHub's own page approves the
+//! code, the App's user token goes to mek once, and mek's box token is kept in `box-hosts.toml` beside `mek auth`'s
+//! `hosts.toml`, which only its user can read. `MEK_DAEMON_TOKEN`, when set, wins: the operator's.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -17,10 +21,23 @@ use http::{HeaderValue, Method, header};
 use mek_client::{ClientOptions, HttpClient};
 use serde_json::{Value, json};
 
+mod trace;
+
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
     /// Run a command on the repository's box over this working tree, e.g. `mek box run -- cargo nextest run -p x`.
     Run(RunArgs),
+    /// Sign in for boxes with your GitHub account: approve a code on GitHub, in a browser where you are signed in.
+    Login(ServerArgs),
+    /// Forget this command line's box token.
+    Logout(ServerArgs),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ServerArgs {
+    /// mek's server. Default: `MEK_URL`, else <https://mek.fly.dev>.
+    #[arg(long, env = "MEK_URL")]
+    server: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -44,6 +61,10 @@ pub(crate) struct RunArgs {
     /// The longest the command may run, at most 1h.
     #[arg(long, value_parser = super::duration, default_value = "30m")]
     limit: Duration,
+    /// What the command may reach: offline (loopback only), registries (HTTPS to package registries), source
+    /// (registries and git hosts) or full (the internet, never Fly's private network).
+    #[arg(long, default_value = "full")]
+    net: String,
     /// Print where the time went when the run ends.
     #[arg(long)]
     trace: bool,
@@ -55,7 +76,122 @@ pub(crate) struct RunArgs {
 pub(crate) async fn run(c: Command) -> anyhow::Result<ExitCode> {
     match c {
         Command::Run(a) => run_box(a).await,
+        Command::Login(a) => {
+            let server = server_of(a.server.as_deref())?;
+            let (login, path) = sign_in(&server).await?;
+            eprintln!("Signed in to {server}'s boxes as {login}. The token is in {path}, which only you can read.");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Logout(a) => {
+            let server = server_of(a.server.as_deref())?;
+            let forgot = box_hosts()?.forget(&server)?;
+            eprintln!("{}", if forgot { "Forgot the box token." } else { "There was no box token for this server." });
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn server_of(server: Option<&str>) -> anyhow::Result<String> {
+    Ok(mek_cli::daemon::server_url(server.unwrap_or("https://mek.fly.dev"))?)
+}
+
+/// Where box tokens are kept: `box-hosts.toml` beside `mek auth`'s `hosts.toml`, written the same way (0700 folder,
+/// 0600 file).
+fn box_hosts() -> anyhow::Result<mek_cli::hosts::Hosts> {
+    let hosts = mek_cli::hosts::Hosts::of_user(&mek_cli::Machine);
+    let path = hosts.path().context("no home directory is set, so there is nowhere to keep the box token")?;
+    Ok(mek_cli::hosts::Hosts::at(&path.with_file_name("box-hosts.toml")))
+}
+
+/// The token a box run is sent with: `MEK_DAEMON_TOKEN` when set (the operator's), else this user's box token.
+fn run_token(server: &str) -> anyhow::Result<String> {
+    if let Some(token) = std::env::var("MEK_DAEMON_TOKEN").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+        return Ok(token);
+    }
+    match box_hosts()?.token(server)? {
+        Some(token) => Ok(token.reveal().to_owned()),
+        None => anyhow::bail!("not signed in for boxes on {server}: run `mek box login`"),
+    }
+}
+
+/// GitHub's device flow for mek's App, then mek's box token for the person GitHub says approved it. Answers the login
+/// and where the token is kept.
+async fn sign_in(server: &str) -> anyhow::Result<(String, String)> {
+    let http = HttpClient::new(ClientOptions { timeout: Duration::from_secs(30), max_body: Some(64 << 10), ..ClientOptions::default() })?;
+    let json_accept = (header::ACCEPT, HeaderValue::from_static("application/json"));
+    let r = http.send(Method::GET, &format!("{server}/api/v1/box/login"), std::slice::from_ref(&json_accept), None).await?;
+    if r.status == http::StatusCode::NOT_FOUND {
+        anyhow::bail!("{server} has no box sign-in: its MEK_GITHUB_CLIENT_ID isn't set");
+    }
+    anyhow::ensure!(r.status.is_success(), "{server} answered {} for its sign-in", r.status);
+    let login: Value = r.json()?;
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let client_id = text(&login, "client_id").context("the server named no client id")?;
+    anyhow::ensure!(client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'), "the server's client id isn't one");
+
+    let form = (header::CONTENT_TYPE, HeaderValue::from_static("application/x-www-form-urlencoded"));
+    let started = http
+        .send(
+            Method::POST,
+            "https://github.com/login/device/code",
+            &[json_accept.clone(), form.clone()],
+            Some(format!("client_id={client_id}").into()),
+        )
+        .await?;
+    anyhow::ensure!(started.status.is_success(), "GitHub answered {} when asked for a code", started.status);
+    let started: Value = started.json()?;
+    let device_code = text(&started, "device_code").context("GitHub gave no device code")?;
+    let user_code = text(&started, "user_code").context("GitHub gave no code")?;
+    let uri = text(&started, "verification_uri").filter(|u| u.starts_with("https://github.com/")).context("GitHub gave no page")?;
+    let expires = Duration::from_secs(started.get("expires_in").and_then(Value::as_u64).unwrap_or(900));
+    let mut interval = Duration::from_secs(started.get("interval").and_then(Value::as_u64).unwrap_or(5).max(1));
+    eprintln!("Open {uri}\nand enter the code {user_code} there, in a browser where you are signed in to GitHub.");
+
+    let began = Instant::now();
+    let poll = format!("client_id={client_id}&device_code={device_code}&grant_type=urn:ietf:params:oauth:grant-type:device_code");
+    let github_token = loop {
+        anyhow::ensure!(began.elapsed() < expires, "the code expired before it was approved: run `mek box login` again");
+        tokio::time::sleep(interval).await;
+        let r = http
+            .send(
+                Method::POST,
+                "https://github.com/login/oauth/access_token",
+                &[json_accept.clone(), form.clone()],
+                Some(poll.clone().into()),
+            )
+            .await?;
+        anyhow::ensure!(r.status.is_success(), "GitHub answered {} while the sign-in waited", r.status);
+        let answer: Value = r.json()?;
+        if let Some(token) = text(&answer, "access_token") {
+            break token;
+        }
+        match text(&answer, "error").as_deref() {
+            Some("authorization_pending") => {}
+            Some("slow_down") => {
+                interval = answer.get("interval").and_then(Value::as_u64).map_or(interval + Duration::from_secs(5), Duration::from_secs);
+            }
+            Some("access_denied") => anyhow::bail!("the sign-in was denied on GitHub"),
+            Some("expired_token") => anyhow::bail!("the code expired before it was approved: run `mek box login` again"),
+            other => anyhow::bail!("GitHub answered {} while the sign-in waited", other.unwrap_or("something mek doesn't know")),
+        }
+    };
+
+    let body = json!({ "github_token": github_token });
+    let headers = [json_accept, (header::CONTENT_TYPE, HeaderValue::from_static("application/json"))];
+    let r = http.send(Method::POST, &format!("{server}/api/v1/box/token"), &headers, Some(serde_json::to_vec(&body)?.into())).await?;
+    anyhow::ensure!(r.status.is_success(), "{server} answered {} for the box token: {}", r.status, String::from_utf8_lossy(&r.body));
+    let answer: Value = r.json()?;
+    let token = text(&answer, "token").filter(|t| t.starts_with("mekbox_")).context("the server gave no box token")?;
+    let login = text(&answer, "login").context("the server named no login")?;
+    let hosts = box_hosts()?;
+    hosts.save(server, &mek_cli::MekToken::new(token))?;
+    Ok((login, hosts.path().map_or_else(String::new, |p| p.display().to_string())))
+}
+
+/// Whether a 404 is mek's `no_run`, not some other server's.
+fn no_run(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).ok().and_then(|v| v.pointer("/error/code").and_then(Value::as_str).map(|c| c == "no_run"))
+        == Some(true)
 }
 
 /// Scans the working tree against its base and sends its blobs, as the daemon does.
@@ -64,12 +200,8 @@ async fn send_tree(a: &RunArgs, began: Instant) -> anyhow::Result<Tree> {
         Some(w) => w,
         None => std::env::current_dir().context("a current directory")?,
     };
-    let token = std::env::var("MEK_DAEMON_TOKEN")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("set MEK_DAEMON_TOKEN to the daemon token; it is never taken from the command line"))?;
-    let server = mek_cli::daemon::server_url(a.server.as_deref().unwrap_or("https://mek.fly.dev"))?;
+    let server = server_of(a.server.as_deref())?;
+    let token = run_token(&server)?;
     let repository = match a.repo.clone() {
         Some(repo) => repo,
         None => mek_cli::daemon::remote_repo(&worktree)?,
@@ -118,11 +250,13 @@ async fn send_tree(a: &RunArgs, began: Instant) -> anyhow::Result<Tree> {
         bytes / 1024,
         scan.untracked
     );
-    Ok(Tree { server, token, manifest, diffed, scanned, uploaded: sent })
+    Ok(Tree { server, token, manifest, diffed, scanned, uploaded: sent, bytes })
 }
 
 /// What was sent, and how long each step took from the command's start.
 struct Tree {
+    /// The bytes of the changed files.
+    bytes: usize,
     server: String,
     token: String,
     manifest: Value,
@@ -133,15 +267,16 @@ struct Tree {
 
 async fn run_box(a: RunArgs) -> anyhow::Result<ExitCode> {
     let began = Instant::now();
-    let Tree { server, token, manifest, diffed, scanned, uploaded } = send_tree(&a, began).await?;
+    let Tree { server, token, manifest, diffed, scanned, uploaded, bytes } = send_tree(&a, began).await?;
     let http = HttpClient::new(ClientOptions { timeout: Duration::from_secs(30), max_body: Some(1 << 20), ..ClientOptions::default() })?;
-    let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).context("MEK_DAEMON_TOKEN isn't a header value")?;
+    let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).context("the token isn't a header value")?;
     auth.set_sensitive(true);
     let body = json!({
         "manifest": manifest,
         "argv": a.argv,
         "size": a.size,
         "limit_secs": a.limit.as_secs(),
+        "network": a.net,
     });
     let headers = [(header::AUTHORIZATION, auth.clone()), (header::CONTENT_TYPE, HeaderValue::from_static("application/json"))];
     let r = http.send(Method::POST, &format!("{server}/api/v1/box/runs"), &headers, Some(serde_json::to_vec(&body)?.into())).await?;
@@ -158,6 +293,10 @@ async fn run_box(a: RunArgs) -> anyhow::Result<ExitCode> {
     loop {
         let url = format!("{server}/api/v1/box/runs/{run}/log?from={from}");
         let r = http.send(Method::GET, &url, &[(header::AUTHORIZATION, auth.clone())], None).await?;
+        if r.status == http::StatusCode::NOT_FOUND && no_run(&r.body) {
+            // Runs are followed in mek's memory: a deploy or a restart while one runs forgets it.
+            anyhow::bail!("mek no longer knows run {run}: it most likely restarted (a deploy) while the run went on. Run it again");
+        }
         anyhow::ensure!(r.status.is_success(), "mek answered {} for the log: {}", r.status, String::from_utf8_lossy(&r.body));
         let piece: Value = r.json()?;
         let text = |k: &str| piece.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -177,19 +316,8 @@ async fn run_box(a: RunArgs) -> anyhow::Result<ExitCode> {
                 text("summary")
             );
             if a.trace {
-                let ms = |d: Duration| d.as_millis();
-                eprintln!(
-                    "mek box: trace: diff {} ms, scan {} ms, upload {} ms, start asked {} ms, first output {} ms, end {} ms",
-                    ms(diffed),
-                    ms(scanned.saturating_sub(diffed)),
-                    ms(uploaded.saturating_sub(scanned)),
-                    ms(asked.saturating_sub(uploaded)),
-                    first_byte.map_or_else(|| "-".to_owned(), |d| ms(d).to_string()),
-                    ms(began.elapsed())
-                );
-                if let Some(timing) = piece.get("timing").filter(|t| !t.is_null()) {
-                    eprintln!("mek box: trace: mek {timing}");
-                }
+                let local = trace::Local { diffed, scanned, uploaded, asked, first_output: first_byte, wall: began.elapsed(), bytes };
+                eprint!("{}", trace::render(&trace::tree(&local, piece.get("timing").unwrap_or(&Value::Null))));
             }
             let exit = piece.get("exit").and_then(Value::as_i64).and_then(|c| i32::try_from(c).ok());
             return Ok(match (ending.as_str(), exit) {

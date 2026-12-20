@@ -64,6 +64,9 @@ async fn a_signed_delivery_becomes_a_check_and_no_credential_is_logged() {
     };
     wait("mek to listen", "listening on ").await.expect("mek serve listens");
     let url = logged_url(&read_log(), "listening on ").expect("an address") + "/github/webhook";
+    // At start mek reads the App's deliveries once, for the ones it missed while down.
+    wait("mek's start", "asked GitHub again for the deliveries mek missed").await.expect("a line in the log");
+    let at_start = github.credentials().len();
 
     let http = client(ClientOptions::default());
     let post = async |signature: Option<String>, event: &'static str, body: Vec<u8>| {
@@ -87,7 +90,7 @@ async fn a_signed_delivery_becomes_a_check_and_no_credential_is_logged() {
     assert_eq!(post(Some(sign(b"{}")), "pull_request", b"{}".to_vec()).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(post(Some(sign(b"{}")), "ping", b"{}".to_vec()).await, (StatusCode::OK, json!({"status": "ignored"})));
     assert_eq!(http.get(&url).await.expect("an answer").status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(github.credentials().len(), 0, "none of these made mek ask GitHub anything");
+    assert_eq!(github.credentials().len(), at_start, "none of these made mek ask GitHub anything");
 
     assert_eq!(post(Some(sign(&body)), "pull_request", body.clone()).await, (StatusCode::ACCEPTED, json!({"status": "queued"})));
     wait("the first attempt to fail", "gave up on a pull request").await.expect("an error in the log");

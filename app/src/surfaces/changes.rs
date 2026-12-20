@@ -51,7 +51,15 @@ fn merged(c: &Change) -> Option<i64> {
 }
 
 fn mine(s: &State) -> Vec<&'static Change> {
-    CHANGES.iter().filter(|c| s.level() != Scope::Repo || c.repo == s.repo()).collect()
+    let view = s.saved();
+    let waits = view.and_then(|v| v.arg("waits"));
+    let by = view.and_then(|v| v.arg("by"));
+    CHANGES
+        .iter()
+        .filter(|c| s.level() != Scope::Repo || c.repo == s.repo())
+        .filter(|c| waits.is_none_or(|w| c.waits.word() == w))
+        .filter(|c| by.is_none_or(|b| (b == "agent") == c.by.starts_with("waaagh")))
+        .collect()
 }
 
 /// The status dot a group shows: the same colors as everywhere else.
@@ -180,7 +188,7 @@ fn render(s: &State, cx: &mut Cx<State>) -> El {
         s,
         "changes",
         Some(if needs > 0 { crate::choices::waiting(&line) } else { crate::choices::statement(&line, false) }),
-        None,
+        ui::saved_line(s, ("pr", "list"), &p),
         || ui::split(s, "changes-body", rows, side, 380.0, 480.0, false, &p),
         &p,
     ))

@@ -574,8 +574,8 @@ mod tests {
 
         let (_, body) = call(&app, "GET", "/api/repos/acme/widgets/settings", Some(READER), "").await;
         assert_eq!(body["scope"], "acme/widgets");
-        assert_eq!(body["settings"][0]["key"], "trust");
-        assert_eq!(body["settings"][0]["value"], "remote");
+        assert_eq!(body["settings"][1]["key"], "trust");
+        assert_eq!(body["settings"][1]["value"], "remote");
         let (_, body) = call(&app, "GET", "/api/repos/acme/gadgets/settings/trust", Some(READER), "").await;
         assert_eq!((body["value"].as_str(), body["source"].as_str()), (Some("local"), Some("tenant")));
 
@@ -623,7 +623,7 @@ mod tests {
         assert_eq!(body["error"]["message"], "tenant: `trust` can't be `maybe` (allowed: remote, local)");
         let (status, body) = put("/api/owners/acme/settings/trsut", r#"{"value":"local"}"#).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(body["error"]["message"].as_str().is_some_and(|m| m.contains("known: trust")), "{body}");
+        assert!(body["error"]["message"].as_str().is_some_and(|m| m.contains("known: boxes, trust")), "{body}");
         let (status, _) = put("/api/owners/acme/settings/trust", r#"{"value":"local","x":1}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = put("/api/owners/acme/settings/trust", "local").await;

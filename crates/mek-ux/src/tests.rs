@@ -144,20 +144,45 @@ fn pins_arrange_once_per_scope_and_fold_the_rest() {
             let a = arrange(level, &pins);
             let all: Vec<_> = a.shown.iter().chain(&a.more).collect();
             if preset.pins.is_some() {
-                let chunks: BTreeSet<_> = all.iter().map(|t| t.chunk).collect();
+                let chunks: BTreeSet<_> = all.iter().map(|t| t.id()).collect();
                 assert_eq!(chunks.len(), all.len(), "{} at {level:?}: a surface twice", preset.id);
             }
             for t in tabs(level).chain(tabs(Scope::You)) {
-                assert!(all.iter().any(|s| s.chunk == t.chunk), "{} at {level:?}: {} out of reach", preset.id, t.chunk);
+                assert!(all.iter().any(|s| s.tab.chunk == t.chunk), "{} at {level:?}: {} out of reach", preset.id, t.chunk);
             }
             if level == Scope::Change {
-                assert!(tabs(Scope::Change).all(|t| a.shown.contains(&t)), "a change's own tabs lead");
+                assert!(tabs(Scope::Change).all(|t| a.shown.iter().any(|s| s.tab == t)), "a change's own tabs lead");
             }
         }
     }
     let solo = arrange(Scope::Repo, &Pins::default());
-    let shown: Vec<_> = solo.shown.iter().map(|t| (t.scope, t.chunk)).collect();
+    let shown: Vec<_> = solo.shown.iter().map(|t| (t.tab.scope, t.tab.chunk)).collect();
     assert_eq!(shown, [(Scope::Repo, "changes"), (Scope::Repo, "milestones"), (Scope::You, "inbox")]);
+}
+
+/// A saved view is a filter its surface's own operation takes, so the app, the command line and an
+/// agent see the same list. Pinned, it shows at the scope like its surface, beside the surface's
+/// whole list, which stays one press away.
+#[test]
+fn saved_views_pin_beside_their_surface() {
+    use nav::{Pins, VIEWS, arrange, pinnable, title, view};
+    let mut ids = BTreeSet::new();
+    for v in VIEWS {
+        assert!(ids.insert(v.id), "{} twice", v.id);
+        assert!(v.id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'), "{}", v.id);
+        let surface = SURFACES.iter().find(|s| s.chunk == v.chunk).unwrap_or_else(|| panic!("{}: no surface {}", v.id, v.chunk));
+        let op = operation(surface.reads).expect("the surface's operation");
+        for (name, _) in v.args {
+            assert!(op.params.iter().any(|p| p.name == *name), "{}: `{}` takes no --{name}", v.id, v.cli(surface.reads));
+        }
+        assert!(pinnable().any(|p| p == v.id) && title(v.id) == v.title);
+    }
+    assert_eq!(view("issues-blocked").map(|v| v.cli(("issue", "list"))), Some("mek issue list --state blocked".into()));
+    let pins = Pins::own(["changes-waiting-on-me", "inbox"]).expect("a view pins");
+    let a = arrange(Scope::Repo, &pins);
+    let shown: Vec<_> = a.shown.iter().map(|i| (i.tab.scope, i.id(), i.title())).collect();
+    assert_eq!(shown, [(Scope::Repo, "changes-waiting-on-me", "Waiting on me"), (Scope::You, "inbox", "Inbox")]);
+    assert!(a.more.iter().any(|i| i.view.is_none() && i.tab.chunk == "changes"), "every change, behind More");
 }
 
 /// Pinning, unpinning and moving a pin up make the list the person's own; a surface that can't be
@@ -184,4 +209,13 @@ fn a_person_changes_their_pins() {
     every.unpin("billing");
     assert!(!every.is_pinned("billing") && every.is_pinned("changes"));
     assert!(!pinnable().any(|c| matches!(c, "org" | "repo" | "dir" | "change" | "review" | "ci" | "files")));
+}
+
+/// The tenant's `nav` setting names a preset, and its default is a new person's: the presets and
+/// the setting's choices agree, in the same order.
+#[test]
+fn the_nav_setting_names_the_presets() {
+    let ids: Vec<&str> = nav::PRESETS.iter().map(|p| p.id).collect();
+    assert_eq!(mek_settings::Key::Nav.choices(), ids.as_slice());
+    assert_eq!(nav::Pins::default().preset_id(), Some(ids[0]));
 }

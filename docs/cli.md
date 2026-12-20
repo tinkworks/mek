@@ -37,6 +37,8 @@ whether it changes anything, and becomes a command and an MCP tool.
 | `mek run wait RUN [--timeout]` | `run_wait` | the same, when it has finished | 1 |
 | `mek run log JOB [--tail]` | `run_log` | one job's log | 1 |
 | `mek pr checks NUMBER` | `pr_checks` | every check on the newest commit, and one verdict | 1 |
+| `mek pr stack NUMBER` | `pr_stack` | the stack it is in, bottom first, each layer's verdict against the branch it lands on ([stacks.md](stacks.md)) | 2 |
+| `mek pr land NUMBER` | `pr_land` | changes: lands the stack up to it, bottom first, all or nothing, with no push and no check run again; main runs once, on the top layer (docs/stacks.md) | 2 |
 | `mek mcp` | | all of these as tools | 1 |
 
 **Every action in the app is one of these, and every one of these is in the app** (owner, 2026-12-17).
@@ -55,7 +57,7 @@ MCP caller counts as an agent there, and is refused with the operation it may ca
 | `mek run cancel RUN [--attempt]` | `run_cancel` | changes: stops it | 2 |
 | `mek run try` | `run_try` | changes: [checks what isn't committed](#before-the-push) | later |
 
-**Left to `gh` while GitHub is the backend:** making, reviewing and merging pull requests, issues,
+**Left to `gh` while GitHub is the backend:** making, reviewing and merging pull requests (but landing a stack: `pr land`), issues,
 releases, repositories, secrets, starting workflows, and `gh api`. mek adds no command that `gh` already
 does as well: these differ in the first error, in one verdict, and in a wait that spends little of the
 request limit. On mek's own backend, `mek` has those commands too, shaped like `gh`'s.
@@ -85,8 +87,8 @@ and may change, JSON fields and these exit codes may not:
 
 | Code | Meaning |
 | --- | --- |
-| 0 | answered; for `run wait` and `pr checks`, green, also if only "as far as mek can see" |
-| 1 | `run wait`, `pr checks`: red |
+| 0 | answered; for `run wait`, `pr checks` and `pr stack`, green, also if only "as far as mek can see"; for `pr land`, every layer landed |
+| 1 | `run wait`, `pr checks`, `pr stack`: red; `pr land`: a layer is red, or a landing failed (the note says what landed) |
 | 2 | wrong command, flag or value |
 | 3 | no usable answer: the network, the host, or more than mek reads; after a change, nobody knows whether it happened |
 | 4 | not signed in, or the token may not |

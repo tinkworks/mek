@@ -113,7 +113,8 @@ commit and main's newest. The checks go on the branch's commit, where GitHub loo
 - **Merged:** main runs the jobs that need a machine itself, once, also if its files are the ones already
   tested. An answer from a pull request's machine [isn't shared](#who-may-write-the-cache).
 
-Only pull requests into the default branch are judged. A check sits on a commit, so with two targets one
+Only pull requests into the default branch are judged, and the layers of a stack on one
+([stacks.md](stacks.md)): the question for each is the same, whether it may land there. A check sits on a commit, so with two targets one
 commit would have two answers under one name.
 
 ## A pipeline
@@ -232,7 +233,8 @@ its answer came from.
 
 Only the owner can read it, also for a public repository: mek asks for a sign-in with GitHub and
 allows one account. The server refuses everyone when that isn't set up. Other people see what mek
-posts on GitHub: each job's check and its reason.
+posts on GitHub: one `mek` check per commit, with each job's result and reason in its summary
+(owner, 2026-12-19: one GitHub write per commit, not one per job).
 
 ## Order
 
@@ -291,10 +293,11 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 
 | Function | Does | With |
 | --- | --- | --- |
-| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`) | ci-verdict and one-unit, no machine |
+| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
 | `release({ changelog })` | decides what merging would release | release-plan, no machine |
 | `repoRules()` | checks `repo-rules.toml` | repo-rules |
+| `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`; neutral without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
 | `actions({ workflow, inputs })` | a job of the repository's own GitHub Actions, for what mek's machines can't run yet (Windows, `/dev/kvm`): starts `workflow` from the default branch with `inputs` and `ref` (the merge), waits for the run (read every 15 s, at most 90 minutes) and takes its conclusion. Never for a fork's pull request. Needs the App's Actions write | GitHub's runners |
 | `provenance()` | which changed lines a proven tool call wrote, and which are unaccounted; neutral always ([verification/provenance.md](verification/provenance.md)) | mek's provenance log, no machine |
 | `format({ files, workspace })` | rustfmt: `files` alone, or else every package of the workspace at once (`mek tool fmt`; simee's 44 packages in 4.0 s on 4 cores against `cargo fmt --check`'s 14.5 s, measured 2026-12-19 in a cloud container) | the repository's toolchain |
@@ -302,13 +305,13 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail; takes the build options below | the toolchain |
-| `test({ features, packages, env, profile, threads, ignored, filter, partition, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset, `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests | nextest |
+| `test({ features, packages, env, profile, threads, ignored, filter, partition, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
 | `features({ runs })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
 | `pythonTest({ paths })` | `python3 -I -m unittest discover -s` each directory `paths` names | Ubuntu's python3 |
 | `textLint({ tools })` | spelling and links: `typos`, and `lychee --offline` (links within the repository, as its `lychee.toml` says, or else in the Markdown); `tools` picks some | pinned in mek's image |
 | `shellLint({ tools })` | shell scripts and workflows: shellcheck and `shfmt -d` over the scripts `shfmt -f` finds (less what `.editorconfig` ignores), actionlint and zizmor over `.github/workflows`, `yamllint --strict` where the repository has a yamllint config; `tools` picks some, in that order | pinned in mek's image |
-| `shellTest({ paths, exclude })` | the shell scripts' own tests, each run with `bash` from the root (`scripts/*.test.sh`, or the globs `paths` names, `**` across directories), less those `exclude`'s globs match; none matching fails; the lint is `shellLint` | pinned in mek's image |
+| `shellTest({ paths, exclude })` | the shell scripts' own tests, each run with `bash` from the root (`scripts/*.test.sh`, or the globs `paths` names, `**` across directories), less those `exclude`'s globs match; none matching fails; the lint is `shellLint`. Runs only on a slot, whose checkout has the `.git` such tests read (`git ls-files`, `git archive`): never a spare or a clean machine, and refused with a reason when no slot starts | pinned in mek's image |
 | `checkUnsafe()` | `unsafe` only in the crates the repository lists as boundaries | no machine |
 | `verify({ check })` | `check` is `"tla"` (TLC on the specs) or `"loom"` (the `cfg(loom)` tests); nothing else, and no default | Java and the pinned `tla2tools.jar`; the toolchain |
 | `dependencyPolicy()`, `unusedDependencies()`, `publicApi()` | cargo-deny, cargo-shear, cargo-semver-checks | pinned in mek's image |
@@ -479,8 +482,15 @@ A machine runs dependencies that nobody here wrote, and they could leave a bad f
 - **Files,** compiled or downloaded: only a run of main writes main's level. A pull request reads that,
   and writes a level of its own that nobody else reads and that goes when it closes. The key has the level
   from the start.
+- **Files mek's own tools download** before any code of the repository or its dependencies runs, such as
+  cargo-xwin's Windows SDK (`cargo xwin cache xwin`, 1,064 s on a machine without it, simee 2026-12-19): one
+  `shared` level that every run of the repository reads and writes. No run can make them differ, and a pull
+  request's first push no longer pays for the download (2026-12-19, at the owner's direction to make simee's
+  mek CI as fast as it can be).
 - **Answers from a machine:** only main's are shared. One from a pull request's machine is for that pull
-  request only, whether the job has ended or another run waits for it.
+  request only, whether the job has ended or another run waits for it, and for the layer above it in a stack
+  whose files have its newest commit in them, from runs of that commit (owner, 2026-12-19; [stacks.md](stacks.md)):
+  that layer runs all of its code anyway.
 
 That is because a job's inputs don't tell everything that its answer came from. All jobs of a run use one
 machine, so a bad dependency of one can leave a file that the next one uses, and that one's inputs don't name
@@ -488,7 +498,7 @@ the dependency. A pull request's own level carries such a file to its next run t
 each job would close the first way, but not a process left behind, a shared directory or the second way.
 This rule needs none of that to be right. What mek answers itself, without a machine, is shared by everyone.
 
-It costs one run of main for each merge. At about 30 seconds on 8 CPUs that is 0.3 cents, an estimate from
+It costs one run of main for each merge, or for each stack that `mek pr land` lands ([stacks.md](stacks.md)). At about 30 seconds on 8 CPUs that is 0.3 cents, an estimate from
 Fly's price until it is measured. Other pull requests get main's answers once that run is done, not before. And
 a forged answer still counts in its own pull request: that run of main is what shows it.
 

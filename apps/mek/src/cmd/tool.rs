@@ -81,6 +81,17 @@ pub(crate) enum Command {
     /// environment variable `--stamp` holds: a warm slot's `cargo fetch` for an unchanged `Cargo.lock`. Without
     /// that variable, it just runs. A stamp is written only after the command passes, and lives in that cache, so
     /// what drops the cache drops the stamp.
+    /// Inside a box run's network namespace (#288): relay each TCP connection to `127.0.0.1:<port>` to the unix
+    /// socket `mek job` serves its HTTPS proxy on, outside. Writes `--ready` once it listens, and exits once the
+    /// socket is gone. Not a check: `mek job` starts it.
+    Bridge {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        ready: PathBuf,
+    },
     Once {
         #[arg(long = "key", required = true)]
         keys: Vec<String>,
@@ -109,6 +120,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             once(Path::new("."), dir.as_deref(), &keys, &argv)?
         }
         Command::Fmt => fmt(Path::new("."))?,
+        Command::Bridge { socket, port, ready } => bridge(&socket, port, &ready)?,
         Command::Locked => {
             let status = process("cargo")
                 .args(["metadata", "--locked", "--offline", "--format-version", "1"])
@@ -697,6 +709,50 @@ fn keep_lock(lock: &Path, argv: &[String]) -> anyhow::Result<i32> {
     Ok(exit_of(status))
 }
 
+/// How often [`bridge`] looks whether its socket is still there.
+const BRIDGE_LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`Command::Bridge`]: relays `127.0.0.1:port` to the unix socket at `socket` until the socket is gone, one thread
+/// a direction a connection. The command it serves can't reach anything else: it has only loopback.
+#[cfg(unix)]
+#[expect(clippy::disallowed_methods, reason = "a background process with no event to wait on: it looks for its socket")]
+fn bridge(socket: &Path, port: u16, ready: &Path) -> anyhow::Result<i32> {
+    use std::net::{Shutdown, TcpListener};
+    use std::os::unix::net::UnixStream;
+
+    let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("listening on 127.0.0.1:{port}"))?;
+    std::fs::write(ready, b"").with_context(|| format!("writing {}", ready.display()))?;
+    let watched = socket.to_owned();
+    std::thread::spawn(move || {
+        while watched.exists() {
+            std::thread::sleep(BRIDGE_LOOK);
+        }
+        std::process::exit(0);
+    });
+    for tcp in listener.incoming() {
+        let Ok(tcp) = tcp else { continue };
+        let Ok(unix) = UnixStream::connect(socket) else {
+            let _ = tcp.shutdown(Shutdown::Both);
+            continue;
+        };
+        let (Ok(mut tcp_read), Ok(mut unix_write)) = (tcp.try_clone(), unix.try_clone()) else { continue };
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut tcp_read, &mut unix_write);
+            let _ = unix_write.shutdown(Shutdown::Write);
+        });
+        let (mut unix_read, mut tcp_write) = (unix, tcp);
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut unix_read, &mut tcp_write);
+            let _ = tcp_write.shutdown(Shutdown::Write);
+        });
+    }
+    Ok(0)
+}
+
+#[cfg(not(unix))]
+fn bridge(_socket: &Path, _port: u16, _ready: &Path) -> anyhow::Result<i32> {
+    bail!("the bridge needs unix sockets")
+}
 #[cfg(test)]
 mod tests {
     use super::*;

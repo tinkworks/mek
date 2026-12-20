@@ -33,7 +33,8 @@ fn every_entry_is_well_formed() {
         assert!(!o.help.contains("  "));
     }
     let writes = OPERATIONS[..SERVED].iter().filter(|o| o.safety != Safety::ReadOnly).map(Operation::tool).collect::<Vec<_>>();
-    assert_eq!(writes, ["run_rerun", "run_cancel"], "ask the owner before an agent may do more (docs/cli.md)");
+    // `pr land`: the owner, 2026-12-19, "either can execute mek pr land".
+    assert_eq!(writes, ["run_rerun", "run_cancel", "pr_land"], "ask the owner before an agent may do more (docs/cli.md)");
     for o in OPERATIONS {
         if let Safety::Person { instead: Some(other) } = o.safety {
             let other = OPERATIONS.iter().find(|x| x.command == other).unwrap_or_else(|| panic!("{}: no {other:?}", o.tool()));
@@ -43,7 +44,7 @@ fn every_entry_is_well_formed() {
 }
 
 /// The operations mek answers today; the rest are designed and say they aren't served yet (`forge`).
-const SERVED: usize = 8;
+const SERVED: usize = 10;
 
 /// Each designed operation says so, and one only a person may do refuses an agent first.
 #[tokio::test]
@@ -95,7 +96,8 @@ async fn the_fields_are_those_of_the_answer() {
         let picked = if tool == "run_list" { &picked[0] } else { &picked };
         assert_eq!(picked.as_object().map(Map::len), Some(1), "{tool}");
     }
-    assert_eq!(OPERATIONS[..SERVED].iter().map(Operation::tool).collect::<Vec<_>>().len(), 8, "add the new one above");
+    // `pr_stack` and `pr_land`: in table/land/tests.rs, which has a stack.
+    assert_eq!(OPERATIONS[..SERVED].iter().map(Operation::tool).collect::<Vec<_>>().len(), 10, "add the new one above");
 }
 
 #[tokio::test]

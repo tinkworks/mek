@@ -3,7 +3,7 @@
 //! web, the desktop or the command line).
 //!
 //! The format is mek-ux's (`mek_ux::session`), the one the server stores and `mek session view`
-//! reads. The window keeps what the tab list pins, when the person changed it. Each pane keeps its address and how it shows it: the selected row, review's lens and
+//! reads. The window keeps what the tab list pins when it isn't the org's default (its `nav` setting). Each pane keeps its address and how it shows it: the selected row, review's lens and
 //! scope, and whether the detail is open. What is only on screen for a moment (a sheet, the
 //! palette, a hover) isn't kept.
 
@@ -107,7 +107,7 @@ pub fn session_of(s: &State) -> Session {
             ThemeMode::Light => kept::Theme::Light,
             ThemeMode::Dark => kept::Theme::Dark,
         },
-        pins: (s.pins != mek_ux::nav::Pins::default()).then(|| s.pins.clone()),
+        pins: (s.pins != s.org.pins()).then(|| s.pins.clone()),
         focus: index(layout.focus()).unwrap_or(0),
         maximized: layout.maximized().and_then(index),
         root: node_of(&layout.tree()),
@@ -127,7 +127,7 @@ impl State {
             kept::Theme::Light => ThemeMode::Light,
             kept::Theme::Dark => ThemeMode::Dark,
         };
-        self.pins = k.pins.clone().unwrap_or_default();
+        self.pins = k.pins.clone().unwrap_or_else(|| self.org.pins());
         self.nav_more = false;
         self.panes = panes::Layout::from_tree(tree_of(&k.root), k.focus, k.maximized);
         self.pane_hover = None;

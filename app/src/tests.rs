@@ -2279,6 +2279,20 @@ fn a_file_opens_its_diff_in_place() {
     assert!(phone.find("file-0-diff").is_some(), "a phone opens the same diff, a tap deeper");
 }
 
+/// A change's stack says what holds it from landing all at once, and the command that lands it (docs/stacks.md).
+#[test]
+fn a_stack_says_what_holds_it_and_how_it_lands() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.update(|s, tx| s.go_at(Scope::Change, "change", tx));
+    settle(&mut rt);
+    if rt.find("change-stack-rows").is_none() {
+        rt.click("change-stack");
+        settle(&mut rt);
+    }
+    assert!(rt.find("stack-415").is_some() && rt.find("stack-land").is_some() && rt.find("stack-land-command").is_some());
+    assert!(rt.find("act-change.land").is_none(), "#412 holds the stack, so there is nothing to press yet");
+}
+
 /// A change's Overview tells its story: the latest steps, each concept named where it first
 /// happens, the earlier steps behind one fold, then what waits now.
 #[test]
@@ -2926,4 +2940,59 @@ fn the_page_agrees_with_the_app() {
     for (name, code) in [("lib.rs", include_str!("lib.rs")), ("index.html", page)] {
         assert!(!code.contains("Loading"), "{name}");
     }
+}
+
+/// A member who hasn't chosen their own tab list gets the org's (its `nav` setting): a session
+/// keeps no pins while they are the org's, and brings the org's back. Settings say what it is.
+#[test]
+fn a_new_member_starts_on_the_orgs_preset() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    assert_eq!(rt.state.pins, org::NORTHWIND.pins());
+    assert_eq!(session::session_of(&rt.state).pins, None, "the org's own preset is not kept");
+    rt.update(|s, _| s.org = &org::FLAT);
+    let kept = session::session_of(&rt.state);
+    assert!(kept.pins.is_some(), "solo differs from tinker's team preset, so it is kept");
+    let mut fresh = runtime_at((1440.0, 900.0));
+    fresh.update(|s, tx| {
+        s.org = &org::FLAT;
+        s.restore(&mek_ux::session::Session::single("/"), tx);
+    });
+    assert_eq!(fresh.state.pins.preset_id(), Some("team"), "no pins kept: the org's");
+    rt.update(|s, _| s.org = &org::NORTHWIND);
+    rt.update(|s, tx| s.go_at(Scope::Org, "settings", tx));
+    settle(&mut rt);
+    let text: String = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("Solo: Changes, Milestones, Inbox"), "settings name the org's preset");
+}
+
+/// A saved view pins like a surface: pressing it opens the surface with its filter, says which
+/// command lists the same, and "Show all" drops the filter. The surface's own tab stays one press
+/// away, and a plain tab press shows everything again.
+#[test]
+fn a_pinned_saved_view_opens_its_filtered_list() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.click("nav-customize");
+    settle(&mut rt);
+    rt.click("nav-add-changes-waiting-on-me");
+    rt.click("nav-add-issues-blocked");
+    rt.click("sheet-close");
+    settle(&mut rt);
+    rt.click("tab-changes-waiting-on-me");
+    settle(&mut rt);
+    assert_eq!((rt.state.chunk(), rt.state.saved.map(|v| v.id)), ("changes", Some("changes-waiting-on-me")));
+    let text: String = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("mek pr list --waits you"), "the command for the same list");
+    assert!(text.contains("Prorate invoices") && !text.contains("Upgrade fastparse-x"), "only what waits on you");
+    let on: Vec<String> =
+        rt.elements().into_iter().filter(|e| !e.exiting && e.role == "tab" && e.fill == ui::pal(false).sel).filter_map(|e| e.key).collect();
+    assert_eq!(on, ["tab-changes-waiting-on-me"], "the view is the one highlighted, not Changes");
+    rt.click("saved-clear");
+    settle(&mut rt);
+    assert_eq!(rt.state.saved, None);
+    rt.click("tab-issues-blocked");
+    settle(&mut rt);
+    assert_eq!((rt.state.chunk(), rt.state.saved.map(|v| v.id)), ("issues", Some("issues-blocked")));
+    rt.click("tab-changes");
+    settle(&mut rt);
+    assert_eq!(rt.state.saved, None, "a plain tab shows everything");
 }

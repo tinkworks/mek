@@ -71,7 +71,32 @@ pub(crate) fn options(fields: Option<&Map<String, Value>>) -> Result<(String, Ma
 }
 
 /// Starts the call's run at `merge` and waits for it: its answer.
-pub(crate) async fn run(workflows: &Workflows<'_>, fields: Option<&Map<String, Value>>, merge: &Sha) -> Result<Answer, Error> {
+/// Where a job keeps the run it started, so that a later start of mek (a deploy) waits on that run instead of
+/// starting another: the run's store, the job and its attempt.
+pub(crate) struct Kept<'a> {
+    pub(crate) store: &'a dyn mek_runs::Store,
+    pub(crate) held: mek_runs::Held,
+    pub(crate) job: mek_runs::JobId,
+    pub(crate) attempt: i16,
+}
+
+/// The note a job keeps for the run it started: the run's id and page.
+fn note(run: u64, url: Option<&str>) -> String {
+    json!({"run": run, "url": url}).to_string()
+}
+
+fn unnote(note: &str) -> Option<(u64, Option<String>)> {
+    let value: Value = serde_json::from_str(note).ok()?;
+    let run = value.get("run")?.as_u64()?;
+    Some((run, value.get("url").and_then(Value::as_str).map(str::to_owned)))
+}
+
+pub(crate) async fn run(
+    workflows: &Workflows<'_>,
+    fields: Option<&Map<String, Value>>,
+    merge: &Sha,
+    kept: &Kept<'_>,
+) -> Result<Answer, Error> {
     let (workflow, mut inputs) = match options(fields) {
         Ok(checked) => checked,
         Err(refused) => return Err(Error::Runs(mek_runs::Error::Refused(refused))),
@@ -84,13 +109,26 @@ pub(crate) async fn run(workflows: &Workflows<'_>, fields: Option<&Map<String, V
     inputs.insert("ref".to_owned(), Value::String(merge.as_str().to_owned()));
     let api = workflows.github.installation_with(workflows.installation, workflows.repository, PERMISSIONS).await?;
     let branch = api.repository().await?.default_branch;
-    let (run, url) = match api.dispatch_run(&workflow, &branch, Value::Object(inputs)).await {
-        Ok(started) => started,
-        Err(error) => {
-            let value = json!({"conclusion": "neutral", "title": "Not started"});
-            let text = format!("mek couldn't start `{workflow}` (it needs the App's Actions write permission): {error}");
-            return Answer::new(Outcome::NoAnswer, value, &text).map_err(Error::Runs);
+    // A run this attempt started before a restart of mek: wait on it.
+    let earlier = kept.store.started(kept.job, kept.attempt).await.map_err(Error::Runs)?.as_deref().and_then(unnote);
+    let (run, url) = match earlier {
+        Some(started) => {
+            tracing::info!(run = started.0, %workflow, "waiting on the run this job started before mek restarted");
+            started
         }
+        None => match api.dispatch_run(&workflow, &branch, Value::Object(inputs)).await {
+            // Another mek may have noted its own run first: that one stands.
+            Ok((run, url)) => {
+                let noted = note(run, url.as_deref());
+                let stays = kept.store.note_started(kept.held, kept.job, kept.attempt, &noted).await.map_err(Error::Runs)?;
+                unnote(&stays).unwrap_or((run, url))
+            }
+            Err(error) => {
+                let value = json!({"conclusion": "neutral", "title": "Not started"});
+                let text = format!("mek couldn't start `{workflow}` (it needs the App's Actions write permission): {error}");
+                return Answer::new(Outcome::NoAnswer, value, &text).map_err(Error::Runs);
+            }
+        },
     };
     let page = url.clone().unwrap_or_else(|| format!("https://github.com/{}/actions/runs/{run}", workflows.repository));
     let mut waited = Duration::ZERO;

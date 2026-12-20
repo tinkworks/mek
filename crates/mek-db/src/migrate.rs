@@ -51,6 +51,9 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(20, "account_security", "000020_account_security"),
     migration!(21, "local_answers", "000021_local_answers"),
     migration!(22, "account_device", "000022_account_device"),
+    migration!(23, "trust_ladder", "000023_trust_ladder"),
+    migration!(24, "vouches", "000024_vouches"),
+    migration!(25, "run_job_started", "000025_run_job_started"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +217,18 @@ mod tests {
         for name in &on_disk {
             assert!(dir.join(format!("{name}.down.sql")).exists(), "{name} has a down file");
         }
+    }
+
+    /// A version is only ever applied above the database's current one, so a gap left by a pull
+    /// request that merged out of order is skipped forever on a database already past it.
+    #[test]
+    fn migration_versions_have_no_new_gap() {
+        // 5 was skipped before this test existed; no database ever ran a 5. Never add to this list.
+        const KNOWN_GAPS: &[i64] = &[5];
+        let first = MIGRATIONS.first().map(|m| m.version).expect("at least one migration");
+        let last = MIGRATIONS.last().map(|m| m.version).expect("at least one migration");
+        let missing: Vec<i64> = (first..=last).filter(|v| !MIGRATIONS.iter().any(|m| m.version == *v) && !KNOWN_GAPS.contains(v)).collect();
+        assert_eq!(missing, Vec::<i64>::new(), "migration versions must be contiguous: take the next free number");
     }
 
     #[test]

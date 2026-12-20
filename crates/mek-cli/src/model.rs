@@ -171,6 +171,34 @@ pub struct Checks {
     pub unknown: Vec<String>,
 }
 
+/// A stack of pull requests: each one's branch is on the one below it, and the bottom one's is on the branch the
+/// stack lands on (docs/stacks.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stack {
+    /// The branch the stack lands on: the repository's default branch.
+    pub into: Text,
+    /// Bottom first.
+    pub layers: Vec<Layer>,
+    /// More than one open pull request is on the top layer's branch, so the stack ends there.
+    pub forks_above: bool,
+}
+
+/// One pull request of a [`Stack`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layer {
+    pub number: u64,
+    pub title: Text,
+    /// Its newest commit.
+    pub head: Text,
+    /// The branch it is on now: the layer below's, or the one the stack lands on.
+    pub base: Text,
+    /// Whether its head has the layer below's head in it. If not, its checks never saw that layer's newest commit,
+    /// and landing would put together what nothing has checked.
+    pub on_below: bool,
+    /// Why GitHub wouldn't merge it now, whatever its checks say: a draft, a conflict, or a rule of the branch.
+    pub stuck: Option<&'static str>,
+}
+
 /// How much of the host's limit on requests is left. It is one limit for everything that uses the same
 /// account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

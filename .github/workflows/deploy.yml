@@ -83,10 +83,23 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha }}
         # As above; a cold build of the server compiles Rune natively and for wasm, so it gets longer: on a new
         # shared-cpu-8x Fly builder (2026-12-19) it was still compiling after 28 min, with most of the web stage left.
+        #
+        # The web app (ci/Dockerfile's `web` and `first` stages) is most of that time and changes far less often than
+        # the server. Its inputs are app/ and the Rune and wasm-bindgen versions in ci/Dockerfile: their hash goes on
+        # the machine as MEK_APP_KEY, and when the live machine already has this key, its image's /app is reused
+        # (`APP_FROM`) and those stages are skipped.
         run: |
+          key="$(git rev-parse HEAD:app)-$(grep -E '^ARG (RUNE_REV|WASM_BINDGEN)=' ci/Dockerfile | sha256sum | cut -c1-16)"
+          live="$(flyctl machines list --app "$FLY_APP" --json \
+            | jq -r --arg key "$key" 'map(select(.config.env.MEK_APP_KEY == $key)) | .[0].config.image // empty')" || live=""
+          reuse=()
+          if [[ -n "$live" ]]; then
+            echo "The web app is unchanged: reusing it from $live"
+            reuse=(--build-arg "APP_FROM=$live")
+          fi
           deploy() {
             timeout 75m flyctl deploy --app "$FLY_APP" --remote-only --ha=false -e MEK_GITHUB_REPOSITORIES="$REPOSITORIES" \
-              -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" "$@"
+              -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" -e MEK_APP_KEY="$key" "${reuse[@]}" "$@"
           }
           deploy --depot=false || deploy --depot=true
       - name: The public address answers

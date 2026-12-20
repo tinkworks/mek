@@ -16,6 +16,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The longest answer mek reads. A pull request with a long description is some 300 KB.
@@ -145,6 +146,8 @@ pub(crate) struct Pull {
     pub(crate) open: bool,
     /// Whether it would be merged into the repository's default branch.
     pub(crate) into_default: bool,
+    /// The repository's default branch, as GitHub said now.
+    pub(crate) default_branch: String,
     pub(crate) head: Sha,
     pub(crate) base: Sha,
     /// The target branch's name. Ask GitHub's branch for its current tip: `base` can lag behind it
@@ -255,6 +258,14 @@ pub(crate) struct Github {
     pub(crate) tokens: Tokens,
     /// GET answers with their `ETag`, so asking again costs nothing of the rate limit when nothing changed.
     pub(crate) answers: Answers,
+}
+
+/// Whether a GET of `path` may be asked with `If-None-Match`. Not a pull request: GitHub computes its test merge
+/// (`mergeable`, `merge_commit_sha`) when the pull request is read, and a read answered 304 left simee's pull
+/// requests without one for minutes after main moved (2026-12-19, 17:04 and 17:25 UTC), so mek gave up on them.
+fn conditional(path: &str) -> bool {
+    let pull = path.rsplit_once("/pulls/").is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    !pull
 }
 
 /// Earlier GET answers by URL and `Accept`, each with the `ETag` GitHub gave it. Asked again with
@@ -368,7 +379,7 @@ impl Github {
             (header::USER_AGENT, HeaderValue::from_static("mek")),
             (HeaderName::from_static("x-github-api-version"), HeaderValue::from_static("2022-11-28")),
         ];
-        let key = (method == Method::GET).then(|| format!("{accept} {path}"));
+        let key = (method == Method::GET && conditional(path)).then(|| format!("{accept} {path}"));
         let tag = key.as_deref().and_then(|key| self.answers.tag(key));
         if let Some(tag) = &tag {
             headers.push((header::IF_NONE_MATCH, tag.clone()));
@@ -420,6 +431,45 @@ impl Github {
         Ok(answer.id)
     }
 
+    /// The App's newest deliveries, one page of 100, newest first: one call, with the App's own token.
+    pub(crate) async fn deliveries(&self) -> Result<Vec<crate::missed::Delivery>, Error> {
+        let what = "reading the App's deliveries";
+        let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
+        read(what, &self.call(what, Method::GET, "/app/hook/deliveries?per_page=100", &app, false, None).await?)
+    }
+
+    /// Asks GitHub to send delivery `id` again.
+    pub(crate) async fn redeliver(&self, id: u64) -> Result<(), Error> {
+        let what = "asking for a delivery again";
+        let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
+        success(what, &self.call(what, Method::POST, &format!("/app/hook/deliveries/{id}/attempts"), &app, false, None).await?)
+    }
+
+    /// The GitHub login a person's own token (the App's user token from `mek box login`) belongs to: one
+    /// `GET /user`, never kept in the answers' cache, so one person's answer is never another's.
+    pub(crate) async fn user_login(&self, token: &str) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Answer {
+            login: String,
+        }
+        let what = "reading who signed in";
+        let mut authorization = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Answer { what })?;
+        authorization.set_sensitive(true);
+        let headers = vec![
+            (header::AUTHORIZATION, authorization),
+            (header::ACCEPT, HeaderValue::from_static("application/vnd.github+json")),
+            (header::USER_AGENT, HeaderValue::from_static("mek")),
+            (HeaderName::from_static("x-github-api-version"), HeaderValue::from_static("2022-11-28")),
+        ];
+        let answer = self.http.send(Method::GET, &format!("{}/user", self.api), &headers, None).await;
+        let answer = answer.map_err(|source| Error::Transport { what, source })?;
+        if answer.body.len() > MAX_ANSWER {
+            return Err(Error::Transport { what, source: mek_client::Error::TooLarge(MAX_ANSWER) });
+        }
+        let answer: Answer = read(what, &answer)?;
+        if is_login(&answer.login) { Ok(answer.login) } else { Err(Error::Answer { what }) }
+    }
+
     /// The login of the App's bot, `<slug>[bot]`: who GitHub says opened what the App opened.
     pub(crate) async fn bot_login(&self) -> Result<String, Error> {
         #[derive(Deserialize)]
@@ -452,14 +502,15 @@ impl Github {
         let key = format!("{id} {repository} {}", serde_json::Value::Object(permissions.clone()));
         let now_ms = crate::time::unix_ms(&*self.clock);
         if let Some(token) = self.tokens.get(&key, now_ms) {
-            return Ok(InstallationApi { github: self, repository, token });
+            return Ok(InstallationApi { github: self, repository, token, calls: AtomicU64::new(0) });
         }
         let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
         let body = json!({"repositories": [repository.name()], "permissions": permissions});
         let answer = self.call(what, Method::POST, &format!("/app/installations/{id}/access_tokens"), &app, false, Some(body)).await?;
         let token: Token = read(what, &answer)?;
         self.tokens.keep(key, &token.token, token.expires_at.as_deref());
-        Ok(InstallationApi { github: self, repository, token: Secret(token.token) })
+        // The token's own request is one of the look's.
+        Ok(InstallationApi { github: self, repository, token: Secret(token.token), calls: AtomicU64::new(1) })
     }
 }
 
@@ -468,9 +519,22 @@ pub(crate) struct InstallationApi<'a> {
     github: &'a Github,
     repository: &'a Repository,
     token: Secret,
+    /// Requests made through it, the token's included when it wasn't kept from an earlier look.
+    calls: AtomicU64,
 }
 
 impl InstallationApi<'_> {
+    /// The requests made through it so far: what a look cost in GitHub's rate limit.
+    pub(crate) fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// GitHub, counting one more request.
+    fn counted(&self) -> &Github {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.github
+    }
+
     /// The installation token, for a machine to fetch the repository's tarball: it reads only this
     /// repository, and expires within the hour.
     pub(crate) fn token(&self) -> String {
@@ -484,7 +548,7 @@ impl InstallationApi<'_> {
 
     async fn get<T: DeserializeOwned>(&self, what: &'static str, path: &str) -> Result<T, Error> {
         let path = format!("/repos/{}{path}", self.repository);
-        read(what, &self.github.call(what, Method::GET, &path, &self.token, false, None).await?)
+        read(what, &self.counted().call(what, Method::GET, &path, &self.token, false, None).await?)
     }
 
     pub(crate) async fn pull(&self, number: u64) -> Result<Pull, Error> {
@@ -533,6 +597,7 @@ impl InstallationApi<'_> {
         Ok(Pull {
             open: answer.state == "open",
             into_default: answer.base.branch == answer.base.repo.default_branch,
+            default_branch: answer.base.repo.default_branch.clone(),
             head: Sha::parse(answer.head.sha, what)?,
             base: Sha::parse(answer.base.sha, what)?,
             base_branch: answer.base.branch,
@@ -542,6 +607,61 @@ impl InstallationApi<'_> {
             repository_id: answer.base.repo.id,
             labels: answer.labels.into_iter().map(|label| label.name).collect(),
         })
+    }
+
+    /// The one open pull request from a branch of this repository named `branch`, if exactly one is: its number,
+    /// newest commit and the branch it is on. A fork's never counts, whatever its branch is called.
+    pub(crate) async fn open_pull_from(&self, branch: &str) -> Result<Option<(u64, Sha, String)>, Error> {
+        #[derive(Deserialize)]
+        struct Name {
+            full_name: String,
+        }
+        #[derive(Deserialize)]
+        struct Head {
+            sha: String,
+            repo: Option<Name>,
+        }
+        #[derive(Deserialize)]
+        struct Base {
+            #[serde(rename = "ref")]
+            branch: String,
+        }
+        #[derive(Deserialize)]
+        struct Listed {
+            number: u64,
+            head: Head,
+            base: Base,
+        }
+        let what = "finding the pull request below";
+        let owner = self.repository.to_string();
+        let owner = owner.split('/').next().unwrap_or_default();
+        let head = encoded(&format!("{owner}:{branch}"));
+        let listed: Vec<Listed> = self.get(what, &format!("/pulls?state=open&head={head}&per_page=10")).await?;
+        let own = self.repository.to_string();
+        let mut own = listed.into_iter().filter(|p| p.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&own)));
+        match (own.next(), own.next()) {
+            (Some(one), None) => Ok(Some((one.number, Sha::parse(one.head.sha, what)?, one.base.branch))),
+            _ => Ok(None),
+        }
+    }
+
+    /// What `login` may do in the repository now, as GitHub's role name (`admin`, `maintain`, `write`,
+    /// `triage`, `read`, or a custom role's name); `none` for a stranger. One call.
+    pub(crate) async fn role_of(&self, login: &str) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Answer {
+            role_name: String,
+        }
+        let what = "reading a person's role";
+        if !is_login(login) {
+            return Err(Error::Answer { what });
+        }
+        match self.get::<Answer>(what, &format!("/collaborators/{login}/permission")).await {
+            Ok(answer) => Ok(answer.role_name),
+            // GitHub's answer for a login it doesn't know, or one it won't say about.
+            Err(Error::Status { status: StatusCode::NOT_FOUND, .. }) => Ok("none".to_owned()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The repository's default branch and its number, from GitHub. A `workflow_run` event has no default
@@ -591,6 +711,18 @@ impl InstallationApi<'_> {
         // Only the first page lists the changed files with their diffs, which mek doesn't need.
         let answer: Answer = self.get(what, &format!("/compare/{base}...{head}?per_page=1&page=2")).await?;
         Sha::parse(answer.merge_base_commit.sha, what)
+    }
+
+    /// Whether `older` is `newer` or on its line: what a compare of `older...newer` calls identical or ahead.
+    pub(crate) async fn on_line(&self, older: &Sha, newer: &Sha) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Answer {
+            status: String,
+        }
+        let what = "comparing two commits of the target";
+        // The second page of one: the status without the first page's files and diffs.
+        let answer: Answer = self.get(what, &format!("/compare/{older}...{newer}?per_page=1&page=2")).await?;
+        Ok(matches!(answer.status.as_str(), "identical" | "ahead"))
     }
 
     /// The parents of a commit, in order: for GitHub's merge of a pull request, its target's commit and then the
@@ -735,7 +867,7 @@ impl InstallationApi<'_> {
         let what = "starting a workflow";
         let path = format!("/repos/{}/actions/workflows/{}/dispatches", self.repository, encoded(workflow).replace('/', "%2F"));
         let body = json!({"ref": branch, "inputs": inputs});
-        success(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
     }
 
     /// Starts `workflow` from `branch`'s copy of it, with these inputs, and answers the run it started: its id
@@ -821,7 +953,7 @@ impl InstallationApi<'_> {
         let what = "making a label";
         let path = format!("/repos/{}/labels", self.repository);
         let body = json!({"name": name, "color": color, "description": description});
-        let answer = self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?;
+        let answer = self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?;
         // GitHub answers 422 for a label it has already.
         if answer.status == StatusCode::UNPROCESSABLE_ENTITY { Ok(()) } else { success(what, &answer) }
     }
@@ -835,7 +967,7 @@ impl InstallationApi<'_> {
         let what = "opening an issue";
         let path = format!("/repos/{}/issues", self.repository);
         let body = json!({"title": title, "body": body, "labels": labels});
-        let answer: Answer = read(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?)?;
+        let answer: Answer = read(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)?;
         Ok(answer.number)
     }
 
@@ -843,14 +975,14 @@ impl InstallationApi<'_> {
     pub(crate) async fn edit_issue_body(&self, issue: u64, body: &str) -> Result<(), Error> {
         let what = "editing an issue";
         let path = format!("/repos/{}/issues/{issue}", self.repository);
-        success(what, &self.github.call(what, Method::PATCH, &path, &self.token, false, Some(json!({"body": body}))).await?)
+        success(what, &self.counted().call(what, Method::PATCH, &path, &self.token, false, Some(json!({"body": body}))).await?)
     }
 
     /// Comments on issue `issue`. It needs a token that may write to Issues.
     pub(crate) async fn comment(&self, issue: u64, body: &str) -> Result<(), Error> {
         let what = "commenting on an issue";
         let path = format!("/repos/{}/issues/{issue}/comments", self.repository);
-        success(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(json!({"body": body}))).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(json!({"body": body}))).await?)
     }
 
     /// Every entry in the tree of `at` that has a kind and a blob id, without reading any contents:
@@ -875,7 +1007,7 @@ impl InstallationApi<'_> {
         }
         let what = "listing the commit's files";
         let path = format!("/repos/{}/git/trees/{at}?recursive=1", self.repository);
-        let answer: Answer = read(what, &self.github.call_up_to(what, Method::GET, &path, &self.token, false, None, MAX_TREE).await?)?;
+        let answer: Answer = read(what, &self.counted().call_up_to(what, Method::GET, &path, &self.token, false, None, MAX_TREE).await?)?;
         if answer.truncated || answer.tree.len() > 100_000 {
             return Err(Error::Answer { what });
         }
@@ -898,7 +1030,7 @@ impl InstallationApi<'_> {
     /// or a pipeline named and mek validated, never raw text from a stranger: it is percent-encoded here.
     pub(crate) async fn file(&self, what: &'static str, at: &Sha, path: &str, max: usize) -> Result<File, Error> {
         let path = format!("/repos/{}/contents/{}?ref={at}", self.repository, encoded(path));
-        match self.github.call_up_to(what, Method::GET, &path, &self.token, true, None, max.saturating_add(1).min(MAX_TREE)).await {
+        match self.counted().call_up_to(what, Method::GET, &path, &self.token, true, None, max.saturating_add(1).min(MAX_TREE)).await {
             Ok(answer) if answer.status == StatusCode::NOT_FOUND => Ok(File::Missing),
             Ok(answer) if answer.body.len() > max => Ok(File::TooLarge),
             Ok(answer) => success(what, &answer).map(|()| File::Bytes(answer.body)),
@@ -958,13 +1090,13 @@ impl InstallationApi<'_> {
         if let Some(started) = started {
             let mut timed = body.clone();
             timed["started_at"] = json!(started);
-            let answer = self.github.call(what, Method::POST, &path, &self.token, false, Some(timed)).await?;
+            let answer = self.counted().call(what, Method::POST, &path, &self.token, false, Some(timed)).await?;
             // GitHub refuses a start after its own now. The check matters more than its time: post it without.
             if answer.status != StatusCode::UNPROCESSABLE_ENTITY {
                 return success(what, &answer);
             }
         }
-        success(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
     }
 }
 
@@ -1016,6 +1148,15 @@ fn success(what: &'static str, answer: &Response) -> Result<(), Error> {
 }
 
 /// Reads an answer. serde's own message is dropped: it can quote the value it didn't expect.
+/// Whether `login` is a GitHub login: 1 to 39 letters, digits and single hyphens, not at either end.
+pub fn is_login(login: &str) -> bool {
+    (1..=39).contains(&login.len())
+        && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--")
+}
+
 fn read<T: DeserializeOwned>(what: &'static str, answer: &Response) -> Result<T, Error> {
     success(what, answer)?;
     serde_json::from_slice(&answer.body).map_err(|_| Error::Answer { what })
@@ -1089,12 +1230,19 @@ mod tests {
         };
         let token = Secret("ghs_t".to_owned());
         for _ in 0..2 {
-            let answer = github.call("reading", Method::GET, "/repos/o/r/pulls/1", &token, false, None).await.expect("an answer");
+            let answer = github.call("reading", Method::GET, "/repos/o/r/branches/main", &token, false, None).await.expect("an answer");
             assert_eq!(answer.status, StatusCode::OK);
             assert_eq!(&answer.body[..], b"{\"id\":7}");
         }
         github.call("writing", Method::POST, "/repos/o/r/pulls/1", &token, false, None).await.expect("an answer");
-        assert_eq!(*mek_core::clock::lock(&http.asked), [None, Some("\"t1\"".to_owned()), None]);
+        for _ in 0..2 {
+            github.call("reading", Method::GET, "/repos/o/r/pulls/1", &token, false, None).await.expect("an answer");
+        }
+        assert_eq!(
+            *mek_core::clock::lock(&http.asked),
+            [None, Some("\"t1\"".to_owned()), None, None, None],
+            "a pull request is read whole"
+        );
     }
 
     /// Bodies past the cap push out the oldest answers, never the newest.

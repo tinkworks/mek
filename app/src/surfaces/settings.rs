@@ -96,7 +96,13 @@ fn differ_rows(s: &State, list: &[Differs], p: &Pal) -> El {
     let open = s.is_open("fold-differ");
     for (i, (key, value, from, was)) in list.iter().enumerate() {
         if i == shown {
-            c = c.child(ui::fold_line("fold-differ", crate::fold::more_line(list.len() - shown), "Each replaces the org's default.", open, p));
+            c = c.child(ui::fold_line(
+                "fold-differ",
+                crate::fold::more_line(list.len() - shown),
+                "Each replaces the org's default.",
+                open,
+                p,
+            ));
             if !open {
                 break;
             }
@@ -247,9 +253,20 @@ fn general(s: &State, p: &Pal) -> El {
             &[
                 ("Name", s.org.name.into()),
                 ("Directories", if s.org.has_dirs() { s.org.dirs().collect::<Vec<_>>().join(", ") } else { "none".into() }),
+                ("New members start on", nav_line(s.org)),
             ],
             p,
         ),
+    }
+}
+
+/// The org's `nav` setting, as a line: the preset, and what it pins.
+fn nav_line(org: &crate::org::Org) -> String {
+    let pins = org.pins();
+    let title = mek_ux::nav::PRESETS.iter().find(|p| Some(p.id) == pins.preset_id()).map_or("", |p| p.title);
+    match pins.list() {
+        Some(list) => format!("{title}: {}", list.iter().map(|c| mek_ux::nav::title(c)).collect::<Vec<_>>().join(", ")),
+        None => format!("{title}: every tab"),
     }
 }
 

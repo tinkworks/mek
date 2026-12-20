@@ -146,7 +146,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             } else {
                 tracing::info!(repositories = ?boxes.keys().collect::<Vec<_>>(), "box runs on /api/v1/box/*, authorized by MEK_DAEMON_TOKEN");
             }
-            made.map(|made| Arc::new(mek_server::boxes::BoxApi::new(made, board.clone())))
+            made.map(|made| Arc::new(box_api(made, board.clone(), settings_store.clone(), &clock)))
         }
         (_, _, _, false) => {
             tracing::info!("MEK_BOXES is set but the GitHub App, MEK_MACHINE_SECRET or MEK_DAEMON_TOKEN isn't: the box routes are off");
@@ -447,6 +447,26 @@ fn public_url() -> Option<String> {
 
 fn public_url_from(var: impl Fn(&str) -> Option<String>) -> Option<String> {
     var("MEK_PUBLIC_URL").or_else(|| var("FLY_APP_NAME").map(|app| format!("https://{app}.fly.dev")))
+}
+
+/// The box API, with developers' sign-in when `MEK_GITHUB_CLIENT_ID` (the App's client id, public) is set: their
+/// tokens are signed under `MEK_MACHINE_SECRET`, which the box routes already need.
+fn box_api(
+    boxes: mek_github::boxes::Boxes,
+    board: Arc<mek_machines::board::Board>,
+    settings: Arc<dyn mek_settings::store::Store>,
+    clock: &mek_core::clock::SharedClock,
+) -> mek_server::boxes::BoxApi {
+    let api = mek_server::boxes::BoxApi::new(boxes, board).with_settings(settings);
+    let secret = std::env::var("MEK_MACHINE_SECRET").ok().map(|v| v.trim().to_owned()).filter(|v| v.len() >= 32);
+    let client_id = std::env::var("MEK_GITHUB_CLIENT_ID").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    if let (Some(secret), Some(client_id)) = (secret, client_id) {
+        tracing::info!("developers sign in for boxes with GitHub's device flow (MEK_GITHUB_CLIENT_ID)");
+        api.with_sign_in(secret.into_bytes(), client_id, clock.clone())
+    } else {
+        tracing::info!("MEK_GITHUB_CLIENT_ID is not set: only MEK_DAEMON_TOKEN runs boxes");
+        api
+    }
 }
 
 /// `MEK_BOXES` (`owner/name=gb`, comma-separated): the repositories with a box. Empty when unset or unread, and the

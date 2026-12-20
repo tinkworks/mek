@@ -293,6 +293,8 @@ pub static OPERATIONS: &[Operation] = &[
         ],
         handler: pr_checks,
     },
+    land::PR_STACK,
+    land::PR_LAND,
     forge::ACCESS_AGENTS,
     forge::ACCESS_GRANT,
     forge::ACCESS_LIST,
@@ -610,39 +612,45 @@ fn pr_checks(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let number = p.number("number").unwrap_or_default();
         let found = ctx.backend.checks(&p.repo(ctx)?, number).await?;
-        let seen = Verdict::of(found.checks.iter().map(|check| check.state));
-        let going = found.checks.iter().any(|check| matches!(check.state, State::Queued | State::Running));
-        let (mut blocked, mut held) = (found.blocked, found.held);
-        for check in found.checks.iter().filter(|check| check.state == State::Blocked) {
-            let names = if check.state.held(check.detail.as_ref()) { &mut held } else { &mut blocked };
-            names.push(check.name.clone());
-        }
-        let (checks, omitted) = most_important(found.checks, ctx.limits.entries, |check| check.state.verdict());
-        let Checks { commit, title, unfinished, missing, skipped, .. } = found;
-        let short = [&unfinished, &blocked, &held, &missing, &skipped].iter().any(|names| !names.is_empty());
-        let verdict = if short && seen != Verdict::Red { Verdict::Pending } else { seen };
-        let waiting = match verdict {
-            Verdict::Green | Verdict::Red => None,
-            // Also if a person has to act later: until then it can still turn red.
-            _ if !unfinished.is_empty() || going => Some(Waiting::Helps),
-            _ if !held.is_empty() || !found.unknown.is_empty() => Some(Waiting::Unclear),
-            // What is missing can be a job of the run that is blocked. Without one, another service may post it.
-            _ if !blocked.is_empty() || (!skipped.is_empty() && missing.is_empty()) => Some(Waiting::Useless),
-            _ => Some(Waiting::Unclear),
-        };
-        let note = (!found.unknown.is_empty()).then(|| format!("mek can't tell {}", found.unknown.join("; nor ")));
-        let cut = |names: Vec<Text>| names.into_iter().take(ctx.limits.entries).collect();
-        let (unfinished, blocked, held) = (cut(unfinished), cut(blocked), cut(held));
-        let (missing, skipped) = (cut(missing), cut(skipped));
-        let view =
-            ChecksView { number, title, commit, verdict, checks, omitted, unfinished, blocked, held, missing, skipped, waiting, note };
-        Ok(Answer::Checks(view))
+        Ok(Answer::Checks(judge(ctx.limits.entries, number, found)))
     })
 }
 
+/// One verdict of a commit's checks: green only if every check seen passed, nothing goes on, and every required
+/// check is there. `entries`: how many checks the view keeps.
+pub(crate) fn judge(entries: usize, number: u64, found: Checks) -> ChecksView {
+    let seen = Verdict::of(found.checks.iter().map(|check| check.state));
+    let going = found.checks.iter().any(|check| matches!(check.state, State::Queued | State::Running));
+    let (mut blocked, mut held) = (found.blocked, found.held);
+    for check in found.checks.iter().filter(|check| check.state == State::Blocked) {
+        let names = if check.state.held(check.detail.as_ref()) { &mut held } else { &mut blocked };
+        names.push(check.name.clone());
+    }
+    let (checks, omitted) = most_important(found.checks, entries, |check| check.state.verdict());
+    let Checks { commit, title, unfinished, missing, skipped, .. } = found;
+    let short = [&unfinished, &blocked, &held, &missing, &skipped].iter().any(|names| !names.is_empty());
+    let verdict = if short && seen != Verdict::Red { Verdict::Pending } else { seen };
+    let waiting = match verdict {
+        Verdict::Green | Verdict::Red => None,
+        // Also if a person has to act later: until then it can still turn red.
+        _ if !unfinished.is_empty() || going => Some(Waiting::Helps),
+        _ if !held.is_empty() || !found.unknown.is_empty() => Some(Waiting::Unclear),
+        // What is missing can be a job of the run that is blocked. Without one, another service may post it.
+        _ if !blocked.is_empty() || (!skipped.is_empty() && missing.is_empty()) => Some(Waiting::Useless),
+        _ => Some(Waiting::Unclear),
+    };
+    let note = (!found.unknown.is_empty()).then(|| format!("mek can't tell {}", found.unknown.join("; nor ")));
+    let cut = |names: Vec<Text>| names.into_iter().take(entries).collect();
+    let (unfinished, blocked, held) = (cut(unfinished), cut(blocked), cut(held));
+    let (missing, skipped) = (cut(missing), cut(skipped));
+    ChecksView { number, title, commit, verdict, checks, omitted, unfinished, blocked, held, missing, skipped, waiting, note }
+}
+
 mod forge;
+mod land;
 mod session;
 mod settings;
+pub(crate) use land::StackView;
 pub(crate) use session::SessionView;
 pub(crate) use settings::SettingsView;
 

@@ -7,7 +7,7 @@ use crate::backend::{Backend, BoxFut};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::host::{Host, Repository};
-use crate::model::{Check, Checks, Filter, Job, Quota, Run, Runs, State, Verdict};
+use crate::model::{Check, Checks, Filter, Job, Layer, Quota, Run, Runs, Stack, State, Verdict};
 use crate::text::Text;
 use crate::token::Token;
 use http::uri::{Authority, Scheme};
@@ -33,6 +33,9 @@ const PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
 
 const MAX_REDIRECTS: usize = 3;
+
+/// The most pull requests in one stack.
+const MAX_LAYERS: usize = 16;
 
 /// How many logs are read at once. One of [`MAX_LOG`] needs some 200 MB until it is clean.
 const LOGS_AT_ONCE: usize = 2;
@@ -139,6 +142,24 @@ impl GitHub {
         }
     }
 
+    /// As [`GitHub::post`], with a JSON body and any method, and the answer: `what` names the change.
+    async fn send(&self, what: &'static str, method: Method, path: &str, body: &serde_json::Value) -> Result<Response, Error> {
+        let unsure = || Error::Unsure { what, host: self.host.clone() };
+        let mut headers = self.headers(true, None);
+        headers.push((header::CONTENT_TYPE, HeaderValue::from_static("application/json")));
+        self.spend();
+        let body = bytes::Bytes::from(body.to_string());
+        let answer = self.http.send(method, &format!("{}{path}", self.api), &headers, Some(body)).await.map_err(|_| unsure())?;
+        if let Some(quota) = quota(&answer.headers) {
+            *lock(&self.quota) = Some(quota);
+        }
+        match answer.status {
+            s if s.is_server_error() => Err(unsure()),
+            s if s.is_redirection() => Err(Error::Usage("the repository has another name now: use that one".to_owned())),
+            _ => self.judge(what, true, answer),
+        }
+    }
+
     /// `ours`: the request goes to the API's own origin. Only then does it carry the token.
     fn headers(&self, ours: bool, etag: Option<&HeaderValue>) -> Vec<(HeaderName, HeaderValue)> {
         let mut headers = vec![(header::USER_AGENT, HeaderValue::from_static("mek"))];
@@ -242,6 +263,147 @@ impl GitHub {
 }
 
 impl GitHub {
+    /// The checks on `pull`'s newest commit, with those required on `into`, or on the branch it is on.
+    async fn checks_on(&self, repo: &Repository, pull: u64, into: Option<&str>) -> Result<Checks, Error> {
+        {
+            let what = "reading the pull request";
+            let pull: PullAnswer = self.read(what, &self.get(what, &format!("/repos/{repo}/pulls/{pull}"), None).await?)?;
+            let (commit, base) = (pull.head.sha, into.map_or(pull.base.name, str::to_owned));
+            if !is_commit(&commit) {
+                return Err(Error::Answer { what, host: self.host.clone() });
+            }
+            // First the runs, then the checks: what a run posts before it ends is there when it has ended.
+            let path = format!("/repos/{repo}/actions/runs?head_sha={commit}");
+            let going = self.whole("listing the commit's runs", &path, |page: RunPage| page.workflow_runs).await;
+            let mut unknown = Vec::new();
+            let going = or_unknown("whether a run has yet to post a check", going, &mut unknown)?;
+            let going = going.into_iter().map(Run::from).filter(|run| run.state.verdict() == Verdict::Pending);
+            let (blocked, unfinished): (Vec<Run>, Vec<Run>) = going.partition(|run| run.state == State::Blocked);
+            let (held, blocked): (Vec<Run>, Vec<Run>) = blocked.into_iter().partition(|run| run.state.held(run.detail.as_ref()));
+            let mut required = Vec::new();
+            for (what, found) in self.required(repo, &base, &mut unknown).await {
+                required.extend(or_unknown(what, found, &mut unknown)?);
+            }
+            required.sort();
+            required.dedup();
+            let at = format!("/repos/{repo}/commits/{commit}");
+            let runs = self.whole("listing the checks", &format!("{at}/check-runs"), |page: CheckPage| page.check_runs).await?;
+            // What CI services posted before there were checks, and some still do.
+            let statuses = self.whole("listing the commit's statuses", &format!("{at}/status"), |page: StatusPage| page.statuses).await?;
+            let (mut missing, mut skipped) = (Vec::new(), Vec::new());
+            for required in required {
+                let same = |r: &&CheckAnswer| {
+                    r.name == required.context && required.app.is_none_or(|of| r.app.as_ref().and_then(|app| app.id) == Some(of))
+                };
+                let mut posted = runs.iter().filter(same).peekable();
+                // A status doesn't say which app posted it.
+                let status = statuses.iter().any(|s| s.context == required.context);
+                if posted.peek().is_none() && !status {
+                    missing.push(Text::line(&required.context));
+                } else if !status && posted.all(|r| r.conclusion.as_deref() == Some("skipped")) {
+                    skipped.push(Text::line(&required.context));
+                }
+            }
+            let names = |runs: Vec<Run>| runs.into_iter().map(|run| run.workflow).collect();
+            Ok(Checks {
+                commit: Text::line(&commit),
+                title: Text::line(&pull.title),
+                unfinished: names(unfinished),
+                blocked: names(blocked),
+                held: names(held),
+                missing,
+                skipped,
+                unknown,
+                checks: runs.into_iter().map(Check::from).chain(statuses.into_iter().map(Check::from)).collect(),
+            })
+        }
+    }
+
+    /// See [`Backend::stack`]. The stack ends where no single open pull request of the same repository is on a
+    /// branch: a fork's branch is never a layer, since a stack of a fork's isn't the repository's to land.
+    async fn stack_of(&self, repo: &Repository, number: u64) -> Result<Stack, Error> {
+        let what = "reading the pull request";
+        let first: StackPull = self.read(what, &self.get(what, &format!("/repos/{repo}/pulls/{number}"), None).await?)?;
+        let into = first.base.repo.default_branch.clone();
+        let full = first.base.repo.full_name.clone();
+        let own = |pull: &StackPull| pull.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full));
+        if first.state != "open" || !own(&first) {
+            return Err(Error::Usage(format!("#{number} isn't an open pull request from a branch of {repo}")));
+        }
+        let mut below = Vec::new();
+        let mut at = first.base.name.clone();
+        while at != into {
+            if below.len() >= MAX_LAYERS {
+                return Err(Error::TooMuch { what: "layers in a stack", limit: MAX_LAYERS.to_string() });
+            }
+            let owner = repo.to_string().split('/').next().unwrap_or_default().to_owned();
+            let path = format!("/repos/{repo}/pulls?state=open&head={}", encode(&format!("{owner}:{at}")));
+            let found: Vec<StackPull> = self.whole("finding the pull request below", &path, |page: Vec<StackPull>| page).await?;
+            let mut found = found.into_iter().filter(own);
+            let (Some(pull), None) = (found.next(), found.next()) else {
+                let text = Text::line(&at);
+                return Err(Error::Usage(format!(
+                    "#{number} is in a stack on {}, which no one open pull request has as its branch",
+                    text.as_str()
+                )));
+            };
+            if pull.number == first.number || below.iter().any(|p: &StackPull| p.number == pull.number) {
+                return Err(Error::Usage(format!("#{number}'s branches go round in a circle")));
+            }
+            at.clone_from(&pull.base.name);
+            below.push(pull);
+        }
+        below.reverse();
+        let mut pulls = below;
+        pulls.push(first);
+        let mut forks_above = false;
+        loop {
+            let top = pulls.last().map_or_else(String::new, |p| p.head.name.clone());
+            let path = format!("/repos/{repo}/pulls?state=open&base={}", encode(&top));
+            let found: Vec<StackPull> = self.whole("finding the pull requests above", &path, |page: Vec<StackPull>| page).await?;
+            let mut found = found.into_iter().filter(own);
+            match (found.next(), found.next()) {
+                // Branches that go round: the stack ends before the one it has already.
+                (Some(pull), None) if pulls.iter().any(|p| p.number == pull.number) => break,
+                (Some(_), None) if pulls.len() >= MAX_LAYERS => {
+                    return Err(Error::TooMuch { what: "layers in a stack", limit: MAX_LAYERS.to_string() });
+                }
+                (Some(pull), None) => pulls.push(pull),
+                (Some(_), Some(_)) => {
+                    forks_above = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let mut layers: Vec<Layer> = Vec::new();
+        for pull in pulls {
+            if !is_commit(&pull.head.sha) {
+                return Err(Error::Answer { what, host: self.host.clone() });
+            }
+            let on_below = match layers.last() {
+                None => true,
+                Some(below) => {
+                    let path = format!("/repos/{repo}/compare/{}...{}", below.head.as_str(), pull.head.sha);
+                    let what = "comparing a layer with the one below";
+                    let compared: CompareAnswer = self.read(what, &self.get(what, &path, None).await?)?;
+                    matches!(compared.status.as_str(), "ahead" | "identical")
+                }
+            };
+            // A list has no `mergeable_state`: each pull request is read on its own for it.
+            let one: StackPull = self.read(what, &self.get(what, &format!("/repos/{repo}/pulls/{}", pull.number), None).await?)?;
+            let stuck = match one.mergeable_state.as_deref() {
+                _ if one.draft => Some("it is a draft"),
+                Some("dirty") => Some("it conflicts with the branch it is on"),
+                Some("blocked") => Some("a rule of the branch it is on blocks it"),
+                _ => None,
+            };
+            let (title, head, base) = (Text::line(&pull.title), Text::line(&pull.head.sha), Text::line(&pull.base.name));
+            layers.push(Layer { number: pull.number, title, head, base, on_below, stuck });
+        }
+        Ok(Stack { into: Text::line(&into), layers, forks_above })
+    }
+
     /// The checks that `branch` requires by its rulesets, and those by the older branch protection. A token
     /// that can read the repository can read both. Where one can't be read, the other still holds.
     async fn required(
@@ -359,57 +521,47 @@ impl Backend for GitHub {
     }
 
     fn checks<'a>(&'a self, repo: &'a Repository, pull: u64) -> BoxFut<'a, Result<Checks, Error>> {
+        Box::pin(self.checks_on(repo, pull, None))
+    }
+
+    fn checks_into<'a>(&'a self, repo: &'a Repository, pull: u64, into: &'a str) -> BoxFut<'a, Result<Checks, Error>> {
+        Box::pin(self.checks_on(repo, pull, Some(into)))
+    }
+
+    fn stack<'a>(&'a self, repo: &'a Repository, pull: u64) -> BoxFut<'a, Result<Stack, Error>> {
+        Box::pin(self.stack_of(repo, pull))
+    }
+
+    fn retarget<'a>(&'a self, repo: &'a Repository, pull: u64, into: &'a str) -> BoxFut<'a, Result<(), Error>> {
         Box::pin(async move {
-            let what = "reading the pull request";
-            let pull: PullAnswer = self.read(what, &self.get(what, &format!("/repos/{repo}/pulls/{pull}"), None).await?)?;
-            let (commit, base) = (pull.head.sha, pull.base.name);
-            if !is_commit(&commit) {
+            let body = serde_json::json!({ "base": into });
+            self.send("moving the pull request", Method::PATCH, &format!("/repos/{repo}/pulls/{pull}"), &body).await.map(drop)
+        })
+    }
+
+    fn land<'a>(&'a self, repo: &'a Repository, pull: u64, head: &'a str, next: Option<u64>) -> BoxFut<'a, Result<Text, Error>> {
+        Box::pin(async move {
+            let what = "merging the pull request";
+            // `sha`: GitHub merges nothing if a commit came after the one whose checks were looked at.
+            let mut body = serde_json::json!({ "merge_method": "squash", "sha": head });
+            if let Some(next) = next {
+                // The pull request's text, as GitHub's default squash message has it, then the layer that lands
+                // right after this one and `skip-checks: true`, GitHub's own trailer (it must come last) that starts
+                // no `push` workflow: the top layer's push checks the whole stack once (docs/stacks.md).
+                let what = "reading the pull request";
+                let answer = self.get(what, &format!("/repos/{repo}/pulls/{pull}"), None).await?;
+                let text: PullText = self.read(what, &answer)?;
+                let text = text.body.unwrap_or_default();
+                let text = text.trim_end();
+                let sep = if text.is_empty() { "" } else { "\n\n" };
+                body["commit_message"] = serde_json::Value::String(format!("{text}{sep}{LANDS_NEXT}: #{next}\nskip-checks: true"));
+            }
+            let answer = self.send(what, Method::PUT, &format!("/repos/{repo}/pulls/{pull}/merge"), &body).await?;
+            let merged: MergeAnswer = self.read(what, &answer)?;
+            if !merged.merged || !is_commit(&merged.sha) {
                 return Err(Error::Answer { what, host: self.host.clone() });
             }
-            // First the runs, then the checks: what a run posts before it ends is there when it has ended.
-            let path = format!("/repos/{repo}/actions/runs?head_sha={commit}");
-            let going = self.whole("listing the commit's runs", &path, |page: RunPage| page.workflow_runs).await;
-            let mut unknown = Vec::new();
-            let going = or_unknown("whether a run has yet to post a check", going, &mut unknown)?;
-            let going = going.into_iter().map(Run::from).filter(|run| run.state.verdict() == Verdict::Pending);
-            let (blocked, unfinished): (Vec<Run>, Vec<Run>) = going.partition(|run| run.state == State::Blocked);
-            let (held, blocked): (Vec<Run>, Vec<Run>) = blocked.into_iter().partition(|run| run.state.held(run.detail.as_ref()));
-            let mut required = Vec::new();
-            for (what, found) in self.required(repo, &base, &mut unknown).await {
-                required.extend(or_unknown(what, found, &mut unknown)?);
-            }
-            required.sort();
-            required.dedup();
-            let at = format!("/repos/{repo}/commits/{commit}");
-            let runs = self.whole("listing the checks", &format!("{at}/check-runs"), |page: CheckPage| page.check_runs).await?;
-            // What CI services posted before there were checks, and some still do.
-            let statuses = self.whole("listing the commit's statuses", &format!("{at}/status"), |page: StatusPage| page.statuses).await?;
-            let (mut missing, mut skipped) = (Vec::new(), Vec::new());
-            for required in required {
-                let same = |r: &&CheckAnswer| {
-                    r.name == required.context && required.app.is_none_or(|of| r.app.as_ref().and_then(|app| app.id) == Some(of))
-                };
-                let mut posted = runs.iter().filter(same).peekable();
-                // A status doesn't say which app posted it.
-                let status = statuses.iter().any(|s| s.context == required.context);
-                if posted.peek().is_none() && !status {
-                    missing.push(Text::line(&required.context));
-                } else if !status && posted.all(|r| r.conclusion.as_deref() == Some("skipped")) {
-                    skipped.push(Text::line(&required.context));
-                }
-            }
-            let names = |runs: Vec<Run>| runs.into_iter().map(|run| run.workflow).collect();
-            Ok(Checks {
-                commit: Text::line(&commit),
-                title: Text::line(&pull.title),
-                unfinished: names(unfinished),
-                blocked: names(blocked),
-                held: names(held),
-                missing,
-                skipped,
-                unknown,
-                checks: runs.into_iter().map(Check::from).chain(statuses.into_iter().map(Check::from)).collect(),
-            })
+            Ok(Text::line(&merged.sha))
         })
     }
 
@@ -603,6 +755,66 @@ struct PullAnswer {
     title: String,
     head: CommitAnswer,
     base: BaseAnswer,
+}
+
+#[derive(Deserialize)]
+struct StackPull {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    state: String,
+    #[serde(default)]
+    draft: bool,
+    /// Only in the answer for one pull request, and `unknown` while GitHub works it out.
+    #[serde(default)]
+    mergeable_state: Option<String>,
+    head: StackRef,
+    base: StackBase,
+}
+
+#[derive(Deserialize)]
+struct StackRef {
+    sha: String,
+    #[serde(rename = "ref")]
+    name: String,
+    /// `null` when a fork is gone.
+    repo: Option<StackRepo>,
+}
+
+#[derive(Deserialize)]
+struct StackBase {
+    #[serde(rename = "ref")]
+    name: String,
+    repo: StackRepo,
+}
+
+#[derive(Deserialize)]
+struct StackRepo {
+    full_name: String,
+    #[serde(default)]
+    default_branch: String,
+}
+
+#[derive(Deserialize)]
+struct CompareAnswer {
+    status: String,
+}
+
+/// The trailer on a stack's lower layer's commit: another layer lands right after it.
+pub(crate) const LANDS_NEXT: &str = "Mek-Lands-Next";
+
+#[derive(Deserialize)]
+struct PullText {
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MergeAnswer {
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    sha: String,
 }
 
 #[derive(Deserialize)]

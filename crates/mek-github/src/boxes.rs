@@ -56,6 +56,8 @@ pub struct Request {
     pub limit_secs: u64,
     /// The run's id: in the command's environment as `MEK_BOX_RUN`, and part of what names its booking.
     pub run: String,
+    /// What the command may reach (#288); `full` unless the developer asks for less.
+    pub tier: mek_machines::net::Tier,
 }
 
 /// Why a box run didn't start.
@@ -78,24 +80,69 @@ pub struct Started {
     pub running: Running,
 }
 
+/// Whether a person with GitHub role `role` may use a box when the `boxes` setting is `setting` (`off`, `maintain`,
+/// `write`). A custom role counts as nothing: it may not, until GitHub says it is a writer's.
+#[must_use]
+pub fn allows(setting: &str, role: &str) -> bool {
+    match setting {
+        "write" => matches!(role, "admin" | "maintain" | "write"),
+        "maintain" => matches!(role, "admin" | "maintain"),
+        _ => false,
+    }
+}
+
 /// The box runs a mek starts.
 pub struct Boxes {
     github: Arc<Github>,
     machines: Arc<dyn Machines>,
     /// The repositories with a box, lowercase, and each box's volume in GB.
     repositories: BTreeMap<String, u32>,
+    /// grotz, read as a remote cache by a box run's Bazel as by `bazel()`'s (#281): never written.
+    grotz: Option<Arc<mek_machines::grotz::Grotz>>,
 }
 
 impl Boxes {
     pub(crate) fn new(github: Arc<Github>, machines: Arc<dyn Machines>, repositories: BTreeMap<String, u32>) -> Self {
         let repositories = repositories.into_iter().map(|(repo, gb)| (repo.to_ascii_lowercase(), gb)).collect();
-        Boxes { github, machines, repositories }
+        Boxes { github, machines, repositories, grotz: None }
+    }
+
+    /// Box runs read `grotz` as Bazel's remote cache, as the repository's pull requests do: through `mek job`'s
+    /// socket, with grotz's key added outside the command, and never an action result written.
+    #[must_use]
+    pub(crate) fn with_grotz(mut self, grotz: Option<Arc<mek_machines::grotz::Grotz>>) -> Self {
+        self.grotz = grotz;
+        self
     }
 
     /// Whether `repository` has a box.
     #[must_use]
     pub fn has(&self, repository: &str) -> bool {
         self.repositories.contains_key(&repository.to_ascii_lowercase())
+    }
+
+    /// The GitHub login a person's own token belongs to (`mek box login`'s App user token). One call to GitHub; the
+    /// token is used for nothing else and kept nowhere.
+    ///
+    /// # Errors
+    /// [`Refused::Github`] when GitHub doesn't take the token.
+    pub async fn who(&self, github_token: &str) -> Result<String, Refused> {
+        self.github.user_login(github_token).await.map_err(|e| Refused::Github("who signed in".to_owned(), e.to_string()))
+    }
+
+    /// What `login` may do in `repository` now, as GitHub's role name (`admin`, `maintain`, `write`, `triage`, `read`,
+    /// `none`, or a custom role's): asked at every run, so a person whose access is taken away loses the box at once.
+    ///
+    /// # Errors
+    /// [`Refused::NoBox`] for a repository without a box, [`Refused::Github`] when GitHub doesn't answer.
+    pub async fn role(&self, repository: &str, login: &str) -> Result<String, Refused> {
+        if !self.has(repository) {
+            return Err(Refused::NoBox(repository.to_owned()));
+        }
+        let parsed = Repository::parse(repository).ok_or_else(|| Refused::NoBox(repository.to_owned()))?;
+        let github_error = |e: crate::api::Error| Refused::Github(repository.to_owned(), e.to_string());
+        let installation = self.github.installation_of(&parsed).await.map_err(github_error)?;
+        self.github.installation(installation, &parsed).await.map_err(github_error)?.role_of(login).await.map_err(github_error)
     }
 
     /// Starts `request` on its repository's box. What it refuses starts nothing.
@@ -111,7 +158,8 @@ impl Boxes {
         let github_error = |e: crate::api::Error| Refused::Github(request.repository.clone(), e.to_string());
         let installation = self.github.installation_of(&repository).await.map_err(github_error)?;
         let token = self.github.installation(installation, &repository).await.map_err(github_error)?.token();
-        let spec = spec(&request, token);
+        let mut spec = spec(&request, token);
+        spec.fetch.remote_cache = self.grotz.as_deref().map(|grotz| grotz.remote_cache(&request.repository.to_ascii_lowercase(), false));
         let tenant = tenant(&request.repository);
         let job = crate::machines::booking_id(&tenant, &spec);
         let pool = Pool { repo: slot(&request.repository), kind: "box".to_owned(), wait: Wait::Always };
@@ -137,7 +185,7 @@ fn spec(request: &Request, token: String) -> Spec {
         env: BTreeMap::from([("MEK_BOX_RUN".to_owned(), request.run.clone())]),
         time_limit_secs: request.limit_secs,
         overlay: request.overlay.clone(),
-        network: Network::Full,
+        network: Network::of(request.tier),
     }
 }
 
@@ -199,6 +247,27 @@ mod tests {
             size: Size::PERFORMANCE_16X,
             limit_secs: DEFAULT_LIMIT_SECS,
             run: "r1".to_owned(),
+            tier: mek_machines::net::Tier::Full,
+        }
+    }
+
+    #[test]
+    fn the_setting_says_which_roles_may_use_a_box_and_off_lets_nobody() {
+        for role in ["admin", "maintain", "write", "triage", "read", "none", "custom-writer"] {
+            assert!(!allows("off", role), "{role}");
+            assert_eq!(allows("maintain", role), matches!(role, "admin" | "maintain"), "{role}");
+            assert_eq!(allows("write", role), matches!(role, "admin" | "maintain" | "write"), "{role}");
+        }
+        assert!(!allows("anything else", "admin"));
+    }
+
+    #[test]
+    fn a_login_is_what_github_allows() {
+        for good in ["kaeawc", "a", "a-b", "A1-b2", &"x".repeat(39)] {
+            assert!(crate::api::is_login(good), "{good}");
+        }
+        for bad in ["", "-a", "a-", "a--b", "a_b", "a/b", "../x", &"x".repeat(40), "a b"] {
+            assert!(!crate::api::is_login(bad), "{bad}");
         }
     }
 

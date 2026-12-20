@@ -364,6 +364,17 @@ pub struct Call {
     inputs: Option<Inputs>,
     key: [u8; 32],
     local: bool,
+    below: Option<Below>,
+}
+
+/// The pull request below another in a stack (docs/stacks.md): the run's files have its newest commit in them, so
+/// the run runs all of its code anyway. A job may take a machine's answer from a run of that commit, not only from
+/// main's or its own pull request's. Never a fork's: the worker names one only for the repository's own branches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Below {
+    pub number: u64,
+    /// Its newest commit, which the run's files have in them: only runs of it count.
+    pub head: Commit,
 }
 
 impl Call {
@@ -377,7 +388,7 @@ impl Call {
         }
         let text = storable(&arguments).map_err(|why| Error::Refused(format!("{function}: its arguments {why}")))?;
         let key = digest([function, &text]);
-        Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false })
+        Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false, below: None })
     }
 
     /// Lets the job take a [`LocalAnswer`] of its own pull request when no answer of mek's fits: for a change whose
@@ -386,6 +397,13 @@ impl Call {
     #[must_use]
     pub fn trusting_local(mut self) -> Call {
         self.local = self.machine;
+        self
+    }
+
+    /// Lets the job take a machine's answer from a run of `below`'s newest commit too (see [`Below`]).
+    #[must_use]
+    pub fn sharing_below(mut self, below: Below) -> Call {
+        self.below = Some(below);
         self
     }
 }
@@ -541,6 +559,10 @@ pub struct Timing {
     pub open_jobs: i64,
     /// Time spent computing jobs, the sum of each computed job's duration.
     pub computed_ms: i64,
+    /// Requests made to GitHub's API by the attempt that posted the verdict, its token's included when it minted
+    /// one. An earlier attempt that failed isn't counted. `None` in a timing recorded before mek counted them.
+    #[serde(default)]
+    pub api_calls: Option<i64>,
 }
 
 /// A run as the store has it.
@@ -613,6 +635,14 @@ pub trait Store: Send + Sync {
     /// - An answer that comes twice, late, or for an earlier attempt changes nothing.
     fn finish<'a>(&'a self, held: Held, job: JobId, attempt: i16, answer: &'a Answer) -> BoxFut<'a, Result<Job, Error>>;
 
+    /// Notes what this attempt of the job started outside mek (an Actions run's id, say) and returns the note that
+    /// stays: the first one of the attempt. A later start of mek reads it with [`Store::started`] and waits on that
+    /// work instead of starting it again.
+    fn note_started<'a>(&'a self, held: Held, job: JobId, attempt: i16, note: &'a str) -> BoxFut<'a, Result<String, Error>>;
+
+    /// What this attempt of the job started outside mek, if [`Store::note_started`] noted it.
+    fn started(&self, job: JobId, attempt: i16) -> BoxFut<'_, Result<Option<String>, Error>>;
+
     /// Ends the run, cancels its open jobs, and returns it with its outcome. A run that had ended stays as it was.
     ///
     /// Only the jobs count that the program called for since the last start of mek. The run has
@@ -654,6 +684,17 @@ fn same_receipt_other_answer() -> Error {
 
 fn no_such_job(job: JobId) -> Error {
     Error::Refused(format!("the run has no job {job}"))
+}
+
+/// The longest note [`Store::note_started`] keeps.
+pub const MAX_NOTE: usize = 1_000;
+
+/// A note for [`Store::note_started`]: some text, at most [`MAX_NOTE`] bytes, with no NUL.
+fn check_note(note: &str) -> Result<(), Error> {
+    if note.is_empty() || note.len() > MAX_NOTE || note.contains('\0') {
+        return Err(Error::Refused(format!("a note of what a job started is 1 to {MAX_NOTE} bytes with no NUL")));
+    }
+    Ok(())
 }
 
 fn nothing_to_take_back(job: JobId) -> Error {

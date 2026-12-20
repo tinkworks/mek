@@ -88,8 +88,9 @@ a stranger has none.
 | `GET repos/{r}/compare/{a}...{b}` | not served | a git data mirror holding both refs (#51) |
 
 The two served routes read the runs whose checks go on the commit (at most 20, newest first) and
-answer the checks mek posts on GitHub, with the same names and verdicts: `mek`, the run's verdict,
-then `mek / FUNCTION` for each job, each run's newest first.
+answer `mek`, the run's verdict, as on GitHub, then `mek / FUNCTION` for each job, each run's newest
+first. On GitHub the jobs are only rows in the `mek` check's summary (one check per commit, owner,
+2026-12-19); here each is a check of its own.
 
 - `{sha}` is a full commit id. mek keeps no branches or tags (#51), so a branch, tag or short id is a
   404, and so is a commit without a run, as GitHub answers for a commit it doesn't know.

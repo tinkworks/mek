@@ -2,9 +2,9 @@
 //! another mek has it.
 
 use crate::{
-    Answer, Boot, Call, Commit, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD, MAX_ATTEMPTS,
-    MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, Scope, Seen, Store, Times, Timing, no_such_job,
-    nothing_to_take_back, shown, verdict,
+    Answer, Below, Boot, Call, Commit, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
+    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, Scope, Seen, Store, Times, Timing, check_note,
+    no_such_job, nothing_to_take_back, shown, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -93,7 +93,9 @@ async fn lock(tx: &Transaction<'_>, held: Held) -> Result<(), Error> {
 
 /// The newest answer that a job of the run may use: one that needed no machine, or is main's or its own scope's.
 /// It stays locked until the copy is stored, so that nobody can take it back in between and miss the copy.
-async fn earlier(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Option<JobId>, Error> {
+/// A run of the pull request below in a stack counts too, if it is of that pull request's newest commit ([`Below`]).
+async fn earlier(tx: &Transaction<'_>, run: RunId, inputs: &[u8], below: Option<&Below>) -> Result<Option<JobId>, Error> {
+    let (scope, head) = (below.map(|b| Scope::Pull(b.number).to_string()), below.map(|b| b.head.as_str()));
     let row = tx
         .query_opt(
             "SELECT j.id FROM mek_run_job j
@@ -101,9 +103,9 @@ async fn earlier(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Opti
              JOIN mek_run mine ON mine.id = $1
              WHERE j.inputs = $2 AND j.outcome = 'passed' AND j.answer_from IS NULL AND j.local_from IS NULL AND j.taken_back_at IS NULL
                AND r.repository = mine.repository
-               AND (NOT j.machine OR r.scope = 'main' OR r.scope = mine.scope)
+               AND (NOT j.machine OR r.scope = 'main' OR r.scope = mine.scope OR (r.scope = $3 AND r.head = $4))
              ORDER BY j.id DESC LIMIT 1 FOR SHARE OF j",
-            &[&run, &inputs],
+            &[&run, &inputs, &scope, &head],
         )
         .await
         .map_err(err)?;
@@ -186,7 +188,7 @@ impl PgStore {
             tx.query_one(insert, &new).await.map_err(err)?.get(0)
         };
         let from = match inputs {
-            Some(inputs) => earlier(&tx, held.run, inputs).await?,
+            Some(inputs) => earlier(&tx, held.run, inputs, call.below.as_ref()).await?,
             None => None,
         };
         let local_from = match inputs {
@@ -232,6 +234,27 @@ impl PgStore {
         let job = job(&row)?;
         tx.commit().await.map_err(err)?;
         Ok(job)
+    }
+
+    async fn note_job_started(&self, held: Held, id: JobId, attempt: i16, note: &str) -> Result<String, Error> {
+        check_note(note)?;
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(err)?;
+        lock(&tx, held).await?;
+        let mine = "SELECT 1 FROM mek_run_job WHERE id = $1 AND run_id = $2";
+        tx.query_opt(mine, &[&id, &held.run]).await.map_err(err)?.ok_or_else(|| no_such_job(id))?;
+        let add = "INSERT INTO mek_run_job_started (job_id, attempt, note) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
+        tx.execute(add, &[&id, &attempt, &note]).await.map_err(err)?;
+        let kept = "SELECT note FROM mek_run_job_started WHERE job_id = $1 AND attempt = $2";
+        let note: String = tx.query_one(kept, &[&id, &attempt]).await.map_err(err)?.get(0);
+        tx.commit().await.map_err(err)?;
+        Ok(note)
+    }
+
+    async fn job_started(&self, id: JobId, attempt: i16) -> Result<Option<String>, Error> {
+        let c = self.client().await?;
+        let kept = "SELECT note FROM mek_run_job_started WHERE job_id = $1 AND attempt = $2";
+        Ok(c.query_opt(kept, &[&id, &attempt]).await.map_err(err)?.map(|row| row.get(0)))
     }
 
     async fn end_run(&self, held: Held, ending: Ending, summary: &str) -> Result<Run, Error> {
@@ -430,6 +453,14 @@ impl Store for PgStore {
 
     fn record_timing(&self, run: RunId, timing: Timing) -> BoxFut<'_, Result<bool, Error>> {
         Box::pin(self.record_timing_run(run, timing))
+    }
+
+    fn note_started<'a>(&'a self, held: Held, job: JobId, attempt: i16, note: &'a str) -> BoxFut<'a, Result<String, Error>> {
+        Box::pin(self.note_job_started(held, job, attempt, note))
+    }
+
+    fn started(&self, job: JobId, attempt: i16) -> BoxFut<'_, Result<Option<String>, Error>> {
+        Box::pin(self.job_started(job, attempt))
     }
 
     fn at_head<'a>(&'a self, name: &'a str, head: &'a Commit) -> BoxFut<'a, Result<Vec<Listed>, Error>> {

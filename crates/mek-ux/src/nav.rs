@@ -4,6 +4,9 @@
 //! of it set in stone). A [`Preset`] is a starting list for a persona; a person pins, unpins and
 //! reorders from there, and their list is kept in their session.
 //!
+//! A pin is a surface or a saved [`View`] of one: a filter of a list, such as the changes that
+//! wait on you, which is the same filter as the surface's `mek` command takes.
+//!
 //! A pin names a surface, not a route: it opens at the scope the person is at when that scope has
 //! the surface as a tab, else at the nearest broader scope that does. So "Changes" under one
 //! repository is that repository's changes, and at your scope it is all of yours, and the list
@@ -40,6 +43,49 @@ pub static PRESETS: &[Preset] = &[
     },
     Preset { id: "all", title: "Everything", who: "Every tab, nothing folded", pins: None },
 ];
+
+/// A saved view: a surface's list, filtered. Its arguments are the surface's own operation's
+/// parameters (`mek pr list --waits you`), so the app, the command line and an agent see the same
+/// list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// Its name in a session: lowercase letters and `-`.
+    pub id: &'static str,
+    /// The surface it filters.
+    pub chunk: &'static str,
+    pub title: &'static str,
+    /// The operation's parameters, name and value.
+    pub args: &'static [(&'static str, &'static str)],
+}
+
+/// The saved views a person can pin.
+pub static VIEWS: &[View] = &[
+    View { id: "changes-waiting-on-me", chunk: "changes", title: "Waiting on me", args: &[("waits", "you")] },
+    View { id: "changes-by-agents", chunk: "changes", title: "Agents' changes", args: &[("by", "agent")] },
+    View { id: "issues-blocked", chunk: "issues", title: "Blocked issues", args: &[("state", "blocked")] },
+    View { id: "issues-claimed", chunk: "issues", title: "Claimed issues", args: &[("state", "claimed")] },
+];
+
+/// The saved view `id`, if it is one.
+pub fn view(id: &str) -> Option<&'static View> {
+    VIEWS.iter().find(|v| v.id == id)
+}
+
+impl View {
+    /// The value of parameter `name`, if the view sets it.
+    pub fn arg(&self, name: &str) -> Option<&'static str> {
+        self.args.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+    }
+
+    /// What a person types for the same list.
+    pub fn cli(&self, reads: (&str, &str)) -> String {
+        let mut out = format!("mek {} {}", reads.0, reads.1);
+        for (n, v) in self.args {
+            out.push_str(&format!(" --{n} {v}"));
+        }
+        out
+    }
+}
 
 /// The most surfaces a person pins.
 pub const MAX_PINS: usize = 12;
@@ -138,24 +184,26 @@ impl Pins {
 
 /// Every surface a person can pin, in [`TABS`] order, once each: a tab at your scope, an
 /// organization's, a directory's or a repository's. Not a change's own tabs, which belong to one
-/// change, nor an overview, which is the breadcrumb's.
+/// change, nor an overview, which is the breadcrumb's. Then every saved view.
 pub fn pinnable() -> impl Iterator<Item = &'static str> {
     TABS.iter()
         .enumerate()
         .filter(|(_, t)| t.scope != Scope::Change && t.title != "Overview")
         .filter(|(i, t)| !TABS[..*i].iter().any(|u| u.chunk == t.chunk))
         .map(|(_, t)| t.chunk)
+        .chain(VIEWS.iter().map(|v| v.id))
 }
 
-/// What `chunk` is called in the list: its tab's title.
-pub fn title(chunk: &str) -> &'static str {
-    TABS.iter().find(|t| t.chunk == chunk).map_or("", |t| t.title)
+/// What a pin is called in the list: its tab's title, or its view's.
+pub fn title(pin: &str) -> &'static str {
+    view(pin).map_or_else(|| TABS.iter().find(|t| t.chunk == pin).map_or("", |t| t.title), |v| v.title)
 }
 
 /// The tab a pin opens at `level`: the scope's own, else the nearest broader scope's, else (for
 /// a surface only an organization or a repository has, such as billing at your scope) its first
 /// tab outside a change.
 pub fn resolve(chunk: &str, level: Scope) -> Option<&'static Tab> {
+    let chunk = view(chunk).map_or(chunk, |v| v.chunk);
     [Scope::Change, Scope::Repo, Scope::Dir, Scope::Org, Scope::You]
         .into_iter()
         .filter(|s| *s <= level)
@@ -163,11 +211,33 @@ pub fn resolve(chunk: &str, level: Scope) -> Option<&'static Tab> {
         .or_else(|| TABS.iter().find(|t| t.scope != Scope::Change && t.chunk == chunk))
 }
 
+/// One item of the tab list: a tab, or a saved view of its surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub tab: &'static Tab,
+    pub view: Option<&'static View>,
+}
+
+impl Item {
+    const fn tab(tab: &'static Tab) -> Item {
+        Item { tab, view: None }
+    }
+
+    pub fn title(&self) -> &'static str {
+        self.view.map_or(self.tab.title, |v| v.title)
+    }
+
+    /// Its key in the list: the surface, or the view.
+    pub fn id(&self) -> &'static str {
+        self.view.map_or(self.tab.chunk, |v| v.id)
+    }
+}
+
 /// The tab list at `level`: what shows, and what waits behind "More".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arranged {
-    pub shown: Vec<&'static Tab>,
-    pub more: Vec<&'static Tab>,
+    pub shown: Vec<Item>,
+    pub more: Vec<Item>,
 }
 
 /// Arranges the tab list at `level` for `pins`. With every tab, the scope's tabs then yours, as
@@ -176,29 +246,31 @@ pub struct Arranged {
 /// that no pin shows, behind More.
 pub fn arrange(level: Scope, pins: &Pins) -> Arranged {
     let Some(list) = pins.list() else {
-        let mut shown: Vec<&'static Tab> = Vec::new();
+        let mut shown: Vec<Item> = Vec::new();
         if level != Scope::You {
-            shown.extend(tabs(level));
+            shown.extend(tabs(level).map(Item::tab));
         }
-        shown.extend(tabs(Scope::You));
+        shown.extend(tabs(Scope::You).map(Item::tab));
         return Arranged { shown, more: Vec::new() };
     };
-    let mut shown: Vec<&'static Tab> = Vec::new();
+    let mut shown: Vec<Item> = Vec::new();
     if level == Scope::Change {
-        shown.extend(tabs(Scope::Change));
+        shown.extend(tabs(Scope::Change).map(Item::tab));
     }
     for c in list {
-        if let Some(t) = resolve(c, level)
-            && !shown.iter().any(|s| s.chunk == t.chunk)
-        {
-            shown.push(t);
+        if let Some(tab) = resolve(c, level) {
+            let item = Item { tab, view: view(c) };
+            if !shown.iter().any(|s| s.id() == item.id()) {
+                shown.push(item);
+            }
         }
     }
-    let mut more: Vec<&'static Tab> = Vec::new();
+    // A surface pinned only as a view still has its whole list one press away.
+    let mut more: Vec<Item> = Vec::new();
     let rest = if level == Scope::You { tabs(Scope::You).collect::<Vec<_>>() } else { tabs(level).chain(tabs(Scope::You)).collect() };
     for t in rest {
-        if !shown.iter().chain(&more).any(|s| s.chunk == t.chunk) {
-            more.push(t);
+        if !shown.iter().chain(&more).any(|s| s.view.is_none() && s.tab.chunk == t.chunk) {
+            more.push(Item::tab(t));
         }
     }
     Arranged { shown, more }

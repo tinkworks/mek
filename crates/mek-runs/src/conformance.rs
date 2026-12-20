@@ -63,9 +63,11 @@ pub async fn run_all(s: Arc<dyn Store>) {
             an_answer_can_be_taken_back(&*s),
             a_repository_is_its_number(&*s),
             answers_go_to_whom_they_may(&*s),
+            a_layer_takes_the_answers_of_the_one_below(&*s),
             a_run_has_a_limit_of_jobs(&*s),
             work_that_begins_again_has_new_inputs(&*s),
             timing_round_trips(&*s),
+            what_a_job_started_is_kept_per_attempt(&*s),
             the_runs_at_a_commit_are_listed(&*s),
             the_newest_runs_are_listed(&*s),
             a_job_knows_where_its_answer_came_from(&*s),
@@ -362,6 +364,37 @@ pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
     }
 }
 
+/// A machine's answer from pull request 5 goes to 6, stacked on it, only from a run of 5's newest commit, which 6's
+/// files have in them; never to 7, and never from a run of an older commit of 5.
+pub async fn a_layer_takes_the_answers_of_the_one_below(s: &dyn Store) {
+    const MINE: &str = "conformance/stack";
+    let below = |head| crate::Below { number: 5, head: commit(head) };
+    for (n, (made_at, below, to, shared)) in [
+        (0xee, Some(below(0xee)), Scope::Pull(6), true),
+        (0xee, Some(below(0xdd)), Scope::Pull(6), false),
+        (0xee, None, Scope::Pull(6), false),
+        (0xee, Some(crate::Below { number: 4, head: commit(0xee) }), Scope::Pull(7), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = u8::try_from(n).unwrap_or_default();
+        let test = call("test", true, Some(&format!("stack {n}")));
+        let source = opened(s, &NewRun { head: Some(commit(made_at)), ..about(MINE, Scope::Pull(5), 2 * n) }).await;
+        let made = s.call(source, &test).await.expect("call");
+        s.finish(source, made.id, 1, &answer(Outcome::Passed)).await.expect("finish");
+        let user = opened(s, &about(MINE, to, 2 * n + 1)).await;
+        let asked = match below.clone() {
+            Some(below) => test.clone().sharing_below(below),
+            None => test.clone(),
+        };
+        let got = s.call(user, &asked).await.expect("call");
+        assert_eq!(got.answer_from, shared.then_some(made.id), "case {n}: {below:?}");
+        s.end(source, Ending::Done, "").await.expect("end");
+        s.end(user, Ending::Broken, "").await.expect("end");
+    }
+}
+
 pub async fn a_job_knows_where_its_answer_came_from(s: &dyn Store) {
     let test = call("test", false, Some("source"));
     let (first, second) =
@@ -537,11 +570,29 @@ pub async fn timing_round_trips(s: &dyn Store) {
         computed_jobs: 2,
         open_jobs: 0,
         computed_ms: 40,
+        api_calls: Some(12),
     };
     assert_eq!(s.record_timing(held.run(), timing.clone()).await, Ok(true), "the first write stores");
     assert_eq!(s.record_timing(held.run(), Timing::default()).await, Ok(false), "a later write loses");
     assert_eq!(s.record_timing(RunId::MAX, timing.clone()).await, Ok(false), "no run, no timing");
     assert_eq!(seen(s, held.run()).await.0.timing, Some(timing), "the first timing stays");
+}
+
+/// What a job started outside mek is kept per attempt: the first note stays, a later start of mek reads it,
+/// and the next attempt starts with none.
+pub async fn what_a_job_started_is_kept_per_attempt(s: &dyn Store) {
+    let held = opened(s, &about("conformance/started", Scope::Pull(5), 1)).await;
+    let job = s.call(held, &call("actions", false, None)).await.expect("call");
+    assert_eq!(s.started(job.id, 1).await, Ok(None), "nothing started yet");
+    assert_eq!(s.note_started(held, job.id, 1, "run 7").await, Ok("run 7".to_owned()), "the first note");
+    assert_eq!(s.note_started(held, job.id, 1, "run 8").await, Ok("run 7".to_owned()), "the first note stays");
+    assert_eq!(s.started(job.id, 1).await, Ok(Some("run 7".to_owned())));
+    assert_eq!(s.started(job.id, 2).await, Ok(None), "another attempt has its own");
+    assert!(s.note_started(held, job.id, 1, "").await.is_err(), "an empty note");
+    assert!(s.note_started(held, job.id, 1, &"x".repeat(crate::MAX_NOTE + 1)).await.is_err(), "a long note");
+    assert!(s.note_started(held, JobId::MAX, 1, "run 9").await.is_err(), "not this run's job");
+    s.end(held, Ending::Done, "").await.expect("end");
+    assert_eq!(s.started(job.id, 1).await, Ok(Some("run 7".to_owned())), "kept after the run ends");
 }
 
 /// The runs whose checks go on a commit: of the repository by its name in any case, newest first, each

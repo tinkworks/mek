@@ -1,4 +1,8 @@
 # syntax=docker/dockerfile:1.7
+# Where the served app (/app) comes from: the `app` stage below builds it. An earlier mek image instead
+# (`--build-arg APP_FROM=registry.fly.io/mek:<tag>`) skips the web and first-frame stages, whose cold build
+# takes over an hour on Fly's builder: for a deploy that can't wait for them.
+ARG APP_FROM=app
 # Multi-stage build with BuildKit cache mounts: the cargo registry, git checkouts and target dir
 # persist between builds, so a source-only change recompiles just the workspace crates.
 
@@ -67,6 +71,11 @@ RUN --mount=type=cache,id=web-cargo-registry,target=/usr/local/cargo/registry \
 COPY --from=first /first /first
 RUN python3 app/web/finish.py /web --first-light /first/light.html --first-dark /first/dark.html
 
+FROM scratch AS app
+COPY --from=web /web /app
+
+FROM ${APP_FROM} AS served
+
 # Debian slim, not distroless: the git mirrors run `git` itself (#51, the owner's choice in #184).
 # Same Debian release as the build image, so /mek links against the same glibc.
 FROM debian:bookworm-slim
@@ -74,7 +83,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /mek /mek
-COPY --from=web /web /app
+COPY --from=served /app /app
 # The app under /app/ (crates/mek-server/src/app.rs), behind Cloudflare Access when it is configured.
 ENV MEK_APP_DIR=/app
 EXPOSE 8080

@@ -34,7 +34,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 #[cfg(feature = "postgres")]
-mod pg;
+pub(crate) mod pg;
 #[cfg(feature = "postgres")]
 pub use pg::PgStore;
 
@@ -69,7 +69,8 @@ pub enum InvalidAction {
     Verb,
 }
 
-/// A person's, an agent's or a grant's name.
+/// A person's, an agent's or a grant's name: ASCII, lowercased, since GitHub logins are ASCII and
+/// case-insensitive, so `Sam` and `sam` are one person.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Name(String);
 
@@ -78,7 +79,7 @@ impl Name {
         let ok = !name.is_empty()
             && name.len() <= MAX_NAME_BYTES
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'));
-        if ok { Ok(Name(name.to_owned())) } else { Err(InvalidAction::Name) }
+        if ok { Ok(Name(name.to_ascii_lowercase())) } else { Err(InvalidAction::Name) }
     }
 
     pub fn as_str(&self) -> &str {
@@ -221,6 +222,19 @@ fn wait(wait_ms: u64) -> Result<u64, InvalidAction> {
 
 fn irreversible_verb(what: &str) -> bool {
     Exception::ALL.iter().any(|e| e.verb() == what)
+}
+
+/// Verbs only their domain's store writes, each with the change it records in one transaction or
+/// under one lock: [`Store::append`] refuses them, and so an undo of one (which copies its `what`).
+const RESERVED_PREFIXES: &[&str] = &["trust."];
+
+fn reserved_verb(what: &str) -> bool {
+    RESERVED_PREFIXES.iter().any(|p| what.starts_with(p))
+}
+
+/// What [`Store::append`] refuses beyond [`Action::check`]: a verb its own domain's store writes.
+fn check_open(action: &Action) -> Result<(), Refused> {
+    if reserved_verb(&action.what) { Err(Refused::Reserved(action.what.clone())) } else { Ok(()) }
 }
 
 /// An action to append, checked: a principal, what (a verb such as `settings.set`), on what (a
@@ -370,6 +384,8 @@ pub enum Refused {
     Waiting { of: u64, until_ms: u64, now_ms: u64 },
     #[error("action {0}'s waiting period runs past the end of time")]
     Overflow(u64),
+    #[error("`{0}` is written only by its own store, never appended directly")]
+    Reserved(String),
 }
 
 impl State {
@@ -474,7 +490,9 @@ pub trait Store: Send + Sync {
     /// Checks `action` ([`Action::check`]) and against the entries it follows, and appends it, stamped
     /// with the store's clock read once the action is locked: the check and the append are one, so two
     /// steps on one action never both pass. An action that follows a step this build doesn't know
-    /// (written by a newer mek) is not judged: that is an [`AppendError::Store`].
+    /// (written by a newer mek) is not judged: that is an [`AppendError::Store`]. A verb its own
+    /// domain's store writes (`trust.*`, [`crate::trust`]) is refused ([`Refused::Reserved`]), and so is
+    /// any step that follows one, an undo included.
     fn append<'a>(&'a self, action: &'a Action) -> BoxFut<'a, Result<Entry, AppendError>>;
 
     /// Entry `id`, if there is one this build can read. (Unlike [`Store::state`], `get` and `log` skip
@@ -506,6 +524,32 @@ impl MemStore {
     fn entries(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
         mek_core::clock::lock(&self.log)
     }
+
+    /// [`Store::append`] without a future, so a domain store ([`crate::trust`]) can append under its
+    /// own lock: its change and its entry are one.
+    pub(crate) fn append_now(&self, action: &Action) -> Result<Entry, AppendError> {
+        action.check().map_err(Refused::from)?;
+        let mut log = self.entries();
+        let now_ms = at_ms(self.clock.as_ref()).map_err(AppendError::Store)?;
+        let id = u64::try_from(log.len()).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| AppendError::Store("log full".into()))?;
+        if let Some(of) = action.step.of() {
+            let thread = find(&log, of).ok_or(Refused::Unknown(of))?;
+            State::of(thread, &followers(&log, of))?.next(thread, action, id, now_ms)?;
+        }
+        let entry = Entry { id, at_ms: now_ms, action: action.clone() };
+        log.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// [`Store::get`] without a future.
+    pub(crate) fn get_now(&self, id: u64) -> Option<Entry> {
+        find(&self.entries(), id).cloned()
+    }
+
+    /// The first entry after `after` with this `what` on `target`, if any.
+    pub(crate) fn later_now(&self, what: &str, target: &str, after: u64) -> Option<u64> {
+        self.entries().iter().find(|e| e.id > after && e.action.what == what && e.action.target == target).map(|e| e.id)
+    }
 }
 
 fn at_ms(clock: &dyn Clock) -> Result<u64, String> {
@@ -523,22 +567,13 @@ fn followers(log: &[Entry], id: u64) -> Vec<Entry> {
 impl Store for MemStore {
     fn append<'a>(&'a self, action: &'a Action) -> BoxFut<'a, Result<Entry, AppendError>> {
         Box::pin(async move {
-            action.check().map_err(Refused::from)?;
-            let mut log = self.entries();
-            let now_ms = at_ms(self.clock.as_ref()).map_err(AppendError::Store)?;
-            let id = u64::try_from(log.len()).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| AppendError::Store("log full".into()))?;
-            if let Some(of) = action.step.of() {
-                let thread = find(&log, of).ok_or(Refused::Unknown(of))?;
-                State::of(thread, &followers(&log, of))?.next(thread, action, id, now_ms)?;
-            }
-            let entry = Entry { id, at_ms: now_ms, action: action.clone() };
-            log.push(entry.clone());
-            Ok(entry)
+            check_open(action)?;
+            self.append_now(action)
         })
     }
 
     fn get(&self, id: u64) -> BoxFut<'_, Result<Option<Entry>, StoreError>> {
-        Box::pin(async move { Ok(find(&self.entries(), id).cloned()) })
+        Box::pin(async move { Ok(self.get_now(id)) })
     }
 
     fn state(&self, id: u64) -> BoxFut<'_, Result<Option<State>, StoreError>> {
@@ -802,6 +837,10 @@ mod tests {
             assert_eq!(Name::new(bad), Err(InvalidAction::Name), "{bad:?}");
         }
         assert!(Name::new("waaagh-1@alice.g_1").is_ok());
+        // GitHub logins are ASCII and case-insensitive: one person, whatever the case.
+        assert_eq!(Name::new("Sam"), Name::new("sam"));
+        assert_eq!(Name::new("SAM").map(|n| n.as_str().to_owned()), Ok("sam".to_owned()));
+        assert_eq!(Name::new("sám"), Err(InvalidAction::Name));
         let p = Principal::person(name("alice"));
         assert_eq!(p.to_string(), "user:alice");
         assert_eq!(Action::done(p.clone(), "", "t", "u"), Err(InvalidAction::Text));

@@ -241,9 +241,21 @@ struct MissingRequest {
     hashes: Vec<String>,
 }
 
+/// [`authorize`], or a developer's box token (`mek box login`, #284): what uploads a box run's files. A developer's
+/// token opens the blob routes and the box routes, never the daemon's changes, provenance or local answers.
+pub(crate) fn authorize_blobs<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<&'a Daemon, Response> {
+    match authorize(state, headers) {
+        Ok(daemon) => Ok(daemon),
+        Err(refused) => match (&state.0.daemon, crate::boxes::developer(state, headers)) {
+            (Some(daemon), Some(_)) => Ok(daemon),
+            _ => Err(refused),
+        },
+    }
+}
+
 /// `POST /daemon/blobs/missing`: which of the asked hashes the store doesn't have.
 pub(crate) async fn missing(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
-    let daemon = match authorize(&state, &headers) {
+    let daemon = match authorize_blobs(&state, &headers) {
         Ok(daemon) => daemon,
         Err(response) => return response,
     };
@@ -281,7 +293,7 @@ pub(crate) async fn put_blob(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let daemon = match authorize(&state, &headers) {
+    let daemon = match authorize_blobs(&state, &headers) {
         Ok(daemon) => daemon,
         Err(response) => return response,
     };

@@ -23,6 +23,8 @@ pub struct Org {
     pub children: &'static [Node],
     /// Repository, setting, value: set on the repository itself.
     pub repo_rules: &'static [(&'static str, &'static str, &'static str)],
+    /// The tab list a new member starts on: its `nav` setting, a preset of `mek_ux::nav`.
+    pub nav: &'static str,
 }
 
 /// Where a value came from.
@@ -93,6 +95,7 @@ pub static NORTHWIND: Org = Org {
         Node::Repo("infra"),
     ],
     repo_rules: &[("ledger", "ci.machine", "shared-cpu-2x")],
+    nav: "solo",
 };
 
 /// An org that never opted into directories: a flat list.
@@ -101,9 +104,15 @@ pub static FLAT: Org = Org {
     rules: &[("review.required", "1 person")],
     children: &[Node::Repo("alpha"), Node::Repo("beta"), Node::Repo("gamma")],
     repo_rules: &[],
+    nav: "team",
 };
 
 impl Org {
+    /// The tab list a member who hasn't chosen their own gets: the org's `nav` setting.
+    pub fn pins(&self) -> mek_ux::nav::Pins {
+        mek_ux::nav::Pins::preset(self.nav).unwrap_or_default()
+    }
+
     pub fn has_dirs(&self) -> bool {
         self.children.iter().any(|n| matches!(n, Node::Dir(_)))
     }
@@ -280,6 +289,7 @@ mod tests {
             ],
         })],
         repo_rules: &[],
+        nav: "solo",
     };
 
     #[test]

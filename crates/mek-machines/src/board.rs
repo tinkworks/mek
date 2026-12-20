@@ -1,7 +1,7 @@
 //! Jobs waiting for a machine or running on one: what mek's `/machine/jobs/*` routes serve (`mek-server`'s
 //! `machine_jobs`) and what a [`Dispatcher`](crate::dispatch::Dispatcher) posts and waits on.
 //!
-//! The board is in memory: a job whose mek restarts is lost, its booking stays open until the sweep
+//! The board is in memory: a job whose mek restarts is lost here, its booking stays open until the sweep
 //! stops its machine, and the job is asked for again. A run's jobs are short (an hour at most), so
 //! this costs one job's time, not a run's correctness.
 

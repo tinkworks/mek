@@ -27,6 +27,8 @@ pub mod fake;
 mod lock;
 mod machines;
 mod mirrored;
+mod missed;
+mod nagz;
 mod pipeline;
 mod provenance;
 mod queue;
@@ -40,7 +42,7 @@ pub mod trust;
 mod webhook;
 mod worker;
 
-pub use api::{Error, Http, http_client};
+pub use api::{Error, Http, http_client, is_login};
 pub use bisect::{Bisected, Progress};
 pub use lock::{Conclusion, Verdict};
 pub use machines::{Machines, Running, booking_id};

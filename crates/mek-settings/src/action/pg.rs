@@ -13,7 +13,7 @@
 
 use super::{Action, AppendError, Entry, Exception, MAX_LOG, Name, Principal, Refused, State, Step, Store, StoreError, at_ms, chained};
 use mek_core::cache::BoxFut;
-use mek_core::clock::SharedClock;
+use mek_core::clock::{Clock, SharedClock};
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::{GenericClient, IsolationLevel, Row};
 
@@ -108,42 +108,21 @@ async fn thread(c: &impl GenericClient, id: u64, lock: bool) -> Result<Option<Th
 impl Store for PgStore {
     fn append<'a>(&'a self, action: &'a Action) -> BoxFut<'a, Result<Entry, AppendError>> {
         Box::pin(async move {
-            action.check().map_err(Refused::from)?;
+            super::check_open(action)?;
             let failed = |e: String| AppendError::Store(e);
             let mut client = self.pool.get().await.map_err(|e| failed(store(e)))?;
             let tx =
                 client.build_transaction().isolation_level(IsolationLevel::ReadCommitted).start().await.map_err(|e| failed(store(e)))?;
-            let locked = match action.step.of() {
-                Some(of) => {
-                    let t = thread(&*tx, of, true).await.map_err(failed)?.ok_or(Refused::Unknown(of))?;
-                    let (Some(thread), 0) = (t.entry, t.unknown) else {
-                        return Err(failed(format!("action {of} has a step this mek doesn't know")));
-                    };
-                    Some((thread, t.followers))
-                }
-                None => None,
-            };
-            // The time is read once the lock is held, as the memory store reads it under its mutex.
-            let now_ms = at_ms(self.clock.as_ref()).map_err(failed)?;
-            if let Some((thread, followers)) = locked {
-                // The entry's id is known only after the insert; the check keeps no state that names it.
-                State::of(&thread, &followers)?.next(&thread, action, 0, now_ms)?;
-            }
-            let id = insert(&*tx, action, now_ms).await?;
+            let entry = append_in(&*tx, self.clock.as_ref(), action).await?;
             tx.commit().await.map_err(|e| failed(store(e)))?;
-            Ok(Entry { id, at_ms: now_ms, action: action.clone() })
+            Ok(entry)
         })
     }
 
     fn get(&self, id: u64) -> BoxFut<'_, Result<Option<Entry>, StoreError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(|e| StoreError::Store(store(e)))?;
-            let key = i64::try_from(id).map_err(|e| StoreError::Store(store(e)))?;
-            let row = client
-                .query_opt(&format!("SELECT {COLUMNS} FROM mek_action WHERE id = $1"), &[&key])
-                .await
-                .map_err(|e| StoreError::Store(store(e)))?;
-            Ok(row.as_ref().map(entry).transpose().map_err(StoreError::Store)?.flatten())
+            get_in(&**client, id).await.map_err(StoreError::Store)
         })
     }
 
@@ -187,6 +166,49 @@ impl Store for PgStore {
             Ok(read.into_iter().flatten().collect())
         })
     }
+}
+
+/// [`Store::append`] inside the caller's READ COMMITTED transaction, so a domain store
+/// ([`crate::trust`]) commits its change and its entry together. Checks the action ([`Action::check`])
+/// but allows a reserved verb: only a domain store calls it.
+pub(crate) async fn append_in(tx: &impl GenericClient, clock: &dyn Clock, action: &Action) -> Result<Entry, AppendError> {
+    action.check().map_err(Refused::from)?;
+    let failed = |e: String| AppendError::Store(e);
+    let locked = match action.step.of() {
+        Some(of) => {
+            let t = thread(tx, of, true).await.map_err(failed)?.ok_or(Refused::Unknown(of))?;
+            let (Some(thread), 0) = (t.entry, t.unknown) else {
+                return Err(failed(format!("action {of} has a step this mek doesn't know")));
+            };
+            Some((thread, t.followers))
+        }
+        None => None,
+    };
+    // The time is read once the lock is held, as the memory store reads it under its mutex.
+    let now_ms = at_ms(clock).map_err(failed)?;
+    if let Some((thread, followers)) = locked {
+        // The entry's id is known only after the insert; the check keeps no state that names it.
+        State::of(&thread, &followers)?.next(&thread, action, 0, now_ms)?;
+    }
+    let id = insert(tx, action, now_ms).await?;
+    Ok(Entry { id, at_ms: now_ms, action: action.clone() })
+}
+
+/// Entry `id`, inside the caller's transaction; `None` if there is none this build can read.
+pub(crate) async fn get_in(c: &impl GenericClient, id: u64) -> Result<Option<Entry>, String> {
+    let key = i64::try_from(id).map_err(store)?;
+    let row = c.query_opt(&format!("SELECT {COLUMNS} FROM mek_action WHERE id = $1"), &[&key]).await.map_err(store)?;
+    Ok(row.as_ref().map(entry).transpose()?.flatten())
+}
+
+/// The first entry after `after` with this `what` on `target`, if any, inside the caller's transaction.
+pub(crate) async fn later_in(c: &impl GenericClient, what: &str, target: &str, after: u64) -> Result<Option<u64>, String> {
+    let key = i64::try_from(after).map_err(store)?;
+    let row = c
+        .query_opt("SELECT id FROM mek_action WHERE target = $1 AND what = $2 AND id > $3 ORDER BY id LIMIT 1", &[&target, &what, &key])
+        .await
+        .map_err(store)?;
+    row.map(|r| id(&r, "id")).transpose()
 }
 
 /// Inserts `action` at `now_ms`, inside the caller's transaction, and answers its id.

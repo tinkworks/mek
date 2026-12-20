@@ -24,6 +24,7 @@ pub enum Answer {
     Changed(ChangeView),
     Settings(crate::table::SettingsView),
     Session(crate::table::SessionView),
+    Stack(crate::table::StackView),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -132,6 +133,7 @@ impl Answer {
         let verdict = match self {
             Answer::Run { view, judged: true } => view.run.state.verdict(),
             Answer::Checks(checks) => checks.verdict,
+            Answer::Stack(stack) => stack.verdict,
             Answer::Run { .. }
             | Answer::Runs(_)
             | Answer::Why(_)
@@ -172,6 +174,7 @@ impl Answer {
             Answer::Changed(view) => view.text(),
             Answer::Settings(view) => view.text(),
             Answer::Session(view) => view.text(),
+            Answer::Stack(view) => view.text(),
         }
     }
 }

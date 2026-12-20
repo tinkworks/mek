@@ -206,6 +206,7 @@ pub struct ViewState {
     pub preview: Option<usize>,
     pub repo_view: usize,
     pub open: Vec<&'static str>,
+    pub saved: Option<&'static mek_ux::nav::View>,
 }
 
 impl Default for ViewState {
@@ -219,6 +220,7 @@ impl Default for ViewState {
             preview: None,
             repo_view: 0,
             open: Vec::new(),
+            saved: None,
         }
     }
 }
@@ -244,6 +246,8 @@ pub struct State {
     pub pins: mek_ux::nav::Pins,
     /// Whether the sidebar's "More" is open, past the pins.
     pub nav_more: bool,
+    /// The saved view the focused pane's surface shows, if one (`mek_ux::nav::VIEWS`).
+    pub saved: Option<&'static mek_ux::nav::View>,
     /// Every address set, and whether it was pushed (`true`) or replaced: what Back walks.
     #[cfg(test)]
     pub urls: Vec<(bool, String)>,
@@ -368,8 +372,9 @@ impl State {
             }),
             tabs_more: false,
             yours_open: false,
-            pins: mek_ux::nav::Pins::default(),
+            pins: org::NORTHWIND.pins(),
             nav_more: false,
+            saved: None,
             #[cfg(test)]
             urls: Vec::new(),
             #[cfg(test)]
@@ -492,6 +497,11 @@ impl State {
         self.other().map_or(self.repo_view, |v| v.view.repo_view)
     }
 
+    /// The saved view the pane being drawn shows, if one.
+    pub fn saved(&self) -> Option<&'static mek_ux::nav::View> {
+        self.other().map_or(self.saved, |v| v.view.saved)
+    }
+
     /// Whether the pane being drawn has its detail open (a tablet's side sheet).
     pub fn detail_open(&self) -> bool {
         self.other().map_or(self.detail_open, |v| v.view.detail_open)
@@ -525,6 +535,7 @@ impl State {
             preview: self.preview,
             repo_view: self.repo_view,
             open: self.open.clone(),
+            saved: self.saved,
         }
     }
 
@@ -537,6 +548,7 @@ impl State {
         self.preview = v.preview;
         self.repo_view = v.repo_view;
         self.open = v.open;
+        self.saved = v.saved;
     }
 
     /// Keeps the focused pane's view in the layout, before the focus moves or a pane splits.
@@ -761,6 +773,7 @@ impl State {
             self.level = TABS.iter().find(|t| t.chunk == chunk).map_or(home_scope(chunk), |t| t.scope);
         }
         self.surface = i;
+        self.saved = None;
         self.sheet = None;
         self.detail_open = false;
         self.preview = None;
@@ -1549,9 +1562,9 @@ fn group_head(s: &State, n: usize, level: Scope, p: &Pal) -> El {
     ))
 }
 
-/// Whether `tb` is the tab open in the focused pane.
-fn is_open_tab(s: &State, tb: &mek_ux::Tab) -> bool {
-    s.chunk() == tb.chunk && s.level == tb.scope
+/// Whether `it` is what the focused pane shows: its tab, and its saved view or none.
+fn is_open_item(s: &State, it: &mek_ux::nav::Item) -> bool {
+    s.chunk() == it.tab.chunk && s.level == it.tab.scope && s.saved.map(|v| v.id) == it.view.map(|v| v.id)
 }
 
 /// The sidebar with pins (owner, 2026-12-18): the scope's name, the pinned tabs, the open tab
@@ -1560,19 +1573,19 @@ fn pinned_list(s: &State, mut list: El, p: &Pal) -> El {
     let a = mek_ux::nav::arrange(s.level, &s.pins);
     list = list.child(group_head(s, 0, s.level, p));
     for tb in &a.shown {
-        list = list.child(tab_item(s, tb, tb.scope == s.level, p).w_full().h(32.0).px(ui::sp::X3));
+        list = list.child(nav_item(s, *tb, tb.tab.scope == s.level, p).w_full().h(32.0).px(ui::sp::X3));
     }
     if !s.nav_more
-        && let Some(tb) = a.more.iter().find(|tb| is_open_tab(s, tb))
+        && let Some(tb) = a.more.iter().find(|tb| is_open_item(s, tb))
     {
-        list = list.child(tab_item(s, tb, tb.scope == s.level, p).w_full().h(32.0).px(ui::sp::X3));
+        list = list.child(nav_item(s, *tb, tb.tab.scope == s.level, p).w_full().h(32.0).px(ui::sp::X3));
     }
     if !a.more.is_empty() {
         list = list.child(el().key("nav-rule").w_full().h(1.0).my(ui::sp::X2).fill(p.line));
         list = list.child(more_toggle(s.nav_more, a.more.len(), false, p).w_full().h(32.0));
         if s.nav_more {
             for tb in &a.more {
-                list = list.child(tab_item(s, tb, tb.scope == s.level, p).w_full().h(32.0).px(ui::sp::X3));
+                list = list.child(nav_item(s, *tb, tb.tab.scope == s.level, p).w_full().h(32.0).px(ui::sp::X3));
             }
         }
     }
@@ -1626,14 +1639,14 @@ fn nav_customize_button(p: &Pal) -> El {
 fn pinned_row(s: &State, mut list: El, p: &Pal) -> (El, Option<El>) {
     let a = mek_ux::nav::arrange(s.level, &s.pins);
     for tb in &a.shown {
-        list = list.child(tab_item(s, tb, tb.scope == s.level, p).h(ui::hit(32.0)).px(ui::sp::X3));
+        list = list.child(nav_item(s, *tb, tb.tab.scope == s.level, p).h(ui::hit(32.0)).px(ui::sp::X3));
     }
     if s.tabs_more && !a.more.is_empty() {
         list = list.child(el().key("tabs-rule-1").w(1.0).h(20.0).mx(ui::sp::X2).fill(p.line));
     }
     for tb in &a.more {
-        if s.tabs_more || is_open_tab(s, tb) {
-            list = list.child(tab_item(s, tb, tb.scope == s.level, p).h(ui::hit(32.0)).px(ui::sp::X3));
+        if s.tabs_more || is_open_item(s, tb) {
+            list = list.child(nav_item(s, *tb, tb.tab.scope == s.level, p).h(ui::hit(32.0)).px(ui::sp::X3));
         }
     }
     let more = (!a.more.is_empty()).then(|| more_toggle(s.tabs_more, a.more.len(), true, p));
@@ -1752,13 +1765,23 @@ fn tab_row_frame(list: El, more: Option<El>, phone: bool, p: &Pal) -> El {
 /// One tab: its title, and a count only where it means something needs you. `own`: a tab of
 /// the focused pane's scope (`tab-…`); else one of yours, below it (`nav-…`).
 fn tab_item(s: &State, tb: &'static mek_ux::Tab, own: bool, p: &Pal) -> El {
-    let on = s.chunk() == tb.chunk && s.level == tb.scope;
+    nav_item(s, mek_ux::nav::Item { tab: tb, view: None }, own, p)
+}
+
+/// One item of the tab list: a tab, or a saved view of its surface, which opens the surface with
+/// its filter. Its key is `tab-…` or `nav-…` and the surface's or the view's id.
+fn nav_item(s: &State, it: mek_ux::nav::Item, own: bool, p: &Pal) -> El {
+    let tb = it.tab;
+    let on = is_open_item(s, &it);
     let chunk = tb.chunk;
     let level = tb.scope;
+    let view = it.view;
+    let title = it.title();
+    let id = it.id();
     let mut item = row()
-        .key(if own { format!("tab-{chunk}") } else { format!("nav-{chunk}") })
+        .key(if own { format!("tab-{id}") } else { format!("nav-{id}") })
         .role("tab")
-        .label(ui::say(tb.title))
+        .label(ui::say(title))
         .a11y_selected(on)
         .focusable(true)
         .gap(ui::sp::X2)
@@ -1772,9 +1795,12 @@ fn tab_item(s: &State, tb: &'static mek_ux::Tab, own: bool, p: &Pal) -> El {
             }
             tx.live_only();
         })
-        .on_press(move |s: &mut State, tx: &mut Tx| s.go_at(level, chunk, tx))
-        .child(t(ui::say(tb.title), if on { ui::strong() } else { ui::body() }, if on { p.ink } else { p.muted }))
-        .child(badge_el(level, chunk, p));
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.go_at(level, chunk, tx);
+            s.saved = view;
+        })
+        .child(t(ui::say(title), if on { ui::strong() } else { ui::body() }, if on { p.ink } else { p.muted }))
+        .children(view.is_none().then(|| badge_el(level, chunk, p)));
     if on {
         item = item.current(rune::Current::Page);
     }

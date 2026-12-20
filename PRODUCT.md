@@ -110,7 +110,7 @@ hand. So the list shows a few pinned tabs, then "More" over the rest, and every 
 command palette. A person starts from a preset (`mek_ux::nav::PRESETS`): Solo (Changes, Milestones,
 Inbox; a new person's), Team, Admin, or Everything (the scope's tabs, then yours, nothing folded).
 From "Customize navigation" (the sidebar, the You menu or the palette) they pin, unpin and reorder;
-their list is kept in their session. A pin names a surface, not a route: it opens at the scope the
+their list is kept in their session, and an organization's `nav` setting says which preset a new member starts on. A pin is a surface or a saved view of one (`mek_ux::nav::VIEWS`: the changes waiting on you, agents' changes, blocked or claimed issues), whose filter is the surface's own command's (`mek pr list --waits you`), so the list is the same from the app, the command line and an agent. A pin names a surface, not a route: it opens at the scope the
 person is at, or the nearest broader one, so Changes in a repository is that repository's and the
 list never shows a surface twice. A change's own tabs (Overview, Review, Checks, Files) always lead
 inside a change, and the open tab shows wherever it is. Arranging the list is the app's own action,

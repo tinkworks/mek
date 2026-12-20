@@ -6,5 +6,8 @@ mek_library(
     name = "mek-ux",
     # The unit tests read the app's surfaces.
     data = ["//app:surfaces"],
-    dev_deps = ["//crates/mek-cli"],
+    dev_deps = [
+        "//crates/mek-cli",
+        "//crates/mek-settings",
+    ],
 )

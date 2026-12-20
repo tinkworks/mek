@@ -102,6 +102,13 @@ pub fn group_delivery(action: &str, head_sha: &str, base_sha: &str, base_ref: &s
     .into_bytes()
 }
 
+/// [`group_delivery`] for a group whose commit the queue made at `timestamp`.
+pub fn group_delivery_at(action: &str, head_sha: &str, base_sha: &str, base_ref: &str, timestamp: &str) -> Vec<u8> {
+    let mut body: Value = serde_json::from_slice(&group_delivery(action, head_sha, base_sha, base_ref)).unwrap_or_default();
+    body["merge_group"]["head_commit"] = json!({"id": head_sha, "timestamp": timestamp});
+    body.to_string().into_bytes()
+}
+
 /// The `X-Hub-Signature-256` header GitHub sends with `body`.
 pub fn sign(body: &[u8]) -> String {
     let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, SECRET.as_bytes()), body);
@@ -149,10 +156,16 @@ struct Pull {
     labels: Vec<String>,
     /// What a compare of the pull request lists: each file, and its earlier name when it was renamed.
     changed: Vec<(String, Option<String>)>,
+    /// The branch its commits are on: `pr-<number>` unless a test names one.
+    branch: Option<String>,
 }
 
 #[derive(Default)]
 struct State {
+    /// The App's deliveries, newest first, as `GET /app/hook/deliveries` lists them.
+    deliveries: Vec<Value>,
+    /// The deliveries mek asked for again, in order.
+    redelivered: Vec<u64>,
     pulls: BTreeMap<u64, Pull>,
     /// Where each branch points now; a pull's remembered `base` can be older.
     branches: BTreeMap<String, String>,
@@ -302,10 +315,29 @@ impl FakeGithub {
         Settings::from_env(get).expect("good settings").expect("all settings")
     }
 
+    /// GitHub delivered event `event` (`guid`) to the App at `delivered_at`, and mek answered `status_code`
+    /// (0: no answer). Newest first in the list, as GitHub lists them.
+    pub fn delivered(&self, id: u64, guid: &str, event: &str, delivered_at: &str, status_code: u16) {
+        let delivery = json!({"id": id, "guid": guid, "event": event, "delivered_at": delivered_at, "status_code": status_code});
+        lock(&self.state).deliveries.insert(0, delivery);
+    }
+
+    /// The deliveries mek asked GitHub to send again, in order.
+    pub fn redelivered(&self) -> Vec<u64> {
+        lock(&self.state).redelivered.clone()
+    }
+
     /// Opens pull request `number`, or moves it: to the commit `head`, for the default branch, which is at
     /// `base` and which it left at `merge_base`.
     pub fn pull(&self, number: u64, head: &str, base: &str, merge_base: &str) {
         self.pull_into(DEFAULT_BRANCH, number, head, base, merge_base);
+    }
+
+    /// Names the branch pull request `number`'s commits are on, so that another can be stacked on it.
+    pub fn branch_of(&self, number: u64, branch: &str) {
+        if let Some(pull) = lock(&self.state).pulls.get_mut(&number) {
+            pull.branch = Some(branch.to_owned());
+        }
     }
 
     /// [`FakeGithub::pull`] for another branch.
@@ -323,6 +355,7 @@ impl FakeGithub {
             fork: false,
             labels: Vec::new(),
             changed: Vec::new(),
+            branch: None,
         };
         state.pulls.insert(number, pull);
     }
@@ -505,6 +538,11 @@ impl FakeGithub {
         lock(&self.state).tokens.len()
     }
 
+    /// How many requests the fake has answered, or refused.
+    pub fn requests(&self) -> usize {
+        lock(&self.state).credentials.len()
+    }
+
     /// Every token the fake gave out or was shown: what must not be in a log.
     pub fn credentials(&self) -> Vec<String> {
         let state = lock(&self.state);
@@ -558,6 +596,19 @@ impl FakeGithub {
             if self.is_app(&bearer) { state.token(&body) } else { refused(StatusCode::UNAUTHORIZED) }
         } else if path == format!("/repos/{REPOSITORY}/installation") && *method == Method::GET {
             if self.is_app(&bearer) { ok(&json!({"id": INSTALLATION})) } else { refused(StatusCode::UNAUTHORIZED) }
+        } else if path == "/app/hook/deliveries?per_page=100" && *method == Method::GET {
+            if self.is_app(&bearer) { ok(&Value::Array(state.deliveries.clone())) } else { refused(StatusCode::UNAUTHORIZED) }
+        } else if let Some(id) = path.strip_prefix("/app/hook/deliveries/").and_then(|rest| rest.strip_suffix("/attempts"))
+            && *method == Method::POST
+        {
+            match id.parse() {
+                Ok(id) if self.is_app(&bearer) => {
+                    state.redelivered.push(id);
+                    (StatusCode::ACCEPTED, HeaderMap::new(), b"{}".to_vec())
+                }
+                Ok(_) => refused(StatusCode::UNAUTHORIZED),
+                Err(_) => refused(StatusCode::NOT_FOUND),
+            }
         } else if path == "/app" && *method == Method::GET {
             if self.is_app(&bearer) { ok(&json!({"id": APP_ID, "slug": APP_SLUG})) } else { refused(StatusCode::UNAUTHORIZED) }
         } else if !state.tokens.contains(&bearer) {
@@ -629,6 +680,28 @@ impl State {
         }))
     }
 
+    /// `/pulls/<number>`, or the open pull requests from a branch, `owner:branch` percent-encoded, as GitHub lists them.
+    fn pulls(&self, rest: &str) -> Answered {
+        if let Some(number) = rest.strip_prefix('/') {
+            return self.pull_answer(number);
+        }
+        let Some(head) = rest.strip_prefix("?state=open&head=").and_then(|q| q.strip_suffix("&per_page=10")) else {
+            return refused(StatusCode::NOT_FOUND);
+        };
+        let owner = REPOSITORY.split('/').next().unwrap_or_default();
+        let branch = decoded(head).split_once(':').filter(|(of, _)| *of == owner).map_or_else(String::new, |(_, b)| b.to_owned());
+        let listed: Vec<Value> = self
+            .pulls
+            .iter()
+            .filter(|(n, p)| p.open && p.branch.clone().unwrap_or_else(|| format!("pr-{n}")) == branch)
+            .map(|(n, p)| {
+                let from = if p.fork { "someone/repo" } else { REPOSITORY };
+                json!({"number": n, "head": {"sha": p.head, "repo": {"full_name": from}}, "base": {"ref": p.target}})
+            })
+            .collect();
+        ok(&json!(listed))
+    }
+
     fn repository(&mut self, method: &Method, path: &str, headers: &HeaderMap, body: Value) -> Answered {
         let missing = || refused(StatusCode::NOT_FOUND);
         if *method == Method::GET && path.is_empty() {
@@ -643,8 +716,8 @@ impl State {
             self.checks.push(body);
             return (StatusCode::CREATED, HeaderMap::new(), b"{}".to_vec());
         }
-        if let Some(number) = path.strip_prefix("/pulls/") {
-            return self.pull_answer(number);
+        if let Some(rest) = path.strip_prefix("/pulls") {
+            return self.pulls(rest);
         }
         if *method == Method::GET
             && let Some(branch) = path.strip_prefix("/branches/")
@@ -673,8 +746,7 @@ impl State {
         if let Some((range, query)) = path.strip_prefix("/compare/").and_then(|p| p.split_once('?')) {
             self.reads.push(format!("compare {range}"));
             if query == "per_page=1&page=2" {
-                let pull = self.pulls.values().find(|p| range == format!("{}...{}", p.base, p.head));
-                return pull.map_or_else(missing, |p| ok(&json!({"merge_base_commit": {"sha": p.merge_base}})));
+                return self.compared_alone(range);
             }
             let page: usize = query.split('&').find_map(|part| part.strip_prefix("page=")).and_then(|n| n.parse().ok()).unwrap_or(1);
             // A compare of the target's newest commit with GitHub's merge of the pull request into it, or
@@ -887,6 +959,26 @@ impl State {
 
     /// A compare of `base...head` on main's line ([`FakeGithub::main_line`]): the commits after `base`
     /// through `head`, oldest first, 100 to a page. `None` when `base` isn't on `head`'s line.
+    /// A compare's second page of one: a pull request's merge base, or two commits of a branch's status.
+    fn compared_alone(&self, range: &str) -> Answered {
+        if let Some(p) = self.pulls.values().find(|p| range == format!("{}...{}", p.base, p.head)) {
+            return ok(&json!({"merge_base_commit": {"sha": p.merge_base}}));
+        }
+        self.on_line(range).map_or_else(|| refused(StatusCode::NOT_FOUND), |status| ok(&json!({"status": status})))
+    }
+
+    /// A compare's status for two commits of a branch: whether the second is the first or after it on its line.
+    fn on_line(&self, range: &str) -> Option<&'static str> {
+        let (older, newer) = range.split_once("...")?;
+        Some(if older == newer {
+            "identical"
+        } else if self.line(range, 1).is_some() {
+            "ahead"
+        } else {
+            "diverged"
+        })
+    }
+
     fn line(&self, range: &str, page: usize) -> Option<Value> {
         let (base, head) = range.split_once("...")?;
         let mut commits = Vec::new();

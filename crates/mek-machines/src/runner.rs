@@ -5,7 +5,9 @@
 //!
 //! - [`Runners`]: who may claim (a name and the tenant it serves, from the server's settings), what
 //!   each claimed last, and the jobs queued for each tenant. In memory, like the
-//!   [`Board`](crate::board::Board): a job whose mek restarts is asked for again.
+//!   [`Board`](crate::board::Board). A mek that restarts asks for its jobs again, with the same ids when
+//!   they are keyed ([`RunnerDispatcher::run`]): a job a runner still names as running is adopted, not
+//!   handed out again, and its log and report reach the new board.
 //! - [`RunnerProvider`]: the [`Provider`] for one tenant's runners. `start` queues the job and is
 //!   refused when none of the tenant's runners has asked for work within [`ONLINE`], so the
 //!   dispatcher answers at once instead of waiting a job's limit for a Mac that is asleep. A runner
@@ -120,6 +122,8 @@ struct Queued {
 struct Inner {
     /// Each runner's last claim, by name.
     seen: BTreeMap<String, Duration>,
+    /// The jobs each runner named as running in its last claim, by name: after a restart, what it may adopt.
+    running: BTreeMap<String, Vec<String>>,
     jobs: BTreeMap<String, Queued>,
     seq: u64,
 }
@@ -170,14 +174,24 @@ impl Runners {
             .any(|(name, _)| inner.seen.get(name).is_some_and(|at| now.saturating_sub(*at) <= ONLINE))
     }
 
-    /// Queues job `id` for `tenant`'s runners.
+    /// Queues job `id` for `tenant`'s runners, or, when one of them named it as running in its last claim
+    /// (an earlier start of mek handed it out), gives it to that runner without handing it out again.
     fn enqueue(&self, id: &str, tenant: &str, env: Vec<(String, String)>) {
         let now = self.clock.unix();
         let mut inner = lock(&self.inner);
         inner.jobs.retain(|_, j| !matches!(j.stage, Stage::Done { at } if now.saturating_sub(at) > KEEP_DONE));
         let seq = inner.seq;
         inner.seq = seq.saturating_add(1);
-        inner.jobs.insert(id.to_owned(), Queued { tenant: tenant.to_owned(), env, stage: Stage::Queued, seq });
+        let holder = inner
+            .running
+            .iter()
+            .find(|(name, ids)| self.registry.get(name.as_str()).is_some_and(|t| t == tenant) && ids.iter().any(|r| r == id))
+            .map(|(name, _)| name.clone());
+        let stage = match holder {
+            Some(runner) => Stage::Claimed { runner },
+            None => Stage::Queued,
+        };
+        inner.jobs.insert(id.to_owned(), Queued { tenant: tenant.to_owned(), env, stage, seq });
         drop(inner);
         self.wake.notify_waiters();
     }
@@ -203,11 +217,22 @@ impl Runners {
         }
     }
 
-    /// Notes runner `name`'s claim: when it was seen, and that its claimed jobs it no longer runs ended.
+    /// Notes runner `name`'s claim: when it was seen, that its claimed jobs it no longer runs ended, and that a
+    /// queued job it already runs is its own (handed out before mek restarted).
     fn settle(&self, name: &str, running: &[String]) {
         let now = self.clock.unix();
+        let tenant = self.registry.get(name);
         let mut inner = lock(&self.inner);
         inner.seen.insert(name.to_owned(), now);
+        inner.running.insert(name.to_owned(), running.iter().take(MAX_RUNNING).cloned().collect());
+        for id in running.iter().take(MAX_RUNNING) {
+            if let Some(j) = inner.jobs.get_mut(id)
+                && matches!(j.stage, Stage::Queued)
+                && Some(&j.tenant) == tenant
+            {
+                j.stage = Stage::Claimed { runner: name.to_owned() };
+            }
+        }
         let ended: Vec<String> = inner
             .jobs
             .iter()
@@ -300,8 +325,12 @@ impl RunnerDispatcher {
     }
 
     /// Runs `spec` on one of `tenant`'s runners, to its report or its limit and [`crate::dispatch::GRACE`].
-    pub async fn run(&self, tenant: &str, mut spec: crate::job::Spec) -> Result<crate::dispatch::Done, ProviderError> {
-        let id = self.ids.next_id();
+    ///
+    /// With a `key` ([`crate::dispatch::Request::key`]) the job's id is [`crate::dispatch::stable_id`] of it: a mek
+    /// that starts again in the middle of the job asks for it under the same id, the runner that still runs it
+    /// keeps it (its claim names it), and its log and report, under the same token, reach this board.
+    pub async fn run(&self, tenant: &str, mut spec: crate::job::Spec, key: Option<&str>) -> Result<crate::dispatch::Done, ProviderError> {
+        let id = key.map_or_else(|| self.ids.next_id(), |key| crate::dispatch::stable_id(tenant, key));
         let limit = Duration::from_secs(spec.time_limit_secs).saturating_add(crate::dispatch::GRACE);
         spec.id.clone_from(&id);
         let posted = self.board.post(spec);
@@ -496,6 +525,71 @@ mod tests {
         assert!(matches!(provider.stop(&MachineId("nope".to_owned())).await, Err(ProviderError::Unknown(_))));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_job_its_runner_still_runs_is_adopted_after_a_restart() {
+        // Before the restart: mek handed j1 out to the Mac and forgot it.
+        let (_, runners, provider) = world();
+        let _ = runners.claim("mac", &free(1, &[]), Duration::ZERO).await;
+        let _ = provider.start(&job("j1")).await.expect("queued");
+        assert_eq!(runners.claim("mac", &free(1, &[]), Duration::ZERO).await.job.map(|a| a.id).as_deref(), Some("j1"));
+        // A new mek: the runner claims first, naming j1, then the resumed run asks for j1 again.
+        let (_, runners, provider) = world();
+        let _ = runners.claim("mac", &free(0, &["j1"]), Duration::ZERO).await;
+        let id = provider.start(&job("j1")).await.expect("adopted");
+        assert_eq!(provider.status(&id).await.expect("status").state, State::Running, "the Mac's, not queued");
+        assert_eq!(runners.claim("mac", &free(1, &["j1"]), Duration::ZERO).await, Claimed::default(), "not handed out again");
+        // Or the run asks first and the runner's claim names it after.
+        let (_, runners, provider) = world();
+        let _ = runners.claim("mac", &free(0, &[]), Duration::ZERO).await;
+        let id = provider.start(&job("j2")).await.expect("queued");
+        assert_eq!(runners.claim("mac", &free(1, &["j2"]), Duration::ZERO).await, Claimed::default(), "its own already");
+        assert_eq!(provider.status(&id).await.expect("status").state, State::Running);
+        // Another tenant's runner naming a job adopts nothing.
+        let _ = runners.claim("other", &free(0, &["j3"]), Duration::ZERO).await;
+        let id = provider.start(&job("j3")).await.expect("queued");
+        assert_eq!(provider.status(&id).await.expect("status").state, State::Starting);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_keyed_runner_job_keeps_its_id_and_token_across_a_restart() {
+        let board = || Arc::new(crate::board::Board::new(b"jobs".to_vec()));
+        let ids = || Arc::new(mek_core::idgen::Sequence::new("job"));
+        let (_, runners, _) = world();
+        let first = Arc::new(RunnerDispatcher::new(runners.clone(), board(), ids(), "https://mek.example"));
+        let _ = runners.claim("mac", &free(0, &[]), Duration::ZERO).await;
+        let gone = {
+            let first = first.clone();
+            tokio::spawn(async move { first.run("acme", spec(), Some("c test")).await })
+        };
+        let got = runners.claim("mac", &free(1, &[]), LONG_POLL).await.job.expect("a job");
+        assert_eq!(got.id, crate::dispatch::stable_id("acme", "c test"));
+        let token = got.env.iter().find(|(k, _)| k == "MEK_JOB_TOKEN").map(|(_, v)| v.clone()).expect("token");
+        gone.abort();
+        // mek restarts with an empty board and runners; the Mac still runs the job.
+        let (_, runners, _) = world();
+        let board = board();
+        let again = Arc::new(RunnerDispatcher::new(runners.clone(), board.clone(), ids(), "https://mek.example"));
+        let _ = runners.claim("mac", &free(0, std::slice::from_ref(&got.id.as_str())), Duration::ZERO).await;
+        let running = {
+            let again = again.clone();
+            tokio::spawn(async move { again.run("acme", spec(), Some("c test")).await })
+        };
+        while board.spec(&got.id).is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert!(board.known(&got.id, &token), "the job's old token opens the new board");
+        assert!(board.append(&got.id, b"tests\n"));
+        let report = crate::job::Report {
+            ending: crate::job::Ending::Passed,
+            exit: Some(0),
+            summary: "test passed".to_owned(),
+            phases: crate::job::Phases::default(),
+        };
+        assert!(board.finish(&got.id, report.clone()));
+        let done = running.await.expect("join").expect("done");
+        assert_eq!((done.id, done.report), (got.id, Some(report)));
+    }
+
     fn spec() -> crate::job::Spec {
         crate::job::Spec {
             id: String::new(),
@@ -518,11 +612,11 @@ mod tests {
         let board = Arc::new(crate::board::Board::new(b"jobs".to_vec()));
         let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
         let dispatcher = Arc::new(RunnerDispatcher::new(runners.clone(), board.clone(), ids, "https://mek.example"));
-        assert!(matches!(dispatcher.run("acme", spec()).await, Err(ProviderError::Refused(_))), "no runner online");
+        assert!(matches!(dispatcher.run("acme", spec(), None).await, Err(ProviderError::Refused(_))), "no runner online");
         let _ = runners.claim("mac", &free(0, &[]), Duration::ZERO).await;
         let running = {
             let dispatcher = dispatcher.clone();
-            tokio::spawn(async move { dispatcher.run("acme", spec()).await })
+            tokio::spawn(async move { dispatcher.run("acme", spec(), None).await })
         };
         let got = runners.claim("mac", &free(1, &[]), LONG_POLL).await.job.expect("a job");
         let token = got.env.iter().find(|(k, _)| k == "MEK_JOB_TOKEN").map(|(_, v)| v.clone()).expect("token");

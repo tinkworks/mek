@@ -2,7 +2,7 @@
 
 use crate::error::Error;
 use crate::host::{Repository, Surroundings, mek_server};
-use crate::model::{Checks, Filter, Job, Quota, Run, Runs};
+use crate::model::{Checks, Filter, Job, Quota, Run, Runs, Stack};
 use crate::text::Text;
 use crate::token::MekToken;
 use std::future::Future;
@@ -43,6 +43,29 @@ pub trait Backend: Send + Sync {
     /// The checks on a pull request's newest commit, and what is still to come.
     fn checks<'a>(&'a self, _repo: &'a Repository, _pull: u64) -> BoxFut<'a, Result<Checks, Error>> {
         unsupported(self.host(), self.lacks(), "list a pull request's checks")
+    }
+
+    /// The stack that `pull` is in: the pull requests below it down to the branch the stack lands on, it, and those
+    /// above it as long as one alone is on the branch of the one before.
+    fn stack<'a>(&'a self, _repo: &'a Repository, _pull: u64) -> BoxFut<'a, Result<Stack, Error>> {
+        unsupported(self.host(), self.lacks(), "show a stack of pull requests")
+    }
+
+    /// As [`Backend::checks`], with the checks required to land on `into` rather than on the branch the pull
+    /// request is on now: a layer of a stack is on another's branch, which requires nothing.
+    fn checks_into<'a>(&'a self, _repo: &'a Repository, _pull: u64, _into: &'a str) -> BoxFut<'a, Result<Checks, Error>> {
+        unsupported(self.host(), self.lacks(), "list a pull request's checks")
+    }
+
+    /// Puts a pull request on the branch `into`. Its commits and their checks stay as they are.
+    fn retarget<'a>(&'a self, _repo: &'a Repository, _pull: u64, _into: &'a str) -> BoxFut<'a, Result<(), Error>> {
+        unsupported(self.host(), self.lacks(), "move a pull request onto another branch")
+    }
+
+    /// Squash-merges a pull request if its newest commit is still `head`, and returns the commit it made. Asks once.
+    /// `next`: the layer of a stack that lands right after it, named in the commit's `Mek-Lands-Next` trailer, with `skip-checks: true`.
+    fn land<'a>(&'a self, _repo: &'a Repository, _pull: u64, _head: &'a str, _next: Option<u64>) -> BoxFut<'a, Result<Text, Error>> {
+        unsupported(self.host(), self.lacks(), "merge a pull request")
     }
 
     /// Starts a finished run again: all of it, or only its failed jobs and what depends on them. Asks
