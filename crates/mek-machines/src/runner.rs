@@ -603,6 +603,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            packages: None,
             network: crate::job::Network::None,
             handoff: None,
         }

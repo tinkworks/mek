@@ -69,10 +69,14 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   SHA-256 and restores a cache kept by the hash of the files that declare it; then the job's `prepare` commands
   (`bazel fetch`) run; then the command runs with no network. Only main writes main's level of that cache
   ([machines.md](machines.md#the-fetch-phase)). First user: simee's `ondevice-android`, a Bazel build.
+- mek keeps the list of system packages (owner, 2026-12-20, [#164](https://github.com/tinkworks/mek/issues/164)): a
+  repository's settings name packages from a short list that mek pins and ships in its image, starting with `nasm`,
+  `mold` and `ffmpeg` ([settings.md](settings.md#packages)). Adding one is a mek release. A tenant can't bring its own
+  image. A repository that names none explicitly keeps all of them for now; the default becomes `none` once every
+  repository has named its own.
 
 Decided without asking the owner, who was told and hasn't objected: the $25 is everything mek spends on
-Fly for itself, its own server included. And a machine's system packages are mek's: a short list in mek's
-image ([machines.md](machines.md)), which a repository asks to grow; adding one is a mek release ([#164](https://github.com/tinkworks/mek/issues/164), 2026-12-19).
+Fly for itself, its own server included.
 
 Everything else is a **proposal**.
 
@@ -84,8 +88,9 @@ Everything else is a **proposal**.
    reads the pipeline file in them and runs it. Each call of one of mek's functions is a job.
 3. A job with the same inputs as one that passed before gets that answer. If it needs a machine, only an
    answer from [the same pull request or from main](#who-may-write-the-cache) counts. Its inputs are the
-   files it can read, its arguments, mek's version, which fixes the version of every tool, and for a job
-   that uses Rust the version of that ([a new one](#a-new-rust-version)).
+   files it can read, its arguments, mek's version, which fixes the version of every tool, the system packages
+   its repository names with their versions ([settings.md](settings.md#packages)), and for a job that uses Rust the
+   version of that ([a new one](#a-new-rust-version)).
 4. Some jobs need only paths and a few files from GitHub's API, and mek answers them itself. For the
    others it starts one machine for the whole run.
 5. Each job gets a check on the commit. The required one, `mek`, is mek's own verdict.

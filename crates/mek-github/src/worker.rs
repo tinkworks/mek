@@ -67,6 +67,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         fetch_cache: None,
         grotz: None,
         trust: None,
+        packages: None,
         resumed: std::sync::Mutex::default(),
     };
     (receiver, worker)
@@ -126,6 +127,8 @@ pub struct Worker<S> {
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
     trust: Option<Arc<dyn crate::trust::Trust>>,
+    /// Where the `packages` setting is read; `None`: jobs see every package of mek's list.
+    packages: Option<Arc<crate::packages::SettingsPackages>>,
     /// The runs [`Worker::resume`] took over, by repository and pull request: ended when the pull request turns
     /// out closed, so the next start doesn't resume them again (each resume costs GitHub calls).
     resumed: std::sync::Mutex<std::collections::HashMap<(String, u64), Vec<mek_runs::Held>>>,
@@ -246,13 +249,24 @@ impl<S: Sleeper> Worker<S> {
         self
     }
 
+    /// Reads the `packages` setting from `packages`: which of mek's list a repository's jobs, and its box, see (#164).
+    #[must_use]
+    pub fn with_packages(mut self, packages: crate::packages::SettingsPackages) -> Self {
+        self.packages = Some(Arc::new(packages));
+        self
+    }
+
     /// Works until `stop` resolves and the queue is empty. Dropped earlier, it loses what is waiting.
     /// The box runs this mek starts for `repositories` (`MEK_BOXES`, #277), on its machines: `None` when it has
     /// none. Made before [`Worker::run`] takes the worker.
     #[must_use]
     pub fn boxes(&self, repositories: std::collections::BTreeMap<String, u32>) -> Option<crate::boxes::Boxes> {
         let machines = self.machines.clone()?;
-        Some(crate::boxes::Boxes::new(self.github.clone(), machines, repositories).with_grotz(self.grotz.clone()))
+        Some(
+            crate::boxes::Boxes::new(self.github.clone(), machines, repositories)
+                .with_grotz(self.grotz.clone())
+                .with_packages(self.packages.clone()),
+        )
     }
 
     pub async fn run(self, stop: impl Future<Output = ()>) {
@@ -912,8 +926,17 @@ impl<S: Sleeper> Worker<S> {
             }
             _ => false,
         };
+        // A store that doesn't answer isn't "never set": the run waits for the retry rather than see packages its repository doesn't name.
+        let packages = match &self.packages {
+            Some(packages) => packages
+                .named(&job.repository.to_string())
+                .await
+                .map_err(|e| Error::Runs(mek_runs::Error::Store(format!("the `packages` setting: {e}"))))?,
+            None => None,
+        };
         let context = pipeline::Context {
             trust_local,
+            packages,
             own: subject.own,
             below: subject.below.clone(),
             workflows: Some(&workflows),
@@ -2206,6 +2229,48 @@ mod tests {
             assert_eq!(mek_core::clock::lock(&machines.specs).len(), if trust { 1 } else { 2 }, "trust {trust}");
             let summary = app.summary("mek / format");
             assert_eq!(summary.contains("reported from a local run"), trust, "trust {trust}: {summary}");
+        }
+    }
+
+    /// A repository's jobs see the packages its `packages` setting names, and an answer is reused only for the same
+    /// ones. A change can't name one for itself: the stored setting is all that is read.
+    #[tokio::test]
+    async fn a_job_gets_the_packages_the_setting_names_and_another_set_is_another_answer() {
+        use mek_machines::job::Ending;
+        use mek_settings::store::{Actor, MemStore as Settings, Scope as At, Store as _, Write};
+        let mut app = pipeline_app("await format();", &lockfile("three"));
+        let settings = Arc::new(Settings::new());
+        app.worker.packages = Some(Arc::new(crate::packages::SettingsPackages::new(settings.clone())));
+        let machines = Arc::new(Machined { ending: Some(Ending::Passed), specs: std::sync::Mutex::default() });
+        app.worker.machines = Some(machines.clone());
+        let seen = || {
+            mek_core::clock::lock(&machines.specs)
+                .iter()
+                .map(|(_, spec)| spec.packages.as_ref().map_or("not set".to_owned(), |p| p.join(",")))
+                .collect::<Vec<_>>()
+        };
+        // Each round is a new head and merge of the same files, so the same inputs but for the packages.
+        for (round, value, ran) in [
+            (0x40, None, vec!["not set"]),
+            (0x41, None, vec!["not set"]),
+            // Never set and every package named: the same programs, so the same answer.
+            (0x42, Some("ffmpeg,mold,nasm"), vec!["not set"]),
+            (0x43, Some("nasm"), vec!["not set", "nasm"]),
+            (0x44, Some("none"), vec!["not set", "nasm", ""]),
+            (0x45, Some("nasm"), vec!["not set", "nasm", ""]),
+        ] {
+            if let Some(value) = value {
+                let at = At::parse(crate::fake::REPOSITORY).expect("a repository");
+                let write = Write::set(at, mek_settings::Key::Packages, value, Actor::new("owner").expect("an actor"), 1);
+                settings.write(&write.expect("a write")).await.expect("stored");
+            }
+            app.github.pull(5, &sha(round), &sha(3), &sha(1));
+            app.github.file_at(&sha(round + 0x10), crate::pipeline::FILE, "await format();");
+            app.github.lock_at(&sha(round + 0x10), &lockfile("three"));
+            app.github.merge(5, &sha(round + 0x10));
+            app.deliver("synchronize");
+            app.work().await;
+            assert_eq!(seen(), ran, "round {round:#x}, {value:?}");
         }
     }
 

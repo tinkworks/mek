@@ -334,6 +334,9 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
             return ApiError::new(StatusCode::NOT_FOUND, "no_box", format!("{repository} has no box on this mek")).into_response();
         }
         Err(Refused::Invalid(why)) => return malformed(why),
+        Err(e @ Refused::Settings(_)) => {
+            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("{e}; try again")).into_response();
+        }
         Err(e @ Refused::Github(..)) => {
             tracing::warn!(error = %e, "a box run got no token from GitHub");
             return ApiError::new(StatusCode::BAD_GATEWAY, "github", e.to_string()).into_response();

@@ -173,15 +173,44 @@ outside its setting's scope. It never fails the read.
 | `boxes` | `Mek-Boxes` | `off`, `maintain`, `write` | `off` | server, tenant, repository | Who may run a command on the repository's box with their own sign-in, by their GitHub role at the run ([boxes.md](boxes.md#who-may)). A CR never sets it. |
 | `grotz` | `Mek-Grotz` | free text: an app named `grotz-*` | none | server, tenant | The tenant's grotz, the Bazel remote cache of its jobs: the name of its Fly app, in mek's own organization ([machines.md](machines.md#the-remote-cache)). Never a repository's or a CR's: they don't choose which app a key goes to. A name is lowercase letters, digits and hyphens after `grotz-`, 30 bytes at most, and one tenant's alone, also once unset (a second tenant's write answers 409; the first tenant to write a name gets it). Its key isn't a setting: it is derived from the name and `MEK_GROTZ_ROOT` ([hosting.md](hosting.md)). Anyone who may read the tenant's settings sees the name, not a key. |
 | `nav` | `Mek-Nav` | `solo`, `team`, `admin`, `all` | `solo` | server, tenant | The app's tab list a new member starts on: a preset of `mek_ux::nav`. Each person can change their own from there; theirs is kept in their session (docs/sessions.md). |
+| `packages` | `Mek-Packages` | `none`, or names from mek's list separated by commas | `all` (not set) | server, tenant, repository | Which of mek's system packages the repository's jobs, and its box, see ([below](#packages)). Never a CR's, a fork's least of all. |
 | `trust` | `Mek-Trust` | `remote`, `local` | `remote` | server, tenant, repository, CR | Whether a result from the owner's own machine counts. |
 
-Choices are listed most restrictive first; the first is the server's default and what a read falls back to. A free text setting (`grotz`) has no choices, is checked by its own rule when written and when read, and its default is not set.
+Choices are listed most restrictive first; the first is the server's default and what a read falls back to. A free text setting (`grotz`, `packages`) has no choices and is checked by its own rule when written and when read; `grotz`'s default is not set, and `packages`' is `all`, the one default that isn't the most restrictive ([why](#packages)).
 
 The box routes read `boxes` at each run. The app reads `nav` for a person who hasn't chosen their own tab list. The worker reads `trust` for each pull request from the repository itself, without the CR's
 trailer yet: with `local`, a neutral machine function takes an answer from the owner's machine (design.md,
 "Answers from the owner's machine"). The agent engine and how
 a CR lands ([design.md](design.md)) are settings to add the same way: a `Key` variant, its name, trailer,
 choices and scope. No key may be named `log`: the routes use that word.
+
+### Packages
+
+mek keeps the list (owner, 2026-12-20, [#164](https://github.com/tinkworks/mek/issues/164)): `ffmpeg`, `mold` and
+`nasm`, at the versions in [listed-packages.txt](../ci/machine/listed-packages.txt). Adding one is a mek release, and a
+tenant can't bring its own image.
+
+```
+mek settings set packages ffmpeg,mold,nasm -R acme/widgets
+```
+
+- A repository that never set it, nor its owner, sees every package of the list, as before the setting existed; a read
+  shows `all` from `server`, and each job's log says so in one line with the command that names them. This is for now:
+  the default becomes `none` once every repository has named its own. `all` can't be written, and deleting the value goes
+  back to the owner's value or this default.
+- A package added to the list later changes nothing for a repository that named its own.
+- A write replaces the whole value, so name every package the repository needs. A name that isn't on the list is
+  refused (422) with the list in the message. The value is stored sorted, each name once. A repository's value wins over
+  its tenant's: `none` there means none.
+- Nothing is installed for a job: the machine's image has every package of the list, and `mek job` lets the job see the
+  named ones ([machines.md](machines.md#the-image)). A job that runs a program of another one fails with exit code
+  127, and its log names the package and this setting.
+- It is read once at the start of each run, from the stored values only. A change to it counts from the next run: mek
+  doesn't run the same merge again, so push to a pull request that failed for want of a package.
+- The named packages with their versions are among the inputs of a machine job's answer, so an answer is reused only
+  with the same set. Not set and a list of every package let a job see the same programs, so they share answers: naming
+  all three costs no new run.
+- On the owner's own runner (`on: "mac"`) the setting installs and hides nothing: a job sees what that host has.
 
 ## Not here yet
 
