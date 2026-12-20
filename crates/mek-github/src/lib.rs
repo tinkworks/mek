@@ -53,6 +53,7 @@ pub use machines::{Machines, Running, booking_id};
 pub use pipeline::{PLACES, VERDICT, check_name, external_id, job_verdict, run_verdict};
 pub use provenance::{Logged, ProvenanceLog};
 pub use red_main::{Cause, RedMain, Reported};
+pub use rerun::with_round;
 pub use settings::{Repository, Settings, SettingsError};
 pub use webhook::{Answer, MAX_DELIVERY, Receiver, Signature};
 pub use worker::{Worker, start};

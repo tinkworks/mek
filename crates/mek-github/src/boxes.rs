@@ -211,6 +211,7 @@ fn spec(request: &Request, token: String) -> Spec {
         packages: None,
         network: Network::of(request.tier),
         handoff: None,
+        round: 0,
     }
 }
 

@@ -23,11 +23,17 @@ pub(crate) struct What {
     pub(crate) all: bool,
     /// The jobs whose calls have these `report` names, also if they passed.
     pub(crate) names: BTreeSet<String>,
+    /// mek restarted, and nobody knows what was asked: any job may have been, so none keeps an earlier round's answer.
+    pub(crate) lost: bool,
 }
 
 impl What {
     pub(crate) fn all() -> What {
-        What { all: true, names: BTreeSet::new() }
+        What { all: true, ..What::default() }
+    }
+
+    pub(crate) fn lost() -> What {
+        What { lost: true, ..What::all() }
     }
 
     /// What the check `name` stands for; `None` if mek posts no check of that name.
@@ -36,12 +42,12 @@ impl What {
             return Some(What::all());
         }
         let report = report_name(name.strip_prefix(VERDICT)?.strip_prefix(" / ")?)?;
-        Some(What { all: false, names: BTreeSet::from([report.to_owned()]) })
+        Some(What { names: BTreeSet::from([report.to_owned()]), ..What::default() })
     }
 
     fn and(mut self, other: What) -> What {
         self.names.extend(other.names);
-        What { all: self.all || other.all, names: self.names }
+        What { all: self.all || other.all, names: self.names, lost: self.lost || other.lost }
     }
 }
 
@@ -223,7 +229,7 @@ impl Reruns {
         let mut pulls = lock(&self.0);
         let pull = pulls.entry((repository.to_owned(), number)).or_default();
         let doing = pull.doing.take().filter(|doing| doing.head == *head);
-        let doing = doing.unwrap_or_else(|| Asked { head: head.clone(), what: What::all(), round: Some(round) });
+        let doing = doing.unwrap_or_else(|| Asked { head: head.clone(), what: What::lost(), round: Some(round) });
         pull.doing = Some(Asked { what: doing.what.and(also), ..doing });
     }
 
@@ -304,7 +310,7 @@ impl Drop for Looking<'_> {
 }
 
 /// `id` with the round it is of: the first has none, so its checks look as they did before there were others.
-pub(crate) fn with_round(id: &str, round: i32) -> String {
+pub fn with_round(id: &str, round: i32) -> String {
     if round > 1 { format!("{id} round {round}") } else { id.to_owned() }
 }
 
@@ -358,6 +364,8 @@ pub(crate) fn will_answer(open: &Listed, doing: &What, what: &What, id: Option<&
 pub(crate) struct Again {
     pub(crate) what: What,
     pub(crate) before: Vec<Job>,
+    /// The jobs that this round had, without an answer, before this look: nothing but their own work answers them.
+    pub(crate) begun: Vec<Job>,
 }
 
 impl Again {
@@ -366,12 +374,17 @@ impl Again {
         report.is_some_and(|report| self.what.names.contains(report))
     }
 
+    /// Whether this round began the job of this call before this look, and it has no answer.
+    pub(crate) fn has_begun(&self, function: &str, arguments: &serde_json::Value) -> bool {
+        self.begun.iter().any(|job| job.function == function && job.arguments == *arguments)
+    }
+
     /// The answer of the round before that `job`, which has none, keeps instead of doing its work. `own`: whether the
     /// change may have a machine now.
     ///
     /// A passed answer that has inputs isn't kept here. The store reuses it, by today's rules, or the job runs.
     pub(crate) fn kept(&self, job: &Job, report: Option<&str>, own: bool) -> Option<Answer> {
-        if self.names(report) {
+        if self.what.lost || self.names(report) || self.has_begun(&job.function, &job.arguments) {
             return None;
         }
         let before = self.before.iter().find(|b| b.function == job.function && b.arguments == job.arguments)?;
@@ -405,7 +418,7 @@ mod tests {
     }
 
     fn only(names: &[&str]) -> What {
-        What { all: false, names: names.iter().map(|n| (*n).to_owned()).collect() }
+        What { names: names.iter().map(|n| (*n).to_owned()).collect(), ..What::default() }
     }
 
     #[test]
@@ -481,7 +494,7 @@ mod tests {
         reruns.resumes("o/r", 6, &at(2), 2, What::default());
         reruns.ask("o/r", 6, at(2), only(&["a"]));
         let look = reruns.look("o/r", 6);
-        assert_eq!(reruns.asked("o/r", 6, &at(2)), Some(Asked { head: at(2), what: What::all(), round: Some(2) }));
+        assert_eq!(reruns.asked("o/r", 6, &at(2)), Some(Asked { head: at(2), what: What::lost(), round: Some(2) }));
         assert!(look.done());
     }
 
@@ -504,7 +517,7 @@ mod tests {
     fn only_what_the_rules_say_is_kept() {
         let kept = |what: &What, before: Job, report: Option<&str>, own: bool| {
             let new = Job { answer: None, ..before.clone() };
-            Again { what: what.clone(), before: vec![before] }.kept(&new, report, own).map(|a| a.outcome)
+            Again { what: what.clone(), before: vec![before], begun: Vec::new() }.kept(&new, report, own).map(|a| a.outcome)
         };
         let (passed, failed, none) = (Outcome::Passed, Outcome::Failed, Outcome::NoAnswer);
         let (all, one) = (What::all(), only(&["a"]));
@@ -525,11 +538,21 @@ mod tests {
         assert_eq!(kept(&one, job(Some(passed), false, true), Some("a"), true), None, "asked for by name");
     }
 
+    /// A round takes nothing of the one before for a job it has begun, nor when nobody knows what was asked.
+    #[test]
+    fn a_job_that_may_have_been_asked_for_keeps_nothing() {
+        let (before, new) = (job(Some(Outcome::Passed), false, true), job(None, false, true));
+        let kept = |what: What, begun: Vec<Job>| Again { what, before: vec![before.clone()], begun }.kept(&new, None, true).is_some();
+        assert!(kept(What::all(), Vec::new()) && kept(What::all(), vec![Job { arguments: json!(["x"]), ..new.clone() }]));
+        assert!(!kept(What::all(), vec![new.clone()]) && !kept(only(&["a"]), vec![new.clone()]), "begun");
+        assert!(!kept(What::lost(), Vec::new()) && !kept(only(&["a"]).and(What::lost()), Vec::new()), "lost");
+    }
+
     #[test]
     fn a_kept_answer_says_so_once() {
         let mut before = job(Some(Outcome::Failed), false, false);
         for _ in 0..2 {
-            let again = Again { what: only(&["a"]), before: vec![before.clone()] };
+            let again = Again { what: only(&["a"]), before: vec![before.clone()], begun: Vec::new() };
             before.answer = again.kept(&job(None, false, false), None, true);
             let summary = before.answer.as_ref().map_or_default(|a| a.summary.clone());
             assert_eq!((summary.matches("Kept from").count(), summary.ends_with("it said")), (1, true), "{summary}");

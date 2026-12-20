@@ -425,7 +425,8 @@ async fn a_restart_goes_on_with_the_round() {
     later.worker = later.worker.with_runs(store.clone());
     later.worker.machines = Some(machines.clone());
     tokio::time::timeout(Duration::from_secs(60), later.worker.run(std::future::ready(()))).await.expect("it ended");
-    assert_eq!(lock(&machines.specs).iter().map(|(_, s)| s.function.clone()).collect::<Vec<_>>(), ["test"]);
+    let specs: Vec<_> = lock(&machines.specs).iter().map(|(_, s)| (s.function.clone(), s.round)).collect();
+    assert_eq!(specs, [("test".to_owned(), 2)], "under the key of its round, so the machine that is still working is found");
     let runs = store.recent(None).await.expect("runs");
     let rounds: Vec<_> = runs.iter().map(|l| (l.run.about.round, l.run.outcome)).collect();
     assert_eq!(rounds, [(2, Some(Outcome::Passed)), (1, Some(Outcome::Failed))]);
@@ -460,7 +461,9 @@ async fn ran_in(store: &Arc<dyn Store>, plan: &[(&'static str, &[Ending])]) -> (
     (app, machines)
 }
 
-const PASSED_THEN_FAILED: &[(&str, &[Ending])] = &[("test", &[Ending::Passed, Ending::Failed])];
+/// It fails each time after the first, so a green later round was never asked of a machine.
+const PASSED_THEN_FAILED: &[(&str, &[Ending])] =
+    &[("test", &[Ending::Passed, Ending::Failed, Ending::Failed, Ending::Failed, Ending::Failed])];
 const FAILED_THEN_PASSED: &[(&str, &[Ending])] = &[("test", &[Ending::Failed, Ending::Passed])];
 
 /// GitHub refuses each check of a round in turn: once, as long as mek tries (so it can only say that it gave up), or
@@ -516,26 +519,35 @@ async fn giving_up_on_a_round_covers_the_verdict_before() {
     assert!(app.verdict().starts_with("completed failure ") && app.verdict().ends_with(" round 2"), "{}", app.verdict());
 }
 
-/// mek stops after any of its requests to GitHub: the next start ends what was open, and the next event shows it.
+/// mek stops after any of its requests to GitHub, before or after the machine of `test` reports: the next start ends
+/// what was open, and the next event shows it. With a passed job pressed by name that fails from then on, no later
+/// round is ever green.
 #[tokio::test(start_paused = true)]
 async fn a_restart_after_any_step_of_a_round_ends_it() {
-    for plan in [PASSED_THEN_FAILED, FAILED_THEN_PASSED] {
-        let mut rounds = std::collections::BTreeSet::new();
+    for (plan, reports) in
+        [(PASSED_THEN_FAILED, true), (PASSED_THEN_FAILED, false), (FAILED_THEN_PASSED, true), (FAILED_THEN_PASSED, false)]
+    {
+        let mut states = std::collections::BTreeSet::new();
         for after in 0.. {
+            let when = format!("{plan:?}, the machine reports: {reports}, stopped after {after} requests");
             let store: Arc<dyn Store> = Arc::new(MemStore::default());
             let (app, machines) = ran_in(&store, plan).await;
+            if !reports {
+                machines.permits.forget_permits(usize::MAX);
+            }
             let before = app.github.requests();
             app.github.refuse(false, after, usize::MAX);
-            app.press("mek / tests").await;
+            // Dropped in the middle of its wait, as a stop drops it.
+            let ended = tokio::time::timeout(Duration::from_secs(600), app.press("mek / tests")).await.is_ok();
             let whole = app.github.requests().saturating_sub(before) <= after;
             app.github.unbreak();
+            machines.permits.add_permits(MANY);
+            let runs = store.recent(None).await.expect("runs");
+            let open = runs[0].run.outcome.is_none();
             let mut later = app.another();
             later.worker = later.worker.with_runs(store.clone());
             later.worker.machines = Some(machines.clone());
-            let runs = store.recent(None).await.expect("runs");
-            let open = runs[0].run.outcome.is_none();
             tokio::time::timeout(Duration::from_secs(600), later.worker.run(std::future::ready(()))).await.expect("it ended");
-            let when = format!("{plan:?}, stopped after {after} requests");
             if open {
                 settled(&store, &app.github, &when).await;
             }
@@ -545,14 +557,71 @@ async fn a_restart_after_any_step_of_a_round_ends_it() {
             last.deliver("edited");
             last.work().await;
             settled(&store, &app.github, &when).await;
-            rounds.insert((open, store.recent(None).await.expect("runs")[0].run.about.round));
+            let round = store.recent(None).await.expect("runs")[0].run.about.round;
+            if plan == PASSED_THEN_FAILED {
+                for name in [VERDICT, "mek / tests"] {
+                    let shown = posted_in(&app.github, name);
+                    assert!(!shown.iter().any(|c| c.starts_with("completed success ") && c.ends_with(" round 2")), "{when}: {shown:?}");
+                    let newest = shown.last().expect("a check");
+                    assert_eq!(newest.starts_with("completed failure "), round == 2, "{when}: {shown:?}");
+                }
+            }
+            states.insert((open, round, ended));
             if whole {
                 break;
             }
             assert!(after < 200, "it never came to its end");
         }
-        assert!(rounds.contains(&(false, 1)) && rounds.contains(&(true, 2)) && rounds.contains(&(false, 2)), "every state: {rounds:?}");
+        assert!(states.contains(&(false, 1, true)) && states.contains(&(true, 2, true)), "{states:?}");
+        assert!(states.contains(&if reports { (false, 2, true) } else { (true, 2, false) }), "{states:?}");
     }
+}
+
+/// A passed job pressed by name is working on its machine when mek stops: its result is the round's, not its old pass.
+#[tokio::test(start_paused = true)]
+async fn a_restart_waits_for_the_pressed_job_that_had_passed() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::default());
+    let (app, first) = ran_in(&store, PASSED_THEN_FAILED).await;
+    let mut later = app.another();
+    first.permits.forget_permits(usize::MAX);
+    press(&app.receiver, &app.github, "mek / tests");
+    let stop = async { first.started(1).await };
+    tokio::time::timeout(Duration::from_secs(60), app.worker.run(stop)).await.expect("the worker stopped");
+    assert_eq!(first.ran(), ["test"]);
+
+    let machines = Planned::new(&[("test", &[Ending::Failed])], MANY);
+    later.worker = later.worker.with_runs(store.clone());
+    later.worker.machines = Some(machines.clone());
+    tokio::time::timeout(Duration::from_secs(60), later.worker.run(std::future::ready(()))).await.expect("it ended");
+    assert_eq!(machines.ran(), ["test"]);
+    settled(&store, &app.github, "restarted").await;
+    let verdict = posted_in(&app.github, VERDICT).pop().expect("a verdict");
+    assert!(verdict.starts_with("completed failure ") && verdict.ends_with(" round 2"), "{verdict}");
+}
+
+/// The round has `lockRules` without an answer when mek stops, and an earlier run passed with equal inputs: it does its
+/// work all the same.
+#[tokio::test(start_paused = true)]
+async fn a_begun_job_is_not_answered_by_equal_inputs() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::default());
+    let (app, machines) = ran_in(&store, &[]).await;
+    let first = store.recent(None).await.expect("runs").remove(0);
+    let locks = first.jobs.iter().map(|(job, _)| job).find(|job| job.function == "lockRules").expect("the job");
+    assert!(locks.inputs.is_some() && locks.answer.as_ref().is_some_and(|a| a.outcome == Outcome::Passed), "{locks:?}");
+    let about = mek_runs::NewRun { round: 2, ..first.run.about.clone() };
+    let boot = store.boot().await.expect("a start");
+    let mek_runs::Opened::New(held) = store.open(boot, &about).await.expect("opened") else { panic!("a new round") };
+    let call = mek_runs::Call::new("lockRules", locks.arguments.clone(), false, None).expect("a call");
+    assert!(store.call(held, &call).await.expect("the job").answer.is_none());
+
+    let mut later = app.another();
+    later.worker = later.worker.with_runs(store.clone());
+    later.worker.machines = Some(machines.clone());
+    tokio::time::timeout(Duration::from_secs(60), later.worker.run(std::future::ready(()))).await.expect("it ended");
+    settled(&store, &app.github, "resumed").await;
+    let round = store.recent(None).await.expect("runs").remove(0);
+    let locks = round.jobs.iter().map(|(job, _)| job).find(|job| job.function == "lockRules").expect("the job");
+    assert!(locks.answer.is_some() && locks.answer_from.is_none(), "{locks:?}");
 }
 
 /// The same, between the store's new round and the first check that says so.
@@ -568,7 +637,7 @@ async fn a_round_that_no_check_shows_is_resumed() {
     later.worker = later.worker.with_runs(store.clone());
     later.worker.machines = Some(machines.clone());
     tokio::time::timeout(Duration::from_secs(60), later.worker.run(std::future::ready(()))).await.expect("it ended");
-    assert_eq!(machines.ran(), ["test"]);
+    assert_eq!(machines.ran(), ["docs", "test"], "nobody knows what was asked, so a passed job runs too");
     settled(&store, &app.github, "resumed").await;
 }
 

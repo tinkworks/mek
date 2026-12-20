@@ -170,10 +170,12 @@ impl<S: Sleeper> Worker<S> {
         if asked.is_some() {
             self.reruns.answers(repository, number, round);
         }
-        // Resumed after a restart, nobody knows any more what was asked: all that didn't pass.
-        let what = asked.map_or_else(What::all, |asked| asked.what);
+        // Resumed after a restart, nobody knows any more what was asked.
+        let what = asked.map_or_else(What::lost, |asked| asked.what);
+        let now = runs.iter().find(|l| l.run.about.round == round).map_or_default(|l| l.jobs.clone());
+        let begun = now.into_iter().map(|(job, _)| job).filter(|job| job.answer.is_none()).collect();
         let before = runs.into_iter().filter(|l| l.run.about.round < round).max_by_key(|l| l.run.about.round);
-        Ok((round, before.map(|l| Again { what, before: l.jobs.into_iter().map(|(job, _)| job).collect() })))
+        Ok((round, before.map(|l| Again { what, before: l.jobs.into_iter().map(|(job, _)| job).collect(), begun })))
     }
 
     /// Covers the verdict that the commit shows by one that says the run goes on again, before any job of the round

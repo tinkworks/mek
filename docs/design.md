@@ -236,8 +236,9 @@ never answered by the other one's green jobs. "All checks" names none: it is a p
 | `mek`, or all checks | every job that didn't pass, and the verdict | every job that passed |
 
 - A passed answer is reused as on any run: by its inputs, if it wasn't taken back. If the inputs changed since (mek has
-  newer tools), the job runs. A passed job whose inputs can't be named (a `bazel()` that reads downloads) keeps its
-  answer from the round before, as the files are the same; if it is the check that was pressed, it runs.
+  newer tools), the job runs. A passed job whose inputs can't be named (`test()`, a `bazel()` that reads downloads)
+  keeps its answer from the round before, as the files are the same, also if a setting such as `packages` changed since;
+  if it is the check that was pressed, it runs.
 - A failure is never reused, so a job asked for again that failed does its work again. A red job that wasn't asked for
   keeps its red answer, and `mek` says so under its name, so one re-run job can't make `mek` green alone.
 - The program runs again from its first line, with the pull request's labels as they are now. A call it didn't make
@@ -262,6 +263,23 @@ ends a look while the store has a later round of the same files.
   merge. The next event for the pull request posts the verdict and runs nothing.
 - If the store has no round of these files (runs in memory, after a restart), the check on GitHub stands.
 
+**Which answers a round may take.** A job takes an earlier answer only at its first call in the round, or it does its
+work in this round. Once the round has the job without an answer, no other round or run answers it: after a restart it
+is waited for, or run again.
+
+| Where an answer comes from | May the round take it? |
+| --- | --- |
+| The round before (`keep`) | At the first call, if mek still knows what was asked and it wasn't this job |
+| Equal inputs: an earlier round, main, the pull request below, a local answer | At the first call, as on any run |
+| This round's own stored answer, after a restart | Yes |
+| This round's machine or Actions run, still going after a restart | Yes: it is waited for |
+| A machine of an earlier round that reports late | No: a machine's key names its round |
+
+- What was asked is lost when mek restarts. The round then takes nothing from the one before: a job it has no answer for
+  yet is answered by equal inputs at its first call, or runs, also if it had passed. It costs machines that the press
+  didn't ask for, and the other way would call a job green that was asked for again and never ran.
+- A stop while an answer is being taken over leaves the job without one, so it runs: once too often, never once too few.
+
 **Trust.** The signature is checked before the body is parsed, as for every event. GitHub shows the button only to
 people who can write to the repository, but mek has only the event's word for that, so a re-run gives nothing that
 a push by the same author wouldn't: it goes the way of any look at the pull request. Whether it is a fork's, the
@@ -281,9 +299,11 @@ copied from the round before. A fork still gets no machine.
   a passed job too if it was pressed by name.
 - *With a new push:* the push wins. The commit isn't the newest any more, so what was asked is dropped, and the push's
   own run judges the new one.
-- *mek restarts:* a round that was opened is resumed like any run, also if "Running again" was never posted. Which one
-  job was asked for is lost with the memory, so every job that didn't pass runs. What was asked and has no round yet is
-  lost: press again.
+- *mek restarts:* a round that was opened is resumed like any run, also if "Running again" was never posted. What was
+  asked is lost with the memory, so each job that the round has no answer for yet runs, or is answered by equal inputs.
+  What was asked and has no round yet is lost, and the checks stay as they were: press again.
+- *The repository is renamed:* mek finds a commit's runs by the repository's name, so a press then finds no later round
+  and posts the first round's verdict. Push a commit instead.
 
 **What the App needs.** Nothing new. [GitHub's documentation](https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run)
 says (read 2026-12-20) that an App with write access to Checks, which mek's has, is subscribed to both events

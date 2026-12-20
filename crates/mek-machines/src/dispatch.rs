@@ -301,6 +301,7 @@ mod tests {
             packages: None,
             network: crate::job::Network::None,
             handoff: None,
+            round: 0,
         };
         Request { tenant: "tinkworks".to_owned(), job: "run1-test".to_owned(), size: Size::PERFORMANCE_2X, spec, pool: None, key: None }
     }

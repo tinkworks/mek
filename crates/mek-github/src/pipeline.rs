@@ -1206,6 +1206,7 @@ impl Context<'_> {
             packages: self.packages.as_ref().map(|named| named.iter().map(|p| p.name.to_owned()).collect()),
             network: mek_machines::job::Network::None,
             handoff: None,
+            round: self.round,
         }
     }
 
@@ -1345,7 +1346,7 @@ impl Context<'_> {
             other => other,
         };
         let call = match checked {
-            Ok(args) => match self.inputs(function, &args).await {
+            Ok(args) => match self.inputs_of(function, &args).await {
                 Ok(inputs) => Call::new(function, args, commands::is_machine(function), inputs)
                     .map(|call| if self.trust_local && commands::is_neutral(function) { call.trusting_local() } else { call })
                     .map(|call| match &self.below {
@@ -1495,6 +1496,16 @@ impl Context<'_> {
                 Err(MEK_FAILED.to_owned())
             }
         }
+    }
+
+    /// [`Self::inputs`], but none for a job that a later round began without a machine before this look: with them the
+    /// store could answer it from another run, and it does its work in this one. A machine's job keeps its own: the
+    /// store looks for an earlier answer only at its first call.
+    async fn inputs_of(&self, function: &str, arguments: &Value) -> Result<Option<Inputs>, Error> {
+        if !commands::is_machine(function) && self.again.as_ref().is_some_and(|again| again.has_begun(function, arguments)) {
+            return Ok(None);
+        }
+        self.inputs(function, arguments).await
     }
 
     /// The inputs a call's answer depends on, named before the job is made so the store can reuse an

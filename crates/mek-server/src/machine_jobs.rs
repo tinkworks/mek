@@ -141,6 +141,7 @@ mod tests {
             packages: None,
             network: mek_machines::job::Network::None,
             handoff: None,
+            round: 0,
         }
     }
 
