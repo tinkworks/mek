@@ -3056,7 +3056,8 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let lines: Vec<&str> = log.lines().collect();
     let lines: Vec<&str> = lines.into_iter().filter(|l| l.contains(" trust ")).collect();
     assert_eq!(lines.len(), 2, "{log}");
-    assert!(lines.iter().all(|l| l.contains("  user:alice  acme  trust ")), "{log}");
+    // Without a terminal `mek` asks as an agent, so the log says the agent, for the person whose token it is.
+    assert!(lines.iter().all(|l| l.contains("  agent:mek for user:alice  acme  trust ")), "{log}");
     assert!(lines[0].ends_with("local -> unset") && lines[1].ends_with("unset -> local"), "{log}");
     assert_eq!(log.lines().filter(|l| l.contains("  acme  nav ")).count(), 2, "{log}");
     srv.shutdown().await;

@@ -59,6 +59,10 @@ repository's has its own only. A read returns at most 100 (`MAX_LOG`), newest fi
 
 The actor is the principal of the token the write came with, never something the request says:
 `user:alice`, or `agent:waaagh for user:alice` for an agent acting under a person's grant.
+One thing the request may say, and only to lower what the token may do: `mek` sends `x-mek-acting-as:
+agent` when an agent, or a program without a terminal, asks with its person's token. The write is then
+`agent:mek for user:alice`, and may change settings only if the person may (`maintain` or `admin`); it
+never raises anything.
 
 ## Who may change them
 
