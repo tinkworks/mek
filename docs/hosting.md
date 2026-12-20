@@ -17,7 +17,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | Address | What | Who |
 | --- | --- | --- |
 | `https://mek.fly.dev/` | a static page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
-| `/admin/`, `/app/`, `/runs/` | who is signed in; the app; mek's newest runs with their jobs and times | only an admin signed in through Cloudflare Access; `/admin/` and `/runs/` are a 404 without it ([access.md](access.md)) |
+| `/admin/`, `/app/`, `/runs/` | who is signed in; the app; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/` and `/runs/` are a 404 without it ([access.md](access.md)) |
 | `https://mek.fly.dev/healthz` | `{"status":"ok"}` | anyone |
 | `https://mek.fly.dev/github/webhook` | takes a delivery, once [the GitHub App](#the-first-check) is set up; a 404 before | whoever has the webhook secret: GitHub. Others get a 401 |
 | `https://mek.fly.dev/daemon/*` | takes a local `mek daemon`'s blobs and change manifests; a 404 before `MEK_DAEMON_TOKEN` is set | whoever has the daemon token. Others get a 401 |

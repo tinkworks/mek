@@ -309,6 +309,9 @@ impl Drop for Looking<'_> {
     }
 }
 
+/// What a kept answer's summary starts with: its numbers, time included, are of the round before.
+pub const KEPT: &str = "Kept from the run before: this job wasn't asked to run again.";
+
 /// `id` with the round it is of: the first has none, so its checks look as they did before there were others.
 pub fn with_round(id: &str, round: i32) -> String {
     if round > 1 { format!("{id} round {round}") } else { id.to_owned() }
@@ -397,7 +400,7 @@ impl Again {
         if !keep {
             return None;
         }
-        let note = "Kept from the run before: this job wasn't asked to run again.";
+        let note = KEPT;
         let mut answer = answer.clone();
         if !answer.summary.starts_with(note) {
             answer = Answer::new(answer.outcome, answer.value, &format!("{note}\n\n{}", answer.summary)).ok()?;
