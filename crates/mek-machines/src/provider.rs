@@ -72,6 +72,10 @@ pub enum Wait {
     For(std::time::Duration),
     /// Until one is free: a job that outgrows a clean machine's 8 GB root file system (a Bazel build).
     Always,
+    /// Until one is free, and only a slot, never a spare or a clean machine: a job that reads git, which only a
+    /// slot's checkout has. A slot whose machine doesn't start is given back and another taken, a few times
+    /// (`fly::SLOT_TRIES`); then, or when the repository has no slots, the start is refused and says why.
+    Slot,
 }
 
 /// The provider's id for a machine.

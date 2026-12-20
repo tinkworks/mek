@@ -816,7 +816,8 @@ impl<S: Sleeper> Worker<S> {
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
         let verdict = pipeline::run_verdict_with_jobs(&run, &jobs);
         github.post_check(subject.head, VERDICT, &id, &verdict, receipt(job)).await?;
-        if let Some(timing) = timing {
+        if let Some(mut timing) = timing {
+            timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
             self.record_verdict(job, run_id, timing, stages).await;
         }
         Ok(Some(verdict.conclusion))
@@ -825,16 +826,30 @@ impl<S: Sleeper> Worker<S> {
     /// Fills in the push-to-verdict time at the moment the verdict was posted, stores the run's
     /// timing (once: a verdict posted again never overwrites it), and observes the metrics. Best
     /// effort: a store that won't take the timing must not turn a posted verdict into a failure.
+    ///
+    /// For a merge group, push-to-verdict is from when the queue made the group's commit, and its metrics are the
+    /// queue's own, apart from the pull requests'.
     async fn record_verdict(&self, job: &Job, run: RunId, mut timing: Timing, stages: &Stages) {
-        if let Kind::Pull(pull) = &job.kind
-            && let Some(push_time) = pull.push_time
-        {
-            timing.push_to_verdict_ms = Some(time::unix_ms(&*self.clock).saturating_sub(push_time));
+        let (kind, start) = match &job.kind {
+            Kind::Pull(pull) => ("pull", pull.push_time),
+            Kind::Group(group) => ("group", group.made),
+            Kind::Run(_) | Kind::Mirror => ("pull", None),
+        };
+        if let Some(start) = start {
+            // A timestamp from GitHub ahead of mek's clock is no time, never a negative one.
+            timing.push_to_verdict_ms = Some(time::unix_ms(&*self.clock).saturating_sub(start).max(0));
         }
         match self.runs.record_timing(run, timing.clone()).await {
             Ok(true) => {
                 if let Some(metrics) = &self.metrics {
-                    metrics.observe_verdict(timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms, timing.computed_ms);
+                    if kind == "group" {
+                        metrics.observe_queue_verdict(timing.push_to_verdict_ms, timing.run_ms, timing.computed_ms);
+                    } else {
+                        metrics.observe_verdict(timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms, timing.computed_ms);
+                    }
+                    if let Some(calls) = timing.api_calls {
+                        metrics.observe_api_calls(kind, calls);
+                    }
                     let trace = stages.observe(metrics, &*self.clock);
                     tracing::info!(run, trace = %trace, "push to verdict");
                 }
@@ -874,7 +889,7 @@ impl<S: Sleeper> Worker<S> {
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),
-            Kind::Group(group) => (None, group.receipt),
+            Kind::Group(group) => (group.made, group.receipt),
             Kind::Run(_) | Kind::Mirror => (None, 0),
         };
         let change = subject.change.clone();
@@ -1047,7 +1062,9 @@ async fn has_pipeline(github: &InstallationApi<'_>, pull: &Pull, base: &Sha) -> 
 mod tests {
     use super::*;
     use crate::api::MAX_ANSWER;
-    use crate::fake::{FakeGithub, REPOSITORY_ID, Trouble, delivery, delivery_with_time, group_delivery, run_delivery, sha, sign};
+    use crate::fake::{
+        FakeGithub, REPOSITORY_ID, Trouble, delivery, delivery_with_time, group_delivery, group_delivery_at, run_delivery, sha, sign,
+    };
     use crate::lock::{MAX_LOCK, Report};
     use crate::webhook::{Answer, Signature};
     use mek_core::clock::{Clock as _, Fake};
@@ -1603,7 +1620,7 @@ mod tests {
                 let (job, mark, title) = table.lines().skip(2).map_while(|row| row.strip_prefix("| `")).find_map(|row| {
                     let (job, rest) = row.split_once("` | ")?;
                     let (mark, rest) = rest.split_once(" | ")?;
-                    let title = rest.strip_suffix(" |").unwrap_or(rest).trim_end();
+                    let (title, _time) = rest.split_once(" | ")?;
                     (if prefix { job.starts_with(short) } else { job == short }).then(|| (job.to_owned(), mark, title.to_owned()))
                 })?;
                 let conclusion = match mark {
@@ -2136,6 +2153,37 @@ mod tests {
         for (_, spec) in &specs {
             assert!(spec.fetch.downloads.iter().any(|d| d.to == "bin/bazel"), "{:?}", spec.fetch);
         }
+    }
+
+    /// A Windows lint keeps cargo-xwin's SDK in the fetch phase's cache, in the repository's shared level that every
+    /// run reads and writes; a Linux lint has nothing to keep beyond the crates.
+    #[tokio::test]
+    async fn a_windows_lint_keeps_its_sdk_in_the_fetch_cache() {
+        let program = "await lint({ target: \"x86_64-pc-windows-msvc\" }); await lint();";
+        let mut app = pipeline_app(program, &lockfile("three"));
+        let env = |name: &str| {
+            Some(
+                match name {
+                    "MEK_CACHE_ENDPOINT" => "https://acct.r2.cloudflarestorage.com",
+                    "MEK_CACHE_BUCKET" => "mek-cache",
+                    _ => "x",
+                }
+                .to_owned(),
+            )
+        };
+        app.worker.fetch_cache = Some(Arc::new(mek_machines::store::Bucket::from_env(env).expect("a bucket")));
+        let machines = Arc::new(Machined { ending: None, specs: std::sync::Mutex::default() });
+        app.worker.machines = Some(machines.clone());
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&machines.specs).clone();
+        let windows = specs.iter().map(|(_, s)| s).find(|s| s.argv.contains(&"xwin".to_owned())).expect("the Windows lint");
+        let cache = windows.fetch.cache.as_ref().expect("a cache");
+        assert_eq!(cache.paths, [".cache/cargo-xwin"]);
+        assert!(cache.levels.len() == 1 && cache.levels[0].manifest.contains("/shared/"), "one level for every run");
+        assert!(cache.put.as_ref().is_some_and(|put| put.manifest.contains("/shared/")), "written for the next pull request");
+        let linux = specs.iter().map(|(_, s)| s).find(|s| !s.argv.contains(&"xwin".to_owned())).expect("the Linux lint");
+        assert!(linux.fetch.cache.is_none());
     }
 
     /// An `on` mek doesn't know is refused at the call; one it knows but has no machines for is red.
@@ -2676,6 +2724,70 @@ mod tests {
         assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
     }
 
+    /// `nagz()` lints the merge's Rust files from the mirror in memory: a warning fails, `allowWarnings` lets it pass,
+    /// the finding names the file, line and lint, and nothing of the merge but the pipeline comes from the API (#367).
+    #[tokio::test]
+    async fn nagz_lints_the_merge_from_the_mirror() {
+        let scratch = mek_testkit::Scratch::new("nagz-mirror");
+        let source = scratch.join("remote");
+        std::fs::create_dir(&source).expect("dir");
+        let git = |args: &[&str]| {
+            #[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(&source).args(args);
+            command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            command.env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com");
+            command.env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com");
+            let output = command.output().expect("git");
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(source.join("Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n").expect("write");
+        std::fs::write(source.join("Cargo.lock"), lockfile("three")).expect("write");
+        std::fs::create_dir_all(source.join("src")).expect("dir");
+        std::fs::write(source.join("src/lib.rs"), "pub fn a() -> u8 {\n    1\n}\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "--quiet", "-b", "topic"]);
+        std::fs::write(source.join("src/lib.rs"), "pub fn a() -> u8 {\n    return 1;\n}\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "merge"]);
+        let merge = git(&["rev-parse", "HEAD"]);
+        let store = mek_git::Store::new(scratch.join("mirror"));
+        let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
+        store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
+
+        let mut app = app();
+        app.github.pull(5, &sha(2), &base, &base);
+        app.github.file_at(&merge, crate::pipeline::FILE, "await nagz(); await nagz({ allowWarnings: true });");
+        app.github.merge(5, &merge);
+        app.worker = app.worker.with_mirror(store);
+        app.deliver("opened");
+        app.work().await;
+        let named = app.named();
+        assert!(
+            named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz [{\"allowWarnings\":true}] success".to_owned()),
+            "{named:?}"
+        );
+        let found = app.started("mek / nagz").2;
+        assert!(found.contains("src/lib.rs:2:5") && found.contains("clippy::needless_return"), "{found}");
+        let reads = app.github.reads();
+        let from_api: Vec<&String> =
+            reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
+        assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
+    }
+
+    /// Without a mirror, `nagz()` is skipped: it never reads a tree file by file through GitHub's API.
+    #[tokio::test]
+    async fn nagz_without_a_mirror_is_skipped() {
+        let app = pipeline_app("await nagz();", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.started("mek / nagz").1, "neutral", "{:?}", app.named());
+    }
+
     /// `plan({ reach: true })` with a mirror: `reach.platforms.macos` names the crates with macOS-specific code and those
     /// that use them, read from the mirror, not from GitHub's API (#232).
     #[tokio::test]
@@ -2735,7 +2847,8 @@ mod tests {
                         const mac = p.reach.platforms.macos; \
                         if (mac.everything || mac.crates.join() !== 'api,core' || mac.why.api !== 'uses core' \
                             || mac.target !== 'aarch64-apple-darwin' || mac.against !== 'x86_64-unknown-linux-gnu' \
-                            || p.reach.crates.join() !== 'api') \
+                            || p.reach.crates.join() !== 'api' || mac.tests.api !== 'package(=api)' \
+                            || typeof mac.tests.core !== 'string') \
                           throw new Error('platforms wrong: ' + JSON.stringify(p.reach)); \
                         await lockRules({when: false});";
         let mut app = app();
@@ -3502,5 +3615,54 @@ mod tests {
         app.work().await;
         assert_eq!(app.named(), [format!("mek failure on {}", sha(0x30))]);
         assert_eq!(app.checks(), [format!("{} failure {JUDGE} gave up", sha(0x30))]);
+    }
+    /// A group's verdict is timed from when the queue made its commit, counts its GitHub requests, and goes to the
+    /// queue's own metrics, not the pull requests'.
+    #[tokio::test]
+    async fn a_merge_group_verdict_is_timed_and_its_github_requests_counted() {
+        let fake = Fake::at_unix(1_700_000_000);
+        let clock: SharedClock = Arc::new(fake.clone());
+        let pem = mek_testkit::rsa_key();
+        let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
+        github.lock_at(&sha(3), &lockfile("three"));
+        github.pull(5, &sha(2), &sha(3), &sha(1));
+        github.file_at(&sha(3), crate::pipeline::FILE, "await lockRules();");
+        github.main_line(&[sha(3), sha(0x30)]);
+        github.lock_at(&sha(0x30), &lockfile("three"));
+        let settings = FakeGithub::settings(&pem, "https://api.github.com");
+        let (receiver, worker) = start(settings, github.clone(), clock.clone(), Instant::default());
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let metrics = Arc::new(Metrics::new("mek", "test"));
+        let worker = worker.with_runs(store.clone()).with_metrics(metrics.clone());
+        let app = App { github: github.clone(), receiver, worker, pem, clock: clock.clone() };
+
+        // The queue makes the group at T; mek has it 200 ms later; its run takes 300 ms.
+        fake.advance(Duration::from_millis(200));
+        let body = group_delivery_at("checks_requested", &sha(0x30), &sha(3), "refs/heads/trunk", "2023-11-14T22:13:20Z");
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(app.receiver.receive(&signature, Some(b"merge_group"), &body), Answer::Queued);
+        fake.advance(Duration::from_millis(300));
+        let before = github.requests();
+        app.work().await;
+        let requests = i64::try_from(github.requests() - before).expect("few");
+
+        let boot = store.boot().await.expect("boot");
+        let about = NewRun {
+            repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: Scope::Main,
+            files: commit(&sha(0x30)),
+            head: Some(commit(&sha(0x30))),
+            round: 1,
+        };
+        let Opened::Known(run) = store.open(boot, &about).await.expect("open") else { panic!("the group's run has ended") };
+        let timing = store.look(run).await.expect("look").expect("the run").0.timing.expect("timing");
+        assert_eq!((timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms), (Some(500), Some(200), 300));
+        assert_eq!(timing.api_calls, Some(requests), "every request of the look, the token's included");
+
+        let text = metrics.render();
+        assert!(text.contains(r#"mek_queue_verdict_seconds_bucket{le="0.5"} 1"#), "{text}");
+        assert!(text.contains("mek_queue_verdict_seconds_count 1"), "{text}");
+        assert!(text.contains("mek_push_to_verdict_seconds_count 0"), "a group is not a pull request's push: {text}");
+        assert!(text.contains(r#"mek_github_api_calls_count{kind="group"} 1"#), "{text}");
     }
 }

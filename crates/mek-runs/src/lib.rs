@@ -559,6 +559,10 @@ pub struct Timing {
     pub open_jobs: i64,
     /// Time spent computing jobs, the sum of each computed job's duration.
     pub computed_ms: i64,
+    /// Requests made to GitHub's API by the attempt that posted the verdict, its token's included when it minted
+    /// one. An earlier attempt that failed isn't counted. `None` in a timing recorded before mek counted them.
+    #[serde(default)]
+    pub api_calls: Option<i64>,
 }
 
 /// A run as the store has it.

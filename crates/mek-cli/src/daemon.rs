@@ -264,10 +264,13 @@ pub(crate) fn git_text(worktree: &Path, args: &[&str]) -> Result<String, Error> 
 }
 
 /// The newest commit of `worktree`'s branch that its remote has: the merge base of `HEAD` with the branch's upstream,
-/// else with the remote's default branch (`origin/HEAD`). What a box run's overlay is over, so the machine can fetch
+/// else with the remote's default branch (`origin/HEAD`, else `origin/main` or `origin/master`, which a clone made by
+/// `git clone --no-checkout` or a fetch of one branch may have alone). What a box run's overlay is over, so the machine can fetch
 /// it from GitHub (`mek box run`, #278).
 pub fn pushed_base(worktree: &Path) -> Result<String, Error> {
-    for upstream in ["@{upstream}", "refs/remotes/upstream/HEAD", "refs/remotes/origin/HEAD"] {
+    for upstream in
+        ["@{upstream}", "refs/remotes/upstream/HEAD", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
+    {
         if git(worktree, &["rev-parse", "--verify", "--quiet", upstream]).is_ok() {
             let base = git_text(worktree, &["merge-base", "HEAD", upstream])?;
             if !base.is_empty() {
@@ -341,8 +344,9 @@ pub fn scan_against(worktree: &Path, base: &str) -> Result<Scan, Error> {
     }
     // The daemon also verifies the base is a commit in the repository.
     let _ = git(worktree, &["cat-file", "-e", &format!("{base}^{{commit}}")])?;
+    // A detached `HEAD` (a worktree checked out at a commit) has no branch: `symbolic-ref` fails there.
     let reference = {
-        let branch = git_text(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+        let branch = git_text(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
         if branch.is_empty() { "HEAD".to_owned() } else { branch }
     };
 
@@ -786,6 +790,20 @@ mod tests {
         assert!(!text.contains("secret.txt") && !text.contains("untracked secret"), "untracked content/name leaked: {text}");
         assert!(!text.contains("ignored.txt") && !text.contains("ignored secret"), "ignored content/name leaked: {text}");
         assert!(scan.files.is_empty(), "no tracked change");
+    }
+
+    #[test]
+    fn a_detached_worktree_scans_against_the_remotes_branch() {
+        let s = repo("scan-detached", &[("a", "a1")]);
+        let first = git(&s, &["rev-parse", "HEAD"]);
+        // As a fetch of `main` leaves it: `origin/main`, no `origin/HEAD`, and a checkout at a commit.
+        git(&s, &["update-ref", "refs/remotes/origin/main", &first]);
+        git(&s, &["checkout", "-q", "--detach", &first]);
+        std::fs::write(s.join("a"), "a2").expect("modify a");
+        let base = pushed_base(&s).expect("a base from origin/main");
+        assert_eq!(base, first);
+        let scan = scan_against(&s, &base).expect("a detached HEAD scans");
+        assert_eq!(actions(&scan.files), [("a", "upsert")]);
     }
 
     #[test]

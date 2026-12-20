@@ -16,6 +16,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The longest answer mek reads. A pull request with a long description is some 300 KB.
@@ -501,14 +502,15 @@ impl Github {
         let key = format!("{id} {repository} {}", serde_json::Value::Object(permissions.clone()));
         let now_ms = crate::time::unix_ms(&*self.clock);
         if let Some(token) = self.tokens.get(&key, now_ms) {
-            return Ok(InstallationApi { github: self, repository, token });
+            return Ok(InstallationApi { github: self, repository, token, calls: AtomicU64::new(0) });
         }
         let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
         let body = json!({"repositories": [repository.name()], "permissions": permissions});
         let answer = self.call(what, Method::POST, &format!("/app/installations/{id}/access_tokens"), &app, false, Some(body)).await?;
         let token: Token = read(what, &answer)?;
         self.tokens.keep(key, &token.token, token.expires_at.as_deref());
-        Ok(InstallationApi { github: self, repository, token: Secret(token.token) })
+        // The token's own request is one of the look's.
+        Ok(InstallationApi { github: self, repository, token: Secret(token.token), calls: AtomicU64::new(1) })
     }
 }
 
@@ -517,9 +519,22 @@ pub(crate) struct InstallationApi<'a> {
     github: &'a Github,
     repository: &'a Repository,
     token: Secret,
+    /// Requests made through it, the token's included when it wasn't kept from an earlier look.
+    calls: AtomicU64,
 }
 
 impl InstallationApi<'_> {
+    /// The requests made through it so far: what a look cost in GitHub's rate limit.
+    pub(crate) fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// GitHub, counting one more request.
+    fn counted(&self) -> &Github {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.github
+    }
+
     /// The installation token, for a machine to fetch the repository's tarball: it reads only this
     /// repository, and expires within the hour.
     pub(crate) fn token(&self) -> String {
@@ -533,7 +548,7 @@ impl InstallationApi<'_> {
 
     async fn get<T: DeserializeOwned>(&self, what: &'static str, path: &str) -> Result<T, Error> {
         let path = format!("/repos/{}{path}", self.repository);
-        read(what, &self.github.call(what, Method::GET, &path, &self.token, false, None).await?)
+        read(what, &self.counted().call(what, Method::GET, &path, &self.token, false, None).await?)
     }
 
     pub(crate) async fn pull(&self, number: u64) -> Result<Pull, Error> {
@@ -852,7 +867,7 @@ impl InstallationApi<'_> {
         let what = "starting a workflow";
         let path = format!("/repos/{}/actions/workflows/{}/dispatches", self.repository, encoded(workflow).replace('/', "%2F"));
         let body = json!({"ref": branch, "inputs": inputs});
-        success(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
     }
 
     /// Starts `workflow` from `branch`'s copy of it, with these inputs, and answers the run it started: its id
@@ -938,7 +953,7 @@ impl InstallationApi<'_> {
         let what = "making a label";
         let path = format!("/repos/{}/labels", self.repository);
         let body = json!({"name": name, "color": color, "description": description});
-        let answer = self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?;
+        let answer = self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?;
         // GitHub answers 422 for a label it has already.
         if answer.status == StatusCode::UNPROCESSABLE_ENTITY { Ok(()) } else { success(what, &answer) }
     }
@@ -952,7 +967,7 @@ impl InstallationApi<'_> {
         let what = "opening an issue";
         let path = format!("/repos/{}/issues", self.repository);
         let body = json!({"title": title, "body": body, "labels": labels});
-        let answer: Answer = read(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?)?;
+        let answer: Answer = read(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)?;
         Ok(answer.number)
     }
 
@@ -960,14 +975,14 @@ impl InstallationApi<'_> {
     pub(crate) async fn edit_issue_body(&self, issue: u64, body: &str) -> Result<(), Error> {
         let what = "editing an issue";
         let path = format!("/repos/{}/issues/{issue}", self.repository);
-        success(what, &self.github.call(what, Method::PATCH, &path, &self.token, false, Some(json!({"body": body}))).await?)
+        success(what, &self.counted().call(what, Method::PATCH, &path, &self.token, false, Some(json!({"body": body}))).await?)
     }
 
     /// Comments on issue `issue`. It needs a token that may write to Issues.
     pub(crate) async fn comment(&self, issue: u64, body: &str) -> Result<(), Error> {
         let what = "commenting on an issue";
         let path = format!("/repos/{}/issues/{issue}/comments", self.repository);
-        success(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(json!({"body": body}))).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(json!({"body": body}))).await?)
     }
 
     /// Every entry in the tree of `at` that has a kind and a blob id, without reading any contents:
@@ -992,7 +1007,7 @@ impl InstallationApi<'_> {
         }
         let what = "listing the commit's files";
         let path = format!("/repos/{}/git/trees/{at}?recursive=1", self.repository);
-        let answer: Answer = read(what, &self.github.call_up_to(what, Method::GET, &path, &self.token, false, None, MAX_TREE).await?)?;
+        let answer: Answer = read(what, &self.counted().call_up_to(what, Method::GET, &path, &self.token, false, None, MAX_TREE).await?)?;
         if answer.truncated || answer.tree.len() > 100_000 {
             return Err(Error::Answer { what });
         }
@@ -1015,7 +1030,7 @@ impl InstallationApi<'_> {
     /// or a pipeline named and mek validated, never raw text from a stranger: it is percent-encoded here.
     pub(crate) async fn file(&self, what: &'static str, at: &Sha, path: &str, max: usize) -> Result<File, Error> {
         let path = format!("/repos/{}/contents/{}?ref={at}", self.repository, encoded(path));
-        match self.github.call_up_to(what, Method::GET, &path, &self.token, true, None, max.saturating_add(1).min(MAX_TREE)).await {
+        match self.counted().call_up_to(what, Method::GET, &path, &self.token, true, None, max.saturating_add(1).min(MAX_TREE)).await {
             Ok(answer) if answer.status == StatusCode::NOT_FOUND => Ok(File::Missing),
             Ok(answer) if answer.body.len() > max => Ok(File::TooLarge),
             Ok(answer) => success(what, &answer).map(|()| File::Bytes(answer.body)),
@@ -1075,13 +1090,13 @@ impl InstallationApi<'_> {
         if let Some(started) = started {
             let mut timed = body.clone();
             timed["started_at"] = json!(started);
-            let answer = self.github.call(what, Method::POST, &path, &self.token, false, Some(timed)).await?;
+            let answer = self.counted().call(what, Method::POST, &path, &self.token, false, Some(timed)).await?;
             // GitHub refuses a start after its own now. The check matters more than its time: post it without.
             if answer.status != StatusCode::UNPROCESSABLE_ENTITY {
                 return success(what, &answer);
             }
         }
-        success(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
     }
 }
 

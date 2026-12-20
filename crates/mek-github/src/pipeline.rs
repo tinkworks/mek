@@ -61,6 +61,7 @@ pub(crate) const MAX_SOURCE: usize = 64 << 10;
 const FUNCTIONS: &[(&str, &[&str])] = &[
     ("actions", &["inputs", "when", "workflow"]),
     ("lockRules", &["allowDuplicate", "second", "stale", "warn", "when"]),
+    ("nagz", &["allowWarnings", "when"]),
     ("plan", &["check", "full", "nothing", "reach", "strict"]),
     ("provenance", &["when"]),
     ("repoRules", &["when"]),
@@ -217,12 +218,13 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     if jobs.is_empty() {
         return verdict;
     }
-    let mut table = String::from("| Job | Result | |\n| --- | --- | --- |\n");
+    let mut table = String::from("| Job | Result | | Time |\n| --- | --- | --- | --- |\n");
     let (mut failed, mut folded) = (String::new(), String::new());
     for job in jobs {
         let name = job_name(job);
         let shown = job_verdict(job);
-        table.push_str(&format!("| `{}` | {} | {} |\n", cell(&name), mark(shown.conclusion), cell(&shown.title)));
+        let time = job_time(job).unwrap_or_default();
+        table.push_str(&format!("| `{}` | {} | {} | {time} |\n", cell(&name), mark(shown.conclusion), cell(&shown.title)));
         if shown.summary.is_empty() {
             continue;
         }
@@ -253,6 +255,17 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     }
     verdict.summary = summary;
     verdict
+}
+
+/// How long a machine job took this run, start to settle, for the verdict's table: the job's own section can be cut
+/// past GitHub's limit, the table never is. `None` for a job with no machine timing or an answer from elsewhere.
+fn job_time(job: &Job) -> Option<String> {
+    if job.source() != Source::Mek {
+        return None;
+    }
+    let timing = job.answer.as_ref()?.value.get("timing")?;
+    let ms = ["start_ms", "report_ms", "settle_ms"].iter().try_fold(0u64, |sum, key| sum.checked_add(timing.get(key)?.as_u64()?))?;
+    Some(format!("{}.{:02} s", ms / 1000, ms % 1000 / 10))
 }
 
 /// A job's name in the verdict: its check's name without the verdict's.
@@ -591,8 +604,10 @@ fn reach_value(reach: &one_unit::reach::Reach, all: &[String]) -> (Value, Vec<St
 /// `reach.platforms` of `plan({ reach: true })`, as data for the program: `macos.crates` is every crate of the workspace
 /// that can behave differently on macOS (Apple silicon) than on Linux (x86-64), with its first reason in
 /// `macos.why`, or every crate when it can't tell (`macos.everything`, with `macos.reason`). A crate the change
-/// reaches whose tests need a Mac is in both `reach.crates` and `reach.platforms.macos.crates`.
-fn platforms_value(platforms: &one_unit::platforms::Platforms, all: &[String]) -> (Value, String) {
+/// reaches whose tests need a Mac is in both `reach.crates` and `reach.platforms.macos.crates`. `macos.tests` names,
+/// for each of those crates, the tests that can differ as a nextest filterset term (one-unit's `platforms::tests`), to
+/// give `test({ filter })`; a crate missing from it is every test of the crate (`package(=name)`).
+fn platforms_value(platforms: &one_unit::platforms::Platforms, tests: &BTreeMap<String, String>, all: &[String]) -> (Value, String) {
     let against = one_unit::cfg::X86_64_LINUX.triple;
     let target = one_unit::cfg::AARCH64_MACOS.triple;
     match platforms {
@@ -600,10 +615,13 @@ fn platforms_value(platforms: &one_unit::platforms::Platforms, all: &[String]) -
             let crates: Vec<&String> = found.keys().collect();
             let why: Map<String, Value> = found.iter().map(|(name, reasons)| (name.clone(), json!(reasons.first()))).collect();
             let line = format!("platforms: {} of {} crates can behave differently on macOS than on Linux", crates.len(), all.len());
-            (json!({"macos": {"target": target, "against": against, "everything": false, "crates": crates, "why": why}}), line)
+            (
+                json!({"macos": {"target": target, "against": against, "everything": false, "crates": crates, "why": why, "tests": tests}}),
+                line,
+            )
         }
         one_unit::platforms::Platforms::Everything(reason) => (
-            json!({"macos": {"target": target, "against": against, "everything": true, "reason": reason, "crates": all, "why": {}}}),
+            json!({"macos": {"target": target, "against": against, "everything": true, "reason": reason, "crates": all, "why": {}, "tests": {}}}),
             format!("platforms: every crate ({reason})"),
         ),
     }
@@ -916,12 +934,13 @@ impl Context<'_> {
         let run = self.store.end(self.held, ending, &summary).await.map_err(Error::Runs)?;
         let timing = Timing {
             push_to_verdict_ms: None,
-            webhook_ms: self.push_time.map(|push| self.receipt.saturating_sub(push)),
+            webhook_ms: self.push_time.map(|push| self.receipt.saturating_sub(push).max(0)),
             run_ms: end_at.saturating_sub(self.receipt),
             reused_jobs: ran.reused,
             computed_jobs: ran.computed,
             open_jobs,
             computed_ms: ran.computed_ms,
+            api_calls: None,
         };
         Ok((run, timing))
     }
@@ -952,17 +971,47 @@ impl Context<'_> {
         let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
         // Only a build gains from a warm slot (`commands::warms`): anything else takes a clean machine and leaves the slots free.
         // A build waits a while for a busy slot (`commands::WARM_PATIENCE`), and one that outgrows a clean machine's disk
-        // (`commands::needs_room`) waits for as long as it takes. It takes the slot that last ran its kind (`commands::kind`).
+        // (`commands::needs_room`) waits for as long as it takes. One that reads git (`commands::needs_git`) waits too and never takes anything
+        // but a slot: only a slot's source has a `.git`. It takes the slot that last ran its kind (`commands::kind`).
         let pool = commands::warms(&job.function).then(|| Pool {
             repo: self.repository.clone(),
             kind: commands::kind(&job.function, &job.arguments),
-            wait: if commands::needs_room(&job.function) { Wait::Always } else { Wait::For(commands::WARM_PATIENCE) },
+            wait: if commands::needs_git(&job.function) {
+                Wait::Slot
+            } else if commands::needs_room(&job.function) {
+                Wait::Always
+            } else {
+                Wait::For(commands::WARM_PATIENCE)
+            },
         });
         tokio::spawn(machines.run(tenant, pool, job.id.to_string(), size, spec))
     }
 
-    /// A machine function's spec, from its command: the merge's tarball, in the call's workspace.
+    /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
+    /// request's job reads its own level, then main's, and writes its own; a merge group's reads main's and writes nothing.
+    fn fetch_cache_for(&self, key: &str, paths: &[&str], limit_secs: u64) -> Option<fetch::Cache> {
+        let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
+        self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {
+            Some(number) => fetch::cache(bucket, &self.repository, fetch::Level::Pull(number), key, paths, self.clock.unix(), life),
+            None => fetch::Cache {
+                put: None,
+                ..fetch::cache(bucket, &self.repository, fetch::Level::Main, key, paths, self.clock.unix(), life)
+            },
+        })
+    }
+
+    /// A machine function's spec, from its command: the merge's tarball, in the call's workspace. A command whose
+    /// `prepare` downloads what the crates don't name (`commands::kept`: cargo-xwin's SDK) keeps it in the fetch cache.
     fn spec(&self, function: &str, arguments: &Value, command: commands::Command) -> Spec {
+        // What mek's own tools download before any of the repository's code runs is the same for every run: one level
+        // for all of them, so only the repository's first such job downloads it (docs/design.md, "Who may write the cache").
+        let cache = commands::kept(&command.prepare).and_then(|(paths, fills)| {
+            let life = fetch::url_life(std::time::Duration::from_secs(command.limit_secs));
+            let key = fetch::key(&BTreeMap::new(), &[], &fills);
+            self.fetch_cache
+                .as_deref()
+                .map(|bucket| fetch::cache(bucket, &self.repository, fetch::Level::Shared, &key, &paths, self.clock.unix(), life))
+        });
         Spec {
             id: String::new(),
             function: function.to_owned(),
@@ -975,7 +1024,7 @@ impl Context<'_> {
             // The network phase (the toolchain `rust-toolchain.toml` pins, the crates `Cargo.lock` names), then
             // the command with none: `commands` builds both from the call's options.
             prepare: command.prepare,
-            fetch: mek_machines::fetch::Fetch::default(),
+            fetch: mek_machines::fetch::Fetch { cache, ..mek_machines::fetch::Fetch::default() },
             argv: command.argv,
             env: command.env,
             time_limit_secs: command.limit_secs,
@@ -998,17 +1047,7 @@ impl Context<'_> {
         ask.version = files.get(&join(&workspace, ".bazelversion")).map_or_default(|v| String::from_utf8_lossy(v).trim().to_owned());
         let planned = fetch::bazel(&ask).map_err(|refused| format!("bazel: {refused}"))?;
         let key = fetch::key(&files, &planned.downloads, &planned.prepare);
-        let life = fetch::url_life(std::time::Duration::from_secs(command.limit_secs));
-        let cache = self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {
-            Some(number) => {
-                fetch::cache(bucket, &self.repository, fetch::Level::Pull(number), &key, &planned.paths, self.clock.unix(), life)
-            }
-            // Not a pull request (a merge group): main's level is read, and nothing is written.
-            None => fetch::Cache {
-                put: None,
-                ..fetch::cache(bucket, &self.repository, fetch::Level::Main, &key, &planned.paths, self.clock.unix(), life)
-            },
-        });
+        let cache = self.fetch_cache_for(&key, &planned.paths, command.limit_secs);
         // No pipeline writes action results yet: a pull request's job reads what main's builds left.
         let remote_cache = self.grotz.as_deref().map(|grotz| grotz.remote_cache(&self.repository, false));
         let mut spec = self.spec("bazel", arguments, command);
@@ -1183,6 +1222,7 @@ impl Context<'_> {
                 "lockRules" => self.lock_rules(&job).await,
                 "plan" => self.plan(&job).await,
                 "repoRules" => self.repo_rules().await,
+                "nagz" => self.nagz(&job).await,
                 "provenance" => self.provenance().await,
                 "actions" => self.actions(&job).await,
                 f if commands::is_machine(f) => match ran.machines.remove(&job.id) {
@@ -1241,6 +1281,7 @@ impl Context<'_> {
         match function {
             "lockRules" => self.lock_inputs(arguments).await,
             "repoRules" => self.repo_inputs(arguments).await,
+            "nagz" => self.nagz_inputs(arguments).await,
             // `plan`'s answer is ci-verdict on its config (already in the arguments) and the pull request's
             // changed files, which are names only. They are facts here: `changed_files` bounds them (100
             // pages of 100, each page within the largest answer mek reads), and the digest streams them.
@@ -1350,6 +1391,22 @@ impl Context<'_> {
             }
         }
         Ok(Some(digest("repoRules", arguments, &facts, &slots)))
+    }
+
+    /// `nagz` inputs: every `.rs` file and `Cargo.toml` of the merge by path, kind and blob id, and the nagz mek
+    /// links. Without a mirror there is no answer to reuse: the job is skipped.
+    async fn nagz_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
+        if self.mirror.is_none() {
+            return Ok(None);
+        }
+        let entries = self.tree_entries(self.merge).await?;
+        let facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("nagz".to_owned(), crate::nagz::NAGZ.to_owned())];
+        let slots: Vec<(String, Kind, String)> = entries
+            .iter()
+            .filter(|entry| crate::nagz::wanted(&entry.path, entry.kind))
+            .map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone()))
+            .collect();
+        Ok(Some(digest("nagz", arguments, &facts, &slots)))
     }
 
     /// The tree of `at`, listed once in this run.
@@ -1560,7 +1617,7 @@ impl Context<'_> {
         all.dedup();
         let everything = |why: String| {
             let (mut value, mut lines) = reach_value(&one_unit::reach::Reach::Everything(why.clone()), &all);
-            let (platforms, line) = platforms_value(&one_unit::platforms::Platforms::Everything(why), &all);
+            let (platforms, line) = platforms_value(&one_unit::platforms::Platforms::Everything(why), &BTreeMap::new(), &all);
             value["platforms"] = platforms;
             lines.push(line);
             (value, lines)
@@ -1585,8 +1642,8 @@ impl Context<'_> {
         let paths: Vec<&str> = reaching.iter().map(String::as_str).collect();
         let reach = one_unit::reach::reach(&lock, old_lock.as_deref(), &placed, &paths);
         let (mut value, mut lines) = reach_value(&reach, &all);
-        let platforms = self.platforms(&entries, lock, packages).await;
-        let (platforms, line) = platforms_value(&platforms, &all);
+        let (platforms, tests) = self.platforms(&entries, lock, packages).await;
+        let (platforms, line) = platforms_value(&platforms, &tests, &all);
         value["platforms"] = platforms;
         lines.push(line);
         Ok((value, lines))
@@ -1602,10 +1659,13 @@ impl Context<'_> {
         entries: &[TreeEntry],
         lock: String,
         packages: Vec<(String, String, String)>,
-    ) -> one_unit::platforms::Platforms {
+    ) -> (one_unit::platforms::Platforms, BTreeMap<String, String>) {
         use one_unit::platforms::{Platforms, Source};
         let Some(mirror) = self.mirror.clone() else {
-            return Platforms::Everything("mek has no mirror of the repository, and doesn't read it file by file".to_owned());
+            return (
+                Platforms::Everything("mek has no mirror of the repository, and doesn't read it file by file".to_owned()),
+                BTreeMap::new(),
+            );
         };
         let listed: Vec<(String, String)> = entries
             .iter()
@@ -1619,7 +1679,8 @@ impl Context<'_> {
             let dirs: Vec<&str> = packages.iter().map(|(_, dir, _)| dir.as_str()).collect();
             let wanted = crate::sources::wanted(&pairs, &dirs);
             if wanted.len() > MAX_REPO_FILES {
-                return Platforms::Everything(format!("the workspace has over {MAX_REPO_FILES} source files, more than mek reads"));
+                let why = format!("the workspace has over {MAX_REPO_FILES} source files, more than mek reads");
+                return (Platforms::Everything(why), BTreeMap::new());
             }
             let read = |ids: &[&str]| -> Result<Vec<crate::sources::Read>, String> {
                 let blobs = mirror.blobs(ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the sources: {error}"))?;
@@ -1633,15 +1694,19 @@ impl Context<'_> {
             };
             let scans = match crate::sources::scan(&wanted, read, MAX_REPO_TEXT) {
                 Ok(scans) => scans,
-                Err(why) => return Platforms::Everything(why),
+                Err(why) => return (Platforms::Everything(why), BTreeMap::new()),
             };
             tracing::debug!(files = wanted.len(), scanned = scans.scanned, "platforms read the sources");
             let paths: Vec<&str> = pairs.iter().map(|(path, _)| *path).collect();
             // A file it can't read puts its crate in: every file it asks for was read above.
             let mut source = |path: &str| -> Option<Source> { scans.get(path) };
-            one_unit::platforms::platforms(&lock, &crates, &paths, &mut source, &one_unit::cfg::AARCH64_MACOS, &one_unit::cfg::X86_64_LINUX)
+            let (on, against) = (&one_unit::cfg::AARCH64_MACOS, &one_unit::cfg::X86_64_LINUX);
+            let platforms = one_unit::platforms::platforms(&lock, &crates, &paths, &mut source, on, against);
+            // The same scans again, kept by blob id: only the walk over them is repeated.
+            let tests = one_unit::platforms::tests(&lock, &crates, &paths, &mut source, on, against).unwrap_or_default();
+            (platforms, tests)
         });
-        work.await.unwrap_or_else(|_| Platforms::Everything("mek's scan of the sources stopped".to_owned()))
+        work.await.unwrap_or_else(|_| (Platforms::Everything("mek's scan of the sources stopped".to_owned()), BTreeMap::new()))
     }
 
     /// Which named checks the change needs, and why: the changed files are what a compare of the
@@ -1681,6 +1746,62 @@ impl Context<'_> {
         }
         let value = json!({"conclusion": "neutral", "title": "No GitHub Actions"});
         Answer::new(Outcome::NoAnswer, value, "this mek can't start the repository's workflows").map_err(Error::Runs)
+    }
+
+    /// `nagz()`: nagz on the merge's Rust files and manifests, read from the mirror in one pipelined pass and
+    /// linted in memory on every core. Without a mirror it is skipped: it never reads a tree file by file.
+    async fn nagz(&self, job: &Job) -> Result<Answer, Error> {
+        let refused = |e: String| Error::Runs(mek_runs::Error::Refused(e));
+        let allow = crate::nagz::allow_warnings(options_of(&job.arguments)).map_err(refused)?;
+        let Some(mirror) = self.mirror.clone() else {
+            let value = json!({"skipped": true, "conclusion": "neutral", "title": "No mirror"});
+            return Answer::new(
+                Outcome::Skipped,
+                value,
+                "mek keeps no mirror of this repository, and nagz doesn't read a tree file by file.",
+            )
+            .map_err(Error::Runs);
+        };
+        let wanted: Vec<(String, String)> = self
+            .tree_entries(self.merge)
+            .await?
+            .into_iter()
+            .filter(|entry| crate::nagz::wanted(&entry.path, entry.kind))
+            .map(|entry| (entry.path, entry.sha))
+            .collect();
+        let failed = |why: String| {
+            let value = json!({"ok": false, "conclusion": "failure", "title": "Not linted"});
+            Answer::new(Outcome::Failed, value, &findings(&[("Why", &[why])])).map_err(Error::Runs)
+        };
+        if wanted.len() > MAX_MIRROR_FILES {
+            return failed(format!("The merge has over {MAX_MIRROR_FILES} Rust files and manifests, more than mek reads."));
+        }
+        let work = tokio::task::spawn_blocking(move || -> Result<nagz::Report, String> {
+            let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
+            let blobs = mirror.blobs(&ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the files: {error}"))?;
+            let mut total = 0usize;
+            let mut files = Vec::with_capacity(blobs.len());
+            for ((path, _), blob) in wanted.iter().zip(blobs) {
+                match blob {
+                    mek_git::Blob::Bytes(bytes) => {
+                        total = total.saturating_add(bytes.len());
+                        if total > MAX_REPO_TEXT {
+                            return Err(format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20));
+                        }
+                        files.push((std::path::PathBuf::from(path), bytes));
+                    }
+                    mek_git::Blob::TooLarge(_) => return Err(format!("`{path}` is over {} KiB, the most mek reads of it", MAX_TEXT >> 10)),
+                    mek_git::Blob::Missing => return Err(format!("the mirror has no `{path}` at the merge")),
+                }
+            }
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
+            Ok(nagz::lint_files(&nagz::Memory::new(files), &nagz::Config::default(), &mut nagz::Cache::default(), threads))
+        });
+        match work.await {
+            Ok(Ok(report)) => crate::nagz::answer(&report, allow).map_err(Error::Runs),
+            Ok(Err(why)) => failed(why),
+            Err(_) => failed("mek's nagz run stopped".to_owned()),
+        }
     }
 
     async fn repo_rules(&self) -> Result<Answer, Error> {
@@ -2038,12 +2159,19 @@ mod tests {
         };
         // Characters of 3 and 4 bytes, as cargo's and lychee's logs have: the cap is GitHub's, in bytes.
         let long = "✅ a line of the log 🔍\n".repeat(2_000);
-        let jobs = [job(1, Outcome::Passed, "Fine."), job(2, Outcome::Failed, &long), job(3, Outcome::Failed, &long)];
+        let mut timed = job(1, Outcome::Passed, "Fine.");
+        let timing = json!({ "timing": { "start_ms": 1_000, "report_ms": 10_000, "settle_ms": 1_340 } });
+        timed.answer = Some(Answer::new(Outcome::Passed, timing, "Fine.").expect("an answer"));
+        let jobs = [timed, job(2, Outcome::Failed, &long), job(3, Outcome::Failed, &long)];
         let verdict = run_verdict_with_jobs(&run, &jobs);
         assert_eq!(verdict.conclusion, Conclusion::Failure);
         let summary = &verdict.summary;
         assert!(summary.len() <= MAX_SUMMARY, "{} bytes", summary.len());
-        assert!(summary.starts_with("Why.\n\n## Jobs\n\n| Job | Result | |\n"), "{summary:.200}");
+        assert!(summary.starts_with("Why.\n\n## Jobs\n\n| Job | Result | | Time |\n"), "{summary:.200}");
+        assert!(
+            summary.contains("| passed | passed | 12.34 s |"),
+            "a machine job's time is in the table, which is never cut: {summary:.400}"
+        );
         let rows = summary.lines().filter(|line| line.starts_with("| `")).count();
         assert_eq!(rows, 3, "a row for each job");
         assert!(summary.contains("\\|x"), "a `|` in a name doesn't end its cell");
@@ -2150,9 +2278,10 @@ mod tests {
     #[test]
     fn platforms_that_cant_tell_are_every_crate() {
         let all = ["a".to_owned(), "b".to_owned()];
-        let (value, line) = platforms_value(&one_unit::platforms::Platforms::Everything("why".to_owned()), &all);
+        let (value, line) = platforms_value(&one_unit::platforms::Platforms::Everything("why".to_owned()), &BTreeMap::new(), &all);
         assert_eq!(value["macos"]["everything"], json!(true));
         assert_eq!(value["macos"]["crates"], json!(["a", "b"]));
+        assert_eq!(value["macos"]["tests"], json!({}), "no narrower tests: each crate whole");
         assert_eq!(line, "platforms: every crate (why)");
     }
 

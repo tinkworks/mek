@@ -109,5 +109,25 @@ through the daemon's blob routes, scanned with erk as the daemon's are; a box to
 volume is booked every month whether or not it is used: 100 GB is $15.
 
 Not yet: a box per developer (today a repository's developers share its box, one run at a time), a tenant setting its
-own cap (today `MEK_BOX_BUDGETS`), remote execution for Bazel (#264), and stopping a run with Ctrl-C.
-No time in this page has been measured yet: #276 measures simee on a box.
+own cap (today `MEK_BOX_BUDGETS`), remote execution for Bazel (#264), stopping a run with Ctrl-C, and a run that outlives a mek restart (#387): runs are followed in mek's memory, so a deploy while one runs loses its log (the command line says so; run it again).
+
+## Measured
+
+simee at `4e5dbd787` on 2026-12-19 (#276), from a Mac with `mek box run` against mek on Fly (iad), one run of each,
+cost as mek's ledger booked it. Wall time is the command line's, from `mek box run` to its exit; command time is the
+command alone on the machine.
+
+| Run | Box | Wall | Command | Cost |
+| --- | --- | --- | --- | --- |
+| `cargo build --workspace`, cold volume | 16x | 171.3 s | 150.7 s | 4¢ |
+| the same again, nothing changed | 16x | 6.7 s | 1.5 s | 1¢ |
+| one blank line added to `sim-hostclock`'s `lib.rs`, then build | 16x | 68.5 s | 62.1 s | 2¢ |
+| `cargo nextest run --workspace` (12,695 passed, 129 skipped; tests 46.6 s, the rest compiling them) | 16x | 149.4 s | 146.4 s | 3¢ |
+| build on a volume with part of the output (only `sim-api` and the crates above it compiled) | 8x | 42.5 s | 29.8 s | 1¢ |
+| `--net registries`: example.com refused (proxy 403), index.crates.io let through | 16x | 17.8 s | 0.25 s | 1¢ |
+
+Around the command: the machine's start took 1.1 to 4.5 s when one was free and 9.6 to 14.4 s when mek waited for
+one; the source 14.5 s the first time on a volume and about 0.5 s after; the diff, upload and booking 1 to 2.5 s
+together. A deploy while a run went on cut three runs (2¢ lost), which is the restart gap above. That the job user
+can't reach Fly's private network was not settled: a route check from inside the job only answered "Permission
+denied".

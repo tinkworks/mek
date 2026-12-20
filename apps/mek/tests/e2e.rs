@@ -1300,6 +1300,16 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
     }
 }
 
+/// Whether `mek job` refused to run here: a runner Mac whose no-network group this user can't enter
+/// (`Host::refusal`), as on a runner's own owner. The test then has nothing to check on this host.
+fn refused_here(out: &std::process::Output) -> bool {
+    let refused = !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("start `mek job` as a runner slot's user");
+    if refused {
+        eprintln!("skipped: this Mac runs jobs in `_meknonet` and this user can't enter it");
+    }
+    refused
+}
+
 /// Runs the built `mek job` as a machine would, off the runtime's threads.
 async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, token: &str) -> std::process::Output {
     let (url, dir, id, token) = (server.url("http", ""), scratch.join(format!("work-{id}")), id.to_owned(), token.to_owned());
@@ -1329,6 +1339,9 @@ async fn mek_job_runs_its_command_on_the_source_and_reports() {
     let posted = board.post(job_spec(&server, "aaaaaaa1", &["sh", "-c", script], 60));
     let token = posted.token.clone();
     let out = run_job(&server, &scratch, "aaaaaaa1", &token).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!((report.ending, report.exit), (mek_machines::job::Ending::Failed, Some(3)), "{report:?}");
@@ -1377,6 +1390,9 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
     first.env.insert("ANDROID_HOME".to_owned(), "~/android-sdk".to_owned());
     let posted = board.post(first);
     let out = run_job(&server, &scratch, "aaaaaaa3", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     let (log, _) = board.log("aaaaaaa3").expect("log");
@@ -1429,6 +1445,9 @@ async fn mek_job_refuses_a_download_that_isnt_the_pinned_file() {
     };
     let posted = board.post(spec);
     let out = run_job(&server, &scratch, "aaaaaaa5", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!(report.ending, mek_machines::job::Ending::Broken, "{report:?}");
@@ -1445,6 +1464,9 @@ async fn mek_job_kills_a_command_past_its_limit() {
     let (server, board) = job_server(&scratch).await;
     let posted = board.post(job_spec(&server, "aaaaaaa2", &["sleep", "600"], 1));
     let out = run_job(&server, &scratch, "aaaaaaa2", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!(report.ending, mek_machines::job::Ending::TimedOut, "{report:?}");
