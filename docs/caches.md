@@ -1,6 +1,6 @@
 # Caches and tool binaries
 
-Decided by the owner on 2026-12-20, in the review of [#517](https://github.com/tinkworks/mek/pull/517) (it
+Decided by the owner on 2026-12-20, with the answers of the same day to the questions that followed, in the review of [#517](https://github.com/tinkworks/mek/pull/517) (it
 replaces the question #506 raised). **Not built.** What is built today is in
 [machines.md](machines.md#the-fetch-phase) and [design.md](design.md#who-may-write-the-cache). Anything marked
 *Proposal* is not the owner's; *Open* is not decided yet, and nothing here may depend on it.
@@ -17,21 +17,20 @@ One versioned store for every org and repository, so the most used tools are on 
 
 **Decided**
 
+- **The fast path is by approval.** Usage only nominates a verified tool; nothing enters the store's fast path
+  (across all orgs and repositories) without mek's operator approving it in mek's admin tools. A fast-path tool stays
+  in the store while it is on the approved list.
 - **Hash always, signature if any.** A tool is in the store only with a published upstream hash, which mek pins in its
   code (as it pins Bazel and the Android SDK packages today, `crates/mek-machines/src/fetch.rs`). When upstream signs
   its releases, the signature must check too. mek downloads from upstream, checks, and stores that version.
 - **A tool that can't be verified** is not allowed ("known public source binaries should be hashable ... Mek tools that
-  aren't known verifiable binaries that can be checked with their upstream sources should be banned").
+  aren't known verifiable binaries that can be checked with their upstream sources should be banned"). A job that
+  needs one fails and says why, naming the tool and the missing published hash.
+- **Retention:** a version is kept 30 days after its last use. A fast-path tool stays while it is on the approved list.
 - **cargo-xwin's Windows SDK and CRT are allowed, by Microsoft's hashes:** mek checks the files against Microsoft's
   manifest and keeps them in the store. This replaces the `~/.cache/cargo-xwin` cache of #483 and the `shared` level.
 - **Only mek's server writes the store.** A job gets short-lived read-only signed URLs for the exact versions it needs,
   which expire when the job ends. A job can't write, list or read another version.
-
-**Open**
-
-- What happens when a tool can't be verified at a version a repository asks for: the job fails, the tool is skipped, or
-  the call goes to GitHub's runners.
-- How long the store keeps a version no job has used.
 
 **Proposal**
 
@@ -56,19 +55,20 @@ whether it uses a cache and who may write it.
 - **Retention:** 7 days unused, and 10 GB for a repository. Past the size, the least recently used goes first. Both are
   settable.
 - **Cost:** storage and operations count toward the tenant's monthly limit.
-- **Cache groups:** an org can make groups of its repositories and set the size and retention limits for a group.
-
-**Open**
-
-- Who may change a repository's cache settings, and so who may let a pull request write what the default branch reads.
-- Whether the objects the `shared` level wrote (`fetch/<repository>/shared/`) are deleted. Until then nothing reads them
-  and nothing deletes them.
+- **Cache groups:** each repository starts in a group of its own (7 days unused, 10 GB). An org can make groups, set
+  their size and retention, and move repositories in. A group belongs to one org only; only the tool fast path
+  crosses orgs.
+- **Who sets them:** the org's owner and maintainers set groups, limits and each job's read and write rules, in mek's
+  settings, and every change is logged (docs/settings.md, the audit log). The pipeline file may narrow a job's
+  rights, never widen them.
+- **A full group** drops the least recently used first, and writes keep working.
+- **The old `shared/` objects are kept.** They are not read and not deleted.
 
 **Proposal**
 
-- Settings: a job's own option in `mek/pull-request.js` may only narrow what the repository's setting allows. The
-  pipeline is the base branch's, so a pull request can't change it; the repository's code does run on the machine, so a
-  value that lets a pull request write what the default branch reads is the one to guard.
+- Settings: the pipeline is the base branch's, so a pull request can't change it; the repository's code does run on
+  the machine, so a value that lets a pull request write what the default branch reads is the one to log and show in
+  the app.
 - The policy is in the object name's key (`fetch/<repository>/<group>/<policy>/<key>`), so a changed policy never reads
   what another wrote.
 - The level names stay `main` and `pr-<n>` for the default branch's and a pull request's; another branch gets
@@ -90,7 +90,20 @@ whether it uses a cache and who may write it.
 The tool store makes the clean job unnecessary for mek's tools, as their files never come from the slot. It stays
 for a repository's own cache.
 
-## Not decided here
+## Still open
 
-Everything marked *Open*, and: the setting's name and where it is stored (docs/settings.md has the layers), the app's
+Asked of the owner, and nothing may be built on them:
+
+- The admin tools' review of a nominated tool: what the operator sees (the tool, its pinned hash and signature, how many
+  jobs and orgs nominated it), and whether a tool can be withdrawn from the fast path (and what a repository's job then
+  does).
+- What "used" means for the 30 days: a job's signed URL, or the job's end.
+- Whether a repository that is moved to another group takes its cache objects along, or starts empty (*Proposal:* starts
+  empty; the key names the group, so it can't read the old group's objects).
+- How a tenant's monthly limit (cost) is shared among an org's groups, and what happens at the limit: reads still work
+  and writes stop, or the job goes to GitHub's runners (design.md has the rule for machines).
+- A fork's pull request in the tool store: it gets no repository cache; whether it may read the tool fast path
+  (*Proposal:* yes, as tools are public and verified, and the job runs nothing mek didn't pin).
+
+Not decided here: the setting's name and where it is stored (docs/settings.md has the layers), the app's
 view of a cache, and `mek` commands for it (the app and CLI match one to one, AGENTS.md).
