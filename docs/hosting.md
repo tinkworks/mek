@@ -263,10 +263,16 @@ or the check on `Cargo.lock` where the base has no pipeline. Its run is main's, 
 request's answers for the same inputs. For the queue to land on `mek`, the branch's ruleset requires `mek`
 and the merge queue is turned on.
 
-**Don't turn the merge queue on yet if a pipeline has machine jobs.** A group gets no machine, because it
-can hold a fork's pull request and mek doesn't yet ask whose pull requests it holds. Each machine job in a
-group has no answer, so `mek` is red and the group fails. Only the jobs that need no machine, and reused
-answers, can pass.
+**A group gets a machine only when mek knows whose pull requests it holds.** mek asks GitHub, never the branch's
+name (which anyone with push access can give a branch; it is only the pull request to ask about). A group is
+one pull request's when its commit is the one commit after the queue's base, and that pull request is open, for
+the default branch, and its tested merge has the same tree as the group's commit: the group holds the code the
+pull request passed with. Then the group has the rights that pull request has alone: a fork's gets no machine,
+and the check's summary starts with "Pull requests in this group". The group takes every answer of that pull
+request's run, a machine's too, so a group of one that held the tested code runs nothing again. A group of
+several, a pull request pushed to or closed since, or one GitHub can't say anything of is not known: no machine,
+and each machine job in it has no answer, so `mek` is red and the group fails unless every answer is reused.
+Naming the members of a group of several is still to be built. Nothing of this runs while the merge queue is off.
 
 "Re-run" on one of mek's checks needs no permission and no event of its own: GitHub sends `check_run` and
 `check_suite` to every App that may write to Checks ([design.md](design.md#when-someone-presses-re-run)).

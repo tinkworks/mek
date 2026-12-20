@@ -112,6 +112,9 @@ struct MergeGroupEvent {
 #[derive(Deserialize)]
 struct MergeGroup {
     head_sha: String,
+    /// The queue's branch: a name, which anyone with push access can also give a branch. Only a hint.
+    #[serde(default)]
+    head_ref: String,
     base_sha: String,
     base_ref: String,
     #[serde(default)]
@@ -234,7 +237,7 @@ impl Receiver {
         let Some(repository) = self.repositories.iter().find(|r| r.is(&event.repository.full_name)) else { return Answer::Ignored };
         let receipt = time::unix_ms(&*self.clock);
         let made = group.head_commit.and_then(|commit| commit.timestamp).as_deref().and_then(time::rfc3339_ms);
-        let kind = Kind::Group(GroupJob { head, base, base_ref: group.base_ref, made, receipt });
+        let kind = Kind::Group(GroupJob { head, head_ref: group.head_ref, base, base_ref: group.base_ref, made, receipt });
         let job = Job { repository: repository.clone(), kind, installation: event.installation.id };
         if self.queue.push(job) { Answer::Queued } else { Answer::Busy }
     }

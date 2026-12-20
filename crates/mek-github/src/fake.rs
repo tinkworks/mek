@@ -126,6 +126,14 @@ pub fn group_delivery(action: &str, head_sha: &str, base_sha: &str, base_ref: &s
     .into_bytes()
 }
 
+/// [`group_delivery`] for the group of pull request `number`, as the queue names its branch.
+pub fn group_delivery_of(head_sha: &str, base_sha: &str, number: u64) -> Vec<u8> {
+    let mut body: Value =
+        serde_json::from_slice(&group_delivery("checks_requested", head_sha, base_sha, "refs/heads/trunk")).unwrap_or_default();
+    body["merge_group"]["head_ref"] = json!(format!("refs/heads/gh-readonly-queue/{DEFAULT_BRANCH}/pr-{number}-{base_sha}"));
+    body.to_string().into_bytes()
+}
+
 /// [`group_delivery`] for a group whose commit the queue made at `timestamp`.
 pub fn group_delivery_at(action: &str, head_sha: &str, base_sha: &str, base_ref: &str, timestamp: &str) -> Vec<u8> {
     let mut body: Value = serde_json::from_slice(&group_delivery(action, head_sha, base_sha, base_ref)).unwrap_or_default();
@@ -197,6 +205,8 @@ struct State {
     files: BTreeMap<(String, String), Vec<u8>>,
     /// Each commit's parents, for those that tests make.
     parents: BTreeMap<String, Vec<String>>,
+    /// The tree of a commit that has one of another's; a commit with no entry has a tree of its own, named by its id.
+    trees: BTreeMap<String, String>,
     files_read: Vec<String>,
     /// Every contents, tree and compare read, as `path@commit` or the call: what a skipped job must not add to.
     reads: Vec<String>,
@@ -404,6 +414,13 @@ impl FakeGithub {
             pull.merge = Merge::Made(merge.to_owned());
         }
         state.parents.insert(merge.to_owned(), parents);
+    }
+
+    /// Commit `other` holds the same files as `of`: they have one tree, as a group and the merge it was tested as do.
+    pub fn same_tree(&self, of: &str, other: &str) {
+        let mut state = lock(&self.state);
+        let tree = state.trees.get(of).cloned().unwrap_or_else(|| of.to_owned());
+        state.trees.insert(other.to_owned(), tree);
     }
 
     /// The pull request can't be merged into its target.
@@ -777,7 +794,8 @@ impl State {
         if let Some(at) = path.strip_prefix("/git/commits/") {
             return self.parents.get(at).map_or_else(missing, |parents| {
                 let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
-                ok(&json!({"sha": at, "parents": parents}))
+                let tree = self.trees.get(at).map_or(at, String::as_str);
+                ok(&json!({"sha": at, "parents": parents, "tree": {"sha": tree}}))
             });
         }
         if let Some(tree) = path.strip_prefix("/git/trees/").and_then(|p| p.strip_suffix("?recursive=1")) {

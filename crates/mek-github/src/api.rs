@@ -741,6 +741,20 @@ impl InstallationApi<'_> {
         answer.parents.into_iter().map(|parent| Sha::parse(parent.sha, what)).collect()
     }
 
+    /// The id of a commit's tree: two commits with one tree hold the same files, whatever their parents.
+    pub(crate) async fn tree_of(&self, at: &Sha) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Tree {
+            sha: String,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            tree: Tree,
+        }
+        let answer: Answer = self.get("reading a commit's tree", &format!("/git/commits/{at}")).await?;
+        Ok(Sha::parse(answer.tree.sha, "reading a commit's tree")?.to_string())
+    }
+
     /// `Cargo.lock` at the root, at the commit.
     pub(crate) async fn lockfile(&self, at: &Sha) -> Result<File, Error> {
         self.file("reading Cargo.lock", at, "Cargo.lock", crate::lock::MAX_LOCK).await
