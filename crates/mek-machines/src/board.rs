@@ -182,6 +182,7 @@ mod tests {
             env: BTreeMap::new(),
             time_limit_secs: 60,
             overlay: Vec::new(),
+            git: false,
             network: crate::job::Network::None,
         }
     }

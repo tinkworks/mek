@@ -103,7 +103,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
     }
     let fetching = Instant::now();
-    let sourced = with_overlay(source(&spec.source, &src, &host).await, &spec, &mek, &host, &mut phases).await;
+    let sourced = with_overlay(source(&spec, &src, &host).await, &spec, &mek, &host, &mut phases).await;
     phases.source_ms = ms(fetching.elapsed());
     let fetched = match sourced {
         Ok(src) => {
@@ -395,22 +395,33 @@ impl Mek {
     }
 }
 
-/// Fetches `source` into `dir`.
 /// The source, and where it is: on a warm slot, the slot's checkout moved to the commit ([`checkout`]), handed to
-/// `job`; anywhere else, or when that fails, the tarball unpacked into `dir`.
-async fn source(source: &Source, dir: &Path, host: &Host) -> anyhow::Result<PathBuf> {
-    let Source::Tarball { url, token, commit } = source;
-    if let (Some(cache), Some((owner, name))) = (job_cache().filter(|_| host.switches_user()), checkout::github_repo(url)) {
+/// `job`; else, for a job that reads git (`Spec::git`), the commit fetched into `dir` with a `.git` of its own
+/// ([`checkout::git_source`]); else the tarball unpacked into `dir`. A slot's checkout that fails falls back to
+/// the next of these. A failure to fetch with git is an error, not a tarball without the `.git` the job needs: the
+/// report is `Broken`, which says nothing about the repository's tests.
+async fn source(spec: &Spec, dir: &Path, host: &Host) -> anyhow::Result<PathBuf> {
+    let Source::Tarball { url, token, commit } = &spec.source;
+    let repo = checkout::github_repo(url);
+    if let (Some(cache), Some((owner, name))) = (job_cache().filter(|_| host.switches_user()), repo) {
         let moved = {
             let (cache, owner, name, token, commit) = (cache.clone(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
             tokio::task::spawn_blocking(move || checkout::checkout(&cache, &owner, &name, &token, &commit)).await?
         };
         match moved.and_then(|src| host.give(&src).map(|()| src)) {
             Ok(src) => return Ok(src),
-            Err(e) => tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: the tarball instead"),
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: another source instead"),
         }
     }
-    fetch(source, dir).await?;
+    if spec.git {
+        let (owner, name) = repo.context("this job reads git, and the source isn't a GitHub repository mek can fetch with git")?;
+        let (dir, owner, name, token, commit) = (dir.to_path_buf(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
+        // Left for the hand-over to `job` with the rest of the source (`Host::hand_over`).
+        return tokio::task::spawn_blocking(move || checkout::git_source(&dir, &owner, &name, &token, &commit))
+            .await?
+            .context("preparing git for the job failed (mek's own step, not the repository's tests)");
+    }
+    fetch(&spec.source, dir).await?;
     Ok(dir.to_path_buf())
 }
 

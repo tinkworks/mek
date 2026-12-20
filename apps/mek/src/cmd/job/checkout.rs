@@ -73,6 +73,42 @@ pub(super) fn checkout(cache: &Path, owner: &str, name: &str, token: &str, commi
     Ok(src)
 }
 
+/// Puts commit `commit` of `owner/name` in `dir` with a `.git` of its own, for a job on a machine with no slot's
+/// checkout: `git fetch --depth=1` of the commit, then a checkout. Runs as root, with the network, before the job's own
+/// commands, and answers `dir`.
+///
+/// Every object of the commit is in `.git` (a shallow fetch with its blobs, not a partial one: a partial clone
+/// fetches blobs lazily, which a job with no network can't), so `git status`, `diff`, `ls-files`, `archive HEAD` and
+/// `check-attr` answer offline. The `.git` has no remote, no promisor and no credential: the token goes in git's
+/// environment for the fetch, never in its arguments or a file, and the URL is an argument, not a configured remote.
+/// Measured on simee at efcc966 (2026-12-20, a cloud VM in Oregon, not a Fly region): the fetch took 3.7 s and the
+/// checkout 1.4 s, 64 MB, against 4.8 s and 1.8 s for the tarball (docs/machines.md, "Git on every machine").
+pub(super) fn git_source(dir: &Path, owner: &str, name: &str, token: &str, commit: &str) -> anyhow::Result<PathBuf> {
+    fetch_git(dir, &format!("https://github.com/{owner}/{name}.git"), token, commit)
+}
+
+/// [`git_source`] from `url`.
+fn fetch_git(dir: &Path, url: &str, token: &str, commit: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "not a commit: {commit:?}");
+    anyhow::ensure!(!dir.join(".git").exists(), "{} has a .git already", dir.display());
+    std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+    anyhow::ensure!(std::fs::read_dir(dir)?.next().is_none(), "{} isn't empty", dir.display());
+    let dot = dir.join(".git");
+    let git = Git { dir: &dot, work: Some(dir), token };
+    // No template: its sample hooks are not for a job to find.
+    git.run(&["init", "-q", "--template="])?;
+    // What the job's own git reads (as the job user, with no hooks to disable): the size and mtime that a hand-over
+    // to `job` leaves alone, as for a slot (`Git::command`).
+    for (key, value) in [("core.checkStat", "minimal"), ("core.trustctime", "false"), ("gc.auto", "0")] {
+        git.run(&["config", key, value])?;
+    }
+    git.run(&["fetch", "-q", "--no-tags", "--depth=1", url, commit])?;
+    git.run(&["checkout", "-q", "--force", "--detach", commit])?;
+    let head = git.output(&["rev-parse", "HEAD"])?;
+    anyhow::ensure!(head.trim() == commit, "the checkout is at {}, not {commit}", head.trim());
+    Ok(dir.to_path_buf())
+}
+
 /// Makes `<src>/.git` for the job: `HEAD` at `commit`, the checkout's index, and the objects of `git_dir` borrowed
 /// through `objects/info/alternates`, so `git archive HEAD`, `git ls-files` and `git status` answer as in a clone. No
 /// remote and no promisor: a job has no network, and every blob of `commit` is there after the checkout. Measured
@@ -282,6 +318,93 @@ mod tests {
         assert_eq!(job(&["ls-files"]), "a.txt");
         assert_eq!(job(&["status", "--porcelain"]), "", "{}", job(&["status"]));
         assert_eq!(job(&["show", "HEAD:a.txt"]), "a", "the blobs come from the repository");
+    }
+
+    /// `git` with `args` in `dir`, as a job's own would be: no configuration but the repository's, answering its output.
+    #[expect(clippy::disallowed_methods, reason = "git itself is what the job's `.git` must satisfy")]
+    fn git_in(dir: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", home)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .expect("git")
+    }
+
+    fn git_out(dir: &Path, home: &Path, args: &[&str]) -> String {
+        let out = git_in(dir, home, args);
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn a_machine_with_no_checkout_fetches_the_commit_with_a_git_that_answers_offline() {
+        let scratch = mek_testkit::Scratch::new("git-source");
+        let (origin, dir) = (scratch.path().join("origin"), scratch.path().join("src"));
+        std::fs::create_dir_all(origin.join("scripts")).expect("origin");
+        let git = |args: &[&str]| git_out(&origin, scratch.path(), args);
+        git(&["init", "-q"]);
+        std::fs::write(origin.join("old.txt"), "old\n").expect("old");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        std::fs::write(origin.join("scripts/test.sh"), "#!/bin/sh\ntrue\n").expect("script");
+        std::fs::write(origin.join(".gitattributes"), "*.sh text eol=lf\n").expect("attributes");
+        git(&["add", "."]);
+        git(&["update-index", "--chmod=+x", "scripts/test.sh"]);
+        git(&["commit", "-qm", "two"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        let url = format!("file://{}", origin.display());
+        let token = "not-a-real-token-for-tests";
+        assert_eq!(fetch_git(&dir, &url, token, &commit).expect("fetched"), dir);
+
+        // Offline: the repository it came from is gone, and nothing was left to ask for a blob.
+        std::fs::remove_dir_all(&origin).expect("origin gone");
+        let job = |args: &[&str]| git_out(&dir, scratch.path(), args);
+        assert_eq!(job(&["rev-parse", "HEAD"]), commit);
+        assert_eq!(job(&["status", "--porcelain"]), "", "{}", job(&["status"]));
+        assert_eq!(job(&["ls-files"]), ".gitattributes\nold.txt\nscripts/test.sh");
+        assert_eq!(job(&["diff", "--stat"]), "");
+        assert_eq!(job(&["show", "HEAD:old.txt"]), "old");
+        assert!(git_in(&dir, scratch.path(), &["archive", "HEAD", "-o", "/dev/null"]).status.success(), "archive HEAD");
+        assert!(job(&["check-attr", "eol", "scripts/test.sh"]).ends_with("eol: lf"));
+        std::fs::write(dir.join("old.txt"), "changed\n").expect("edit");
+        assert_eq!(job(&["diff", "--name-only"]), "old.txt", "a change shows");
+
+        // Nothing it shouldn't have: no remote, no promisor, no credential, no hooks.
+        assert_eq!(job(&["remote"]), "");
+        let config = std::fs::read_to_string(dir.join(".git/config")).expect("config");
+        assert!(!config.contains("promisor") && !config.contains("url") && !config.contains("extraheader"), "{config}");
+        assert!(!dir.join(".git/hooks").exists(), "no sample hooks");
+        let mut todo = vec![dir.join(".git")];
+        while let Some(path) = todo.pop() {
+            if path.is_dir() {
+                todo.extend(std::fs::read_dir(&path).expect("list").map(|e| e.expect("entry").path()));
+            } else if let Ok(text) = std::fs::read(&path) {
+                assert!(!text.windows(token.len()).any(|w| w == token.as_bytes()), "the token is in {}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_fetch_is_an_error_and_a_source_that_isn_t_empty_or_has_a_git_is_refused() {
+        let scratch = mek_testkit::Scratch::new("git-source-fails");
+        let commit = "a".repeat(40);
+        let dir = scratch.path().join("src");
+        let missing = format!("file://{}", scratch.path().join("nowhere").display());
+        let why = format!("{:#}", fetch_git(&dir, &missing, "t", &commit).expect_err("no such repository"));
+        assert!(why.contains("git fetch failed"), "{why}");
+        assert!(fetch_git(&dir, &missing, "t", &commit).is_err(), "a .git left by the failure is no source to reuse");
+        let full = scratch.path().join("full");
+        std::fs::create_dir_all(&full).expect("full");
+        std::fs::write(full.join("a"), "a").expect("a");
+        assert!(format!("{:#}", fetch_git(&full, &missing, "t", &commit).expect_err("not empty")).contains("isn't empty"));
+        assert!(fetch_git(&full, &missing, "t", "HEAD").is_err(), "a full commit id only");
     }
 
     #[test]

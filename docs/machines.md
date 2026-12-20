@@ -66,7 +66,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
 - **Which jobs:** only the functions that build: cargo's (`check`, `coverage`, `docs`, `features`, `lint`, `test`)
   and `bazel`, whose `~/.cache` (Bazel's output base and repository cache) is the volume's `home-cache`, kept between
   jobs. An Android build also outgrows a machine's 8 GB root file system: simee's ran out of room extracting the JDK
-  on 2026-12-19. `format` and the shell and Python checks take a clean machine and leave the slots free.
+  on 2026-12-19. `format` and the shell and Python checks take a spare or a clean machine and leave the slots free,
+  `shellTest` too: it reads git, which [every machine has](#git-on-every-machine).
 - **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
   that change what cargo compiles, so test shards over different packages are one kind), else one that has run
   none, else any.
@@ -226,8 +227,45 @@ On 2026-12-19, in a cloud dev container (x86_64), built with `docker build -f ci
 | The machine functions' tools (2026-12-19, layers built alone on `ubuntu:24.04` with `docker build`) | 70 MB unpacked: shellcheck 16 MB, shfmt 3.6 MB, actionlint 6 MB, zizmor 40 MB, cargo-llvm-cov 4.6 MB; yamllint 47 MB on a bare Ubuntu with its Python, less here where packages.txt has python3 |
 | A job: repo-rules at 03c924e, `cargo fetch --locked` then `cargo nextest run --offline` | 11.4 s in all: spec 4 ms, fetch and unpack 1.4 s, prepare and run 9.4 s; 49 of 50 tests passed |
 
-The test that failed reads `git ls-files`: a tarball has no `.git`. Tests that need git history wait for
-mek's own git service ([#185](https://github.com/tinkworks/mek/issues/185)), which gives a real checkout.
+The test that failed reads `git ls-files`: a tarball has no `.git`. A job that reads git gets one on any machine
+([Git on every machine](#git-on-every-machine)).
+
+## Git on every machine
+
+`shellTest` runs scripts that read git (`git ls-files`, `git archive HEAD`, `git check-attr`). A tarball has no
+`.git`, so until [#410](https://github.com/tinkworks/mek/issues/410) the function waited for a slot, whose checkout
+has one: on simee (4 slots) a shell test held a slot for 379.80 s on pull request 4590 (2026-12-20), and when none
+came in about 4 minutes the job was refused and the verdict went red for no fault of the change.
+
+Now a job that reads git (`Spec::git`, set by `commands::needs_git`) takes a spare or a clean machine like any
+non-build, and its machine fetches the commit with git instead of the tarball (`checkout::git_source`):
+`git fetch --depth=1` of the merge commit by URL, with the job's token in git's environment, then a checkout.
+
+- **Offline:** the shallow fetch brings the commit's blobs, so every object is in `.git` and `git status`, `diff`,
+  `ls-files`, `archive HEAD` and `check-attr` answer with no network (the tests run `git` in a `unshare -rn`
+  namespace on simee, and a unit test deletes the origin first). A partial clone (`--filter=blob:none`) would fetch
+  blobs lazily at checkout, which a job with no network can't.
+- **Credentials:** none in `.git`: no remote (the URL is an argument), no promisor, no configured header, no hooks
+  (`init --template=`); a unit test looks for the token in every file under `.git`. The history is one commit.
+- **A failure** to fetch is `Broken` with "preparing git for the job failed (mek's own step, not the repository's
+  tests)", never a tarball without the `.git` the job needs, so a red `shellTest` is the repository's.
+- **A slot** that runs a job that reads git keeps using its checkout's `.git`.
+
+Measured on 2026-12-20 for simee at efcc966 (13,913 files, a 64 MB tarball), from a cloud VM in Oregon on a public
+connection with no token. It is not a Fly region, so these show the relative cost; the job's own region is still to
+measure after the deploy (`phases.source_ms` in the job's report):
+
+| Source | Time | Bytes |
+| --- | --- | --- |
+| Tarball: download, then unpack | 4.8 s + 1.8 s | 63.8 MB |
+| `git fetch --depth=1`, then checkout (**used**) | 3.7 s + 1.4 s | 64.5 MB in `.git` |
+| `git fetch --depth=1 --filter=blob:none`, then checkout | 0.5 s + 9.5 s | 0.6 MB, then the blobs one request later |
+| `git fetch --filter=blob:none` (all commits and trees), then checkout | 0.6 s + 6.8 s | 6.1 MB, then the blobs |
+
+The shallow fetch with blobs costs about the tarball's time and, being one transfer, doesn't depend on more round
+trips. The blobless options are slower in total, because the checkout's blobs come in a second request, and leave
+a promisor that fails offline unless the checkout fetched everything. mek's own mirror ([#51](https://github.com/tinkworks/mek/issues/51))
+wasn't measured: it isn't running outside Fly, and it would add a service every job depends on for no fewer bytes.
 
 ## Spare machines
 

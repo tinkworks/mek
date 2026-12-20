@@ -87,6 +87,7 @@ mod tests {
             env: BTreeMap::new(),
             time_limit_secs: 600,
             overlay: Vec::new(),
+            git: false,
             network: mek_machines::job::Network::None,
         }
     }

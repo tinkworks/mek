@@ -976,21 +976,9 @@ impl Context<'_> {
         let size = if place.is_some() { Size::OWN } else { Size::PERFORMANCE_8X };
         let tenant = self.repository.split('/').next().unwrap_or_default().to_owned();
         let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
-        // Only a build gains from a warm slot (`commands::warms`): anything else takes a clean machine and leaves the slots free.
-        // A build waits a while for a busy slot (`commands::WARM_PATIENCE`), and one that outgrows a clean machine's disk
-        // (`commands::needs_room`) waits for as long as it takes. One that reads git (`commands::needs_git`) waits too and never takes anything
-        // but a slot: only a slot's source has a `.git`. It takes the slot that last ran its kind (`commands::kind`).
-        let pool = commands::warms(&job.function).then(|| Pool {
-            repo: self.repository.clone(),
-            kind: commands::kind(&job.function, options_of(&job.arguments)),
-            wait: if commands::needs_git(&job.function) {
-                Wait::Slot
-            } else if commands::needs_room(&job.function) {
-                Wait::Always
-            } else {
-                Wait::For(commands::WARM_PATIENCE)
-            },
-        });
+        // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
+        // commit with a `.git`, `Spec::git`), takes a spare or a clean machine and leaves the slots free.
+        let pool = pool_for(&self.repository, &job.function, &job.arguments);
         tokio::spawn(machines.run(tenant, pool, job.id.to_string(), size, spec))
     }
 
@@ -1036,6 +1024,7 @@ impl Context<'_> {
             env: command.env,
             time_limit_secs: command.limit_secs,
             overlay: Vec::new(),
+            git: commands::needs_git(function),
             network: mek_machines::job::Network::None,
         }
     }
@@ -2118,9 +2107,31 @@ fn job_list<'a>(jobs: impl Iterator<Item = &'a Job>) -> String {
     findings(&[("Jobs", &lines)])
 }
 
+/// Where a machine function's job may run: a slot of `repository`'s for a build, none for the rest. A build waits a
+/// while for a busy slot ([`commands::WARM_PATIENCE`]), one that outgrows a clean machine's disk
+/// ([`commands::needs_room`]) as long as it takes.
+fn pool_for(repository: &str, function: &str, arguments: &Value) -> Option<Pool> {
+    commands::warms(function).then(|| Pool {
+        repo: repository.to_owned(),
+        kind: commands::kind(function, options_of(arguments)),
+        wait: if commands::needs_room(function) { Wait::Always } else { Wait::For(commands::WARM_PATIENCE) },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_that_reads_git_takes_no_slot_and_asks_for_a_git_source() {
+        let none = json!([]);
+        assert_eq!(pool_for("o/r", "shellTest", &none), None, "a spare or a clean machine, at once, never waiting for a slot");
+        assert_eq!(pool_for("o/r", "format", &none), None);
+        let build = pool_for("o/r", "test", &none).expect("a build takes a slot");
+        assert_eq!((build.repo.as_str(), build.wait), ("o/r", Wait::For(commands::WARM_PATIENCE)));
+        assert_eq!(pool_for("o/r", "bazel", &none).map(|p| p.wait), Some(Wait::Always));
+        assert!(commands::needs_git("shellTest") && !commands::needs_git("test"));
+    }
 
     /// A job's arguments are a list of one object, which the kind once didn't look into (#451's review).
     #[test]
