@@ -103,7 +103,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` (root file system and volume,
   used and free), and a fetch phase that fails with either under 1 GiB free says the disk filled.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
-  repository. A fork never gets a machine.
+  repository. A fork never gets a machine: a machine function in its pull request has no answer, so `mek` is red. Nor
+  does a merge group, as it can hold a fork's pull request and mek doesn't ask whose commits it has.
 - **Paid for:** each job its own run, from its `start` event to the `exit` after it. The volumes every month, run
   or not: Fly's $0.15 per GB, booked in the owner's budget when mek starts (`auto-mobile-oss/simee=2:100` is
   $30 of a month).
