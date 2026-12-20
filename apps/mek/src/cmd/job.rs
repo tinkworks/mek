@@ -13,10 +13,11 @@
 //! A runner passes `MEK_JOB_CACHE`, a directory its slot keeps between jobs: `CARGO_HOME` and
 //! `CARGO_TARGET_DIR` go there, with the slot's own `RUSTUP_HOME` and `cargo/bin` first on `PATH`, so a
 //! Mac builds warm as its self-hosted GitHub runner does. Only a
-//! runner of the owner's repositories sets it, so what one job leaves is read by the owner's next.
+//! runner of the owner's repositories sets it, so what one job leaves is read by the owner's next. There a cargo
+//! build is incremental unless its call says not to (`incremental`).
 
 use std::collections::BTreeMap;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,7 @@ use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec
 mod checkout;
 mod egress;
 mod fetching;
+mod incremental;
 mod overlay;
 mod proxy;
 
@@ -158,9 +160,31 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     box_bazel_rc(&spec, &home, &host, &mek).await;
     let running = Instant::now();
     let workdir = src.join(&spec.workspace);
-    let executed = execute(&spec, &workdir, &home, &host, &mek).await;
+    let target = incremental::where_kept(&mut spec, job_cache().as_deref());
+    // Before the command and not after the report, which is when mek stops a slot's machine.
+    if let Some(target) = &target {
+        prune(target, &host);
+    }
+    let executed = execute_kept(&spec, target.as_deref(), &workdir, &home, &host, &mek).await;
     drop(proxy);
-    let (ending, exit, summary) = match executed {
+    let (ending, exit, summary) = ended(executed, &spec);
+    phases.run_ms = ms(running.elapsed());
+    mek.report(&Report { ending, exit, summary, phases }).await
+}
+
+/// Holds the incremental state in `target` under its limit; a failure is only logged.
+fn prune(target: &Path, host: &Host) {
+    host.end_job_processes();
+    match incremental::prune(target, incremental::MAX_STATE) {
+        Ok(0) => {}
+        Ok(bytes) => tracing::info!(bytes, "dropped the oldest incremental state"),
+        Err(e) => tracing::warn!(error = %e, "pruning the incremental state"),
+    }
+}
+
+/// What the report says of how the command ended.
+fn ended(executed: anyhow::Result<Ran>, spec: &Spec) -> (Ending, Option<i32>, String) {
+    match executed {
         Ok(Ran { exit: Some(0), .. }) => (Ending::Passed, Some(0), format!("{} passed", spec.function)),
         Ok(Ran { exit: Some(code), .. }) => (Ending::Failed, Some(code), format!("{} failed with exit code {code}", spec.function)),
         Ok(Ran { timed_out: true, .. }) => {
@@ -168,9 +192,28 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         Ok(Ran { .. }) => (Ending::Failed, None, format!("{} ended by a signal", spec.function)),
         Err(e) => (Ending::Broken, None, format!("{} didn't start: {e:#}", spec.function)),
+    }
+}
+
+/// [`execute`], and once more in what is left of the job's time when it failed on the state in `target`, the kept
+/// target directory of an incremental build, which is dropped first.
+async fn execute_kept(spec: &Spec, target: Option<&Path>, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<Ran> {
+    let began = Instant::now();
+    let ran = execute(spec, dir, home, host, mek).await?;
+    let (Some(target), Some(stale)) = (target, &ran.stale) else { return Ok(ran) };
+    host.end_job_processes();
+    let dropped = incremental::drop_state(target, stale);
+    let left = spec.time_limit_secs.saturating_sub(began.elapsed().as_secs());
+    let next = match &dropped {
+        Ok(()) if left > 0 => "dropped the incremental state, running it once more".to_owned(),
+        Ok(()) => "dropped the incremental state, but the job's time is up".to_owned(),
+        Err(e) => format!("dropping the incremental state failed: {e}"),
     };
-    phases.run_ms = ms(running.elapsed());
-    mek.report(&Report { ending, exit, summary, phases }).await
+    mek_core::clock::lock(&mek.held).extend_from_slice(format!("mek job: {}: {next}\n", stale.why).as_bytes());
+    if dropped.is_err() || left == 0 {
+        return Ok(ran);
+    }
+    execute(&Spec { time_limit_secs: left, ..spec.clone() }, dir, home, host, mek).await
 }
 
 /// [`bazel_rc`] for a box run with a remote cache; a failure is a line in the log, and the run goes on without it.
@@ -625,6 +668,8 @@ enum Flush {
 struct Ran {
     exit: Option<i32>,
     timed_out: bool,
+    /// It failed on a kept target directory's state, as its stderr says, not on the code.
+    stale: Option<incremental::Stale>,
 }
 
 /// What this host lets `mek job` do to keep a command in: who it is, and which tools it has.
@@ -764,9 +809,9 @@ impl Host {
         Ok(())
     }
 
-    /// Ends every process of the `job` user, so none is left to change the files about to be cached:
-    /// a build server `prepare` started, or anything it left behind.
-    #[expect(clippy::disallowed_methods, reason = "once per saved cache: pkill ends what `prepare` left")]
+    /// Ends every process of the `job` user, so none is left to change the files about to be cached or dropped:
+    /// a build server `prepare` started, or anything a command left behind.
+    #[expect(clippy::disallowed_methods, reason = "a few times per job: pkill ends what its commands left")]
     fn end_job_processes(&self) {
         if self.switches_user() {
             let _ = Command::new("pkill").args(["-KILL", "-u", "job"]).status();
@@ -1110,23 +1155,11 @@ async fn run_logged(
     let mut first = std::mem::take(&mut *mek_core::clock::lock(&mek.held));
     first.extend_from_slice(note.as_bytes());
     let log = Arc::new(Mutex::new(first));
-    let readers =
-        [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as _)]
-            .into_iter()
-            .flatten()
-            .map(|mut pipe| {
-                let log = log.clone();
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 16 << 10];
-                    while let Ok(n) = pipe.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        mek_core::clock::lock(&log).extend_from_slice(&buf[..n]);
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let readers = [
+        child.stdout.take().map(|s| read_into(s, log.clone(), None)),
+        child.stderr.take().map(|s| read_into(s, log.clone(), Some(stderr.clone()))),
+    ];
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
     let mut sent = Instant::now();
@@ -1162,9 +1195,11 @@ async fn run_logged(
             () = tick => {}
         }
     };
-    for r in readers {
+    for r in readers.into_iter().flatten() {
         let _ = r.join();
     }
+    let exit = if timed_out { None } else { status.code() };
+    let stale = incremental::stale(exit, &String::from_utf8_lossy(&mek_core::clock::lock(&stderr)));
     let line = format!("mek job: `{}` took {:.2} s\n", shown.join(" "), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
     if flush == Flush::Later {
@@ -1175,7 +1210,7 @@ async fn run_logged(
         }
         let rest = std::mem::take(&mut *mek_core::clock::lock(&log));
         mek_core::clock::lock(&mek.held).extend_from_slice(&rest);
-        return Ok(Ran { exit: if timed_out { None } else { status.code() }, timed_out });
+        return Ok(Ran { exit, timed_out, stale });
     }
     // The rest of the log, waited for a little: a mek that is restarting doesn't hold up the next command (a piece
     // it can't take is dropped either way, as the report still counts).
@@ -1194,7 +1229,30 @@ async fn run_logged(
         let over = held.len().saturating_sub(MAX_LOG);
         held.drain(..over);
     }
-    Ok(Ran { exit: if timed_out { None } else { status.code() }, timed_out })
+    Ok(Ran { exit, timed_out, stale })
+}
+
+/// Reads `pipe` to its end into `log`, and its last [`incremental::MAX_STDERR`] bytes into `end`.
+fn read_into(
+    mut pipe: impl Read + Send + 'static,
+    log: Arc<Mutex<Vec<u8>>>,
+    end: Option<Arc<Mutex<Vec<u8>>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 << 10];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            mek_core::clock::lock(&log).extend_from_slice(&buf[..n]);
+            if let Some(end) = &end {
+                let mut end = mek_core::clock::lock(end);
+                end.extend_from_slice(&buf[..n]);
+                let over = end.len().saturating_sub(incremental::MAX_STDERR);
+                end.drain(..over);
+            }
+        }
+    })
 }
 
 fn kill(child: &mut Child) {

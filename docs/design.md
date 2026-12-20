@@ -304,9 +304,9 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `lint({ features, target, ... })` | clippy, warnings fail; takes the build options below | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail; takes the build options below | the toolchain |
-| `test({ features, packages, env, profile, threads, ignored, filter, partition, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests | nextest |
+| `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
-| `features({ runs })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
+| `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
 | `pythonTest({ paths })` | `python3 -I -m unittest discover -s` each directory `paths` names | Ubuntu's python3 |
 | `textLint({ tools })` | spelling and links: `typos`, and `lychee --offline` (links within the repository, as its `lychee.toml` says, or else in the Markdown); `tools` picks some | pinned in mek's image |
 | `shellLint({ tools })` | shell scripts and workflows: shellcheck and `shfmt -d` over the scripts `shfmt -f` finds (less what `.editorconfig` ignores), actionlint and zizmor over `.github/workflows`, `yamllint --strict` where the repository has a yamllint config; `tools` picks some, in that order | pinned in mek's image |
@@ -330,6 +330,10 @@ pass cargo (#163):
 - `cfg`: names for `--cfg`, on that target's rustflags, such as `simee_no_apple_sdk`.
 - `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `CARGO*`, `RUSTC*`, `RUSTFLAGS`,
   `PATH`, `HOME` or `LD_PRELOAD`, and no value with `://`.
+- `incremental`: true or false sets `CARGO_INCREMENTAL` to 1 or 0, which wins over the profile's own; also `test`'s,
+  `coverage`'s and `features`'. By default it is on where the job's target directory is kept (a warm slot, a runner's
+  slot, a box) and left to the profile on a clean machine, where the state would be thrown away
+  ([machines.md](machines.md#warm-slots)).
 - `workspace`: the directory of another workspace in the repository, such as `desktop`; the root's by default.
 
 A function that needs more than one command runs `mek tool` on the machine, mek's own code (`apps/mek/src/cmd/tool.rs`),

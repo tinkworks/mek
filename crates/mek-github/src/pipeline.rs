@@ -975,7 +975,7 @@ impl Context<'_> {
         // but a slot: only a slot's source has a `.git`. It takes the slot that last ran its kind (`commands::kind`).
         let pool = commands::warms(&job.function).then(|| Pool {
             repo: self.repository.clone(),
-            kind: commands::kind(&job.function, &job.arguments),
+            kind: commands::kind(&job.function, options_of(&job.arguments)),
             wait: if commands::needs_git(&job.function) {
                 Wait::Slot
             } else if commands::needs_room(&job.function) {
@@ -2110,6 +2110,19 @@ fn job_list<'a>(jobs: impl Iterator<Item = &'a Job>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job's arguments are a list of one object, which the kind once didn't look into (#451's review).
+    #[test]
+    fn a_jobs_kind_reads_its_options() {
+        let kind = |options: Value| {
+            let given = arguments("lint", &["incremental", "target"], Some(json!([options]))).expect("options");
+            commands::kind("lint", options_of(&given))
+        };
+        assert_eq!(kind(json!({})), "lint");
+        assert_eq!(kind(json!({"incremental": true})), "lint");
+        assert_eq!(kind(json!({"incremental": false})), r#"lint {"incremental":false}"#);
+        assert_ne!(kind(json!({"target": "wasm32-unknown-unknown"})), "lint");
+    }
 
     #[test]
     fn a_machine_jobs_time_line_attributes_every_millisecond() {
