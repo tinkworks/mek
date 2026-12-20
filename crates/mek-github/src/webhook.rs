@@ -450,7 +450,7 @@ mod tests {
     use mek_core::cache::BoxFut;
     use mek_settings::action::Entry;
     use mek_settings::action::{Name, Principal};
-    use mek_settings::trust::{ChangeError, Level, StoreError};
+    use mek_settings::trust::{Accepted, ChangeError, Level, StoreError, Transfer};
     use serde_json::json;
 
     fn receiver() -> Receiver {
@@ -495,6 +495,18 @@ mod tests {
             unimplemented!("not used")
         }
         fn undo<'a>(&'a self, _: &'a Name, _: &'a Principal, _: u64) -> BoxFut<'a, Result<Entry, ChangeError>> {
+            unimplemented!("not used")
+        }
+        fn transfer<'a>(&'a self, _: &'a Name) -> BoxFut<'a, Result<Option<Transfer>, StoreError>> {
+            unimplemented!("not used")
+        }
+        fn start_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal, _: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>> {
+            unimplemented!("not used")
+        }
+        fn withdraw_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal) -> BoxFut<'a, Result<Entry, ChangeError>> {
+            unimplemented!("not used")
+        }
+        fn accept_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal) -> BoxFut<'a, Result<Accepted, ChangeError>> {
             unimplemented!("not used")
         }
     }

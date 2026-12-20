@@ -257,6 +257,17 @@ added at any time:
 | --- | --- | --- |
 | Merge queues | read | the `merge_group` event |
 
+and the event `Merge group`, subscribed in the App's settings. A `checks_requested` group on the default
+branch gets the checks of the base's pipeline (never one that the group brings) on the group's own commit,
+or the check on `Cargo.lock` where the base has no pipeline. Its run is main's, so it reuses a pull
+request's answers for the same inputs. For the queue to land on `mek`, the branch's ruleset requires `mek`
+and the merge queue is turned on.
+
+**Don't turn the merge queue on yet if a pipeline has machine jobs.** A group gets no machine, because it
+can hold a fork's pull request and mek doesn't yet ask whose pull requests it holds. Each machine job in a
+group has no answer, so `mek` is red and the group fails. Only the jobs that need no machine, and reused
+answers, can pass.
+
 Recording an organization's first owner (#481) needs one more, which the owner adds in the App's settings. It
 can be added at any time, because no other token asks for it: the only request that does asks for a token of
 its own, `members: read` and no repository, and never `PERMISSIONS`'. GitHub refuses a token that asks for more
@@ -270,17 +281,6 @@ a third party"), which is what makes the installer an owner here.
 
 Until an installation accepts it, only this check has no answer: the token is refused, nobody is recorded and
 the log says why; everything else goes on.
-
-and the event `Merge group`, subscribed in the App's settings. A `checks_requested` group on the default
-branch gets the checks of the base's pipeline (never one that the group brings) on the group's own commit,
-or the check on `Cargo.lock` where the base has no pipeline. Its run is main's, so it reuses a pull
-request's answers for the same inputs. For the queue to land on `mek`, the branch's ruleset requires `mek`
-and the merge queue is turned on.
-
-**Don't turn the merge queue on yet if a pipeline has machine jobs.** A group gets no machine, because it
-can hold a fork's pull request and mek doesn't yet ask whose pull requests it holds. Each machine job in a
-group has no answer, so `mek` is red and the group fails. Only the jobs that need no machine, and reused
-answers, can pass.
 
 "Re-run" on one of mek's checks needs no permission and no event of its own: GitHub sends `check_run` and
 `check_suite` to every App that may write to Checks ([design.md](design.md#when-someone-presses-re-run)).

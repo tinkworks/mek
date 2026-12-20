@@ -31,6 +31,11 @@
 //!   never above its person's; its person sets it up to their own, others as any level.
 //! - `GET /api/owners/{owner}/people/{who}/log` (`?agent=`, `?limit=`): the action log of a level.
 //! - `POST /api/owners/{owner}/actions/{id}/undo`: reverse a change of level. A person only.
+//! - `GET|PUT|DELETE /api/owners/{owner}/transfer` and `POST .../transfer/accept`: moving the org's
+//!   ownership (docs/platform.md): see the owner's transfer, start one `{"to": "sam"}` to a maintainer,
+//!   withdraw it; the person named accepts. Only the owner starts or withdraws, only the one named
+//!   accepts, a person's token and never an agent's, and anyone else gets the same 403 as every other
+//!   refusal, which says nothing of the tenant, the transfer or the person. The store judges who asks too.
 //! - `POST /api/repos/{owner}/{repo}/vouches`: `{"about": "...", "reason": "..."}`, by a person who is
 //!   vetted or above. An agent never vouches, whoever it acts for.
 //! - `POST /api/repos/{owner}/{repo}/reports`: the same, by anyone with a token, or an agent about anyone
@@ -320,16 +325,26 @@ fn statement_json(e: &vouch::Entry, moderation: bool) -> JsonValue {
 fn change_error(e: &ChangeError) -> Response {
     let ChangeError::Refused(why) = e else { return failed(e) };
     let (status, code) = match why {
-        Trust::Founded(_) | Trust::Overtaken { .. } | Trust::Unchanged { .. } => (StatusCode::CONFLICT, "conflict"),
-        Trust::NotAChange(_) => (StatusCode::NOT_FOUND, "not_found"),
-        Trust::NotARung | Trust::NotAPersonName | Trust::UnknownLevel { .. } | Trust::AboveItsPerson { .. } | Trust::Skips { .. } => {
-            (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable")
-        }
+        Trust::Founded(_)
+        | Trust::Overtaken { .. }
+        | Trust::Unchanged { .. }
+        | Trust::StaleTransfer { .. }
+        | Trust::OutlivedTransfer { .. } => (StatusCode::CONFLICT, "conflict"),
+        Trust::NotAChange(_) | Trust::NoTransfer => (StatusCode::NOT_FOUND, "not_found"),
+        Trust::NotARung
+        | Trust::NotAPersonName
+        | Trust::UnknownLevel { .. }
+        | Trust::AboveItsPerson { .. }
+        | Trust::Skips { .. }
+        | Trust::NotKnown { .. }
+        | Trust::ToYourself => (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable"),
         Trust::NotAPerson
         | Trust::OwnLevel
         | Trust::OwnerStays
         | Trust::OneOwner
         | Trust::NotAMaintainer { .. }
+        | Trust::NotTheOwner { .. }
+        | Trust::NotTheNewOwner
         | Trust::NotAbove { .. }
         | Trust::Action(_) => (StatusCode::FORBIDDEN, "refused"),
     };
@@ -489,6 +504,128 @@ pub(crate) async fn undo(State(s): State<AppState>, headers: HeaderMap, Path((ow
             Json(json!({ "entry": entry_json(&entry) })).into_response()
         }
         Err(e) => change_error(&e),
+    }
+}
+
+/// The transfer as told: who gave it, who may accept it as the ladder keys them (the login, lower case,
+/// with the level held), and the entry that started it.
+fn transfer_json(t: &trust::Transfer, to: Level) -> JsonValue {
+    json!({ "from": t.from.as_str(), "to": level_json(&t.to, to), "entry": t.entry })
+}
+
+/// Why a step of a transfer was refused. Who may not take it is told nothing: the same 403 as every other
+/// refusal, whatever the tenant, the transfer or the person. Only the owner or the person named reach the rest.
+fn transfer_error(e: &ChangeError) -> Response {
+    match e {
+        ChangeError::Refused(Trust::NotTheOwner { .. } | Trust::NotTheNewOwner | Trust::NotAPerson) => denied(),
+        other => change_error(other),
+    }
+}
+
+/// The gate of starting and withdrawing: a person who is the owner, with an `admin` token. The store
+/// reads who the owner is again in its own step.
+fn owner_moving(asked: &Asked<'_>) -> Result<(), Response> {
+    if !asked.is_agent() && asked.level == Level::Owner && asked.granted(Role::Admin) { Ok(()) } else { Err(denied()) }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    to: String,
+}
+
+pub(crate) async fn transfer(State(s): State<AppState>, headers: HeaderMap, Path(owner): Path<String>) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if asked.is_agent() || !asked.granted(Role::Read) {
+        return denied();
+    }
+    let open = match asked.api.trust.transfer(&asked.tenant).await {
+        Ok(t) => t,
+        Err(e) => return failed(&e),
+    };
+    // The owner is told there is none; the person named is told theirs; nobody else is told anything.
+    let mine = asked.level == Level::Owner;
+    let Principal::Person { user } = &asked.actor else { return denied() };
+    match open {
+        Some(t) if mine || t.to == *user => {
+            let to = asked.api.trust.level(&asked.tenant, &t.to).await.unwrap_or(Level::Unknown);
+            Json(json!({ "transfer": transfer_json(&t, to) })).into_response()
+        }
+        None if mine => Json(json!({ "transfer": null })).into_response(),
+        _ => denied(),
+    }
+}
+
+pub(crate) async fn start_transfer(State(s): State<AppState>, headers: HeaderMap, Path(owner): Path<String>, request: Body) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = owner_moving(&asked) {
+        return r;
+    }
+    let start: Start = match body(request, r#"{"to": "sam"}"#).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let to = match person(&start.to) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match asked.api.trust.start_transfer(&asked.tenant, &asked.actor, &to).await {
+        Ok(entry) => {
+            tracing::info!(id = entry.id, actor = %entry.action.principal, "transfer started");
+            let level = asked.api.trust.level(&asked.tenant, &to).await.unwrap_or(Level::Unknown);
+            let started = trust::Transfer { from: asked.actor.user().clone(), to, entry: entry.id };
+            Json(json!({ "entry": entry_json(&entry), "transfer": transfer_json(&started, level) })).into_response()
+        }
+        Err(e) => transfer_error(&e),
+    }
+}
+
+pub(crate) async fn withdraw_transfer(State(s): State<AppState>, headers: HeaderMap, Path(owner): Path<String>) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = owner_moving(&asked) {
+        return r;
+    }
+    match asked.api.trust.withdraw_transfer(&asked.tenant, &asked.actor).await {
+        Ok(entry) => {
+            tracing::info!(id = entry.id, actor = %entry.action.principal, "transfer withdrawn");
+            Json(json!({ "entry": entry_json(&entry), "transfer": null })).into_response()
+        }
+        Err(e) => transfer_error(&e),
+    }
+}
+
+pub(crate) async fn accept_transfer(State(s): State<AppState>, headers: HeaderMap, Path(owner): Path<String>) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    // A person's token of `maintain` or more, since the one named is a maintainer or above; the store reads
+    // whether they are the one named, and that there is a transfer, and says the same 403 to anyone else.
+    if asked.is_agent() || !asked.granted(Role::Maintain) {
+        return denied();
+    }
+    match asked.api.trust.accept_transfer(&asked.tenant, &asked.actor).await {
+        Ok(done) => {
+            tracing::info!(id = done.entry.id, actor = %done.entry.action.principal, "transfer accepted");
+            let (new, old) = (asked.actor.user(), done.demoted.action.target.rsplit('/').next().and_then(|n| Name::new(n).ok()));
+            Json(json!({
+                "entry": entry_json(&done.entry),
+                "levels": [entry_json(&done.demoted), entry_json(&done.promoted)],
+                "owner": level_json(new, Level::Owner),
+                "previous": old.map(|o| level_json(&o, Level::Maintainer)),
+            }))
+            .into_response()
+        }
+        Err(e) => transfer_error(&e),
     }
 }
 
@@ -858,6 +995,10 @@ mod tests {
         ("PUT", "/api/owners/acme/people/sam/agents/waaagh"),
         ("GET", "/api/owners/acme/people/sam/log"),
         ("POST", "/api/owners/acme/actions/1/undo"),
+        ("GET", "/api/owners/acme/transfer"),
+        ("PUT", "/api/owners/acme/transfer"),
+        ("DELETE", "/api/owners/acme/transfer"),
+        ("POST", "/api/owners/acme/transfer/accept"),
         ("POST", "/api/repos/acme/widgets/vouches"),
         ("POST", "/api/repos/acme/widgets/reports"),
         ("GET", "/api/repos/acme/widgets/people/sam/statements"),
@@ -907,6 +1048,11 @@ mod tests {
             ("GET", "/api/owners/acme/people/sam/log", ""),
             ("POST", "/api/owners/acme/actions/1/undo", ""),
             ("POST", "/api/owners/acme/actions/999/undo", ""),
+            ("GET", "/api/owners/acme/transfer", ""),
+            ("PUT", "/api/owners/acme/transfer", r#"{"to":"max"}"#),
+            ("PUT", "/api/owners/acme/transfer", r#"{"to":"nobody"}"#),
+            ("DELETE", "/api/owners/acme/transfer", ""),
+            ("POST", "/api/owners/acme/transfer/accept", ""),
             ("GET", "/api/repos/acme/widgets/people/sam/statements", ""),
             ("GET", "/api/repos/acme/nowhere/people/nobody/statements", ""),
             ("POST", "/api/repos/acme/widgets/statements/1/hide", ""),
@@ -1002,6 +1148,124 @@ mod tests {
         let (_, people) = call(&app, "GET", "/api/owners/acme/people", Some(OLIVE), "").await;
         let owners = people["people"].as_array().expect("list").iter().filter(|p| p["level"] == "owner").count();
         assert_eq!(owners, 1, "{people}");
+    }
+
+    /// Decided on mek#492: the owner hands the org to a maintainer, who accepts, and then the old owner is a
+    /// maintainer. Whoever else asks, at any step, is refused with the same 403 as everything else.
+    #[tokio::test]
+    async fn the_owner_hands_the_org_to_a_maintainer_who_accepts() {
+        let (app, stores) = app().await;
+        let uri = "/api/owners/acme/transfer";
+        let none = (StatusCode::OK, JsonValue::Null);
+        let (status, open) = call(&app, "GET", uri, Some(OLIVE), "").await;
+        assert_eq!((status, open["transfer"].is_null()), (none.0, true), "{open}");
+        // Only a maintainer, who is already known: not a stranger, not oneself, not an agent's name.
+        for (to, why) in [("nick", "maintainer"), ("olive", "themself"), ("waaagh@max", "name"), ("dana", "maintainer")] {
+            let (status, body) = call(&app, "PUT", uri, Some(OLIVE), &json!({ "to": to }).to_string()).await;
+            assert!(status.is_client_error() && body.to_string().contains(why), "{to}: {status} {body}");
+        }
+        let (status, body) = call(&app, "PUT", uri, Some(OLIVE), r#"{"to":"max","by":"me"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // Started, with the person as the ladder keys them and the level held.
+        let (status, started) = call(&app, "PUT", uri, Some(OLIVE), r#"{"to":"MAX"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!((started["transfer"]["from"].as_str(), started["transfer"]["to"]["name"].as_str()), (Some("olive"), Some("max")));
+        assert_eq!(started["transfer"]["to"]["level"], "maintainer");
+        assert_eq!(started["entry"]["what"], "trust.transfer.start");
+        // The owner and the one named see it; nobody else is told anything.
+        for token in [OLIVE, MAX] {
+            let (status, seen) = call(&app, "GET", uri, Some(token), "").await;
+            assert_eq!((status, seen["transfer"]["to"]["name"].as_str()), (StatusCode::OK, Some("max")), "{seen}");
+        }
+        let denied_all = |answers: Vec<(StatusCode, JsonValue)>| {
+            assert!(answers.iter().all(|(s, b)| *s == StatusCode::FORBIDDEN && b.to_string().contains(DENIED)), "{answers:?}");
+        };
+        let mut answers = Vec::new();
+        for token in [DANA, NICK, ZED, BOT] {
+            answers.push(call(&app, "GET", uri, Some(token), "").await);
+        }
+        // Not accepted by the owner, a stranger, a contributor, an agent, a token below maintain, nor the person
+        // named through an agent's header.
+        for token in [OLIVE, NICK, DANA, ZED, BOT, MAX_READ, MAX_TRIAGE] {
+            answers.push(call(&app, "POST", "/api/owners/acme/transfer/accept", Some(token), "").await);
+        }
+        let mut sent = axum::http::Request::builder().method("POST").uri("/api/owners/acme/transfer/accept");
+        sent = sent.header("authorization", format!("Bearer {MAX}")).header(ACTING_AS, "agent");
+        let resp = app.clone().oneshot(sent.body(Body::empty()).expect("request")).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        denied_all(answers);
+        // Nor withdrawn or restarted by anyone but the owner: a maintainer, an agent, the owner's own agent, the
+        // owner with a token below admin.
+        let mut answers = Vec::new();
+        for token in [MAX, NICK, BOT, OLIVE_READ] {
+            answers.push(call(&app, "DELETE", uri, Some(token), "").await);
+            answers.push(call(&app, "PUT", uri, Some(token), r#"{"to":"max"}"#).await);
+        }
+        denied_all(answers);
+        let (_, seen) = call(&app, "GET", uri, Some(OLIVE), "").await;
+        assert_eq!(seen["transfer"]["to"]["name"], "max", "none of that changed it");
+        // Accepted: max is the owner, olive a maintainer, in the log by max, and olive may no more.
+        let (status, done) = call(&app, "POST", "/api/owners/acme/transfer/accept", Some(MAX), "").await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!((done["owner"]["name"].as_str(), done["previous"]["name"].as_str()), (Some("max"), Some("olive")));
+        let (_, people) = call(&app, "GET", "/api/owners/acme/people", Some(MAX), "").await;
+        let levels: Vec<(String, String)> = people["people"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap_or_default().to_owned(), p["level"].as_str().unwrap_or_default().to_owned()))
+            .collect();
+        assert!(levels.contains(&("max".into(), "owner".into())) && levels.contains(&("olive".into(), "maintainer".into())), "{levels:?}");
+        let acme = Name::new("acme").expect("name");
+        let log = stores.actions.log(&trust::transfer_target(&acme), action::MAX_LOG).await.expect("log");
+        assert_eq!(log.iter().map(|e| e.action.what.as_str()).collect::<Vec<_>>(), [trust::ACCEPT, trust::START]);
+        assert!(log.iter().all(|e| e.action.principal.user().as_str() != "olive" || e.action.what == trust::START));
+        let (status, _) = call(&app, "PUT", uri, Some(OLIVE), r#"{"to":"max"}"#).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "the old owner is a maintainer now");
+        let (status, _) = call(&app, "POST", "/api/owners/acme/transfer/accept", Some(MAX), "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "accepted once");
+    }
+
+    /// The owner withdraws until it is accepted; a second start replaces the first; an agent starts and
+    /// accepts nothing, also with its person's token and the header that says it is an agent.
+    #[tokio::test]
+    async fn a_transfer_is_withdrawn_or_replaced_and_an_agent_does_neither() {
+        let (app, _) = app().await;
+        let uri = "/api/owners/acme/transfer";
+        let (status, body) = call(&app, "DELETE", uri, Some(OLIVE), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the owner is told there is none: {body}");
+        assert_eq!(call(&app, "PUT", uri, Some(OLIVE), r#"{"to":"max"}"#).await.0, StatusCode::OK);
+        let (status, withdrawn) = call(&app, "DELETE", uri, Some(OLIVE), "").await;
+        assert_eq!((status, withdrawn["entry"]["what"].as_str()), (StatusCode::OK, Some("trust.transfer.withdraw")), "{withdrawn}");
+        assert_eq!(call(&app, "POST", "/api/owners/acme/transfer/accept", Some(MAX), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "GET", uri, Some(MAX), "").await.0, StatusCode::FORBIDDEN, "no longer told to the one named");
+        // An agent, with its own token or its person's with the header: nothing.
+        let as_agent = |method: &str, path: &str, token: &str, body: &str| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header(ACTING_AS, "agent")
+                .body(Body::from(body.to_owned()))
+                .expect("request");
+            let app = app.clone();
+            async move { app.oneshot(request).await.expect("response").status() }
+        };
+        assert_eq!(as_agent("PUT", uri, OLIVE, r#"{"to":"max"}"#).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "PUT", uri, Some(BOT), r#"{"to":"max"}"#).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "GET", uri, Some(OLIVE), "").await.1["transfer"], JsonValue::Null);
+        // Replaced: the second start names someone else, and the first person no longer accepts.
+        for to in ["collaborator", "maintainer"] {
+            assert_eq!(put(&app, "dana", OLIVE, to).await.0, StatusCode::OK);
+        }
+        assert_eq!(call(&app, "PUT", uri, Some(OLIVE), r#"{"to":"max"}"#).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "PUT", uri, Some(OLIVE), r#"{"to":"dana"}"#).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/owners/acme/transfer/accept", Some(MAX), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(as_agent("POST", "/api/owners/acme/transfer/accept", MAX, "").await, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", "/api/owners/acme/transfer/accept", Some(BOT), "").await.0, StatusCode::FORBIDDEN);
+        // Lowering the person named ends it: the owner is told there is none.
+        assert_eq!(put(&app, "dana", OLIVE, "collaborator").await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", uri, Some(OLIVE), "").await.1["transfer"], JsonValue::Null);
     }
 
     /// Decided on mek#482: any person sets the level of their own agent, up to their own, with a token of
@@ -1192,6 +1456,10 @@ mod tests {
             ("PUT", "/api/owners/{owner}/people/{who}"),
             ("PUT", "/api/owners/{owner}/people/{who}/agents/{agent}"),
             ("POST", "/api/owners/{owner}/actions/{id}/undo"),
+            ("GET", "/api/owners/{owner}/transfer"),
+            ("PUT", "/api/owners/{owner}/transfer"),
+            ("DELETE", "/api/owners/{owner}/transfer"),
+            ("POST", "/api/owners/{owner}/transfer/accept"),
             ("POST", "/api/repos/{owner}/{repo}/vouches"),
             ("GET", "/api/repos/{owner}/{repo}/people/{who}/statements"),
             ("GET", "/api/repos/{owner}/{repo}/queue"),
