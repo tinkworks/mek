@@ -59,12 +59,14 @@ fn said(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// What `cfg = [set_cfg]` must do in `fixture`: an error, or lints the code behind it, and still what the
-/// repository's flags make fail without it.
-fn check(fixture: &Fixture, target: Option<&str>, why: &str) {
+/// What `cfg = [set_cfg]` must do in `fixture`: lint the code behind it and still what the repository's flags make
+/// fail without it; or, only where `refusable` (the one shape the module's comment says may be refused: a cfg table
+/// and `build.rustflags` where the target has no flags of its own), be an error. Any other refusal is a new one, and
+/// a change to that comment, this list and the design doc.
+fn check(fixture: &Fixture, target: Option<&str>, why: &str, refusable: bool) {
     let baseline = said(&fixture.clippy(&[]));
     match config("cargo", fixture.scratch.path(), &fixture.env, target, &["set_cfg".to_owned()]) {
-        Err(_) => {}
+        Err(error) => assert!(refusable, "refused where cargo's rule carries the cfg: {why}: {error:#}"),
         Ok(given) => {
             let mut given = given;
             if let Some(target) = target {
@@ -91,14 +93,16 @@ fn with_cargo_the_cfg_is_linted_for_each_way_the_flags_are_configured() {
         (String::new(), "no build.target"),
         (format!("target = \"{host}\"\n"), "build.target"),
         (format!("target = [\"{host}\"]\n"), "build.target as a list"),
+        ("target = \"host-tuple\"\n".to_owned(), "build.target = host-tuple"),
+        ("target = [\"host-tuple\"]\n".to_owned(), "build.target = [host-tuple]"),
     ];
     let build_flags = [(String::new(), "no build.rustflags"), (format!("rustflags = {repo}\n"), "build.rustflags")];
     let own = [
-        (String::new(), "no target rustflags"),
-        (format!("[target.{host}]\nrustflags = []\n"), "empty target rustflags"),
-        (format!("[target.{host}]\nrustflags = {repo}\n"), "target rustflags"),
-        (format!("[target.{host}]\nrustflags = \"--cfg repo_cfg\"\n"), "target rustflags as a string"),
-        (format!("[target.{host}]\nlinker = \"cc\"\n"), "a target without rustflags"),
+        (String::new(), "no target rustflags", true),
+        (format!("[target.{host}]\nrustflags = []\n"), "empty target rustflags", true),
+        (format!("[target.{host}]\nrustflags = {repo}\n"), "target rustflags", false),
+        (format!("[target.{host}]\nrustflags = \"--cfg repo_cfg\"\n"), "target rustflags as a string", false),
+        (format!("[target.{host}]\nlinker = \"cc\"\n"), "a target without rustflags", true),
     ];
     let by_cfg = [(String::new(), "no cfg table"), (format!("[target.'cfg(all())']\nrustflags = {repo}\n"), "a cfg table")];
     // One directory for all: the crate is one file, and a changed configuration builds it again.
@@ -106,11 +110,12 @@ fn with_cargo_the_cfg_is_linted_for_each_way_the_flags_are_configured() {
     for (n, (target, t)) in build_targets.iter().enumerate() {
         for (flags, f) in &build_flags {
             // build.target as a string or a list is the same to cargo, and meets only the common shapes.
-            for (own, o) in own.iter().take(if n == 0 { own.len() } else { 3 }) {
+            for (own, o, empty) in own.iter().take(if n == 0 { own.len() } else { 3 }) {
                 for (table, c) in by_cfg.iter().take(if n == 0 { by_cfg.len() } else { 1 }) {
                     let config = format!("[build]\n{target}{flags}\n{own}\n{table}");
                     fixture.configure(&config);
-                    check(&fixture, None, &format!("{t}, {f}, {o}, {c}"));
+                    let refusable = *empty && !table.is_empty() && !flags.is_empty();
+                    check(&fixture, None, &format!("{t}, {f}, {o}, {c}"), refusable);
                 }
             }
         }
@@ -122,8 +127,10 @@ fn with_cargo_the_target_the_environment_or_the_set_names_is_the_one_whose_flags
     let host = host_of(Path::new("."));
     let repo = r#"["--cfg", "repo_cfg"]"#;
     let config = format!("[build]\nrustflags = {repo}\n[target.{host}]\nrustflags = []\n");
-    check(&Fixture::new(&config, &[("CARGO_BUILD_TARGET", &host)]), None, "CARGO_BUILD_TARGET");
-    check(&Fixture::new(&config, &[]), Some(&host), "the set's target");
+    for name in [host.as_str(), "host-tuple"] {
+        check(&Fixture::new(&config, &[("CARGO_BUILD_TARGET", name)]), None, "CARGO_BUILD_TARGET", false);
+        check(&Fixture::new(&config, &[]), Some(name), "the set's target", false);
+    }
 }
 
 #[test]
@@ -179,24 +186,69 @@ fn build_rustflags_go_with_the_names_unless_the_target_has_flags_of_its_own() {
     );
 }
 
+/// Every refusal the module's comment lists, and what it lets through beside each: a refusal that isn't here is new.
 #[test]
-fn what_cannot_be_carried_is_an_error() {
+fn what_cannot_be_carried_is_an_error_and_what_can_is_not() {
     let f = |config: &str, env: &[(&str, &str)]| config_of(&Fixture::new(config, env), Some("a-b"));
-    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_A_B_RUSTFLAGS"] {
-        let error = f("", &[(name, "-Cx")]).expect_err(name);
-        assert!(error.to_string().contains(name), "{error}");
+    let refused = |config: &str, env: &[(&str, &str)], what: &str| {
+        let error = f(config, env).expect_err(what);
+        assert!(format!("{error:#}").contains("nothing was linted"), "{what}: {error:#}");
+    };
+    // The environment: present at all for the two that win, not empty for the two cargo config get doesn't show.
+    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+        refused("", &[(name, "-Cx")], name);
+        refused("", &[(name, "")], name);
     }
+    for name in ["CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_A_B_RUSTFLAGS"] {
+        refused("", &[(name, "-Cx")], name);
+        assert!(f("", &[(name, "")]).is_ok(), "{name} empty does no harm");
+    }
+    // The configuration: other places rustflags come from, and shapes cargo itself would refuse.
+    refused("[host]\nrustflags = [\"-Cx\"]\n", &[], "host.rustflags");
+    refused("target-applies-to-host = false\n", &[], "target-applies-to-host");
+    refused("[unstable]\nhost-config = true\n", &[], "unstable host-config");
+    refused("[unstable]\nprofile-rustflags = true\n", &[], "unstable profile-rustflags");
+    refused("[profile.dev]\nrustflags = []\n", &[], "profile rustflags");
+    refused("[build]\nrustflags = 1\n", &[], "build.rustflags of another shape");
+    refused("[build]\nrustflags = [1]\n", &[], "a flag that isn't a string");
+    refused("[target.a-b]\nrustflags = [1]\n", &[], "target rustflags of another shape");
+    refused("[target.'cfg(unix)']\nrustflags = [1]\n", &[], "cfg rustflags of another shape");
     assert!(
-        f("[build]\nrustflags = [\"-Cx\"]\n[target.'cfg(unix)']\nrustflags = [\"-Cy\"]\n", &[]).is_err(),
-        "whether build's apply depends on the cfg"
+        format!("{:#}", config_of(&Fixture::new("[build]\ntarget = 1\n", &[]), None).expect_err("build.target of another shape"))
+            .contains("nothing was linted")
     );
+    assert!(config_of(&Fixture::new("", &[]), Some("custom/spec.json")).is_err(), "a path is not a triple");
+    // Whether build's flags apply depends on a cfg mek doesn't evaluate: the one shape refused for that.
+    refused("[build]\nrustflags = [\"-Cx\"]\n[target.'cfg(unix)']\nrustflags = [\"-Cy\"]\n", &[], "cfg table and build.rustflags");
     assert!(f("[target.'cfg(unix)']\nrustflags = [\"-Cy\"]\n", &[]).is_ok());
     assert!(
         f("[build]\nrustflags = [\"-Cx\"]\n[target.a-b]\nrustflags = [\"-Cy\"]\n[target.'cfg(unix)']\nrustflags = [\"-Cz\"]\n", &[])
             .is_ok()
     );
-    assert!(config_of(&Fixture::new("", &[]), Some("custom/spec.json")).is_err(), "a path is not a triple");
     assert!(config_of(&Fixture::new("", &[]), None).is_ok());
+}
+
+#[test]
+fn a_command_that_sets_flags_or_a_target_itself_is_refused() {
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    for bad in [&["clippy", "--config", "x"][..], &["clippy", "--config=x"], &["clippy", "-Zhost-config"], &["clippy", "--target", "x-y"]] {
+        assert!(check_command(&words(bad), Some("a-b")).is_err(), "{bad:?}");
+    }
+    assert!(check_command(&words(&["clippy", "--target=x-y"]), None).is_err());
+    assert!(check_command(&words(&["clippy", "--target", "a-b", "--workspace"]), Some("a-b")).is_ok());
+    assert!(check_command(&words(&["clippy", "--target=a-b"]), Some("a-b")).is_ok());
+    assert!(check_command(&words(&["clippy", "--workspace", "-p", "x"]), None).is_ok());
+}
+
+#[test]
+fn host_tuple_is_the_machines_triple_wherever_a_target_is_named() {
+    let host = host_of(Path::new("."));
+    let cfg = r#"["--cfg","set_cfg"]"#;
+    let want = vec![format!("target.{host}.rustflags={cfg}")];
+    assert_eq!(config_of(&Fixture::new("[build]\ntarget = \"host-tuple\"\n", &[]), None).expect("ok"), want);
+    assert_eq!(config_of(&Fixture::new("[build]\ntarget = [\"host-tuple\"]\n", &[]), None).expect("ok"), want);
+    assert_eq!(config_of(&Fixture::new("", &[("CARGO_BUILD_TARGET", "host-tuple")]), None).expect("ok"), want);
+    assert_eq!(config_of(&Fixture::new("", &[]), Some("host-tuple")).expect("ok"), want);
 }
 
 /// `config` for `set_cfg` as the fixture's directory and environment have it.

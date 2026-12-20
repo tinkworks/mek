@@ -564,12 +564,17 @@ What it does, in `mek tool clippy` on one machine and one target directory:
   empty: `[]` counts as not set) and `build.rustflags`, never two. So the names go in `target.<triple>.rustflags` for
   each triple cargo will build for (`--target`, else `CARGO_BUILD_TARGET`, else `build.target`, one or a list, else the
   host's), and `build.rustflags` goes in with them when the triple has no flags of its own, as the entry now shadows it.
-  Anything that can't be carried exits 2 and lints nothing: `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
-  `CARGO_BUILD_RUSTFLAGS` or `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` in the environment; a `target.'cfg(..)'.rustflags` of the
-  repository where `build.rustflags` is set and the triple has none (whether `build.rustflags` applies depends on the cfg,
-  which mek doesn't evaluate); a target that is a path. `lint`, `check`, `docs` and `rustdoc` with a `cfg` run through
-  `mek tool with-cfg`, the same rule (`apps/mek/src/cmd/tool/cfgflags.rs`, tested against cargo for each way of
-  configuring rustflags).
+  The tool works from an allow-list (the module comment of `cfgflags.rs`): every way cargo lets a call set rustflags or
+  choose a target is either read (`build.target` as a string or list, `CARGO_BUILD_TARGET`, `host-tuple` for the machine's
+  own, `build.rustflags`, `target.<triple>.rustflags`, `target.'cfg(..)'.rustflags`) or exits 2 and lints nothing:
+  `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` present at all, even empty; `CARGO_BUILD_RUSTFLAGS` or
+  `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` not empty; `host`, `target-applies-to-host`, `profile.<name>.rustflags` and the
+  matching `[unstable]` keys; a rustflags of another shape; a target that is a path; a `--config`, `-Z` or other
+  `--target` in the command; a `target.'cfg(..)'.rustflags` of the repository where `build.rustflags` is set and the
+  triple has none (whether `build.rustflags` applies depends on the cfg, which mek doesn't evaluate). `lint`, `check`,
+  `docs` and `rustdoc` with a `cfg` run through `mek tool with-cfg`, the same rule, tested against cargo for each way of
+  configuring rustflags. Not seen: what a program in the command does to its own environment (`cargo xwin` sets rustflags
+  for the Windows target), so a `cfg` on that target is as checked as that program lets it be.
 - **Every target is linted.** The key always holds the target, so no crate is answered on one target from its lint on
   another. Source that names no platform can still differ: `PathBuf` is larger on Windows, so `result_large_err` can fail
   there and pass on macOS. A set without a `target`, as `linux` above, shares no key with one that names the machine's own:

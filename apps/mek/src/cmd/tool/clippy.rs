@@ -93,6 +93,7 @@ impl Set {
         if self.cfg.is_empty() {
             return Ok(());
         }
+        super::cfgflags::check_command(&self.args, self.target.as_deref()).with_context(|| format!("set `{}`", self.name))?;
         let program = self.program.first().map_or("cargo", String::as_str);
         let given = super::cfgflags::config(program, &root.join(&self.workspace), &self.env, self.target.as_deref(), &self.cfg)
             .with_context(|| format!("set `{}`", self.name))?;

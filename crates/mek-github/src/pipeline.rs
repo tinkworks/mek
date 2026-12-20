@@ -601,14 +601,15 @@ fn reaching_paths(arguments: &Value, changed: &[String]) -> Result<Vec<String>, 
 /// The workspace manifests to read for `reach`: every `Cargo.toml` that isn't in a directory with a
 /// `Cargo.lock` of its own (another workspace), by path and blob id, sorted by path.
 fn workspace_manifests(entries: &[TreeEntry]) -> Vec<&TreeEntry> {
-    let others: Vec<&str> = entries.iter().filter_map(|entry| entry.path.strip_suffix("/Cargo.lock")).collect();
+    let others: BTreeSet<&str> = entries.iter().filter_map(|entry| entry.path.strip_suffix("/Cargo.lock")).collect();
     let mut manifests: Vec<&TreeEntry> = entries
         .iter()
         .filter(|entry| entry.kind != Kind::Submodule && entry.kind != Kind::Link)
         .filter(|entry| entry.path == "Cargo.toml" || entry.path.ends_with("/Cargo.toml"))
         .filter(|entry| {
             let dir = entry.path.strip_suffix("Cargo.toml").unwrap_or_default().trim_end_matches('/');
-            !others.iter().any(|other| dir == *other || dir.starts_with(&format!("{other}/")))
+            // The directory and each ancestor, by lookup: the entries can be many, and so can the lockfiles.
+            !dir.match_indices('/').map(|(at, _)| at).chain([dir.len()]).any(|end| dir.get(..end).is_some_and(|d| others.contains(d)))
         })
         .collect();
     manifests.sort_by(|a, b| a.path.cmp(&b.path));
@@ -630,21 +631,27 @@ fn platform_input(path: &str) -> bool {
         || name.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext, "rs" | "c" | "h" | "cc" | "cpp" | "hpp" | "m" | "mm" | "swift"))
 }
 
-/// The paths a root manifest's `[workspace]` excludes and lists as members, read once: a fork's manifest can be
-/// megabytes, and there is a package for each of up to [`MAX_MANIFESTS`] directories to ask about.
+/// The paths a root manifest's `[workspace]` excludes and lists as members, read once and kept as sets of normalized
+/// paths: a fork's manifest can be megabytes, and there is a package for each of up to [`MAX_MANIFESTS`] directories
+/// to ask about. Asking costs the depth of the directory, whatever the lists hold.
 #[derive(Default)]
 struct Excluded {
-    exclude: Vec<String>,
-    members: Vec<String>,
+    exclude: BTreeSet<String>,
+    members: BTreeSet<String>,
+}
+
+/// `path` as cargo compares it, by components: no `./`, empty component or trailing slash.
+fn normalized(path: &str) -> String {
+    path.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/")
 }
 
 impl Excluded {
     /// From the text of the root manifest; one that isn't TOML excludes nothing.
     fn of(root: &str) -> Excluded {
         let Ok(table) = root.parse::<toml::Table>() else { return Excluded::default() };
-        let paths = |key: &str| -> Vec<String> {
+        let paths = |key: &str| -> BTreeSet<String> {
             let list = table.get("workspace").and_then(|w| w.get(key)).and_then(toml::Value::as_array);
-            list.into_iter().flatten().filter_map(toml::Value::as_str).map(|p| p.trim_start_matches("./").to_owned()).collect()
+            list.into_iter().flatten().filter_map(toml::Value::as_str).map(normalized).collect()
         };
         Excluded { exclude: paths("exclude"), members: paths("members") }
     }
@@ -654,8 +661,25 @@ impl Excluded {
     /// `members` names nothing). Such a package can be in `Cargo.lock`, as a path dependency of a member, and no
     /// `-p` can select it.
     fn contains(&self, dir: &str) -> bool {
-        let under = |path: &String| std::path::Path::new(dir).starts_with(path);
-        self.exclude.iter().any(under) && !self.members.iter().any(under)
+        self.contains_counting(dir, &mut 0)
+    }
+
+    /// [`Excluded::contains`], adding to `steps` each lookup it makes: two for each ancestor of `dir` and `dir`.
+    fn contains_counting(&self, dir: &str, steps: &mut usize) -> bool {
+        let dir = normalized(dir);
+        let (mut excluded, mut member) = (false, false);
+        let ends = dir.match_indices('/').map(|(at, _)| at).chain([dir.len()]);
+        for end in ends {
+            let prefix = dir.get(..end).unwrap_or_default();
+            *steps = steps.saturating_add(2);
+            excluded |= self.exclude.contains(prefix);
+            member |= self.members.contains(prefix);
+        }
+        // The workspace's own directory is the empty path.
+        *steps = steps.saturating_add(2);
+        excluded |= self.exclude.contains("");
+        member |= self.members.contains("");
+        excluded && !member
     }
 }
 
@@ -2514,6 +2538,24 @@ mod tests {
         assert!(!excluded("[workspace]\nmembers = [\"a\"]\n", "a"));
         assert!(!excluded("[package]\nname = \"a\"\n", "a"));
         assert!(!excluded("not toml [", "a"), "an unreadable manifest excludes nothing");
+    }
+
+    #[test]
+    fn asking_whether_a_package_is_excluded_costs_its_depth_whatever_the_lists_hold() {
+        let list = |n: usize| (0..n).map(|i| format!("\"crates/c{i}\"")).collect::<Vec<_>>().join(", ");
+        let steps = |n: usize| {
+            let text = format!("[workspace]\nmembers = [\"a\"]\nexclude = [{}]\n", list(n));
+            let excluded = Excluded::of(&text);
+            let mut steps = 0;
+            // Every package of the workspace, as `reach` asks.
+            for package in 0..300 {
+                assert_eq!(excluded.contains_counting(&format!("crates/c{package}/inner"), &mut steps), package < n);
+            }
+            steps
+        };
+        // Three components, one lookup each of two kinds, and the workspace's own directory: 8 a package.
+        assert_eq!(steps(10), 300 * 8);
+        assert_eq!(steps(100_000), 300 * 8, "a longer list costs nothing more");
     }
 
     #[test]
