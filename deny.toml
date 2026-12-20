@@ -37,6 +37,8 @@ exceptions = [
     { crate = "erk-scan", allow = ["FSL-1.1-ALv2"] },
     { crate = "erk-store", allow = ["FSL-1.1-ALv2"] },
     # A sibling tinkworks tool: its library answers `plan({ reach: true })` (#159).
+    # A sibling tinkworks tool: its library answers `nagz()` (#367).
+    { crate = "nagz", allow = ["FSL-1.1-ALv2"] },
     { crate = "one-unit", allow = ["FSL-1.1-ALv2"] },
     # A sibling tinkworks tool: its library answers `repoRules()`; 0.5 moved it to mek's own license, as ci-verdict.
     { crate = "repo-rules", allow = ["FSL-1.1-ALv2"] },
@@ -68,6 +70,9 @@ skip = [
     { crate = "rand_core@0.9", reason = "same as rand@0.9" },
     { crate = "phf@0.13", reason = "tokio-postgres 0.7.19 uses 0.13; psychoscript (oxc) uses 0.14. Remove once tokio-postgres uses phf 0.14" },
     { crate = "phf_shared@0.13", reason = "same as phf@0.13" },
+    { crate = "hashbrown@0.14", reason = "rowan 0.18 (ra_ap_syntax, through nagz) pins 0.14" },
+    { crate = "rustc-hash@1", reason = "rowan 0.18 (ra_ap_syntax, through nagz) pins 1; ra_ap_syntax itself uses 2" },
+    { crate = "winnow@0.7", reason = "ra_ap_parser (ra_ap_syntax, through nagz) pins 0.7; toml uses 1" },
     { crate = "syn@2", reason = "proc-macro ecosystem mid-migration to syn 3 (serde/clap on 3; tokio-macros, thiserror, tracing on 2)" },
 ]
 
@@ -85,7 +90,9 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # tear (property and model tests, dev-dependency only) is published from git, not crates.io.
 # reseetz's check receipts (mek-server) come from git until reseetz publishes them.
+# nagz (`nagz()`, #367) comes from git until its first release is on crates.io.
 allow-git = [
     "https://github.com/anomalyco/tear",
+    "https://github.com/tinkworks/nagz",
     "https://github.com/tinkworks/reseetz",
 ]

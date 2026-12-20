@@ -61,6 +61,7 @@ pub(crate) const MAX_SOURCE: usize = 64 << 10;
 const FUNCTIONS: &[(&str, &[&str])] = &[
     ("actions", &["inputs", "when", "workflow"]),
     ("lockRules", &["allowDuplicate", "second", "stale", "warn", "when"]),
+    ("nagz", &["allowWarnings", "when"]),
     ("plan", &["check", "full", "nothing", "reach", "strict"]),
     ("provenance", &["when"]),
     ("repoRules", &["when"]),
@@ -1220,6 +1221,7 @@ impl Context<'_> {
                 "lockRules" => self.lock_rules(&job).await,
                 "plan" => self.plan(&job).await,
                 "repoRules" => self.repo_rules().await,
+                "nagz" => self.nagz(&job).await,
                 "provenance" => self.provenance().await,
                 "actions" => self.actions(&job).await,
                 f if commands::is_machine(f) => match ran.machines.remove(&job.id) {
@@ -1278,6 +1280,7 @@ impl Context<'_> {
         match function {
             "lockRules" => self.lock_inputs(arguments).await,
             "repoRules" => self.repo_inputs(arguments).await,
+            "nagz" => self.nagz_inputs(arguments).await,
             // `plan`'s answer is ci-verdict on its config (already in the arguments) and the pull request's
             // changed files, which are names only. They are facts here: `changed_files` bounds them (100
             // pages of 100, each page within the largest answer mek reads), and the digest streams them.
@@ -1387,6 +1390,22 @@ impl Context<'_> {
             }
         }
         Ok(Some(digest("repoRules", arguments, &facts, &slots)))
+    }
+
+    /// `nagz` inputs: every `.rs` file and `Cargo.toml` of the merge by path, kind and blob id, and the nagz mek
+    /// links. Without a mirror there is no answer to reuse: the job is skipped.
+    async fn nagz_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
+        if self.mirror.is_none() {
+            return Ok(None);
+        }
+        let entries = self.tree_entries(self.merge).await?;
+        let facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("nagz".to_owned(), crate::nagz::NAGZ.to_owned())];
+        let slots: Vec<(String, Kind, String)> = entries
+            .iter()
+            .filter(|entry| crate::nagz::wanted(&entry.path, entry.kind))
+            .map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone()))
+            .collect();
+        Ok(Some(digest("nagz", arguments, &facts, &slots)))
     }
 
     /// The tree of `at`, listed once in this run.
@@ -1726,6 +1745,62 @@ impl Context<'_> {
         }
         let value = json!({"conclusion": "neutral", "title": "No GitHub Actions"});
         Answer::new(Outcome::NoAnswer, value, "this mek can't start the repository's workflows").map_err(Error::Runs)
+    }
+
+    /// `nagz()`: nagz on the merge's Rust files and manifests, read from the mirror in one pipelined pass and
+    /// linted in memory on every core. Without a mirror it is skipped: it never reads a tree file by file.
+    async fn nagz(&self, job: &Job) -> Result<Answer, Error> {
+        let refused = |e: String| Error::Runs(mek_runs::Error::Refused(e));
+        let allow = crate::nagz::allow_warnings(options_of(&job.arguments)).map_err(refused)?;
+        let Some(mirror) = self.mirror.clone() else {
+            let value = json!({"skipped": true, "conclusion": "neutral", "title": "No mirror"});
+            return Answer::new(
+                Outcome::Skipped,
+                value,
+                "mek keeps no mirror of this repository, and nagz doesn't read a tree file by file.",
+            )
+            .map_err(Error::Runs);
+        };
+        let wanted: Vec<(String, String)> = self
+            .tree_entries(self.merge)
+            .await?
+            .into_iter()
+            .filter(|entry| crate::nagz::wanted(&entry.path, entry.kind))
+            .map(|entry| (entry.path, entry.sha))
+            .collect();
+        let failed = |why: String| {
+            let value = json!({"ok": false, "conclusion": "failure", "title": "Not linted"});
+            Answer::new(Outcome::Failed, value, &findings(&[("Why", &[why])])).map_err(Error::Runs)
+        };
+        if wanted.len() > MAX_MIRROR_FILES {
+            return failed(format!("The merge has over {MAX_MIRROR_FILES} Rust files and manifests, more than mek reads."));
+        }
+        let work = tokio::task::spawn_blocking(move || -> Result<nagz::Report, String> {
+            let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
+            let blobs = mirror.blobs(&ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the files: {error}"))?;
+            let mut total = 0usize;
+            let mut files = Vec::with_capacity(blobs.len());
+            for ((path, _), blob) in wanted.iter().zip(blobs) {
+                match blob {
+                    mek_git::Blob::Bytes(bytes) => {
+                        total = total.saturating_add(bytes.len());
+                        if total > MAX_REPO_TEXT {
+                            return Err(format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20));
+                        }
+                        files.push((std::path::PathBuf::from(path), bytes));
+                    }
+                    mek_git::Blob::TooLarge(_) => return Err(format!("`{path}` is over {} KiB, the most mek reads of it", MAX_TEXT >> 10)),
+                    mek_git::Blob::Missing => return Err(format!("the mirror has no `{path}` at the merge")),
+                }
+            }
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
+            Ok(nagz::lint_files(&nagz::Memory::new(files), &nagz::Config::default(), &mut nagz::Cache::default(), threads))
+        });
+        match work.await {
+            Ok(Ok(report)) => crate::nagz::answer(&report, allow).map_err(Error::Runs),
+            Ok(Err(why)) => failed(why),
+            Err(_) => failed("mek's nagz run stopped".to_owned()),
+        }
     }
 
     async fn repo_rules(&self) -> Result<Answer, Error> {

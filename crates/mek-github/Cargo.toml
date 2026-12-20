@@ -37,6 +37,8 @@ mek-settings.workspace = true
 mek-telemetry.workspace = true
 one-unit.workspace = true
 mek-tls.workspace = true
+# nagz(): the clippy-parity linter, on the merge's files in memory (#367).
+nagz.workspace = true
 # Runs a repository's pipeline (docs/design.md).
 psychoscript.workspace = true
 repo-rules.workspace = true
