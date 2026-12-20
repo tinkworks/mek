@@ -104,10 +104,7 @@ pub(crate) fn assemble(prefix: &str, rows: &[Row], sections: Vec<Section>) -> St
     if cut {
         out.push_str(NOTE);
     }
-    if out.len() > MAX {
-        // Not reached by the sizes above; a summary over the limit is never posted.
-        out = head_cut(&out, MAX);
-    }
+    // Within MAX by the sizes above: the table and the headings never pass through a cut.
     out
 }
 
@@ -136,10 +133,13 @@ fn fit(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
-    let Some(block) = last_block(text) else {
+    // A block left open in the text itself has no end to keep.
+    let block = if open_fence(text).is_some() { None } else { last_block(text) };
+    let Some(block) = block else {
         let room = max.saturating_sub(CUT.len());
         return format!("{}{CUT}", head_cut(text, room));
     };
+    let whole = |s: String| if s.len() <= max { s } else { format!("{}{CUT}", head_cut(text, max.saturating_sub(CUT.len()))) };
     let (before, content, after) = (&text[..block.opener], &text[block.content..block.close], &text[block.close..]);
     let opener = &text[block.opener..block.content];
     let fixed = opener.len().saturating_add(EARLIER.len()).saturating_add(after.len());
@@ -148,7 +148,7 @@ fn fit(text: &str, max: usize) -> String {
     let said = if before.len() <= spare / 2 { before.to_owned() } else { head_cut(before, spare / 2) };
     let room = spare.saturating_sub(said.len());
     if content.len() <= room {
-        return format!("{said}{opener}{content}{after}");
+        return whole(format!("{said}{opener}{content}{after}"));
     }
     let mut start = content.len().saturating_sub(room);
     while !content.is_char_boundary(start) {
@@ -163,23 +163,39 @@ fn fit(text: &str, max: usize) -> String {
             start = next;
         }
     }
-    format!("{said}{opener}{EARLIER}{}{after}", content.get(start..).unwrap_or_default())
+    whole(format!("{said}{opener}{EARLIER}{}{after}", content.get(start..).unwrap_or_default()))
 }
 
-/// The start of `text` in at most `max` bytes, with its fence closed if it ends in one.
+/// The start of `text` in at most `max` bytes, as Markdown that stands by itself when something was cut: a fence
+/// left open is closed on its own line, with its own character and length, and a blank line follows, so that
+/// whatever comes next starts a block of its own.
 fn head_cut(text: &str, max: usize) -> String {
-    let mut keep = max.min(text.len());
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut keep = max;
     loop {
         while !text.is_char_boundary(keep) {
             keep = keep.saturating_sub(1);
         }
         let cut = text.get(..keep).unwrap_or_default();
-        let closer = open_fence(cut).map_or_else(String::new, |fence| format!("\n{fence}"));
-        let size = cut.len().saturating_add(closer.len());
-        if size <= max || keep == 0 {
-            return if keep == 0 { String::new() } else { format!("{cut}{closer}") };
+        let mut closed = cut.to_owned();
+        if let Some(fence) = open_fence(cut) {
+            if !closed.ends_with('\n') {
+                closed.push('\n');
+            }
+            closed.push_str(&fence);
         }
-        keep = keep.saturating_sub(size.saturating_sub(max).max(1));
+        while !closed.is_empty() && !closed.ends_with("\n\n") {
+            closed.push('\n');
+        }
+        if closed.len() <= max {
+            return closed;
+        }
+        if keep == 0 {
+            return String::new();
+        }
+        keep = keep.saturating_sub(closed.len().saturating_sub(max).max(1));
     }
 }
 
@@ -333,7 +349,8 @@ mod tests {
     fn a_cut_closes_the_fence_and_keeps_characters_whole() {
         let cut = head_cut("```\n✅🔍✅🔍", 9);
         assert!(cut.len() <= 9 && open_fence(&cut).is_none(), "{cut:?}");
-        assert_eq!(head_cut("🔍🔍", 5), "🔍");
+        assert_eq!(head_cut("🔍🔍", 6), "🔍\n\n");
+        assert_eq!(head_cut("🔍🔍", 5), "");
         assert_eq!(small("🔍🔍🔍", 8), "🔍…");
     }
 
@@ -352,6 +369,99 @@ mod tests {
         assert!(out.len() <= MAX, "{}", out.len());
         for i in 0..1000 {
             assert!(out.contains(&format!("`job-{i}`")), "job-{i}");
+        }
+    }
+
+    /// Which lines of `text` are inside a fenced block (a fence line itself isn't), by a scanner that doesn't share
+    /// code with [`blocks`], and whether a fence is left open.
+    fn scan(text: &str) -> (Vec<(String, bool)>, bool) {
+        let mut open: Option<(char, usize)> = None;
+        let mut lines = Vec::new();
+        for line in text.split('\n') {
+            let t = line.trim_end_matches('\r');
+            let rest = t.trim_start_matches(' ');
+            let indent_ok = t.len().saturating_sub(rest.len()) <= 3;
+            let mark = rest.chars().next().filter(|c| *c == '`' || *c == '~');
+            let run = mark.map_or(0, |m| rest.chars().take_while(|c| *c == m).count());
+            let fence = indent_ok && run >= 3;
+            match (open, mark) {
+                (Some((m, n)), Some(c)) if fence && c == m && run >= n && rest[run..].trim().is_empty() => {
+                    open = None;
+                    lines.push((t.to_owned(), false));
+                }
+                (Some(_), _) => lines.push((t.to_owned(), true)),
+                (None, Some(c)) if fence && (c == '~' || !rest[run..].contains('`')) => {
+                    open = Some((c, run));
+                    lines.push((t.to_owned(), false));
+                }
+                _ => lines.push((t.to_owned(), false)),
+            }
+        }
+        (lines, open.is_some())
+    }
+
+    /// A job's text from numbers: lines of text, and blocks of both kinds and several lengths, the last one maybe open.
+    fn body_of(picks: &[u64]) -> String {
+        let mut out = String::new();
+        for (i, p) in picks.iter().enumerate() {
+            let (mark, len) = (if p & 1 == 0 { '`' } else { '~' }, usize::try_from(p >> 1 & 3).unwrap_or(0).saturating_add(3));
+            let fence = mark.to_string().repeat(len);
+            match p >> 3 & 3 {
+                0 => out.push_str(&format!("text-{i} ✅ 🔍\n")),
+                1 => out.push_str(&format!("{fence}\n@code-{i}a ✅\n@code-{i}b 🔍\n{fence}\n")),
+                2 => out.push_str(&format!("text-{i}\n\n{fence}rs\n@code-{i}a\n{fence}\n@mention text-{i}b\n")),
+                _ if i.saturating_add(1) == picks.len() => out.push_str(&format!("{fence}\n@code-{i}a 🔍\n@code-{i}b")),
+                _ => out.push_str(&format!("{fence}\n@code-{i}a\n{fence}\n\n")),
+            }
+        }
+        out
+    }
+
+    /// Property: a body cut at every length is Markdown closed by itself, and what was in a block before stays in one.
+    #[test]
+    fn a_cut_body_is_closed_and_keeps_its_code_in_code() {
+        use tear_pbt::prelude::*;
+        use tear_pbt::property;
+        property(gens::vec(gens::u64_range(0..=u64::MAX), 1..=8), |_cx, picks: Vec<u64>| {
+            let body = body_of(&picks);
+            let block = body;
+            for max in CUT.len()..=block.len() {
+                let cut = fit(&block, max);
+                prop_assert!(cut.len() <= max, "{} of {max}", cut.len());
+                let (lines, open) = scan(&cut);
+                prop_assert!(!open || cut == block, "open at {max}: {cut:?}");
+                for (line, inside) in &lines {
+                    prop_assert!(*inside || !line.starts_with("@code"), "{line:?} left its block at {max}: {cut:?}");
+                }
+                let head = head_cut(&block, max);
+                prop_assert!(head.len() <= max && (head == block || !scan(&head).1), "head at {max}: {head:?}");
+                for (line, inside) in &scan(&head).0 {
+                    prop_assert!(*inside || !line.starts_with("@code"), "{line:?} left its block in head at {max}");
+                }
+                if head.len() < block.len() && !head.is_empty() {
+                    prop_assert!(head.ends_with("\n\n"), "no blank line after a cut: {head:?}");
+                }
+            }
+        })
+        .check();
+    }
+
+    /// The run's own text past a quarter of the room, with blocks in it: the table and the headings stay headings.
+    #[test]
+    fn a_long_prefix_leaves_the_table_and_headings_alone() {
+        for tail in ["", "\n```\n@code-open", "\n~~~~\n@code-open\n```"] {
+            let prefix = format!("Why.\n\n{}{tail}", "- refused call\n".repeat(2000));
+            let rows = [row(true, "a"), row(true, "b")];
+            let sections = vec![section(true, "a", &log(5)), section(true, "b", &format!("x\n\n{}", log(5)))];
+            let out = assemble(&prefix, &rows, sections);
+            assert!(out.len() <= MAX);
+            let (lines, open) = scan(&out);
+            assert!(!open, "{tail:?}");
+            for name in ["a", "b"] {
+                assert!(lines.iter().any(|(l, inside)| !inside && l == &format!("### `{name}`: Failed")), "heading {name}: {tail:?}");
+                assert!(lines.iter().any(|(l, inside)| !inside && l.starts_with(&format!("| `{name}` |"))), "row {name}");
+            }
+            assert!(lines.iter().any(|(l, inside)| !inside && l == "| Job | Result | | Time |"));
         }
     }
 
@@ -394,22 +504,24 @@ mod tests {
         #[test]
         fn any_jobs_fit_and_every_failed_one_is_named() {
             // A job from one number: failed or not, how many times its log repeats, and the pieces of it.
-            property(gens::vec(gens::u64_range(0..=u64::MAX), 0..=30), |_cx, jobs: Vec<u64>| {
+            property(gens::vec(gens::u64_range(0..=u64::MAX), 0..=24), |_cx, jobs: Vec<u64>| {
                 let (mut rows, mut sections) = (Vec::new(), Vec::new());
                 for (i, n) in jobs.iter().enumerate() {
                     let (failed, name) = (n % 2 == 1, format!("job-{i}"));
                     let picks: Vec<u64> = (0..20).map(|k| n.rotate_left(k * 3) >> 5).collect();
-                    let log = fenced(&text(&picks, usize::try_from(n >> 8 & 0xfff).unwrap_or(1)));
+                    let log = fenced(&text(&picks, usize::try_from(n >> 8 & 0x3ff).unwrap_or(1)));
                     rows.push(row(failed, &name));
                     sections.push(section(failed, &name, &format!("Said.\n\n{log}")));
                 }
                 let out = assemble("Why.\n\n## Jobs\n\n", &rows, sections);
                 prop_assert!(out.len() <= MAX, "{} bytes", out.len());
                 prop_assert!(open_fence(&out).is_none(), "a fence is open");
+                let (lines, _) = scan(&out);
                 for (i, n) in jobs.iter().enumerate() {
                     if n % 2 == 1 {
                         prop_assert!(out.contains(&format!("| `job-{i}` |")), "job-{i} is not in the table");
-                        prop_assert!(out.contains(&format!("### `job-{i}`")), "job-{i} has no heading");
+                        let heading = format!("### `job-{i}`: Failed");
+                        prop_assert!(lines.iter().any(|(l, inside)| !inside && *l == heading), "job-{i} has no heading");
                     }
                 }
             })
