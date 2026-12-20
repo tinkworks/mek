@@ -14,6 +14,10 @@
 //!   the features, the `--cfg`s) and the contents of the crates it was given, with every file and environment
 //!   variable it read (rustdoc's dep-info), and answers at once while all of them are as they were, even when a
 //!   checkout has made every mtime new, which is all cargo looks at.
+//! - **Only the record answers for a crate.** cargo calls a crate fresh when its sources' mtimes and
+//!   `RUSTDOCFLAGS` are those of the last `cargo doc` there, whichever program that ran: after `docs()` it would
+//!   start no rustdoc here, and nobody would have read the private items. So each run's flags hold an id of its own
+//!   ([`RUN_FLAG`]), no crate is fresh to cargo, and [`wrap`] decides for every one.
 //!
 //! cargo runs the crates in parallel, as its jobs allow, and runs only the crates `-p` names.
 
@@ -21,8 +25,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::SystemTime;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
+use mek_core::idgen::IdGen as _;
 use serde_json::Value;
 
 use super::{exit_of, process};
@@ -30,13 +36,18 @@ use super::{exit_of, process};
 /// The environment variable that makes `mek` act as `rustdoc` for cargo, set only on the cargo `mek tool rustdoc` runs.
 pub(crate) const WRAP_ENV: &str = "MEK_RUSTDOC_WRAPPER";
 
+/// The start of the flag that differs in each run, `--cfg=mek_rustdoc_run="<id>"`, so cargo asks the wrapper about
+/// every crate. [`wrap`] takes it out: rustdoc never sees it and a record's key doesn't hold it.
+const RUN_FLAG: &str = "--cfg=mek_rustdoc_run=";
+
 /// Bumped when what a record means changes, so older ones are never read.
-const RECORD_VERSION: &str = "1";
+const RECORD_VERSION: &str = "2";
 
 /// `mek tool rustdoc --run`: for each, `{"label": "...", "argv": ["cargo", "doc", ...], "env": {"NAME": "value"}}`.
 /// All run, one after another, and any that fails fails the command.
 pub(super) fn lint(runs: &[String]) -> anyhow::Result<i32> {
     let exe = std::env::current_exe().context("finding mek's own path")?;
+    let ids = mek_core::idgen::Random::default();
     let mut failed = Vec::new();
     for run in runs {
         let run: Value = serde_json::from_str(run).with_context(|| format!("--run {run:.200} is not JSON"))?;
@@ -52,7 +63,9 @@ pub(super) fn lint(runs: &[String]) -> anyhow::Result<i32> {
             }
         }
         // Last, so nothing in `env` replaces them.
-        cargo.env("RUSTDOC", &exe).env(WRAP_ENV, "1").env("RUSTDOCFLAGS", "-D warnings");
+        // cargo reads the encoded form before any other, and it can't be split on a space.
+        let flags = ["-D", "warnings", &format!("{RUN_FLAG}\"{}\"", ids.next_id())].join("\u{1f}");
+        cargo.env("RUSTDOC", &exe).env(WRAP_ENV, "1").env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
         let status = cargo.stdin(Stdio::null()).status().with_context(|| format!("running {program}"))?;
         if exit_of(status) != 0 {
             println!("mek tool rustdoc: {label}: the documentation has errors above");
@@ -75,10 +88,10 @@ fn strings(value: Option<&Value>) -> Option<Vec<String>> {
 pub(crate) fn wrapper() -> Option<u8> {
     std::env::var_os(WRAP_ENV)?;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let code = match args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() {
-        Some(text) if text.iter().any(|a| a == "--crate-name") => wrap(&text),
-        // `rustdoc -vV`, and anything this doesn't know: the real one, as it was asked.
-        _ => real(&args).status().map(exit_of).map_err(anyhow::Error::from),
+    let code = match asked(&args) {
+        Asked::Crate(args) => wrap(&args),
+        Asked::Version => real(&args).status().map(exit_of).map_err(anyhow::Error::from),
+        Asked::Unknown => Err(anyhow::anyhow!("cargo ran rustdoc in a way mek doesn't know, so nothing was checked: {args:.500?}")),
     };
     Some(match code {
         Ok(code) => u8::try_from(code).unwrap_or(1),
@@ -87,6 +100,29 @@ pub(crate) fn wrapper() -> Option<u8> {
             2
         }
     })
+}
+
+/// What cargo wants of rustdoc.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// A crate's documentation, with the arguments but for [`RUN_FLAG`]'s.
+    Crate(Vec<String>),
+    /// `rustdoc -vV`.
+    Version,
+    /// Anything else, such as arguments in a file (`@path`, which cargo falls back to when they are too long): passing
+    /// it on would document a crate without its lints in both sets, and pass.
+    Unknown,
+}
+
+fn asked(args: &[OsString]) -> Asked {
+    let Some(text) = args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
+        return Asked::Unknown;
+    };
+    if text.iter().any(|a| a == "--crate-name") {
+        return Asked::Crate(text.into_iter().filter(|a| !a.starts_with(RUN_FLAG)).collect());
+    }
+    let version = |a: &String| matches!(a.as_str(), "-vV" | "-V" | "--version" | "-v" | "--verbose");
+    if !text.is_empty() && text.iter().all(version) { Asked::Version } else { Asked::Unknown }
 }
 
 /// The real rustdoc, without this wrapper's variable so nothing it starts is a wrapper too.
@@ -121,6 +157,12 @@ fn wrap(args: &[String]) -> anyhow::Result<i32> {
     if let Some(dir) = &cache {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    // Made new before rustdoc reads anything: no earlier run's is taken for this one's, and its mtime is when the
+    // reading began, by the file system's own clock.
+    let started = depfile.as_deref().and_then(|file| {
+        std::fs::write(file, "").ok()?;
+        std::fs::metadata(file).ok()?.modified().ok()
+    });
     let private = args.iter().any(|a| a == "--document-private-items");
     let (plain, with_private) = std::thread::scope(|scope| {
         let one = scope.spawn(|| pass(args, scratch("plain").as_deref(), depfile.as_deref(), false));
@@ -142,10 +184,10 @@ fn wrap(args: &[String]) -> anyhow::Result<i32> {
     eprint!("{stderr}");
     let code = passes.iter().map(|p| p.code).find(|c| *c != 0).unwrap_or(0);
     if code == 0
-        && let (Some(cache), Some(depfile)) = (&cache, &depfile)
+        && let (Some(cache), Some(depfile), Some(started)) = (&cache, &depfile, started)
     {
         // A record that can't be written only means the next run lints this crate again.
-        let _ = record(&cache.join(&key), depfile);
+        let _ = record(&cache.join(&key), depfile, started);
         let _ = std::fs::remove_file(depfile);
     }
     Ok(code)
@@ -314,12 +356,16 @@ fn key(args: &[String], toolchain: &str) -> String {
     hex(ctx.finish().as_ref())
 }
 
-/// The files and environment variables a record says the crate read, with what they held.
-fn record(path: &Path, depfile: &Path) -> anyhow::Result<()> {
+/// The files and environment variables a record says the crate read, with what they held. None is kept when that isn't
+/// known: rustdoc named no file, or one was written since `started`, perhaps after rustdoc read it.
+fn record(path: &Path, depfile: &Path, started: SystemTime) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(depfile).context("reading rustdoc's dep-info")?;
     let (files, env) = parse_depfile(&text);
+    ensure!(!files.is_empty(), "rustdoc's dep-info names no file");
     let mut hashes = BTreeMap::new();
     for file in files {
+        let written = std::fs::metadata(&file).and_then(|m| m.modified()).with_context(|| format!("reading {file}"))?;
+        ensure!(written < started, "{file} was written while rustdoc ran");
         match hash_file(Path::new(&file)) {
             Some(hash) => hashes.insert(file, Value::from(hash)),
             None => bail!("{file} was read and can't be hashed"),
@@ -487,9 +533,12 @@ mod tests {
         std::fs::write(&source, "//! one").expect("write");
         let depfile = scratch.join("a.d");
         std::fs::write(&depfile, format!("x: {0}\n\n{0}:\n# env-dep:MEK_RUSTDOC_TEST_UNSET\n", source.display())).expect("write");
+        let written = std::fs::metadata(&source).and_then(|m| m.modified()).expect("mtime");
+        let after = written + std::time::Duration::from_secs(1);
         let at = scratch.join("record");
         assert!(!fresh(&at), "no record");
-        record(&at, &depfile).expect("record");
+        assert!(record(&at, &depfile, written).is_err() && !fresh(&at), "written as rustdoc ran: what it read isn't known");
+        record(&at, &depfile, after).expect("record");
         assert!(fresh(&at));
         std::fs::write(&source, "//! two").expect("write");
         assert!(!fresh(&at), "a file changed");
@@ -497,5 +546,24 @@ mod tests {
         assert!(fresh(&at), "and changed back");
         std::fs::remove_file(&source).expect("remove");
         assert!(!fresh(&at), "a file is gone");
+
+        // Dep-info that names nothing would hold for ever.
+        std::fs::write(&depfile, "").expect("write");
+        let empty = scratch.join("empty");
+        assert!(record(&empty, &depfile, after).is_err() && !fresh(&empty));
+    }
+
+    #[test]
+    fn only_a_crate_is_linted_only_a_version_is_passed_on_and_the_rest_is_refused() {
+        let of = |args: &[&str]| asked(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(
+            of(&["--crate-name", "a", "src/lib.rs", "-D", "warnings", "--cfg=mek_rustdoc_run=\"1f\""]),
+            Asked::Crate(["--crate-name", "a", "src/lib.rs", "-D", "warnings"].map(str::to_owned).to_vec()),
+            "the run's flag is cargo's alone"
+        );
+        assert_eq!(of(&["-vV"]), Asked::Version);
+        for unknown in [&["@/tmp/cargo-argfile.x"][..], &["src/lib.rs"], &["-vV", "src/lib.rs"], &[]] {
+            assert_eq!(of(unknown), Asked::Unknown, "{unknown:?}");
+        }
     }
 }

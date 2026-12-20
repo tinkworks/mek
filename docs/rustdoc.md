@@ -41,12 +41,20 @@ Nobody reads the HTML. The check needs the lints.
   it; the first pass's words stay). The log is rustc's own format, as `cargo doc` prints it, with cargo's `could not
   document `crate``, and the run's label, `the host target` or the target's name, above it.
 - **Only the crates named.** `packages` is `-p` for each; none is the workspace. With `plan({ reach: true })` that is
-  the crates a change reaches.
+  the crates a change reaches. It takes up to 512, and refuses more rather than check some of them.
 - **Reuse.** A crate that passed is recorded in `<target dir>/mek-rustdoc/` under a key of the toolchain, mek's
   version, rustdoc's arguments (the target, features, `--cfg`s and lints, but not where cargo writes or looks) and
   the bytes of each dependency's metadata, with every file and environment variable rustdoc read (its dep-info).
   The next run answers at once while all of them are as they were. cargo looks at mtimes, so a fresh checkout makes
-  it document every crate again; this looks at what the files hold. A crate with an error is never recorded.
+  it document every crate again; this looks at what the files hold. A crate with an error is never recorded, nor is
+  one with a file that was written while rustdoc ran.
+- **Only a record answers for a crate, never cargo's freshness.** cargo calls a crate fresh when the mtimes in its
+  directory and `RUSTDOCFLAGS` are those of the last `cargo doc` in that target directory. It doesn't look at which
+  program `RUSTDOC` named, so after `docs()` it would start no rustdoc and the private items would go unread; and it
+  doesn't see a change to a file outside the crate that its docs include. So each run passes a flag with an id of its
+  own, which the wrapper takes out: every crate reaches the wrapper, whatever ran there before, and is linted or
+  answered from its record. cargo keeps one fingerprint per crate and overwrites it, so nothing piles up, and the
+  dependencies' metadata isn't built again. A `docs()` after it renders its pages as always, since its flags differ.
 
 ## Which pass reports what
 
@@ -106,6 +114,6 @@ Commands, in `/tmp/simee` with simee at 4e5dbd7 and `CARGO_INCREMENTAL=0 CARGO_B
   mek runs.
 - Both flags it relies on are rustdoc's unstable ones. A toolchain that drops `--output-format json` or
   `--emit=dep-info` fails with rustdoc's own message, and the `rustdoc()` call fails; `docs()` still works.
-- `[lints.rustdoc]` in a manifest apply as they always did: cargo passes them to rustdoc. `RUSTDOCFLAGS` is `-D
-  warnings` and nothing else, as `docs()` has it, so a `build.rustdocflags` in the repository's cargo config is not
+- `[lints.rustdoc]` in a manifest apply as they always did: cargo passes them to rustdoc. rustdoc's flags are `-D
+  warnings` and nothing else, as `docs()` has them, so a `build.rustdocflags` in the repository's cargo config is not
   read.

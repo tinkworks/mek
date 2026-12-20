@@ -68,8 +68,13 @@ fn value_of(name: &str, key: &str, value: &Value) -> Result<(), String> {
                 })
         }
         "noDefaultFeatures" => value.is_boolean(),
-        // An empty list is the workspace, as in mek: `packages: p.reach.crates` when no crate is reached.
-        "packages" => value.as_array().is_some_and(Vec::is_empty) || strings(&crate_name),
+        // Up to the 512 mek takes, as `packages: p.reach.crates` can name every crate. For the functions that run one
+        // cargo command, an empty list is the workspace, as in mek.
+        "packages" => value.as_array().is_some_and(|crates| {
+            (!crates.is_empty() || matches!(name, "check" | "docs" | "lint" | "rustdoc" | "test"))
+                && crates.len() <= 512
+                && crates.iter().all(|c| c.as_str().is_some_and(crate_name))
+        }),
         "profile" => value
             .as_str()
             .is_some_and(|p| named(p, |c| c.is_ascii_lowercase(), |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')),

@@ -89,6 +89,10 @@ const FORBIDDEN_ENV: &[&str] =
 /// The most entries any list option takes.
 const MAX_LIST: usize = 64;
 
+/// The most crates `packages` names: `plan`'s `reach.crates`, which is every crate of a large workspace when it can't
+/// tell.
+const MAX_CRATES: usize = 512;
+
 /// What a machine runs for one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Command {
@@ -144,9 +148,17 @@ const KIND_OPTIONS: &[&str] = &["cfg", "env", "features", "noDefaultFeatures", "
 /// What kind of build a call is, so it takes the slot whose target directory is warm for it: the function and the
 /// options that change what cargo compiles. Test shards over different packages are one kind.
 pub(crate) fn kind(function: &str, arguments: &Value) -> String {
-    let options: Map<String, Value> = arguments
-        .as_object()
-        .map_or_default(|o| o.iter().filter(|(k, _)| KIND_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect());
+    let of = |given: &Value| -> Map<String, Value> {
+        given
+            .as_object()
+            .map_or_default(|o| o.iter().filter(|(k, _)| KIND_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+    };
+    let mut options = of(arguments);
+    // Each of `runs` is a build of its own, with the same options.
+    let runs: Vec<Map<String, Value>> = arguments.get("runs").and_then(Value::as_array).map_or_default(|r| r.iter().map(of).collect());
+    if runs.iter().any(|run| !run.is_empty()) {
+        options.insert("runs".to_owned(), runs.into());
+    }
     if options.is_empty() { function.to_owned() } else { format!("{function} {}", Value::Object(options)) }
 }
 
@@ -381,11 +393,15 @@ impl Options<'_> {
 
     /// A list of names, each one `ok` accepts.
     fn names(&self, key: &str, ok: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+        self.names_up_to(MAX_LIST, key, ok)
+    }
+
+    fn names_up_to(&self, most: usize, key: &str, ok: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
         let Some(given) = self.fields.get(key) else { return Ok(Vec::new()) };
         let items = given
             .as_array()
-            .filter(|a| a.len() <= MAX_LIST)
-            .ok_or_else(|| self.refuse(&format!("`{key}` is a list of at most {MAX_LIST} names")))?;
+            .filter(|a| a.len() <= most)
+            .ok_or_else(|| self.refuse(&format!("`{key}` is a list of at most {most} names")))?;
         items
             .iter()
             .map(|item| match item.as_str() {
@@ -404,7 +420,7 @@ impl Options<'_> {
     fn cargo_options(&self, fields: &Map<String, Value>, profile_flag: &str) -> Result<Vec<String>, String> {
         let inner = Options { function: self.function, fields };
         let mut argv = Vec::new();
-        let packages = inner.names("packages", plain_name)?;
+        let packages = inner.names_up_to(MAX_CRATES, "packages", plain_name)?;
         if packages.is_empty() {
             argv.push("--workspace".to_owned());
         }
@@ -875,6 +891,31 @@ mod tests {
         assert!(run("rustdoc", json!({"runs": [{"target": "x86_64-apple-darwin"}]})).is_err());
         let one = run("rustdoc", json!({"target": "wasm32-unknown-unknown"})).expect("one run");
         assert_eq!(one.argv.iter().filter(|a| *a == "--run").count(), 1);
+    }
+
+    #[test]
+    fn rustdoc_takes_every_crate_of_a_large_workspace_and_refuses_more_than_it_can_name() {
+        let crates = |n: usize| -> Vec<String> { (0..n).map(|i| format!("crate-{i}")).collect() };
+        let got = run("rustdoc", json!({"packages": crates(512), "runs": [{}, {"target": "aarch64-apple-darwin"}]})).expect("512 crates");
+        for given in got.argv.iter().filter(|a| a.starts_with('{')) {
+            let given: Value = serde_json::from_str(given).expect("json");
+            let argv = given["argv"].as_array().expect("argv");
+            assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 512, "none left out");
+            assert!(argv.contains(&json!("crate-511")) && !argv.contains(&json!("--workspace")));
+        }
+        let refused = run("rustdoc", json!({"packages": crates(513)})).expect_err("too many");
+        assert_eq!(refused, "rustdoc: `packages` is a list of at most 512 names");
+        assert!(run("rustdoc", json!({"runs": [{"packages": crates(513)}]})).is_err());
+    }
+
+    #[test]
+    fn calls_whose_runs_build_for_different_targets_are_different_kinds() {
+        let mac = json!({"runs": [{}, {"target": "aarch64-apple-darwin", "packages": ["a"]}]});
+        assert_eq!(kind("rustdoc", &mac), r#"rustdoc {"runs":[{},{"target":"aarch64-apple-darwin"}]}"#);
+        assert_ne!(kind("rustdoc", &mac), kind("rustdoc", &json!({"runs": [{}, {"target": "wasm32-unknown-unknown"}]})));
+        // The same build, whatever each run picks from it.
+        assert_eq!(kind("rustdoc", &mac), kind("rustdoc", &json!({"runs": [{"packages": ["b"]}, {"target": "aarch64-apple-darwin"}]})));
+        assert_eq!(kind("coverage", &json!({"floor": 80, "runs": [{"filter": "x"}, {"threads": 1}]})), "coverage");
     }
 
     #[test]

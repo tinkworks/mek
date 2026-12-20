@@ -2977,7 +2977,25 @@ fn mek_rustdoc(root: &std::path::Path, packages: &[&str], path: Option<&std::ffi
     let run = serde_json::json!({"label": "host", "argv": argv, "env": {}});
     #[expect(clippy::disallowed_methods, reason = "runs the built `mek tool rustdoc`, which runs cargo, as a machine would")]
     let mut mek = std::process::Command::new(mek_bin());
-    mek.args(["tool", "rustdoc", "--run"]).arg(run.to_string()).current_dir(root).env("CARGO_TERM_COLOR", "never");
+    mek.args(["tool", "rustdoc", "--run"]).arg(run.to_string());
+    if let Some(path) = path {
+        mek.env("PATH", path);
+    }
+    in_fixture(&mut mek, root).output().expect("mek tool rustdoc")
+}
+
+/// `cargo doc` over `packages` as `docs()` runs it (`flags` is its `RUSTDOCFLAGS`), on the target directory
+/// `mek tool rustdoc` uses.
+fn cargo_doc(root: &std::path::Path, packages: &[&str], flags: &str) -> std::process::Output {
+    #[expect(clippy::disallowed_methods, reason = "runs the cargo that `docs()` runs on a machine")]
+    let mut cargo = std::process::Command::new("cargo");
+    cargo.args(["doc", "--locked", "--offline", "--no-deps"]).args(packages.iter().flat_map(|p| ["-p", p]));
+    in_fixture(&mut cargo, root).env("RUSTDOCFLAGS", flags).output().expect("cargo doc")
+}
+
+/// `command` in the fixture at `root`, without what the outer cargo set.
+fn in_fixture<'a>(command: &'a mut std::process::Command, root: &std::path::Path) -> &'a mut std::process::Command {
+    command.current_dir(root).env("CARGO_TERM_COLOR", "never");
     // Not the outer cargo's: its target directory, flags and jobserver are not the fixture's.
     for name in [
         "CARGO_TARGET_DIR",
@@ -2985,15 +3003,13 @@ fn mek_rustdoc(root: &std::path::Path, packages: &[&str], path: Option<&std::ffi
         "RUSTFLAGS",
         "RUSTDOCFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
         "CARGO_MAKEFLAGS",
         "MAKEFLAGS",
     ] {
-        mek.env_remove(name);
+        command.env_remove(name);
     }
-    if let Some(path) = path {
-        mek.env("PATH", path);
-    }
-    mek.output().expect("mek tool rustdoc")
+    command
 }
 
 fn text_of(out: &std::process::Output) -> String {
@@ -3057,6 +3073,17 @@ fn mek_tool_rustdoc_lints_a_crate_again_only_when_something_it_reads_changed() {
     let out = mek_rustdoc(&root, &["clean"], Some(&path));
     assert!(out.status.success(), "{}", text_of(&out));
     assert_eq!(linted("clean"), 2, "the two lint sets, once each");
+
+    // Nothing changed, also after `docs()` has documented it: not linted again.
+    for before in ["nothing", "docs()"] {
+        if before == "docs()" {
+            let docs = cargo_doc(&root, &["clean"], "-D warnings");
+            assert!(docs.status.success(), "{}", text_of(&docs));
+        }
+        let out = mek_rustdoc(&root, &["clean"], Some(&path));
+        assert!(out.status.success(), "{}", text_of(&out));
+        assert_eq!(linted("clean"), 2, "after {before}: {}", text_of(&out));
+    }
     let lib = root.join("crates/clean/src/lib.rs");
     let source = std::fs::read_to_string(&lib).expect("source");
 
@@ -3077,4 +3104,52 @@ fn mek_tool_rustdoc_lints_a_crate_again_only_when_something_it_reads_changed() {
     let out = mek_rustdoc(&root, &["clean"], Some(&path));
     assert!(out.status.success(), "{}", text_of(&out));
     assert_eq!(linted("clean"), 4, "the first record still holds");
+}
+
+/// `docs()`, or any `cargo doc`, leaves a crate that is fresh to cargo in the target directory they share. It never
+/// read the private items, so `mek tool rustdoc` can't pass on it; and `docs()` renders what that only linted.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_that_docs_left_fresh() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-after-docs");
+    let root = rustdoc_fixture(&scratch);
+    let packages = ["clean", "private-item-docs"];
+    for flags in ["-D warnings", ""] {
+        let docs = cargo_doc(&root, &packages, flags);
+        assert!(docs.status.success(), "docs() never reads a private item: {}", text_of(&docs));
+        // Twice: a crate that failed isn't fresh the next time either.
+        for _ in 0..2 {
+            let out = mek_rustdoc(&root, &packages, None);
+            let text = text_of(&out);
+            assert_eq!(out.status.code(), Some(1), "after `{flags}`: {text}");
+            assert!(text.contains("could not document `private-item-docs`") && !text.contains("could not document `clean`"), "{text}");
+        }
+    }
+
+    let page = root.join("target/doc/clean/index.html");
+    std::fs::remove_dir_all(root.join("target")).expect("a cold target directory");
+    assert!(mek_rustdoc(&root, &["clean"], None).status.success());
+    assert!(!page.exists());
+    let docs = cargo_doc(&root, &["clean"], "-D warnings");
+    assert!(docs.status.success() && page.exists(), "docs() rendered it: {}", text_of(&docs));
+}
+
+/// cargo watches only a crate's own directory for `cargo doc`. A crate whose docs include a file from outside it is
+/// linted again when that file changes.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_when_a_file_outside_it_changed() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-outside");
+    let root = rustdoc_fixture(&scratch);
+    std::fs::write(root.join("crates/clean/src/lib.rs"), "#![doc = include_str!(\"../../../README.md\")]\n").expect("source");
+    std::fs::write(root.join("README.md"), "Words.\n").expect("readme");
+    // With its page there, cargo calls the crate fresh.
+    let docs = cargo_doc(&root, &["clean"], "-D warnings");
+    assert!(docs.status.success(), "{}", text_of(&docs));
+    let out = mek_rustdoc(&root, &["clean"], None);
+    assert!(out.status.success(), "{}", text_of(&out));
+
+    std::fs::write(root.join("README.md"), "See [`nothing`].\n").expect("readme");
+    let out = mek_rustdoc(&root, &["clean"], None);
+    assert_eq!(out.status.code(), Some(1), "{}", text_of(&out));
 }
