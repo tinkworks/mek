@@ -8,7 +8,7 @@ use http::{HeaderName, HeaderValue, Method, StatusCode};
 use mek_client::ClientOptions;
 use mek_core::clock::System;
 use mek_core::wait::{Budget, until};
-use mek_github::fake::{FakeGithub, SECRET, Trouble, delivery, sha, sign};
+use mek_github::fake::{FakeGithub, SECRET, Trouble, delivery, rerun_delivery, sha, sign};
 use mek_server::{AppState, Config};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -111,6 +111,67 @@ async fn a_signed_delivery_becomes_a_check_and_no_credential_is_logged() {
     for secret in secrets {
         assert!(!log.contains(&secret), "the log has {}…", &secret[..10.min(secret.len())]);
     }
+}
+
+/// "Re-run" on mek's check, over HTTP to the built `mek serve`: an event that isn't signed does nothing, the signed one
+/// gets a round of its own, and the same one again none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rerun_of_meks_check_is_judged_again_once() {
+    let pem = mek_testkit::rsa_key();
+    let github = Arc::new(FakeGithub::new(&pem, Arc::new(System)));
+    let lock = |checksum: &str| {
+        format!("version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\nchecksum = \"{checksum}\"\n")
+    };
+    github.lock_at(&sha(3), &lock("one"));
+    github.lock_at(&sha(9), &lock("two"));
+    github.file_at(&sha(9), "mek/pull-request.js", "await lockRules();");
+    github.pull(5, &sha(2), &sha(3), &sha(1));
+    github.merge(5, &sha(9));
+    let api = listen(github.clone()).await;
+    let files = mek_testkit::Scratch::new("github-rerun");
+    let log = files.join("log");
+    let read_log = || std::fs::read_to_string(&log).unwrap_or_default();
+    let mut command = serve_command();
+    command.env("RUST_LOG", "info").envs(FakeGithub::env(&pem, &api)).stderr(std::fs::File::create(&log).expect("a log"));
+    let _mek = mek_testkit::spawn_group(&mut command).expect("spawn mek serve");
+    let wait = |what: &'static str, text: &'static str| {
+        until(&System, &mek_client::TokioSleeper, what, Budget::TEST, move || read_log().contains(text).then_some(()))
+    };
+    wait("mek to listen", "listening on ").await.expect("mek serve listens");
+    let url = logged_url(&read_log(), "listening on ").expect("an address") + "/github/webhook";
+    let http = client(ClientOptions::default());
+    let post = async |signed: &[u8], event: &'static str, body: &[u8]| {
+        let headers = [
+            (HeaderName::from_static("content-type"), HeaderValue::from_static("application/json")),
+            (HeaderName::from_static("x-github-delivery"), HeaderValue::from_static("72d3162e-cc78-11e3-81ab-4c9367dc0958")),
+            (HeaderName::from_static("x-github-event"), HeaderValue::from_static(event)),
+            (HeaderName::from_static("x-hub-signature-256"), sign(signed).parse().expect("a header")),
+        ];
+        http.send(Method::POST, &url, &headers, Some(body.to_vec().into())).await.expect("an answer").status
+    };
+    let verdicts = || {
+        let checks = github.checks();
+        let done = checks.iter().filter(|c| c["name"] == "mek" && c["status"] == "completed");
+        done.map(|c| (c["conclusion"].clone(), c["external_id"].as_str().unwrap_or_default().to_owned())).collect::<Vec<_>>()
+    };
+    let posted = |n: usize| {
+        let verdicts = &verdicts;
+        until(&System, &mek_client::TokioSleeper, "the verdict", Budget::TEST, move || (verdicts().len() >= n).then_some(()))
+    };
+
+    let opened = delivery("opened", 5);
+    assert_eq!(post(&opened, "pull_request", &opened).await, StatusCode::ACCEPTED);
+    posted(1).await.expect("the first verdict");
+    let rerun = rerun_delivery(&sha(2), 1, "mek");
+    assert_eq!(post(b"another body", "check_run", &rerun).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(post(&rerun, "check_run", &rerun).await, StatusCode::ACCEPTED);
+    posted(2).await.expect("the second verdict");
+    assert_eq!(post(&rerun, "check_run", &rerun).await, StatusCode::ACCEPTED);
+    wait("the copy to be ignored", "Covered").await.expect("a line in the log");
+    let verdicts = verdicts();
+    assert_eq!(verdicts.len(), 2, "{verdicts:?}");
+    assert!(verdicts.iter().all(|(conclusion, _)| conclusion == "failure"), "the files are as they were: {verdicts:?}");
+    assert_eq!(verdicts[1].1, format!("{} round 2", verdicts[0].1));
 }
 
 /// Strangers and GitHub can share a connection, for a proxy reuses its own: a delivery sent right after a

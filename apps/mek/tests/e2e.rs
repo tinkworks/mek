@@ -1339,6 +1339,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         packages: None,
         network: mek_machines::job::Network::None,
         handoff: None,
+        round: 0,
     }
 }
 
