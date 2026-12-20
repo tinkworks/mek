@@ -19,7 +19,8 @@ mek box run --size 16x-64gb --limit 45m -- cargo build --release
    holds the run.
 2. `POST /api/v1/box/runs` records that manifest, then books the repository's box: a warm slot
    (`box:<owner>/<name>`) with its own volume, in the tenant's box budget (`box:<owner>`), apart from
-   CI's.
+   CI's. A run waits for the box's slot, never taking a clean machine, for at most 5 minutes
+   (`fly::SLOT_LIMIT`, [machines.md](machines.md)); past that it has no machine and says no slot came.
 3. On the machine, `mek job` fetches the base commit's tarball from GitHub, writes the overlay over
    it (`GET /machine/jobs/{id}/blobs/{hash}`, 16 at a time, every blob's SHA-256 checked before
    anything is written; never through a symlink, never under `.git`), and runs the command.
