@@ -163,7 +163,8 @@ pub(crate) struct Around {
 fn windows<'e>(effects: &[&'e Entry], reporter_level: &impl Fn(&Name) -> Level) -> Vec<(&'e Entry, u64)> {
     let mut sorted: Vec<&Entry> = effects.to_vec();
     sorted.sort_by_key(|e| (e.at_ms, e.id));
-    let (mut found, mut cool_until, mut blocked): (Vec<(&Entry, u64)>, u64, Vec<(&Name, u64)>) = (Vec::new(), 0, Vec::new());
+    let (mut found, mut cool_until): (Vec<(&Entry, u64)>, u64) = (Vec::new(), 0);
+    let mut blocked: Vec<(&Name, u64)> = Vec::new();
     for e in sorted {
         let natural = e.at_ms.saturating_add(LIMIT_MS);
         if let Some(lifted) = &e.lifted {
@@ -173,10 +174,8 @@ fn windows<'e>(effects: &[&'e Entry], reporter_level: &impl Fn(&Name) -> Level) 
             continue;
         }
         let early = |stop: Option<u64>| stop.filter(|s| *s < natural);
-        if let Some(until) = blocked.iter().find(|(who, _)| **who == e.statement.author).map(|(_, until)| *until) {
-            if until > e.at_ms {
-                continue;
-            }
+        if blocked.iter().any(|(who, until)| **who == e.statement.author && *until > e.at_ms) {
+            continue;
         }
         if let Some(retracted) = early(e.retracted_at_ms) {
             blocked.push((&e.statement.author, retracted.saturating_add(COOLDOWN_MS)));
@@ -1443,7 +1442,6 @@ pub mod conformance {
     /// report does to the limit that is running, or was, or could be, by who reported, retracted, was
     /// lifted, was lowered or was hidden. Whatever the order, a limit ends 24 hours after the report that
     /// carries it, and never because the reported person's side retracted.
-    #[expect(clippy::too_many_lines, reason = "one row after another")]
     pub async fn limit_table(store: &dyn Store, clock: &Fake, trust: &dyn trust::Store) {
         let p = project("acme/table");
         let acme = name("acme");
@@ -1464,7 +1462,7 @@ pub mod conformance {
             assert_eq!(limit.until_ms, entry.at_ms.saturating_add(LIMIT_MS).min(limit.until_ms), "never past 24 hours of its report");
             Some((limit.report, limit.until_ms))
         };
-        let hour = Duration::from_secs(3600);
+        let (hour, day) = (Duration::from_hours(1), Duration::from_hours(24));
         let ms1 = Duration::from_millis(1);
 
         // Row 1: a limit that runs. Another report in its 24 hours is stored and moves nothing, and the limit
@@ -1473,7 +1471,7 @@ pub mod conformance {
         clock.advance(hour);
         report(&tb, "t1").await;
         assert_eq!(carried("t1").await, Some((r1.id, r1.at_ms.saturating_add(LIMIT_MS))));
-        clock.advance(Duration::from_millis(LIMIT_MS) - hour - ms1);
+        clock.advance(day.saturating_sub(hour).saturating_sub(ms1));
         assert!(carried("t1").await.is_some());
         clock.advance(ms1);
         assert_eq!(carried("t1").await, None);
@@ -1482,7 +1480,7 @@ pub mod conformance {
         // (The second report of row 1, tb's, is within that day and stays cooled.)
         let r2 = report(&tc, "t1").await;
         assert_eq!(carried("t1").await, None);
-        clock.advance(Duration::from_millis(COOLDOWN_MS) - ms1);
+        clock.advance(day.saturating_sub(ms1));
         assert_eq!(carried("t1").await, None);
         clock.advance(ms1);
         report(&td, "t2").await;
@@ -1529,7 +1527,7 @@ pub mod conformance {
 
         // Row 5: retracted after its 24 hours: it ran them, so as row 2.
         let r6 = report(&ta, "t6").await;
-        clock.advance(Duration::from_millis(LIMIT_MS) + hour);
+        clock.advance(day.saturating_add(hour));
         store.retract(&p, r6.id, &ta).await.expect("retracted");
         report(&tb, "t6").await;
         assert_eq!(carried("t6").await, None, "within a day of the end");
@@ -1541,7 +1539,7 @@ pub mod conformance {
         clock.advance(hour);
         level(trust, "ta", Level::Stranger).await;
         assert_eq!(carried("t7").await, None);
-        clock.advance(Duration::from_secs(39 * 3600));
+        clock.advance(Duration::from_hours(39));
         let r7b = report(&tb, "t7").await;
         assert_eq!(carried("t7").await, Some((r7b.id, r7b.at_ms.saturating_add(LIMIT_MS))), "no shield at 40 hours");
         level(trust, "ta", Level::Vetted).await;
