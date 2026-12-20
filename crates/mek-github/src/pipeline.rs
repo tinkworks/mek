@@ -788,6 +788,14 @@ fn when_false_args(arguments: &Value) -> bool {
     options_of(arguments).and_then(|fields| fields.get("when")) == Some(&Value::Bool(false))
 }
 
+/// Whether a call writes something a pull request reads, which is all that main's own run does: the fetch cache of
+/// `bazel()`, and of a function whose command keeps files in it (`commands::kept`). What is still to come goes here:
+/// the action results `bazel()` uploads to grotz (#269) and a copy of main's target directory for a slot (#405).
+fn writes_for_pulls(function: &str, arguments: &Value) -> bool {
+    function == "bazel"
+        || commands::command(function, options_of(arguments)).is_ok_and(|command| commands::kept(&command.prepare).is_some())
+}
+
 /// `repo-rules.toml` as fetched once for a run: naming a job's inputs takes the same read its check does.
 #[derive(Clone)]
 pub(crate) enum RulesFile {
@@ -873,6 +881,10 @@ pub(crate) struct Context<'a> {
     pub(crate) trust_local: bool,
     /// Whether the change comes from the repository itself, not a fork: only then does a job get a machine.
     pub(crate) own: bool,
+    /// Whether this is main's own run, started by a push to the default branch (a merge group's run is `Scope::Main`
+    /// too, and has `own: false`). It runs only what writes something a pull request reads ([`writes_for_pulls`]), may
+    /// write main's level of the fetch cache, and posts no check (docs/design.md, "Who may write the cache").
+    pub(crate) push: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
     /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
@@ -1050,7 +1062,8 @@ impl Context<'_> {
     /// restart the program asks again, and nothing is written twice. Its id says the answer, so a later answer of
     /// the same job (another run of the same files) replaces it.
     async fn report(&self, name: &str, job: &Job, ran: &mut Ran) -> Result<(), Error> {
-        if ran.reported.contains(name) {
+        // Main's run posts no check, a job's own included.
+        if ran.reported.contains(name) || self.push {
             return Ok(());
         }
         let check = Self::report_check(name);
@@ -1062,6 +1075,17 @@ impl Context<'_> {
         }
         ran.reported.insert(name.to_owned());
         Ok(())
+    }
+
+    /// Whether main's own run leaves this call out: it writes nothing a pull request reads. `plan` runs, with every
+    /// file as changed, so that what it gates (a `when` on a job that writes) opens.
+    fn left_out(&self, function: &str, arguments: &Value) -> bool {
+        self.push && function != "plan" && !writes_for_pulls(function, arguments)
+    }
+
+    /// Whether `job` does no work in this run: its `when` is false, or main's run leaves it out.
+    fn idle(&self, job: &Job) -> bool {
+        when_false(job) || self.left_out(&job.function, &job.arguments)
     }
 
     /// Starts `job` on a machine, unless this mek has none or the change isn't the repository's own: then waiting on it
@@ -1104,6 +1128,8 @@ impl Context<'_> {
         let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
         self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {
             Some(number) => fetch::cache(bucket, &self.repository, fetch::Level::Pull(number), key, paths, self.clock.unix(), life),
+            // Only main's own run writes main's level: a merge group's reads it (`own: false` besides).
+            None if self.push => fetch::cache(bucket, &self.repository, fetch::Level::Main, key, paths, self.clock.unix(), life),
             None => fetch::Cache {
                 put: None,
                 ..fetch::cache(bucket, &self.repository, fetch::Level::Main, key, paths, self.clock.unix(), life)
@@ -1160,7 +1186,8 @@ impl Context<'_> {
         let planned = fetch::bazel(&ask).map_err(|refused| format!("bazel: {refused}"))?;
         let key = fetch::key(&files, &planned.downloads, &planned.prepare);
         let cache = self.fetch_cache_for(&key, &planned.paths, command.limit_secs);
-        // No pipeline writes action results yet: a pull request's job reads what main's builds left.
+        // No pipeline writes action results yet: a pull request's job reads what main's builds left. Main's run is where
+        // they will be written, with `self.push` (#269).
         let remote_cache = self.grotz.as_deref().map(|grotz| grotz.remote_cache(&self.repository, false));
         let mut spec = self.spec("bazel", arguments, command);
         if let Some(remote) = &remote_cache {
@@ -1217,7 +1244,7 @@ impl Context<'_> {
                 let _ = reply.send(self.start(function, arguments, ran).await);
             }
             Request::Wait { job: Some(id), reply }
-                if ran.jobs.get(&id).is_some_and(|job| job.function == "actions" && job.answer.is_none() && !when_false(job)) =>
+                if ran.jobs.get(&id).is_some_and(|job| job.function == "actions" && job.answer.is_none() && !self.idle(job)) =>
             {
                 let Some(job) = ran.jobs.get(&id).cloned() else { return };
                 let started = self.clock.now();
@@ -1227,7 +1254,7 @@ impl Context<'_> {
                 }));
             }
             Request::Wait { job: Some(id), reply }
-                if ran.jobs.get(&id).is_some_and(|job| job.answer.is_none() && !when_false(job)) && ran.machines.contains_key(&id) =>
+                if ran.jobs.get(&id).is_some_and(|job| job.answer.is_none() && !self.idle(job)) && ran.machines.contains_key(&id) =>
             {
                 let Some(running) = ran.machines.remove(&id) else { return };
                 let started = self.clock.now();
@@ -1304,7 +1331,7 @@ impl Context<'_> {
                 if !ran.jobs.contains_key(&id) && job.answer_from.is_some() {
                     ran.reused = ran.reused.saturating_add(1);
                 }
-                if job.answer.is_none() && job.machine && !when_false(&job) && !ran.machines.contains_key(&id) {
+                if job.answer.is_none() && job.machine && !self.idle(&job) && !ran.machines.contains_key(&id) {
                     if let Some(spec) = &prepared {
                         ran.prepared.insert(id, spec.clone());
                     }
@@ -1344,10 +1371,16 @@ impl Context<'_> {
             self.report_ended(&job, ran).await;
             return Ok(value);
         }
-        let answer = if when_false(&job) {
-            // Generically, for every function but `plan` (which takes no `when`): no work, and no reads.
+        let answer = if self.idle(&job) {
+            // Generically, for every function but `plan` (which takes no `when`): no work, and no reads. The value is
+            // the same when main's run leaves a call out, so a pipeline written for pull requests goes on.
             let value = json!({"skipped": true, "conclusion": "neutral", "title": "Skipped"});
-            Answer::new(Outcome::Skipped, value, "`when` is false, so mek did no work for this call.").map_err(Error::Runs)
+            let why = if when_false(&job) {
+                "`when` is false, so mek did no work for this call."
+            } else {
+                "Main's run only does what writes something a pull request reads, so mek did no work for this call."
+            };
+            Answer::new(Outcome::Skipped, value, why).map_err(Error::Runs)
         } else {
             let started = self.clock.now();
             let answer = match job.function.as_str() {
@@ -1408,7 +1441,7 @@ impl Context<'_> {
     /// call, or rules that cannot be read as rules): then nothing is reused. Naming them reads trees and,
     /// for `repoRules`, the rules file — never the contents a reused answer would have made work.
     async fn inputs(&self, function: &str, arguments: &Value) -> Result<Option<Inputs>, Error> {
-        if when_false_args(arguments) {
+        if when_false_args(arguments) || self.left_out(function, arguments) {
             return Ok(None);
         }
         match function {
@@ -1566,6 +1599,18 @@ impl Context<'_> {
         if let Some(changed) = lock(&self.changed).clone() {
             return Ok(changed);
         }
+        let changed = if self.push {
+            // Main's run has no change to look at: every file is one, so every check that writes is needed.
+            self.tree_entries(self.merge).await?.into_iter().map(|entry| entry.path).collect()
+        } else {
+            self.compared().await?
+        };
+        *lock(&self.changed) = Some(changed.clone());
+        Ok(changed)
+    }
+
+    /// The files that differ between the target's newest commit and the merge.
+    async fn compared(&self) -> Result<Vec<String>, Error> {
         let changed = match &self.mirror {
             Some(mirror) => match mirror.changed(self.base, self.merge).await {
                 Ok(changed) => changed,
@@ -1576,7 +1621,6 @@ impl Context<'_> {
             },
             None => self.github.changed_files(self.base, self.merge).await?,
         };
-        *lock(&self.changed) = Some(changed.clone());
         Ok(changed)
     }
 

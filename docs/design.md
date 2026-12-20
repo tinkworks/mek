@@ -68,6 +68,10 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   SHA-256 and restores a cache kept by the hash of the files that declare it; then the job's `prepare` commands
   (`bazel fetch`) run; then the command runs with no network. Only main writes main's level of that cache
   ([machines.md](machines.md#the-fetch-phase)). First user: simee's `ondevice-android`, a Bazel build.
+- Each push to the default branch runs only the jobs that write something a pull request reads (owner, 2026-12-20,
+  [#475](https://github.com/tinkworks/mek/issues/475)): the fetch cache, `bazel()` results, later `main/`. One run at a
+  time per repository, always at the newest commit, counted toward the monthly limit
+  ([Main's own run](#mains-own-run)). Until then `ci.yml` alone judges main, and it still does.
 
 Decided without asking the owner, who was told and hasn't objected: the $25 is everything mek spends on
 Fly for itself, its own server included. And a machine's system packages are mek's: a short list in mek's
@@ -555,6 +559,42 @@ This rule needs none of that to be right. What mek answers itself, without a mac
 It costs one run of main for each merge, or for each stack that `mek pr land` lands ([stacks.md](stacks.md)). At about 30 seconds on 8 CPUs that is 0.3 cents, an estimate from
 Fly's price until it is measured. Other pull requests get main's answers once that run is done, not before. And
 a forged answer still counts in its own pull request: that run of main is what shows it.
+
+### Main's own run
+
+A push to the default branch runs the repository's pipeline as a run of `Scope::Main` (built, #475). So does a
+merge group, and the queue moves main to the group's commit, so both can be about the same files: the run says
+which it is (`mek_runs::PUSH_ROUND`), and a push's run is never taken for the group's. A merge group's run still
+gets no machine and writes nothing.
+
+- **Which commit.** The webhook is a hint, and only for a push to the branch the event names as the default. mek
+  asks GitHub for the default branch and its newest commit, and runs the pipeline file at that commit. A push to
+  another branch only brings the git mirror up to date.
+- **One at a time.** A repository has one run of main at a time. A push that arrives while one waits is the same
+  waiting run, which reads the branch when it starts; pushes that arrive during a run are one more run after it,
+  not one each. A run in progress isn't cancelled. A start of mek that finds one open continues it if the branch
+  is still at its commit, and ends it if the branch has moved on, in which case the newest commit is run.
+  Nothing asks the database on a timer for this.
+- **What runs.** Only the calls that write something a pull request reads: today `bazel()`, whose fetch cache
+  goes to main's level, and a function whose command keeps files in the fetch cache (cargo-xwin's SDK in `lint` for
+  Windows, which is the `shared` level). The action results `bazel()` would upload to grotz (#269) and a copy of
+  main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
+  is where each is added, and `bazel()`'s remote cache is where #269 turns on uploads for a run of main.
+- **What every other call returns there.** The answer of a call whose `when` is false: `{ skipped: true, conclusion:
+  "neutral", title: "Skipped" }`, outcome `skipped`, and no machine, no workflow and no read. A pipeline written for
+  pull requests so goes on to its end. `plan` is the one call that isn't left out, as it gates the others: it
+  answers as if every file had changed, so each `when` that depends on it opens. A program that reads more of a
+  skipped call's value than that sees it missing; such a pipeline guards with `when`, as it does for a call
+  skipped on a pull request. (A choice, 2026-12-20: skipping with this shape, over a failed call that makes the run
+  red, which a pull request's pipeline would turn into noise, and over running everything, which is what `ci.yml`
+  does on GitHub's runners; the owner may override.)
+- **No check.** The run is no verdict on the commit: `ci.yml` is, and nothing about it changes. mek posts no `mek` check, nor
+  any job's `report` check, on main's commit, so nothing is red for a job that was left out on purpose. The run
+  and its jobs are in the store and the app.
+- **The limit.** Booked like any other job. When the booking is refused at the limit the run ends without an
+  answer, and nothing is started on GitHub's runners for it: a call to `actions()` is among those left out.
+- **Not built:** reuse is checked daily by a run of main from an empty cache (#48), the map of tests (#406), and
+  taking back a local answer (#431).
 
 ## Machines prepared ahead
 

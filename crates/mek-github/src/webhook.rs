@@ -131,6 +131,9 @@ const CHECKS_REQUESTED: &str = "checks_requested";
 /// The part of a `push` event mek uses: which repository, and as which installation to fetch it.
 #[derive(Deserialize)]
 struct PushEvent {
+    /// The ref that moved, `refs/heads/<branch>` for a branch.
+    #[serde(rename = "ref", default)]
+    pushed: Option<String>,
     repository: EventRepository,
     installation: Installation,
 }
@@ -138,6 +141,9 @@ struct PushEvent {
 #[derive(Deserialize)]
 struct EventRepository {
     full_name: String,
+    /// What the event says is the default branch: a hint, which the worker checks with GitHub.
+    #[serde(default)]
+    default_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -232,12 +238,20 @@ impl Receiver {
         if self.queue.push(job) { Answer::Queued } else { Answer::Busy }
     }
 
-    /// A push to any ref: the mirror fetches every ref as it is then, so the event says only which repository.
+    /// A push to any ref: the mirror fetches every ref as it is then, so the event says only which repository. A push
+    /// to the default branch, as the event names it, also asks for the run of the jobs that write what pull
+    /// requests read ([`Kind::Push`]); the worker asks GitHub which branch is the default and what its newest
+    /// commit is, so a delivery that lies makes mek look, never run something else.
     fn receive_push(&self, body: &[u8]) -> Answer {
         let Ok(event) = serde_json::from_slice::<PushEvent>(body) else { return Answer::Malformed };
         let Some(repository) = self.repositories.iter().find(|r| r.is(&event.repository.full_name)) else { return Answer::Ignored };
-        let job = Job { repository: repository.clone(), kind: Kind::Mirror, installation: event.installation.id };
-        if self.queue.push(job) { Answer::Queued } else { Answer::Busy }
+        let job = |kind| Job { repository: repository.clone(), kind, installation: event.installation.id };
+        let mut queued = self.queue.push(job(Kind::Mirror));
+        let default = event.repository.default_branch.as_deref().map(|branch| format!("refs/heads/{branch}"));
+        if default.is_some() && default == event.pushed {
+            queued &= self.queue.push(job(Kind::Push));
+        }
+        if queued { Answer::Queued } else { Answer::Busy }
     }
 
     /// How many deliveries wait for the worker.
@@ -497,6 +511,20 @@ mod tests {
         assert_eq!(send(&receiver, "push", &push("octo/other")), Answer::Ignored);
         assert_eq!(send(&receiver, "push", br#"{"repository": {}}"#), Answer::Malformed);
         assert_eq!(receiver.waiting(), 1);
+    }
+
+    /// A push to the default branch, as the event names it, also asks for main's run: once, however many pushes wait.
+    /// Another branch only brings the mirror up to date.
+    #[test]
+    fn a_push_to_the_default_branch_asks_for_main_s_run_once() {
+        let receiver = receiver();
+        assert_eq!(send(&receiver, "push", &fake::push_delivery("refs/heads/feature", &sha(1))), Answer::Queued);
+        assert_eq!(receiver.waiting(), 1, "the mirror only");
+        assert_eq!(send(&receiver, "push", &fake::push_delivery("refs/heads/trunk", &sha(2))), Answer::Queued);
+        assert_eq!(send(&receiver, "push", &fake::push_delivery("refs/heads/trunk", &sha(3))), Answer::Queued);
+        assert_eq!(receiver.waiting(), 2, "the mirror's fetch and main's run");
+        assert_eq!(send(&receiver, "push", &fake::push_delivery("refs/tags/trunk", &sha(3))), Answer::Queued);
+        assert_eq!(receiver.waiting(), 2, "a tag of that name isn't the branch");
     }
 
     /// Property (tear-pbt): no bytes panic, and nothing but the right signature gets past the check.
