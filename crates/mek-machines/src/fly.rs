@@ -34,7 +34,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::money::{Cents, Size};
-use crate::provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status, Wait};
+use crate::provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status, Wait, Work};
 use crate::slots::{self, Slots, Taken};
 
 /// Fly's Machines API.
@@ -103,6 +103,8 @@ pub struct FlyProvider<H> {
     spares: Option<Slots>,
     /// Where a reused machine learns its job ([`FlyProvider::with_seats`]); `None`: each job updates its config.
     seats: Option<(std::sync::Arc<crate::board::Board>, String)>,
+    /// One lock for each reused machine: no job starts on it while the sweep reads its label and stops it.
+    gates: std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// The pool every spare machine is a slot of.
@@ -125,6 +127,8 @@ const BUSY_WAIT_SECS: u32 = 15;
 const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
 const UPDATE_WAIT_SECS: u32 = 30;
+/// How long the sweep waits for a machine it stopped: well under the 30 s `mek serve` gives a call to Fly.
+const END_WAIT_SECS: u32 = 20;
 /// How long a prewarm waits for the same; nothing waits on a prewarm.
 const PREWARM_WAIT_SECS: u32 = 60;
 
@@ -159,7 +163,18 @@ impl<H: Http> FlyProvider<H> {
         let scheme = if token.starts_with("FlyV1 ") || token.starts_with("Bearer ") { "" } else { "Bearer " };
         let mut auth = HeaderValue::from_str(&format!("{scheme}{token}")).map_err(|_| ConfigError::Token)?;
         auth.set_sensitive(true);
-        Ok(FlyProvider { http, clock, app: app.to_owned(), auth, template, api: API.to_owned(), slots: None, spares: None, seats: None })
+        Ok(FlyProvider {
+            http,
+            clock,
+            app: app.to_owned(),
+            auth,
+            template,
+            api: API.to_owned(),
+            slots: None,
+            spares: None,
+            seats: None,
+            gates: std::sync::Mutex::default(),
+        })
     }
 
     /// Keeps `count` spare machines for jobs with no slot (none when 0).
@@ -289,7 +304,7 @@ impl<H: Http> FlyProvider<H> {
     }
 
     /// The app's machines that were made for `job_id`, destroyed ones included: what the sweep
-    /// asks after a start whose outcome is unknown.
+    /// asks for a booking that names no machine.
     pub async fn machines_for(&self, job_id: &str) -> Result<Vec<MachineId>, ProviderError> {
         if !is_job_id(job_id) {
             return Err(ProviderError::Refused(format!("not a job id: {job_id:?}")));
@@ -322,6 +337,32 @@ impl<H: Http> FlyProvider<H> {
         let sent = self.http.send(method, &url, &headers, body).await.map_err(ProviderError::Failed);
         crate::provider::note_step(what, u64::try_from(self.clock.now().saturating_duration_since(began).as_millis()).unwrap_or(u64::MAX));
         sent
+    }
+
+    /// Machine `id`'s lock ([`FlyProvider::gates`]).
+    fn gate(&self, id: &MachineId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        mek_core::clock::lock(&self.gates).entry(id.0.clone()).or_default().clone()
+    }
+
+    /// What `m` is doing about `job`.
+    fn work(&self, m: &Machine, job: &str) -> Result<Work, ProviderError> {
+        let state = m.state();
+        // The seat is taken before the start, and the label can fail to go on (`start_seated`).
+        let seat = self.seats.as_ref().and_then(|(board, _)| board.seat_of(&m.id));
+        if m.metadata(JOB_KEY) != Some(job) || seat.is_some_and(|seat| seat != job) {
+            return Ok(Work::Another { running: state != State::Stopped });
+        }
+        if state != State::Stopped {
+            return Ok(Work::Going { stopping: state == State::Stopping });
+        }
+        Ok(Work::Over { cost: self.cost_so_far(m)?, stopped: false })
+    }
+
+    /// What `m`'s last run has cost by now; final once it is stopped.
+    fn cost_so_far(&self, m: &Machine) -> Result<Cents, ProviderError> {
+        let now = u64::try_from(self.clock.unix().as_millis()).unwrap_or(u64::MAX);
+        let size = m.size().ok_or_else(|| ProviderError::Failed(format!("machine {} is of a size mek has no price for", m.id)))?;
+        Ok(m.cost(size, m.state(), now))
     }
 
     async fn get(&self, id: &MachineId) -> Result<Machine, ProviderError> {
@@ -461,6 +502,15 @@ impl<H: Http> FlyProvider<H> {
                 return Err(ProviderError::Refused(format!("slot machine {id} is busy")));
             }
         }
+        // To the end of the start: the sweep doesn't stop this machine for its last job while this one begins.
+        // A sweep's stop can hold it for minutes when Fly hangs: the slot is busy, then.
+        let gate = self.gate(&id);
+        let _gate = match gate.clone().try_lock_owned() {
+            Ok(held) => held,
+            Err(_) => tokio::time::timeout(Duration::from_secs(u64::from(BUSY_WAIT_SECS)), gate.lock_owned())
+                .await
+                .map_err(|_| ProviderError::Refused(format!("slot machine {id} is being stopped")))?,
+        };
         let mut config = self.config(job, Some((&name, volume.as_deref())))?;
         if let Some((board, _)) = &self.seats {
             config = self.seat_config(job, (&name, volume.as_deref()), &id.0)?;
@@ -486,7 +536,8 @@ impl<H: Http> FlyProvider<H> {
 
     /// Starts reused machine `id`, whose config is already the job's, with no update: the job's label goes on with
     /// Fly's metadata call, which neither updates nor restarts the machine, at the same time as the start. A label
-    /// that didn't go on is only logged: the machine runs its job, and the sweep may stop it early.
+    /// that didn't go on is only logged: the machine runs its job, and this mek's sweep knows its seat. Another mek's
+    /// doesn't, but leaves a reused machine alone while an open booking names it, or has no machine yet.
     ///
     /// Fly can answer 412 to a start just after the last job's stop, while that stop is still settling (seen on a
     /// spare at 12:45 UTC on 2026-12-19): then it waits up to [`UPDATE_WAIT_SECS`] for `instance` to be stopped and
@@ -501,12 +552,13 @@ impl<H: Http> FlyProvider<H> {
             Ok(a) => tracing::warn!(machine = %id, job = %job.id, status = a.status, "the job's label didn't go on the machine"),
             Err(e) => tracing::warn!(machine = %id, job = %job.id, error = %e, "the job's label didn't go on the machine"),
         }
-        let mut a = started.map_err(refused)?;
+        // No answer is no refusal: the job may be running here.
+        let mut a = started?;
         if a.status == 412 && !instance.is_empty() && instance.bytes().all(|b| b.is_ascii_alphanumeric()) {
             let wait = format!("/{id}/wait?state=stopped&timeout={UPDATE_WAIT_SECS}&instance_id={instance}");
             if matches!(self.call(Method::GET, &wait, None).await, Ok(w) if w.status == 200) {
                 tracing::info!(machine = %id, job = %job.id, "a start answered 412; started again once stopped");
-                a = self.call(Method::POST, &start_path, None).await.map_err(refused)?;
+                a = self.call(Method::POST, &start_path, None).await?;
             }
         }
         match a.status {
@@ -658,10 +710,7 @@ impl<H: Http> Provider for FlyProvider<H> {
 
     async fn status(&self, id: &MachineId) -> Result<Status, ProviderError> {
         let m = self.get(id).await?;
-        let state = m.state();
-        let now = u64::try_from(self.clock.unix().as_millis()).unwrap_or(u64::MAX);
-        let size = m.size().ok_or_else(|| ProviderError::Failed(format!("machine {id} is of a size mek has no price for")))?;
-        Ok(Status { state, cost: m.cost(size, state, now) })
+        Ok(Status { state: m.state(), cost: self.cost_so_far(&m)? })
     }
 }
 
@@ -675,9 +724,47 @@ impl<H: Http> List for FlyProvider<H> {
         let list: Vec<Machine> = parse(&a.body)?;
         let listed = list.into_iter().map(|m| {
             let job = m.metadata(JOB_KEY).map(str::to_owned);
-            Listed { state: m.state(), job, id: MachineId(m.id) }
+            Listed { state: m.state(), reused: m.metadata(slots::SLOT_KEY).is_some(), job, id: MachineId(m.id) }
         });
         Ok(listed.collect())
+    }
+
+    async fn made_for(&self, job: &str) -> Result<Vec<MachineId>, ProviderError> {
+        self.machines_for(job).await
+    }
+
+    async fn look(&self, id: &MachineId, job: &str) -> Result<Work, ProviderError> {
+        self.work(&self.get(id).await?, job)
+    }
+
+    /// A get, then for a machine that still works for `job` a stop, one wait of `END_WAIT_SECS` and another get.
+    /// It doesn't free the machine's slot: if one is held here, it is for a job that waits for this machine to stop.
+    async fn end(&self, id: &MachineId, job: &str) -> Result<Work, ProviderError> {
+        check_id(id)?;
+        let _gate = self.gate(id).lock_owned().await;
+        let m = self.get(id).await?;
+        let work = self.work(&m, job)?;
+        if !matches!(work, Work::Going { .. }) {
+            return Ok(work);
+        }
+        // If Fly forgets the machine once it has stopped, this is its cost, to a moment before.
+        let so_far = Work::Over { cost: self.cost_so_far(&m)?, stopped: true };
+        // Whatever it answers, the get below says what came of it.
+        self.call(Method::POST, &format!("/{id}/stop"), None).await?;
+        // One made for a single job removes itself as it stops.
+        let state = if m.metadata(slots::SLOT_KEY).is_some() { "stopped" } else { "destroyed" };
+        let mut wait = format!("/{id}/wait?state={state}&timeout={END_WAIT_SECS}");
+        if !m.instance_id.is_empty() && m.instance_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            wait.push_str("&instance_id=");
+            wait.push_str(&m.instance_id);
+        }
+        let _ = self.call(Method::GET, &wait, None).await;
+        match self.get(id).await {
+            Ok(m) if m.state() == State::Stopped => Ok(Work::Over { cost: self.cost_so_far(&m)?, stopped: true }),
+            Ok(_) => Err(ProviderError::NotStopped(id.clone())),
+            Err(ProviderError::Unknown(_)) => Ok(so_far),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1139,11 +1226,106 @@ mod tests {
         assert_eq!(
             listed,
             vec![
-                Listed { id: MachineId("148e21ea7e5089".to_owned()), job: Some("run1-linux".to_owned()), state: State::Running },
-                Listed { id: MachineId("e2865013".to_owned()), job: None, state: State::Running },
+                Listed {
+                    id: MachineId("148e21ea7e5089".to_owned()),
+                    job: Some("run1-linux".to_owned()),
+                    state: State::Running,
+                    reused: false
+                },
+                Listed { id: MachineId("e2865013".to_owned()), job: None, state: State::Running, reused: false },
             ]
         );
         assert_eq!(lock(&fly.sent)[0].1, "https://api.machines.dev/v1/apps/simee-runners/machines");
+    }
+
+    /// The requests so far, as `METHOD path` below the app's machines.
+    fn paths(fly: &Arc<Fly>) -> Vec<String> {
+        let base = "https://api.machines.dev/v1/apps/simee-runners/machines";
+        lock(&fly.sent).iter().map(|s| format!("{} {}", s.0, s.1.strip_prefix(base).unwrap_or(&s.1))).collect()
+    }
+
+    #[test]
+    fn ending_a_jobs_machine_stops_it_waits_and_gives_its_final_cost() {
+        let (fly, _, p) = provider();
+        let id = MachineId("148e21ea7e5089".to_owned());
+        let start = (T0 - 300) * 1000;
+        fly.answer(200, machine("started", json!([{ "type": "start", "timestamp": start }])));
+        fly.answer(200, json!({ "ok": true }));
+        fly.answer(200, json!({ "ok": true }));
+        let events = json!([{ "type": "start", "timestamp": start }, { "type": "exit", "timestamp": start + 300_000 }]);
+        fly.answer(200, machine("destroyed", events));
+        assert_eq!(ready(p.end(&id, "run1-linux")), Ok(Work::Over { cost: Cents(4), stopped: true }));
+        let expected = ["GET /148e21ea7e5089", "POST /148e21ea7e5089/stop", "GET /148e21ea7e5089/wait?state=destroyed&timeout=20"];
+        assert_eq!(paths(&fly)[..3], expected);
+        // One that has ended already gets no stop, and neither does a look.
+        let events = json!([{ "type": "start", "timestamp": start }, { "type": "exit", "timestamp": start + 300_000 }]);
+        fly.answer(200, machine("destroyed", events.clone()));
+        fly.answer(200, machine("destroyed", events));
+        assert_eq!(ready(p.end(&id, "run1-linux")), Ok(Work::Over { cost: Cents(4), stopped: false }));
+        assert_eq!(ready(p.look(&id, "run1-linux")), Ok(Work::Over { cost: Cents(4), stopped: false }));
+        fly.answer(200, machine("started", json!([])));
+        assert_eq!(ready(p.look(&id, "run1-linux")), Ok(Work::Going { stopping: false }));
+        assert_eq!(paths(&fly).len(), 7);
+    }
+
+    #[test]
+    fn a_machine_that_is_still_stopping_or_gone_has_no_made_up_cost() {
+        let (fly, _, p) = provider();
+        let id = MachineId("148e21ea7e5089".to_owned());
+        let events = json!([{ "type": "start", "timestamp": (T0 - 300) * 1000 }]);
+        fly.answer(200, machine("started", events.clone()));
+        fly.answer(200, json!({ "ok": true }));
+        fly.answer(408, json!({}));
+        fly.answer(200, machine("stopping", events.clone()));
+        assert_eq!(ready(p.end(&id, "run1-linux")), Err(ProviderError::NotStopped(id.clone())));
+        // Forgotten as it stopped: what it had cost a moment before.
+        fly.answer(200, machine("started", events));
+        fly.answer(200, json!({ "ok": true }));
+        fly.answer(404, json!({}));
+        fly.answer(404, json!({}));
+        assert_eq!(ready(p.end(&id, "run1-linux")), Ok(Work::Over { cost: Cents(4), stopped: true }));
+        fly.answer(404, json!({}));
+        assert_eq!(ready(p.end(&id, "run1-linux")), Err(ProviderError::Unknown(id)));
+    }
+
+    /// A slot's machine whose label names another job, or that this mek has just started for one, gets no stop.
+    #[test]
+    fn a_reused_machine_is_ended_only_for_the_job_it_works_for() {
+        let (fly, _, p) = provider();
+        let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+        let p = p.with_seats(board.clone(), "https://mek.example");
+        let id = MachineId("148e21ea7e5089".to_owned());
+        fly.answer(200, machine("started", json!([])));
+        assert_eq!(ready(p.end(&id, "another")), Ok(Work::Another { running: true }));
+        fly.answer(200, machine("stopped", json!([])));
+        assert_eq!(ready(p.end(&id, "another")), Ok(Work::Another { running: false }));
+        // The new job's label isn't on yet.
+        board.seat(&id.0, "run2-linux");
+        fly.answer(200, machine("started", json!([])));
+        assert_eq!(ready(p.end(&id, "run1-linux")), Ok(Work::Another { running: true }));
+        assert!(paths(&fly).iter().all(|p| p == "GET /148e21ea7e5089"), "{:?}", paths(&fly));
+    }
+
+    /// While a job starts on a reused machine, the sweep waits with its look and its stop.
+    #[tokio::test]
+    async fn ending_a_machine_waits_for_a_start_on_it() {
+        let (fly, _, p) = provider();
+        let id = MachineId("148e21ea7e5089".to_owned());
+        let starting = p.gate(&id).lock_owned().await;
+        let mut end = std::pin::pin!(p.end(&id, "run1-linux"));
+        assert!(futures_now(end.as_mut()).is_none());
+        assert_eq!(paths(&fly), Vec::<String>::new());
+        drop(starting);
+        fly.answer(200, machine("stopped", json!([])));
+        assert_eq!(end.await, Ok(Work::Over { cost: Cents::ZERO, stopped: false }));
+    }
+
+    /// What `f` gives if it needn't wait.
+    fn futures_now<F: Future>(f: std::pin::Pin<&mut F>) -> Option<F::Output> {
+        match f.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(v) => Some(v),
+            std::task::Poll::Pending => None,
+        }
     }
 
     #[test]
@@ -1632,5 +1814,169 @@ mod tests {
         ]);
         fly.answer(200, machine("stopped", events));
         assert_eq!(ready(p.status(&MachineId("148e21ea7e5089".to_owned()))), Ok(Status { state: State::Stopped, cost: Cents(4) }));
+    }
+
+    /// A job on a seated slot whose start got no answer, through the dispatcher; then Fly would answer a create with
+    /// `create`. Gives the calls that made a machine, and the booking.
+    async fn seated_start_lost(create: u16, again: bool) -> (usize, crate::bookings::Booked) {
+        use crate::bookings::Bookings as _;
+        let (fly, clock, p, _slots) = slotted();
+        let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+        let p = Arc::new(p.with_seats(board.clone(), "https://mek.example"));
+        let id = "5683d920b1e08e";
+        fly.answer(200, json!([slot_machine("stopped")]));
+        fly.answer(200, json!({ "id": id }));
+        fly.answer(200, json!({ "ok": true }));
+        p.start(&pooled("job2")).await.expect("first");
+        let config = body(&lock(&fly.sent)[1])["config"].clone();
+        fly.answer(200, json!({}));
+        p.stop(&MachineId(id.to_owned())).await.expect("stop");
+        let mut stopped = slot_machine("stopped");
+        stopped["config"] = config;
+        stopped["instance_id"] = json!("01HMVX");
+        fly.answer(200, stopped);
+        fly.answer(204, json!({}));
+        if again {
+            fly.answer(412, json!({}));
+            fly.answer(200, json!({ "ok": true }));
+        }
+        fly.no_answer();
+        fly.answer(create, json!({ "id": "148e21ea7e5089", "error": "no capacity" }));
+        let bookings = Arc::new(crate::bookings::MemBookings::new());
+        let budget = crate::ledger::Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false };
+        bookings.set_budget("o", budget).await.expect("budget");
+        let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
+        let d = crate::dispatch::Dispatcher::new(p, bookings.clone(), board.clone(), clock, ids, "https://mek.example");
+        let spec = crate::job::Spec {
+            id: String::new(),
+            function: "lint".to_owned(),
+            source: crate::job::Source::Tarball { url: "u".to_owned(), token: "t".to_owned(), commit: "c".to_owned() },
+            workspace: String::new(),
+            prepare: vec![],
+            fetch: crate::fetch::Fetch::default(),
+            argv: vec!["true".to_owned()],
+            env: std::collections::BTreeMap::new(),
+            time_limit_secs: 1800,
+            overlay: Vec::new(),
+            git: false,
+            packages: None,
+            network: crate::job::Network::None,
+            handoff: None,
+            round: 0,
+        };
+        let request = crate::dispatch::Request {
+            tenant: "o".to_owned(),
+            job: "1".to_owned(),
+            size: Size::PERFORMANCE_8X,
+            spec,
+            pool: pooled("x").pool,
+            key: Some("k".to_owned()),
+        };
+        // On a clean machine it would wait for a report that never comes.
+        let _ = tokio::time::timeout(Duration::from_secs(60), d.run(request)).await;
+        let booked = bookings.get(&crate::dispatch::stable_id("o", "k")).await.expect("store").expect("booked");
+        (creates(&fly), booked)
+    }
+
+    /// The job may be running on the slot: no second machine, and its money stays booked.
+    #[tokio::test(start_paused = true)]
+    async fn a_seated_start_with_no_answer_is_no_refusal() {
+        for (create, again) in [(422, false), (200, false), (422, true), (200, true)] {
+            let (creates, booked) = seated_start_lost(create, again).await;
+            assert_eq!((creates, booked.closed), (0, false), "{create} {again}");
+        }
+    }
+
+    /// Fly turned the request away for its rate: nothing was made.
+    #[test]
+    fn too_many_requests_is_a_refusal() {
+        let (fly, _, p) = provider();
+        fly.answer(429, json!({}));
+        assert!(matches!(ready(p.start(&job())), Err(ProviderError::Refused(_))));
+    }
+
+    /// A sweep holds the slot's machine while it stops it: the job doesn't wait for that to end.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_gets_a_clean_machine_when_a_sweep_holds_its_slot() {
+        let (fly, _, p, _slots) = slotted();
+        let _sweep = p.gate(&MachineId("5683d920b1e08e".to_owned())).lock_owned().await;
+        fly.answer(200, json!([slot_machine("stopped")]));
+        fly.answer(200, json!({ "id": "148e21ea7e5089" }));
+        let started = tokio::time::timeout(Duration::from_secs(60), p.start(&pooled("job2"))).await.expect("in time");
+        assert_eq!(started, Ok(MachineId("148e21ea7e5089".to_owned())));
+    }
+
+    /// The first attempt lost its start: its label went on the slot, the start didn't take effect, and the slot was given
+    /// back. The list still shows that label; by the next call another job works there, or has only its seat yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_slot_that_works_for_another_job_by_now_is_not_taken_over() {
+        use crate::bookings::Bookings as _;
+        let slot = "5683d920b1e08e";
+        let key = crate::dispatch::stable_id("o", "k");
+        for labeled in [true, false] {
+            let (fly, clock, p, _slots) = slotted();
+            let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+            let p = Arc::new(p.with_seats(board.clone(), "https://mek.example"));
+            let bookings = Arc::new(crate::bookings::MemBookings::new());
+            let budget = crate::ledger::Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false };
+            bookings.set_budget("o", budget).await.expect("budget");
+            let ask = crate::bookings::Ask {
+                id: key.clone(),
+                tenant: "o".to_owned(),
+                job: "1".to_owned(),
+                size: Size::PERFORMANCE_8X,
+                time_limit: Duration::from_mins(35),
+                now: Duration::from_secs(T0),
+            };
+            bookings.book(&ask).await.expect("booked");
+            let _other = board.post(spec("other001"));
+            board.seat(slot, "other001");
+            let of = |state: &str, job: &str| {
+                let mut m = slot_machine(state);
+                m["config"]["metadata"][JOB_KEY] = json!(job);
+                m["config"]["guest"] = json!({ "cpu_kind": "performance", "cpus": 8, "memory_mb": 16384 });
+                m
+            };
+            fly.answer(200, json!([of("stopped", &key)]));
+            fly.answer(200, of("started", if labeled { "other001" } else { &key }));
+            // It asks for a machine of its own, and Fly refuses.
+            fly.answer(422, json!({}));
+            fly.answer(422, json!({}));
+            let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
+            let d = crate::dispatch::Dispatcher::new(p, bookings.clone(), board.clone(), clock, ids, "https://mek.example");
+            let request = crate::dispatch::Request {
+                tenant: "o".to_owned(),
+                job: "1".to_owned(),
+                size: Size::PERFORMANCE_8X,
+                spec: spec(""),
+                pool: None,
+                key: Some("k".to_owned()),
+            };
+            let ran = tokio::time::timeout(Duration::from_secs(60), d.run(request)).await;
+            assert!(ran.is_ok(), "it waits for a report that can't come");
+            assert_eq!(board.seated(slot, &board.machine_token(slot)).map(|s| s.job), Some("other001".to_owned()));
+            assert_eq!(bookings.get(&key).await.expect("store").expect("booked").machine, None);
+            assert!(!paths(&fly).iter().any(|p| p.ends_with("/stop")), "{:?}", paths(&fly));
+        }
+    }
+
+    fn spec(id: &str) -> crate::job::Spec {
+        crate::job::Spec {
+            id: id.to_owned(),
+            function: "lint".to_owned(),
+            source: crate::job::Source::Tarball { url: "u".to_owned(), token: "t".to_owned(), commit: "c".to_owned() },
+            workspace: String::new(),
+            prepare: vec![],
+            fetch: crate::fetch::Fetch::default(),
+            argv: vec!["true".to_owned()],
+            env: std::collections::BTreeMap::new(),
+            time_limit_secs: 1800,
+            overlay: Vec::new(),
+            git: false,
+            packages: None,
+            network: crate::job::Network::None,
+            handoff: None,
+            round: 0,
+        }
     }
 }
