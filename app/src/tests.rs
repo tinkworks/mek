@@ -2279,6 +2279,20 @@ fn a_file_opens_its_diff_in_place() {
     assert!(phone.find("file-0-diff").is_some(), "a phone opens the same diff, a tap deeper");
 }
 
+/// A change's stack says what holds it from landing all at once, and the command that lands it (docs/stacks.md).
+#[test]
+fn a_stack_says_what_holds_it_and_how_it_lands() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.update(|s, tx| s.go_at(Scope::Change, "change", tx));
+    settle(&mut rt);
+    if rt.find("change-stack-rows").is_none() {
+        rt.click("change-stack");
+        settle(&mut rt);
+    }
+    assert!(rt.find("stack-415").is_some() && rt.find("stack-land").is_some() && rt.find("stack-land-command").is_some());
+    assert!(rt.find("act-change.land").is_none(), "#412 holds the stack, so there is nothing to press yet");
+}
+
 /// A change's Overview tells its story: the latest steps, each concept named where it first
 /// happens, the earlier steps behind one fold, then what waits now.
 #[test]

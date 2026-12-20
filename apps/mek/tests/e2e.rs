@@ -1296,8 +1296,19 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         env: std::collections::BTreeMap::from([("GREETING".to_owned(), "hi".to_owned())]),
         time_limit_secs: limit,
         overlay: Vec::new(),
+        git: false,
         network: mek_machines::job::Network::None,
     }
+}
+
+/// Whether `mek job` refused to run here: a runner Mac whose no-network group this user can't enter
+/// (`Host::refusal`), as on a runner's own owner. The test then has nothing to check on this host.
+fn refused_here(out: &std::process::Output) -> bool {
+    let refused = !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("start `mek job` as a runner slot's user");
+    if refused {
+        eprintln!("skipped: this Mac runs jobs in `_meknonet` and this user can't enter it");
+    }
+    refused
 }
 
 /// Runs the built `mek job` as a machine would, off the runtime's threads.
@@ -1329,6 +1340,9 @@ async fn mek_job_runs_its_command_on_the_source_and_reports() {
     let posted = board.post(job_spec(&server, "aaaaaaa1", &["sh", "-c", script], 60));
     let token = posted.token.clone();
     let out = run_job(&server, &scratch, "aaaaaaa1", &token).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!((report.ending, report.exit), (mek_machines::job::Ending::Failed, Some(3)), "{report:?}");
@@ -1377,6 +1391,9 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
     first.env.insert("ANDROID_HOME".to_owned(), "~/android-sdk".to_owned());
     let posted = board.post(first);
     let out = run_job(&server, &scratch, "aaaaaaa3", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     let (log, _) = board.log("aaaaaaa3").expect("log");
@@ -1429,6 +1446,9 @@ async fn mek_job_refuses_a_download_that_isnt_the_pinned_file() {
     };
     let posted = board.post(spec);
     let out = run_job(&server, &scratch, "aaaaaaa5", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!(report.ending, mek_machines::job::Ending::Broken, "{report:?}");
@@ -1445,6 +1465,9 @@ async fn mek_job_kills_a_command_past_its_limit() {
     let (server, board) = job_server(&scratch).await;
     let posted = board.post(job_spec(&server, "aaaaaaa2", &["sleep", "600"], 1));
     let out = run_job(&server, &scratch, "aaaaaaa2", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!(report.ending, mek_machines::job::Ending::TimedOut, "{report:?}");
@@ -2612,7 +2635,10 @@ async fn stranger_requests_on_test_backend() {
             let conn = pool.get().await.expect("conn");
             conn.execute("TRUNCATE mek_stranger_request", &[]).await.expect("truncate");
             drop(conn);
-            mek_server::requests::conformance::run(&mek_server::requests::PgRequests::new(pool)).await;
+            // Small caps: filling a tenant to the server's 3,000 took 27 s on pgmem (#357). Memory, above
+            // and in mek-server's unit tests, checks the server's own caps.
+            let small = mek_server::requests::conformance::SMALL;
+            mek_server::requests::conformance::run(&mek_server::requests::PgRequests::with_caps(pool, small)).await;
         }
     }
 }
@@ -2893,4 +2919,238 @@ async fn check_runs_and_status(db: Option<&TestDb>) {
         assert!(!body.to_string().contains("Failed"), "nothing of the run: {body}");
     }
     srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// `mek tool rustdoc`: the lints of `cargo doc`, a crate at a time, with nothing rendered.
+// ---------------------------------------------------------------------------------------------
+
+/// One crate for each rustdoc lint, with the one defect that breaks it (`rustdoc -W help`, less
+/// `missing_doc_code_examples`, which stable rustdoc doesn't have). A lint that is off unless asked is asked for
+/// in the crate, as a repository that wants it would.
+const RUSTDOC_DEFECTS: &[(&str, &str)] = &[
+    ("bare-urls", "//! Crate.\n\n/// See https://example.com now.\npub fn f() {}\n"),
+    ("broken-footnote", "//! Crate.\n\n/// A note[^missing].\npub fn f() {}\n"),
+    ("broken-intra-doc-links", "//! Crate.\n\n/// See [`nothing`].\npub fn f() {}\n"),
+    ("invalid-codeblock-attributes", "//! Crate.\n\n/// ```compile-fail\n/// let x = 1;\n/// ```\npub fn f() {}\n"),
+    ("invalid-html-tags", "//! Crate.\n\n/// An <unclosed> tag.\npub fn f() {}\n"),
+    ("invalid-markdown-table", "//! Crate.\n\n/// | a | b |\n/// |---|---|\n/// | x | y | z |\npub fn f() {}\n"),
+    ("invalid-rust-codeblocks", "//! Crate.\n\n/// ```rust\n/// fn main( {\n/// ```\npub fn f() {}\n"),
+    ("missing-crate-level-docs", "#![warn(rustdoc::missing_crate_level_docs)]\n\n/// A fn.\npub fn f() {}\n"),
+    ("private-doc-tests", "//! Crate.\n#![warn(rustdoc::private_doc_tests)]\n\n/// ```\n/// assert!(true);\n/// ```\nfn f() {}\n"),
+    ("private-intra-doc-links", "//! Crate.\n\n/// See [`Hidden`].\npub fn f() {}\n\nstruct Hidden;\n"),
+    ("redundant-explicit-links", "//! Crate.\n\n/// See [Other](Other).\npub fn f() {}\n\npub struct Other;\n"),
+    ("unescaped-backticks", "//! Crate.\n#![warn(rustdoc::unescaped_backticks)]\n\n/// Escape `this\npub fn f() {}\n"),
+    ("unused-footnote-definition", "//! Crate.\n\n/// Text.\n///\n/// [^unused]: text\npub fn f() {}\n"),
+    // What only the second pass (`--document-private-items`) reads: the docs of a private item.
+    ("private-item-docs", "//! Crate.\n\n/// See [`nothing`].\nfn f() {}\n"),
+];
+
+/// A workspace of the crates above, and `clean`, which breaks nothing; with a lockfile so `--locked` holds offline.
+fn rustdoc_fixture(scratch: &mek_testkit::Scratch) -> std::path::PathBuf {
+    let root = scratch.join("fixture");
+    let mut crates: Vec<(&str, &str)> = RUSTDOC_DEFECTS.to_vec();
+    crates.push(("clean", "//! Crate.\n\n/// Fine, see [`g`].\npub fn f() {}\n\n/// Also fine.\npub fn g() {}\n"));
+    let mut lock = String::from("version = 4\n");
+    for (name, source) in &crates {
+        let dir = root.join("crates").join(name);
+        std::fs::create_dir_all(dir.join("src")).expect("dirs");
+        std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"))
+            .expect("manifest");
+        std::fs::write(dir.join("src/lib.rs"), source).expect("source");
+        lock.push_str(&format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"));
+    }
+    std::fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n").expect("workspace");
+    std::fs::write(root.join("Cargo.lock"), lock).expect("lock");
+    root
+}
+
+/// `mek tool rustdoc --run` of one `cargo doc` over `packages` (all when none), in `root`; with `shim` first on
+/// `PATH`, a directory holding a `rustdoc` that logs its calls.
+fn mek_rustdoc(root: &std::path::Path, packages: &[&str], path: Option<&std::ffi::OsStr>) -> std::process::Output {
+    let mut argv = vec!["cargo", "doc", "--locked", "--offline", "--no-deps", "--keep-going"];
+    if packages.is_empty() {
+        argv.push("--workspace");
+    }
+    for package in packages {
+        argv.extend(["-p", package]);
+    }
+    let run = serde_json::json!({"label": "host", "argv": argv, "env": {}});
+    #[expect(clippy::disallowed_methods, reason = "runs the built `mek tool rustdoc`, which runs cargo, as a machine would")]
+    let mut mek = std::process::Command::new(mek_bin());
+    mek.args(["tool", "rustdoc", "--run"]).arg(run.to_string());
+    if let Some(path) = path {
+        mek.env("PATH", path);
+    }
+    in_fixture(&mut mek, root).output().expect("mek tool rustdoc")
+}
+
+/// `cargo doc` over `packages` as `docs()` runs it (`flags` is its `RUSTDOCFLAGS`), on the target directory
+/// `mek tool rustdoc` uses.
+fn cargo_doc(root: &std::path::Path, packages: &[&str], flags: &str) -> std::process::Output {
+    #[expect(clippy::disallowed_methods, reason = "runs the cargo that `docs()` runs on a machine")]
+    let mut cargo = std::process::Command::new("cargo");
+    cargo.args(["doc", "--locked", "--offline", "--no-deps"]).args(packages.iter().flat_map(|p| ["-p", p]));
+    in_fixture(&mut cargo, root).env("RUSTDOCFLAGS", flags).output().expect("cargo doc")
+}
+
+/// `command` in the fixture at `root`, without what the outer cargo set.
+fn in_fixture<'a>(command: &'a mut std::process::Command, root: &std::path::Path) -> &'a mut std::process::Command {
+    command.current_dir(root).env("CARGO_TERM_COLOR", "never");
+    // Not the outer cargo's: its target directory, flags and jobserver are not the fixture's.
+    for name in [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "RUSTFLAGS",
+        "RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
+        "CARGO_MAKEFLAGS",
+        "MAKEFLAGS",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn text_of(out: &std::process::Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// Each defect fails the check, in its own crate and by its own lint, and the crate that breaks nothing doesn't.
+/// All at once: crates document in parallel, and nothing is rendered, so nothing waits for `target/doc/.lock`.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_fails_each_rustdoc_lint_and_only_the_crates_that_break_one() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-lints");
+    let root = rustdoc_fixture(&scratch);
+    let out = mek_rustdoc(&root, &[], None);
+    let text = text_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    for (name, _) in RUSTDOC_DEFECTS {
+        assert!(text.contains(&format!("error: could not document `{name}`")), "`{name}` passed: {text}");
+    }
+    assert!(!text.contains("could not document `clean`"), "{text}");
+    // Which lint, in the compiler's words: the lints a repository asks for by name say so, as `cargo doc` does.
+    for (name, _) in RUSTDOC_DEFECTS.iter().filter(|(name, _)| !matches!(*name, "private-item-docs")) {
+        assert!(
+            text.contains(&format!("rustdoc::{name}")) || text.contains(&format!("rustdoc::{}", name.replace('-', "_"))),
+            "`rustdoc::{name}` not named: {text}"
+        );
+    }
+    assert!(text.contains("mek tool rustdoc: failed: host"), "{text}");
+    let doc = root.join("target/doc");
+    assert!(!doc.join(".lock").exists(), "rustdoc never took the shared lock");
+    assert!(!doc.exists() || std::fs::read_dir(&doc).expect("doc").next().is_none(), "nothing is rendered");
+}
+
+/// A crate that passed isn't linted again while its sources, its flags and the toolchain are the same, even when
+/// every file is new to cargo; and it is when one of them changes.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_only_when_something_it_reads_changed() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-reuse");
+    let root = rustdoc_fixture(&scratch);
+    let shim = scratch.join("shim");
+    std::fs::create_dir_all(&shim).expect("shim dir");
+    let log = scratch.join("rustdoc.log");
+    let real = {
+        #[expect(clippy::disallowed_methods, reason = "finds the toolchain's rustdoc to put a logging one before it")]
+        let out = std::process::Command::new("rustup").args(["which", "rustdoc"]).current_dir(&root).output().expect("rustup which");
+        String::from_utf8(out.stdout).expect("utf-8").trim().to_owned()
+    };
+    let script = shim.join("rustdoc");
+    std::fs::write(&script, format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec '{real}' \"$@\"\n", log.display())).expect("shim");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let path =
+        std::env::join_paths(std::iter::once(shim).chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH")))).expect("PATH");
+    let linted = |name: &str| {
+        std::fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| l.contains(&format!("--crate-name {name} "))).count()
+    };
+
+    let out = mek_rustdoc(&root, &["clean"], Some(&path));
+    assert!(out.status.success(), "{}", text_of(&out));
+    assert_eq!(linted("clean"), 2, "the two lint sets, once each");
+
+    // Nothing changed, also after `docs()` has documented it: not linted again.
+    for before in ["nothing", "docs()"] {
+        if before == "docs()" {
+            let docs = cargo_doc(&root, &["clean"], "-D warnings");
+            assert!(docs.status.success(), "{}", text_of(&docs));
+        }
+        let out = mek_rustdoc(&root, &["clean"], Some(&path));
+        assert!(out.status.success(), "{}", text_of(&out));
+        assert_eq!(linted("clean"), 2, "after {before}: {}", text_of(&out));
+    }
+    let lib = root.join("crates/clean/src/lib.rs");
+    let source = std::fs::read_to_string(&lib).expect("source");
+
+    // The same bytes, a new mtime: cargo documents the crate again, and mek answers from the record.
+    std::fs::write(&lib, &source).expect("rewrite");
+    let out = mek_rustdoc(&root, &["clean"], Some(&path));
+    assert!(out.status.success(), "{}", text_of(&out));
+    assert_eq!(linted("clean"), 2, "the record held: {}", text_of(&out));
+
+    // Other bytes with an error in them: linted, and it fails, the first pass or the second.
+    std::fs::write(&lib, format!("{source}\n/// See [`nothing`].\nfn h() {{}}\n")).expect("break");
+    let out = mek_rustdoc(&root, &["clean"], Some(&path));
+    assert_eq!(out.status.code(), Some(1), "{}", text_of(&out));
+    assert_eq!(linted("clean"), 4);
+
+    // Put back, it passes again, and the failure was never recorded as a pass.
+    std::fs::write(&lib, &source).expect("restore");
+    let out = mek_rustdoc(&root, &["clean"], Some(&path));
+    assert!(out.status.success(), "{}", text_of(&out));
+    assert_eq!(linted("clean"), 4, "the first record still holds");
+}
+
+/// `docs()`, or any `cargo doc`, leaves a crate that is fresh to cargo in the target directory they share. It never
+/// read the private items, so `mek tool rustdoc` can't pass on it; and `docs()` renders what that only linted.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_that_docs_left_fresh() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-after-docs");
+    let root = rustdoc_fixture(&scratch);
+    let packages = ["clean", "private-item-docs"];
+    for flags in ["-D warnings", ""] {
+        let docs = cargo_doc(&root, &packages, flags);
+        assert!(docs.status.success(), "docs() never reads a private item: {}", text_of(&docs));
+        // Twice: a crate that failed isn't fresh the next time either.
+        for _ in 0..2 {
+            let out = mek_rustdoc(&root, &packages, None);
+            let text = text_of(&out);
+            assert_eq!(out.status.code(), Some(1), "after `{flags}`: {text}");
+            assert!(text.contains("could not document `private-item-docs`") && !text.contains("could not document `clean`"), "{text}");
+        }
+    }
+
+    let page = root.join("target/doc/clean/index.html");
+    std::fs::remove_dir_all(root.join("target")).expect("a cold target directory");
+    assert!(mek_rustdoc(&root, &["clean"], None).status.success());
+    assert!(!page.exists());
+    let docs = cargo_doc(&root, &["clean"], "-D warnings");
+    assert!(docs.status.success() && page.exists(), "docs() rendered it: {}", text_of(&docs));
+}
+
+/// cargo watches only a crate's own directory for `cargo doc`. A crate whose docs include a file from outside it is
+/// linted again when that file changes.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_when_a_file_outside_it_changed() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-outside");
+    let root = rustdoc_fixture(&scratch);
+    std::fs::write(root.join("crates/clean/src/lib.rs"), "#![doc = include_str!(\"../../../README.md\")]\n").expect("source");
+    std::fs::write(root.join("README.md"), "Words.\n").expect("readme");
+    // With its page there, cargo calls the crate fresh.
+    let docs = cargo_doc(&root, &["clean"], "-D warnings");
+    assert!(docs.status.success(), "{}", text_of(&docs));
+    let out = mek_rustdoc(&root, &["clean"], None);
+    assert!(out.status.success(), "{}", text_of(&out));
+
+    std::fs::write(root.join("README.md"), "See [`nothing`].\n").expect("readme");
+    let out = mek_rustdoc(&root, &["clean"], None);
+    assert_eq!(out.status.code(), Some(1), "{}", text_of(&out));
 }

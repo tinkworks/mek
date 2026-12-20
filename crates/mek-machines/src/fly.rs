@@ -110,6 +110,20 @@ pub const SPARE_POOL: &str = "mek/spare";
 
 /// How long a job's start waits for an update to its slot or spare machine to be applied: an update to a newer
 /// image pulls its changed layers, about 1 s; a host's first pull, about 20 s.
+/// The longest a job that must have a slot ([`Wait::Always`]) waits for one, all its tries together: mek's own limit,
+/// well under the 900 s a repository's own check may wait for the answer (a choice, not a measurement). Past it the job
+/// gets no machine, and its check says so.
+pub const SLOT_LIMIT: Duration = Duration::from_mins(5);
+
+/// How long a job that must have a slot waits for its machine to stop, where another waits [`BUSY_WAIT_SECS`].
+const MUST_WAIT_SECS: u32 = 60;
+
+/// How long a job that may take another machine waits for its slot's machine to stop.
+const BUSY_WAIT_SECS: u32 = 15;
+
+/// What a job that must have a slot waits before it tries again after a refusal, so Fly isn't asked in a loop.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
+
 const UPDATE_WAIT_SECS: u32 = 30;
 /// How long a prewarm waits for the same; nothing waits on a prewarm.
 const PREWARM_WAIT_SECS: u32 = 60;
@@ -373,6 +387,41 @@ impl<H: Http> FlyProvider<H> {
         }
     }
 
+    /// A slot for `job`'s pool, waiting as its [`Wait`] says; `None` when it gets none and takes another machine.
+    ///
+    /// # Errors
+    /// [`ProviderError::Refused`] when a job that must have a slot ([`Wait::Always`]) has waited until `deadline`:
+    /// nothing was started.
+    async fn take_slot(&self, job: &Job, deadline: Option<tokio::time::Instant>) -> Result<Option<Taken>, ProviderError> {
+        let Some((slots, pool)) = self.slots.as_ref().zip(job.pool.as_ref()) else { return Ok(None) };
+        if let Some(taken) = slots.take_for(&pool.repo, &pool.kind) {
+            slots.acquired(&pool.repo, Duration::ZERO);
+            return Ok(Some(taken));
+        }
+        let began = self.clock.now();
+        let taken = match pool.wait {
+            Wait::Never => return Ok(None),
+            Wait::For(cap) => {
+                // As long as a slot has usually taken to come, and a second more (`Slots::patience`).
+                let patience = slots.patience(&pool.repo, cap);
+                tracing::info!(job = %job.id, ?patience, "every slot is busy; waiting for one, then a clean machine");
+                tokio::time::timeout(patience, slots.take_waiting_for(&pool.repo, &pool.kind)).await.ok().flatten()
+            }
+            Wait::Always => {
+                tracing::info!(job = %job.id, "every slot is busy; waiting for one");
+                let waiting = slots.take_waiting_for(&pool.repo, &pool.kind);
+                match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, waiting).await.map_err(|_| no_slot_came())?,
+                    None => waiting.await,
+                }
+            }
+        };
+        if taken.is_some() {
+            slots.acquired(&pool.repo, self.clock.now().saturating_duration_since(began));
+        }
+        Ok(taken)
+    }
+
     /// Runs `job` on `taken`'s machine: the one mek knows, else the one named for it, else a new one on the
     /// slot's volume. Refused, and nothing started, when it can't: the job then gets a clean machine.
     async fn start_slot(&self, job: &Job, taken: &Taken) -> Result<MachineId, ProviderError> {
@@ -404,9 +453,11 @@ impl<H: Http> FlyProvider<H> {
         };
         if m.state() != State::Stopped {
             // The last job's machine stops once `mek job` has sent its report: wait for it, a little.
-            let wait = format!("/{id}/wait?state=stopped&timeout=15&instance_id={}", m.instance_id);
+            let secs = if matches!(job.pool.as_ref().map(|p| p.wait), Some(Wait::Always)) { MUST_WAIT_SECS } else { BUSY_WAIT_SECS };
+            let wait = format!("/{id}/wait?state=stopped&timeout={secs}&instance_id={}", m.instance_id);
             let a = self.call(Method::GET, &wait, None).await.map_err(refused)?;
             if a.status != 200 {
+                tracing::warn!(job = %job.id, machine = %id, state = ?m.state, waited_secs = secs, status = a.status, "the slot's machine was still running");
                 return Err(ProviderError::Refused(format!("slot machine {id} is busy")));
             }
         }
@@ -532,46 +583,29 @@ impl<H: Http> Provider for FlyProvider<H> {
         if !is_job_id(&job.id) {
             return Err(ProviderError::Refused(format!("not a job id: {:?}", job.id)));
         }
-        let taken = match (self.slots.as_ref(), job.pool.as_ref()) {
-            (Some(slots), Some(pool)) => match (slots.take_for(&pool.repo, &pool.kind), pool.wait) {
-                (Some(taken), _) => {
-                    slots.acquired(&pool.repo, Duration::ZERO);
-                    Some(taken)
-                }
-                (None, Wait::Never) => None,
-                (None, Wait::For(cap)) => {
-                    // As long as a slot has usually taken to come, and a second more (`Slots::patience`).
-                    let patience = slots.patience(&pool.repo, cap);
-                    tracing::info!(job = %job.id, ?patience, "every slot is busy; waiting for one, then a clean machine");
-                    let began = self.clock.now();
-                    let taken = tokio::time::timeout(patience, slots.take_waiting_for(&pool.repo, &pool.kind)).await.ok().flatten();
-                    if taken.is_some() {
-                        slots.acquired(&pool.repo, self.clock.now().saturating_duration_since(began));
-                    }
-                    taken
-                }
-                (None, Wait::Always) => {
-                    tracing::info!(job = %job.id, "every slot is busy; waiting for one");
-                    let began = self.clock.now();
-                    let taken = slots.take_waiting_for(&pool.repo, &pool.kind).await;
-                    if taken.is_some() {
-                        slots.acquired(&pool.repo, self.clock.now().saturating_duration_since(began));
-                    }
-                    taken
-                }
-            },
-            _ => None,
-        };
-        if let Some((slots, taken)) = self.slots.as_ref().zip(taken) {
+        // A job that must have a slot never takes a spare or a clean machine, whatever the slot's refusal: it goes
+        // back to waiting for a slot, until `deadline`. A start that got no answer may be running the job, and is
+        // no refusal: that error is returned as it is.
+        let must = matches!(job.pool.as_ref().map(|p| p.wait), Some(Wait::Always)) && self.slots.is_some();
+        let deadline = must.then(|| tokio::time::Instant::now().checked_add(SLOT_LIMIT)).flatten();
+        while let Some(taken) = self.take_slot(job, deadline).await?
+            && let Some(slots) = self.slots.as_ref()
+        {
             match self.start_slot(job, &taken).await {
                 Ok(id) => {
                     slots.placed(&taken, &id.0);
+                    tracing::info!(job = %job.id, slot = %taken.name(), machine = %id, "placed on a slot");
                     return Ok(id);
                 }
-                // Nothing started: a clean machine instead.
+                // Nothing started: a spare, else a clean machine; for a job that must have a slot, another try.
                 Err(e @ (ProviderError::Refused(_) | ProviderError::Unknown(_))) => {
-                    tracing::warn!(job = %job.id, slot = %taken.name(), error = %e, "the slot's machine didn't start; a clean machine instead");
+                    tracing::warn!(job = %job.id, slot = %taken.name(), error = %e, "the slot's machine didn't start");
                     slots.release(&taken, true);
+                    let Some(deadline) = deadline else { break };
+                    match tokio::time::Instant::now().checked_add(RETRY_PAUSE) {
+                        Some(pause) if pause < deadline => tokio::time::sleep_until(pause).await,
+                        _ => return Err(no_slot_came()),
+                    }
                 }
                 Err(e) => {
                     slots.release(&taken, true);
@@ -583,6 +617,7 @@ impl<H: Http> Provider for FlyProvider<H> {
             match self.start_slot(job, &taken).await {
                 Ok(id) => {
                     spares.placed(&taken, &id.0);
+                    tracing::info!(job = %job.id, spare = %taken.name(), machine = %id, "placed on a spare");
                     return Ok(id);
                 }
                 Err(e @ (ProviderError::Refused(_) | ProviderError::Unknown(_))) => {
@@ -595,7 +630,9 @@ impl<H: Http> Provider for FlyProvider<H> {
                 }
             }
         }
-        self.create(self.create_body(job, None)?).await
+        let id = self.create(self.create_body(job, None)?).await?;
+        tracing::info!(job = %job.id, machine = %id, "placed on a clean machine");
+        Ok(id)
     }
 
     async fn stop(&self, id: &MachineId) -> Result<(), ProviderError> {
@@ -855,6 +892,14 @@ const MAX_REASON: usize = 200;
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ProviderError> {
     serde_json::from_slice(body).map_err(|e| ProviderError::Failed(format!("Fly's answer didn't parse: {e}")))
+}
+
+/// What a job that must have a slot is told when none came in [`SLOT_LIMIT`].
+fn no_slot_came() -> ProviderError {
+    ProviderError::Refused(format!(
+        "no slot came in {} minutes: mek's own limit on how long a job that needs a slot waits for one, not a failure of the repository",
+        SLOT_LIMIT.as_secs() / 60
+    ))
 }
 
 fn is_name(s: &str) -> bool {
@@ -1314,6 +1359,7 @@ mod tests {
             env: std::collections::BTreeMap::new(),
             time_limit_secs: 60,
             overlay: Vec::new(),
+            git: false,
             network: crate::job::Network::None,
         };
 
@@ -1374,6 +1420,7 @@ mod tests {
             env: std::collections::BTreeMap::new(),
             time_limit_secs: 60,
             overlay: Vec::new(),
+            git: false,
             network: crate::job::Network::None,
         };
 
@@ -1461,6 +1508,98 @@ mod tests {
         assert_eq!(ready(p.start(&pooled("job5"))), Ok(MachineId("148e21ea7e5089".to_owned())));
         assert_eq!(body(&lock(&fly.sent)[2])["config"]["auto_destroy"], json!(true));
         assert_eq!(slots.take("o/r").map(|t| t.machine), Some(None));
+    }
+
+    fn needing(id: &str) -> Job {
+        Job { pool: Some(crate::provider::Pool { repo: "o/r".to_owned(), kind: "bazel".to_owned(), wait: Wait::Always }), ..pooled(id) }
+    }
+
+    /// Calls that made a machine: a create, which is a POST to the machines' own path.
+    fn creates(fly: &Fly) -> usize {
+        lock(&fly.sent).iter().filter(|s| s.0 == Method::POST && s.1.ends_with("/machines")).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_needs_a_slot_waits_again_when_the_slots_machine_is_still_running() {
+        let (fly, _, p, slots) = slotted();
+        // Past the 15 s the last job's machine had to stop in: the job doesn't get a clean machine.
+        fly.answer(200, json!([slot_machine("started")]));
+        fly.answer(408, json!({ "error": "timeout" }));
+        // Stopped by the next try.
+        fly.answer(200, json!([slot_machine("stopped")]));
+        fly.answer(200, json!({ "id": "5683d920b1e08e" }));
+        fly.answer(200, json!({ "ok": true }));
+        assert_eq!(p.start(&needing("job7")).await, Ok(MachineId("5683d920b1e08e".to_owned())));
+        assert_eq!(creates(&fly), 0, "no spare and no clean machine: {:?}", lock(&fly.sent));
+        let waits: Vec<String> = lock(&fly.sent).iter().filter(|s| s.1.contains("/wait?")).map(|s| s.1.clone()).collect();
+        assert!(waits[0].contains("timeout=60"), "{waits:?}");
+        assert!(slots.take("o/r").is_none(), "the job holds the slot");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_needs_a_slot_waits_again_for_any_refusal_of_its_slot() {
+        let (fly, _, p, _slots) = slotted();
+        fly.answer(200, json!([slot_machine("stopped")]));
+        fly.answer(412, json!({ "error": "failed_precondition" }));
+        fly.answer(200, json!([slot_machine("stopped")]));
+        fly.answer(200, json!({ "id": "5683d920b1e08e" }));
+        fly.answer(200, json!({ "ok": true }));
+        let began = tokio::time::Instant::now();
+        assert_eq!(p.start(&needing("job8")).await, Ok(MachineId("5683d920b1e08e".to_owned())));
+        assert_eq!(creates(&fly), 0, "{:?}", lock(&fly.sent));
+        assert_eq!(began.elapsed(), RETRY_PAUSE, "a pause between the tries, so Fly isn't asked in a loop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_needs_a_slot_says_mek_set_the_limit_when_no_slot_comes() {
+        let (fly, _, p, _slots) = slotted();
+        for _ in 0..100 {
+            fly.answer(200, json!([slot_machine("started")]));
+            fly.answer(408, json!({ "error": "timeout" }));
+        }
+        let began = tokio::time::Instant::now();
+        let Err(ProviderError::Refused(why)) = p.start(&needing("job9")).await else { panic!("expected a refusal") };
+        assert!(why.contains("no slot came in 5 minutes") && why.contains("mek's own limit"), "{why}");
+        assert!(began.elapsed() <= SLOT_LIMIT, "{:?}", began.elapsed());
+        assert_eq!(creates(&fly), 0, "no clean machine");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_needs_a_slot_stops_waiting_for_a_held_slot_at_the_limit() {
+        let (fly, _, p, slots) = slotted();
+        let held = slots.take("o/r").expect("the only slot");
+        let began = tokio::time::Instant::now();
+        let Err(ProviderError::Refused(why)) = p.start(&needing("job10")).await else { panic!("expected a refusal") };
+        assert!(why.contains("no slot came"), "{why}");
+        assert_eq!(began.elapsed(), SLOT_LIMIT);
+        assert!(lock(&fly.sent).is_empty(), "Fly wasn't asked");
+        slots.release(&held, false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_needs_a_slot_is_not_started_twice_when_its_start_got_no_answer() {
+        let (fly, _, p, slots) = slotted();
+        fly.answer(200, json!([slot_machine("stopped")]));
+        fly.answer(200, json!({}));
+        fly.no_answer();
+        assert!(matches!(p.start(&needing("job11")).await, Err(ProviderError::Failed(_))), "it may be running the job");
+        assert_eq!(lock(&fly.sent).len(), 3, "no second try and no clean machine");
+        assert!(slots.take("o/r").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_build_still_takes_a_clean_machine_when_its_slots_machine_is_still_running() {
+        let (fly, _, p, _slots) = slotted();
+        let build = Job {
+            pool: Some(crate::provider::Pool { repo: "o/r".to_owned(), kind: "lint".to_owned(), wait: Wait::For(Duration::from_secs(90)) }),
+            ..pooled("job12")
+        };
+        fly.answer(200, json!([slot_machine("started")]));
+        fly.answer(408, json!({ "error": "timeout" }));
+        fly.answer(200, json!({ "id": "148e21ea7e5089" }));
+        assert_eq!(p.start(&build).await, Ok(MachineId("148e21ea7e5089".to_owned())));
+        assert_eq!(creates(&fly), 1);
+        assert!(lock(&fly.sent)[1].1.contains("timeout=15"), "{:?}", lock(&fly.sent)[1]);
     }
 
     #[test]

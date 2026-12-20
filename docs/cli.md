@@ -38,7 +38,7 @@ whether it changes anything, and becomes a command and an MCP tool.
 | `mek run log JOB [--tail]` | `run_log` | one job's log | 1 |
 | `mek pr checks NUMBER` | `pr_checks` | every check on the newest commit, and one verdict | 1 |
 | `mek pr stack NUMBER` | `pr_stack` | the stack it is in, bottom first, each layer's verdict against the branch it lands on ([stacks.md](stacks.md)) | 2 |
-| `mek pr land NUMBER` | `pr_land` | changes: lands the stack up to it, bottom first, all or nothing, with no push and no check run again | 2 |
+| `mek pr land NUMBER` | `pr_land` | changes: lands the stack up to it, bottom first, all or nothing, with no push and no check run again; main runs once, on the top layer (docs/stacks.md) | 2 |
 | `mek mcp` | | all of these as tools | 1 |
 
 **Every action in the app is one of these, and every one of these is in the app** (owner, 2026-12-17).

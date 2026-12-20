@@ -539,11 +539,23 @@ impl Backend for GitHub {
         })
     }
 
-    fn land<'a>(&'a self, repo: &'a Repository, pull: u64, head: &'a str) -> BoxFut<'a, Result<Text, Error>> {
+    fn land<'a>(&'a self, repo: &'a Repository, pull: u64, head: &'a str, next: Option<u64>) -> BoxFut<'a, Result<Text, Error>> {
         Box::pin(async move {
             let what = "merging the pull request";
             // `sha`: GitHub merges nothing if a commit came after the one whose checks were looked at.
-            let body = serde_json::json!({ "merge_method": "squash", "sha": head });
+            let mut body = serde_json::json!({ "merge_method": "squash", "sha": head });
+            if let Some(next) = next {
+                // The pull request's text, as GitHub's default squash message has it, then the layer that lands
+                // right after this one and `skip-checks: true`, GitHub's own trailer (it must come last) that starts
+                // no `push` workflow: the top layer's push checks the whole stack once (docs/stacks.md).
+                let what = "reading the pull request";
+                let answer = self.get(what, &format!("/repos/{repo}/pulls/{pull}"), None).await?;
+                let text: PullText = self.read(what, &answer)?;
+                let text = text.body.unwrap_or_default();
+                let text = text.trim_end();
+                let sep = if text.is_empty() { "" } else { "\n\n" };
+                body["commit_message"] = serde_json::Value::String(format!("{text}{sep}{LANDS_NEXT}: #{next}\nskip-checks: true"));
+            }
             let answer = self.send(what, Method::PUT, &format!("/repos/{repo}/pulls/{pull}/merge"), &body).await?;
             let merged: MergeAnswer = self.read(what, &answer)?;
             if !merged.merged || !is_commit(&merged.sha) {
@@ -786,6 +798,15 @@ struct StackRepo {
 #[derive(Deserialize)]
 struct CompareAnswer {
     status: String,
+}
+
+/// The trailer on a stack's lower layer's commit: another layer lands right after it.
+pub(crate) const LANDS_NEXT: &str = "Mek-Lands-Next";
+
+#[derive(Deserialize)]
+struct PullText {
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]

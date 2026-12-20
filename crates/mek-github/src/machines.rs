@@ -1,5 +1,5 @@
 //! What a pipeline's machine functions run on: [`Machines`], which `mek serve` fills with a
-//! [`Dispatcher`](mek_machines::dispatch::Dispatcher) over Fly when it has the settings for one.
+//! [`Dispatcher`] over Fly when it has the settings for one.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -87,6 +87,7 @@ mod tests {
             env: BTreeMap::new(),
             time_limit_secs: 600,
             overlay: Vec::new(),
+            git: false,
             network: mek_machines::job::Network::None,
         }
     }

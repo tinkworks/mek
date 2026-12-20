@@ -28,6 +28,7 @@ mod lock;
 mod machines;
 mod mirrored;
 mod missed;
+mod nagz;
 mod pipeline;
 mod provenance;
 mod queue;

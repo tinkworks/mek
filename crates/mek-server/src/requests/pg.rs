@@ -1,8 +1,8 @@
 //! Postgres [`Requests`], over `mek-db`'s pool (migration `000012_stranger_requests`). An add takes an
 //! advisory lock for its tenant, so dropping the tenant's expired requests, the counts against
-//! [`MAX_KEPT`] and [`MAX_TENANT`] and the insert happen as one.
+//! its [`Caps`] and the insert happen as one.
 
-use super::{MAX_KEPT, MAX_LIST, MAX_TENANT, NewRequest, Request, Requests, StoreError, kept_since};
+use super::{Caps, MAX_LIST, NewRequest, Request, Requests, StoreError, kept_since};
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
 use mek_settings::store::Scope;
@@ -12,6 +12,7 @@ const LOCK: i32 = 1_505_733_263;
 
 pub struct PgRequests {
     pool: Pool,
+    caps: Caps,
 }
 
 fn store(e: impl std::fmt::Display) -> StoreError {
@@ -19,8 +20,13 @@ fn store(e: impl std::fmt::Display) -> StoreError {
 }
 
 impl PgRequests {
+    /// A store at the server's caps ([`Caps::SERVER`]).
     pub fn new(pool: Pool) -> Self {
-        PgRequests { pool }
+        PgRequests::with_caps(pool, Caps::SERVER)
+    }
+
+    pub fn with_caps(pool: Pool, caps: Caps) -> Self {
+        PgRequests { pool, caps }
     }
 }
 
@@ -34,8 +40,8 @@ impl Requests for PgRequests {
             let (tenant, repository) = names(&request.scope);
             let at_ms = i64::try_from(request.at_ms).map_err(store)?;
             let since = i64::try_from(kept_since(request.at_ms)).map_err(store)?;
-            let per_repository = i64::try_from(MAX_KEPT).map_err(store)?;
-            let per_tenant = i64::try_from(MAX_TENANT).map_err(store)?;
+            let per_repository = i64::try_from(self.caps.per_repository).map_err(store)?;
+            let per_tenant = i64::try_from(self.caps.per_tenant).map_err(store)?;
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
             tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &tenant]).await.map_err(store)?;
@@ -63,6 +69,10 @@ impl Requests for PgRequests {
             tx.commit().await.map_err(store)?;
             Ok(id)
         })
+    }
+
+    fn caps(&self) -> Caps {
+        self.caps
     }
 
     fn list<'a>(&'a self, scope: &'a Scope, limit: usize, now_ms: u64) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {

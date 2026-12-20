@@ -2,9 +2,9 @@
 //! another mek has it.
 
 use crate::{
-    Answer, Boot, Call, Commit, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD, MAX_ATTEMPTS,
-    MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, Scope, Seen, Store, Times, Timing, check_note, no_such_job,
-    nothing_to_take_back, shown, verdict,
+    Answer, Below, Boot, Call, Commit, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
+    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, Scope, Seen, Store, Times, Timing, check_note,
+    no_such_job, nothing_to_take_back, shown, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -93,7 +93,9 @@ async fn lock(tx: &Transaction<'_>, held: Held) -> Result<(), Error> {
 
 /// The newest answer that a job of the run may use: one that needed no machine, or is main's or its own scope's.
 /// It stays locked until the copy is stored, so that nobody can take it back in between and miss the copy.
-async fn earlier(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Option<JobId>, Error> {
+/// A run of the pull request below in a stack counts too, if it is of that pull request's newest commit ([`Below`]).
+async fn earlier(tx: &Transaction<'_>, run: RunId, inputs: &[u8], below: Option<&Below>) -> Result<Option<JobId>, Error> {
+    let (scope, head) = (below.map(|b| Scope::Pull(b.number).to_string()), below.map(|b| b.head.as_str()));
     let row = tx
         .query_opt(
             "SELECT j.id FROM mek_run_job j
@@ -101,9 +103,9 @@ async fn earlier(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Opti
              JOIN mek_run mine ON mine.id = $1
              WHERE j.inputs = $2 AND j.outcome = 'passed' AND j.answer_from IS NULL AND j.local_from IS NULL AND j.taken_back_at IS NULL
                AND r.repository = mine.repository
-               AND (NOT j.machine OR r.scope = 'main' OR r.scope = mine.scope)
+               AND (NOT j.machine OR r.scope = 'main' OR r.scope = mine.scope OR (r.scope = $3 AND r.head = $4))
              ORDER BY j.id DESC LIMIT 1 FOR SHARE OF j",
-            &[&run, &inputs],
+            &[&run, &inputs, &scope, &head],
         )
         .await
         .map_err(err)?;
@@ -186,7 +188,7 @@ impl PgStore {
             tx.query_one(insert, &new).await.map_err(err)?.get(0)
         };
         let from = match inputs {
-            Some(inputs) => earlier(&tx, held.run, inputs).await?,
+            Some(inputs) => earlier(&tx, held.run, inputs, call.below.as_ref()).await?,
             None => None,
         };
         let local_from = match inputs {

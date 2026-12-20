@@ -13,10 +13,11 @@
 //! A runner passes `MEK_JOB_CACHE`, a directory its slot keeps between jobs: `CARGO_HOME` and
 //! `CARGO_TARGET_DIR` go there, with the slot's own `RUSTUP_HOME` and `cargo/bin` first on `PATH`, so a
 //! Mac builds warm as its self-hosted GitHub runner does. Only a
-//! runner of the owner's repositories sets it, so what one job leaves is read by the owner's next.
+//! runner of the owner's repositories sets it, so what one job leaves is read by the owner's next. There a cargo
+//! build is incremental unless its call says not to (`incremental`).
 
 use std::collections::BTreeMap;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -26,13 +27,15 @@ use anyhow::Context as _;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::{ClientOptions, HttpClient};
-use mek_machines::job::{Ending, MAX_PIECE, Phases, Report, Source, Spec};
+use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec};
 
 mod checkout;
 mod egress;
 mod fetching;
+mod incremental;
 mod overlay;
 mod proxy;
+mod room;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -88,6 +91,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let mut phases = Phases { spec_ms: ms(began.elapsed()), ..Phases::default() };
 
     let host = Host::here();
+    host.refusal().map_or(Ok(()), |why| Err(anyhow::anyhow!("mek job: {why}")))?;
     let (src, home) = (a.dir.join("src"), a.dir.join("home"));
     if a.clean {
         for d in [&src, &home] {
@@ -100,19 +104,22 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
     }
     let fetching = Instant::now();
-    let sourced = with_overlay(source(&spec.source, &src, &host).await, &spec, &mek, &host, &mut phases).await;
+    let sourced = with_overlay(source(&spec, &src, &host).await, &spec, &mek, &host, &mut phases).await;
     phases.source_ms = ms(fetching.elapsed());
     let fetched = match sourced {
         Ok(src) => {
             let readying = Instant::now();
-            let ready = host
-                .hand_over(&a.dir, &home)
-                .and_then(|()| job_cache().map_or(Ok(()), |c| host.ready_cache(&c).and_then(|()| host.keep_home_cache(&c, &home))));
+            let ready = host.hand_over(&a.dir, &home).and_then(|()| match job_cache() {
+                Some(c) => host.ready_cache(&c, &spec).and_then(|note| host.keep_home_cache(&c, &home).map(|()| note)),
+                None => Ok(String::new()),
+            });
             phases.ready_ms = ms(readying.elapsed());
+            let cache = job_cache().filter(|_| host.switches_user());
+            let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
             match ready {
-                Ok(()) => {
-                    let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
-                    fetch_phase(&spec, &src.join(&spec.workspace), &tools, &mut phases).await.map(|()| src)
+                Ok(note) => {
+                    fetching::say(&tools, note).await;
+                    fetch_with_figures(&spec, &src.join(&spec.workspace), &tools, cache.as_deref(), &mut phases).await.map(|()| src)
                 }
                 Err(e) => Err(e),
             }
@@ -157,9 +164,31 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     box_bazel_rc(&spec, &home, &host, &mek).await;
     let running = Instant::now();
     let workdir = src.join(&spec.workspace);
-    let executed = execute(&spec, &workdir, &home, &host, &mek).await;
+    let target = incremental::where_kept(&mut spec, job_cache().as_deref());
+    // Before the command and not after the report, which is when mek stops a slot's machine.
+    if let Some(target) = &target {
+        prune(target, &host);
+    }
+    let executed = execute_kept(&spec, target.as_deref(), &workdir, &home, &host, &mek).await;
     drop(proxy);
-    let (ending, exit, summary) = match executed {
+    let (ending, exit, summary) = ended(executed, &spec);
+    phases.run_ms = ms(running.elapsed());
+    mek.report(&Report { ending, exit, summary, phases }).await
+}
+
+/// Holds the incremental state in `target` under its limit; a failure is only logged.
+fn prune(target: &Path, host: &Host) {
+    host.end_job_processes();
+    match incremental::prune(target, incremental::MAX_STATE) {
+        Ok(0) => {}
+        Ok(bytes) => tracing::info!(bytes, "dropped the oldest incremental state"),
+        Err(e) => tracing::warn!(error = %e, "pruning the incremental state"),
+    }
+}
+
+/// What the report says of how the command ended.
+fn ended(executed: anyhow::Result<Ran>, spec: &Spec) -> (Ending, Option<i32>, String) {
+    match executed {
         Ok(Ran { exit: Some(0), .. }) => (Ending::Passed, Some(0), format!("{} passed", spec.function)),
         Ok(Ran { exit: Some(code), .. }) => (Ending::Failed, Some(code), format!("{} failed with exit code {code}", spec.function)),
         Ok(Ran { timed_out: true, .. }) => {
@@ -167,9 +196,28 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         Ok(Ran { .. }) => (Ending::Failed, None, format!("{} ended by a signal", spec.function)),
         Err(e) => (Ending::Broken, None, format!("{} didn't start: {e:#}", spec.function)),
+    }
+}
+
+/// [`execute`], and once more in what is left of the job's time when it failed on the state in `target`, the kept
+/// target directory of an incremental build, which is dropped first.
+async fn execute_kept(spec: &Spec, target: Option<&Path>, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<Ran> {
+    let began = Instant::now();
+    let ran = execute(spec, dir, home, host, mek).await?;
+    let (Some(target), Some(stale)) = (target, &ran.stale) else { return Ok(ran) };
+    host.end_job_processes();
+    let dropped = incremental::drop_state(target, stale);
+    let left = spec.time_limit_secs.saturating_sub(began.elapsed().as_secs());
+    let next = match &dropped {
+        Ok(()) if left > 0 => "dropped the incremental state, running it once more".to_owned(),
+        Ok(()) => "dropped the incremental state, but the job's time is up".to_owned(),
+        Err(e) => format!("dropping the incremental state failed: {e}"),
     };
-    phases.run_ms = ms(running.elapsed());
-    mek.report(&Report { ending, exit, summary, phases }).await
+    mek_core::clock::lock(&mek.held).extend_from_slice(format!("mek job: {}: {next}\n", stale.why).as_bytes());
+    if dropped.is_err() || left == 0 {
+        return Ok(ran);
+    }
+    execute(&Spec { time_limit_secs: left, ..spec.clone() }, dir, home, host, mek).await
 }
 
 /// [`bazel_rc`] for a box run with a remote cache; a failure is a line in the log, and the run goes on without it.
@@ -314,8 +362,16 @@ impl Mek {
     }
 
     async fn report(&self, report: &Report) -> anyhow::Result<()> {
-        // What a prepare command left: a broken job's log ends with the command that failed.
-        let _ = tokio::time::timeout(FLUSH_WAIT, send(&self.held, self)).await;
+        // What a prepare command left: a broken job's log ends with the command that failed. Through a restart, like
+        // the report below: the log's end is what says how the job ended.
+        let flushing = Instant::now();
+        loop {
+            let _ = tokio::time::timeout(FLUSH_WAIT, send(&self.held, self)).await;
+            if mek_core::clock::lock(&self.held).is_empty() || flushing.elapsed() >= GONE_AFTER {
+                break;
+            }
+            tokio::time::sleep(REPORT_AGAIN).await;
+        }
         // Where the job ran, too: a runner's terminal or a machine's log shows how it ended.
         tracing::info!(ending = ?report.ending, exit = ?report.exit, summary = report.summary, phases = ?report.phases, "reporting");
         let url = format!("{}/report", self.base);
@@ -343,22 +399,33 @@ impl Mek {
     }
 }
 
-/// Fetches `source` into `dir`.
 /// The source, and where it is: on a warm slot, the slot's checkout moved to the commit ([`checkout`]), handed to
-/// `job`; anywhere else, or when that fails, the tarball unpacked into `dir`.
-async fn source(source: &Source, dir: &Path, host: &Host) -> anyhow::Result<PathBuf> {
-    let Source::Tarball { url, token, commit } = source;
-    if let (Some(cache), Some((owner, name))) = (job_cache().filter(|_| host.switches_user()), checkout::github_repo(url)) {
+/// `job`; else, for a job that reads git (`Spec::git`), the commit fetched into `dir` with a `.git` of its own
+/// ([`checkout::git_source`]); else the tarball unpacked into `dir`. A slot's checkout that fails falls back to
+/// the next of these. A failure to fetch with git is an error, not a tarball without the `.git` the job needs: the
+/// report is `Broken`, which says nothing about the repository's tests.
+async fn source(spec: &Spec, dir: &Path, host: &Host) -> anyhow::Result<PathBuf> {
+    let Source::Tarball { url, token, commit } = &spec.source;
+    let repo = checkout::github_repo(url);
+    if let (Some(cache), Some((owner, name))) = (job_cache().filter(|_| host.switches_user()), repo) {
         let moved = {
             let (cache, owner, name, token, commit) = (cache.clone(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
             tokio::task::spawn_blocking(move || checkout::checkout(&cache, &owner, &name, &token, &commit)).await?
         };
         match moved.and_then(|src| host.give(&src).map(|()| src)) {
             Ok(src) => return Ok(src),
-            Err(e) => tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: the tarball instead"),
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: another source instead"),
         }
     }
-    fetch(source, dir).await?;
+    if spec.git {
+        let (owner, name) = repo.context("this job reads git, and the source isn't a GitHub repository mek can fetch with git")?;
+        let (dir, owner, name, token, commit) = (dir.to_path_buf(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
+        // Left for the hand-over to `job` with the rest of the source (`Host::hand_over`).
+        return tokio::task::spawn_blocking(move || checkout::git_source(&dir, &owner, &name, &token, &commit))
+            .await?
+            .context("preparing git for the job failed (mek's own step, not the repository's tests)");
+    }
+    fetch(&spec.source, dir).await?;
     Ok(dir.to_path_buf())
 }
 
@@ -466,6 +533,20 @@ fn unpack(tarball: &[u8], dir: &Path, commit: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// [`fetch_phase`] with the disk's figures in the log before and after, whichever way it ends (#456), and a failure
+/// with a file system almost full said to be the machine's limit.
+async fn fetch_with_figures(spec: &Spec, dir: &Path, t: &Tools<'_>, cache: Option<&Path>, phases: &mut Phases) -> anyhow::Result<()> {
+    fetching::say(t, room::figures("before the fetch phase", cache)).await;
+    let done = fetch_phase(spec, dir, t, phases).await;
+    fetching::say(t, room::figures("after the fetch phase", cache)).await;
+    match done {
+        Err(e) if room::is_full(cache) => {
+            Err(e.context("the machine's disk filled during the fetch phase (mek's limit, not the repository's; the log has the figures)"))
+        }
+        done => done,
+    }
+}
+
 /// What the fetch phase works with.
 struct Tools<'a> {
     host: &'a Host,
@@ -548,15 +629,22 @@ enum Kept {
     Nothing,
 }
 
-/// Where a slot records the key of the cache its volume holds: in `~/.cache`, which is the volume's
-/// (`Host::keep_home_cache`), so it goes when the volume's cache does.
-const KEPT: &str = ".cache/mek-fetch-key";
+/// Where a slot records the keys of the caches its volume holds, one file for each set of directories: in `~/.cache`,
+/// which is the volume's (`Host::keep_home_cache`), so they go when the volume's cache does. One file for all let a
+/// cargo-xwin job on Bazel's slot take Bazel's key for an earlier cache of its own, and restore nothing.
+const KEPT: &str = ".cache/mek-fetch-keys";
+
+/// The file that records which key of `cache`'s directories the slot holds.
+fn kept_file(cache: &mek_machines::fetch::Cache, home: &Path) -> PathBuf {
+    let name: String = cache.paths.join(",").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    home.join(KEPT).join(name)
+}
 
 fn kept(cache: &mek_machines::fetch::Cache, home: &Path) -> Kept {
     if cache.key.is_empty() || job_cache().is_none() {
         return Kept::Nothing;
     }
-    match std::fs::read_to_string(home.join(KEPT)) {
+    match std::fs::read_to_string(kept_file(cache, home)) {
         Ok(key) if key.trim() == cache.key => Kept::This,
         Ok(_) => Kept::Other,
         Err(_) => Kept::Nothing,
@@ -568,7 +656,9 @@ fn keep(cache: &mek_machines::fetch::Cache, home: &Path) {
     if cache.key.is_empty() || job_cache().is_none() {
         return;
     }
-    if let Err(e) = std::fs::write(home.join(KEPT), format!("{}\n", cache.key)) {
+    let file = kept_file(cache, home);
+    let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, format!("{}\n", cache.key)));
+    if let Err(e) = written {
         tracing::warn!(error = %e, "the slot's cache key wasn't recorded");
     }
 }
@@ -607,12 +697,20 @@ enum Flush {
 struct Ran {
     exit: Option<i32>,
     timed_out: bool,
+    /// It failed on a kept target directory's state, as its stderr says, not on the code.
+    stale: Option<incremental::Stale>,
 }
 
 /// What this host lets `mek job` do to keep a command in: who it is, and which tools it has.
 struct Host {
-    /// macOS with the runner's no-network group ([`NO_NETWORK_GROUP`]) and its pf rules ([`PF_ANCHOR`]).
+    /// macOS. The logic below reads this, never the build's own platform, so its tests run anywhere.
+    mac: bool,
+    /// macOS with the runner's no-network group ([`NO_NETWORK_GROUP`]) and its pf rules ([`PF_ANCHOR`]): a
+    /// runner, whose commands only ever run in that group.
     mac_no_network: bool,
+    /// Whether sudo lets this user into [`NO_NETWORK_GROUP`] without a password. On a runner Mac where it
+    /// doesn't, the job is refused ([`Host::refusal`]): never run with the network in its place.
+    enters_no_network: bool,
     linux_root: bool,
     unshare: bool,
     /// iproute2's `ip`, to bring loopback up in the new namespace: `unshare --net` leaves it down, and a
@@ -624,14 +722,26 @@ struct Host {
 
 impl Host {
     fn here() -> Host {
+        let mac = cfg!(target_os = "macos");
+        let mac_no_network = mac && Path::new(PF_ANCHOR).is_file();
         Host {
-            mac_no_network: cfg!(target_os = "macos") && Path::new(PF_ANCHOR).is_file(),
+            mac,
+            mac_no_network,
+            enters_no_network: mac_no_network && may_enter_no_network_group(),
             linux_root: cfg!(target_os = "linux") && is_root(),
             unshare: on_path("unshare"),
             ip: on_path("ip"),
             setpriv: on_path("setpriv"),
             job_user: has_job_user(),
         }
+    }
+
+    /// Why this host must run no job at all: a runner Mac whose no-network group this user can't enter, as
+    /// when `mek job` was started as another user than the slot's (scripts/mac-runner-setup.sh).
+    fn refusal(&self) -> Option<&'static str> {
+        (self.mac_no_network && !self.enters_no_network).then_some(
+            "this Mac runs jobs in the `_meknonet` group, and sudo doesn't let this user into it: start `mek job` as a runner slot's user",
+        )
     }
 
     /// Whether commands run as the `job` user.
@@ -659,10 +769,10 @@ impl Host {
             out.extend(argv.iter().cloned());
             return (out, "mek job: the command runs in the group pf cuts off from all but loopback\n");
         }
-        if cfg!(target_os = "macos") {
+        if self.mac {
             return (
                 argv.to_vec(),
-                "mek job: the command runs with this host's network: no `_meknonet` group (scripts/mac-runner-setup.sh)\n",
+                "mek job: the command runs with this host's network: no `_meknonet` group for this user (scripts/mac-runner-setup.sh)\n",
             );
         }
         if !self.linux_root || !self.unshare {
@@ -689,7 +799,7 @@ impl Host {
     /// reaches mek and grotz. Where the command can't run as another user than `mek job`, on a Linux host where `mek
     /// job` is root, it doesn't run: nothing else here could tell its sockets from `mek job`'s.
     fn open(&self, argv: &[String]) -> Result<(Vec<String>, &'static str), &'static str> {
-        if !cfg!(target_os = "linux") || !self.linux_root {
+        if !self.linux_root {
             return Ok((argv.to_vec(), "mek job: the command runs with this host's network (a box run)\n"));
         }
         if !self.switches_user() || !self.ip {
@@ -704,7 +814,7 @@ impl Host {
     /// `127.0.0.1:`[`PROXY_PORT`] (#288): in a namespace of its own, as root, loopback comes up and the bridge starts
     /// in the background with no output; once it listens (`ready`), the command runs as `job`.
     fn proxied(&self, argv: &[String], mek: &Path, socket: &Path, ready: &Path) -> Result<(Vec<String>, &'static str), &'static str> {
-        if !cfg!(target_os = "linux") || !self.linux_root {
+        if !self.linux_root {
             return Err("a box run's listed network tier needs Linux and root, to give the command a namespace of its own");
         }
         if !self.unshare || !self.ip || !self.switches_user() {
@@ -728,9 +838,9 @@ impl Host {
         Ok(())
     }
 
-    /// Ends every process of the `job` user, so none is left to change the files about to be cached:
-    /// a build server `prepare` started, or anything it left behind.
-    #[expect(clippy::disallowed_methods, reason = "once per saved cache: pkill ends what `prepare` left")]
+    /// Ends every process of the `job` user, so none is left to change the files about to be cached or dropped:
+    /// a build server `prepare` started, or anything a command left behind.
+    #[expect(clippy::disallowed_methods, reason = "a few times per job: pkill ends what its commands left")]
     fn end_job_processes(&self) {
         if self.switches_user() {
             let _ = Command::new("pkill").args(["-KILL", "-u", "job"]).status();
@@ -762,23 +872,18 @@ impl Host {
     }
 
     /// Readies a warm slot's cache on a machine where this runs as root (a Fly slot's volume, [`job_cache`]):
-    /// its build is dropped when the volume is over [`FULL_PERCENT`] full, the image's toolchains are copied in
-    /// once, so a job installs none, and the volume's root is given to `job`. A runner's slot does this itself.
-    fn ready_cache(&self, cache: &Path) -> anyhow::Result<()> {
+    /// room is made on the volume ([`room::make_room`]), the image's toolchains are copied in once, so a job
+    /// installs none, and the volume's root is given to `job`. A runner's slot does this itself. The line for the
+    /// job's log says what was dropped.
+    fn ready_cache(&self, cache: &Path, spec: &Spec) -> anyhow::Result<String> {
         if !self.switches_user() {
-            return Ok(());
+            return Ok(String::new());
         }
         std::fs::create_dir_all(cache).with_context(|| format!("making {}", cache.display()))?;
-        if used_percent(cache).is_some_and(|used| used >= FULL_PERCENT) {
-            for built in [cache.join("target"), cache.join(HOME_CACHE)] {
-                match std::fs::remove_dir_all(&built) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(anyhow::Error::new(e).context(format!("emptying {}", built.display())));
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let works_in_home_cache = spec.fetch.cache.as_ref().is_some_and(|c| c.paths.iter().any(|p| p.starts_with(".cache")));
+        let need = if spec.function == "bazel" { room::BAZEL_FREE } else { 0 };
+        let made = room::make_room(cache, &room::ladder(works_in_home_cache), need, &mut || room::space(cache))?;
+        let note = made.map_or_default(|m| m.line());
         let rustup = cache.join("rustup");
         let seeded = match std::env::var_os("RUSTUP_HOME").map(PathBuf::from) {
             Some(image) if image.is_dir() && !rustup.exists() => {
@@ -794,7 +899,7 @@ impl Host {
         if !owned_by_job(cache) {
             chown_one(cache)?;
         }
-        Ok(())
+        Ok(note)
     }
 
     /// Gives the job's directory to the `job` user, once the source is in it.
@@ -824,21 +929,6 @@ const PF_ANCHOR: &str = "/etc/pf.anchors/mek";
 
 /// The directory on a slot's volume that is the job's `~/.cache` ([`Host::keep_home_cache`]).
 const HOME_CACHE: &str = "home-cache";
-
-/// How full a slot's volume may be before its build is dropped: a cold build once, not a full disk.
-const FULL_PERCENT: u8 = 80;
-
-/// How full the file system holding `dir` is, from `df -P`.
-#[expect(clippy::disallowed_methods, reason = "once per job on a slot: how full its volume is")]
-fn used_percent(dir: &Path) -> Option<u8> {
-    let out = Command::new("df").arg("-P").arg(dir).output().ok()?;
-    df_percent(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// The capacity column of `df -P`'s second line, such as `81%`.
-fn df_percent(text: &str) -> Option<u8> {
-    text.lines().nth(1)?.split_whitespace().nth(4)?.strip_suffix('%')?.parse().ok()
-}
 
 /// Copies `from` to `to` as it is (`cp -a`), into a new directory beside `to` first, so a copy cut off
 /// halfway is never taken for a whole one.
@@ -891,13 +981,27 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether this user may run a command in [`NO_NETWORK_GROUP`] without a password: the runner's sudo rule
+/// names each slot's user (scripts/mac-runner-setup.sh), so a Mac with the group may still not let this one in.
+#[expect(clippy::disallowed_methods, reason = "once per job, on a Mac with the group: sudo alone can tell")]
+fn may_enter_no_network_group() -> bool {
+    Command::new(SUDO)
+        .args(["-n", "-g", NO_NETWORK_GROUP, "--", "/usr/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Whether this host has a `job` user.
 fn has_job_user() -> bool {
     std::fs::read_to_string("/etc/passwd").is_ok_and(|p| p.lines().any(|l| l.starts_with("job:")))
 }
 
 /// The command's environment: `PATH` with the job's `~/bin` first, `HOME`, the toolchains' `RUSTUP_HOME`
-/// when this process has one, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded.
+/// when this process has one, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded (an empty one
+/// unsets the variable).
 /// Nothing else of this process's.
 fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&Path>) -> Vec<(String, String)> {
     let mut env = vec![("HOME".to_owned(), home.display().to_string())];
@@ -917,7 +1021,14 @@ fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&
     }
     // `DEVELOPER_DIR` picks the Xcode a Mac's jobs build with.
     env.extend(std::env::var("DEVELOPER_DIR").ok().map(|v| ("DEVELOPER_DIR".to_owned(), v)));
-    env.extend(spec_env.iter().map(|(k, v)| (k.clone(), expand(v, home))));
+    // An empty value in the spec unsets the variable: a test that takes a slot only for its `.git` gets no
+    // `CARGO_TARGET_DIR`, so scripts that default to `./target` see what they would anywhere else.
+    for (k, v) in spec_env {
+        env.retain(|(name, _)| name != k);
+        if !v.is_empty() {
+            env.push((k.clone(), expand(v, home)));
+        }
+    }
     // The fetch phase's programs (`~/bin`) next: after a runner's cargo, before the host's.
     let fetched = home.join(mek_machines::fetch::BIN).display().to_string();
     if let Some((_, path)) = env.iter_mut().find(|(k, _)| k == "PATH") {
@@ -1053,23 +1164,11 @@ async fn run_logged(
     let mut first = std::mem::take(&mut *mek_core::clock::lock(&mek.held));
     first.extend_from_slice(note.as_bytes());
     let log = Arc::new(Mutex::new(first));
-    let readers =
-        [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as _)]
-            .into_iter()
-            .flatten()
-            .map(|mut pipe| {
-                let log = log.clone();
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 16 << 10];
-                    while let Ok(n) = pipe.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        mek_core::clock::lock(&log).extend_from_slice(&buf[..n]);
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let readers = [
+        child.stdout.take().map(|s| read_into(s, log.clone(), None)),
+        child.stderr.take().map(|s| read_into(s, log.clone(), Some(stderr.clone()))),
+    ];
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
     let mut sent = Instant::now();
@@ -1105,9 +1204,11 @@ async fn run_logged(
             () = tick => {}
         }
     };
-    for r in readers {
+    for r in readers.into_iter().flatten() {
         let _ = r.join();
     }
+    let exit = if timed_out { None } else { status.code() };
+    let stale = incremental::stale(exit, &String::from_utf8_lossy(&mek_core::clock::lock(&stderr)));
     let line = format!("mek job: `{}` took {:.2} s\n", shown.join(" "), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
     if flush == Flush::Later {
@@ -1118,7 +1219,7 @@ async fn run_logged(
         }
         let rest = std::mem::take(&mut *mek_core::clock::lock(&log));
         mek_core::clock::lock(&mek.held).extend_from_slice(&rest);
-        return Ok(Ran { exit: if timed_out { None } else { status.code() }, timed_out });
+        return Ok(Ran { exit, timed_out, stale });
     }
     // The rest of the log, waited for a little: a mek that is restarting doesn't hold up the next command (a piece
     // it can't take is dropped either way, as the report still counts).
@@ -1129,29 +1230,79 @@ async fn run_logged(
         send(&log, mek).await;
     })
     .await;
-    Ok(Ran { exit: if timed_out { None } else { status.code() }, timed_out })
+    // What mek didn't take goes with the next command's log or the report, which wait for a restart.
+    let rest = std::mem::take(&mut *mek_core::clock::lock(&log));
+    if !rest.is_empty() {
+        let mut held = mek_core::clock::lock(&mek.held);
+        held.extend_from_slice(&rest);
+        let over = held.len().saturating_sub(MAX_LOG);
+        held.drain(..over);
+    }
+    Ok(Ran { exit, timed_out, stale })
+}
+
+/// Reads `pipe` to its end into `log`, and its last [`incremental::MAX_STDERR`] bytes into `end`.
+fn read_into(
+    mut pipe: impl Read + Send + 'static,
+    log: Arc<Mutex<Vec<u8>>>,
+    end: Option<Arc<Mutex<Vec<u8>>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 << 10];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            mek_core::clock::lock(&log).extend_from_slice(&buf[..n]);
+            if let Some(end) = &end {
+                let mut end = mek_core::clock::lock(end);
+                end.extend_from_slice(&buf[..n]);
+                let over = end.len().saturating_sub(incremental::MAX_STDERR);
+                end.drain(..over);
+            }
+        }
+    })
 }
 
 fn kill(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Sends what the log holds, in pieces of at most [`MAX_PIECE`]; a piece mek refuses is dropped, as
-/// the report still counts. False when mek answered that it doesn't know the job.
+/// Sends what the log holds, in pieces of at most [`MAX_PIECE`]. A piece mek doesn't take (it is restarting, or
+/// doesn't know the job until it resumes it) goes back to the log's front with what follows it, for the next send:
+/// a deploy during a job no longer loses the log's end, where a test run's failures are. False when mek answered
+/// that it doesn't know the job.
 async fn send(log: &Mutex<Vec<u8>>, mek: &Mek) -> bool {
     let held = std::mem::take(&mut *mek_core::clock::lock(log));
+    let mut at = 0;
     let mut known = true;
     for piece in held.chunks(MAX_PIECE) {
         match mek.log(Bytes::copy_from_slice(piece)).await {
-            Ok(true) => {}
+            Ok(true) => {
+                at += piece.len();
+                continue;
+            }
             Ok(false) => {
-                tracing::warn!("mek doesn't know this job: a log piece wasn't taken");
+                tracing::warn!("mek doesn't know this job: the log waits");
                 known = false;
             }
-            Err(e) => tracing::warn!(error = %e, "a log piece wasn't taken"),
+            Err(e) => tracing::warn!(error = %e, "a log piece wasn't taken: the log waits"),
         }
+        break;
+    }
+    if let Some(rest) = held.get(at..).filter(|rest| !rest.is_empty()) {
+        unsent(&mut mek_core::clock::lock(log), rest);
     }
     known
+}
+
+/// Puts `rest`, the part of the log mek hasn't taken, back before what came since, keeping at most [`MAX_LOG`]
+/// bytes: past it mek drops the rest anyway, so the oldest go first and the end, the part that says how it ended,
+/// stays.
+fn unsent(log: &mut Vec<u8>, rest: &[u8]) {
+    log.splice(0..0, rest.iter().copied());
+    let over = log.len().saturating_sub(MAX_LOG);
+    log.drain(..over);
 }
 
 /// Since when mek has answered, without a break, that it doesn't know the job.
@@ -1179,6 +1330,17 @@ mod tests {
     }
 
     #[test]
+    fn a_log_mek_didnt_take_goes_back_before_what_came_since_and_keeps_its_end() {
+        let mut log = b"later".to_vec();
+        unsent(&mut log, b"earlier ");
+        assert_eq!(log, b"earlier later");
+        let mut big = vec![b'b'; MAX_LOG];
+        unsent(&mut big, b"aa");
+        assert_eq!(big.len(), MAX_LOG);
+        assert!(big.iter().all(|&b| b == b'b'), "the oldest bytes go first");
+    }
+
+    #[test]
     fn home_expands_at_the_start_and_in_a_flags_value_only() {
         let home = Path::new("/home/job");
         assert_eq!(expand("~/bin/bazel", home), "/home/job/bin/bazel");
@@ -1195,7 +1357,16 @@ mod tests {
         let scratch = mek_testkit::Scratch::new("home-cache");
         let (cache, home) = (scratch.path().join("cache"), scratch.path().join("home"));
         std::fs::create_dir_all(home.join(".cache/old")).expect("home");
-        let host = Host { mac_no_network: false, linux_root: false, unshare: false, ip: false, setpriv: false, job_user: false };
+        let host = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        };
         host.keep_home_cache(&cache, &home).expect("linked");
         std::fs::write(home.join(".cache/kept"), "x").expect("write through the link");
         assert!(cache.join(HOME_CACHE).join("kept").is_file());
@@ -1207,7 +1378,16 @@ mod tests {
     #[test]
     fn as_root_on_linux_the_command_gets_no_network_and_the_job_user() {
         let cmd = argv(&["cargo", "nextest", "run"]);
-        let all = Host { mac_no_network: false, linux_root: true, unshare: true, ip: false, setpriv: true, job_user: true };
+        let all = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: true,
+            unshare: true,
+            ip: false,
+            setpriv: true,
+            job_user: true,
+        };
         let (out, note) = all.jailed(&cmd);
         assert_eq!(
             out,
@@ -1252,8 +1432,17 @@ mod tests {
     #[test]
     fn a_box_run_runs_as_job_off_flys_private_network_or_not_at_all() {
         let cmd = argv(&["cargo", "test"]);
-        let all = Host { mac_no_network: false, linux_root: true, unshare: true, ip: true, setpriv: true, job_user: true };
-        if cfg!(target_os = "linux") {
+        let all = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: true,
+            unshare: true,
+            ip: true,
+            setpriv: true,
+            job_user: true,
+        };
+        {
             let (out, note) = all.open(&cmd).expect("runs");
             assert_eq!(
                 out,
@@ -1279,7 +1468,16 @@ mod tests {
             _ => None,
         })
         .expect("grotz");
-        let host = Host { mac_no_network: false, linux_root: false, unshare: false, ip: false, setpriv: false, job_user: false };
+        let host = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        };
         bazel_rc(scratch.path(), &grotz.remote_cache("acme/app", false), &host).expect("written");
         let rc = std::fs::read_to_string(scratch.path().join(".bazelrc")).expect("an rc");
         let socket = format!("--remote_proxy=unix:{}/{}", scratch.path().display(), mek_machines::grotz::SOCKET);
@@ -1292,10 +1490,19 @@ mod tests {
     #[test]
     fn a_listed_tier_runs_as_job_with_loopback_and_the_bridge_or_not_at_all() {
         let cmd = argv(&["cargo", "fetch"]);
-        let all = Host { mac_no_network: false, linux_root: true, unshare: true, ip: true, setpriv: true, job_user: true };
+        let all = Host {
+            mac: false,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: true,
+            unshare: true,
+            ip: true,
+            setpriv: true,
+            job_user: true,
+        };
         let (mek, socket, ready) =
             (Path::new("/usr/local/bin/mek"), Path::new("/h/.mek-net/egress.sock"), Path::new("/h/.mek-net/bridge.ready"));
-        if cfg!(target_os = "linux") {
+        {
             let (out, note) = all.proxied(&cmd, mek, socket, ready).expect("runs");
             assert_eq!(
                 out,
@@ -1351,7 +1558,17 @@ mod tests {
     #[test]
     fn on_a_mac_runner_the_command_runs_in_the_group_pf_cuts_off() {
         let cmd = argv(&["cargo", "nextest", "run"]);
-        let mac = Host { mac_no_network: true, linux_root: false, unshare: false, ip: false, setpriv: false, job_user: false };
+        let mac = Host {
+            mac: true,
+            mac_no_network: true,
+            enters_no_network: true,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        };
+        assert_eq!(mac.refusal(), None);
         let (out, note) = mac.jailed(&cmd);
         assert_eq!(out[..6], argv(&[SUDO, "-n", "-E", "-g", NO_NETWORK_GROUP, "--"])[..]);
         assert_eq!(out[6..], cmd[..]);
@@ -1360,13 +1577,42 @@ mod tests {
         assert_eq!(mac.as_job(&cmd), cmd);
     }
 
+    /// A Mac that isn't a runner (a developer's own) runs the command as it is and says so, whatever the
+    /// build's own platform.
     #[test]
-    fn dfs_capacity_is_its_fifth_column() {
-        let df =
-            "Filesystem     1024-blocks     Used Available Capacity Mounted on\n/dev/vdb  103081248 84541216  13280768      87% /cache\n";
-        assert_eq!(df_percent(df), Some(87));
-        assert_eq!(df_percent("Filesystem\n"), None);
-        assert_eq!(df_percent(""), None);
+    fn on_a_mac_without_the_group_the_command_runs_as_it_is() {
+        let cmd = argv(&["cargo", "nextest", "run"]);
+        let mac = Host {
+            mac: true,
+            mac_no_network: false,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: true,
+            ip: true,
+            setpriv: false,
+            job_user: false,
+        };
+        assert_eq!(mac.refusal(), None);
+        let (out, note) = mac.jailed(&cmd);
+        assert_eq!(out, cmd);
+        assert!(note.contains("this host's network"), "{note}");
+    }
+
+    /// A runner Mac whose sudo rule doesn't let this user into the group runs no job: never one with the
+    /// network in place of the group.
+    #[test]
+    fn a_runner_mac_this_user_cant_jail_refuses_the_job() {
+        let mac = Host {
+            mac: true,
+            mac_no_network: true,
+            enters_no_network: false,
+            linux_root: false,
+            unshare: false,
+            ip: false,
+            setpriv: false,
+            job_user: false,
+        };
+        assert!(mac.refusal().is_some_and(|why| why.contains("_meknonet")));
     }
 
     #[test]
@@ -1380,6 +1626,10 @@ mod tests {
         let env = environment(&BTreeMap::new(), Path::new("/w/home"), None);
         assert!(env.contains(&("CARGO_HOME".to_owned(), "/w/home/.cargo".to_owned())));
         assert!(!env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"));
+        let unset = BTreeMap::from([("CARGO_TARGET_DIR".to_owned(), String::new())]);
+        let env = environment(&unset, Path::new("/w/home"), Some(Path::new("/var/mek/1/cache")));
+        assert!(!env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"), "an empty value unsets it: {env:?}");
+        assert!(env.contains(&("CARGO_HOME".to_owned(), "/var/mek/1/cache/cargo".to_owned())));
     }
 
     #[test]

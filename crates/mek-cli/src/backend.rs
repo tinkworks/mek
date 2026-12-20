@@ -63,7 +63,8 @@ pub trait Backend: Send + Sync {
     }
 
     /// Squash-merges a pull request if its newest commit is still `head`, and returns the commit it made. Asks once.
-    fn land<'a>(&'a self, _repo: &'a Repository, _pull: u64, _head: &'a str) -> BoxFut<'a, Result<Text, Error>> {
+    /// `next`: the layer of a stack that lands right after it, named in the commit's `Mek-Lands-Next` trailer, with `skip-checks: true`.
+    fn land<'a>(&'a self, _repo: &'a Repository, _pull: u64, _head: &'a str, _next: Option<u64>) -> BoxFut<'a, Result<Text, Error>> {
         unsupported(self.host(), self.lacks(), "merge a pull request")
     }
 

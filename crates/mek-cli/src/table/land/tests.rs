@@ -90,7 +90,7 @@ async fn pr_land_lands_the_whole_stack_with_no_push_and_no_rerun() {
     assert!(view.landed && view.layers.iter().all(|l| l.merged.is_some()), "{view:?}");
     assert_eq!((answer.exit(), sleeps.len()), (0, 0));
     let asked: Vec<String> = lock(&changes).iter().filter(|c| !c.starts_with("checks")).cloned().collect();
-    assert_eq!(asked, ["land 1 aaaaaaa", "retarget 2 main", "land 2 aaaaaaa", "retarget 3 main", "land 3 aaaaaaa"]);
+    assert_eq!(asked, ["land 1 aaaaaaa then 2", "retarget 2 main", "land 2 aaaaaaa then 3", "retarget 3 main", "land 3 aaaaaaa"]);
 }
 
 /// `--json` offers exactly the fields that the answer has.
@@ -134,6 +134,7 @@ async fn a_landing_that_fails_above_the_first_says_what_landed_and_where_the_lay
     assert_eq!((merged, view.verdict), (vec![true, false, false], Verdict::Red));
     let note = view.note.as_deref().unwrap_or_default();
     assert!(note.starts_with("#1 landed; #2 didn't") && note.contains("It is on main now."), "{note}");
+    assert!(note.contains("its next push to main checks it"), "#1 named #2 as next, so main's CI skipped it: {note}");
     let asked = lock(&changes).clone();
     assert!(!asked.iter().any(|c| c.starts_with("retarget 3") || c.starts_with("land 3")), "#3 is left alone: {asked:?}");
 }
@@ -171,6 +172,8 @@ mod props {
                 for (n, step) in steps.iter().enumerate() {
                     prop_assert!(verdicts.get(n) == Some(&Verdict::Green) && stack.layers[n].on_below);
                     prop_assert_eq!(step.retarget, n > 0);
+                    // Each layer but the top names the one that lands right after it, so main runs once.
+                    prop_assert_eq!(step.next, steps.get(n + 1).map(|s| s.number));
                 }
             }
         })

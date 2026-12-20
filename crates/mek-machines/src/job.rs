@@ -57,6 +57,11 @@ pub struct Spec {
     /// restored before and saved after `prepare` (#230, [`crate::fetch`]).
     #[serde(default, skip_serializing_if = "Fetch::is_empty")]
     pub fetch: Fetch,
+    /// Whether the source needs a `.git` (`commands::needs_git`): HEAD at the commit, the index and the commit's
+    /// objects, for tests that read git (`git ls-files`, `git archive HEAD`). A machine with no slot's checkout
+    /// fetches the commit with git instead of the tarball, and says so as its own failure when that fails.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git: bool,
     /// The command and its arguments, run with no shell and no network. In `prepare`, `argv` and `env`'s
     /// values, a leading `~/` is the job's home ([`crate::fetch::HOME`]). mek's functions build it; no
     /// pipeline writes it.
@@ -284,6 +289,7 @@ mod tests {
             env: BTreeMap::from([("RUST_BACKTRACE".to_owned(), "1".to_owned())]),
             time_limit_secs: 1800,
             overlay: Vec::new(),
+            git: false,
             network: crate::job::Network::None,
         };
         let json = serde_json::to_string(&spec).expect("json");

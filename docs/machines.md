@@ -66,7 +66,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
 - **Which jobs:** only the functions that build: cargo's (`check`, `coverage`, `docs`, `features`, `lint`, `test`)
   and `bazel`, whose `~/.cache` (Bazel's output base and repository cache) is the volume's `home-cache`, kept between
   jobs. An Android build also outgrows a machine's 8 GB root file system: simee's ran out of room extracting the JDK
-  on 2026-12-19. `format` and the shell and Python checks take a clean machine and leave the slots free.
+  on 2026-12-19. `format` and the shell and Python checks take a spare or a clean machine and leave the slots free,
+  `shellTest` too: it reads git, which [every machine has](#git-on-every-machine).
 - **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
   that change what cargo compiles, so test shards over different packages are one kind), else one that has run
   none, else any.
@@ -74,11 +75,33 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   come: a second over the 90th percentile of the repository's last 100 acquisitions (a free slot counts as zero;
   `Slots::patience`, the owner's rule of 2026-12-19), and never past 90 s (`commands::WARM_PATIENCE`, before any is
   seen): on simee a warm slot's clippy answers in 1.4 s and a clean machine's in about 2 minutes. So a clean machine
-  starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, it gets a clean machine. A `bazel` job,
-  which a clean machine's disk can't hold, waits for as long as it takes (`commands::needs_room`); a repository with
-  no slots gives every job a clean machine at once. A start that got no answer may be running the job, so it gets
-  no second machine.
-- **Full:** at 80% of the volume, the job drops `target/` first and builds cold once.
+  starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, or its
+  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it gets a spare or a clean machine.
+  A `bazel` job or a box, which a clean machine's disk can't hold (`commands::needs_room`, `Wait::Always`), never does:
+  it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 60 s, an
+  update or a start Fly refuses) it takes one again, this slot or another, after 5 s. All its tries together wait at
+  most 5 minutes (`fly::SLOT_LIMIT`, a choice: simee's own check waits 900 s). Past it the job has no machine and its
+  check says "no slot came in 5 minutes: mek's own limit", not a failure of the repository. A repository with no slots
+  gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
+  machine and no second try, whatever its `Wait`. The log's `the slot's machine was still running` line has the
+  machine's state and how long it waited.
+- **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
+  (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
+  kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state
+  ([ci.md](ci.md#a-broken-target-dir)), the state is dropped and the command run once more, in what is left of its
+  time. Before the command, the oldest crates' state goes until `incremental/` is at most 10 GiB (a choice, not a
+  measurement). sccache refuses to run with it: a repository whose cargo config has sccache as its `rustc-wrapper`
+  says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it.
+- **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, and a `bazel` job
+  16 GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`). Short of it, it drops one rung at a time and
+  stops when there is room: a cargo job drops `target/`'s incremental state, then Bazel's output base
+  (`~/.cache/bazel`), then all of `~/.cache`, then `target/`; a `bazel` job drops the incremental state, then
+  `target/`, then Bazel's output base, then `~/.cache`: what the job reads goes last, the cheapest to build again
+  first. Before #456 the rule counted a percentage only and dropped `target/` and all of `~/.cache` together at 80%.
+  A `bazel` job with less than 16 GiB free after every rung doesn't start: its report, `Broken`, names mek's limit,
+  the free and total bytes and what was dropped, and says a larger volume is the owner's decision. The job's log has
+  `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` (root file system and volume,
+  used and free), and a fetch phase that fails with either under 1 GiB free says the disk filled.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine.
 - **Paid for:** each job its own run, from its `start` event to the `exit` after it. The volumes every month, run
@@ -120,6 +143,8 @@ now almost all before the command: the push reaching mek, the machine's start an
   against `ci/tools.sha256`, and Ubuntu's yamllint.
 - Ubuntu's jq, in a layer of its own after those: shell scripts and their tests read JSON with it (simee's
   `scripts/ci`, which `shellTest` runs).
+- repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
+  repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
 - A `job` user (uid 1001). `mek job` starts as root, hands the source to `job`, and runs every command
   as `job`; the command also gets a network namespace with only loopback (`unshare --net`, then `ip link set lo up`: a new namespace's loopback is down, and Bazel's client reaches its server over it).
 
@@ -217,8 +242,45 @@ On 2026-12-19, in a cloud dev container (x86_64), built with `docker build -f ci
 | The machine functions' tools (2026-12-19, layers built alone on `ubuntu:24.04` with `docker build`) | 70 MB unpacked: shellcheck 16 MB, shfmt 3.6 MB, actionlint 6 MB, zizmor 40 MB, cargo-llvm-cov 4.6 MB; yamllint 47 MB on a bare Ubuntu with its Python, less here where packages.txt has python3 |
 | A job: repo-rules at 03c924e, `cargo fetch --locked` then `cargo nextest run --offline` | 11.4 s in all: spec 4 ms, fetch and unpack 1.4 s, prepare and run 9.4 s; 49 of 50 tests passed |
 
-The test that failed reads `git ls-files`: a tarball has no `.git`. Tests that need git history wait for
-mek's own git service ([#185](https://github.com/tinkworks/mek/issues/185)), which gives a real checkout.
+The test that failed reads `git ls-files`: a tarball has no `.git`. A job that reads git gets one on any machine
+([Git on every machine](#git-on-every-machine)).
+
+## Git on every machine
+
+`shellTest` runs scripts that read git (`git ls-files`, `git archive HEAD`, `git check-attr`). A tarball has no
+`.git`, so until [#410](https://github.com/tinkworks/mek/issues/410) the function waited for a slot, whose checkout
+has one: on simee (4 slots) a shell test held a slot for 379.80 s on pull request 4590 (2026-12-20), and when none
+came in about 4 minutes the job was refused and the verdict went red for no fault of the change.
+
+Now a job that reads git (`Spec::git`, set by `commands::needs_git`) takes a spare or a clean machine like any
+non-build, and its machine fetches the commit with git instead of the tarball (`checkout::git_source`):
+`git fetch --depth=1` of the merge commit by URL, with the job's token in git's environment, then a checkout.
+
+- **Offline:** the shallow fetch brings the commit's blobs, so every object is in `.git` and `git status`, `diff`,
+  `ls-files`, `archive HEAD` and `check-attr` answer with no network (the tests run `git` in a `unshare -rn`
+  namespace on simee, and a unit test deletes the origin first). A partial clone (`--filter=blob:none`) would fetch
+  blobs lazily at checkout, which a job with no network can't.
+- **Credentials:** none in `.git`: no remote (the URL is an argument), no promisor, no configured header, no hooks
+  (`init --template=`); a unit test looks for the token in every file under `.git`. The history is one commit.
+- **A failure** to fetch is `Broken` with "preparing git for the job failed (mek's own step, not the repository's
+  tests)", never a tarball without the `.git` the job needs, so a red `shellTest` is the repository's.
+- **A slot** that runs a job that reads git keeps using its checkout's `.git`.
+
+Measured on 2026-12-20 for simee at efcc966 (13,913 files, a 64 MB tarball), from a cloud VM in Oregon on a public
+connection with no token. It is not a Fly region, so these show the relative cost; the job's own region is still to
+measure after the deploy (`phases.source_ms` in the job's report):
+
+| Source | Time | Bytes |
+| --- | --- | --- |
+| Tarball: download, then unpack | 4.8 s + 1.8 s | 63.8 MB |
+| `git fetch --depth=1`, then checkout (**used**) | 3.7 s + 1.4 s | 64.5 MB in `.git` |
+| `git fetch --depth=1 --filter=blob:none`, then checkout | 0.5 s + 9.5 s | 0.6 MB, then the blobs one request later |
+| `git fetch --filter=blob:none` (all commits and trees), then checkout | 0.6 s + 6.8 s | 6.1 MB, then the blobs |
+
+The shallow fetch with blobs costs about the tarball's time and, being one transfer, doesn't depend on more round
+trips. The blobless options are slower in total, because the checkout's blobs come in a second request, and leave
+a promisor that fails offline unless the checkout fetched everything. mek's own mirror ([#51](https://github.com/tinkworks/mek/issues/51))
+wasn't measured: it isn't running outside Fly, and it would add a service every job depends on for no fewer bytes.
 
 ## Spare machines
 

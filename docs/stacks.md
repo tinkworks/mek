@@ -62,16 +62,38 @@ The verdict a layer lands on is one answer for its files, made from facts mek ca
   is shown with its evidence, and stays red.
 - **Internal checks** with no machine: `plan`, `lockRules`, `repoRules`, `provenance`.
 
-## Next
+## Judging and sharing in a stack (built)
 
-1. **Judge every layer as it will land.** mek judges only pull requests into the default branch today, so a
-   layer has no `mek` check until it is moved. mek will judge layer k on the default branch with layers 1 to k
-   merged, which is the commit that landing makes as long as main doesn't move.
-2. **Share answers down a stack.** A machine's answer from a pull request is that pull request's alone
-   ([design.md](design.md#who-may-write-the-cache)), because a dependency can leave a file that a later job
-   uses. A layer whose head has the layer below's head in it runs all of that layer's code anyway, so it may
-   take that layer's answers with the same inputs: same repository only, never a fork.
-3. **One run of main for a landed stack, not one per layer.** When main moves while a stack waits, only jobs
-   whose inputs changed run again, once, for the top of the stack.
-4. **The app**: the change page shows its stack, each layer's verdict and which jobs were reused and from where,
-   with one Land button (`change.land`).
+- **Every layer is judged where it is.** A pull request whose branch is on the branch of the repository's one open
+  pull request from it, and so on down to the default branch, gets mek's check before it is moved: on GitHub's
+  merge of it into the layer below, which is the files of the stack up to it. The question is the one every
+  check of mek's answers, whether it may land on the default branch. A fork's pull request is never a layer.
+- **Answers go up a stack.** A machine's answer from a pull request is that pull request's alone
+  ([design.md](design.md#who-may-write-the-cache)), because a dependency can leave a file that a later job uses.
+  The layer directly above runs all of that code anyway, when GitHub's merge is onto the layer below's newest
+  commit: so its jobs take a machine's answer from a run of that commit with the same inputs
+  (`mek_runs::Below`). Only from the layer directly below, and only from runs of its newest commit.
+
+## The app (built)
+
+The change page's Stack lists each layer with its verdict and what it reused from the layer below, then either the
+Land button (`change.land`, the same as `mek pr land`) or what holds the stack back, and the command.
+
+## Main after a landed stack (built)
+
+The owner decided on 2026-12-19 that main checks a landed stack once, on its top layer's commit. It does
+not check each layer, and it does not take the stack's own answers as main's.
+
+- `mek pr land` ends each lower layer's squash message with two trailers: `Mek-Lands-Next: #<next layer>`
+  and GitHub's own `skip-checks: true`, which must come last. The message is the pull request's text, as
+  GitHub's default squash message is; the title stays GitHub's. The top layer's message is left as GitHub
+  makes it.
+- GitHub starts no `push` workflow for a commit with `skip-checks: true`
+  ([docs](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/skipping-workflow-runs)):
+  no run, so nothing green or red and nothing to deploy, in any repository, with no change to its workflows.
+  The top layer's push runs everything on main's newest files, which hold every layer. So a stack of any
+  height costs main one run of each workflow. Before, `ci.yml` ran up to twice, and `bazel.yml` started once
+  per layer and cancelled all but the last.
+- If a landing stops partway, the layers that landed skipped main's CI for a next layer that never came.
+  `pr land`'s note says so; main's next push checks them, and its red-main summary names them among the
+  merges since the last green run.

@@ -188,6 +188,12 @@ async fn sign_in(server: &str) -> anyhow::Result<(String, String)> {
     Ok((login, hosts.path().map_or_else(String::new, |p| p.display().to_string())))
 }
 
+/// Whether a 404 is mek's `no_run`, not some other server's.
+fn no_run(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).ok().and_then(|v| v.pointer("/error/code").and_then(Value::as_str).map(|c| c == "no_run"))
+        == Some(true)
+}
+
 /// Scans the working tree against its base and sends its blobs, as the daemon does.
 async fn send_tree(a: &RunArgs, began: Instant) -> anyhow::Result<Tree> {
     let worktree = match a.worktree.clone() {
@@ -287,6 +293,10 @@ async fn run_box(a: RunArgs) -> anyhow::Result<ExitCode> {
     loop {
         let url = format!("{server}/api/v1/box/runs/{run}/log?from={from}");
         let r = http.send(Method::GET, &url, &[(header::AUTHORIZATION, auth.clone())], None).await?;
+        if r.status == http::StatusCode::NOT_FOUND && no_run(&r.body) {
+            // Runs are followed in mek's memory: a deploy or a restart while one runs forgets it.
+            anyhow::bail!("mek no longer knows run {run}: it most likely restarted (a deploy) while the run went on. Run it again");
+        }
         anyhow::ensure!(r.status.is_success(), "mek answered {} for the log: {}", r.status, String::from_utf8_lossy(&r.body));
         let piece: Value = r.json()?;
         let text = |k: &str| piece.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();

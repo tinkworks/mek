@@ -66,11 +66,11 @@ impl Verdict {
     }
 }
 
-/// Names what [`compare`] knows. It is part of each check's identity: when it changes, an open pull
+/// Names what [`compare_with`] knows. It is part of each check's identity: when it changes, an open pull
 /// request gets a new check at its next event instead of keeping the old judge's.
 pub(crate) const JUDGE: &str = "lock-rules-0.5.1 and git 3";
 
-/// What [`compare`] found, as lines for people. Each can start with a package's name, which the pull
+/// What [`compare_with`] found, as lines for people. Each can start with a package's name, which the pull
 /// request's author chose.
 #[derive(Debug, Default)]
 pub(crate) struct Report {
@@ -271,7 +271,7 @@ fn not_cargos(text: &str) -> Option<usize> {
 
 type Compare = dyn Fn(&str, &str, &[String], &[Kind]) -> Result<Report, String> + Send + Sync;
 
-/// Runs [`compare`] within its limits.
+/// Runs [`compare_with`] within its limits.
 #[derive(Clone)]
 pub(crate) struct Judge {
     compare: Arc<Compare>,

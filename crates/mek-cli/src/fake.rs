@@ -15,6 +15,8 @@ pub struct Request {
     pub path: String,
     /// Names in lower case.
     pub headers: BTreeMap<String, String>,
+    /// As much as `content-length` says.
+    pub body: Vec<u8>,
 }
 
 impl Request {
@@ -94,7 +96,12 @@ impl FakeServer {
                             Err(_) => return,
                         }
                     }
-                    let request = parse(&String::from_utf8_lossy(&head));
+                    let mut request = parse(&String::from_utf8_lossy(&head));
+                    let length = request.header("content-length").and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+                    request.body = vec![0; length];
+                    if stream.read_exact(&mut request.body).await.is_err() {
+                        return;
+                    }
                     let reply = answer(&request, &own);
                     lock(&seen).push(request);
                     let mut out = format!("HTTP/1.1 {} X\r\nconnection: close\r\ncontent-length: {}\r\n", reply.status, reply.body.len());
@@ -129,7 +136,7 @@ fn parse(head: &str) -> Request {
     let mut first = lines.next().unwrap_or_default().split(' ').map(str::to_owned);
     let (method, path) = (first.next().unwrap_or_default(), first.next().unwrap_or_default());
     let headers = lines.filter_map(|l| l.split_once(':')).map(|(name, value)| (name.to_lowercase(), value.trim().to_owned())).collect();
-    Request { method, path, headers }
+    Request { method, path, headers, body: Vec::new() }
 }
 
 /// [`Surroundings`] that hold only what a test puts there.
@@ -351,7 +358,7 @@ pub(crate) mod script {
             self.change(format!("retarget {pull} {into}"))
         }
 
-        fn land<'a>(&'a self, _repo: &'a Repository, pull: u64, head: &'a str) -> BoxFut<'a, Result<Text, Error>> {
+        fn land<'a>(&'a self, _repo: &'a Repository, pull: u64, head: &'a str, next: Option<u64>) -> BoxFut<'a, Result<Text, Error>> {
             let mut not_yet = lock(&self.not_yet);
             if *not_yet > 0 {
                 *not_yet -= 1;
@@ -362,7 +369,8 @@ pub(crate) mod script {
                 let refused = Error::Status { what: "merging the pull request", host: "github.com".into(), status: 409 };
                 return Box::pin(std::future::ready(Err(refused)));
             }
-            lock(&self.changes).push(format!("land {pull} {}", &head[..7]));
+            let then = next.map_or(String::new(), |next| format!(" then {next}"));
+            lock(&self.changes).push(format!("land {pull} {}{then}", &head[..7]));
             let done = self.refuses.clone().map_or_else(|| Ok(Text::line(&format!("{pull:0>40}"))), Err);
             Box::pin(std::future::ready(done))
         }

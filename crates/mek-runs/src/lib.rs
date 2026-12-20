@@ -364,6 +364,17 @@ pub struct Call {
     inputs: Option<Inputs>,
     key: [u8; 32],
     local: bool,
+    below: Option<Below>,
+}
+
+/// The pull request below another in a stack (docs/stacks.md): the run's files have its newest commit in them, so
+/// the run runs all of its code anyway. A job may take a machine's answer from a run of that commit, not only from
+/// main's or its own pull request's. Never a fork's: the worker names one only for the repository's own branches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Below {
+    pub number: u64,
+    /// Its newest commit, which the run's files have in them: only runs of it count.
+    pub head: Commit,
 }
 
 impl Call {
@@ -377,7 +388,7 @@ impl Call {
         }
         let text = storable(&arguments).map_err(|why| Error::Refused(format!("{function}: its arguments {why}")))?;
         let key = digest([function, &text]);
-        Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false })
+        Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false, below: None })
     }
 
     /// Lets the job take a [`LocalAnswer`] of its own pull request when no answer of mek's fits: for a change whose
@@ -386,6 +397,13 @@ impl Call {
     #[must_use]
     pub fn trusting_local(mut self) -> Call {
         self.local = self.machine;
+        self
+    }
+
+    /// Lets the job take a machine's answer from a run of `below`'s newest commit too (see [`Below`]).
+    #[must_use]
+    pub fn sharing_below(mut self, below: Below) -> Call {
+        self.below = Some(below);
         self
     }
 }
@@ -541,6 +559,10 @@ pub struct Timing {
     pub open_jobs: i64,
     /// Time spent computing jobs, the sum of each computed job's duration.
     pub computed_ms: i64,
+    /// Requests made to GitHub's API by the attempt that posted the verdict, its token's included when it minted
+    /// one. An earlier attempt that failed isn't counted. `None` in a timing recorded before mek counted them.
+    #[serde(default)]
+    pub api_calls: Option<i64>,
 }
 
 /// A run as the store has it.

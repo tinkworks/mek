@@ -517,10 +517,10 @@ async fn a_stack_is_found_down_to_the_default_branch_and_up_while_one_is_on_top(
 #[tokio::test]
 async fn a_merge_github_says_it_didnt_make_is_an_error() {
     let server = FakeServer::start(|_, _| Reply::json(&json!({"merged": false, "sha": "c".repeat(40)}))).await;
-    let error = enterprise(&server).land(&repo(), 2, &"a".repeat(40)).await.expect_err("not merged");
+    let error = enterprise(&server).land(&repo(), 2, &"a".repeat(40), None).await.expect_err("not merged");
     assert_eq!(error.code(), "bad_answer");
     let refused = FakeServer::start(|_, _| Reply::status(409)).await;
-    let error = enterprise(&refused).land(&repo(), 2, &"a".repeat(40)).await.expect_err("moved");
+    let error = enterprise(&refused).land(&repo(), 2, &"a".repeat(40), None).await.expect_err("moved");
     assert!(matches!(error, Error::Status { status: 409, .. }), "{error:?}");
 }
 
@@ -530,8 +530,30 @@ async fn landing_is_a_squash_of_the_judged_head_and_a_move_is_a_patch() {
     let server = FakeServer::start(move |r, _| if r.method == "PUT" { Reply::json(&merged) } else { Reply::json(&json!({})) }).await;
     let github = enterprise(&server);
     github.retarget(&repo(), 2, "main").await.expect("moved");
-    assert_eq!(github.land(&repo(), 2, &"a".repeat(40)).await.expect("landed").as_str(), "c".repeat(40));
+    assert_eq!(github.land(&repo(), 2, &"a".repeat(40), None).await.expect("landed").as_str(), "c".repeat(40));
     let asked: Vec<(String, String)> = server.requests().into_iter().map(|r| (r.method, r.path)).collect();
     let want = [("PATCH", "/api/v3/repos/o/r/pulls/2"), ("PUT", "/api/v3/repos/o/r/pulls/2/merge")];
     assert_eq!(asked, want.map(|(m, p)| (m.to_owned(), p.to_owned())));
+    let sent: Value = serde_json::from_slice(&server.requests()[1].body).expect("json");
+    assert_eq!(sent, json!({"merge_method": "squash", "sha": "a".repeat(40)}), "the top layer keeps GitHub's own message");
+}
+
+#[tokio::test]
+async fn a_lower_layer_names_the_next_in_its_commit() {
+    let merged = json!({"merged": true, "sha": "c".repeat(40)});
+    let pull = json!({"number": 2, "body": "Why it changes.\n"});
+    let server = FakeServer::start(move |r, _| if r.method == "PUT" { Reply::json(&merged) } else { Reply::json(&pull) }).await;
+    enterprise(&server).land(&repo(), 2, &"a".repeat(40), Some(3)).await.expect("landed");
+    let asked = server.requests();
+    assert_eq!((asked[0].method.as_str(), asked[0].path.as_str()), ("GET", "/api/v3/repos/o/r/pulls/2"));
+    let sent: Value = serde_json::from_slice(&asked[1].body).expect("json");
+    assert_eq!(sent["commit_message"], "Why it changes.\n\nMek-Lands-Next: #3\nskip-checks: true");
+    assert!(sent.get("commit_title").is_none(), "the title stays GitHub's");
+    let empty = FakeServer::start(|r, _| {
+        if r.method == "PUT" { Reply::json(&json!({"merged": true, "sha": "c".repeat(40)})) } else { Reply::json(&json!({"body": null})) }
+    })
+    .await;
+    enterprise(&empty).land(&repo(), 2, &"a".repeat(40), Some(3)).await.expect("landed");
+    let sent: Value = serde_json::from_slice(&empty.requests()[1].body).expect("json");
+    assert_eq!(sent["commit_message"], "Mek-Lands-Next: #3\nskip-checks: true");
 }

@@ -76,7 +76,7 @@ lock-rules = { version = "0.5.1", default-features = false }
 # Pinned to the binary version in ci/tools.txt: CI and mek-classify must read the config alike.
 ci-verdict = { version = "=0.4.3", default-features = false }
 # Which crates a change reaches (mek-github's `plan({ reach: true })`). Without `cli`: the library is std alone.
-one-unit = { version = "=0.3.4", default-features = false }
+one-unit = { version = "=0.3.5", default-features = false }
 # Checks repo-rules.toml (mek-github's `repoRules()`). Without `cli`, as lock-rules.
 repo-rules = { version = "=0.5.1", default-features = false }
 # Secret scanning and redaction before content leaves a machine (mek-cli) and after it arrives
@@ -86,6 +86,9 @@ erk-scan = { version = "=0.1.0", default-features = false }
 # reseetz's check receipts: a local check's signed result that mek verifies before it reuses it (mek#46). From
 # git, at the commit that added them: reseetz publishes no crate yet.
 reseetz-receipt = { git = "https://github.com/tinkworks/reseetz", rev = "88ba03dbd8a78abff8104120bbb3aebf9d9d8e3d", default-features = false }
+# nagz, the clippy-parity linter (mek-github's `nagz()`, #367): lints a merge's files in memory. From git, at a
+# commit of its main: nagz publishes no crate yet. No features.
+nagz = { git = "https://github.com/tinkworks/nagz", rev = "2919aa7b24689a8e6c2318309eea84ff82ab6a22", default-features = false }
 # The known-secret store (`mek daemon --erk-state-dir`); keyed hashes only, never a secret in clear.
 erk-store = { version = "=0.1.0", default-features = false }
 # Database backends: only compiled with the `postgres` / `valkey` features.
@@ -208,7 +211,8 @@ lto = "thin"
 strip = true
 
 # CI: from-scratch builds where incremental state is never reused, so skip writing it, and skip
-# debuginfo entirely. `cargo nextest run --cargo-profile ci`.
+# debuginfo entirely. `cargo nextest run --cargo-profile ci`. A mek job whose target directory is kept
+# sets CARGO_INCREMENTAL=1, which wins over this.
 [profile.ci]
 inherits = "dev"
 debug = false

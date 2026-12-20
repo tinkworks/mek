@@ -84,6 +84,9 @@ pub(crate) struct Step {
     pub head: Text,
     /// Whether it has to be moved onto the branch first: it is on the layer below's.
     pub retarget: bool,
+    /// The layer that lands right after it, named in its commit (`Mek-Lands-Next`, with `skip-checks: true`) so
+    /// that main's CI runs once for the whole stack, on the top layer's commit (owner, 2026-12-19; docs/stacks.md).
+    pub next: Option<u64>,
 }
 
 /// Why a layer may not land.
@@ -106,12 +109,15 @@ pub(crate) fn plan(stack: &Stack, top: u64, verdicts: &[Verdict]) -> Result<Vec<
     };
     let layers = stack.layers.iter().zip(verdicts.iter().copied().chain(std::iter::repeat(Verdict::None))).take(end + 1);
     let mut held = Vec::new();
-    let mut steps = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
     for (layer, verdict) in layers {
         if hold(verdict, layer.on_below, layer.stuck).is_some() {
             held.push(layer.number);
         }
-        steps.push(Step { number: layer.number, head: layer.head.clone(), retarget: layer.base != stack.into });
+        if let Some(below) = steps.last_mut() {
+            below.next = Some(layer.number);
+        }
+        steps.push(Step { number: layer.number, head: layer.head.clone(), retarget: layer.base != stack.into, next: None });
     }
     if held.is_empty() { Ok(steps) } else { Err(held) }
 }
@@ -188,7 +194,7 @@ fn pr_land(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
             } else {
                 loop {
                     tries += 1;
-                    match ctx.backend.land(&repo, step.number, step.head.as_str()).await {
+                    match ctx.backend.land(&repo, step.number, step.head.as_str(), step.next).await {
                         // GitHub answers 405 while it hasn't looked at a pull request that was just moved.
                         Err(Error::Status { status: 405, .. }) if tries < TRIES => ctx.sleeper.sleep_for(PAUSE).await,
                         other => break other,
@@ -203,7 +209,10 @@ fn pr_land(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
                 }
                 Err(e) => {
                     let moved = if step.retarget { format!(" It is on {} now.", stack.into.as_str()) } else { String::new() };
-                    let note = format!("{}.{moved} The layers above it are as they were", stopped(&steps[..n], step, &e));
+                    // The commits that landed skipped main's CI for a next layer that didn't come: say who checks them.
+                    let unchecked =
+                        if n > 0 { ". Main's CI skipped what landed (skip-checks): its next push to main checks it" } else { "" };
+                    let note = format!("{}.{moved} The layers above it are as they were{unchecked}", stopped(&steps[..n], step, &e));
                     return Ok(view(layers, Verdict::Red, false, Some(note)));
                 }
             }

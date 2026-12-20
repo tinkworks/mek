@@ -75,10 +75,14 @@ impl Inner {
     fn answer(&self, call: &Call, repository: u64, scope: Scope) -> Option<(JobId, Answer)> {
         let inputs = call.inputs?;
         let runs = self.runs.values().filter(|row| row.run.about.repository.id == repository);
-        let jobs = runs.flat_map(|row| row.jobs.iter().map(move |entry| (row.run.about.scope, &entry.job)));
-        jobs.filter(|(whose, job)| {
+        let jobs = runs.flat_map(|row| row.jobs.iter().map(move |entry| (&row.run.about, &entry.job)));
+        let below = |about: &NewRun| {
+            call.below.as_ref().is_some_and(|b| about.scope == Scope::Pull(b.number) && about.head.as_ref() == Some(&b.head))
+        };
+        jobs.filter(|(about, job)| {
             let first = job.answer_from.is_none() && job.local_from.is_none() && !job.taken_back;
-            job.inputs == Some(inputs) && first && (!job.machine || *whose == Scope::Main || *whose == scope)
+            let whose = about.scope;
+            job.inputs == Some(inputs) && first && (!job.machine || whose == Scope::Main || whose == scope || below(about))
         })
         .filter_map(|(_, job)| Some((job.id, job.answer.clone().filter(|a| a.outcome == Outcome::Passed)?)))
         .max_by_key(|(id, _)| *id)

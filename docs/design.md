@@ -113,7 +113,8 @@ commit and main's newest. The checks go on the branch's commit, where GitHub loo
 - **Merged:** main runs the jobs that need a machine itself, once, also if its files are the ones already
   tested. An answer from a pull request's machine [isn't shared](#who-may-write-the-cache).
 
-Only pull requests into the default branch are judged. A check sits on a commit, so with two targets one
+Only pull requests into the default branch are judged, and the layers of a stack on one
+([stacks.md](stacks.md)): the question for each is the same, whether it may land there. A check sits on a commit, so with two targets one
 commit would have two answers under one name.
 
 ## A pipeline
@@ -233,7 +234,7 @@ its answer came from.
 Only the owner can read it, also for a public repository: mek asks for a sign-in with GitHub and
 allows one account. The server refuses everyone when that isn't set up. Other people see what mek
 posts on GitHub: one `mek` check per commit, with each job's result and reason in its summary
-(owner, 2026-12-19: one GitHub write per commit, not one per job).
+(owner, 2026-12-19: one GitHub write per commit, not one per job). A repository may name a few jobs that also get a check of their own, as each ends: [`report`](#a-jobs-own-answer-report).
 
 ## Order
 
@@ -292,28 +293,68 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 
 | Function | Does | With |
 | --- | --- | --- |
-| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`) | ci-verdict and one-unit, no machine |
+| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
 | `release({ changelog })` | decides what merging would release | release-plan, no machine |
 | `repoRules()` | checks `repo-rules.toml` | repo-rules |
+| `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`; neutral without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
 | `actions({ workflow, inputs })` | a job of the repository's own GitHub Actions, for what mek's machines can't run yet (Windows, `/dev/kvm`): starts `workflow` from the default branch with `inputs` and `ref` (the merge), waits for the run (read every 15 s, at most 90 minutes) and takes its conclusion. Never for a fork's pull request. Needs the App's Actions write | GitHub's runners |
 | `provenance()` | which changed lines a proven tool call wrote, and which are unaccounted; neutral always ([verification/provenance.md](verification/provenance.md)) | mek's provenance log, no machine |
 | `format({ files, workspace })` | rustfmt: `files` alone, or else every package of the workspace at once (`mek tool fmt`; simee's 44 packages in 4.0 s on 4 cores against `cargo fmt --check`'s 14.5 s, measured 2026-12-19 in a cloud container) | the repository's toolchain |
 | `lint({ features, target, ... })` | clippy, warnings fail; takes the build options below | the toolchain |
+| `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail; takes the build options below | the toolchain |
-| `test({ features, packages, env, profile, threads, ignored, filter, partition, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset, `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests | nextest |
+| `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
-| `features({ runs })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
+| `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while its sources, flags, dependencies and the toolchain are the same. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
+| `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
 | `pythonTest({ paths })` | `python3 -I -m unittest discover -s` each directory `paths` names | Ubuntu's python3 |
 | `textLint({ tools })` | spelling and links: `typos`, and `lychee --offline` (links within the repository, as its `lychee.toml` says, or else in the Markdown); `tools` picks some | pinned in mek's image |
 | `shellLint({ tools })` | shell scripts and workflows: shellcheck and `shfmt -d` over the scripts `shfmt -f` finds (less what `.editorconfig` ignores), actionlint and zizmor over `.github/workflows`, `yamllint --strict` where the repository has a yamllint config; `tools` picks some, in that order | pinned in mek's image |
-| `shellTest({ paths, exclude })` | the shell scripts' own tests, each run with `bash` from the root (`scripts/*.test.sh`, or the globs `paths` names, `**` across directories), less those `exclude`'s globs match; none matching fails; the lint is `shellLint` | pinned in mek's image |
+| `shellTest({ paths, exclude })` | the shell scripts' own tests, each run with `bash` from the root (`scripts/*.test.sh`, or the globs `paths` names, `**` across directories), less those `exclude`'s globs match; none matching fails; the lint is `shellLint`. Its machine, any machine, has the `.git` such tests read (`git ls-files`, `git archive`): the commit fetched with `git fetch --depth=1`, so it takes no slot ([machines.md](machines.md#git-on-every-machine)) | pinned in mek's image |
 | `checkUnsafe()` | `unsafe` only in the crates the repository lists as boundaries | no machine |
 | `verify({ check })` | `check` is `"tla"` (TLC on the specs) or `"loom"` (the `cfg(loom)` tests); nothing else, and no default | Java and the pinned `tla2tools.jar`; the toolchain |
 | `dependencyPolicy()`, `unusedDependencies()`, `publicApi()` | cargo-deny, cargo-shear, cargo-semver-checks | pinned in mek's image |
 
-All but `plan` also take `when`. `change` is data: the pull request's number, commits and labels.
+All but `plan` also take `when` and `report`. `change` is data: the pull request's number, commits and labels.
+
+### A job's own answer: `report`
+
+*Built (#416).* Since #349 `mek` is posted once, when every job has ended, so a required check that hands over one
+fast job waits for the slowest (simee's `mek` took 572 to 1411 s on 4 pull requests, 2026-12-20, from the check's
+`started_at` to `completed_at`; its own `ci-ok` about 420 s). A call that names a `report` also gets a check of its
+own, as soon as that job ends:
+
+```js
+await Promise.all([
+  bazel({ report: "ondevice-android", when: ondevice, targets: ["//ondevice/android:apks"] }),
+  actions({ workflow: "ci-dispatch.yml", inputs: { workflow: "ci", jobs: "windows" } }), // the slow one, no report
+]);
+```
+
+- **The check** is named `mek / <report>` (`mek / ondevice-android`), on the pull request's commit, posted by mek's App
+  like `mek`. The name is the repository's, not the call's: the arguments aren't in it, so it doesn't change when the
+  call does, and `report` isn't part of the job, so adding it keeps the job's inputs and every answer reused for it.
+  1 to 64 of `A-Z a-z 0-9 . _ -`, never `mek`; one name for one job (two jobs with the same name refuse the run).
+- **Which jobs** is the pipeline's, in the repository's own `mek/pull-request.js` at the merged files, so a fork can't
+  add one. Only the named jobs cost a write; every other job is in `mek`'s table as before, and a pipeline that names
+  nothing posts exactly what it did.
+- **Reading it.** `completed` with `success` or `neutral` (skipped by `when`, or by the plan) passes; `failure` is the job's own, whatever the
+  others do. No check yet: the job has not ended, until `mek` is `completed`; then it was not planned (the program
+  never made the call). `in_progress`: the same commit is being judged again on newer files (the target moved) and the
+  job has not ended on them: the older answer is covered by that, never read as this one's.
+- **Trust.** Only mek's App posts it and its `external_id` is `<judge> pipeline <merge commit> <name> <outcome>`, so it
+  names the exact files and the answer. A new push is a new commit with its own checks.
+- **A restart** in the middle of a run keeps it: the run is resumed from the store, the job's answer is the stored
+  one, and a check already on GitHub with that id isn't written again.
+- **Writes.** One per reported job, as it ends (one more only when an older answer must be covered). At simee's volume
+  (about 90 runs a day) one handed-over job is about 90 writes a day, against about 2,700 (an estimate: 30 jobs a run) for updating `mek` after each of
+  a run's jobs, and no read of mek's API with a credential in CI (mekkee.com is behind Cloudflare Access).
+- **If GitHub refuses it** mek tries again when the program ends, and then leaves the run open to be run again, like any
+  other failure of GitHub's.
+
+simee's `scripts/ci/mek-check.sh ondevice-android` already reads `mek / ondevice-android` from mek's App id.
 
 The build options of `lint`, `docs` and `check`, most of them also `test`'s, are what auto-mobile-oss/simee's Linux jobs
 pass cargo (#163):
@@ -328,7 +369,80 @@ pass cargo (#163):
 - `cfg`: names for `--cfg`, on that target's rustflags, such as `simee_no_apple_sdk`.
 - `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `CARGO*`, `RUSTC*`, `RUSTFLAGS`,
   `PATH`, `HOME` or `LD_PRELOAD`, and no value with `://`.
+- `incremental`: true or false sets `CARGO_INCREMENTAL` to 1 or 0, which wins over the profile's own; also `test`'s,
+  `coverage`'s and `features`'. By default it is on where the job's target directory is kept (a warm slot, a runner's
+  slot, a box) and left to the profile on a clean machine, where the state would be thrown away
+  ([machines.md](machines.md#warm-slots)).
 - `workspace`: the directory of another workspace in the repository, such as `desktop`; the root's by default.
+
+### `clippy()`
+
+`lint()` is one command: simee's pull requests ran it six times, each on its own target directory and each over the
+whole workspace, so a change to one crate built every dependency again per target and linted every crate in each.
+`clippy({ sets, packages })` is one job for all of them (#341):
+
+```js
+await clippy({
+  when: p.linux.run && p.reach.crates.length > 0, // an empty `packages` is refused, not taken for a pass
+  packages: p.reach.crates, // the crates the change reaches: `plan({ reach: true })`
+  sets: [
+    { name: "linux", profile: "ci" },
+    { name: "codecs", profile: "ci", features: codecs },
+    { name: "mac", profile: "ci", target: "aarch64-apple-darwin", noDefaultFeatures: true, cfg: ["simee_no_apple_sdk"] },
+    { name: "windows", profile: "ci", target: "x86_64-pc-windows-msvc", noDefaultFeatures: true },
+  ],
+});
+```
+
+A set takes `lint`'s options (`features`, `noDefaultFeatures`, `profile`, `target`, `cfg`, `env`, `workspace`) and a `name`,
+which diagnostics carry (`= mek: in crate `x`, set `mac` (aarch64-apple-darwin, ...)` after clippy's own text). `exhaustive:
+true` lints every crate in that set. `packages` is the crates to lint; without it, the workspace's. An empty list is refused
+unless `when` is false, and a name that is in no set's workspace exits 2: a crate nothing linted is never a pass. A set's
+`env` is the set's own, so two sets can differ in it.
+
+What it does, in `mek tool clippy` on one machine and one target directory:
+
+- **Keys.** For each set, cargo's unit graph (`--unit-graph`, compiles nothing) gives every unit below a crate: each
+  dependency's version, features, profile and target. A crate's key is that graph, every file in the directory of the crate
+  and of each path dependency below it, `Cargo.lock`'s commit or checksum of every other dependency, rustc's and clippy's
+  version, `Cargo.toml`, `rust-toolchain` and `.cargo/config.toml` of the workspace and every directory above it, every
+  `clippy.toml` and `.clippy.toml` from the crate's directory (and `CLIPPY_CONF_DIR`) up, and the variables that configure
+  cargo, rustc and clippy.
+- **What can't be proved unchanged is linted.** A crate above a build script or a procedural macro of the repository has no
+  stamp, as these can read anything; nor has one above a vendored dependency, one whose lints include clippy's `cargo`
+  group, or any when a cargo configuration file includes another. A lint can also read what no key holds: `#[path]`,
+  `include!` or a macro that names a file outside the package, or `env!` of a variable of the machine. rustc lists every file
+  and variable it read (its dep-info), so after a pass the tool compares that list with what it hashed, for the crate and
+  every path dependency; on any difference there is no stamp, and no other set is answered from that lint. It prints
+  `linted every time:` and the reason. A scan of the source for such names would miss a path that a macro puts together.
+  Not seen: what a downloaded dependency's build script or procedural macro reads from the machine without telling rustc.
+- **One lint per key.** The sets run in order; a crate is linted in the first set that gives it its key and skipped in the
+  later sets that give it the same, and not at all when a stamp (a file named by the key, in the warm slot's `CARGO_HOME`)
+  says it passed with this key. A stamp is written only when the set's whole clippy passed, so a failure is never reused.
+  The sets share one target directory, so a unit that two graphs have in common is built once.
+- **Every target is linted.** The key always holds the target, so no crate is answered on one target from its lint on
+  another. Source that names no platform can still differ: `PathBuf` is larger on Windows, so `result_large_err` can fail
+  there and pass on macOS. A set without a `target`, as `linux` above, shares no key with one that names the machine's own:
+  cargo plans the two differently.
+- **A cfg or variable only where it can't differ.** Sets with the same target share a crate's key across their `--cfg` names
+  and environments when the crate surely can't tell them apart: it and everything below it are packages of the repository
+  with no build script, whose files nowhere name a cfg or variable of the set. A crate with a downloaded dependency is linted
+  for each, and so is every crate when cargo's configuration has `rustflags`.
+- **Features.** A crate whose unit graph is the same with and without a feature set is linted once, by the same rule. The
+  default run is not redundant beside the codec run in general: features add code, and a lint can be in the code the
+  default run compiles and not in the codec run's (an import only a feature uses, `cfg(not(feature = ...))`). What is
+  provably redundant is a crate with the same units in both. On simee (4e5dbd7, a 4-core VM, 2026-12-19; the two sets of
+  its `ci.yml`), 43 of 53 crates have the same key: `mek tool clippy` names each `same inputs as in set linux`. The other 10
+  differ, and 4 of them (`simee-api`, `simee-api-stream`, `simee-camera`, `simee-mcp`) have `cfg(not(feature = ...))`
+  code that only the default run compiles: `grep -rnE 'not\((any\(|all\()?feature' <crate>`.
+- **Diagnostics** are clippy's own, as `cargo clippy --message-format=json` renders them, with the crate and the set named.
+
+Exit codes are the other tools': 0 passed, 1 a lint failed, 2 couldn't check (a graph or a toolchain is missing).
+
+`clippy()` is only the call: its `sets` and `packages` options and the stamp keys name targets, features, cfgs and crates,
+not clippy's flags. `mek tool clippy` is the one place that runs real clippy, so a standalone replacement (tinkworks/mek#351,
+#352, #353; its own repository, by the owner's decision of 2026-12-19) can take its place without changing a pipeline. The
+key holds the toolchain's and clippy's version, so a replacement's own version starts the stamps over.
 
 A function that needs more than one command runs `mek tool` on the machine, mek's own code (`apps/mek/src/cmd/tool.rs`),
 never a script of the repository's. Each function's command is built from its options in `crates/mek-github/src/commands.rs`.
@@ -422,8 +536,15 @@ A machine runs dependencies that nobody here wrote, and they could leave a bad f
 - **Files,** compiled or downloaded: only a run of main writes main's level. A pull request reads that,
   and writes a level of its own that nobody else reads and that goes when it closes. The key has the level
   from the start.
+- **Files mek's own tools download** before any code of the repository or its dependencies runs, such as
+  cargo-xwin's Windows SDK (`cargo xwin cache xwin`, 1,064 s on a machine without it, simee 2026-12-19): one
+  `shared` level that every run of the repository reads and writes. No run can make them differ, and a pull
+  request's first push no longer pays for the download (2026-12-19, at the owner's direction to make simee's
+  mek CI as fast as it can be).
 - **Answers from a machine:** only main's are shared. One from a pull request's machine is for that pull
-  request only, whether the job has ended or another run waits for it.
+  request only, whether the job has ended or another run waits for it, and for the layer above it in a stack
+  whose files have its newest commit in them, from runs of that commit (owner, 2026-12-19; [stacks.md](stacks.md)):
+  that layer runs all of its code anyway.
 
 That is because a job's inputs don't tell everything that its answer came from. All jobs of a run use one
 machine, so a bad dependency of one can leave a file that the next one uses, and that one's inputs don't name
@@ -431,7 +552,7 @@ the dependency. A pull request's own level carries such a file to its next run t
 each job would close the first way, but not a process left behind, a shared directory or the second way.
 This rule needs none of that to be right. What mek answers itself, without a machine, is shared by everyone.
 
-It costs one run of main for each merge. At about 30 seconds on 8 CPUs that is 0.3 cents, an estimate from
+It costs one run of main for each merge, or for each stack that `mek pr land` lands ([stacks.md](stacks.md)). At about 30 seconds on 8 CPUs that is 0.3 cents, an estimate from
 Fly's price until it is measured. Other pull requests get main's answers once that run is done, not before. And
 a forged answer still counts in its own pull request: that run of main is what shows it.
 

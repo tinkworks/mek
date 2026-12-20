@@ -90,7 +90,12 @@ const MAX_ROUNDS: usize = 3;
 /// **A check sits on a commit, not on a pull request.** Two pull requests can have the same commit and
 /// different targets, and GitHub shows the newest check of a name for both. So mek compares only with the
 /// default branch, and then a commit has one question and one answer. A pull request for another branch
-/// gets no check until it is retargeted. Giving each target a check of its own was the other way, but then
+/// gets no check until it is retargeted, unless it is a layer of a stack (docs/stacks.md): its branch is on the
+/// branch of the repository's one open pull request from it, and so on down to the default branch. Then the
+/// question is the same, whether it may land there, with the layers below it. One branch with a pull request into
+/// the layer below and another into the default branch has two answers on one commit, the newest on top: a stack
+/// doesn't do that. A push to a lower layer doesn't judge the ones above again; `mek pr land` holds a layer whose
+/// head doesn't have the newest head below it. Giving each target a check of its own was the other way, but then
 /// no one name could be required.
 pub struct Worker<S> {
     queue: Arc<Queue>,
@@ -164,6 +169,8 @@ struct Subject<'a> {
     change: serde_json::Value,
     /// Whether the change comes from the repository itself, not a fork: only then does `actions()` start a workflow.
     own: bool,
+    /// The layer below in a stack, whose machine answers its jobs may take (`mek_runs::Below`).
+    below: Option<mek_runs::Below>,
 }
 
 impl<S: Sleeper> Worker<S> {
@@ -436,6 +443,7 @@ impl<S: Sleeper> Worker<S> {
                     change: json!({ "number": null, "labels": [], "mergeGroup": true }),
                     // A group can hold a fork's pull request.
                     own: false,
+                    below: None,
                 };
                 self.pipeline(&github, job, &subject, &files, stages).await?
             }
@@ -704,20 +712,30 @@ impl<S: Sleeper> Worker<S> {
             let mut polls = 0;
             // Whether the pipeline is there, per head: asked once, not on every poll.
             let mut known = None;
-            let (pull, found) = loop {
+            // The layer below, by the branch the pull request is on: asked once, not on every poll.
+            let mut stacked: Option<(String, Option<mek_runs::Below>)> = None;
+            let (pull, found, below) = loop {
                 let pull = github.pull(number).await?;
                 if !pull.open {
                     return Ok(posted.unwrap_or(Outcome::Closed));
                 }
-                if !pull.into_default {
-                    return Ok(posted.unwrap_or(Outcome::OtherTarget));
-                }
+                let below = if pull.into_default {
+                    None
+                } else {
+                    if stacked.as_ref().is_none_or(|(on, _)| *on != pull.base_branch) {
+                        stacked = Some((pull.base_branch.clone(), layer_below(&github, &pull).await?));
+                    }
+                    match stacked.as_ref().and_then(|(_, below)| below.clone()) {
+                        Some(below) => Some(below),
+                        None => return Ok(posted.unwrap_or(Outcome::OtherTarget)),
+                    }
+                };
                 match files(&github, &pull, &mut known).await {
                     Err(Error::NotMerged) if polls < MERGE_POLLS => {
                         polls = polls.saturating_add(1);
                         self.retry.sleeper().sleep(MERGE_POLL).await;
                     }
-                    found => break (pull, found?),
+                    found => break (pull, found?, below),
                 }
             };
             if polls > 0 {
@@ -727,12 +745,15 @@ impl<S: Sleeper> Worker<S> {
                 Files::Legacy => self.legacy(&github, &pull, receipt(job)).await?,
                 Files::Verdict(verdict, id) => post_once(&github, &pull.head, VERDICT, &id, &verdict, receipt(job)).await?,
                 Files::Pipeline(files) => {
+                    // Only if GitHub's merge is onto the layer below's newest commit: that is the one whose runs count.
+                    let below = below.filter(|below| below.head.as_str() == files.base.as_str());
                     let subject = Subject {
                         head: &pull.head,
                         repository_id: pull.repository_id,
                         scope: Scope::Pull(number),
                         change: json!({ "number": number, "labels": pull.labels }),
                         own: !pull.fork,
+                        below,
                     };
                     self.pipeline(&github, job, &subject, &files, stages).await?
                 }
@@ -795,7 +816,8 @@ impl<S: Sleeper> Worker<S> {
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
         let verdict = pipeline::run_verdict_with_jobs(&run, &jobs);
         github.post_check(subject.head, VERDICT, &id, &verdict, receipt(job)).await?;
-        if let Some(timing) = timing {
+        if let Some(mut timing) = timing {
+            timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
             self.record_verdict(job, run_id, timing, stages).await;
         }
         Ok(Some(verdict.conclusion))
@@ -804,16 +826,30 @@ impl<S: Sleeper> Worker<S> {
     /// Fills in the push-to-verdict time at the moment the verdict was posted, stores the run's
     /// timing (once: a verdict posted again never overwrites it), and observes the metrics. Best
     /// effort: a store that won't take the timing must not turn a posted verdict into a failure.
+    ///
+    /// For a merge group, push-to-verdict is from when the queue made the group's commit, and its metrics are the
+    /// queue's own, apart from the pull requests'.
     async fn record_verdict(&self, job: &Job, run: RunId, mut timing: Timing, stages: &Stages) {
-        if let Kind::Pull(pull) = &job.kind
-            && let Some(push_time) = pull.push_time
-        {
-            timing.push_to_verdict_ms = Some(time::unix_ms(&*self.clock).saturating_sub(push_time));
+        let (kind, start) = match &job.kind {
+            Kind::Pull(pull) => ("pull", pull.push_time),
+            Kind::Group(group) => ("group", group.made),
+            Kind::Run(_) | Kind::Mirror => ("pull", None),
+        };
+        if let Some(start) = start {
+            // A timestamp from GitHub ahead of mek's clock is no time, never a negative one.
+            timing.push_to_verdict_ms = Some(time::unix_ms(&*self.clock).saturating_sub(start).max(0));
         }
         match self.runs.record_timing(run, timing.clone()).await {
             Ok(true) => {
                 if let Some(metrics) = &self.metrics {
-                    metrics.observe_verdict(timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms, timing.computed_ms);
+                    if kind == "group" {
+                        metrics.observe_queue_verdict(timing.push_to_verdict_ms, timing.run_ms, timing.computed_ms);
+                    } else {
+                        metrics.observe_verdict(timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms, timing.computed_ms);
+                    }
+                    if let Some(calls) = timing.api_calls {
+                        metrics.observe_api_calls(kind, calls);
+                    }
                     let trace = stages.observe(metrics, &*self.clock);
                     tracing::info!(run, trace = %trace, "push to verdict");
                 }
@@ -853,7 +889,7 @@ impl<S: Sleeper> Worker<S> {
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),
-            Kind::Group(group) => (None, group.receipt),
+            Kind::Group(group) => (group.made, group.receipt),
             Kind::Run(_) | Kind::Mirror => (None, 0),
         };
         let change = subject.change.clone();
@@ -877,6 +913,7 @@ impl<S: Sleeper> Worker<S> {
         };
         let context = pipeline::Context {
             trust_local,
+            below: subject.below.clone(),
             workflows: Some(&workflows),
             github,
             judge: &self.judge,
@@ -884,6 +921,7 @@ impl<S: Sleeper> Worker<S> {
             held,
             base: &files.base,
             merge: &files.merge,
+            head: subject.head,
             change,
             trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_file: std::sync::Mutex::new(None),
@@ -975,6 +1013,29 @@ async fn files(github: &InstallationApi<'_>, pull: &Pull, known: &mut Option<(Sh
     })
 }
 
+/// The most pull requests below one in a stack.
+const MAX_BELOW: usize = 16;
+
+/// The layer below `pull` in a stack, if it is one: its branch is on the branch of the repository's one open pull
+/// request from that branch, and so on down to the default branch. Never for a fork's pull request.
+async fn layer_below(github: &InstallationApi<'_>, pull: &Pull) -> Result<Option<mek_runs::Below>, Error> {
+    if pull.fork {
+        return Ok(None);
+    }
+    let mut first = None;
+    let mut on = pull.base_branch.clone();
+    for _ in 0..MAX_BELOW {
+        let Some((number, head, base)) = github.open_pull_from(&on).await? else { return Ok(None) };
+        let head = mek_runs::Commit::new(head.as_str()).ok_or(Error::Answer { what: "reading the pull request below" })?;
+        first.get_or_insert(mek_runs::Below { number, head });
+        if base == pull.default_branch {
+            return Ok(first);
+        }
+        on = base;
+    }
+    Ok(None)
+}
+
 /// [`has_pipeline`], kept in `known` for the pull request's head.
 async fn pipeline_known(github: &InstallationApi<'_>, pull: &Pull, base: &Sha, known: &mut Option<(Sha, bool)>) -> Result<bool, Error> {
     if let Some((head, there)) = known
@@ -1002,7 +1063,9 @@ async fn has_pipeline(github: &InstallationApi<'_>, pull: &Pull, base: &Sha) -> 
 mod tests {
     use super::*;
     use crate::api::MAX_ANSWER;
-    use crate::fake::{FakeGithub, REPOSITORY_ID, Trouble, delivery, delivery_with_time, group_delivery, run_delivery, sha, sign};
+    use crate::fake::{
+        FakeGithub, REPOSITORY_ID, Trouble, delivery, delivery_with_time, group_delivery, group_delivery_at, run_delivery, sha, sign,
+    };
     use crate::lock::{MAX_LOCK, Report};
     use crate::webhook::{Answer, Signature};
     use mek_core::clock::{Clock as _, Fake};
@@ -1277,6 +1340,26 @@ mod tests {
         assert_eq!(app.checks(), [expected(2, "failure", 1)]);
     }
 
+    /// A layer of a stack is judged before it is moved onto the default branch: its branch is on the branch of the
+    /// one open pull request from it, which is on the default branch. A fork's pull request of the same branch
+    /// name doesn't make a stack, and a branch with no pull request from it isn't one either.
+    #[tokio::test]
+    async fn a_layer_of_a_stack_is_judged_where_it_is() {
+        for (fork, stacked) in [(false, true), (true, false)] {
+            let app = app();
+            app.github.lock_at(&sha(6), &lockfile("two"));
+            app.github.pull(6, &sha(6), &sha(1), &sha(1));
+            app.github.branch_of(6, "lower");
+            if fork {
+                app.github.fork(6);
+            }
+            app.github.pull_into("lower", 5, &sha(2), &sha(6), &sha(6));
+            app.deliver("opened");
+            app.work().await;
+            assert_eq!(app.checks().len(), usize::from(stacked), "fork below: {fork}");
+        }
+    }
+
     /// Two meks work during a deploy. The slow one began before main took in a part of the branch, so its
     /// answer is old when it arrives last. It notices and puts the newer one back on top.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1538,7 +1621,7 @@ mod tests {
                 let (job, mark, title) = table.lines().skip(2).map_while(|row| row.strip_prefix("| `")).find_map(|row| {
                     let (job, rest) = row.split_once("` | ")?;
                     let (mark, rest) = rest.split_once(" | ")?;
-                    let title = rest.strip_suffix(" |").unwrap_or(rest).trim_end();
+                    let (title, _time) = rest.split_once(" | ")?;
                     (if prefix { job.starts_with(short) } else { job == short }).then(|| (job.to_owned(), mark, title.to_owned()))
                 })?;
                 let conclusion = match mark {
@@ -1949,6 +2032,167 @@ mod tests {
         assert_eq!(app.github.checks()[0]["started_at"], json!(null));
     }
 
+    impl App {
+        /// The checks named `name` as `status conclusion external_id`, oldest first.
+        fn posted(&self, name: &str) -> Vec<String> {
+            posted_in(&self.github, name)
+        }
+
+        /// Where the newest check named `name` is among all posted, so one can be said to come before another.
+        fn position(&self, name: &str) -> Option<usize> {
+            self.github.checks().iter().rposition(|c| c["name"] == name)
+        }
+    }
+
+    /// The checks named `name` as `status conclusion external_id`, oldest first.
+    fn posted_in(github: &FakeGithub, name: &str) -> Vec<String> {
+        {
+            let text = |c: &serde_json::Value, key: &str| c[key].as_str().unwrap_or("none").to_owned();
+            let line = |c: &serde_json::Value| format!("{} {} {}", text(c, "status"), text(c, "conclusion"), text(c, "external_id"));
+            github.checks().iter().filter(|c| c["name"] == name).map(line).collect()
+        }
+    }
+
+    /// A call that names a `report` gets its own check, `mek / <name>`, before the verdict (which waits for the rest),
+    /// and the verdict's table lists the job as before.
+    #[tokio::test]
+    async fn a_reported_job_has_its_own_check_before_the_verdict() {
+        let app = pipeline_app("await Promise.all([lockRules({ report: \"locks\" }), repoRules()]);", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        let (job, verdict) = (app.position("mek / locks").expect("the job's check"), app.position(VERDICT).expect("the verdict"));
+        assert!(job < verdict, "the job's check first: {job} {verdict}");
+        let posted = app.posted("mek / locks");
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(posted[0].starts_with("completed success "), "{posted:?}");
+        assert!(posted[0].ends_with(" locks passed"), "its id says the answer: {posted:?}");
+        assert_eq!(app.named().iter().filter(|n| n.starts_with("mek / lockRules")).count(), 1, "the table lists it as before");
+        let on = app.github.checks().into_iter().find(|c| c["name"] == "mek / locks").expect("the check");
+        assert_eq!(on["head_sha"], sha(2).as_str(), "on the branch's commit, where a required check is read");
+    }
+
+    /// The job's answer is its own: red when it failed, whatever else passes, and neutral when `when` skipped it.
+    #[tokio::test]
+    async fn a_reported_job_says_failed_or_skipped_itself() {
+        let program = "await Promise.all([lockRules({ report: \"locks\" }), repoRules({ report: \"rules\", when: false })]);";
+        let app = pipeline_app(program, &lockfile("two"));
+        app.deliver("opened");
+        app.work().await;
+        assert!(app.posted("mek / locks")[0].starts_with("completed failure "), "{:?}", app.posted("mek / locks"));
+        assert!(app.posted("mek / rules")[0].starts_with("completed neutral "), "{:?}", app.posted("mek / rules"));
+        let skipped = app.github.checks().into_iter().find(|c| c["name"] == "mek / rules").expect("the check");
+        assert_eq!(skipped["output"]["title"], "Skipped");
+    }
+
+    /// A pipeline that names nothing posts the one check, as before.
+    #[tokio::test]
+    async fn a_pipeline_that_reports_nothing_posts_only_the_verdict() {
+        let app = pipeline_app("await Promise.all([lockRules(), repoRules({ when: false })]);", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        let names: Vec<_> = app.github.checks().iter().map(|c| c["name"].clone()).collect();
+        assert_eq!(names, [json!(VERDICT)]);
+    }
+
+    /// A `report` isn't part of what the job is: its name in the verdict and its answers reused stay the same.
+    #[test]
+    fn a_report_is_not_part_of_the_job() {
+        let (args, report) = pipeline::take_report(json!([{ "report": "locks", "warn": true }]));
+        assert_eq!((args, report.as_deref()), (json!([{ "warn": true }]), Some("locks")));
+        let (args, report) = pipeline::take_report(json!([{ "report": "locks" }]));
+        assert_eq!((args, report.as_deref()), (json!([]), Some("locks")), "the same job as a call with no options");
+        assert_eq!(pipeline::take_report(json!([])), (json!([]), None));
+    }
+
+    /// A name that can't be a check's, the verdict's own, or one used for two jobs is refused at the call.
+    #[tokio::test]
+    async fn a_report_name_is_checked_and_belongs_to_one_job() {
+        for (call, why) in [
+            ("repoRules({ report: \"\" })", "`report` must be a name"),
+            ("repoRules({ report: \"mek\" })", "`report` must be a name"),
+            ("repoRules({ report: \"a b\" })", "`report` must be a name"),
+            ("repoRules({ report: 3 })", "`report` must be a name"),
+            ("Promise.all([repoRules({ report: \"x\" }), lockRules({ report: \"x\" })])", "names two different jobs"),
+        ] {
+            let app = pipeline_app(&format!("await {call};"), &lockfile("three"));
+            app.deliver("opened");
+            app.work().await;
+            assert!(app.summary("mek").contains(why), "{call}: {}", app.summary("mek"));
+            assert_eq!(app.github.checks().last().expect("a check")["name"], VERDICT, "{call}");
+        }
+    }
+
+    /// A new push is a new commit: its job's check is on it, and the older commit's answer stays on the older one.
+    #[tokio::test]
+    async fn a_new_push_gets_its_own_answer_for_the_job() {
+        let app = pipeline_app("await lockRules({ report: \"locks\" });", &lockfile("two"));
+        app.deliver("opened");
+        app.work().await;
+        app.github.lock_at(&sha(4), &lockfile("three"));
+        app.github.pull(5, &sha(4), &sha(3), &sha(1));
+        app.github.file_at(&sha(10), crate::pipeline::FILE, "await lockRules({ report: \"locks\" });");
+        app.github.lock_at(&sha(10), &lockfile("three"));
+        app.github.merge(5, &sha(10));
+        app.deliver("synchronize");
+        app.work().await;
+        let of = |head: u8| -> Vec<String> {
+            let checks = app.github.checks();
+            checks
+                .iter()
+                .filter(|c| c["name"] == "mek / locks" && c["head_sha"] == sha(head).as_str())
+                .map(|c| c["conclusion"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        assert_eq!(of(2), ["failure"], "the first commit keeps its own");
+        assert_eq!(of(4), ["success"], "the new one has its own, and never the old answer");
+    }
+
+    /// The same commit judged again on new files (the target moved): until the job ends, the newest check of its name
+    /// says it is running, so a reader never takes the answer for the older files as this one's.
+    #[tokio::test]
+    async fn an_older_answer_is_covered_while_the_job_runs_again() {
+        let app = pipeline_app("await lockRules({ report: \"locks\" });", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        // Main moved: GitHub's merge of the same branch commit is another commit.
+        app.github.file_at(&sha(10), crate::pipeline::FILE, "await lockRules({ report: \"locks\" });");
+        app.github.lock_at(&sha(10), &lockfile("two"));
+        app.github.merge(5, &sha(10));
+        app.deliver("synchronize");
+        app.work().await;
+        let posted = app.posted("mek / locks");
+        let states: Vec<String> = posted.iter().map(|p| p.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(states, ["completed success", "in_progress none", "completed failure"], "{posted:?}");
+        assert!(posted[1].ends_with(" locks running") && posted[0] != posted[2], "{posted:?}");
+    }
+
+    /// mek restarts after the job was answered and before the verdict: the run is taken over, the job's answer is
+    /// kept, and its check isn't posted twice nor changed.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_after_the_job_ended_keeps_its_answer_and_posts_it_once() {
+        let program = "const slow = test(); await lockRules({ report: \"locks\" }); await slow;";
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut app = pipeline_app(program, &lockfile("three"));
+        app.worker = app.worker.with_runs(store.clone());
+        app.worker.machines = Some(Arc::new(Never));
+        app.deliver("opened");
+        let stop = async { tokio::time::sleep(Duration::from_secs(1)).await };
+        let github = app.github.clone();
+        let mut later = app.another();
+        tokio::time::timeout(Duration::from_secs(60), app.worker.run(stop)).await.expect("the worker stopped");
+        let before = posted_in(&github, "mek / locks");
+        assert_eq!(before.len(), 1, "answered while the machine job was still running: {before:?}");
+        assert!(posted_in(&github, VERDICT).is_empty(), "no verdict yet");
+
+        later.worker = later.worker.with_runs(store);
+        later.worker.machines =
+            Some(Arc::new(Machined { ending: Some(mek_machines::job::Ending::Passed), specs: std::sync::Mutex::default() }));
+        let stop = async { tokio::time::sleep(Duration::from_secs(1)).await };
+        tokio::time::timeout(Duration::from_secs(60), later.worker.run(stop)).await.expect("the worker stopped");
+        assert_eq!(posted_in(&github, "mek / locks"), before, "the answer given before the restart stays, once");
+        assert_eq!(posted_in(&github, VERDICT).len(), 1, "the verdict comes from the resumed run");
+    }
+
     /// One check per commit (owner, 2026-12-19): `mek`, with each job's result in its table and what a red job said
     /// open below it. A job gets no check of its own, which spends one GitHub write per commit, not one per job.
     #[tokio::test]
@@ -2071,6 +2315,37 @@ mod tests {
         for (_, spec) in &specs {
             assert!(spec.fetch.downloads.iter().any(|d| d.to == "bin/bazel"), "{:?}", spec.fetch);
         }
+    }
+
+    /// A Windows lint keeps cargo-xwin's SDK in the fetch phase's cache, in the repository's shared level that every
+    /// run reads and writes; a Linux lint has nothing to keep beyond the crates.
+    #[tokio::test]
+    async fn a_windows_lint_keeps_its_sdk_in_the_fetch_cache() {
+        let program = "await lint({ target: \"x86_64-pc-windows-msvc\" }); await lint();";
+        let mut app = pipeline_app(program, &lockfile("three"));
+        let env = |name: &str| {
+            Some(
+                match name {
+                    "MEK_CACHE_ENDPOINT" => "https://acct.r2.cloudflarestorage.com",
+                    "MEK_CACHE_BUCKET" => "mek-cache",
+                    _ => "x",
+                }
+                .to_owned(),
+            )
+        };
+        app.worker.fetch_cache = Some(Arc::new(mek_machines::store::Bucket::from_env(env).expect("a bucket")));
+        let machines = Arc::new(Machined { ending: None, specs: std::sync::Mutex::default() });
+        app.worker.machines = Some(machines.clone());
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&machines.specs).clone();
+        let windows = specs.iter().map(|(_, s)| s).find(|s| s.argv.contains(&"xwin".to_owned())).expect("the Windows lint");
+        let cache = windows.fetch.cache.as_ref().expect("a cache");
+        assert_eq!(cache.paths, [".cache/cargo-xwin"]);
+        assert!(cache.levels.len() == 1 && cache.levels[0].manifest.contains("/shared/"), "one level for every run");
+        assert!(cache.put.as_ref().is_some_and(|put| put.manifest.contains("/shared/")), "written for the next pull request");
+        let linux = specs.iter().map(|(_, s)| s).find(|s| !s.argv.contains(&"xwin".to_owned())).expect("the Linux lint");
+        assert!(linux.fetch.cache.is_none());
     }
 
     /// An `on` mek doesn't know is refused at the call; one it knows but has no machines for is red.
@@ -2611,6 +2886,70 @@ mod tests {
         assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
     }
 
+    /// `nagz()` lints the merge's Rust files from the mirror in memory: a warning fails, `allowWarnings` lets it pass,
+    /// the finding names the file, line and lint, and nothing of the merge but the pipeline comes from the API (#367).
+    #[tokio::test]
+    async fn nagz_lints_the_merge_from_the_mirror() {
+        let scratch = mek_testkit::Scratch::new("nagz-mirror");
+        let source = scratch.join("remote");
+        std::fs::create_dir(&source).expect("dir");
+        let git = |args: &[&str]| {
+            #[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(&source).args(args);
+            command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            command.env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com");
+            command.env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com");
+            let output = command.output().expect("git");
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(source.join("Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n").expect("write");
+        std::fs::write(source.join("Cargo.lock"), lockfile("three")).expect("write");
+        std::fs::create_dir_all(source.join("src")).expect("dir");
+        std::fs::write(source.join("src/lib.rs"), "pub fn a() -> u8 {\n    1\n}\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "--quiet", "-b", "topic"]);
+        std::fs::write(source.join("src/lib.rs"), "pub fn a() -> u8 {\n    return 1;\n}\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "merge"]);
+        let merge = git(&["rev-parse", "HEAD"]);
+        let store = mek_git::Store::new(scratch.join("mirror"));
+        let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
+        store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
+
+        let mut app = app();
+        app.github.pull(5, &sha(2), &base, &base);
+        app.github.file_at(&merge, crate::pipeline::FILE, "await nagz(); await nagz({ allowWarnings: true });");
+        app.github.merge(5, &merge);
+        app.worker = app.worker.with_mirror(store);
+        app.deliver("opened");
+        app.work().await;
+        let named = app.named();
+        assert!(
+            named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz [{\"allowWarnings\":true}] success".to_owned()),
+            "{named:?}"
+        );
+        let found = app.started("mek / nagz").2;
+        assert!(found.contains("src/lib.rs:2:5") && found.contains("clippy::needless_return"), "{found}");
+        let reads = app.github.reads();
+        let from_api: Vec<&String> =
+            reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
+        assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
+    }
+
+    /// Without a mirror, `nagz()` is skipped: it never reads a tree file by file through GitHub's API.
+    #[tokio::test]
+    async fn nagz_without_a_mirror_is_skipped() {
+        let app = pipeline_app("await nagz();", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.started("mek / nagz").1, "neutral", "{:?}", app.named());
+    }
+
     /// `plan({ reach: true })` with a mirror: `reach.platforms.macos` names the crates with macOS-specific code and those
     /// that use them, read from the mirror, not from GitHub's API (#232).
     #[tokio::test]
@@ -2670,7 +3009,8 @@ mod tests {
                         const mac = p.reach.platforms.macos; \
                         if (mac.everything || mac.crates.join() !== 'api,core' || mac.why.api !== 'uses core' \
                             || mac.target !== 'aarch64-apple-darwin' || mac.against !== 'x86_64-unknown-linux-gnu' \
-                            || p.reach.crates.join() !== 'api') \
+                            || p.reach.crates.join() !== 'api' || mac.tests.api !== 'package(=api)' \
+                            || typeof mac.tests.core !== 'string') \
                           throw new Error('platforms wrong: ' + JSON.stringify(p.reach)); \
                         await lockRules({when: false});";
         let mut app = app();
@@ -2967,6 +3307,22 @@ mod tests {
         let (_, conclusion, summary) = app.started("mek / plan");
         assert_eq!(conclusion, "success");
         assert!(summary.contains("reach: every crate (scripts/build.sh is in no crate)"), "{summary}");
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
+    }
+
+    /// A standalone crate with no lockfile is in no `Cargo.lock`, so `-p` can't name it.
+    #[tokio::test]
+    async fn plan_reach_of_every_crate_leaves_out_a_crate_outside_the_workspace() {
+        let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                        if (!p.reach.everything || p.reach.crates.join() !== 'api,cli,core,other' \
+                            || p.reach.platforms.macos.crates.join() !== 'api,cli,core,other') \
+                          throw new Error('reached wrong: ' + JSON.stringify(p.reach)); \
+                        await lockRules({when: false});";
+        let app = reach_app(pipeline);
+        app.github.file_at(&sha(9), "docs/bench/Cargo.toml", "[package]\nname = \"bench\"\n");
+        app.github.changed(5, &[("Cargo.toml", None)]);
+        app.deliver("opened");
+        app.work().await;
         assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
     }
 
@@ -3437,5 +3793,54 @@ mod tests {
         app.work().await;
         assert_eq!(app.named(), [format!("mek failure on {}", sha(0x30))]);
         assert_eq!(app.checks(), [format!("{} failure {JUDGE} gave up", sha(0x30))]);
+    }
+    /// A group's verdict is timed from when the queue made its commit, counts its GitHub requests, and goes to the
+    /// queue's own metrics, not the pull requests'.
+    #[tokio::test]
+    async fn a_merge_group_verdict_is_timed_and_its_github_requests_counted() {
+        let fake = Fake::at_unix(1_700_000_000);
+        let clock: SharedClock = Arc::new(fake.clone());
+        let pem = mek_testkit::rsa_key();
+        let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
+        github.lock_at(&sha(3), &lockfile("three"));
+        github.pull(5, &sha(2), &sha(3), &sha(1));
+        github.file_at(&sha(3), crate::pipeline::FILE, "await lockRules();");
+        github.main_line(&[sha(3), sha(0x30)]);
+        github.lock_at(&sha(0x30), &lockfile("three"));
+        let settings = FakeGithub::settings(&pem, "https://api.github.com");
+        let (receiver, worker) = start(settings, github.clone(), clock.clone(), Instant::default());
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let metrics = Arc::new(Metrics::new("mek", "test"));
+        let worker = worker.with_runs(store.clone()).with_metrics(metrics.clone());
+        let app = App { github: github.clone(), receiver, worker, pem, clock: clock.clone() };
+
+        // The queue makes the group at T; mek has it 200 ms later; its run takes 300 ms.
+        fake.advance(Duration::from_millis(200));
+        let body = group_delivery_at("checks_requested", &sha(0x30), &sha(3), "refs/heads/trunk", "2023-11-14T22:13:20Z");
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(app.receiver.receive(&signature, Some(b"merge_group"), &body), Answer::Queued);
+        fake.advance(Duration::from_millis(300));
+        let before = github.requests();
+        app.work().await;
+        let requests = i64::try_from(github.requests() - before).expect("few");
+
+        let boot = store.boot().await.expect("boot");
+        let about = NewRun {
+            repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: Scope::Main,
+            files: commit(&sha(0x30)),
+            head: Some(commit(&sha(0x30))),
+            round: 1,
+        };
+        let Opened::Known(run) = store.open(boot, &about).await.expect("open") else { panic!("the group's run has ended") };
+        let timing = store.look(run).await.expect("look").expect("the run").0.timing.expect("timing");
+        assert_eq!((timing.push_to_verdict_ms, timing.webhook_ms, timing.run_ms), (Some(500), Some(200), 300));
+        assert_eq!(timing.api_calls, Some(requests), "every request of the look, the token's included");
+
+        let text = metrics.render();
+        assert!(text.contains(r#"mek_queue_verdict_seconds_bucket{le="0.5"} 1"#), "{text}");
+        assert!(text.contains("mek_queue_verdict_seconds_count 1"), "{text}");
+        assert!(text.contains("mek_push_to_verdict_seconds_count 0"), "a group is not a pull request's push: {text}");
+        assert!(text.contains(r#"mek_github_api_calls_count{kind="group"} 1"#), "{text}");
     }
 }

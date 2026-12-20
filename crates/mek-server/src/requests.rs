@@ -62,6 +62,19 @@ pub const MAX_KEPT: usize = 1000;
 /// How many unexpired requests one tenant keeps, over all its repositories.
 pub const MAX_TENANT: usize = 3000;
 
+/// How many unexpired requests a store keeps per repository and per tenant. A server keeps
+/// [`Caps::SERVER`]; a test may set smaller ones, so that filling a store to its caps stays quick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    pub per_repository: usize,
+    pub per_tenant: usize,
+}
+
+impl Caps {
+    /// [`MAX_KEPT`] per repository and [`MAX_TENANT`] per tenant.
+    pub const SERVER: Caps = Caps { per_repository: MAX_KEPT, per_tenant: MAX_TENANT };
+}
+
 /// How long a request is kept: 30 days. The owner's open decision (docs/requests.md); until then this.
 /// Expired requests are dropped when the tenant's next request is kept, never on a timer, and no read
 /// or count sees them before.
@@ -170,7 +183,7 @@ impl NewRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
-    #[error("the repository keeps {MAX_KEPT} requests already, or its owner {MAX_TENANT}")]
+    #[error("the repository, or its owner, keeps as many requests as it may already")]
     Full,
     #[error("requests store: {0}")]
     Store(String),
@@ -179,8 +192,11 @@ pub enum StoreError {
 /// Where strangers' requests are kept, apart from everything else.
 pub trait Requests: Send + Sync {
     /// Drops the tenant's requests expired at `request.at_ms` ([`KEEP_FOR_MS`]), then keeps `request`,
-    /// unless its repository keeps [`MAX_KEPT`] or its tenant [`MAX_TENANT`] already. Answers its id.
+    /// unless its repository or its tenant keeps as many as [`Requests::caps`] allows already. Answers its id.
     fn add<'a>(&'a self, request: &'a NewRequest) -> BoxFut<'a, Result<u64, StoreError>>;
+
+    /// The caps [`Requests::add`] keeps to.
+    fn caps(&self) -> Caps;
 
     /// The newest `limit` requests (at most [`MAX_LIST`]) of `scope`, a repository, unexpired at
     /// `now_ms`, newest first.
@@ -188,9 +204,15 @@ pub trait Requests: Send + Sync {
 }
 
 /// [`Requests`] in memory, for tests and a server without a database: lost at a restart.
-#[derive(Default)]
 pub struct MemRequests {
     state: Mutex<MemState>,
+    caps: Caps,
+}
+
+impl Default for MemRequests {
+    fn default() -> Self {
+        MemRequests::with_caps(Caps::SERVER)
+    }
 }
 
 #[derive(Default)]
@@ -203,6 +225,10 @@ struct MemState {
 impl MemRequests {
     pub fn new() -> Self {
         MemRequests::default()
+    }
+
+    pub fn with_caps(caps: Caps) -> Self {
+        MemRequests { state: Mutex::default(), caps }
     }
 }
 
@@ -224,7 +250,7 @@ impl Requests for MemRequests {
             }
             state.kept.retain(|_, kept| !kept.is_empty());
             let in_repository = state.kept.get(&key).map_or(0, Vec::len);
-            if in_repository >= MAX_KEPT || in_tenant >= MAX_TENANT {
+            if in_repository >= self.caps.per_repository || in_tenant >= self.caps.per_tenant {
                 return Err(StoreError::Full);
             }
             let id = state.last.checked_add(1).ok_or_else(|| StoreError::Store("ids ran out".into()))?;
@@ -232,6 +258,10 @@ impl Requests for MemRequests {
             state.kept.entry(key).or_default().push(request.kept(id));
             Ok(id)
         })
+    }
+
+    fn caps(&self) -> Caps {
+        self.caps
     }
 
     fn list<'a>(&'a self, scope: &'a Scope, limit: usize, now_ms: u64) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {
@@ -248,7 +278,11 @@ impl Requests for MemRequests {
 /// its own; together they expect an empty store.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{KEEP_FOR_MS, MAX_KEPT, MAX_LIST, MAX_TENANT, NewRequest, Request, Requests, StoreError};
+    use super::{Caps, KEEP_FOR_MS, MAX_LIST, NewRequest, Request, Requests, StoreError};
+
+    /// Caps small enough that filling a store to them is quick on any database, and still above
+    /// [`MAX_LIST`], so that a full repository shows a read is capped.
+    pub const SMALL: Caps = Caps { per_repository: MAX_LIST + 20, per_tenant: (MAX_LIST + 20) * 3 };
     use mek_settings::store::Scope;
 
     fn new(scope: &Scope, title: &str, at_ms: u64) -> NewRequest {
@@ -290,11 +324,13 @@ pub mod conformance {
         assert_eq!(store.list(&other, MAX_LIST, 20).await.expect("list")[0].id, elsewhere);
     }
 
-    /// A repository is refused past [`MAX_KEPT`] and a tenant past [`MAX_TENANT`], each leaving the others
-    /// alone; once the requests expire ([`KEEP_FOR_MS`]) they count no more, and both take requests again.
+    /// A repository is refused past its cap and a tenant past its own ([`Requests::caps`]), each leaving the
+    /// others alone; once the requests expire ([`KEEP_FOR_MS`]) they count no more, and both take requests again.
     pub async fn capped_per_repository_then_per_tenant_until_they_expire(store: &dyn Requests) {
+        let Caps { per_repository: max_kept, per_tenant: max_tenant } = store.caps();
+        assert!(max_kept > MAX_LIST && max_tenant > max_kept, "caps the contract can check: {:?}", store.caps());
         let full = repository("capped", "r0");
-        for _ in 0..MAX_KEPT {
+        for _ in 0..max_kept {
             store.add(&new(&full, "again", 0)).await.expect("add");
         }
         assert_eq!(store.add(&new(&full, "one more", 0)).await, Err(StoreError::Full), "the repository is full");
@@ -302,16 +338,16 @@ pub mod conformance {
         store.add(&new(&repository("capped", "r1"), "elsewhere", 0)).await.expect("another repository takes it");
 
         // The rest of the tenant's cap, over more repositories, then one more anywhere is refused.
-        let mut kept = MAX_KEPT.saturating_add(1);
+        let mut kept = max_kept.saturating_add(1);
         for n in 1.. {
             let into = repository("capped", &format!("r{n}"));
             let mut in_repository = usize::from(n == 1);
-            while kept < MAX_TENANT && in_repository < MAX_KEPT {
+            while kept < max_tenant && in_repository < max_kept {
                 store.add(&new(&into, "fill", 1)).await.expect("add");
                 kept = kept.saturating_add(1);
                 in_repository = in_repository.saturating_add(1);
             }
-            if kept >= MAX_TENANT {
+            if kept >= max_tenant {
                 break;
             }
         }
@@ -625,6 +661,10 @@ mod tests {
             self.inner.add(request)
         }
 
+        fn caps(&self) -> Caps {
+            self.inner.caps()
+        }
+
         fn list<'a>(&'a self, scope: &'a Scope, limit: usize, now_ms: u64) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {
             self.inner.list(scope, limit, now_ms)
         }
@@ -688,7 +728,9 @@ mod tests {
 
     #[tokio::test]
     async fn memory_caps_a_repository_and_a_tenant_until_their_requests_expire() {
+        // At the server's caps, and at the small ones the database run uses.
         conformance::capped_per_repository_then_per_tenant_until_they_expire(&MemRequests::new()).await;
+        conformance::capped_per_repository_then_per_tenant_until_they_expire(&MemRequests::with_caps(conformance::SMALL)).await;
     }
 
     #[tokio::test]
