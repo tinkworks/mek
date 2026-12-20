@@ -23,6 +23,7 @@ mod bisect;
 pub mod boxes;
 mod commands;
 mod credentials;
+mod dispatch_key;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod founding;

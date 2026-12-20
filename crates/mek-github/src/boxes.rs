@@ -183,7 +183,7 @@ impl Boxes {
             spec.packages = named.map(|named| named.iter().map(|p| p.name.to_owned()).collect());
         }
         let tenant = tenant(&request.repository);
-        let job = crate::machines::booking_id(&tenant, &spec);
+        let job = crate::machines::booking_id(&tenant, request.size, &spec);
         let pool = Pool { repo: slot(&request.repository), kind: "box".to_owned(), wait: Wait::Always };
         let running = self.machines.run(tenant, Some(pool), format!("box-{}", request.run), request.size, spec);
         Ok(Started { job, running })

@@ -2204,9 +2204,10 @@ pub(crate) mod tests {
         fn settle_earlier(
             &self,
             tenant: String,
+            size: mek_machines::Size,
             spec: &mek_machines::job::Spec,
         ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
-            crate::Machines::settle_earlier(&self.dispatcher, tenant, spec)
+            crate::Machines::settle_earlier(&self.dispatcher, tenant, size, spec)
         }
     }
 
@@ -2388,7 +2389,13 @@ pub(crate) mod tests {
             app.work().await;
             let specs = mek_core::clock::lock(&machines.specs).clone();
             assert_eq!(specs.len(), 3, "{group}: {:?}", app.named());
-            keys.push((group, specs.iter().map(crate::machines::dispatch_key).collect::<Vec<_>>()));
+            keys.push((
+                group,
+                specs
+                    .iter()
+                    .map(|s| crate::dispatch_key::dispatch_key(s, crate::dispatch_key::PLACE_FLY, mek_machines::Size::PERFORMANCE_8X))
+                    .collect::<Vec<_>>(),
+            ));
         }
         let mut all: Vec<&String> = keys.iter().flat_map(|(_, k)| k.iter()).collect();
         let total = all.len();
