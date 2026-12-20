@@ -52,6 +52,7 @@ fn booked(row: &Row) -> Result<Booked, BookingError> {
         machine: row.get("machine"),
         cost: row.get::<_, Option<i64>>("cost_cents").map(from_db).transpose()?,
         closed: row.get("closed"),
+        over: None,
     })
 }
 
@@ -66,11 +67,12 @@ fn spent(row: &Row, budget: Budget, month: Month) -> Result<Spent, BookingError>
         server: budget.server_in(month),
         settled: from_db(row.get("settled"))?,
         booked: from_db(row.get("booked"))?,
+        warns: budget.warns,
     })
 }
 
 fn budget(row: &Row) -> Result<Budget, BookingError> {
-    Ok(Budget { limit: from_db(row.get("limit_cents"))?, server: from_db(row.get("server_cents"))? })
+    Ok(Budget { limit: from_db(row.get("limit_cents"))?, server: from_db(row.get("server_cents"))?, warns: row.get("warns") })
 }
 
 impl Bookings for PgBookings {
@@ -79,9 +81,9 @@ impl Bookings for PgBookings {
             let client = self.pool.get().await.map_err(store)?;
             client
                 .execute(
-                    "INSERT INTO mek_machine_budget (tenant, limit_cents, server_cents) VALUES ($1, $2, $3) \
-                     ON CONFLICT (tenant) DO UPDATE SET limit_cents = $2, server_cents = $3",
-                    &[&tenant, &to_db(b.limit)?, &to_db(b.server)?],
+                    "INSERT INTO mek_machine_budget (tenant, limit_cents, server_cents, warns) VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (tenant) DO UPDATE SET limit_cents = $2, server_cents = $3, warns = $4",
+                    &[&tenant, &to_db(b.limit)?, &to_db(b.server)?, &b.warns],
                 )
                 .await
                 .map_err(store)?;
@@ -99,12 +101,12 @@ impl Bookings for PgBookings {
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
             let row = tx
-                .query_opt("SELECT limit_cents, server_cents FROM mek_machine_budget WHERE tenant = $1 FOR UPDATE", &[&ask.tenant])
+                .query_opt("SELECT limit_cents, server_cents, warns FROM mek_machine_budget WHERE tenant = $1 FOR UPDATE", &[&ask.tenant])
                 .await
                 .map_err(store)?;
             let b = budget(&row.ok_or_else(|| BookingError::NoTenant(ask.tenant.clone()))?)?;
             let row = tx.query_one(SPENT, &[&ask.tenant, &month.to_string()]).await.map_err(store)?;
-            fits(&spent(&row, b, month)?, most)?;
+            let over = fits(&spent(&row, b, month)?, most)?;
             let made = tx
                 .execute(
                     "INSERT INTO mek_machine_booking (id, tenant, job, size, most_cents, month) VALUES ($1, $2, $3, $4, $5, $6) \
@@ -127,6 +129,7 @@ impl Bookings for PgBookings {
                 machine: None,
                 cost: None,
                 closed: false,
+                over,
             })
         })
     }
@@ -168,7 +171,7 @@ impl Bookings for PgBookings {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
             let row = client
-                .query_opt("SELECT limit_cents, server_cents FROM mek_machine_budget WHERE tenant = $1", &[&tenant])
+                .query_opt("SELECT limit_cents, server_cents, warns FROM mek_machine_budget WHERE tenant = $1", &[&tenant])
                 .await
                 .map_err(store)?;
             let b = budget(&row.ok_or_else(|| BookingError::NoTenant(tenant.to_owned()))?)?;

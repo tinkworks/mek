@@ -15,7 +15,8 @@ database faked in its tests. [Reference](#reference), the second half, is for lo
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
 - A fork never gets a machine. mek answers what needs none, and GitHub's runners do the rest.
 - mek spends at most $25 a month and enforces it. At the limit it starts the repository's `ci.yml`
-  on GitHub's runners instead, so its GitHub App may write to Actions.
+  on GitHub's runners instead, so its GitHub App may write to Actions. A tenant's limit can be made a
+  warning instead, which mek books past (owner, 2026-12-20, for simee's alone; [below](#the-25-limit)).
 - Jobs that need macOS run on the owner's own Mac through a runner that asks mek for work over an
   outgoing connection, only for the owner's repositories, each slot as its own macOS user with no
   network (2026-12-18, #231; [runners.md](runners.md)). Windows and KVM hosts follow the same way.
@@ -221,6 +222,11 @@ If the sum would pass $25, no machine starts. mek starts [`ci.yml`](#what-ciyml-
 the jobs that need a machine take its answer. The exact commit goes in that file's `ref` input, and GitHub
 [returns the run's id](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event).
 mek follows the id: the run's own commit is the branch's, whatever it tests.
+
+**A limit that only warns** (owner, 2026-12-20, for simee's budget): an entry `owner=cents:warn` in
+`MEK_MACHINE_BUDGETS` books past the limit, with no upper bound. The month's sum counts everything as before;
+each check booked past the limit says how much is spent or booked, and mek logs a warning. Every entry
+without the word stays a cap.
 
 The server's $6.70 for 30 days leaves $18.30 a month ($18.07 in a 31-day month). That buys about 200 hours with 2 CPUs or 50 with 8.
 

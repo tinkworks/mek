@@ -355,12 +355,14 @@ async fn machines(
     let box_budgets = box_budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(|e| format!("box:{e}"));
     let budgets: Vec<String> = budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned).chain(box_budgets).collect();
     for entry in &budgets {
-        let Some((tenant, cents)) = entry.split_once('=').and_then(|(t, c)| Some((t.trim(), c.trim().parse::<u64>().ok()?))) else {
-            tracing::warn!("MEK_MACHINE_BUDGETS or MEK_BOX_BUDGETS has an entry that isn't tenant=cents; it is skipped");
+        let Some((tenant, budget)) = mek_machines::Budget::parse(entry) else {
+            tracing::warn!(
+                "MEK_MACHINE_BUDGETS or MEK_BOX_BUDGETS has an entry that isn't tenant=cents or tenant=cents:warn; it is skipped"
+            );
             continue;
         };
         // A tenant's warm slots cost their volumes every month, run or not: booked like a server.
-        let budget = mek_machines::Budget { limit: mek_machines::Cents(cents), server: mek_machines::slots::monthly(&plans, tenant) };
+        let budget = mek_machines::Budget { server: mek_machines::slots::monthly(&plans, tenant), ..budget };
         if let Err(error) = bookings.set_budget(tenant, budget).await {
             tracing::error!(tenant, %error, "couldn't store a machine budget");
         }
