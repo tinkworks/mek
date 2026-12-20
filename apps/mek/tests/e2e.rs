@@ -1531,10 +1531,8 @@ fn real(cmd: &[String], dir: &std::path::Path, home: &std::path::Path) -> std::p
     let argv: Vec<String> = cmd.iter().map(|a| a.replace("~/", &format!("{}/", home.display()))).collect();
     #[expect(clippy::disallowed_methods, reason = "runs the cargo nextest that a machine runs, on a fixture")]
     let mut command = std::process::Command::new(&argv[0]);
-    command.args(&argv[1..]).current_dir(dir).env("CARGO_TERM_COLOR", "never");
-    for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_MAKEFLAGS", "MAKEFLAGS"] {
-        command.env_remove(name);
-    }
+    command.args(&argv[1..]);
+    in_fixture(&mut command, dir);
     // Not the outer nextest's profile, run id or archive: the fixture's own run is another.
     for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
         command.env_remove(name);
@@ -3420,15 +3418,20 @@ fn cargo_doc(root: &std::path::Path, packages: &[&str], flags: &str) -> std::pro
     in_fixture(&mut cargo, root).env("RUSTDOCFLAGS", flags).output().expect("cargo doc")
 }
 
-/// `command` in the fixture at `root`, without what the outer cargo set.
+/// `command`, a cargo, in the fixture at `root`, without what the outer cargo set or the host configures: every child
+/// cargo of a test starts here.
 fn in_fixture<'a>(command: &'a mut std::process::Command, root: &std::path::Path) -> &'a mut std::process::Command {
-    command.current_dir(root).env("CARGO_TERM_COLOR", "never");
+    // The target directory is the fixture's own `target/`, whatever the host's `~/.cargo/config.toml` says: an
+    // environment variable beats the file.
+    command.current_dir(root).env("CARGO_TERM_COLOR", "never").env("CARGO_TARGET_DIR", root.join("target"));
     // The host's git settings are not the fixture's.
     command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
-    // Not the outer cargo's: its target directory, flags and jobserver are not the fixture's.
+    // Not the outer cargo's, nor the host's: its flags, incremental mode, target and jobserver are not the fixture's.
     for name in [
-        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET",
         "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_INCREMENTAL",
         "RUSTFLAGS",
         "RUSTDOCFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
