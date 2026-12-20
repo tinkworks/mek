@@ -949,6 +949,8 @@ struct Ran {
     reported: BTreeSet<String>,
     /// The jobs that had their answer at the call.
     answered: BTreeSet<JobId>,
+    /// The jobs that were asked to run again, by one of their `report` names.
+    named: BTreeSet<JobId>,
 }
 
 impl Context<'_> {
@@ -1351,7 +1353,7 @@ impl Context<'_> {
         };
         let job = match call {
             Ok(call) => match self.store.call(self.held, &call).await {
-                Ok(job) => self.keep(job, report.as_deref()).await,
+                Ok(job) => self.keep(job, report.as_deref(), ran).await,
                 Err(error) => Err(error),
             },
             Err(refused) => Err(mek_runs::Error::Refused(refused)),
@@ -1398,10 +1400,16 @@ impl Context<'_> {
     }
 
     /// Gives `job` the answer it keeps of the round before, if it has none and wasn't asked to run again.
-    async fn keep(&self, mut job: Job, report: Option<&str>) -> Result<Job, mek_runs::Error> {
-        let Some(answer) = self.again.as_ref().filter(|_| job.answer.is_none()).and_then(|again| again.kept(&job, report, self.own)) else {
+    async fn keep(&self, mut job: Job, report: Option<&str>, ran: &mut Ran) -> Result<Job, mek_runs::Error> {
+        let Some(again) = &self.again else { return Ok(job) };
+        if again.names(report) {
+            ran.named.insert(job.id);
+        }
+        // Another call of the same job may have been the one that was asked for.
+        if job.answer.is_some() || ran.named.contains(&job.id) {
             return Ok(job);
-        };
+        }
+        let Some(answer) = again.kept(&job, report, self.own) else { return Ok(job) };
         // "No answer" on a first attempt only counts it.
         for _ in 0..mek_runs::MAX_ATTEMPTS {
             if job.answer.is_none() {

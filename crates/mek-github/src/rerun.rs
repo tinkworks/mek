@@ -2,10 +2,10 @@
 //! was asked and waits, and which answers of the round before a new round keeps. `worker/rerun.rs` acts on it.
 
 use crate::api::{CHECK, Sha};
-use crate::pipeline::{VERDICT, report_name};
+use crate::pipeline::{VERDICT, external_id, report_name};
 use crate::webhook::{EventRepository, Installation};
 use mek_core::clock::lock;
-use mek_runs::{Answer, Commit, Job, Outcome};
+use mek_runs::{Answer, Commit, Job, Listed, Outcome};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
@@ -17,41 +17,31 @@ pub(crate) const REREQUESTED: &str = "rerequested";
 const REMEMBERED: usize = 64;
 
 /// What was asked to run again.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum What {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct What {
     /// Every job that didn't pass.
-    All,
-    /// The jobs whose calls have these `report` names.
-    Only(BTreeSet<String>),
+    pub(crate) all: bool,
+    /// The jobs whose calls have these `report` names, also if they passed.
+    pub(crate) names: BTreeSet<String>,
 }
 
 impl What {
+    pub(crate) fn all() -> What {
+        What { all: true, names: BTreeSet::new() }
+    }
+
     /// What the check `name` stands for; `None` if mek posts no check of that name.
     pub(crate) fn of(name: &str) -> Option<What> {
         if name == VERDICT || name == CHECK {
-            return Some(What::All);
+            return Some(What::all());
         }
         let report = report_name(name.strip_prefix(VERDICT)?.strip_prefix(" / ")?)?;
-        Some(What::Only(BTreeSet::from([report.to_owned()])))
+        Some(What { all: false, names: BTreeSet::from([report.to_owned()]) })
     }
 
-    /// Whether a round for `self` runs all that `other` asks for.
-    pub(crate) fn covers(&self, other: &What) -> bool {
-        match (self, other) {
-            (What::All, _) => true,
-            (What::Only(_), What::All) => false,
-            (What::Only(mine), What::Only(theirs)) => theirs.is_subset(mine),
-        }
-    }
-
-    fn and(self, other: What) -> What {
-        match (self, other) {
-            (What::Only(mut mine), What::Only(theirs)) => {
-                mine.extend(theirs);
-                What::Only(mine)
-            }
-            _ => What::All,
-        }
+    fn and(mut self, other: What) -> What {
+        self.names.extend(other.names);
+        What { all: self.all || other.all, names: self.names }
     }
 }
 
@@ -72,6 +62,8 @@ pub(crate) struct RerunJob {
     pub(crate) pressed: Option<Pressed>,
     /// When mek accepted the delivery, milliseconds since the Unix epoch.
     pub(crate) receipt: i64,
+    /// The signature of an event for all checks, which [`Remembered`] has.
+    pub(crate) suite: Option<[u8; 32]>,
 }
 
 /// The same question, whenever it came.
@@ -173,6 +165,11 @@ impl Remembered {
         }
         last.push_back(signature);
     }
+
+    /// Nothing came of it: the same event may come again.
+    pub(crate) fn forget(&self, signature: &[u8; 32]) {
+        lock(&self.0).retain(|known| known != signature);
+    }
 }
 
 /// What was asked for one pull request, at one commit.
@@ -212,23 +209,42 @@ impl Reruns {
         pull.looking
     }
 
-    /// What the look under way at `head` runs, if one is: all, unless it was asked for less.
-    pub(crate) fn looking(&self, repository: &str, number: u64, head: &Sha) -> Option<What> {
+    /// Whether a look is under way, and what it runs at `head`, or the next one will: all, unless less was asked.
+    pub(crate) fn doing(&self, repository: &str, number: u64, head: &Sha) -> (bool, What) {
         let pulls = lock(&self.0);
-        let pull = pulls.get(&(repository.to_owned(), number)).filter(|pull| pull.looking)?;
-        let asked = pull.doing.as_ref().filter(|asked| asked.head == *head);
-        Some(asked.map_or(What::All, |asked| asked.what.clone()))
+        let pull = pulls.get(&(repository.to_owned(), number));
+        let asked = pull.and_then(|pull| pull.doing.as_ref()).filter(|asked| asked.head == *head);
+        (pull.is_some_and(|pull| pull.looking), asked.map_or_else(What::all, |asked| asked.what.clone()))
     }
 
-    /// A look begins, and takes what was asked.
+    /// The next look goes on with `round`, which an earlier look or an earlier start of mek left open, before anything
+    /// asked now; `also` is run in it too.
+    pub(crate) fn resumes(&self, repository: &str, number: u64, head: &Sha, round: i32, also: What) {
+        let mut pulls = lock(&self.0);
+        let pull = pulls.entry((repository.to_owned(), number)).or_default();
+        let doing = pull.doing.take().filter(|doing| doing.head == *head);
+        let doing = doing.unwrap_or_else(|| Asked { head: head.clone(), what: What::all(), round: Some(round) });
+        pull.doing = Some(Asked { what: doing.what.and(also), ..doing });
+    }
+
+    /// A look begins, and takes what was asked. What an earlier look left unanswered goes first: with its own round
+    /// if it has one, else together with what was asked since.
     pub(crate) fn look(&self, repository: &str, number: u64) -> Looking<'_> {
         let key = (repository.to_owned(), number);
         let mut pulls = lock(&self.0);
         let pull = pulls.entry(key.clone()).or_default();
         pull.looking = true;
-        if pull.doing.is_none() {
-            pull.doing = pull.next.take();
-        }
+        pull.doing = match (pull.doing.take(), pull.next.take()) {
+            (Some(doing), Some(next)) if doing.head == next.head => {
+                if doing.round.is_some() {
+                    pull.next = Some(next);
+                    Some(doing)
+                } else {
+                    Some(Asked { what: doing.what.and(next.what), ..doing })
+                }
+            }
+            (doing, next) => next.or(doing),
+        };
         Looking { reruns: self, key }
     }
 
@@ -274,7 +290,7 @@ impl Looking<'_> {
     }
 }
 
-/// Also when a newer delivery stops the look in the middle.
+/// Also when a newer delivery stops the look in the middle, or it failed: then what was asked is kept for the next.
 impl Drop for Looking<'_> {
     fn drop(&mut self) {
         let mut pulls = lock(&self.reruns.0);
@@ -310,6 +326,34 @@ pub(crate) fn is_running(id: &str) -> bool {
     without_round(id).ends_with(" running")
 }
 
+/// Whether `id`, of any check, is of a run of `files`.
+pub(crate) fn names(id: &str, files: &Commit) -> bool {
+    id.strip_prefix(&external_id(files.as_str())).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Whether the verdict with this `id` speaks for its files: `runs`, the store's at that commit, has no newer round of
+/// them, nor one that hasn't ended. Without a run of them there is only the check to go by.
+pub(crate) fn speaks(runs: &[Listed], id: &str) -> bool {
+    let newest = runs.iter().filter(|l| names(id, &l.run.about.files)).max_by_key(|l| l.run.about.round);
+    newest.is_none_or(|l| l.run.outcome.is_some() && with_round(without_round(id), l.run.about.round) == id)
+}
+
+/// Whether the run `open`, which goes on for `doing`, will answer a press for `what` on the check with this `id`.
+pub(crate) fn will_answer(open: &Listed, doing: &What, what: &What, id: Option<&str>) -> bool {
+    let round = open.run.about.round;
+    let answered = |id: &str| names(id, &open.run.about.files) && with_round(without_round(id), round) == id && !is_running(id);
+    if id.is_some_and(answered) {
+        return false;
+    }
+    let red = |job: &Job| job.answer.as_ref().is_some_and(|a| matches!(a.outcome, Outcome::Failed | Outcome::NoAnswer));
+    if what.all && open.jobs.iter().any(|(job, _)| red(job)) {
+        return false;
+    }
+    // The first round runs every job; a later one for all runs what didn't pass.
+    let passed = id.is_some_and(|id| without_round(id).ends_with(" passed"));
+    round == 1 || ((doing.all || !what.all) && (what.names.is_subset(&doing.names) || (doing.all && !passed)))
+}
+
 /// A round after the first: what was asked, and the jobs of the round before.
 pub(crate) struct Again {
     pub(crate) what: What,
@@ -319,7 +363,7 @@ pub(crate) struct Again {
 impl Again {
     /// Whether the call with this `report` was asked for by name.
     pub(crate) fn names(&self, report: Option<&str>) -> bool {
-        matches!((&self.what, report), (What::Only(names), Some(report)) if names.contains(report))
+        report.is_some_and(|report| self.what.names.contains(report))
     }
 
     /// The answer of the round before that `job`, which has none, keeps instead of doing its work. `own`: whether the
@@ -334,7 +378,7 @@ impl Again {
         let answer = before.answer.as_ref()?;
         let keep = match answer.outcome {
             Outcome::Passed => before.inputs.is_none() && job.inputs.is_none() && !before.taken_back && (own || !before.machine),
-            Outcome::Failed | Outcome::NoAnswer => self.what != What::All,
+            Outcome::Failed | Outcome::NoAnswer => !self.what.all,
             Outcome::Cancelled | Outcome::Skipped => false,
         };
         if !keep {
@@ -361,13 +405,13 @@ mod tests {
     }
 
     fn only(names: &[&str]) -> What {
-        What::Only(names.iter().map(|n| (*n).to_owned()).collect())
+        What { all: false, names: names.iter().map(|n| (*n).to_owned()).collect() }
     }
 
     #[test]
     fn a_check_stands_for_its_job_or_for_all() {
-        assert_eq!(What::of("mek"), Some(What::All));
-        assert_eq!(What::of("mek / Cargo.lock"), Some(What::All));
+        assert_eq!(What::of("mek"), Some(What::all()));
+        assert_eq!(What::of("mek / Cargo.lock"), Some(What::all()));
         assert_eq!(What::of("mek / windows"), Some(only(&["windows"])));
         for other in ["", "ci", "mekkee", "mek / ", "mek / mek", "mek / a b", "mek/ a", "Mek"] {
             assert_eq!(What::of(other), None, "{other}");
@@ -376,10 +420,8 @@ mod tests {
 
     #[test]
     fn what_is_asked_adds_up() {
-        assert!(What::All.covers(&only(&["a"])) && What::All.covers(&What::All) && !only(&["a"]).covers(&What::All));
-        assert!(only(&["a", "b"]).covers(&only(&["a"])) && !only(&["a"]).covers(&only(&["b"])));
         assert_eq!(only(&["a"]).and(only(&["b"])), only(&["a", "b"]));
-        assert_eq!(only(&["a"]).and(What::All), What::All);
+        assert_eq!(only(&["a"]).and(What::all()), What { all: true, ..only(&["a"]) }, "a passed job asked for by name still runs");
     }
 
     #[test]
@@ -416,10 +458,31 @@ mod tests {
     #[test]
     fn a_question_about_a_newer_commit_replaces_the_one_that_waits() {
         let reruns = Reruns::default();
-        reruns.ask("o/r", 5, at(2), What::All);
+        reruns.ask("o/r", 5, at(2), What::all());
         reruns.ask("o/r", 5, at(3), only(&["a"]));
         let _look = reruns.look("o/r", 5);
         assert_eq!(reruns.asked("o/r", 5, &at(3)).map(|a| a.what), Some(only(&["a"])));
+    }
+
+    /// A look that failed leaves what was asked: with no round yet, what is asked next joins it.
+    #[test]
+    fn what_a_failed_look_leaves_goes_first() {
+        let reruns = Reruns::default();
+        reruns.ask("o/r", 5, at(2), only(&["a"]));
+        drop(reruns.look("o/r", 5));
+        reruns.ask("o/r", 5, at(2), only(&["b"]));
+        drop(reruns.look("o/r", 5));
+        assert_eq!(reruns.doing("o/r", 5, &at(2)), (false, only(&["a", "b"])));
+        reruns.ask("o/r", 5, at(3), only(&["c"]));
+        drop(reruns.look("o/r", 5));
+        assert_eq!(reruns.doing("o/r", 5, &at(3)), (false, only(&["c"])), "a newer commit's replaces it");
+
+        // A round left open by an earlier start goes before what is asked now, once.
+        reruns.resumes("o/r", 6, &at(2), 2, What::default());
+        reruns.ask("o/r", 6, at(2), only(&["a"]));
+        let look = reruns.look("o/r", 6);
+        assert_eq!(reruns.asked("o/r", 6, &at(2)), Some(Asked { head: at(2), what: What::all(), round: Some(2) }));
+        assert!(look.done());
     }
 
     fn job(outcome: Option<Outcome>, inputs: bool, machine: bool) -> Job {
@@ -444,14 +507,14 @@ mod tests {
             Again { what: what.clone(), before: vec![before] }.kept(&new, report, own).map(|a| a.outcome)
         };
         let (passed, failed, none) = (Outcome::Passed, Outcome::Failed, Outcome::NoAnswer);
-        let one = only(&["a"]);
+        let (all, one) = (What::all(), only(&["a"]));
         for outcome in [failed, none] {
-            assert_eq!(kept(&What::All, job(Some(outcome), false, true), None, true), None, "all that didn't pass runs");
+            assert_eq!(kept(&What::all(), job(Some(outcome), false, true), None, true), None, "all that didn't pass runs");
             assert_eq!(kept(&one, job(Some(outcome), true, true), None, true), Some(outcome), "not the one asked for");
             assert_eq!(kept(&one, job(Some(outcome), true, true), Some("b"), true), Some(outcome));
             assert_eq!(kept(&one, job(Some(outcome), true, true), Some("a"), true), None, "its own failure isn't reused");
         }
-        for what in [&What::All, &one] {
+        for what in [&all, &one] {
             assert_eq!(kept(what, job(Some(passed), false, true), None, true), Some(passed));
             assert_eq!(kept(what, job(Some(passed), false, true), None, false), None, "trust is judged now");
             assert_eq!(kept(what, job(Some(passed), true, true), None, true), None, "the store's to reuse");

@@ -1,11 +1,12 @@
 //! Acting on "Re-run" (`crate::rerun` has the rules): finds the pull request, and has it looked at again.
 
 use super::{Outcome, Worker};
-use crate::api::{Error, MAX_WAIT, Sha};
+use crate::api::{Error, InstallationApi, MAX_WAIT, Sha};
+use crate::pipeline::{VERDICT, external_id};
 use crate::queue::{Job, Kind, PullJob};
-use crate::rerun::{Again, RerunJob, What, is_running, running, with_round, without_round};
+use crate::rerun::{Again, RerunJob, What, is_running, names, running, speaks, will_answer, without_round};
 use mek_core::retry::{Sleeper, Verdict as Retry};
-use mek_runs::{Listed, NewRun, Scope};
+use mek_runs::{Commit, Listed, NewRun, Scope};
 
 /// What became of a re-run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,36 @@ pub(super) enum Rerun {
     Busy,
 }
 
+/// The pull request that a press on the check with this `id` belongs to (docs/design.md, "Which pull request").
+async fn pull_of(github: &InstallationApi<'_>, runs: &[Listed], head: &Sha, id: Option<&str>) -> Result<Option<u64>, Error> {
+    let of = |listed: &Listed| if let Scope::Pull(number) = listed.run.about.scope { Some(number) } else { None };
+    let mut numbers: Vec<u64> = Vec::new();
+    if let Some(number) = runs.iter().find(|l| id.is_some_and(|id| names(id, &l.run.about.files))).and_then(of) {
+        let pull = github.pull(number).await?;
+        if pull.open && pull.head == *head {
+            return Ok(Some(number));
+        }
+    }
+    for number in runs.iter().filter_map(of).chain(github.pulls_at(head).await?) {
+        if !numbers.contains(&number) {
+            numbers.push(number);
+        }
+    }
+    let mut best: Option<(u8, u64)> = None;
+    for number in numbers {
+        let pull = github.pull(number).await?;
+        if !pull.open || pull.head != *head {
+            continue;
+        }
+        let named = pull.merge.as_ref().is_some_and(|merge| id.is_some_and(|id| id.split(' ').any(|word| word == merge.as_str())));
+        let rank = if named { 0 } else { 2_u8.saturating_sub(u8::from(pull.into_default)) };
+        if best.is_none_or(|(least, _)| rank < least) {
+            best = Some((rank, number));
+        }
+    }
+    Ok(best.map(|(_, number)| number))
+}
+
 impl<S: Sleeper> Worker<S> {
     pub(super) async fn look_rerun(&self, job: &Job, rerun: &RerunJob) {
         let (repository, head) = (&job.repository, rerun.head.as_str());
@@ -34,7 +65,12 @@ impl<S: Sleeper> Worker<S> {
                 tracing::info!(%repository, head, "re-run ignored: the commit isn't the newest of an open pull request");
             }
             Ok((number, became)) => tracing::info!(%repository, head, number, ?became, "looked at a re-run"),
-            Err(error) => tracing::error!(%repository, head, %error, "could not act on a re-run"),
+            Err(error) => {
+                if let Some(signature) = &rerun.suite {
+                    self.suites.forget(signature);
+                }
+                tracing::error!(%repository, head, %error, "could not act on a re-run");
+            }
         }
     }
 
@@ -51,57 +87,48 @@ impl<S: Sleeper> Worker<S> {
     async fn rerun(&self, job: &Job, rerun: &RerunJob) -> Result<(Option<u64>, Rerun), Error> {
         let github = self.github.installation(job.installation, &job.repository).await?;
         let (name, head) = (job.repository.to_string(), Sha::of(&rerun.head));
-        let runs = self.runs.at_head(&name, &rerun.head).await.map_err(Error::Runs)?;
-        let mut numbers: Vec<u64> = Vec::new();
-        for listed in &runs {
-            if let Scope::Pull(number) = listed.run.about.scope
-                && !numbers.contains(&number)
-            {
-                numbers.push(number);
-            }
-        }
-        // mek has no run of it when it gave up, found no pipeline, or keeps its runs in memory and restarted.
-        if numbers.is_empty() {
-            numbers = github.pulls_at(&head).await?;
-        }
-        let mut found = None;
-        for number in numbers {
-            let pull = github.pull(number).await?;
-            if pull.open && pull.head == head {
-                found = Some(number);
-                break;
-            }
-        }
-        let Some(number) = found else { return Ok((None, Rerun::OldHead)) };
-        let mut id = None;
-        let what = match &rerun.pressed {
-            None => What::All,
-            Some(pressed) => {
-                let newest = github.newest_posted(&head, &pressed.name).await?;
-                let Some((_, newest)) = newest.filter(|(newest, _)| *newest == pressed.id) else {
-                    return Ok((Some(number), Rerun::Covered));
-                };
-                id = Some(newest);
-                What::of(&pressed.name).unwrap_or(What::All)
-            }
+        let (id, what) = match &rerun.pressed {
+            // "All checks" names no pull request: the commit's verdict does.
+            None => (github.newest_check(&head, VERDICT).await?, What::all()),
+            Some(pressed) => match github.newest_posted(&head, &pressed.name).await? {
+                Some((newest, id)) if newest == pressed.id => (Some(id), What::of(&pressed.name).unwrap_or_else(What::all)),
+                _ => return Ok((None, Rerun::Covered)),
+            },
         };
-        if let Some(doing) = self.reruns.looking(&name, number, &head)
-            && let Some(open) = runs.iter().find(|l| l.run.about.scope == Scope::Pull(number)).filter(|l| l.run.outcome.is_none())
-        {
-            // A check of the round that is going on is an answer already: that round won't give another.
-            let this = crate::pipeline::external_id(open.run.about.files.as_str());
-            let answered = id.is_some_and(|id| {
-                id.starts_with(&format!("{this} ")) && !is_running(&id) && with_round(without_round(&id), open.run.about.round) == id
-            });
-            if !answered && doing.covers(&what) {
-                return Ok((Some(number), Rerun::Running));
+        let runs = self.runs.at_head(&name, &rerun.head).await.map_err(Error::Runs)?;
+        let Some(number) = pull_of(&github, &runs, &head, id.as_deref()).await? else { return Ok((None, Rerun::OldHead)) };
+        let newest = runs.iter().find(|l| l.run.about.scope == Scope::Pull(number));
+        if let Some(open) = newest.filter(|l| l.run.outcome.is_none()) {
+            let (looking, doing) = self.reruns.doing(&name, number, &head);
+            match (will_answer(open, &doing, &what, id.as_deref()), looking) {
+                (true, true) => return Ok((Some(number), Rerun::Running)),
+                // An earlier look, or an earlier start of mek, left it open: it goes on, and that is the answer.
+                (true, false) => return Ok((Some(number), self.queued(job, number, rerun.receipt))),
+                (false, true) => {}
+                // It stopped before its first job: nothing is decided yet, so the round can run this too.
+                (false, false) if open.jobs.is_empty() => {
+                    self.reruns.resumes(&name, number, &head, open.run.about.round, what);
+                    return Ok((Some(number), self.queued(job, number, rerun.receipt)));
+                }
+                (false, false) => self.reruns.resumes(&name, number, &head, open.run.about.round, What::default()),
             }
         }
         if self.reruns.ask(&name, number, head, what) {
             return Ok((Some(number), Rerun::Waits));
         }
-        let queued = self.look_again(job, number, rerun.receipt);
-        Ok((Some(number), if queued { Rerun::Queued } else { Rerun::Busy }))
+        Ok((Some(number), self.queued(job, number, rerun.receipt)))
+    }
+
+    fn queued(&self, job: &Job, number: u64, receipt: i64) -> Rerun {
+        if self.look_again(job, number, receipt) { Rerun::Queued } else { Rerun::Busy }
+    }
+
+    /// Whether one of these `ids` of `mek` is an answer that holds now: not "Running again", and of the newest round of
+    /// its files, as the store has it.
+    pub(super) async fn answers_now(&self, job: &Job, head: &Sha, ids: &[String]) -> Result<bool, Error> {
+        let Some(at) = Commit::new(head.as_str()) else { return Ok(true) };
+        let runs = self.runs.at_head(&job.repository.to_string(), &at).await.map_err(Error::Runs)?;
+        Ok(ids.iter().any(|id| !is_running(id) && speaks(&runs, id)))
     }
 
     /// Queues a look at the pull request for what was asked of it; false when the queue takes no more.
@@ -144,26 +171,39 @@ impl<S: Sleeper> Worker<S> {
             self.reruns.answers(repository, number, round);
         }
         // Resumed after a restart, nobody knows any more what was asked: all that didn't pass.
-        let what = asked.map_or(What::All, |asked| asked.what);
+        let what = asked.map_or_else(What::all, |asked| asked.what);
         let before = runs.into_iter().filter(|l| l.run.about.round < round).max_by_key(|l| l.run.about.round);
         Ok((round, before.map(|l| Again { what, before: l.jobs.into_iter().map(|(job, _)| job).collect() })))
     }
 
-    /// Covers the verdict of the round before by one that says the run goes on again. Best effort: it only shows.
-    pub(super) async fn show_running(&self, github: &crate::api::InstallationApi<'_>, head: &Sha, id: &str, round: i32, began: i64) {
+    /// Covers the verdict that the commit shows by one that says the run goes on again, before any job of the round
+    /// starts: an error stops the look. A first run covers only a verdict of its own files, which a mek without its
+    /// memory can find.
+    pub(super) async fn show_running(
+        &self,
+        github: &InstallationApi<'_>,
+        head: &Sha,
+        about: &NewRun,
+        shown: Option<&str>,
+        began: Option<i64>,
+    ) -> Result<(), Error> {
+        let verdict = external_id(about.files.as_str());
+        let id = running(&verdict, about.round);
+        if shown == Some(id.as_str()) || (about.round == 1 && shown.map(without_round) != Some(&verdict)) {
+            return Ok(());
+        }
         let shown = crate::lock::Verdict::new(
             crate::lock::Conclusion::Neutral,
             "Running again",
             "Someone asked for this again. mek runs the jobs that were asked for and keeps the other answers.",
         );
-        if let Err(error) = github.post_running(head, crate::pipeline::VERDICT, &running(id, round), &shown, Some(began)).await {
-            tracing::warn!(%error, "could not show that a run goes on again");
-        }
+        github.post_running(head, VERDICT, &id, &shown, began).await
     }
 
-    /// The look is at its end: what was asked meanwhile gets the next.
+    /// The look is at its end: what was asked meanwhile gets the next. One without an `outcome` failed: what was asked
+    /// stays for the next event, rather than try a GitHub that fails again and again.
     pub(super) fn looked(&self, job: &Job, number: u64, look: crate::rerun::Looking<'_>, outcome: Option<Outcome>) {
-        if !look.done() {
+        if outcome.is_none() || !look.done() {
             return;
         }
         if outcome == Some(Outcome::Closed) {

@@ -270,6 +270,8 @@ answers, can pass.
 
 "Re-run" on one of mek's checks needs no permission and no event of its own: GitHub sends `check_run` and
 `check_suite` to every App that may write to Checks ([design.md](design.md#when-someone-presses-re-run)).
+After a rollback to a version from before it, any event on a pull request that was run again posts the first round's
+verdict over the later one's, because that version doesn't know rounds. Push a commit to such a pull request.
 
 ### Switching it on
 

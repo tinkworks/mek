@@ -155,7 +155,7 @@ pub enum Trouble {
     Limited(u16, Vec<(&'static str, u64)>),
     /// The next check that is posted comes just after this one, from another mek.
     Overtaken(Value),
-    /// Every request for a path that starts like this fails from now on.
+    /// Every request for a path that starts like this fails, until [`FakeGithub::unbreak`].
     Broken(&'static str),
     /// The next token comes as bare text, which a careless error message would quote.
     TokenAsText,
@@ -204,6 +204,8 @@ struct State {
     tokens: Vec<String>,
     credentials: Vec<String>,
     trouble: VecDeque<Trouble>,
+    /// Only checks that are posted, how many requests still work, and how many after those fail.
+    refuse: Option<(bool, usize, usize)>,
     broken: Vec<&'static str>,
     /// The tokens that may write to Actions.
     actions_tokens: Vec<String>,
@@ -455,6 +457,18 @@ impl FakeGithub {
         }
     }
 
+    /// Lets `after` more requests work, then fails `times`: all requests, or only the checks that are posted.
+    pub fn refuse(&self, only_posted_checks: bool, after: usize, times: usize) {
+        lock(&self.state).refuse = Some((only_posted_checks, after, times));
+    }
+
+    /// Every path works again.
+    pub fn unbreak(&self) {
+        let mut state = lock(&self.state);
+        state.broken.clear();
+        state.refuse = None;
+    }
+
     /// Every check posted, oldest first, as it was sent.
     pub fn checks(&self) -> Vec<Value> {
         lock(&self.state).checks.clone()
@@ -603,6 +617,17 @@ impl FakeGithub {
         state.credentials.push(bearer.clone());
         if state.broken.iter().any(|start| path.starts_with(start)) {
             return Some(refused(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        let posts = *method == Method::POST && path.ends_with("/check-runs");
+        if let Some((only_posts, after, times)) = &mut state.refuse
+            && (posts || !*only_posts)
+        {
+            if *after > 0 {
+                *after = after.saturating_sub(1);
+            } else if *times > 0 {
+                *times = times.saturating_sub(1);
+                return Some(refused(StatusCode::INTERNAL_SERVER_ERROR));
+            }
         }
         let refusal = match state.trouble.front() {
             Some(Trouble::Status(status)) => Some((*status, HeaderMap::new())),

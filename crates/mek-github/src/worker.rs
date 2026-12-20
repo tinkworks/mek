@@ -33,13 +33,14 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 
 pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedClock, sleeper: S) -> (Receiver, Worker<S>) {
     let queue = Arc::new(Queue::default());
+    let suites = Arc::new(crate::rerun::Remembered::default());
     let receiver = Receiver {
         secret: hmac::Key::new(hmac::HMAC_SHA256, settings.webhook_secret.0.as_bytes()),
         repositories: settings.repositories.clone(),
         queue: queue.clone(),
         clock: clock.clone(),
         app_id: settings.app_id,
-        suites: crate::rerun::Remembered::default(),
+        suites: suites.clone(),
     };
     let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let github = Arc::new(Github {
@@ -73,6 +74,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         trust: None,
         resumed: std::sync::Mutex::default(),
         reruns: crate::rerun::Reruns::default(),
+        suites,
     };
     (receiver, worker)
 }
@@ -136,6 +138,8 @@ pub struct Worker<S> {
     resumed: std::sync::Mutex<std::collections::HashMap<(String, u64), Vec<mek_runs::Held>>>,
     /// What someone asked to run again.
     reruns: crate::rerun::Reruns,
+    /// The events for all checks that the receiver ignores when they come again.
+    suites: Arc<crate::rerun::Remembered>,
 }
 
 /// What a look at a pull request came to.
@@ -702,14 +706,17 @@ impl<S: Sleeper> Worker<S> {
             Err(_) => false,
         };
         let (name, verdict) = if pipeline { (VERDICT, pipeline::gave_up()) } else { (CHECK, Verdict::gave_up()) };
-        // One that only says the run goes on again isn't an answer.
-        if github.newest_check(&pull.head, name).await?.is_some_and(|id| !crate::rerun::is_running(&id)) {
+        // One that only says the run goes on again isn't an answer, nor is an earlier round's.
+        if let Some(id) = github.newest_check(&pull.head, name).await?
+            && self.answers_now(job, &pull.head, std::slice::from_ref(&id)).await?
+        {
             return Ok(false);
         }
         // No commit in the id: the next event for this pull request is judged as if this weren't here.
         let id = format!("{JUDGE} gave up");
         github.post_check(&pull.head, name, &id, &verdict, receipt(job)).await?;
-        if github.all_checks(&pull.head, name).await?.iter().any(|other| *other != id && !crate::rerun::is_running(other)) {
+        let others: Vec<String> = github.all_checks(&pull.head, name).await?.into_iter().filter(|other| *other != id).collect();
+        if !others.is_empty() && self.answers_now(job, &pull.head, &others).await? {
             self.attempts(job, number).await?;
         }
         Ok(true)
@@ -832,12 +839,15 @@ impl<S: Sleeper> Worker<S> {
         // The files decide the answer, with mek's version, which fixes the judge's.
         let id = crate::pipeline::external_id(&files.merge.to_string());
         let newest = github.newest_checks(subject.head).await?;
-        // Of any round: an event that isn't a re-run never brings an earlier round's answer back.
-        let posted = |name: &str| newest.iter().any(|(n, i)| n == name && crate::rerun::without_round(i) == id);
-        if posted(VERDICT) && !self.wanted(job, subject.head) {
+        let shown = newest.iter().find(|(name, _)| name == VERDICT).map(|(_, id)| id.as_str());
+        if let Some(shown) = shown.filter(|shown| crate::rerun::without_round(shown) == id)
+            && !self.wanted(job, subject.head)
+            // Only a pull request's files have rounds, and the newest one speaks, also when GitHub has only an earlier one's.
+            && (!matches!(subject.scope, Scope::Pull(_)) || self.answers_now(job, subject.head, &[shown.to_owned()]).await?)
+        {
             return Ok(None);
         }
-        let (run_id, timing) = self.open_and_run(github, job, subject, files, stages).await?;
+        let (run_id, timing) = self.open_and_run(github, job, subject, files, shown, stages).await?;
         let gone = || Error::Runs(mek_runs::Error::Store(format!("run {run_id} is gone")));
         let (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(gone)?;
         if run.outcome.is_none() {
@@ -899,6 +909,7 @@ impl<S: Sleeper> Worker<S> {
         job: &Job,
         subject: &Subject<'_>,
         files: &Pipeline,
+        shown: Option<&str>,
         stages: &Stages,
     ) -> Result<(RunId, Option<Timing>), Error> {
         let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await.map_err(Error::Runs)?;
@@ -918,10 +929,6 @@ impl<S: Sleeper> Worker<S> {
                 if about.round > 1 {
                     opened = self.runs.open(boot, &about).await.map_err(Error::Runs)?;
                 }
-                if matches!(opened, Opened::New(_)) {
-                    let id = crate::pipeline::external_id(files.merge.as_str());
-                    self.show_running(github, subject.head, &id, about.round, receipt(job).unwrap_or_default()).await;
-                }
             }
         }
         let held = match opened {
@@ -936,6 +943,7 @@ impl<S: Sleeper> Worker<S> {
         };
         if let mek_runs::Scope::Pull(number) = subject.scope {
             self.end_superseded(&job.repository, number, held.run()).await;
+            self.show_running(github, subject.head, &about, shown, receipt(job)).await?;
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),

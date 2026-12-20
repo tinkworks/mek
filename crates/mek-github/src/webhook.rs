@@ -154,7 +154,8 @@ pub struct Receiver {
     pub(crate) clock: SharedClock,
     /// The App's own number: another App's checks aren't mek's to run again.
     pub(crate) app_id: u64,
-    pub(crate) suites: Remembered,
+    /// The worker forgets one that it could do nothing with.
+    pub(crate) suites: Arc<Remembered>,
 }
 
 impl Receiver {
@@ -258,7 +259,7 @@ impl Receiver {
         if suite.is_some_and(|signature| self.suites.has(&signature)) {
             return Answer::Ignored;
         }
-        let kind = Kind::Rerun(RerunJob { head, pressed, receipt: time::unix_ms(&*self.clock) });
+        let kind = Kind::Rerun(RerunJob { head, pressed, receipt: time::unix_ms(&*self.clock), suite });
         if !self.queue.push(Job { repository: repository.clone(), kind, installation: installation.id }) {
             return Answer::Busy;
         }
@@ -287,7 +288,7 @@ mod tests {
             queue: Arc::default(),
             clock: Arc::new(mek_core::clock::Fake::default()),
             app_id: fake::APP_ID,
-            suites: Remembered::default(),
+            suites: Arc::default(),
         }
     }
 
