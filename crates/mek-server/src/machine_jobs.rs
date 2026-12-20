@@ -139,6 +139,7 @@ mod tests {
             overlay: Vec::new(),
             git: false,
             network: mek_machines::job::Network::None,
+            handoff: None,
         }
     }
 

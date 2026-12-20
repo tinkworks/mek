@@ -1319,6 +1319,7 @@ mod tests {
             overlay: Vec::new(),
             git: false,
             network: crate::job::Network::None,
+            handoff: None,
         };
 
         // Its config names an older job: one update, to a config with no job in it.
@@ -1380,6 +1381,7 @@ mod tests {
             overlay: Vec::new(),
             git: false,
             network: crate::job::Network::None,
+            handoff: None,
         };
 
         // Its config names an older job: one update, to a config with no job in it.

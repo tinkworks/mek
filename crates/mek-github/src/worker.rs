@@ -1862,6 +1862,167 @@ mod tests {
         }
     }
 
+    /// Machines that end each spec as `ending` says of it, and keep every spec in the order its machine was asked for.
+    struct Scripted {
+        ending: fn(&mek_machines::job::Spec) -> Option<mek_machines::job::Ending>,
+        specs: std::sync::Mutex<Vec<mek_machines::job::Spec>>,
+    }
+
+    impl crate::Machines for Scripted {
+        fn run(
+            &self,
+            _tenant: String,
+            _pool: Option<mek_machines::provider::Pool>,
+            _job: String,
+            _size: mek_machines::Size,
+            spec: mek_machines::job::Spec,
+        ) -> crate::Running {
+            let ending = (self.ending)(&spec);
+            mek_core::clock::lock(&self.specs).push(spec);
+            let report = ending.map(|ending| mek_machines::job::Report {
+                ending,
+                exit: Some(if ending == mek_machines::job::Ending::Passed { 0 } else { 101 }),
+                summary: "nextest ran".to_owned(),
+                phases: mek_machines::job::Phases::default(),
+            });
+            let done = mek_machines::dispatch::Done {
+                id: "job00001".to_owned(),
+                machine: mek_machines::MachineId("m1".to_owned()),
+                report,
+                log: b"test a::b ... ok\n".to_vec(),
+                dropped: 0,
+                cost: mek_machines::Cents(10),
+                timing: mek_machines::dispatch::Timing::default(),
+            };
+            Box::pin(async move { Ok(done) })
+        }
+    }
+
+    fn is_build(spec: &mek_machines::job::Spec) -> bool {
+        spec.argv.iter().any(|a| a == "archive")
+    }
+
+    /// An app whose mek has a bucket, running `program` on `Scripted` machines.
+    fn archiving_app(
+        program: &str,
+        bucket: bool,
+        ending: fn(&mek_machines::job::Spec) -> Option<mek_machines::job::Ending>,
+    ) -> (App, Arc<Scripted>) {
+        let mut app = pipeline_app(program, &lockfile("three"));
+        if bucket {
+            let env = |name: &str| {
+                Some(
+                    match name {
+                        "MEK_CACHE_ENDPOINT" => "https://acct.r2.cloudflarestorage.com",
+                        "MEK_CACHE_BUCKET" => "mek-cache",
+                        _ => "x",
+                    }
+                    .to_owned(),
+                )
+            };
+            app.worker.fetch_cache = Some(Arc::new(mek_machines::store::Bucket::from_env(env).expect("a bucket")));
+        }
+        let machines = Arc::new(Scripted { ending, specs: std::sync::Mutex::default() });
+        app.worker.machines = Some(machines.clone());
+        (app, machines)
+    }
+
+    const TWO_SHARES: &str = "await Promise.all([test({ partition: \"1/2\" }), test({ partition: \"2/2\" })]);";
+
+    /// The shares of a partitioned `test()` take one build (#407): one machine runs `cargo nextest archive` and puts
+    /// the archive, and then each share's machine gets it and runs its tests, with no build and no `cargo fetch`.
+    #[tokio::test]
+    async fn a_partitioned_test_builds_once_and_its_shares_run_from_the_archive() {
+        use mek_machines::job::Ending;
+        let (app, machines) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&machines.specs).clone();
+        assert_eq!(specs.len(), 3, "one build and two shares: {:?}", specs.iter().map(|s| s.argv.join(" ")).collect::<Vec<_>>());
+        assert!(is_build(&specs[0]), "the build comes first: {:?}", specs[0].argv);
+        let put = specs[0].handoff.as_ref().and_then(|h| h.put.as_deref()).expect("the build puts the archive");
+        assert!(put.contains(&format!("/handoff/octo/repo/{}/", sha(9))), "{put}");
+        assert!(specs[0].handoff.as_ref().is_some_and(|h| h.get.is_none() && h.path == "mek-tests.tar.zst"));
+        assert!(specs[0].argv.windows(2).any(|w| w == ["--archive-file", "~/mek-tests.tar.zst"]), "{:?}", specs[0].argv);
+        let mut shares = Vec::new();
+        for run in &specs[1..] {
+            assert!(!is_build(run), "{:?}", run.argv);
+            assert!(run.argv.iter().any(|a| a == "--archive-file") && run.argv.iter().any(|a| a == "--workspace-remap"), "{:?}", run.argv);
+            assert!(run.prepare.iter().all(|p| !p.join(" ").contains("cargo fetch")), "a share builds nothing, so it fetches no crates");
+            let get = run.handoff.as_ref().and_then(|h| h.get.as_deref()).expect("each share gets the archive");
+            assert_eq!(get.split('?').next(), put.split('?').next(), "the object the build put");
+            shares.push(run.argv.last().cloned().unwrap_or_default());
+        }
+        shares.sort();
+        assert_eq!(shares, ["count:1/2", "count:2/2"]);
+        let named = app.named();
+        assert_eq!(named.last().map(String::as_str), Some("mek success"), "{named:?}");
+        let all = app.summary("mek");
+        assert_eq!(all.matches("built once for every share").count(), 1, "the build's time and cost are on one share: {all}");
+    }
+
+    /// A build that fails is one failure: the share that started it shows the build's own result, and the other says it
+    /// didn't run. No share starts a machine.
+    #[tokio::test]
+    async fn a_failed_build_is_one_failure_and_starts_no_share() {
+        use mek_machines::job::Ending;
+        let (app, machines) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Failed));
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&machines.specs).clone();
+        assert_eq!(specs.len(), 1, "only the build started a machine");
+        assert!(is_build(&specs[0]));
+        assert_eq!(app.named().last().map(String::as_str), Some("mek failure"));
+        let all = app.summary("mek");
+        assert_eq!(all.matches("this share's tests did not run").count(), 1, "one share says it didn't run: {all}");
+        assert!(all.contains("test a::b ... ok"), "the other has the build's log: {all}");
+    }
+
+    /// A share that fails its tests fails alone: the build passed and the other share is green.
+    #[tokio::test]
+    async fn a_share_that_fails_its_tests_fails_alone() {
+        use mek_machines::job::Ending;
+        let (app, machines) = archiving_app(TWO_SHARES, true, |spec| {
+            Some(if spec.argv.last().is_some_and(|a| a == "count:2/2") { Ending::Failed } else { Ending::Passed })
+        });
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(mek_core::clock::lock(&machines.specs).len(), 3);
+        let named = app.named();
+        assert_eq!(named.last().map(String::as_str), Some("mek failure"), "{named:?}");
+        assert_eq!(named.iter().filter(|n| n.ends_with(" success") && n.starts_with("mek / test")).count(), 1, "{named:?}");
+    }
+
+    /// A build that got no answer is built again, as any job is tried once more, and the shares go on from the second.
+    #[tokio::test]
+    async fn a_build_without_an_answer_is_built_again() {
+        use mek_machines::job::Ending;
+        let (app, machines) = archiving_app(TWO_SHARES, true, |spec| (!is_build(spec)).then_some(Ending::Passed));
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&machines.specs).clone();
+        assert!(specs.iter().filter(|s| is_build(s)).count() >= 2, "the build was tried again");
+        assert!(specs.iter().all(is_build), "no share starts from an archive that wasn't made: {:?}", specs.len());
+    }
+
+    /// Without a bucket to hand the archive through, or for a call with no `partition`, nothing changes: every machine
+    /// builds and runs as before.
+    #[tokio::test]
+    async fn without_a_bucket_or_a_partition_every_machine_builds_as_before() {
+        use mek_machines::job::Ending;
+        for (program, bucket, count) in [(TWO_SHARES, false, 2), ("await test();", true, 1)] {
+            let (app, machines) = archiving_app(program, bucket, |_| Some(Ending::Passed));
+            app.deliver("opened");
+            app.work().await;
+            let specs = mek_core::clock::lock(&machines.specs).clone();
+            assert_eq!(specs.len(), count, "{program}");
+            for spec in &specs {
+                assert!(spec.handoff.is_none() && !is_build(spec) && !spec.argv.iter().any(|a| a == "--archive-file"), "{:?}", spec.argv);
+                assert!(spec.argv.starts_with(&["cargo".to_owned(), "nextest".to_owned(), "run".to_owned()]));
+            }
+        }
+    }
+
     /// A [`crate::trust::Trust`] with one answer for every repository.
     struct Trusting(bool);
 

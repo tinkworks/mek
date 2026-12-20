@@ -145,6 +145,53 @@ now almost all before the command: the push reaching mek, the machine's start an
 Its layout on the machine: the source in `/work/src`, `HOME` and `CARGO_HOME` in `/work/home`, and what
 only `mek job` reads (the fetch phase's signed URLs, a packed cache) in `/var/tmp/mek-job`, root's alone.
 
+## A partitioned test builds once
+
+`test({ partition: "m/n" })` used to start n machines that each built the same thing and ran every n-th test
+([#407](https://github.com/tinkworks/mek/issues/407)). On simee's pull request 4609 (2026-12-20, from the issue) its
+three `test` jobs took 266, 255 and 258 s, two of them partitions 1/2 and 2/2 that each built the same. Now, on a mek
+with a store ([the fetch phase's](#the-fetch-phase): `MEK_CACHE_*`), the shares of one `test()` take one build:
+
+1. **The build** is a job of its own, started by the first share's call, on a warm slot like any build: `cargo nextest
+   archive --locked --offline <the call's build options> --archive-file ~/mek-tests.tar.zst`, with the fetch phase's
+   `rustup show` and `cargo fetch`. When it passes, `mek job` puts the file to the store (`Spec::handoff`,
+   `apps/mek/src/cmd/job/handoff.rs`) with one `PUT` (at most 4 GiB, R2's single upload is 5) and the report says how
+   long that took (`publish_ms`, "publish" in the time line).
+2. **The shares** are other calls of the same pipeline, so a pipeline that calls `test({ partition })` as before needs no
+   change. Each waits for the build, then starts a machine with no slot (a spare or a clean one) that gets the archive
+   before its command, runs `rustup show` only and then `cargo nextest run --no-fail-fast --archive-file
+   ~/mek-tests.tar.zst --workspace-remap . --partition count:m/n`, with the call's `threads`, `ignored`, `filter` and
+   `env`: nothing is compiled and no crate is fetched. It still has the source (the tests read files) but not `target/`.
+3. **Which shares take one build:** those with the same build options (`packages`, `features`, `noDefaultFeatures`,
+   `profile`, `env`, `incremental`, `workspace`), the same n and the same commit. Shares that differ in `filter`,
+   `threads` or `ignored` share it too.
+4. **A build that fails is one failure.** The share that started it shows the build's own result and log tail; the
+   others say they did not run because of it, and start no machine. A build with no answer (its machine failed, not the
+   code, or its file could not be put) is built again by the next share that asks, which is how a share's second attempt
+   gets one; a share whose own machine fails is tried again on the same archive.
+5. **The build's time and cost** are on the share that started it: its check says "built once for every share" with the
+   build's time line and its cents, and its cost is the sum of both, so the run's cost is all in some check.
+6. **Without a store**, with `on: "mac"`, or with no `partition`, nothing changes: every machine builds and runs as before.
+
+**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list.
+`commands::tests::the_shares_of_an_archive_run_every_test_once` builds a 13-test workspace into an archive with the
+commands a machine runs and runs the three shares in a checkout with no `target/`: the union of what they ran is the
+`nextest list` of the archive, each once, and the output has no "Compiling".
+
+**Who may read it:** the object is `handoff/<owner>/<repo>/<merge commit>/<key>` and is signed for that one object, so
+only the jobs of that run's build and shares can name it. It is not main's cache and no pull request writes what another
+run reads ([design.md](design.md#who-may-write-the-cache)). Nothing deletes it: a lifecycle rule on `handoff/` that expires
+objects after a day does, as for `fetch/*/*/pr-*` (the owner's setting in the bucket).
+
+**What it costs:** machines are performance-8x, 37 cents an hour, at least a cent a job. For n shares the build is
+paid once instead of n times, and one more machine runs (the build's) with a transfer between machines: it saves
+`(n - 1)` builds and adds one machine's start and source and the archive's `PUT` and `GET`. Which is more is a
+measurement after a deploy: a build's `command` plus `publish` against `start` + `source` + `fetch phase` of the share's
+check, on the same pull request (the `Time:` line of each check).
+
+**Not yet:** the split is by count, so a slow test lands where it falls, and the archive is one file, not binaries stored
+by hash. Both are what is left of #407.
+
 ## The fetch phase
 
 A job that needs downloads gets them before its command, with the network on, and then runs offline

@@ -1298,6 +1298,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         overlay: Vec::new(),
         git: false,
         network: mek_machines::job::Network::None,
+        handoff: None,
     }
 }
 
@@ -1425,6 +1426,72 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
     assert!(log.contains("cache restored from level 0") && log.contains("bin/tool is already there"), "{log}");
     assert!(!log.contains("cache saved"), "a restored cache isn't saved again: {log}");
     server.shutdown().await;
+}
+
+/// A handoff (#407): the job that builds a file puts it after its command passed, and a job that needs it has it in
+/// its home before its command. A command that fails, or passes without writing the file, puts nothing and the report
+/// says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_hands_a_file_to_another_job_of_the_run() {
+    use mek_machines::job::{Ending, Handoff};
+    let scratch = mek_testkit::Scratch::new("mek-job-handoff");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let end = |get: bool, put: bool| Handoff {
+        path: "archive/tests.tar.zst".to_owned(),
+        get: get.then(|| server.url("http", "/bucket/handoff")),
+        put: put.then(|| server.url("http", "/bucket/handoff")),
+    };
+    let job = |id: &str, script: &str, handoff: Handoff| mek_machines::job::Spec {
+        handoff: Some(handoff),
+        ..job_spec(&server, id, &["sh", "-c", script], 60)
+    };
+    // One that fails puts nothing.
+    let posted = board.post(job("aaaaaaa6", "mkdir -p ~/archive && echo partial > ~/archive/tests.tar.zst; exit 3", end(false, true)));
+    let out = run_job(&server, &scratch, "aaaaaaa6", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Failed, "{report:?}");
+    assert!(mek_core::clock::lock(&objects).is_empty(), "a failed build puts nothing");
+    // One that passes with no file is broken, not green: the others would wait for nothing.
+    let posted = board.post(job("aaaaaaa7", "true", end(false, true)));
+    run_job(&server, &scratch, "aaaaaaa7", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.contains("wrote no archive/tests.tar.zst"), "{report:?}");
+    // One that passes puts the file.
+    let posted = board.post(job("aaaaaaa8", "mkdir -p ~/archive && echo the-archive > ~/archive/tests.tar.zst", end(false, true)));
+    let out = run_job(&server, &scratch, "aaaaaaa8", &posted.token.clone()).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Passed, "{report:?}");
+    assert!(report.phases.publish_ms > 0 || mek_core::clock::lock(&objects).contains_key("handoff"), "{report:?}");
+    assert_eq!(mek_core::clock::lock(&objects).get("handoff").map(|b| b.to_vec()), Some(b"the-archive\n".to_vec()));
+    // Another job gets it before its command, with no `put`.
+    let posted = board.post(job("aaaaaaa9", "cat ~/archive/tests.tar.zst", end(true, false)));
+    let out = run_job(&server, &scratch, "aaaaaaa9", &posted.token.clone()).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    let (log, _) = board.log("aaaaaaa9").expect("log");
+    let log = String::from_utf8_lossy(&log).into_owned();
+    assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
+    assert!(log.contains("the-archive\n"), "{log}");
+    assert!(!log.contains("https://") && !log.contains("X-Amz"), "the signed URL is in no log: {log}");
+    // One whose file isn't there is broken before its command runs.
+    objects_clear(&objects);
+    let posted = board.post(job("aaaaaab1", "echo the command ran", end(true, false)));
+    run_job(&server, &scratch, "aaaaaab1", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.contains("fetching archive/tests.tar.zst"), "{report:?}");
+    let (log, _) = board.log("aaaaaab1").unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&log).contains("the command ran"));
+    server.shutdown().await;
+}
+
+fn objects_clear(objects: &Objects) {
+    mek_core::clock::lock(objects).clear();
 }
 
 /// A download whose SHA-256 isn't the pinned one breaks the job before any of its commands run.

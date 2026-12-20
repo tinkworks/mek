@@ -95,6 +95,54 @@ pub(crate) fn kept(prepare: &[Vec<String>]) -> Option<(Vec<&'static str>, Vec<Ve
     prepare.contains(&xwin).then(|| (vec![XWIN_CACHE], vec![xwin]))
 }
 
+/// Where a partitioned test's archive is in the job's home: the build writes it, each runner reads it
+/// (`mek_machines::job::Handoff`).
+pub(crate) const ARCHIVE: &str = "mek-tests.tar.zst";
+
+/// The options that change what a partitioned test builds, so the shares of one `test()` that differ only in what
+/// they run (`partition`'s m, `filter`, `threads`, `ignored`) take one build between them.
+const ARCHIVE_OPTIONS: &[&str] = &["env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "workspace"];
+
+/// A partitioned `test()` as one build and its runners (#407): `cargo nextest archive` once, then each share runs from
+/// the archive with no build.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Archived {
+    /// Builds the archive, in [`ARCHIVE`].
+    pub build: Command,
+    /// Runs this call's share of the archived tests.
+    pub run: Command,
+    /// What the shares that may take one build have in common, as JSON: their build options and `n`.
+    pub group: String,
+}
+
+/// `test`'s call as a build and a run, when it names a `partition`; `None` for every other call, which runs as one
+/// command ([`command`]). The same refusals as [`command`].
+pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> Result<Option<Archived>, String> {
+    let empty = Map::new();
+    let fields = options.unwrap_or(&empty);
+    let o = Options { function, fields };
+    let Some((_, n)) = o.share()?.filter(|_| function == "test") else { return Ok(None) };
+    let whole = command(function, options)?;
+    let mut build_env = BTreeMap::from([("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]);
+    o.env(&mut build_env)?;
+    o.incremental(&mut build_env)?;
+    let home = format!("~/{ARCHIVE}");
+    let mut argv = words(&["cargo", "nextest", "archive", "--locked", "--offline"]);
+    argv.extend(o.cargo_options(fields, "--cargo-profile")?);
+    argv.extend(["--archive-file".to_owned(), home.clone()]);
+    let build = Command { prepare: whole.prepare, argv, env: build_env, limit_secs: LIMIT_SECS };
+    // The runners keep the call's environment but build nothing: nextest runs the archive's binaries, which
+    // `--workspace-remap` points at the checkout for the files the tests read.
+    let mut argv = words(&["cargo", "nextest", "run", "--no-fail-fast", "--archive-file"]);
+    argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned()]);
+    argv.extend(o.selection(fields)?);
+    argv.extend(o.partition()?);
+    let run = Command { prepare: vec![rustup_show()], argv, env: whole.env, limit_secs: LIMIT_SECS };
+    let shared: Map<String, Value> =
+        fields.iter().filter(|(k, _)| ARCHIVE_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    Ok(Some(Archived { build, run, group: serde_json::json!({"build": shared, "n": n}).to_string() }))
+}
+
 /// The tools `shellLint` runs, in order; `tools` picks some of them.
 pub(crate) const SHELL_TOOLS: &[&str] = &["shellcheck", "shfmt", "actionlint", "zizmor", "yamllint"];
 
@@ -518,6 +566,14 @@ impl Options<'_> {
     /// A nextest run's arguments from `fields`: the build options, `threads`, `ignored` and `filter`.
     fn nextest(&self, fields: &Map<String, Value>) -> Result<Vec<String>, String> {
         let mut argv = self.cargo_options(fields, "--cargo-profile")?;
+        argv.extend(self.selection(fields)?);
+        Ok(argv)
+    }
+
+    /// What a nextest run does with a build it has: `threads`, `ignored` and `filter`, which an archive's runners
+    /// take too.
+    fn selection(&self, fields: &Map<String, Value>) -> Result<Vec<String>, String> {
+        let mut argv = Vec::new();
         match fields.get("threads") {
             None => {}
             Some(t) => match t.as_u64().filter(|t| (1..=64).contains(t)) {
@@ -837,14 +893,19 @@ impl Options<'_> {
     /// `partition: "m/n"`: the m-th of n shares of the tests, every n-th test from the m-th (nextest's `count:`), so
     /// n machines run one build's tests at once, each building the same and running a share.
     fn partition(&self) -> Result<Vec<String>, String> {
-        let Some(given) = self.fields.get("partition") else { return Ok(Vec::new()) };
+        Ok(self.share()?.map_or_default(|(m, n)| vec!["--partition".to_owned(), format!("count:{m}/{n}")]))
+    }
+
+    /// `partition`'s `(m, n)`, or `None` without the option.
+    fn share(&self) -> Result<Option<(u8, u8)>, String> {
+        let Some(given) = self.fields.get("partition") else { return Ok(None) };
         let refuse = || self.refuse("`partition` is \"m/n\": the m-th of n shares, 1 ≤ m ≤ n ≤ 64");
         let (m, n) = given.as_str().and_then(|p| p.split_once('/')).ok_or_else(refuse)?;
         let (m, n): (u8, u8) = (m.parse().map_err(|_| refuse())?, n.parse().map_err(|_| refuse())?);
         if m == 0 || m > n || n > 64 {
             return Err(refuse());
         }
-        Ok(vec!["--partition".to_owned(), format!("count:{m}/{n}")])
+        Ok(Some((m, n)))
     }
 
     fn floor(&self) -> Result<u32, String> {
@@ -866,6 +927,158 @@ mod tests {
 
     fn argv(function: &str, options: Value) -> String {
         run(function, options).expect("a command").argv.join(" ")
+    }
+
+    fn archived_of(options: Value) -> Result<Option<Archived>, String> {
+        archived("test", options.as_object())
+    }
+
+    /// A partitioned test is one build and a run from its archive (#407): the build is `cargo nextest archive` with the
+    /// call's build options and none of its run options, the run has the run options and the share and no build options.
+    #[test]
+    fn a_partitioned_test_is_an_archive_and_a_run_from_it() {
+        let both = archived_of(json!({
+            "partition": "2/3", "packages": ["a"], "features": ["x"], "profile": "ci", "threads": 4, "ignored": "include", "filter": "test(t)",
+            "env": {"RUST_LOG": "debug"}
+        }))
+        .expect("allowed")
+        .expect("partitioned");
+        let (build, run) = (both.build.argv.join(" "), both.run.argv.join(" "));
+        assert_eq!(
+            build,
+            "cargo nextest archive --locked --offline -p a --features x --cargo-profile ci --archive-file ~/mek-tests.tar.zst"
+        );
+        assert_eq!(
+            run,
+            "cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst --workspace-remap . --test-threads 4 --run-ignored all -E test(t) \
+             --partition count:2/3"
+        );
+        assert!(both.build.prepare.iter().any(|p| p.join(" ").contains("cargo fetch")), "the build fetches the crates");
+        assert!(both.run.prepare.iter().all(|p| !p.join(" ").contains("cargo fetch")), "a share builds nothing: no crates");
+        assert_eq!(both.run.env.get("RUST_LOG").map(String::as_str), Some("debug"));
+        assert_eq!(both.build.env.get("RUST_LOG").map(String::as_str), Some("debug"));
+    }
+
+    /// The command of `cmd` as a process in `dir`, with `~/` as `home`, as `mek job` runs it: not the outer cargo's
+    /// environment, and the nextest profile of nobody's.
+    #[cfg(unix)]
+    fn real(cmd: &[String], dir: &std::path::Path, home: &std::path::Path) -> std::process::Output {
+        let argv: Vec<String> = cmd.iter().map(|a| a.replace("~/", &format!("{}/", home.display()))).collect();
+        #[expect(clippy::disallowed_methods, reason = "runs the cargo nextest that a machine runs, on a fixture")]
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]).current_dir(dir).env("CARGO_TERM_COLOR", "never");
+        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_MAKEFLAGS", "MAKEFLAGS"] {
+            command.env_remove(name);
+        }
+        // Not the outer nextest's profile, run id or archive: the fixture's own run is another.
+        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
+            command.env_remove(name);
+        }
+        command.output().expect("cargo nextest starts")
+    }
+
+    /// No test is lost or run twice (#407): a workspace built once into an archive, then run as each share, runs
+    /// exactly the tests `nextest list` names, each once. The commands are the ones a machine runs, apart from `cargo
+    /// fetch` (the fixture has no dependency), and the shares run in a checkout with no `target/`, as a share's machine does.
+    #[cfg(unix)]
+    #[test]
+    fn the_shares_of_an_archive_run_every_test_once() {
+        let scratch = mek_testkit::Scratch::new("archive-shares");
+        let (built, share) = (scratch.join("built"), scratch.join("share"));
+        let home = scratch.join("home");
+        for dir in [&built, &share, &home] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        for (name, tests) in [("a", 5), ("b", 7), ("c", 1)] {
+            let src = built.join(name).join("src");
+            std::fs::create_dir_all(&src).expect("src");
+            std::fs::write(
+                built.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            )
+            .expect("manifest");
+            let body: String = (1..=tests).map(|i| format!("#[test]\nfn t{i}() {{}}\n")).collect();
+            std::fs::write(src.join("lib.rs"), body).expect("lib");
+        }
+        std::fs::write(built.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\"]\n").expect("workspace");
+        let lock = real(&words(&["cargo", "generate-lockfile", "--offline"]), &built, &home);
+        assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
+        // The checkout a share runs in: the sources, no `target/`.
+        std::fs::copy(built.join("Cargo.toml"), share.join("Cargo.toml")).expect("copy");
+        std::fs::copy(built.join("Cargo.lock"), share.join("Cargo.lock")).expect("copy");
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(share.join(name).join("src")).expect("src");
+            for file in ["Cargo.toml", "src/lib.rs"] {
+                std::fs::copy(built.join(name).join(file), share.join(name).join(file)).expect("copy");
+            }
+        }
+        let shares: Vec<Archived> =
+            (1..=3).map(|m| archived_of(json!({"partition": format!("{m}/3")})).expect("allowed").expect("partitioned")).collect();
+        let build = real(&shares[0].build.argv, &built, &home);
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        assert!(home.join(ARCHIVE).is_file(), "the archive is where the shares read it");
+        let ran = |share_dir: &std::path::Path, archive: &Archived| -> Vec<String> {
+            let out = real(&archive.run.argv, share_dir, &home);
+            let text = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{text}");
+            assert!(!text.contains("Compiling"), "a share builds nothing: {text}");
+            text.lines()
+                .filter_map(|l| l.trim_start().strip_prefix("PASS ["))
+                .filter_map(|l| l.split_once("] "))
+                .map(|(_, t)| t.trim().split_once(") ").map_or(t.trim(), |(_, name)| name).to_owned())
+                .collect()
+        };
+        let mut union: Vec<String> = shares.iter().flat_map(|share_run| ran(&share, share_run)).collect();
+        union.sort();
+        let listed = real(
+            &words(&[
+                "cargo",
+                "nextest",
+                "list",
+                "--archive-file",
+                &format!("{}/{ARCHIVE}", home.display()),
+                "--workspace-remap",
+                ".",
+                "--message-format",
+                "oneline",
+            ]),
+            &share,
+            &home,
+        );
+        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+        let mut all: Vec<String> =
+            String::from_utf8_lossy(&listed.stdout).lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+        all.sort();
+        assert_eq!(all.len(), 13, "the fixture's tests: {all:?}");
+        assert_eq!(union, all, "every test of the list ran in exactly one share");
+        let mut names = union.clone();
+        names.dedup();
+        assert_eq!(names.len(), union.len(), "none ran twice");
+    }
+
+    #[test]
+    fn shares_that_differ_only_in_what_they_run_take_one_build() {
+        let group = |options: Value| archived_of(options).expect("allowed").expect("partitioned").group;
+        let one = group(json!({"partition": "1/2", "packages": ["a"]}));
+        assert_eq!(one, group(json!({"partition": "2/2", "packages": ["a"]})));
+        assert_eq!(one, group(json!({"partition": "2/2", "packages": ["a"], "filter": "test(x)", "threads": 2, "ignored": "only"})));
+        assert_ne!(one, group(json!({"partition": "1/3", "packages": ["a"]})), "another n is another split");
+        assert_ne!(one, group(json!({"partition": "1/2", "packages": ["b"]})));
+        assert_ne!(one, group(json!({"partition": "1/2", "packages": ["a"], "features": "all"})));
+        assert_ne!(one, group(json!({"partition": "1/2", "packages": ["a"], "env": {"X": "1"}})));
+        assert_ne!(one, group(json!({"partition": "1/2", "packages": ["a"], "workspace": "w"})));
+    }
+
+    #[test]
+    fn only_a_partitioned_test_is_archived_and_its_refusals_are_the_commands() {
+        assert_eq!(archived_of(json!({})), Ok(None));
+        assert_eq!(archived_of(json!({"filter": "x"})), Ok(None));
+        assert_eq!(archived("lint", json!({"partition": "1/2"}).as_object()), Ok(None));
+        for bad in ["0/2", "3/2", "1/65", "x", "1"] {
+            assert!(archived_of(json!({"partition": bad})).is_err(), "{bad}");
+        }
+        assert!(archived_of(json!({"partition": "1/2", "threads": 0})).is_err());
+        assert!(archived_of(json!({"partition": "1/2", "filter": "a\nb"})).is_err());
     }
 
     #[test]

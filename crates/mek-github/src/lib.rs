@@ -18,6 +18,7 @@
 
 mod actions;
 mod api;
+mod archive;
 mod bisect;
 pub mod boxes;
 mod commands;

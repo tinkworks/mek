@@ -9,6 +9,7 @@
 //! work, with GitHub's token, is done by the worker that runs the program.
 
 use crate::api::{Error, File, InstallationApi, Sha, TreeEntry};
+use crate::archive;
 use crate::commands;
 use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
@@ -755,12 +756,12 @@ fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, 
 /// Where a machine job's time went, from its dispatch to its answer, as one line of its check: mek's calls,
 /// then the machine's phases. What the machine reports leaves its boot and the report's way back, which is
 /// the rest of `report_ms`.
-fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<&machine::Phases>) -> String {
+pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<&machine::Phases>) -> String {
     let secs = |ms: u64| format!("{}.{:02} s", ms / 1000, ms % 1000 / 10);
     let steps = if timing.start_steps.is_empty() { String::new() } else { format!(" ({})", timing.start_steps) };
     let mut parts = vec![format!("start {}{steps}", secs(timing.start_ms))];
     if let Some(p) = phases {
-        let on_machine = p.spec_ms.saturating_add(p.fetch_ms).saturating_add(p.run_ms);
+        let on_machine = p.spec_ms.saturating_add(p.fetch_ms).saturating_add(p.run_ms).saturating_add(p.publish_ms);
         parts.push(format!("boot and report {}", secs(timing.report_ms.saturating_sub(on_machine))));
         parts.push(format!("spec {}", secs(p.spec_ms)));
         parts.push(format!("source {}", secs(p.source_ms)));
@@ -768,6 +769,9 @@ fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<&machine::P
         let rest = p.fetch_ms.saturating_sub(p.source_ms).saturating_sub(p.ready_ms);
         parts.push(format!("fetch phase {}", secs(rest)));
         parts.push(format!("command {}", secs(p.run_ms)));
+        if p.publish_ms > 0 {
+            parts.push(format!("publish {}", secs(p.publish_ms)));
+        }
     } else {
         parts.push(format!("waiting {}", secs(timing.report_ms)));
     }
@@ -913,6 +917,8 @@ struct Ran {
     failure: Option<Error>,
     /// Machine jobs on their way, by job: started when the call is made, so a program's calls run at once.
     machines: BTreeMap<JobId, tokio::task::JoinHandle<Result<Done, String>>>,
+    /// The builds a partitioned `test()`'s shares wait for, by [`archive::key`] (#407).
+    builds: archive::Builds,
     /// The specs computed at the call (`bazel()`'s, with its fetch phase), by job: a second attempt runs the same.
     prepared: BTreeMap<JobId, Spec>,
     /// Jobs answered from an earlier result.
@@ -1061,7 +1067,7 @@ impl Context<'_> {
 
     /// Starts `job` on a machine, unless this mek has none: then waiting on it answers so. `prepared` is
     /// its spec when the call already made it (`bazel()`'s, which reads files).
-    fn dispatch(&self, job: &Job, prepared: Option<Spec>) -> tokio::task::JoinHandle<Result<Done, String>> {
+    fn dispatch(&self, job: &Job, prepared: Option<Spec>, builds: &mut archive::Builds) -> tokio::task::JoinHandle<Result<Done, String>> {
         let place = place(&job.arguments).unwrap_or_default();
         let machines = match place {
             None => self.machines.clone(),
@@ -1082,11 +1088,33 @@ impl Context<'_> {
         // A runner is the tenant's own: it costs mek nothing.
         let size = if place.is_some() { Size::OWN } else { Size::PERFORMANCE_8X };
         let tenant = self.repository.split('/').next().unwrap_or_default().to_owned();
+        // A partitioned `test()` builds once for its shares, where mek has a store to hand the archive through (#407).
+        if place.is_none()
+            && let Some(plan) = self.archive_plan(job)
+        {
+            return archive::dispatch(builds, &machines, tenant, job.id.to_string(), size, plan);
+        }
         let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
         // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
         // commit with a `.git`, `Spec::git`), takes a spare or a clean machine and leaves the slots free.
         let pool = pool_for(&self.repository, &job.function, &job.arguments);
         tokio::spawn(machines.run(tenant, pool, job.id.to_string(), size, spec))
+    }
+
+    /// A partitioned `test()` call as a build its shares take between them and its own run from the archive; `None`
+    /// for any other call, and for one on a mek without a bucket, which builds on every share's machine as before.
+    fn archive_plan(&self, job: &Job) -> Option<archive::Plan> {
+        let bucket = self.fetch_cache.as_deref()?;
+        let archived = commands::archived(&job.function, options_of(&job.arguments)).ok().flatten()?;
+        let workspace = workspace(&job.arguments).unwrap_or_default();
+        let key = archive::key(&archived.group, self.merge.as_str(), &workspace);
+        // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
+        let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
+        let (put, get) = fetch::handoff(bucket, &self.repository, self.merge.as_str(), &key, commands::ARCHIVE, self.clock.unix(), life);
+        let pool = pool_for(&self.repository, &job.function, &job.arguments);
+        let build = Spec { handoff: Some(put), ..self.spec(&job.function, &job.arguments, archived.build) };
+        let run = Spec { handoff: Some(get), ..self.spec(&job.function, &job.arguments, archived.run) };
+        Some(archive::Plan { key, build, pool, run })
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
@@ -1133,6 +1161,7 @@ impl Context<'_> {
             overlay: Vec::new(),
             git: commands::needs_git(function),
             network: mek_machines::job::Network::None,
+            handoff: None,
         }
     }
 
@@ -1299,7 +1328,7 @@ impl Context<'_> {
                     if let Some(spec) = &prepared {
                         ran.prepared.insert(id, spec.clone());
                     }
-                    let running = self.dispatch(&job, prepared);
+                    let running = self.dispatch(&job, prepared, &mut ran.builds);
                     ran.machines.insert(id, running);
                 }
                 if let Some(name) = report {
@@ -1376,7 +1405,8 @@ impl Context<'_> {
                 if again.machine {
                     // The same spec as the first: `bazel()`'s fetch phase isn't rebuilt from the command alone.
                     let prepared = ran.prepared.get(&job.id).cloned();
-                    ran.machines.insert(again.id, self.dispatch(&again, prepared));
+                    let running = self.dispatch(&again, prepared, &mut ran.builds);
+                    ran.machines.insert(again.id, running);
                 }
                 ran.jobs.insert(again.id, again);
                 Box::pin(self.wait(id, ran)).await
@@ -2291,6 +2321,17 @@ mod tests {
         );
         let bare = mek_machines::dispatch::Timing { start_steps: String::new(), ..timing };
         assert_eq!(time_line(&bare, None), "Time: 7.54 s in all: start 1.23 s, waiting 6.00 s, settle 0.31 s.");
+    }
+
+    /// A build that puts its archive (#407) says how long that took, and the time line still adds up.
+    #[test]
+    fn a_build_that_puts_a_file_says_how_long_it_took() {
+        let timing = mek_machines::dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 10_000, settle_ms: 500 };
+        let phases = machine::Phases { fetch_ms: 2_000, run_ms: 6_000, publish_ms: 1_500, ..machine::Phases::default() };
+        let line = time_line(&timing, Some(&phases));
+        assert!(line.contains("command 6.00 s, publish 1.50 s, settle 0.50 s"), "{line}");
+        assert!(line.contains("boot and report 0.50 s"), "10 s less 2 + 6 + 1.5 on the machine: {line}");
+        assert!(!time_line(&timing, Some(&machine::Phases { run_ms: 1, ..machine::Phases::default() })).contains("publish"));
     }
 
     #[test]
