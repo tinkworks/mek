@@ -1,20 +1,20 @@
-# brrrlift: should tinkworks own a Cranelift backend?
+# A Cranelift backend for pinned toolchains: the measurements behind brrrlift
 
-[tinkworks/brrrlift](https://github.com/tinkworks/brrrlift) is where the answer to
-[#359](https://github.com/tinkworks/mek/issues/359) would live; it is empty, and nothing here was pushed to it.
-This is research with a measured prototype: nothing is built for production. The owner's decision is
-[#389](https://github.com/tinkworks/mek/issues/389) (see "Decision").
+**Decided 2026-12-20** ([#389](https://github.com/tinkworks/mek/issues/389)): tinkworks owns a build of upstream's
+backend, pinned per toolchain, and no codegen of its own. It is [tinkworks/brrrlift](https://github.com/tinkworks/brrrlift),
+whose README says how to install and use it. Required checks stay on LLVM.
 
-## The answer
+This is the research for [#359](https://github.com/tinkworks/mek/issues/359) that the decision was made on, run on
+2026-12-19 with a prototype, before the tool existed.
 
-**Don't own a backend yet. If the owner wants the speed anyway, own a build of upstream, pinned per toolchain, and nothing more.**
+## The findings
 
 - Upstream `rustc_codegen_cranelift` (cg_clif) works on simee today: every crate builds, 3765 of 3769 tests in
   three crates pass. It cut a clean workspace build by 27% (196 s to 144 s) and a first test build by 27%
   (344 s to 252 s). It cut **nothing** from an incremental rebuild: a leaf change, a `sim-core` change and a test
   relink are within noise of LLVM's.
-- Of the gaps the issue lists, only one is real for simee: it ships as a nightly component and not in stable. The
-  aarch64-apple-darwin gap isn't one (the nightly manifest has it). Unwinding is a gap: 4 tests that catch a panic fail.
+- Of the gaps the issue lists, two are real for simee: the backend ships as a nightly component and not in stable, and
+  4 tests that catch a panic fail (unwinding). The aarch64-apple-darwin gap isn't one (the nightly manifest has it).
 - Building upstream against a pinned stable rustc works (138 s, no patch), but only from the source tag of that
   exact release; the neighboring release's source fails with 93 to 147 error lines. A pin that moves is a new build
   and a new matrix cell, every release.
@@ -79,7 +79,7 @@ target dir:
 | `nextest run --no-run` after a `sim-core` change | 343.1 | (not run) |
 | Test relink after another `sim-core` change | 85.7 | (not run) |
 
-LLVM on 1.99.1 and on the nightly are within 3% on the clean build (189.5 against 195.9), so the nightly's
+LLVM on 1.99.1 (one run) and on the nightly (median of 3) differ by 3.3% on the clean build (189.5 against 195.9), so the nightly's
 numbers stand in for the pinned toolchain's.
 
 ### Does the code run? Three crates' tests
@@ -125,7 +125,7 @@ it is nightly-only, and tinkworks's own build (below) answers that without ownin
 | Meaning | Measured or known | Cost | Verdict |
 | --- | --- | --- | --- |
 | **A. A fork that carries our patches** | There is nothing to patch: simee builds with no failing crate, and its one gap, unwinding, is a hard upstream problem ([upstream issue 1567](https://github.com/rust-lang/rustc_codegen_cranelift/issues/1567)) | A fork rebases on every release, like B, and also owns every conflict | No: no patch exists to carry |
-| **B. Our own build of upstream, pinned per toolchain** | **Works**: 138 s release build against 1.99.1's `rustc-dev`, from the 1.99.1 source tag, no patch, `RUSTC_BOOTSTRAP=1`. Output ran simee on stable (137 s clean build) | one build per pin per target, a CI matrix cell, a release artifact | **The only one worth doing, if any** |
+| **B. Our own build of upstream, pinned per toolchain** | **Works**: 138 s release build against 1.99.1's `rustc-dev`, from the 1.99.1 source tag, no patch, `RUSTC_BOOTSTRAP=1`. Output ran simee on stable (137 s clean build) | one build per pin per target, a CI matrix cell, a release artifact | **Chosen**: brrrlift |
 | **C. Contributions only, plus a release pipeline** | A pipeline is what B is; contributions come with it | maintainer time on someone else's roadmap | B includes this |
 | **D. Our own backend on `cranelift-codegen`** | Not measured, not built | A codegen's work: the MIR lowering, ABI, intrinsics, linking and object emission cg_clif has years of | No |
 
@@ -166,21 +166,20 @@ pin points at a release whose tag has a build break, which didn't happen in eith
 Measured: one build is about 2.3 minutes on 4 vCPU (138, 140 s), and fails in about 2 minutes on a mismatch. Per pin
 and target, the artifact is 15.9 MB (`librustc_codegen_cranelift.so`, release build).
 
-Not measured, so a plan and not a number: the pins in use are simee's 1.99.1 and mek's 1.100.1 and another may
-follow, so the matrix is pins x targets (x86_64 and aarch64 Linux, aarch64 macOS if anyone builds on one); `rustc-dev`
-is in the stable manifest for 34 targets, including all of those. The CI matrix and who keeps it green are the
-owner's staffing decision, not something to estimate; the comparable maintenance is the cell a pin move adds,
-about 2.5 minutes of CI per target. The nagz design (`docs/nagz.md`, [#369](https://github.com/tinkworks/mek/pull/369))
+brrrlift's `toolchains.txt` lists the pins it builds (1.99.1 and 1.100.1 on 2026-12-20), each for x86_64 and aarch64
+Linux and for Apple silicon macOS. A pin that moves adds a line there, and one build per target.
+The nagz design (`docs/nagz.md`, [#369](https://github.com/tinkworks/mek/pull/369))
 makes the same point for a `rustc_private` lint tool: a build per pinned rustc, a matrix, a release per toolchain.
-If both ship, they share that pipeline. If only one does, it shouldn't be nagz: its tiers 1 to 3 need no pinned
-build.
+nagz's tiers 1 to 3 need no pinned build.
 
 How far behind upstream may we fall: not at all behind a toolchain, since a pin's source is that release's tag.
 Behind cg_clif's `master` as far as the owner likes, since nothing needs it that the tag doesn't have.
 
 ## Where it plugs in
 
-Nothing below was run beyond what the measurements above cover; each is a mapping, with its first check named.
+Written before brrrlift existed, and not run beyond the measurements above; each is a mapping, with its first check named.
+brrrlift sets itself as `RUSTC_WRAPPER` and leaves `RUSTFLAGS` alone, so where a row says `RUSTFLAGS`, read
+`brrrlift env`. It builds in `target/brrrlift` unless `CARGO_TARGET_DIR` is set, so the two backends don't rebuild each other.
 
 | Place | How it plugs in | First thing to check |
 | --- | --- | --- |
@@ -206,16 +205,12 @@ On this VM:
 
 A dollar figure is not given: no CI run was priced.
 
-## Decision
+## The options, as they were put to the owner
 
-Filed as a `needs-decision` issue on tinkworks/mek, linked above. The options, with the numbers:
-
-1. **Don't own it; revisit** (recommended). Upstream already works on simee. The measured win is 27% of cold builds
-   and 0% of incremental ones, with a correctness cost (unwinding) and a different compiler or a build to keep.
-   Re-measure when upstream ships in stable, or when the cold-build cost shows up in the $25.
-2. **Own a build of upstream, per pin** (B above), in tinkworks/brrrlift: a release pipeline and no code of
-   our own, about 2.3 minutes of CI per toolchain and target. Do this if cold builds on mek's machines are the
-   bottleneck. Scaffold it from tinkworks/rust-build after the owner says so.
+1. **Don't own it; revisit.** Recommended here, and declined: the measured win is 27% of cold builds and 0% of
+   incremental ones, with a correctness cost (unwinding) and a build to keep.
+2. **Own a build of upstream, per pin** (B above). Chosen: a release pipeline and no code of our own in the backend,
+   about 2.3 minutes of CI per toolchain and target.
 3. **A fork or our own backend** (A, D). Not recommended: the first has nothing to carry, the second is a codegen.
 
 ## Sources
