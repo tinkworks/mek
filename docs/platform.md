@@ -166,6 +166,47 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
      no agent. A level is also read as the lower of the two, so nothing depends on the write alone. The
      owner's agent stops at maintainer, since there is one owner.
 
+  **The first owner, as built (mek#481).** The `installation` delivery with the action `created`, once its
+  signature is checked, calls `found` with the account the App was installed on and the delivery's `sender`
+  (`crates/mek-github/src/founding.rs`). A tenant is its account's login and a person is a login, both
+  lowercased: the trust store keys on the login, not on GitHub's numeric id, so a login that is renamed or
+  given up and then taken by someone else takes the owner's level with it (mek#509). The ids are only used to
+  check the delivery against itself. Deliveries repeat and come late: a tenant that has any level keeps its
+  owner, also when the App is removed and installed again by someone else, and the repeat answers the same
+  as any ignored delivery. Nobody is recorded, and the log says why without a name, when the action is not
+  `created`, the sender is not a `User` (a bot or an App), the account is neither a user nor an
+  organization, a personal account's id is not the sender's, `app_id` is another App's, a field is missing,
+  or a login is not one GitHub makes (1 to 39 letters, digits and hyphens: logins of older
+  accounts with `--` or a last `-` are recorded; managed users' `_` logins are not recorded yet). A
+  field of the wrong type is a malformed delivery. When an owner approves a member's request, the `sender` is
+  the owner and the `requester` is not recorded.
+
+  **An organization's first owner is who GitHub confirms (owner decision of 2026-12-20: only organization
+  owners).** The `sender` of an installation on an organization is only who clicked, and by GitHub's
+  documentation a repository admin who is not an owner can install an App that asks for no organization
+  permission. So mek asks for "Members: read", which only an owner can accept, and, before `found`, asks
+  `GET /orgs/{org}/memberships/{username}` for the sender: the role `admin` and the state `active` make the
+  owner, with the logins compared without regard to letter case. Another role, `pending`, a 404 (not a
+  member), a 403, a token GitHub refuses because the installation has not accepted the permission, an answer
+  that can't be read or is about someone else: nobody is recorded, and the log says why with the delivery's id
+  and that mek#510's operator command is how an owner is founded by hand (not built yet). That is a final
+  answer: GitHub is not asked to deliver again. The request has a token of its own with `members: read` and no
+  repository (so an installation on all repositories, or on none, works), never `PERMISSIONS`'. A personal
+  account is as before: the sender is the account, and GitHub is not asked. Only `created` makes an owner, so
+  `new_permissions_accepted` and `installation_repositories` record nobody; organizations installed earlier get
+  their owner through mek#510. A failure of GitHub (5xx, a rate limit, a transport error, a refused App
+  token) or of the store answers 503 and logs it, for GitHub to deliver again from the App's "Recent
+  deliveries". One limit of 4 seconds (GitHub gives up at 10) covers the token, the question and `found`
+  together, also 503: a late commit is harmless, since a delivery again is kept. The line is also written when
+  GitHub hangs up first. Unlike the other events, this one is answered after its work, not before.
+
+  **A tenant whose App was installed before this has no owner,** and mek can't learn who installed it:
+  GitHub's installation (`GET /app/installations/{id}`) names the account, not the installer, the App's
+  token can't read an organization's audit log, and "Recent deliveries" keep three days. Today such a
+  tenant can remove the App and install it again, which sends `created` and makes whoever does it the
+  owner if GitHub confirms them as an owner of the organization (the installation has accepted "Members: read"), or redeliver a recent `created` from the App's "Recent deliveries". Until then nobody changes a
+  level there through the routes. The owner's choices for a way that doesn't need that: mek#510.
+
   What follows from them, as built: only a person changes a level, never an agent. Nobody is above
   the owner, so no change or undo of a level touches theirs. Two things make an owner: `found`, the first
   one, once per tenant (the store refuses a second, also when two ask at once), and an accepted
