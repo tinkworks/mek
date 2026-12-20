@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_known_group_of_the_repository's_own_is_own() {
+    fn only_a_known_group_of_the_repository_own_is_own() {
         let one = |fork| Member { number: 1, fork, head: Sha::of(&mek_runs::Commit::new(&"a".repeat(40)).expect("a commit")) };
         assert!(Members::Known(vec![one(false)]).own());
         assert!(!Members::Known(vec![one(false), one(true)]).own());
