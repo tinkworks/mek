@@ -215,7 +215,7 @@ pub(crate) struct Founding {
 
 impl Receiver {
     /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder"). `sleeper` times
-    /// the limit on the store ([`FOUNDING_LIMIT`]): the tokio timer in production, a fake in tests.
+    /// the limit on the store (4 seconds): the tokio timer in production, a fake in tests.
     #[must_use]
     pub fn with_founding(mut self, store: Arc<dyn mek_settings::trust::Store>, sleeper: impl mek_core::retry::Sleeper + 'static) -> Self {
         let sleeper = Arc::new(sleeper);
@@ -228,7 +228,7 @@ impl Receiver {
     }
 
     /// [`receive`](Self::receive), and an `installation` delivery too: recording its first owner waits on
-    /// the store, so this is async. A store that fails or takes over [`FOUNDING_LIMIT`] answers
+    /// the store, so this is async. A store that fails or takes over 4 seconds answers
     /// [`Answer::Busy`], and GitHub can deliver again. `delivery` is `X-GitHub-Delivery`, for the log only.
     pub async fn deliver(&self, signature: &Signature, event: Option<&[u8]>, delivery: Option<&[u8]>, body: &[u8]) -> Answer {
         if event != Some(b"installation") {

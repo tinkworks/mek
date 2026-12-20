@@ -189,6 +189,16 @@ pub enum Trouble {
     TokenAsText,
 }
 
+/// A timer that never fires: for a limit that no test means to reach, so that a store that has to wait for a
+/// moment isn't given up on (an instant timer fires at the first wait).
+pub struct NeverFires;
+
+impl mek_core::retry::Sleeper for NeverFires {
+    fn sleep(&self, _: std::time::Duration) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+}
+
 /// How `GET /orgs/{org}/memberships/{username}` goes wrong, for a token that may ask.
 #[derive(Clone, Copy)]
 pub enum MembershipTrouble {

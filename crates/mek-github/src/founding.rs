@@ -2,7 +2,7 @@
 //! mek#476; docs/platform.md). An `installation` delivery with the action `created` says who, and the
 //! trust store (`mek_settings::trust`) records the first owner once and refuses a second. For an organization the
 //! delivery's sender is only who clicked: an owner, or a member whose request an owner approved, and GitHub is
-//! asked whether they are an active owner ([`crate::api::Github::installer`]) before anyone is recorded.
+//! asked whether they are an active owner (`Github::installer`) before anyone is recorded.
 //!
 //! **What the store keys on:** a person's lowercased login, as everywhere in `mek_settings::trust`, not
 //! GitHub's numeric id. The ids are used here to check the delivery against itself (the sender is the
@@ -61,7 +61,7 @@ pub(crate) enum Founder {
     Unknown(&'static str),
     /// The person, and the tenant they installed it on, both as names the trust store takes. For an
     /// organization, GitHub is asked first (`organization`, with the installation's id): see
-    /// [`crate::api::Github::installer`].
+    /// `Github::installer`.
     Owner { tenant: Name, owner: Name, organization: Option<u64> },
 }
 
@@ -87,7 +87,7 @@ impl InstallationEvent {
             Some("User") if account.id.is_none() || account.id != sender.id => return Founder::Unknown("the sender is not the account"),
             // An organization's App is installed by whoever GitHub lets: an owner, or a repository admin when the
             // App asks for no organization permission. mek's asks for "Members: read", so only an owner can, but
-            // the delivery doesn't say who the sender is: GitHub is asked ([`Receiver`](crate::Receiver)).
+            // the delivery doesn't say who the sender is: GitHub is asked (`Receiver`).
             // With a `requester`, the sender approved it and the requester is not recorded.
             Some("Organization") if installation.id.is_none() => return Founder::Unknown("no installation id"),
             Some("User" | "Organization") => {}

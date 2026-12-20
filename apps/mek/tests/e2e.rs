@@ -2632,7 +2632,7 @@ async fn installation_founds_the_first_owner(trust: Arc<dyn mek_settings::trust:
     github.member("acme", "olive", "admin", "active");
     github.member("acme", "oscar", "member", "active");
     let (receiver, _worker) = mek_github::start(settings, github, Arc::new(mek_core::clock::System), mek_core::retry::Instant::default());
-    let receiver = receiver.with_founding(trust.clone(), mek_core::retry::Instant::default());
+    let receiver = receiver.with_founding(trust.clone(), mek_github::fake::NeverFires);
     let deliver = async |event: &serde_json::Value| {
         let body = event.to_string().into_bytes();
         let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");

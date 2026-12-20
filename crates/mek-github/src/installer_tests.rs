@@ -23,19 +23,21 @@ fn name(text: &str) -> Name {
     Name::new(text).expect("a name")
 }
 
-fn app_on(http: impl FnOnce(Arc<FakeGithub>) -> Arc<dyn Http>) -> App {
-    let pem = mek_testkit::rsa_key();
+fn app_on(http: impl FnOnce(Arc<FakeGithub>) -> Arc<dyn Http>, limit: impl mek_core::retry::Sleeper + 'static) -> App {
+    // One key for the whole test binary: making one starts openssl.
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let pem = KEY.get_or_init(mek_testkit::rsa_key);
     let clock: SharedClock = Arc::new(Fake::default());
-    let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
-    let settings = FakeGithub::settings(&pem, "https://api.github.com");
+    let github = Arc::new(FakeGithub::new(pem, clock.clone()));
+    let settings = FakeGithub::settings(pem, "https://api.github.com");
     let (receiver, _worker) = crate::start(settings, http(github.clone()), clock.clone(), mek_core::retry::Instant::default());
     let trust: Arc<dyn Store> = Arc::new(trust::MemStore::new(Arc::new(action::MemStore::new(clock))));
-    let receiver = receiver.with_founding(trust.clone(), mek_core::retry::Instant::default());
+    let receiver = receiver.with_founding(trust.clone(), limit);
     App { receiver, github, trust }
 }
 
 fn app() -> App {
-    app_on(|github| github)
+    app_on(|github| github, fake::NeverFires)
 }
 
 impl App {
@@ -201,7 +203,7 @@ async fn a_hanging_github_is_busy_at_the_limit() {
             if url.contains("/orgs/") { Box::pin(std::future::pending()) } else { self.0.send(method, url, headers, body) }
         }
     }
-    let app = app_on(|github| Arc::new(Hangs(github)));
+    let app = app_on(|github| Arc::new(Hangs(github)), mek_core::retry::Instant::default());
     olive_owns_acme(&app);
     assert_eq!(app.deliver(&installation_event("created")).await, Answer::Busy);
     assert_eq!(app.members("acme").await, []);
