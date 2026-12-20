@@ -469,7 +469,7 @@ mod tests {
             "only_on!(windows);",
             "#[cfg(no_sdk)]",
             "std::env!( \"PKG\" )",
-            "unsafe extern \"C\" {}",
+            "pub extern \"C\" fn f() {}",
             "std::is_x86_feature_detected!(\"avx\")",
         ] {
             assert!(sensitive(text), "{text}");
