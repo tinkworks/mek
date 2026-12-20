@@ -116,7 +116,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/repos/{owner}/{repo}/settings/log` | public | the repository's audit log, newest first |
 | `GET, PUT, DELETE /api/repos/{owner}/{repo}/settings/{key}` | public | one setting of the repository; set and remove as for a tenant |
 | `GET /api/owners/{owner}/people` | public | everyone with a level in the tenant, agents' own levels included ([docs/platform.md](docs/platform.md)); a bearer token from `MEK_API_TOKENS` whose holder is a maintainer or an owner, else a 403 that says nothing more; a 404 until it is set |
-| `GET, PUT /api/owners/{owner}/people/{who}` | public | one person's level and their agents'; `PUT {"level": "vetted"}` changes it, by a person above both the old and the new level, never their own (an owner may make an owner), the change in the action log |
+| `GET, PUT /api/owners/{owner}/people/{who}` | public | one person's level and their agents'; `PUT {"level": "vetted"}` changes it, by a person above both the old and the new level, never their own (nobody is made the owner, who is the one who installed the App), the change in the action log |
 | `PUT /api/owners/{owner}/people/{who}/agents/{agent}` | public | an agent's own level, `{"level": "..."}`, never above its person's; the same rules and log |
 | `GET /api/owners/{owner}/people/{who}/log` | public | the changes of a level, newest first (`?agent=`, `?limit=`), for a maintainer |
 | `POST /api/owners/{owner}/actions/{id}/undo` | public | reverse a change of level while nothing has changed it since, by a person above both levels, never for themselves |

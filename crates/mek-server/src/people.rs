@@ -14,7 +14,7 @@
 //!
 //! The gate is a maintainer or an owner for everything but a person's own view and their own
 //! statements. The store's own rules (`mek_settings::trust::check`) are stricter or equal: above both
-//! levels, never one's own, an owner may make an owner.
+//! levels, never one's own, and nobody is made the tenant's one owner or has the owner's level changed.
 //!
 //! - `GET /api/owners/{owner}/people`: everyone with a level, agents included (`agent@person`).
 //! - `GET /api/owners/{owner}/people/{who}`: one person's level and their agents'; also their own.
@@ -238,7 +238,7 @@ fn change_error(e: &ChangeError) -> Response {
         Trust::NotARung | Trust::NotAPersonName | Trust::UnknownLevel { .. } | Trust::AboveItsPerson { .. } | Trust::Skips { .. } => {
             (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable")
         }
-        Trust::NotAPerson | Trust::OwnLevel | Trust::OwnerStays | Trust::NotAbove { .. } | Trust::Action(_) => {
+        Trust::NotAPerson | Trust::OwnLevel | Trust::OwnerStays | Trust::OneOwner | Trust::NotAbove { .. } | Trust::Action(_) => {
             (StatusCode::FORBIDDEN, "refused")
         }
     };
@@ -809,8 +809,8 @@ mod tests {
         assert_eq!(names, ["dana", "max", "olive"]);
     }
 
-    /// Decided 2026-12-20: nobody changes their own level or one at or above it; an owner may make an
-    /// owner; no agent changes a level, whoever it acts for.
+    /// Decided 2026-12-20 and on mek#482: nobody changes their own level or one at or above it; a tenant
+    /// has one owner, whom nobody makes or changes; no agent changes a level, whoever it acts for.
     #[tokio::test]
     async fn the_owners_rules_hold_on_the_route() {
         let (app, _) = app().await;
@@ -830,11 +830,18 @@ mod tests {
         // An agent for an owner changes nothing.
         let (status, _) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(BOT), &level("vetted")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        // The owner makes max an owner: the exception. Then nobody lowers either, not even each other.
-        assert_eq!(put(&app, "max", OLIVE, "owner").await.0, StatusCode::OK);
+        // Nobody is made an owner, not even by the owner, and the owner's level is changed by nobody.
+        let (status, why) = put(&app, "max", OLIVE, "owner").await;
+        assert_eq!((status, why.contains("one owner")), (StatusCode::FORBIDDEN, true), "{why}");
+        assert_eq!(put(&app, "dana", OLIVE, "owner").await.0, StatusCode::FORBIDDEN);
         let (status, why) = put(&app, "olive", MAX, "maintainer").await;
-        assert_eq!((status, why.contains("lowered by nobody")), (StatusCode::FORBIDDEN, true), "{why}");
-        assert_eq!(put(&app, "max", OLIVE, "maintainer").await.0, StatusCode::FORBIDDEN);
+        assert_eq!((status, why.contains("changed by nobody")), (StatusCode::FORBIDDEN, true), "{why}");
+        let agent = "/api/owners/acme/people/olive/agents/waaagh";
+        let (status, body) = call(&app, "PUT", agent, Some(OLIVE), &level("owner")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent is never made an owner either: {body}");
+        let (_, people) = call(&app, "GET", "/api/owners/acme/people", Some(OLIVE), "").await;
+        let owners = people["people"].as_array().expect("list").iter().filter(|p| p["level"] == "owner").count();
+        assert_eq!(owners, 1, "{people}");
     }
 
     /// A write needs the token's grant and the person's level, the lower of the two: a `read` token

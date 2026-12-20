@@ -148,15 +148,20 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
      change. Changes in a tenant are serialized, so each is judged on the levels at its turn.
   2. Trust can be lowered any number of steps at once. A promotion is one step.
   3. Whoever installs the App is the first owner.
-  4. An owner may make someone else an owner: the exception to rule 1.
+  4. A tenant has exactly one owner (owner, mek#482, 2026-12-20; this replaces the first reading of
+     the decision, that an owner may make someone else an owner). The org's owner is the owner of its
+     repositories: levels are kept per tenant, none per repository, so there is nothing to override.
+     All other roles and permissions are for the other tiers. No route, command, app action, agent or
+     undo sets anyone to owner or changes the owner's level, and so rule 1 has no exception.
+     Ownership moves by a transfer (an org or a repository to another owner), which is not built (#492).
   5. Each agent has its own level, never above its person's, also after the person's level is lowered.
      It is kept under `agent@person` and changed by the same rules.
 
-  What follows from them, as built: only a person changes a level, never an agent. Nobody lowers an
-  owner, so the promotion to owner can't be undone either; an owner makes another person an owner,
-  never an agent, even their own, which stays below owner. An undo restores no agent level above its
-  person's, as a change would not set one, and agent changes have an undo like any other. **Open question for the owner:** the
-  decision does not say whether one owner may lower another, so it is refused. The routes and commands
+  What follows from them, as built: only a person changes a level, never an agent. Nobody is above
+  the owner, so nobody changes theirs, and `found` is the one thing that makes an owner, once per
+  tenant (the store refuses a second, also when two ask at once). An undo restores no agent level
+  above its person's, as a change would not set one, and agent changes have an undo like any other.
+  The routes and commands
   (`mek trust`, `/api/owners/{owner}/people`) let only a maintainer or an owner change a level, and
   say nothing to anyone else, whether the person or the tenant exists. The token's grant counts too, the
   lower of it and the person's level: changing a level or undoing one needs `maintain` or `admin`, as

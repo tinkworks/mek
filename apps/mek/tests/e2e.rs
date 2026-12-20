@@ -2666,8 +2666,8 @@ async fn vouches_on_test_backend() {
 }
 
 /// Changes of level at once, on any store: each is judged on the levels at its turn, so a maintainer
-/// demoted while promoting loses exactly the changes that came after, two owners can't lower each
-/// other, and nobody changes their own level however many ask together.
+/// demoted while promoting loses exactly the changes that came after, nobody is made an owner whoever
+/// asks, and nobody changes their own level however many ask together.
 async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
     use mek_settings::action::{Name, Principal};
     use mek_settings::trust::{ChangeError, Level, Refused};
@@ -2712,19 +2712,32 @@ async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
     let members = trust.members(&race).await.expect("members");
     assert_eq!(members.iter().filter(|(_, l)| *l == Level::Vetted).count(), promoted);
 
-    // Two owners lower each other at once: neither does.
+    // Eight at once try to make someone the owner, the owner and a maintainer, and the founding is asked
+    // again at the same time: one owner remains, the founder, and every request is refused.
     let owners = name("owners");
     trust.found(&owners, &name("olive")).await.expect("found");
     ladder(&owners, "olive", "mia", &maintainer).await;
-    trust.change(&owners, &person("olive"), &name("mia"), Level::Owner).await.expect("an owner makes an owner");
-    let lower = |by: &'static str, who: &'static str| {
+    let mut asks = Vec::new();
+    for i in 0..8 {
         let (trust, owners) = (trust.clone(), owners.clone());
-        tokio::spawn(async move { trust.change(&owners, &person(by), &name(who), Level::Maintainer).await })
-    };
-    let (a, b) = (lower("olive", "mia"), lower("mia", "olive"));
-    for done in [a.await.expect("join"), b.await.expect("join")] {
-        assert_eq!(done.map(|e| e.id), Err(ChangeError::Refused(Refused::OwnerStays)));
+        asks.push(tokio::spawn(async move {
+            let (by, who) = if i % 2 == 0 { ("olive", "mia") } else { ("mia", "mia") };
+            match i % 4 {
+                0 | 1 => trust.change(&owners, &person(by), &name(who), Level::Owner).await.map(|_| ()),
+                2 => trust.found(&owners, &name("mia")).await.map(|_| ()),
+                _ => trust.change(&owners, &person("mia"), &name("olive"), Level::Maintainer).await.map(|_| ()),
+            }
+        }));
     }
+    for ask in asks {
+        let refused = ask.await.expect("join").expect_err("nobody is made an owner, and the owner's level stays");
+        assert!(
+            matches!(refused, ChangeError::Refused(Refused::OneOwner | Refused::OwnLevel | Refused::Founded(_) | Refused::OwnerStays)),
+            "{refused:?}"
+        );
+    }
+    let owning: Vec<_> = trust.members(&owners).await.expect("members").into_iter().filter(|(_, l)| *l == Level::Owner).collect();
+    assert_eq!(owning, vec![(name("olive"), Level::Owner)]);
     // Nobody changes their own level, however many ask at once.
     let selves: Vec<_> = (0..8)
         .map(|i| {
@@ -2737,7 +2750,7 @@ async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
         let refused = done.await.expect("join").expect_err("their own");
         assert!(matches!(refused, ChangeError::Refused(Refused::OwnLevel | Refused::Unchanged { .. })), "{refused:?}");
     }
-    assert_eq!(trust.level(&owners, &name("mia")).await.expect("level"), Level::Owner);
+    assert_eq!(trust.level(&owners, &name("mia")).await.expect("level"), Level::Maintainer);
 }
 
 /// Changes of level at once, in memory and on Postgres.
@@ -2773,7 +2786,7 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
         trust.change(&acme, &Principal::person(olive.clone()), &Name::new("max").expect("name"), to).await.expect("one step");
     }
     let tokens = mek_server::settings::ApiTokens::parse(&format!(
-        "user:olive acme read {PEOPLE_OLIVE}\nuser:max acme read {PEOPLE_MAX}\nuser:nick acme read {PEOPLE_NICK}"
+        "user:olive acme admin {PEOPLE_OLIVE}\nuser:max acme maintain {PEOPLE_MAX}\nuser:nick acme triage {PEOPLE_NICK}"
     ))
     .expect("tokens");
     let api = mek_server::people::PeopleApi::new(tokens, trust.clone(), vouches, actions.clone());
@@ -2798,6 +2811,9 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     // Never their own level; nick, vetted, is no maintainer; the refusal says nothing about anyone else.
     let own = mek(PEOPLE_MAX, ("trust", "set"), json!({"who": "max", "level": "owner"})).await.expect_err("their own");
     assert!(own.contains("nobody changes their own level"), "{own}");
+    // Nobody is made the owner, not by the owner either: a tenant has one.
+    let made = mek(PEOPLE_OLIVE, ("trust", "set"), json!({"who": "nick", "level": "owner"})).await.expect_err("one owner");
+    assert!(made.contains("a tenant has one owner"), "{made}");
     let low = mek(PEOPLE_NICK, ("trust", "set"), json!({"who": "olive", "level": "stranger"})).await.expect_err("too low");
     let none = mek(PEOPLE_NICK, ("trust", "set"), json!({"who": "nobody-here", "level": "vetted"})).await.expect_err("too low");
     assert!(low.contains("403") && low.contains("this token may not do that here"), "{low}");

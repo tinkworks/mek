@@ -5,19 +5,20 @@
 //! maintainer (merge, moderate) → owner. Someone with no level stored is a stranger. Each level may
 //! do what the ones below it may ([`Level::may`]).
 //!
-//! The rules ([`check`]), the same on every store, as the owner decided them on 2026-12-20 (issue #75):
+//! The rules ([`check`]), the same on every store, as the owner decided them on 2026-12-20 (issue #75)
+//! and on mek#482 (one owner):
 //! - Only a person changes a level, never an agent, not even for its person.
 //! - Nobody changes their own level, by any path: a change, an undo, or two at once (changes in a
 //!   tenant are serialized, and each reads the levels as they are at its turn).
 //! - A level is changed only by someone above both the level it was and the level it becomes: a
 //!   maintainer promotes up to collaborator and demotes a collaborator or lower.
 //! - A promotion goes up one step: no level is skipped. A demotion may go down any number.
-//! - The exception: an owner may make someone else an owner (a maintainer, one step). That change
-//!   can't be undone, since nobody is above an owner to lower them again.
-//! - Nobody lowers an owner, not even another owner. The decision doesn't say whether one owner may
-//!   lower another, so it is refused until the owner says (open question, docs/platform.md).
-//! - A tenant's first owner is recorded once, by [`Store::found`], before anyone else has a level:
-//!   whoever installs the App.
+//! - A tenant has exactly one owner, and the org's owner is the owner of its repositories. No change
+//!   or undo sets anyone to owner, and nobody changes the owner's level: there is no exception to the
+//!   rule above, since nobody is above the owner. Moving ownership to someone else is a transfer,
+//!   which is not built (docs/platform.md).
+//! - A tenant's one owner is recorded once, by [`Store::found`], before anyone else has a level:
+//!   whoever installs the App. A second `found`, at once or later, is refused ([`Refused::Founded`]).
 //! - Each agent has a level of its own, kept under [`agent_subject`] (`agent@person`) and changed by
 //!   the same rules. It is never above its person's: not when set, and not after the person's level is
 //!   lowered, since [`Store::level`] reads the lower of the two.
@@ -143,8 +144,10 @@ pub enum Refused {
     OwnLevel,
     #[error("a name with `@` is an agent's level, `agent@person`, never a person's")]
     NotAPersonName,
-    #[error("an owner's level is lowered by nobody; whether one owner may lower another is not decided")]
+    #[error("the owner's level is changed by nobody; moving ownership is a transfer, which is not built")]
     OwnerStays,
+    #[error("a tenant has one owner, who installed the App: nobody is made one; moving ownership is a transfer, which is not built")]
+    OneOwner,
     #[error("{agent}'s level can't be {to}: its person {person} is {above}")]
     AboveItsPerson { agent: Name, person: Name, to: Level, above: Level },
     #[error("{who} is {level} already")]
@@ -202,13 +205,13 @@ pub fn check(by: &Principal, level: Level, who: &Name, from: Level, to: Level, u
     if user == who {
         return Err(Refused::OwnLevel);
     }
+    // One owner per tenant, made by `found` alone: no change or undo sets anyone to owner, an agent
+    // (`waaagh@olive`) included, and nobody is above the owner to change theirs.
+    if to == Level::Owner {
+        return Err(Refused::OneOwner);
+    }
     if !undo && to > from && from.up() != Some(to) {
         return Err(Refused::Skips { from, to });
-    }
-    // The owner's exception: an owner makes another person an owner. An agent, even one of their own
-    // (`waaagh@olive`, which is not `olive`), stays below owner: nothing lowers an owner, so it would stay.
-    if !undo && to == Level::Owner && level == Level::Owner && split(who).is_none() {
-        return Ok(());
     }
     if from == Level::Owner {
         return Err(Refused::OwnerStays);
@@ -588,7 +591,7 @@ pub mod conformance {
         assert_eq!(refused(store.change(&acme, &person(&owner), &sam, Level::Unknown).await), Refused::NotARung);
 
         trust_entries_are_the_trust_stores_alone(store, actions).await;
-        an_owner_makes_another_owner_and_nobody_lowers_one(store, actions).await;
+        a_tenant_has_one_owner(store, actions).await;
         nobody_changes_their_own_level(store).await;
         agents_have_levels_never_above_their_person(store, actions).await;
         an_agent_stays_below_owner_and_an_undo_keeps_it_below_its_person(store).await;
@@ -627,51 +630,46 @@ pub mod conformance {
         assert_eq!(store.level(&tenant, &sam).await.expect("level"), Level::Stranger);
     }
 
-    /// Decided 2026-12-20, rule 4: an owner may make someone else an owner, the exception to rule 1. It
-    /// is one step (a maintainer), by an owner only, and entered in the action log. Nobody lowers an
-    /// owner, not even another owner (the decision is silent on that, so it is refused), and so the
-    /// promotion to owner can't be undone either.
-    pub async fn an_owner_makes_another_owner_and_nobody_lowers_one(store: &dyn Store, actions: &dyn action::Store) {
+    /// Decided on mek#482: a tenant has one owner, the one `found` made. Nobody is made an owner, not by
+    /// the owner, a maintainer or an agent, by a change or an undo, and nobody changes the owner's
+    /// level. A second `found` is refused. The rest of the ladder is as before.
+    pub async fn a_tenant_has_one_owner(store: &dyn Store, actions: &dyn action::Store) {
         let (tenant, olive, max) = ladder(store, "owners").await;
         let (mia, sam) = (name("mia"), name("sam"));
         for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
             store.change(&tenant, &olive, &mia, to).await.expect("one step");
         }
-        // A maintainer is above neither the old nor the new level: refused.
-        let by_max = store.change(&tenant, &max, &mia, Level::Owner).await;
-        assert!(matches!(refused(by_max), Refused::NotAbove { level: Level::Maintainer, to: Level::Owner, .. }));
-        // The exception is one step, from maintainer.
-        assert_eq!(
-            refused(store.change(&tenant, &olive, &sam, Level::Owner).await),
-            Refused::Skips { from: Level::Stranger, to: Level::Owner }
-        );
-        // An owner makes max an owner; max, an owner now, makes mia one.
-        let made = store.change(&tenant, &olive, &name("max"), Level::Owner).await.expect("an owner makes an owner");
-        assert_eq!(made.action.principal, olive);
-        assert_eq!(made.action.target, target(&tenant, &name("max")));
-        assert_eq!(store.level(&tenant, &name("max")).await.expect("level"), Level::Owner);
-        let second = store.change(&tenant, &max, &mia, Level::Owner).await.expect("the new owner makes an owner");
-        assert_eq!(store.level(&tenant, &mia).await.expect("level"), Level::Owner);
-        assert_eq!(actions.log(&target(&tenant, &mia), action::MAX_LOG).await.expect("log").first(), Some(&second));
-        // Nobody lowers an owner: not another owner, not by an undo, not the founder's own entry.
-        for who in ["olive", "max", "mia"] {
-            for by in [&olive, &max] {
-                if by.user().as_str() == who {
-                    continue;
-                }
-                let lowered = store.change(&tenant, by, &name(who), Level::Maintainer).await;
-                assert_eq!(refused(lowered), Refused::OwnerStays, "{by} lowering {who}");
-            }
+        let owners = async || {
+            let members = store.members(&tenant).await.expect("members");
+            members.into_iter().filter(|(_, l)| *l == Level::Owner).map(|(w, _)| w).collect::<Vec<_>>()
+        };
+        assert_eq!(owners().await, vec![name("olive")]);
+        // Nobody is made an owner: not a maintainer by the owner (the one step), nor from further down,
+        // nor by a maintainer, nor by the owner for themself.
+        for (by, who) in [(&olive, "max"), (&olive, "mia"), (&olive, "sam"), (&max, "mia"), (&max, "sam"), (&olive, "olive")] {
+            let made = store.change(&tenant, by, &name(who), Level::Owner).await;
+            let why = refused(made);
+            assert!(matches!(why, Refused::OneOwner | Refused::OwnLevel | Refused::Unchanged { .. }), "{by} making {who} an owner: {why}");
         }
-        assert_eq!(refused(store.undo(&tenant, &olive, made.id).await), Refused::OwnerStays);
-        assert_eq!(refused(store.undo(&tenant, &max, second.id).await), Refused::OwnerStays);
-        assert_eq!(store.level(&tenant, &name("max")).await.expect("level"), Level::Owner);
-        // An owner doesn't take owner twice, nor lower or raise themself.
-        assert!(matches!(refused(store.change(&tenant, &olive, &name("max"), Level::Owner).await), Refused::Unchanged { .. }));
-        assert_eq!(refused(store.change(&tenant, &olive, &name("olive"), Level::Maintainer).await), Refused::OwnLevel);
-        // Neither can an agent make an owner, for an owner or alone.
+        // An agent neither: not alone, not for the owner, not an agent made one.
         let bot = Principal::agent(name("waaagh"), name("olive"), name("g1"));
-        assert_eq!(refused(store.change(&tenant, &bot, &sam, Level::Vetted).await), Refused::NotAPerson);
+        assert_eq!(refused(store.change(&tenant, &bot, &mia, Level::Owner).await), Refused::NotAPerson);
+        // Nobody changes the owner's level: not a maintainer, not by an undo of the founding.
+        for to in [Level::Maintainer, Level::Stranger, Level::Collaborator] {
+            assert!(matches!(refused(store.change(&tenant, &max, &name("olive"), to).await), Refused::OwnerStays));
+        }
+        let founding = actions.log(&target(&tenant, &name("olive")), action::MAX_LOG).await.expect("log");
+        assert_eq!(founding.len(), 1, "only the founding: nothing was written by a refusal");
+        assert_eq!(refused(store.undo(&tenant, &max, founding[0].id).await), Refused::OwnerStays);
+        assert_eq!(refused(store.undo(&tenant, &olive, founding[0].id).await), Refused::OwnLevel);
+        // A second founding is refused, by the owner, by a maintainer and by a stranger.
+        for who in ["olive", "max", "sam"] {
+            assert_eq!(refused(store.found(&tenant, &name(who)).await), Refused::Founded(tenant.clone()));
+        }
+        // Another tenant has its own one owner.
+        store.found(&name("elsewhere"), &sam).await.expect("found");
+        assert_eq!(owners().await, vec![name("olive")]);
+        assert_eq!(store.level(&name("elsewhere"), &sam).await.expect("level"), Level::Owner);
     }
 
     /// Decided 2026-12-20, rule 1: nobody changes their own level, by a change, by an undo of an
@@ -767,28 +765,18 @@ pub mod conformance {
         assert_eq!(store.level(&tenant, &super::subject_of(&acting).expect("a name")).await.expect("level"), Level::Stranger);
     }
 
-    /// An owner makes another person an owner, never an agent, even their own (`waaagh@olive`): nothing
-    /// lowers an owner, so it would stay one for good. And an undo restores no agent level above its
+    /// An agent is never made an owner, even the owner's own (`waaagh@olive`): a tenant has one owner. And an undo restores no agent level above its
     /// person's, as a change would not set one.
     pub async fn an_agent_stays_below_owner_and_an_undo_keeps_it_below_its_person(store: &dyn Store) {
-        let (tenant, olive, max) = ladder(store, "agentcap").await;
+        let (tenant, olive, _) = ladder(store, "agentcap").await;
         let (sam, bot) = (name("sam"), name("waaagh"));
         // Olive's own agent climbs to maintainer and no further, though its person is an owner.
         let mine = super::agent_subject(&bot, olive.user()).expect("a name");
         for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
             store.change(&tenant, &olive, &mine, to).await.expect("one step");
         }
-        assert!(matches!(refused(store.change(&tenant, &olive, &mine, Level::Owner).await), Refused::NotAbove { .. }));
+        assert_eq!(refused(store.change(&tenant, &olive, &mine, Level::Owner).await), Refused::OneOwner);
         assert_eq!(store.level(&tenant, &mine).await.expect("level"), Level::Maintainer);
-        // The same for the agent of another owner.
-        store.change(&tenant, &olive, max.user(), Level::Owner).await.expect("an owner makes an owner");
-        let theirs = super::agent_subject(&bot, max.user()).expect("a name");
-        for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
-            store.change(&tenant, &olive, &theirs, to).await.expect("one step");
-        }
-        assert!(matches!(refused(store.change(&tenant, &olive, &theirs, Level::Owner).await), Refused::NotAbove { .. }));
-        assert_eq!(store.level(&tenant, &theirs).await.expect("level"), Level::Maintainer);
-
         // sam is a collaborator and so is their agent; olive lowers the agent, then sam goes below it.
         let kept = super::agent_subject(&bot, &sam).expect("a name");
         for to in [Level::Vetted, Level::Contributor, Level::Collaborator] {
@@ -870,9 +858,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_owner_makes_another_owner_and_nobody_lowers_one() {
+    async fn a_tenant_has_one_owner() {
         let (store, actions) = stores();
-        conformance::an_owner_makes_another_owner_and_nobody_lowers_one(&store, actions.as_ref()).await;
+        conformance::a_tenant_has_one_owner(&store, actions.as_ref()).await;
     }
 
     #[tokio::test]
@@ -903,13 +891,16 @@ mod tests {
                     let got = check(&person(&olive), *by, &sam, *from, *to, false);
                     let one_step = to < from || from.up() == Some(*to);
                     let above = from != &Level::Owner && by > from && by > to;
-                    let owner_makes_owner = *to == Level::Owner && *by == Level::Owner;
-                    let allowed = one_step && (above || owner_makes_owner);
+                    let allowed = one_step && above;
                     assert_eq!(got.is_ok(), allowed, "{by} moving {from} to {to}: {got:?}");
-                    // An agent's name is not another person: no exception, even for its owner's.
+                    // No exception for anyone: nobody is made an owner, an agent included.
                     let agent = name("waaagh@olive");
                     let for_agent = check(&person(&name("max")), *by, &agent, *from, *to, false);
-                    assert_eq!(for_agent.is_ok(), one_step && above, "{by} moving the agent {from} to {to}: {for_agent:?}");
+                    assert_eq!(for_agent.is_ok(), allowed, "{by} moving the agent {from} to {to}: {for_agent:?}");
+                    assert!(
+                        *to != Level::Owner || got == Err(Refused::OneOwner) || got == Err(Refused::OwnLevel),
+                        "{by} to owner: {got:?}"
+                    );
                     // Never one's own, whatever the levels.
                     assert_eq!(check(&person(&olive), *by, &olive, *from, *to, false), Err(Refused::OwnLevel));
                     // Never an agent, whatever the levels, its person's included.
@@ -995,8 +986,8 @@ mod tests {
 
     /// Random changes and undos, by people and an agent, against the memory store, checked against a
     /// model of the ladder written apart from [`check`]: no promotion skips a level, an agent never
-    /// changes one, whoever changes a level is above both ends (an owner may make an owner; nobody lowers one or
-    /// changes their own), an undo restores exactly the level
+    /// changes one, whoever changes a level is above both ends (nobody is made an owner, nobody lowers the
+    /// owner or changes their own), an undo restores exactly the level
     /// before, once, and only while no later change of that person's level was accepted (even one back
     /// to the same level); the action log holds exactly what was
     /// accepted, and replaying it gives every level.
@@ -1045,13 +1036,12 @@ mod tests {
         }
 
         /// The model's own rule: a person, not changing their own level, strictly above both ends and
-        /// above no owner's; up by one unless restoring. The exception: an owner makes someone an owner.
+        /// above no owner's; up by one unless restoring. Nobody is made an owner.
         fn allowed(by: &Principal, by_level: Level, who: &Name, from: Level, to: Level, restoring: bool) -> bool {
             let person = matches!(by, Principal::Person { .. });
             let step = restoring || to <= from || rank(to) == rank(from) + 1;
             let above = from != Level::Owner && rank(by_level) > rank(from).max(rank(to));
-            let makes_owner = !restoring && to == Level::Owner && by_level == Level::Owner;
-            person && by.user() != who && from != to && step && (above || makes_owner)
+            person && by.user() != who && from != to && step && above && to != Level::Owner
         }
 
         #[test]
@@ -1134,6 +1124,9 @@ mod tests {
                         let p = name(p);
                         prop_assert_eq!(rt.block_on(store.level(&tenant, &p)).expect("level"), get(&model, &p), "{p}");
                     }
+                    // Exactly one owner, the founder, whatever was asked.
+                    let owners = rt.block_on(store.members(&tenant)).expect("members").into_iter().filter(|(_, l)| *l == Level::Owner);
+                    prop_assert_eq!(owners.map(|(w, _)| w).collect::<Vec<_>>(), vec![name(PEOPLE[0])], "one owner");
                 }
                 // The action log holds the founding and every accepted change, each by a person, and
                 // replaying the reversals it records gives every level.
