@@ -241,7 +241,7 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    report says "mek handoff failed" and the call runs as it would without `archive`: its own machine builds and runs (on a
    warm slot, as before). The build's cost is then spent for nothing, and it is on the first share's check.
 7. **A run that ends** (a newer push replaced it) while the build is on its machine starts no share. The build ends as it was.
-8. **A fork's change and a merge group that isn't known to be one own pull request's get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("a fork's code gets no machine").
+8. **A fork's change and a merge group that isn't known to be one own pull request's get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("no machine for this change").
 9. **Without a store**, with `on: "mac"`, with no `partition`, or without `archive: true`: every machine builds and runs as before.
 10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line and cents are on its
    check ("built once for every share") and its cost is the sum of both. When that machine failed to start or the run ended

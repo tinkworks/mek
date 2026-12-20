@@ -8,9 +8,9 @@
 //!
 //! - the group's commit is the one commit after the queue's base (a group of several is not named yet);
 //! - GitHub says the pull request is open and for the default branch, and gives its newest commit, its head;
-//! - mek has a run of that head, of that pull request, that passed, whose files are GitHub's merge of exactly that
-//!   head (the files commit's second parent is the head) and have the tree of the group's commit. A commit's id fixes its
-//!   tree, so the run's record is the proof: nothing GitHub says *now* about the merge counts, and a pull request that
+//! - mek's newest finished run of that head, of that pull request, passed, and its files are GitHub's merge of exactly
+//!   that head (the files commit's second parent is the head) and have the tree of the group's commit. A commit's id fixes
+//!   its tree, so the run's record is the proof: nothing GitHub says *now* about the merge counts, and a pull request that
 //!   was pushed to has no passed run of its new head with the group's tree.
 //!
 //! Anything else (several pull requests, a pull request closed or pushed to meanwhile, one GitHub or mek has nothing
@@ -27,7 +27,8 @@
 //! - A machine's answer from a run of the same group scope ([`Scope::Group`]), for the same inputs: a retry of the
 //!   same group.
 //! - From the proof run only, and only for a group that is a member's: each passed answer that run's machine made
-//!   itself, for the same call, with the same inputs, and none where the run had none. It is the owner's decision of
+//!   itself (an answer the run took from another run is not taken again: the group looks for it by its inputs as
+//!   any run does), for the same call, with the same inputs, and none where the run had none. It is the owner's decision of
 //!   2026-12-20 that the same code as the pull request passed with is reused and instant. What can't be: a workflow
 //!   run (`actions()`: it names the merge commit, which differs, and GitHub's runner runs on the group's commit), a job
 //!   that reads git (`shellTest`: it sees the commit id and its history) and anything that names the commit or the base
@@ -152,13 +153,14 @@ pub(crate) async fn name(
         Err(_) => return Ok(Members::Unknown("GitHub can't say what the group's commit holds")),
     };
     let Some(proof) = proof(github, runs, repository, number, &pull.head, &group).await? else {
-        return Ok(Members::Unknown("mek has no passed run of this pull request with the group's code"));
+        return Ok(Members::Unknown("mek's newest finished run of this pull request's head didn't pass with the group's code"));
     };
     Ok(Members::Known(vec![Member { number, fork: pull.fork, proof }]))
 }
 
-/// The newest run of pull request `number`'s `head` that passed, on files that are GitHub's merge of `head` and have
-/// `tree`. A run, its files and their tree don't change, so this is the same whatever GitHub shows of the merge now.
+/// The newest finished run of pull request `number`'s `head`, if it passed, on files that are GitHub's merge of `head`
+/// and have `tree`. Only the newest counts: a head that passed and then failed when run again proves nothing. A run, its
+/// files and their tree don't change, so this is the same whatever GitHub shows of the merge now.
 async fn proof(
     github: &InstallationApi<'_>,
     runs: &dyn Store,
@@ -170,8 +172,12 @@ async fn proof(
     let Some(at) = Commit::new(head.as_str()) else { return Ok(None) };
     for listed in runs.at_head(repository, &at).await.map_err(Error::Runs)? {
         let run = listed.run;
-        if run.about.scope != Scope::Pull(number) || run.outcome != Some(Outcome::Passed) {
+        // An open run has no word yet.
+        if run.about.scope != Scope::Pull(number) || run.outcome.is_none() {
             continue;
+        }
+        if run.outcome != Some(Outcome::Passed) {
+            return Ok(None);
         }
         let files = Sha::of(&run.about.files);
         let merged = match github.parents(&files).await {
@@ -180,13 +186,13 @@ async fn proof(
             Err(_) => false,
         };
         if !merged {
-            continue;
+            return Ok(None);
         }
-        match github.tree_of(&files).await {
-            Ok(held) if held == tree => return Ok(Some(run.id)),
-            Err(error) if error.is_transient() => return Err(error),
-            Ok(_) | Err(_) => {}
-        }
+        return match github.tree_of(&files).await {
+            Ok(held) if held == tree => Ok(Some(run.id)),
+            Err(error) if error.is_transient() => Err(error),
+            Ok(_) | Err(_) => Ok(None),
+        };
     }
     Ok(None)
 }

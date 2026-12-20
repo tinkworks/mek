@@ -283,7 +283,7 @@ async fn a_rerun_gives_a_fork_no_machine() {
     app.work().await;
     for name in ["mek / tests", VERDICT] {
         app.press(name).await;
-        assert!(app.summary("mek / test").contains("a fork's code gets no machine"), "{}", app.summary("mek / test"));
+        assert!(app.summary("mek / test").contains("no machine for this change"), "{}", app.summary("mek / test"));
     }
     assert!(app.verdict().ends_with(" round 3"), "{}", app.verdict());
     assert_eq!(machines.ran(), Vec::<String>::new());

@@ -2468,7 +2468,7 @@ mod tests {
             let started = (mek_core::clock::lock(&fly.0).len(), mek_core::clock::lock(&mac.0).len());
             // Two attempts each: `Counted` gives no answer.
             assert_eq!(started, if fork { (0, 0) } else { (6, 2) }, "fork: {fork}");
-            assert_eq!(app.summary("mek / test").contains("a fork's code gets no machine"), fork, "{}", app.summary("mek / test"));
+            assert_eq!(app.summary("mek / test").contains("no machine for this change"), fork, "{}", app.summary("mek / test"));
             assert!(app.named().contains(&"mek failure".to_owned()), "{:?}", app.named());
         }
     }
@@ -2500,7 +2500,7 @@ mod tests {
         assert!(app.named().iter().any(|n| n.starts_with("mek failure")), "{:?}", app.named());
     }
 
-    /// A merge group can hold a fork's pull request, and mek doesn't ask whose commits it has: no machine.
+    /// A merge group that mek doesn't know to be one of the repository's own pull requests alone (it can hold a fork's) gets no machine.
     #[tokio::test]
     async fn a_merge_group_starts_no_machine() {
         let mut app = group_app(&lockfile("three"));
@@ -2510,7 +2510,7 @@ mod tests {
         app.deliver_group(&sha(0x30), &sha(3), "refs/heads/trunk");
         app.work().await;
         assert_eq!(mek_core::clock::lock(&machines.0).len(), 0);
-        assert!(app.summary("mek / test").contains("a fork's code gets no machine"), "{}", app.summary("mek / test"));
+        assert!(app.summary("mek / test").contains("no machine for this change"), "{}", app.summary("mek / test"));
     }
 
     /// What main's run is tried with: `plan` opens the `when` of the jobs it gates, and `actions` is what `ci.yml` is
@@ -2645,7 +2645,7 @@ mod tests {
         assert!(pull.put.as_ref().is_some_and(|put| put.manifest.contains("/pr-5/")), "it writes its own level only");
     }
 
-    /// A merge group gets no machine and writes nothing; the push that lands it, whose commit can be the group's, is
+    /// A merge group with no known member gets no machine and writes nothing to main's level; the push that lands it, whose commit can be the group's, is
     /// another run and writes main's level.
     #[tokio::test]
     async fn a_merge_group_writes_nothing_and_the_push_that_lands_it_still_runs() {
@@ -4769,8 +4769,8 @@ mod tests {
         assert_eq!(app.github.checks()[0]["name"], CHECK);
     }
 
-    /// The group's run is main's: its files are what main will be, so a pull request with the same inputs
-    /// reuses its answer, as the group reuses a pull request's.
+    /// The group's run has a scope of its own, not main's: it reuses what needs no machine, as any run does, for the same
+    /// inputs. A group with no known member takes no machine answer of a pull request.
     #[tokio::test]
     async fn a_merge_group_reuses_a_pull_requests_answer_for_the_same_inputs() {
         let store: Arc<dyn Store> = Arc::new(MemStore::default());
@@ -4906,7 +4906,7 @@ mod tests {
             change(&app);
             assert_eq!(app.machines_for_group_of(&machines, number).await.len(), 0, "{name}");
             assert!(app.group_summary().contains("not known"), "{name}: {}", app.group_summary());
-            assert!(app.summary("mek / shellTest").contains("a fork's code gets no machine"), "{name}");
+            assert!(app.summary("mek / shellTest").contains("no machine for this change"), "{name}");
             assert!(app.group_jobs(Scope::Group(0)).await.is_some(), "{name}: a group of no known member has the scope of none");
         }
     }
@@ -4926,7 +4926,7 @@ mod tests {
         app.github.fork(5);
         assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 0);
         assert!(app.group_summary().contains("#5 (a fork's)"), "{}", app.group_summary());
-        assert!(app.summary("mek / shellTest").contains("a fork's code gets no machine"));
+        assert!(app.summary("mek / shellTest").contains("no machine for this change"));
     }
 
     /// A branch name is anyone's: one that names another pull request, with other code than the group's, makes no member.
@@ -4984,7 +4984,7 @@ mod tests {
     /// pull request's run for every function that needs a machine, those with no named inputs too, and for the ones
     /// that can't, a machine starts. Each function is tried first by the pull request, then by the group.
     #[tokio::test]
-    async fn a_group_of_one_takes_every_machine_answer_of_its_pull_requests_run() {
+    async fn a_group_of_one_takes_the_machine_answers_its_pull_requests_run_made() {
         let (app, machines) = queued_app(ALL_MACHINES).await;
         let by_the_pull_request = mek_core::clock::lock(&machines.specs).len();
         let started: Vec<String> = mek_core::clock::lock(&machines.specs).iter().map(|s| s.argv.join(" ")).collect();
@@ -5007,6 +5007,25 @@ mod tests {
         let jobs = app.group_jobs(Scope::Group(0)).await.expect("the group's run");
         assert!(jobs.iter().all(|job| job.answer_from.is_none()), "{jobs:?}");
         assert!(job_of(&jobs, "format").answer.as_ref().is_some_and(|a| a.outcome != mek_runs::Outcome::Passed));
+    }
+
+    /// Only the newest finished run of the head speaks: a head that passed and then failed when run again proves nothing.
+    #[tokio::test]
+    async fn a_head_that_passed_and_then_failed_proves_nothing() {
+        let (app, machines) = queued_app("await shellTest();").await;
+        let store = &*app.worker.runs;
+        let boot = store.boot().await.expect("boot");
+        let about = NewRun {
+            repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: Scope::Pull(5),
+            files: commit(&sha(10)),
+            head: Some(commit(&sha(2))),
+            round: 2,
+        };
+        let Opened::New(held) = store.open(boot, &about).await.expect("open") else { panic!("a new run") };
+        store.end(held, mek_runs::Ending::Broken, "").await.expect("end");
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 0);
+        assert!(app.group_summary().contains("not known"), "{}", app.group_summary());
     }
 
     /// What names the commit or the base is another job's, and the group runs it again: here a workflow's run.

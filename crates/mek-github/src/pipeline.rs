@@ -332,7 +332,8 @@ fn refuse(message: String) -> HostValue {
 }
 
 /// Why a machine function has no answer for a fork's pull request, or for a merge group, which can hold one.
-const NOT_FOR_A_FORK: &str = "a fork's code gets no machine: this is a fork's pull request, or a merge group, which can hold one";
+const NOT_FOR_A_FORK: &str =
+    "no machine for this change: it is a fork's pull request, or a merge group not known to hold only the repository's own";
 
 /// What the program gets when mek, not the program, failed: the run isn't judged, and is run again.
 const MEK_FAILED: &str = "mek failed to do this, and will run the pipeline again";
@@ -1217,7 +1218,7 @@ impl Context<'_> {
         let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
         self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {
             Some(number) => fetch::cache(bucket, &self.repository, fetch::Level::Pull(number), key, paths, self.clock.unix(), life),
-            // Only main's own run writes main's level: a merge group's reads it (`own: false` besides).
+            // Only main's own run writes main's level: a merge group's reads it and writes nothing.
             None if self.push => fetch::Cache {
                 // A warm slot is shared with pull requests' jobs: nothing it kept goes into main's level.
                 clean: true,
