@@ -1111,10 +1111,11 @@ impl Context<'_> {
         // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
         let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
         let (put, get) = fetch::handoff(bucket, &self.repository, self.merge.as_str(), &key, commands::ARCHIVE, self.clock.unix(), life);
-        let pool = pool_for(&self.repository, &job.function, &job.arguments);
         let build = Spec { handoff: Some(put), ..self.spec(&job.function, &job.arguments, archived.build) };
         let run = Spec { handoff: Some(get), ..self.spec(&job.function, &job.arguments, archived.run) };
-        Some(archive::Plan { key, build, pool, run })
+        let fallback = self.spec(&job.function, &job.arguments, commands::command(&job.function, options_of(&job.arguments)).ok()?);
+        let fallback_pool = pool_for(&self.repository, &job.function, &job.arguments);
+        Some(archive::Plan { key, build, run, fallback, fallback_pool })
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull

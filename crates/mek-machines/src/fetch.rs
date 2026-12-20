@@ -299,7 +299,10 @@ pub fn handoff(
 ) -> (Handoff, Handoff) {
     let name = handoff_object(repository, commit, key);
     let end = |method: &str| Some(bucket.presign(method, &name, now, life));
-    (Handoff { path: path.to_owned(), get: None, put: end("PUT") }, Handoff { path: path.to_owned(), get: end("GET"), put: None })
+    (
+        Handoff { key: key.to_owned(), path: path.to_owned(), get: None, put: end("PUT") },
+        Handoff { key: key.to_owned(), path: path.to_owned(), get: end("GET"), put: None },
+    )
 }
 
 /// The key of a fetch phase: SHA-256 over [`FORMAT`], the files that declare what it fetches (path and

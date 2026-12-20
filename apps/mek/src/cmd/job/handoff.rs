@@ -1,7 +1,10 @@
 //! A file one job hands to others of its run through the store (#407, `mek_machines::job::Handoff`): a partitioned
-//! `test()`'s archive of test binaries, built once and fetched by each runner. Like the fetch phase's, it runs as this
+//! `test()`'s archive of test binaries, built once and fetched by each share. Like the fetch phase's, it runs as this
 //! program's user (root on a machine) with the network, outside the job's command, and the signed URL stays in
 //! `--scratch`, out of the job's reach.
+//!
+//! A failure to put or get says [`HANDOFF_FAILED`] first: the report is `Broken` and mek runs the call on its own
+//! machine instead, as it would without a handoff.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,14 +12,17 @@ use std::time::Instant;
 
 use anyhow::Context as _;
 use mek_machines::fetch::inside;
-use mek_machines::job::{Ending, Handoff, MAX_HANDOFF, Phases, Spec};
+use mek_machines::job::{Ending, HANDOFF_FAILED, Handoff, MAX_HANDOFF, Phases, Spec};
 
 use super::Tools;
-use super::fetching::{config, put, say};
+use super::fetching::{config, say};
 
-/// Where the handoff's file is in the job's home, or why its path is no good.
+/// Where the handoff's file is in the job's home, or why its path is no good. Not on a warm slot: the archive holds
+/// the build's `target/`, which the shares put back where the build had it, in a source at the same path, and a slot's
+/// source and target directory are not a clean machine's.
 fn file(h: &Handoff, home: &Path) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(inside(&h.path), "`{}` isn't a path inside the job's home", h.path);
+    anyhow::ensure!(super::job_cache().is_none(), "a job with a handoff runs on a clean machine, not a warm slot");
     Ok(home.join(&h.path))
 }
 
@@ -24,16 +30,19 @@ fn file(h: &Handoff, home: &Path) -> anyhow::Result<PathBuf> {
 /// fails the job as broken: its builder failed or never put it, and a command without it can't run.
 pub(super) async fn restore(h: &Handoff, t: &Tools<'_>) -> anyhow::Result<()> {
     let Some(url) = &h.get else { return Ok(()) };
-    let target = file(h, t.home)?;
+    let failed = |e: anyhow::Error| anyhow::anyhow!("{HANDOFF_FAILED}: fetching {} from the run's build: {e:#}", h.path);
+    let target = file(h, t.home).map_err(failed)?;
     super::make_private(t.scratch)?;
     let began = Instant::now();
     let parent = target.parent().context("a path with no parent")?;
     std::fs::create_dir_all(parent).with_context(|| format!("making {}", parent.display()))?;
     let part = target.with_extension("part");
-    let got = fetch(url, &part, t.scratch);
-    if let Err(e) = got {
+    // Nothing the home held before, a link least of all, is written through.
+    let _ = std::fs::remove_file(&part);
+    let _ = std::fs::remove_file(&target);
+    if let Err(e) = fetch(url, &part, t.scratch) {
         let _ = std::fs::remove_file(&part);
-        return Err(e.context(format!("fetching {} from the run's other job (is its build done and put?)", h.path)));
+        return Err(failed(e));
     }
     std::fs::rename(&part, &target)?;
     t.host.give(&target)?;
@@ -61,23 +70,67 @@ pub(super) async fn after(spec: &Spec, t: &Tools<'_>, ending: Ending, summary: S
     phases.publish_ms = super::ms(began.elapsed());
     match put {
         Ok(()) => (ending, summary),
-        Err(e) => (Ending::Broken, format!("{} passed, but its file for the run's other jobs wasn't put: {e:#}", spec.function)),
+        Err(e) => {
+            (Ending::Broken, format!("{HANDOFF_FAILED}: {} passed, but its file for the run's other jobs wasn't put: {e:#}", spec.function))
+        }
     }
 }
 
+/// Opens the file the command wrote, as this program (root) must: its directories checked to lead nowhere else, then the
+/// file itself opened once, refusing a link (`O_NOFOLLOW`), and checked on that descriptor to be a regular file. Nothing
+/// of the job runs any more (the caller ended it), so the path can't change between the checks; what is uploaded is what
+/// was opened, never a path looked up again.
+#[cfg(unix)]
+fn written(h: &Handoff, home: &Path) -> anyhow::Result<(std::fs::File, u64)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let source = file(h, home)?;
+    // Not found is the command's own doing; everything below is about what it left in the way.
+    std::fs::symlink_metadata(&source).with_context(|| format!("the command passed but wrote no {}", h.path))?;
+    let parent = source.parent().context("a path with no parent")?;
+    let (real, root) = (std::fs::canonicalize(parent)?, std::fs::canonicalize(home)?);
+    anyhow::ensure!(real.starts_with(&root), "{} is reached through a link", h.path);
+    let opened = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&source);
+    let opened =
+        opened.with_context(|| format!("the command passed but left no {} that can be opened without following a link", h.path))?;
+    let meta = opened.metadata()?;
+    anyhow::ensure!(meta.is_file(), "{} isn't a regular file", h.path);
+    Ok((opened, meta.len()))
+}
+
+#[cfg(not(unix))]
+fn written(_: &Handoff, _: &Path) -> anyhow::Result<(std::fs::File, u64)> {
+    anyhow::bail!("a handoff is put from a Unix machine")
+}
+
+/// `PUT`s what `file` holds, read from the descriptor on curl's standard input with its length said, as the store wants
+/// (no chunked upload), through a config so the URL is in no process's arguments.
+#[expect(clippy::disallowed_methods, reason = "once per handoff: curl puts the file")]
+fn upload(url: &str, file: std::fs::File, bytes: u64, scratch: &Path) -> anyhow::Result<()> {
+    let config = config(scratch, "handoff-put", url)?;
+    let out = Command::new("curl")
+        .args(["-fsS", "--retry", "0", "-K"])
+        .arg(&config)
+        .args(["-T", "-", "-H", "Transfer-Encoding:", "-H", "Expect:", "-H"])
+        .arg(format!("Content-Length: {bytes}"))
+        .stdin(Stdio::from(file))
+        .output();
+    let _ = std::fs::remove_file(&config);
+    let out = out.context("starting curl")?;
+    anyhow::ensure!(out.status.success(), "curl failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
 /// Puts the file the command wrote to the store, after the command passed. An error is the job's: the others would
-/// wait for a file that isn't there, so the job's report says why and none of them starts a command.
+/// wait for a file that isn't there, so the job's report says why and none of them starts from it.
 async fn publish(h: &Handoff, t: &Tools<'_>) -> anyhow::Result<()> {
     let Some(url) = &h.put else { return Ok(()) };
-    let source = file(h, t.home)?;
-    let bytes = std::fs::metadata(&source)
-        .with_context(|| format!("the command passed but wrote no {}", h.path))
-        .and_then(|m| if m.is_file() { Ok(m.len()) } else { anyhow::bail!("{} isn't a file", h.path) })?;
+    // First: what the job left running could swap the path while it is checked.
+    t.host.end_job_processes();
+    let (opened, bytes) = written(h, t.home)?;
     anyhow::ensure!(bytes <= MAX_HANDOFF, "{} is {bytes} bytes, over the {MAX_HANDOFF} mek puts in one object", h.path);
     super::make_private(t.scratch)?;
-    t.host.end_job_processes();
     let began = Instant::now();
-    put(url, &source, t.scratch).with_context(|| format!("putting {}", h.path))?;
+    upload(url, opened, bytes, t.scratch).with_context(|| format!("putting {}", h.path))?;
     say(t, format!("mek job: put {}: {bytes} bytes in {} ms\n", h.path, began.elapsed().as_millis())).await;
     Ok(())
 }

@@ -18,7 +18,7 @@ use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
 use mek_machines::Size;
 use mek_machines::dispatch::Done;
-use mek_machines::job::{Ending, Spec};
+use mek_machines::job::{Ending, HANDOFF_FAILED, Spec};
 use mek_machines::money::Cents;
 use mek_machines::provider::Pool;
 
@@ -28,8 +28,18 @@ use crate::pipeline::time_line;
 /// A build on its way or done, which every share of its group waits for.
 pub(crate) type Build = Shared<BoxFuture<'static, Result<Done, String>>>;
 
-/// The builds of one run, by [`key`].
-pub(crate) type Builds = BTreeMap<String, Build>;
+/// The builds of one run, by [`key`]. When the run is dropped (a newer push supersedes it), the shares still waiting
+/// for a build start no machine: the build, already on its machine, ends as it would.
+pub(crate) struct Builds {
+    known: BTreeMap<String, Build>,
+    alive: tokio::sync::watch::Sender<()>,
+}
+
+impl Default for Builds {
+    fn default() -> Self {
+        Builds { known: BTreeMap::new(), alive: tokio::sync::watch::channel(()).0 }
+    }
+}
 
 /// What a partitioned `test()` call is: the build it shares and the run that is its own.
 pub(crate) struct Plan {
@@ -37,10 +47,12 @@ pub(crate) struct Plan {
     pub key: String,
     /// `cargo nextest archive`, putting its file to the store.
     pub build: Spec,
-    /// The warm slot the build may take, as any build does.
-    pub pool: Option<Pool>,
     /// This share's tests, from the archive.
     pub run: Spec,
+    /// This share's call as one command that builds and runs, with the warm slot it may take: what runs when the
+    /// archive could not be handed over (the store refused it, or it is over the limit).
+    pub fallback: Spec,
+    pub fallback_pool: Option<Pool>,
 }
 
 /// What the shares that take one build have in common: the group's build options, the commit and the workspace.
@@ -53,10 +65,17 @@ pub(crate) fn key(group: &str, commit: &str, workspace: &str) -> String {
     ctx.finish().as_ref().iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Whether a build's answer is the code's, not the machine's: it passed, or its command failed or ran out of time. One
-/// that got none is no build another share should wait for again.
+/// Whether a build's answer is the code's, not the machine's: it passed, or its command failed or ran out of time, or
+/// the archive could not be handed over (which another build would not change). One that got none is no build another
+/// share should wait for again.
 fn answered(done: &Result<Done, String>) -> bool {
-    matches!(done, Ok(done) if matches!(done.report.as_ref().map(|r| r.ending), Some(Ending::Passed | Ending::Failed | Ending::TimedOut)))
+    matches!(done, Ok(done) if matches!(done.report.as_ref().map(|r| r.ending), Some(Ending::Passed | Ending::Failed | Ending::TimedOut))
+        || no_handoff(done))
+}
+
+/// Whether the job ended because the archive could not be put or fetched (`HANDOFF_FAILED`): not the code's fault.
+fn no_handoff(done: &Done) -> bool {
+    done.report.as_ref().is_some_and(|r| r.ending == Ending::Broken && r.summary.starts_with(HANDOFF_FAILED))
 }
 
 fn passed(done: &Done) -> bool {
@@ -64,7 +83,8 @@ fn passed(done: &Done) -> bool {
 }
 
 /// Starts this share: the group's build if no share has, then, once the archive is there, the share's own machine.
-/// The task ends as the share's machine job does, or with the build's failure.
+/// The task ends as the share's machine job does, or with the build's failure. When the archive could not be handed
+/// over, in either direction, the share runs as a call with no `archive` would: its own machine builds and runs.
 pub(crate) fn dispatch(
     builds: &mut Builds,
     machines: &Arc<dyn Machines>,
@@ -73,24 +93,37 @@ pub(crate) fn dispatch(
     size: Size,
     plan: Plan,
 ) -> tokio::task::JoinHandle<Result<Done, String>> {
-    let (build, owner) = match builds.get(&plan.key) {
+    let (build, owner) = match builds.known.get(&plan.key) {
         Some(known) if known.peek().is_none_or(answered) => (known.clone(), false),
         _ => {
-            let running = tokio::spawn(machines.run(tenant.clone(), plan.pool, job.clone(), size, plan.build));
+            // On a clean machine, as the shares: both must see the source and `target/` where the build did.
+            let running = tokio::spawn(machines.run(tenant.clone(), None, job.clone(), size, plan.build));
             let build: Build =
                 async move { running.await.unwrap_or_else(|e| Err(format!("the build's task ended: {e}"))) }.boxed().shared();
-            builds.insert(plan.key, build.clone());
+            builds.known.insert(plan.key, build.clone());
             (build, true)
         }
     };
     let machines = machines.clone();
-    let run = plan.run;
+    let (run, fallback, fallback_pool) = (plan.run, plan.fallback, plan.fallback_pool);
+    let mut alive = builds.alive.subscribe();
     tokio::spawn(async move {
-        let built = build.await?;
-        if !passed(&built) {
+        let built = tokio::select! {
+            built = build => built?,
+            _ = alive.changed() => return Err("the run ended before the build did".to_owned()),
+        };
+        let own = |spec: Spec, pool: Option<Pool>| machines.run(tenant.clone(), pool, job.clone(), size, spec);
+        let mut done = if passed(&built) {
+            if alive.has_changed().is_err() {
+                return Err("the run ended before this share started".to_owned());
+            }
+            let done = own(run, None).await?;
+            if no_handoff(&done) { own(fallback, fallback_pool).await? } else { done }
+        } else if no_handoff(&built) {
+            own(fallback, fallback_pool).await?
+        } else {
             return Ok(if owner { built } else { not_run(built) });
-        }
-        let mut done = machines.run(tenant, None, job, size, run).await?;
+        };
         if owner {
             fold(&mut done, &built);
         }
@@ -140,6 +173,66 @@ mod tests {
             cost: Cents(cents),
             timing: Timing::default(),
         }
+    }
+
+    /// Machines whose build waits to be released, and that count the jobs they were asked to run.
+    struct Held {
+        gate: Arc<tokio::sync::Notify>,
+        runs: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl Machines for Held {
+        fn run(&self, _tenant: String, _pool: Option<Pool>, _job: String, _size: Size, spec: Spec) -> crate::Running {
+            let build = spec.handoff.as_ref().is_some_and(|h| h.put.is_some());
+            self.runs.lock().expect("lock").push(build);
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                if build {
+                    gate.notified().await;
+                }
+                Ok(done(Some(Ending::Passed), 1))
+            })
+        }
+    }
+
+    fn spec(put: bool) -> Spec {
+        use mek_machines::job::{Handoff, Network, Source};
+        Spec {
+            id: String::new(),
+            function: "test".to_owned(),
+            source: Source::Tarball { url: "https://x/t".to_owned(), token: "t".to_owned(), commit: "abc".to_owned() },
+            workspace: String::new(),
+            prepare: Vec::new(),
+            fetch: mek_machines::fetch::Fetch::default(),
+            git: false,
+            argv: Vec::new(),
+            env: BTreeMap::new(),
+            time_limit_secs: 60,
+            overlay: Vec::new(),
+            network: Network::None,
+            handoff: Some(Handoff {
+                key: "k".to_owned(),
+                path: "a".to_owned(),
+                get: (!put).then(|| "https://x/g".to_owned()),
+                put: put.then(|| "https://x/p".to_owned()),
+            }),
+        }
+    }
+
+    /// A run that ends (a newer push supersedes it) while the build is on its machine starts no share's machine.
+    #[tokio::test]
+    async fn a_run_that_ended_starts_no_share_machine() {
+        let held = Arc::new(Held { gate: Arc::new(tokio::sync::Notify::new()), runs: std::sync::Mutex::default() });
+        let machines: Arc<dyn Machines> = held.clone();
+        let mut builds = Builds::default();
+        let plan = Plan { key: "k".to_owned(), build: spec(true), run: spec(false), fallback: spec(false), fallback_pool: None };
+        let share = dispatch(&mut builds, &machines, "t".to_owned(), "j".to_owned(), Size::PERFORMANCE_8X, plan);
+        tokio::task::yield_now().await;
+        drop(builds);
+        held.gate.notify_one();
+        let ended = share.await.expect("the task ends");
+        assert!(ended.is_err(), "{ended:?}");
+        assert_eq!(*held.runs.lock().expect("lock"), [true], "only the build was started, no share");
     }
 
     #[test]

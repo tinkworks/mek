@@ -1882,7 +1882,11 @@ mod tests {
             let report = ending.map(|ending| mek_machines::job::Report {
                 ending,
                 exit: Some(if ending == mek_machines::job::Ending::Passed { 0 } else { 101 }),
-                summary: "nextest ran".to_owned(),
+                summary: if ending == mek_machines::job::Ending::Broken {
+                    format!("{}: the store said no", mek_machines::job::HANDOFF_FAILED)
+                } else {
+                    "nextest ran".to_owned()
+                },
                 phases: mek_machines::job::Phases::default(),
             });
             let done = mek_machines::dispatch::Done {
@@ -1927,7 +1931,8 @@ mod tests {
         (app, machines)
     }
 
-    const TWO_SHARES: &str = "await Promise.all([test({ partition: \"1/2\" }), test({ partition: \"2/2\" })]);";
+    const TWO_SHARES: &str =
+        "await Promise.all([test({ partition: \"1/2\", archive: true }), test({ partition: \"2/2\", archive: true })]);";
 
     /// The shares of a partitioned `test()` take one build (#407): one machine runs `cargo nextest archive` and puts
     /// the archive, and then each share's machine gets it and runs its tests, with no build and no `cargo fetch`.
@@ -2005,12 +2010,75 @@ mod tests {
         assert!(specs.iter().all(is_build), "no share starts from an archive that wasn't made: {:?}", specs.len());
     }
 
+    /// An archive that could not be handed over, put or fetched, is no failure of the repository: each share runs as a
+    /// call with no `archive` would, on a machine that builds and runs (#407).
+    #[tokio::test]
+    async fn an_archive_that_could_not_be_handed_over_falls_back_to_a_build_per_share() {
+        use mek_machines::job::Ending;
+        // The store refuses the build's file.
+        let (app, machines) = archiving_app(TWO_SHARES, true, |spec| Some(if is_build(spec) { Ending::Broken } else { Ending::Passed }));
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&machines.specs).clone();
+        let own = specs.iter().filter(|s| s.handoff.is_none()).count();
+        assert_eq!(
+            (specs.len(), own),
+            (3, 2),
+            "one build, then each share builds for itself: {:?}",
+            specs.iter().map(|s| &s.argv).collect::<Vec<_>>()
+        );
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"));
+        // A share that can't fetch what the build put.
+        let (app, machines) = archiving_app(TWO_SHARES, true, |spec| {
+            Some(if spec.handoff.as_ref().is_some_and(|h| h.get.is_some()) { Ending::Broken } else { Ending::Passed })
+        });
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&machines.specs).clone();
+        assert_eq!(specs.len(), 5, "a build, two shares and their two fallbacks");
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"));
+    }
+
+    /// Two groups of shares on one commit are different dispatches, for the build and for every share: a share's own
+    /// command names no packages, features, profile or `env`, so after a restart one group's share could have taken the
+    /// other's machine, and its report, by the key alone (#407).
+    #[tokio::test]
+    async fn the_builds_and_shares_of_different_groups_are_different_dispatches() {
+        use mek_machines::job::Ending;
+        let groups = [
+            r#"packages: ["a"]"#,
+            r#"packages: ["b"]"#,
+            r#"features: ["x"]"#,
+            r#"profile: "ci""#,
+            r#"env: { A: "1" }"#,
+            "noDefaultFeatures: true",
+            "incremental: false",
+        ];
+        let mut keys = Vec::new();
+        for group in groups {
+            let share = |m: u8| format!("test({{ {group}, partition: \"{m}/2\", archive: true }})");
+            let program = format!("await Promise.all([{}, {}]);", share(1), share(2));
+            let (app, machines) = archiving_app(&program, true, |_| Some(Ending::Passed));
+            app.deliver("opened");
+            app.work().await;
+            let specs = mek_core::clock::lock(&machines.specs).clone();
+            assert_eq!(specs.len(), 3, "{group}: {:?}", app.named());
+            keys.push((group, specs.iter().map(crate::machines::dispatch_key).collect::<Vec<_>>()));
+        }
+        let mut all: Vec<&String> = keys.iter().flat_map(|(_, k)| k.iter()).collect();
+        let total = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), total, "no two jobs of different groups, nor a build and a share, share a key: {keys:?}");
+    }
+
     /// Without a bucket to hand the archive through, or for a call with no `partition`, nothing changes: every machine
     /// builds and runs as before.
     #[tokio::test]
     async fn without_a_bucket_or_a_partition_every_machine_builds_as_before() {
         use mek_machines::job::Ending;
-        for (program, bucket, count) in [(TWO_SHARES, false, 2), ("await test();", true, 1)] {
+        let unasked = "await Promise.all([test({ partition: \"1/2\" }), test({ partition: \"2/2\" })]);";
+        for (program, bucket, count) in [(TWO_SHARES, false, 2), (unasked, true, 2), ("await test();", true, 1)] {
             let (app, machines) = archiving_app(program, bucket, |_| Some(Ending::Passed));
             app.deliver("opened");
             app.work().await;

@@ -89,6 +89,9 @@ pub struct Spec {
 /// one run knows its name, so it is not main's cache ([docs/design.md], "Who may write the cache").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
+    /// Names the file in the run, as its object does: the same for every job that puts or gets it, so two jobs of one
+    /// run with different archives are two dispatches (`mek-github`'s `dispatch_key`).
+    pub key: String,
     /// Where the file is, relative to the job's home, inside it (no `..`): the command writes or reads it there.
     pub path: String,
     /// A signed URL to fetch it from before the command; the machine checks nothing but that it came.
@@ -98,6 +101,10 @@ pub struct Handoff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub put: Option<String>,
 }
+
+/// What a report's summary starts with when a job could not put or get its [`Handoff`]: not the command's fault, so mek
+/// builds the call on its own machine as it would without one.
+pub const HANDOFF_FAILED: &str = "mek handoff failed";
 
 /// The largest file a handoff puts: one `PUT` to the store, whose single upload ends at 5 GiB.
 pub const MAX_HANDOFF: u64 = 4 << 30;
@@ -322,8 +329,10 @@ mod tests {
         assert!(!json.contains(r#""fetch":"#), "a spec with no fetch phase reads as before: {json}");
         assert!(!json.contains("handoff"), "a spec with no handoff reads as before: {json}");
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), spec);
-        let handed =
-            Spec { handoff: Some(Handoff { path: "a.tar.zst".to_owned(), get: None, put: Some("https://x/y".to_owned()) }), ..spec };
+        let handed = Spec {
+            handoff: Some(Handoff { key: "k".to_owned(), path: "a.tar.zst".to_owned(), get: None, put: Some("https://x/y".to_owned()) }),
+            ..spec
+        };
         let json = serde_json::to_string(&handed).expect("json");
         assert!(json.contains(r#""put":"https://x/y""#) && !json.contains(r#""get""#), "{json}");
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), handed);

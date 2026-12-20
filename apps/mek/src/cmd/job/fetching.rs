@@ -324,7 +324,7 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
 
 /// `PUT`s `file` to `url` with `curl -T`, through a config so the URL is in no process's arguments.
 #[expect(clippy::disallowed_methods, reason = "once per cache part: curl puts it")]
-pub(super) fn put(url: &str, file: &Path, scratch: &Path) -> anyhow::Result<()> {
+fn put(url: &str, file: &Path, scratch: &Path) -> anyhow::Result<()> {
     let config = config(scratch, "save", url)?;
     let out = Command::new("curl").args(["-fsS", "--retry", "2", "-K"]).arg(&config).arg("-T").arg(file).stdin(Stdio::null()).output();
     let _ = std::fs::remove_file(&config);

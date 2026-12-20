@@ -49,6 +49,8 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["http1", "http2", "client", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-auto", "server-graceful", "service", "client-legacy", "http1", "http2"] }
+# O_NOFOLLOW for the handoff file (apps/mek/src/cmd/job/handoff.rs): a constant only, no `unsafe`.
+libc = { version = "0.2", default-features = false }
 # The language pipelines are written in (docs/design.md); mek-github runs them. Without
 # `locale` (6 MB more in the binary) and `preserve-order`, which would turn it on in every crate's serde_json.
 psychoscript = { version = "0.9", default-features = false, features = ["compiler"] }
