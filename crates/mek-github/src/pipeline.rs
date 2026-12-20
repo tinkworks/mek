@@ -47,7 +47,7 @@ type Polling<'a> = std::pin::Pin<
 const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
-/// (`one-unit = "=x.y.z"`; a test compares them).
+/// (`Cargo.lock` has it; a test compares them).
 const ONE_UNIT: &str = "one-unit 0.3.5";
 
 /// Where a repository has its pipeline.
@@ -2354,13 +2354,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plans_reuse_key_names_the_one_unit_the_workspace_pins() {
-        let manifest = include_str!("../../../Cargo.toml");
-        let pinned = manifest
-            .lines()
-            .find_map(|line| line.strip_prefix("one-unit = ")?.split("version = \"=").nth(1)?.split('"').next())
-            .expect("the workspace pins one-unit with `=`");
-        assert_eq!(ONE_UNIT, format!("one-unit {pinned}"));
+    fn plans_reuse_key_names_the_one_unit_the_workspace_locks() {
+        let lock = include_str!("../workspace-Cargo.lock");
+        let locked = lock
+            .split("[[package]]")
+            .find(|package| package.lines().any(|line| line == "name = \"one-unit\""))
+            .and_then(|package| package.lines().find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"')))
+            .expect("Cargo.lock locks one-unit");
+        assert_eq!(ONE_UNIT, format!("one-unit {locked}"));
     }
 
     #[test]
