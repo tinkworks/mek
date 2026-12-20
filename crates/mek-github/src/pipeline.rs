@@ -1254,7 +1254,8 @@ impl Context<'_> {
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
     /// request's job reads its own level, then main's, and writes its own. A merge group's (no `number`: it is not a
     /// pull request, though it can have a machine, for one of the repository's own pull requests alone) reads main's and
-    /// writes nothing.
+    /// writes nothing. That holds for this cache; `spec()`'s shared level (what cargo-xwin downloads, for `lint`, `docs`
+    /// and `check` for Windows) still has a `put` for a group until mek#517 lands.
     fn fetch_cache_for(&self, key: &str, paths: &[&str], limit_secs: u64) -> Option<fetch::Cache> {
         let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
         self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {

@@ -684,7 +684,7 @@ A machine runs dependencies that nobody here wrote, and they could leave a bad f
 - **Answers from a merge group's machine:** the group's own, in a scope that no run of another scope reads, main's
   included: the group may never land, and a fork's pull request with the same files must not take what it made.
   A machine starts for a group only when it is one of the repository's own pull requests alone, as GitHub says, and
-  mek has a passed run of that pull request's newest commit whose files are GitHub's merge of it and have the group's
+  mek's newest finished run of that pull request's newest commit passed, on files that are GitHub's merge of it and have the group's
   tree (owner, 2026-12-20). The same code as the pull request passed with is instant: the group takes each passed
   answer that run's machine made, for the same call and the same inputs, and for a call with no named inputs. Not
   `actions()` (it names the merge commit), a job that reads git, nor what names the commit or the base (`plan`,

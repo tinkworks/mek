@@ -335,7 +335,7 @@ and never carries the bytes. Its variables, all needed, none with a default: `ME
 (`https://<account>.r2.cloudflarestorage.com`), `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, and
 `MEK_CACHE_REGION` (default `auto`). Without them a job downloads everything every time. A pull request's
 level is `pr-<number>`. A merge group that has a machine reads
-main's level and writes nothing.
+main's level and writes nothing. Not yet true for `lint`, `docs` and `check` for Windows: `spec()` still gives every run, a group's too, the shared level with a `put` for what cargo-xwin downloads, until #517 lands after this.
 Main's level is written by the run that a push to the default branch starts, and only by it
 ([Main's own run](design.md#mains-own-run)). A pull request's level
 should go when it closes: a lifecycle rule on `fetch/*/*/pr-*` that expires objects after 14 days does that

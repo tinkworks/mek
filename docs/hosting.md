@@ -257,6 +257,20 @@ added at any time:
 | --- | --- | --- |
 | Merge queues | read | the `merge_group` event |
 
+Recording an organization's first owner (#481) needs one more, which the owner adds in the App's settings. It
+can be added at any time, because no other token asks for it: the only request that does asks for a token of
+its own, `members: read` and no repository, and never `PERMISSIONS`'. GitHub refuses a token that asks for more
+than the installation has accepted, so the check must not share a token. GitHub lets only an organization's
+owners install an App that asks for an organization permission (docs.github.com, "Installing a GitHub App from
+a third party"), which is what makes the installer an owner here.
+
+| Permission | Level | For |
+| --- | --- | --- |
+| Members (organization) | read | `GET /orgs/{org}/memberships/{username}`: whether the installer is an active owner |
+
+Until an installation accepts it, only this check has no answer: the token is refused, nobody is recorded and
+the log says why; everything else goes on.
+
 and the event `Merge group`, subscribed in the App's settings. A `checks_requested` group on the default
 branch gets the checks of the base's pipeline (never one that the group brings) on the group's own commit,
 or the check on `Cargo.lock` where the base has no pipeline. Its run is the group's own
@@ -267,7 +281,7 @@ and the merge queue is turned on.
 **A group gets a machine only when mek knows whose pull requests it holds.** mek asks GitHub and its own
 runs, never the branch's name (which anyone with push access can give a branch; it is only the pull request to ask
 about). A group is one pull request's when its commit is the one commit after the queue's base, GitHub says that
-pull request is open and for the default branch, and mek has a run of the pull request's newest commit that passed,
+pull request is open and for the default branch, and mek's newest finished run of the pull request's newest commit passed,
 on GitHub's merge of exactly that commit, with the tree of the group's commit: the group holds the code the pull
 request passed with. The proof is mek's record of the run, not the merge that GitHub shows now, so a pull request
 pushed to since is not known. Then the group has the rights that pull request has alone: a fork's gets no machine,

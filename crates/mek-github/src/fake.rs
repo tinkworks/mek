@@ -65,6 +65,21 @@ pub fn delivery_with_time(action: &str, number: u64, updated_at: Option<&str>) -
     .into_bytes()
 }
 
+/// An `installation` event as GitHub documents it: the App installed on the organization `acme` by its owner
+/// `olive`, with no requester. Tests change what a case is about, then serialize it.
+pub fn installation_event(action: &str) -> Value {
+    json!({
+        "action": action,
+        "installation": {
+            "id": INSTALLATION,
+            "app_id": APP_ID,
+            "account": {"login": "acme", "id": 1, "type": "Organization"},
+        },
+        "requester": null,
+        "sender": {"login": "olive", "id": 2, "type": "User"},
+    })
+}
+
 /// The body of a `workflow_run` event.
 pub fn run_delivery(action: &str, run: u64, head_branch: &str, head_sha: &str, conclusion: Option<&str>) -> Vec<u8> {
     json!({
@@ -184,6 +199,29 @@ pub enum Trouble {
     TokenAsText,
 }
 
+/// A timer that never fires: for a limit that no test means to reach, so that a store that has to wait for a
+/// moment isn't given up on (an instant timer fires at the first wait).
+pub struct NeverFires;
+
+impl mek_core::retry::Sleeper for NeverFires {
+    fn sleep(&self, _: std::time::Duration) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+}
+
+/// How `GET /orgs/{org}/memberships/{username}` goes wrong, for a token that may ask.
+#[derive(Clone, Copy)]
+pub enum MembershipTrouble {
+    /// 403, as for a token without the permission.
+    Forbidden,
+    /// 200 with a body that isn't a membership.
+    Unreadable,
+    /// 200 for another person.
+    Another,
+    /// 200 with the person's login in other letters than asked: GitHub's logins are not case-sensitive.
+    OtherCase,
+}
+
 /// GitHub's merge of a pull request into its target: made as a commit, a conflict, or not made yet.
 enum Merge {
     Pending,
@@ -245,6 +283,15 @@ struct State {
     dispatched_reads: BTreeMap<u64, u32>,
     /// The tokens that may write to Issues.
     issues_tokens: Vec<String>,
+    /// Each organization member, by lowercased organization and person: role and state, as GitHub says them.
+    members: BTreeMap<(String, String), (String, String)>,
+    /// Whether the installation has accepted the "Members: read" permission (it has unless a test says).
+    members_refused: bool,
+    /// How the membership answers go wrong, if a test says.
+    membership_trouble: Option<MembershipTrouble>,
+    /// The tokens that may read members, and every membership asked for, as `org/person`.
+    members_tokens: Vec<String>,
+    memberships_asked: Vec<String>,
     /// The pull request each merge commit came from.
     merged: BTreeMap<String, u64>,
     /// Every issue, oldest first; numbered from 1000 up.
@@ -487,6 +534,27 @@ impl FakeGithub {
         lock(&self.state).checks.clear();
     }
 
+    /// `user` is a member of the organization `org`, with this role and state (`admin`, `active`: an owner).
+    pub fn member(&self, org: &str, user: &str, role: &str, state: &str) {
+        lock(&self.state).members.insert((org.to_ascii_lowercase(), user.to_ascii_lowercase()), (role.to_owned(), state.to_owned()));
+    }
+
+    /// The installation hasn't accepted the "Members: read" permission: the token that asks for it is refused,
+    /// and every other token goes on.
+    pub fn refuse_members_token(&self) {
+        lock(&self.state).members_refused = true;
+    }
+
+    /// The membership answers go wrong like this.
+    pub fn membership_goes_wrong(&self, how: MembershipTrouble) {
+        lock(&self.state).membership_trouble = Some(how);
+    }
+
+    /// The memberships asked for, as `org/person`.
+    pub fn memberships_asked(&self) -> Vec<String> {
+        lock(&self.state).memberships_asked.clone()
+    }
+
     pub fn trouble(&self, trouble: Trouble) {
         let mut state = lock(&self.state);
         match trouble {
@@ -686,6 +754,8 @@ impl FakeGithub {
         let body: Value = serde_json::from_slice(body).unwrap_or_default();
         let answer = if path == format!("/app/installations/{INSTALLATION}/access_tokens") && *method == Method::POST {
             if self.is_app(&bearer) { state.token(&body) } else { refused(StatusCode::UNAUTHORIZED) }
+        } else if let Some(rest) = path.strip_prefix("/orgs/").filter(|_| *method == Method::GET) {
+            state.membership(rest, &bearer)
         } else if path == format!("/repos/{REPOSITORY}/installation") && *method == Method::GET {
             if self.is_app(&bearer) { ok(&json!({"id": INSTALLATION})) } else { refused(StatusCode::UNAUTHORIZED) }
         } else if path == "/app/hook/deliveries?per_page=100" && *method == Method::GET {
@@ -723,17 +793,52 @@ impl FakeGithub {
 }
 
 impl State {
+    /// `GET /orgs/{org}/memberships/{username}`: only a token with the members permission may ask; the names
+    /// are compared without regard to letter case, as GitHub does.
+    fn membership(&mut self, rest: &str, bearer: &str) -> Answered {
+        let Some((org, user)) = rest.split_once("/memberships/") else { return refused(StatusCode::NOT_FOUND) };
+        self.memberships_asked.push(format!("{org}/{user}"));
+        if !self.members_tokens.iter().any(|t| t == bearer) {
+            return refused(StatusCode::FORBIDDEN);
+        }
+        let shown = match self.membership_trouble {
+            Some(MembershipTrouble::Forbidden) => return refused(StatusCode::FORBIDDEN),
+            Some(MembershipTrouble::Unreadable) => return ok(&json!("a membership")),
+            Some(MembershipTrouble::Another) => "someone-else".to_owned(),
+            Some(MembershipTrouble::OtherCase) => user.to_ascii_uppercase(),
+            None => user.to_owned(),
+        };
+        match self.members.get(&(org.to_ascii_lowercase(), user.to_ascii_lowercase())) {
+            Some((role, state)) => ok(&json!({
+                "role": role,
+                "state": state,
+                "user": {"login": shown},
+                "organization": {"login": org},
+            })),
+            None => refused(StatusCode::NOT_FOUND),
+        }
+    }
+
     fn token(&mut self, body: &Value) -> Answered {
         // The pull requests' tokens, or the bisect's, which alone may write to Actions.
         let asked = |permissions: &[(&str, &str)]| body["permissions"] == json!(permissions.iter().copied().collect::<BTreeMap<_, _>>());
         let name = REPOSITORY.split_once('/').map(|(_, name)| name);
         let actions = asked(crate::bisect::PERMISSIONS);
         let issues = asked(crate::red_main::PERMISSIONS);
-        if body["repositories"] != json!([name]) || !(asked(PERMISSIONS) || actions || issues) {
+        // The members token: that permission alone, no repository. An installation that hasn't accepted it
+        // refuses it, as it refuses every token that asks for more than it has.
+        let members = asked(crate::api::Github::MEMBERS) && body.get("repositories").is_none();
+        if members && self.members_refused {
+            return refused(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        if !members && (body["repositories"] != json!([name]) || !(asked(PERMISSIONS) || actions || issues)) {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
         }
         let token = format!("ghs_FakeInstallationToken{:04}", self.tokens.len());
         self.tokens.push(token.clone());
+        if members {
+            self.members_tokens.push(token.clone());
+        }
         if actions {
             self.actions_tokens.push(token.clone());
         }
