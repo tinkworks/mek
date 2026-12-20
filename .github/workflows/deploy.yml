@@ -85,21 +85,28 @@ jobs:
         # shared-cpu-8x Fly builder (2026-12-19) it was still compiling after 28 min, with most of the web stage left.
         #
         # The web app (ci/Dockerfile's `web` and `first` stages) is most of that time and changes far less often than
-        # the server. Its inputs are app/ and the Rune and wasm-bindgen versions in ci/Dockerfile: their hash goes on
-        # the machine as MEK_APP_KEY, and when the live machine already has this key, its image's /app is reused
-        # (`APP_FROM`) and those stages are skipped.
+        # the server. Its inputs (scripts/ci/web-key.sh: every file those two stages copy except the ones
+        # scripts/ci/web-key.ignore names with a reason, and the stages' text with the Rune and wasm-bindgen versions) are hashed into MEK_APP_KEY on the machine, and when the live machine already
+        # has this key, its image's /app is reused (`APP_FROM`) and those stages are skipped.
         run: |
-          key="$(git rev-parse HEAD:app)-$(grep -E '^ARG (RUNE_REV|WASM_BINDGEN)=' ci/Dockerfile | sha256sum | cut -c1-16)"
-          live="$(flyctl machines list --app "$FLY_APP" --json \
-            | jq -r --arg key "$key" 'map(select(.config.env.MEK_APP_KEY == $key)) | .[0].config.image // empty')" || live=""
+          # No key (git or the script failed): build the web app, never reuse, and set no MEK_APP_KEY, so the next
+          # deploy can't reuse this one's app on a key that was never checked.
           reuse=()
-          if [[ -n "$live" ]]; then
-            echo "The web app is unchanged: reusing it from $live"
-            reuse=(--build-arg "APP_FROM=$live")
+          appkey=()
+          if key="$(scripts/ci/web-key.sh)" && [[ -n "$key" ]]; then
+            appkey=(-e "MEK_APP_KEY=$key")
+            live="$(flyctl machines list --app "$FLY_APP" --json \
+              | jq -r --arg key "$key" 'map(select(.config.env.MEK_APP_KEY == $key)) | .[0].config.image // empty')" || live=""
+            if [[ -n "$live" ]]; then
+              echo "The web app is unchanged: reusing it from $live"
+              reuse=(--build-arg "APP_FROM=$live")
+            fi
+          else
+            echo "::warning::scripts/ci/web-key.sh failed: building the web app"
           fi
           deploy() {
             timeout 75m flyctl deploy --app "$FLY_APP" --remote-only --ha=false -e MEK_GITHUB_REPOSITORIES="$REPOSITORIES" \
-              -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" -e MEK_APP_KEY="$key" "${reuse[@]}" "$@"
+              -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" "${appkey[@]}" "${reuse[@]}" "$@"
           }
           deploy --depot=false || deploy --depot=true
       - name: The public address answers
