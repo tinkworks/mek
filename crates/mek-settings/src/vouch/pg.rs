@@ -1,19 +1,25 @@
-//! Postgres [`Store`], over `mek-db`'s pool (migration `000024_vouches`). One standing statement per
+//! Postgres [`Store`], over `mek-db`'s pool (migrations `000024_vouches`, `000026_vouch_hidden`). One standing statement per
 //! author and person in a project is a partial unique index, so two records at once can't both stand:
 //! the second insert does nothing and is refused with the one that won. A retraction locks the row
 //! (`FOR UPDATE`), checks it with [`Entry::retractable_by`] and stamps it in one transaction.
 //!
+//! Hiding a report locks its row too, checks it with [`Entry::hideable_by`], appends the action log's
+//! entry in the same transaction and stamps who and when: both or neither.
+//!
 //! A row of a kind this build doesn't know (a newer mek wrote it) is skipped by [`Store::about`] and
 //! is unknown to [`Store::retract`]. While it stands it still holds its author's place.
 
-use super::{Entry, Kind, MAX_LIST, Name, Principal, Project, RecordError, Refused, Statement, Store, StoreError, now_ms, person};
+use super::{
+    Entry, Hidden, Kind, MAX_LIST, Name, Principal, Project, RecordError, Refused, Statement, Store, StoreError, author, now_ms, person,
+};
+use crate::action;
 use crate::store::Scope;
 use mek_core::cache::BoxFut;
 use mek_core::clock::SharedClock;
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::Row;
 
-const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms";
+const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms, hidden_by, hidden_at_ms";
 
 pub struct PgStore {
     pool: Pool,
@@ -51,11 +57,18 @@ fn entry(row: &Row) -> Result<Option<Entry>, String> {
         reason: row.get("reason"),
     };
     let retracted: Option<i64> = row.get("retracted_at_ms");
+    let hidden = match (row.get::<_, Option<&str>>("hidden_by"), row.get::<_, Option<i64>>("hidden_at_ms")) {
+        (Some(by), Some(at)) => {
+            Some(Hidden { by: Name::new(by).map_err(|e| e.to_string())?, at_ms: u64::try_from(at).map_err(|e| e.to_string())? })
+        }
+        _ => None,
+    };
     Ok(Some(Entry {
         id: unsigned(row, "id")?,
         at_ms: unsigned(row, "at_ms")?,
         statement,
         retracted_at_ms: retracted.map(u64::try_from).transpose().map_err(|e| e.to_string())?,
+        hidden,
     }))
 }
 
@@ -89,6 +102,7 @@ impl Store for PgStore {
                     at_ms,
                     statement: s.clone(),
                     retracted_at_ms: None,
+                    hidden: None,
                 });
             }
             let standing = client
@@ -132,7 +146,49 @@ impl Store for PgStore {
         })
     }
 
-    fn about<'a>(&'a self, project: &'a Project, subject: &'a Name, limit: usize) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
+    fn hide<'a>(&'a self, project: &'a Project, id: u64, by: &'a Principal, hide: bool) -> BoxFut<'a, Result<Entry, RecordError>> {
+        Box::pin(async move {
+            let Ok(key) = i64::try_from(id) else { return Err(Refused::Unknown(id).into()) };
+            let mut client = self.pool.get().await.map_err(failed)?;
+            let tx = client.transaction().await.map_err(failed)?;
+            let row = tx
+                .query_opt(
+                    &format!("SELECT {COLUMNS} FROM mek_vouch WHERE id = $1 AND tenant = $2 AND repository = $3 FOR UPDATE"),
+                    &[&key, &project.owner(), &project.name()],
+                )
+                .await
+                .map_err(failed)?;
+            let found = row.as_ref().map(entry).transpose().map_err(RecordError::Store)?.flatten();
+            let Some(mut entry) = found else { return Err(Refused::Unknown(id).into()) };
+            if hide {
+                entry.hideable_by(by)?;
+            } else {
+                entry.showable_by(by)?;
+            }
+            let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
+            action::pg::append_in(&*tx, self.clock.as_ref(), &entry.moderation(by, hide)?)
+                .await
+                .map_err(|e| RecordError::Store(e.to_string()))?;
+            let (who, at) = if hide { (Some(author(by)?), Some(signed(at_ms).map_err(RecordError::Store)?)) } else { (None, None) };
+            tx.execute(
+                "UPDATE mek_vouch SET hidden_by = $2, hidden_at_ms = $3 WHERE id = $1",
+                &[&key, &who.as_ref().map(Name::as_str), &at],
+            )
+            .await
+            .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
+            entry.hidden = who.map(|by| Hidden { by, at_ms });
+            Ok(entry)
+        })
+    }
+
+    fn about<'a>(
+        &'a self,
+        project: &'a Project,
+        subject: &'a Name,
+        limit: usize,
+        hidden: bool,
+    ) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
         Box::pin(async move {
             let err = |e: String| StoreError::Store(e);
             let subject = person(subject).map_err(|e| err(e.to_string()))?;
@@ -140,10 +196,11 @@ impl Store for PgStore {
             let client = self.pool.get().await.map_err(|e| err(e.to_string()))?;
             // Rows of a kind this build doesn't know are skipped, so ask for the kinds it does.
             let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
+            let shown = if hidden { "" } else { " AND hidden_at_ms IS NULL" };
             let rows = client
                 .query(
                     &format!(
-                        "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND subject = $3 AND kind = ANY($4) \
+                        "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND subject = $3 AND kind = ANY($4){shown} \
                          ORDER BY id DESC LIMIT $5"
                     ),
                     &[&project.owner(), &project.name(), &subject.as_str(), &kinds, &limit],

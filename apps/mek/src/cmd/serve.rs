@@ -162,6 +162,16 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     };
     let tokens = api_tokens();
     let settings = tokens.as_ref().map(|tokens| mek_server::settings::SettingsApi::new(tokens.clone(), settings_store.clone()));
+    let people = match &tokens {
+        Some(tokens) => {
+            let (trust, vouches, actions) = crate::backend::people_stores(&a.db, clock.clone())?;
+            tracing::info!(
+                "the trust ladder and vouches on /api/owners/*/people and /api/repos/*/statements, authorized by MEK_API_TOKENS"
+            );
+            Some(mek_server::people::PeopleApi::new(tokens.clone(), trust, vouches, actions))
+        }
+        None => None,
+    };
     let requests = match &tokens {
         Some(tokens) => {
             tracing::info!(
@@ -211,6 +221,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         local,
         provenance,
         settings,
+        people,
         requests,
         sessions,
         checks,

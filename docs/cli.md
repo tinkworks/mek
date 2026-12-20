@@ -46,7 +46,10 @@ The app's surfaces and actions are a table too, `crates/mek-ux`, whose tests fai
 no command and tool, or a command has no action. The commands of mek's own surfaces (`inbox`, `review`,
 `pr`, `queue`, `flaky`, `pipeline`, `issue`, `alert`, `advisory`, `repo`, `code`, `search`, `billing`,
 `access`) are designed and answer that they aren't served yet. `settings` is served: it asks mek's own
-server, with `MEK_TOKEN`, and that token decides who may change what (docs/settings.md).
+server, with `MEK_TOKEN`, and that token decides who may change what (docs/settings.md). So are `trust`
+(the trust ladder: levels, agents' levels, undo, log) and `vouch` (vouches and reports, hiding a report):
+they ask mek's server the same way, the asker's level on the ladder decides, and every operation that
+changes something is a person's, never an agent's (docs/platform.md, docs/vouching.md).
 
 **Every operation is a tool, also one only a person may do,** such as `review approve` or `billing
 limit`: the caller's credential decides, not whether the tool exists. Until mek has credentials, every
@@ -169,7 +172,7 @@ chosen, that is an error. mek's server is mek's however it is named: `--host 127
 `-R 127.0.0.1:4000/OWNER/NAME`, `GH_HOST` or a remote on it, with `MEK_URL=http://127.0.0.1:4000`, all
 mean mek. Hosts are compared lowercase, without a final dot and without the scheme's own port, so
 `MEK_URL=https://mek.example:443` and `GH_HOST=mek.example` are one server; `localhost` and `127.0.0.1`
-are still two names. `mek settings` asks mek's server whatever the repository's host, so it needs no
+are still two names. `mek settings`, `mek trust` and `mek vouch` ask mek's server whatever the repository's host, so it needs no
 GitHub token; `mek mcp` still needs one for the host it asks, settings tools included.
 
 What a backend can't do is an error that names the backend, the operation and the reason, with exit

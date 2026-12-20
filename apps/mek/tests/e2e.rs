@@ -1090,7 +1090,7 @@ fn readme_command_table_matches_the_cli() {
 }
 
 /// README "API" lists every route of each router, with the one it is on, and no other: a new public
-/// route has to be written down as one. The account routes are the public router's, in their own function.
+/// route has to be written down as one. The account and people routes are the public router's, each in its own function.
 #[test]
 fn readme_route_table_matches_the_routers() {
     let src = repo_file("crates/mek-server/src/api.rs");
@@ -1099,9 +1099,13 @@ fn readme_route_table_matches_the_routers() {
         let body = &body[..body.find("\n}\n").expect("the function ends")];
         body.split(".route(\"").skip(1).map(|r| format!("{who} {}", r.split('"').next().unwrap_or_default())).collect::<Vec<_>>()
     };
-    let mut routers =
-        [routes("pub fn router(", "public"), routes("fn account_routes(", "public"), routes("pub fn internal_router(", "internal")]
-            .concat();
+    let mut routers = [
+        routes("pub fn router(", "public"),
+        routes("fn account_routes(", "public"),
+        routes("fn people_routes(", "public"),
+        routes("pub fn internal_router(", "internal"),
+    ]
+    .concat();
     let readme = repo_file("README.md");
     let mut table: Vec<String> = readme
         .lines()
@@ -2609,7 +2613,8 @@ async fn actions_from_a_newer_mek_are_skipped_on_test_backend() {
 async fn vouches_on_test_backend() {
     use mek_settings::vouch::{MemStore, conformance};
     let clock = mek_core::clock::Fake::default();
-    conformance::run(&MemStore::new(Arc::new(clock.clone())), &clock).await;
+    let actions = Arc::new(mek_settings::action::MemStore::new(Arc::new(clock.clone())));
+    conformance::run(&MemStore::new(Arc::new(clock.clone()), actions.clone()), &clock, actions.as_ref()).await;
     #[cfg(feature = "postgres")]
     {
         use mek_settings::action::{Name, Principal};
@@ -2619,7 +2624,8 @@ async fn vouches_on_test_backend() {
         let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
         let clock = mek_core::clock::Fake::default();
         let store = Arc::new(PgStore::new(pool.clone(), Arc::new(clock.clone())));
-        conformance::run(store.as_ref(), &clock).await;
+        let actions = mek_settings::action::PgStore::new(pool.clone(), Arc::new(clock.clone()));
+        conformance::run(store.as_ref(), &clock, &actions).await;
 
         let project = Project::parse("acme/race").expect("project");
         let bob = Name::new("bob").expect("name");
@@ -2652,11 +2658,188 @@ async fn vouches_on_test_backend() {
             .await
             .expect("a newer kind");
         let newer = u64::try_from(row.get::<_, i64>(0)).expect("id");
-        let about = store.about(&project, &bob, MAX_LIST).await.expect("the read skips rows it doesn't know");
+        let about = store.about(&project, &bob, MAX_LIST, true).await.expect("the read skips rows it doesn't know");
         assert_eq!(about.iter().map(|e| e.id).collect::<Vec<_>>(), won);
         let carol = Principal::person(Name::new("carol").expect("name"));
         assert_eq!(store.retract(&project, newer, &carol).await, Err(RecordError::Refused(Refused::Unknown(newer))));
     }
+}
+
+/// Changes of level at once, on any store: each is judged on the levels at its turn, so a maintainer
+/// demoted while promoting loses exactly the changes that came after, two owners can't lower each
+/// other, and nobody changes their own level however many ask together.
+async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
+    use mek_settings::action::{Name, Principal};
+    use mek_settings::trust::{ChangeError, Level, Refused};
+    fn name(n: &str) -> Name {
+        Name::new(n).expect("name")
+    }
+    fn person(n: &str) -> Principal {
+        Principal::person(name(n))
+    }
+    let ladder = async |tenant: &Name, owner: &str, who: &str, to: &[Level]| {
+        for level in to {
+            trust.change(tenant, &person(owner), &name(who), *level).await.expect("one step");
+        }
+    };
+    let maintainer = [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer];
+
+    // A maintainer promotes four strangers while an owner demotes the maintainer.
+    let race = name("race");
+    trust.found(&race, &name("olive")).await.expect("found");
+    ladder(&race, "olive", "max", &maintainer).await;
+    let mut tasks = Vec::new();
+    for who in ["p0", "p1", "p2", "p3"] {
+        let (trust, race) = (trust.clone(), race.clone());
+        tasks.push(tokio::spawn(async move { ("max", trust.change(&race, &person("max"), &name(who), Level::Vetted).await) }));
+    }
+    let demoting = {
+        let (trust, race) = (trust.clone(), race.clone());
+        tokio::spawn(async move { ("olive", trust.change(&race, &person("olive"), &name("max"), Level::Stranger).await) })
+    };
+    let demoted = demoting.await.expect("join").1.expect("the owner demotes").id;
+    let mut promoted = 0;
+    for task in tasks {
+        match task.await.expect("join").1 {
+            Ok(entry) => {
+                assert!(entry.id < demoted, "a change by max after max was demoted: {entry:?}");
+                promoted += 1;
+            }
+            Err(ChangeError::Refused(Refused::NotAbove { level: Level::Stranger, .. })) => {}
+            other => panic!("expected a change or a refusal for a demoted max: {other:?}"),
+        }
+    }
+    let members = trust.members(&race).await.expect("members");
+    assert_eq!(members.iter().filter(|(_, l)| *l == Level::Vetted).count(), promoted);
+
+    // Two owners lower each other at once: neither does.
+    let owners = name("owners");
+    trust.found(&owners, &name("olive")).await.expect("found");
+    ladder(&owners, "olive", "mia", &maintainer).await;
+    trust.change(&owners, &person("olive"), &name("mia"), Level::Owner).await.expect("an owner makes an owner");
+    let lower = |by: &'static str, who: &'static str| {
+        let (trust, owners) = (trust.clone(), owners.clone());
+        tokio::spawn(async move { trust.change(&owners, &person(by), &name(who), Level::Maintainer).await })
+    };
+    let (a, b) = (lower("olive", "mia"), lower("mia", "olive"));
+    for done in [a.await.expect("join"), b.await.expect("join")] {
+        assert_eq!(done.map(|e| e.id), Err(ChangeError::Refused(Refused::OwnerStays)));
+    }
+    // Nobody changes their own level, however many ask at once.
+    let selves: Vec<_> = (0..8)
+        .map(|i| {
+            let (trust, owners) = (trust.clone(), owners.clone());
+            let to = Level::ALL[i % Level::ALL.len()];
+            tokio::spawn(async move { trust.change(&owners, &person("mia"), &name("mia"), to).await })
+        })
+        .collect();
+    for done in selves {
+        let refused = done.await.expect("join").expect_err("their own");
+        assert!(matches!(refused, ChangeError::Refused(Refused::OwnLevel | Refused::Unchanged { .. })), "{refused:?}");
+    }
+    assert_eq!(trust.level(&owners, &name("mia")).await.expect("level"), Level::Owner);
+}
+
+/// Changes of level at once, in memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_changes_at_once_on_test_backend() {
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    trust_changes_at_once(Arc::new(trust::MemStore::new(actions))).await;
+    #[cfg(feature = "postgres")]
+    if let Some((_db, _pool, trust, _)) = trust_on_test_backend().await {
+        trust_changes_at_once(trust).await;
+    }
+}
+
+const PEOPLE_OLIVE: &str = "e2e-olive-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PEOPLE_MAX: &str = "e2e-max-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PEOPLE_NED: &str = "e2e-ned-token-cccccccccccccccccccccccccccccccc";
+
+/// A maintainer changes a level and hides a report, through the API and through `mek` as a person at a
+/// terminal, and both are in the action log; an agent's `mek` refuses before any request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek() {
+    use mek_settings::action::{self, Name, Principal, Store as _};
+    use mek_settings::trust::{self, Level, Store as _};
+    use serde_json::json;
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+    let actions = Arc::new(action::MemStore::new(clock.clone()));
+    let trust = Arc::new(trust::MemStore::new(actions.clone()));
+    let vouches = Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone()));
+    let (acme, olive) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"));
+    trust.found(&acme, &olive).await.expect("the installer is the first owner");
+    for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
+        trust.change(&acme, &Principal::person(olive.clone()), &Name::new("max").expect("name"), to).await.expect("one step");
+    }
+    let tokens = mek_server::settings::ApiTokens::parse(&format!(
+        "user:olive acme read {PEOPLE_OLIVE}\nuser:max acme read {PEOPLE_MAX}\nuser:ned acme read {PEOPLE_NED}"
+    ))
+    .expect("tokens");
+    let api = mek_server::people::PeopleApi::new(tokens, trust.clone(), vouches, actions.clone());
+    let state = AppState::new(Config { people: Some(api), ..Config::default() });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let server = srv.url("http", "");
+
+    let mek = async |token: &str, command: (&str, &str), args: Value| -> Result<String, String> {
+        let around = mek_cli::fake::Around::default().var("MEK_URL", &server).var("MEK_TOKEN", token).at_a_terminal();
+        let asked = mek_cli::Asked { host: Some("mek".to_owned()), repo: Some("acme/widgets".to_owned()) };
+        let ctx = mek_cli::connect(&asked, &around, mek_cli::Limits::TERMINAL, None, |_| ()).map_err(|e| e.to_string())?;
+        let operation = mek_cli::OPERATIONS.iter().find(|o| o.command == command).expect("an operation");
+        let Value::Object(args) = args else { panic!("arguments are an object") };
+        operation.call(&ctx, args).await.map(|answer| answer.text(0)).map_err(|e| e.to_string())
+    };
+
+    // A maintainer promotes a stranger to vetted, who is listed with it.
+    let set = mek(PEOPLE_MAX, ("trust", "set"), json!({"who": "ned", "level": "vetted"})).await.expect("promoted");
+    assert!(set.contains("user:max trust.set trust/acme/ned") && set.contains("ned  vetted"), "{set}");
+    let list = mek(PEOPLE_MAX, ("trust", "list"), json!({})).await.expect("listed");
+    assert_eq!(list, "max  maintainer\nned  vetted\nolive  owner\n");
+    // Never their own level; ned, vetted, is no maintainer; the refusal says nothing about anyone else.
+    let own = mek(PEOPLE_MAX, ("trust", "set"), json!({"who": "max", "level": "owner"})).await.expect_err("their own");
+    assert!(own.contains("nobody changes their own level"), "{own}");
+    let low = mek(PEOPLE_NED, ("trust", "set"), json!({"who": "olive", "level": "stranger"})).await.expect_err("too low");
+    let none = mek(PEOPLE_NED, ("trust", "set"), json!({"who": "nobody-here", "level": "vetted"})).await.expect_err("too low");
+    assert!(low.contains("403") && low.contains("this token may not do that here"), "{low}");
+    assert_eq!(low, none);
+
+    // A report, hidden by a maintainer: it stays, and the log says who.
+    let report = mek(PEOPLE_NED, ("vouch", "report"), json!({"about": "sam", "reason": "spam"})).await.expect("reported");
+    assert!(report.contains("report  ned about sam") && report.contains("spam"), "{report}");
+    let id = 1;
+    let hidden = mek(PEOPLE_MAX, ("vouch", "hide"), json!({"id": id})).await.expect("hidden");
+    assert!(hidden.contains("hidden by max"), "{hidden}");
+    assert_eq!(mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "sam"})).await.expect("list"), "");
+    let all = mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "sam", "hidden": true})).await.expect("list");
+    assert!(all.contains("hidden by max") && all.contains("spam"), "{all}");
+    let nobody = mek(PEOPLE_NED, ("vouch", "hide"), json!({"id": id})).await.expect_err("a vetted person");
+    assert!(nobody.contains("403"), "{nobody}");
+
+    // Both are in the action log, each by the maintainer.
+    let level_log = actions.log(&trust::target(&acme, &Name::new("ned").expect("name")), 10).await.expect("log");
+    assert_eq!((level_log[0].action.what.as_str(), level_log[0].action.principal.to_string().as_str()), ("trust.set", "user:max"));
+    let hide_log = actions
+        .log(&mek_settings::vouch::target(&mek_settings::vouch::Project::parse("acme/widgets").expect("project"), 1), 10)
+        .await
+        .expect("log");
+    assert_eq!((hide_log[0].action.what.as_str(), hide_log[0].action.principal.to_string().as_str()), ("vouch.hide", "user:max"));
+    let said = mek(PEOPLE_MAX, ("vouch", "log"), json!({"id": id})).await.expect("log");
+    assert!(said.contains("vouch.hide") && said.contains("user:max"), "{said}");
+    let changed = mek(PEOPLE_MAX, ("trust", "log"), json!({"who": "ned"})).await.expect("log");
+    assert!(changed.contains("trust.set") && changed.contains("user:max"), "{changed}");
+
+    // The program without a terminal is an agent's: refused before any request is made.
+    let agent = std::process::Command::new(mek_bin())
+        .args(["trust", "set", "ned", "owner", "--owner", "acme", "--server", &server])
+        .env("MEK_TOKEN", PEOPLE_OLIVE)
+        .env("MEK_URL", &server)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run mek");
+    assert!(!agent.status.success());
+    assert!(String::from_utf8_lossy(&agent.stderr).contains("a person's credential"), "{agent:?}");
+    assert_eq!(trust.level(&acme, &Name::new("ned").expect("name")).await.expect("level"), Level::Vetted);
+    srv.shutdown().await;
 }
 
 const SETTINGS_ADMIN: &str = "e2e-admin-token-aaaaaaaaaaaaaaaaaaaaaaaaaa";

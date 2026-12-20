@@ -127,6 +127,29 @@ pub(crate) fn settings_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_settings:
     Ok(Arc::new(mek_settings::store::MemStore::new()))
 }
 
+/// The trust ladder, the vouches and the action log both write to, over one database: Postgres when
+/// `DATABASE_URL` is set, otherwise in memory (lost on a restart).
+pub(crate) fn people_stores(
+    a: &DbArgs,
+    clock: SharedClock,
+) -> anyhow::Result<(Arc<dyn mek_settings::trust::Store>, Arc<dyn mek_settings::vouch::Store>, Arc<dyn mek_settings::action::Store>)> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok((
+            Arc::new(mek_settings::trust::PgStore::new(p.clone(), clock.clone())),
+            Arc::new(mek_settings::vouch::PgStore::new(p.clone(), clock.clone())),
+            Arc::new(mek_settings::action::PgStore::new(p, clock)),
+        ));
+    }
+    let actions = Arc::new(mek_settings::action::MemStore::new(clock.clone()));
+    Ok((
+        Arc::new(mek_settings::trust::MemStore::new(actions.clone())),
+        Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone())),
+        actions,
+    ))
+}
+
 /// Where the app's sessions are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on
 /// a restart). It connects only when a session is kept or read.
 pub(crate) fn sessions_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_server::sessions::Sessions>> {

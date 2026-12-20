@@ -1,0 +1,434 @@
+//! `mek trust` and `mek vouch`: the trust ladder and the vouches and reports people make about each other
+//! (docs/platform.md, docs/vouching.md; the owner's decisions of 2026-12-20, issue #476). They ask mek's
+//! own server as `mek settings` does: `--server`, else `MEK_URL`, with `MEK_TOKEN`. What each may do is
+//! the server's to decide, on the asker's level: these commands check nothing of their own but the shape
+//! of what is typed.
+//!
+//! Everything that changes a level, a vouch or a report is a person's: an agent is refused here before
+//! any request, as it is by the server. Reading a vouch's reason is a person's too, since a stranger may
+//! have written it.
+#![deny(clippy::arithmetic_side_effects)]
+
+use super::settings::{SERVER, call, utc};
+use super::{Context, Kind, Need, Operation, Param, Params, Safety};
+use crate::answer::Answer;
+use crate::backend::BoxFut;
+use crate::error::Error;
+use http::Method;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+const WHO: Param = Param { name: "who", kind: Kind::Text, need: Need::Always, help: "The person, by their login." };
+const ABOUT: Param = Param { name: "about", kind: Kind::Text, need: Need::Always, help: "The person it is about, by their login." };
+const AGENT: Param = Param { name: "agent", kind: Kind::Text, need: Need::Always, help: "The agent, by the name it acts under." };
+const LEVEL: Param = Param {
+    name: "level",
+    kind: Kind::Text,
+    need: Need::Always,
+    help: "stranger, vetted, contributor, collaborator, maintainer or owner. Up one step at a time; down any number.",
+};
+const ACTION: Param = Param { name: "action", kind: Kind::Number, need: Need::Always, help: "The action's id, from `trust log`." };
+const ID: Param = Param { name: "id", kind: Kind::Number, need: Need::Always, help: "The statement's id, from `vouch list`." };
+const OWNER: Param =
+    Param { name: "owner", kind: Kind::Text, need: Need::Never, help: "The tenant: a GitHub owner. Default: the repository's." };
+const LIMIT: Param = Param { name: "limit", kind: Kind::Number, need: Need::Never, help: "How many entries, at most 100. Default: 30." };
+const REASON: Param =
+    Param { name: "reason", kind: Kind::Text, need: Need::Never, help: "Why, in your own words, up to 2,048 bytes of plain text." };
+const REPORT_REASON: Param = Param {
+    name: "reason",
+    kind: Kind::Text,
+    need: Need::Always,
+    help: "Why, in your own words, up to 2,048 bytes of plain text. A report says why.",
+};
+
+pub(super) const TRUST_LIST: Operation = Operation {
+    command: ("trust", "list"),
+    help: "Everyone at a level in a tenant, or one person's level and their agents'.",
+    safety: Safety::ReadOnly,
+    params: &[Param { need: Need::Never, ..WHO }, OWNER, SERVER],
+    fields: &["agents", "people", "person", "tenant"],
+    handler: trust_list,
+};
+pub(super) const TRUST_SET: Operation = Operation {
+    command: ("trust", "set"),
+    help: "Change a person's level. Only someone above both the old and the new level does, never for themselves; an owner may make someone else an owner. The action log keeps who.",
+    safety: Safety::Person { instead: None },
+    params: &[WHO, LEVEL, OWNER, SERVER],
+    fields: &["entry", "person"],
+    handler: trust_set,
+};
+pub(super) const TRUST_AGENT: Operation = Operation {
+    command: ("trust", "agent"),
+    help: "Change an agent's own level, never above its person's. The same rules as a person's level.",
+    safety: Safety::Person { instead: None },
+    params: &[WHO, AGENT, LEVEL, OWNER, SERVER],
+    fields: &["entry", "person"],
+    handler: trust_agent,
+};
+pub(super) const TRUST_UNDO: Operation = Operation {
+    command: ("trust", "undo"),
+    help: "Reverse a change of level, from its action id. Only while nothing has changed that level since, by someone above both levels and never for themselves.",
+    safety: Safety::Person { instead: None },
+    params: &[ACTION, OWNER, SERVER],
+    fields: &["entry"],
+    handler: trust_undo,
+};
+pub(super) const TRUST_LOG: Operation = Operation {
+    command: ("trust", "log"),
+    help: "The changes of one person's level, or of one of their agents', newest first, and who made them.",
+    safety: Safety::ReadOnly,
+    params: &[WHO, Param { need: Need::Never, help: "Read this agent's level instead.", ..AGENT }, LIMIT, OWNER, SERVER],
+    fields: &["entries"],
+    handler: trust_log,
+};
+pub(super) const VOUCH_ADD: Operation = Operation {
+    command: ("vouch", "add"),
+    help: "Vouch for a person in this repository. One standing statement per person you speak about, a vouch or a report. An agent never vouches.",
+    safety: Safety::Person { instead: None },
+    params: &[ABOUT, REASON, SERVER],
+    fields: &["statement"],
+    handler: vouch_add,
+};
+pub(super) const VOUCH_REPORT: Operation = Operation {
+    command: ("vouch", "report"),
+    help: "Report a person in this repository, saying why. One standing statement per person you speak about. An agent never reports.",
+    safety: Safety::Person { instead: None },
+    params: &[ABOUT, REPORT_REASON, SERVER],
+    fields: &["statement"],
+    handler: vouch_report,
+};
+pub(super) const VOUCH_RETRACT: Operation = Operation {
+    command: ("vouch", "retract"),
+    help: "Retract your own vouch or report. It stays, marked retracted, and you may then say something new.",
+    safety: Safety::Person { instead: None },
+    params: &[ID, SERVER],
+    fields: &["statement"],
+    handler: vouch_retract,
+};
+pub(super) const VOUCH_LIST: Operation = Operation {
+    command: ("vouch", "list"),
+    help: "What was said about a person in this repository, newest first, for maintainers. The reasons are other people's text.",
+    safety: Safety::ReadOnly,
+    params: &[
+        ABOUT,
+        Param { name: "hidden", kind: Kind::Switch, need: Need::Never, help: "Include the reports a maintainer hid." },
+        LIMIT,
+        SERVER,
+    ],
+    fields: &["about", "note", "project", "statements"],
+    handler: vouch_list,
+};
+pub(super) const VOUCH_HIDE: Operation = Operation {
+    command: ("vouch", "hide"),
+    help: "Hide a report from the usual list, as a maintainer. It stays stored and the action log keeps who hid it. Never a report about yourself.",
+    safety: Safety::Person { instead: None },
+    params: &[ID, SERVER],
+    fields: &["statement"],
+    handler: vouch_hide,
+};
+pub(super) const VOUCH_UNHIDE: Operation = Operation {
+    command: ("vouch", "unhide"),
+    help: "Show a hidden report again, as a maintainer. The action log keeps who did.",
+    safety: Safety::Person { instead: None },
+    params: &[ID, SERVER],
+    fields: &["statement"],
+    handler: vouch_unhide,
+};
+pub(super) const VOUCH_LOG: Operation = Operation {
+    command: ("vouch", "log"),
+    help: "Who hid or showed a statement, newest first.",
+    safety: Safety::ReadOnly,
+    params: &[ID, LIMIT, SERVER],
+    fields: &["entries"],
+    handler: vouch_log,
+};
+
+/// What the server answered, and how to show it to a person.
+#[derive(Clone, Debug, Serialize)]
+pub struct PeopleView {
+    #[serde(flatten)]
+    pub answer: Map<String, Value>,
+    #[serde(skip)]
+    shape: Shape,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Levels,
+    Person,
+    Changed,
+    Log,
+    Statements,
+    Statement,
+}
+
+impl PeopleView {
+    pub(crate) fn text(&self) -> String {
+        let answer = Value::Object(self.answer.clone());
+        match self.shape {
+            Shape::Levels => levels(&answer),
+            Shape::Person => person(&answer),
+            Shape::Changed => changed(&answer),
+            Shape::Log => logged(&answer),
+            Shape::Statements => statements(&answer),
+            Shape::Statement => statement(&answer["statement"]),
+        }
+    }
+}
+
+/// A login or an agent's name in a path: what GitHub allows, and no more.
+fn name(text: Option<String>, what: &str) -> Result<String, Error> {
+    let text = text.unwrap_or_default();
+    let ok = !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if ok { Ok(text) } else { Err(Error::Usage(format!("`{text}` isn't {what}"))) }
+}
+
+/// The tenant: `--owner`, else the repository's owner.
+fn tenant(ctx: &Context, p: &Params) -> Result<String, Error> {
+    let owner = match p.text(OWNER.name) {
+        Some(owner) => owner,
+        None => p.repo(ctx)?.to_string().split_once('/').map_or_default(|(owner, _)| owner.to_owned()),
+    };
+    name(Some(owner), "a GitHub owner, such as tinkworks")
+}
+
+fn limit(p: &Params) -> Result<u64, Error> {
+    let limit = p.number(LIMIT.name).unwrap_or(30);
+    if limit > 100 {
+        return Err(Error::Usage("--limit is at most 100".into()));
+    }
+    Ok(limit)
+}
+
+async fn ask(ctx: &Context, p: &Params, method: Method, path: String, body: Option<Value>, shape: Shape) -> Result<Answer, Error> {
+    let answer = call(ctx, p.text(SERVER.name), method, &path, body.map(|b| b.to_string()), "people").await?;
+    Ok(Answer::People(PeopleView { answer, shape }))
+}
+
+fn level(p: &Params) -> Result<Value, Error> {
+    let level = p.text(LEVEL.name).unwrap_or_default();
+    let known = ["stranger", "vetted", "contributor", "collaborator", "maintainer", "owner"];
+    if !known.contains(&level.as_str()) {
+        return Err(Error::Usage(format!("`{level}` isn't a level: {}", known.join(", "))));
+    }
+    Ok(json!({ "level": level }))
+}
+
+fn trust_list(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let base = format!("/api/owners/{}/people", tenant(ctx, &p)?);
+        match p.text(WHO.name) {
+            Some(who) => {
+                let who = name(Some(who), "a person's login")?;
+                ask(ctx, &p, Method::GET, format!("{base}/{who}"), None, Shape::Person).await
+            }
+            None => ask(ctx, &p, Method::GET, base, None, Shape::Levels).await,
+        }
+    })
+}
+
+fn trust_set(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let who = name(p.text(WHO.name), "a person's login")?;
+        let path = format!("/api/owners/{}/people/{who}", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::PUT, path, Some(level(&p)?), Shape::Changed).await
+    })
+}
+
+fn trust_agent(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let who = name(p.text(WHO.name), "a person's login")?;
+        let agent = name(p.text(AGENT.name), "an agent's name")?;
+        let path = format!("/api/owners/{}/people/{who}/agents/{agent}", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::PUT, path, Some(level(&p)?), Shape::Changed).await
+    })
+}
+
+fn trust_undo(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let id = p.number(ACTION.name).unwrap_or_default();
+        let path = format!("/api/owners/{}/actions/{id}/undo", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::POST, path, None, Shape::Changed).await
+    })
+}
+
+fn trust_log(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let who = name(p.text(WHO.name), "a person's login")?;
+        let mut path = format!("/api/owners/{}/people/{who}/log?limit={}", tenant(ctx, &p)?, limit(&p)?);
+        if let Some(agent) = p.text(AGENT.name) {
+            path.push_str(&format!("&agent={}", name(Some(agent), "an agent's name")?));
+        }
+        ask(ctx, &p, Method::GET, path, None, Shape::Log).await
+    })
+}
+
+fn said(ctx: &Context, p: &Params, kind: &str, reason: Option<String>) -> Result<(String, Value), Error> {
+    let about = name(p.text(ABOUT.name), "a person's login")?;
+    let repo = p.repo(ctx)?;
+    Ok((format!("/api/repos/{repo}/{kind}"), json!({ "about": about, "reason": reason })))
+}
+
+fn vouch_add(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let (path, body) = said(ctx, &p, "vouches", p.text(REASON.name))?;
+        ask(ctx, &p, Method::POST, path, Some(body), Shape::Statement).await
+    })
+}
+
+fn vouch_report(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let (path, body) = said(ctx, &p, "reports", p.text(REPORT_REASON.name))?;
+        ask(ctx, &p, Method::POST, path, Some(body), Shape::Statement).await
+    })
+}
+
+/// `/api/repos/OWNER/NAME/statements/ID/WHAT`.
+fn on_statement(ctx: &Context, p: &Params, what: &str) -> Result<String, Error> {
+    let id = p.number(ID.name).unwrap_or_default();
+    Ok(format!("/api/repos/{}/statements/{id}/{what}", p.repo(ctx)?))
+}
+
+fn vouch_retract(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let path = on_statement(ctx, &p, "retract")?;
+        ask(ctx, &p, Method::POST, path, None, Shape::Statement).await
+    })
+}
+
+fn vouch_hide(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let path = on_statement(ctx, &p, "hide")?;
+        ask(ctx, &p, Method::POST, path, None, Shape::Statement).await
+    })
+}
+
+fn vouch_unhide(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let path = on_statement(ctx, &p, "unhide")?;
+        ask(ctx, &p, Method::POST, path, None, Shape::Statement).await
+    })
+}
+
+fn vouch_list(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let about = name(p.text(ABOUT.name), "a person's login")?;
+        let hidden = if p.0.get("hidden").and_then(Value::as_bool).unwrap_or(false) { "&hidden=true" } else { "" };
+        let path = format!("/api/repos/{}/people/{about}/statements?limit={}{hidden}", p.repo(ctx)?, limit(&p)?);
+        ask(ctx, &p, Method::GET, path, None, Shape::Statements).await
+    })
+}
+
+fn vouch_log(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let path = format!("{}?limit={}", on_statement(ctx, &p, "log")?, limit(&p)?);
+        ask(ctx, &p, Method::GET, path, None, Shape::Log).await
+    })
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("-")
+}
+
+fn time(ms: &Value) -> String {
+    ms.as_u64().map_or_else(|| "-".to_owned(), |ms| utc(ms.checked_div(1000).unwrap_or(0)))
+}
+
+/// `NAME  LEVEL`, an agent's marked.
+fn level_line(p: &Value) -> String {
+    let agent = if p["agent"].as_bool().unwrap_or(false) { "  (agent)" } else { "" };
+    format!("{}  {}{agent}\n", text(&p["name"]), text(&p["level"]))
+}
+
+fn levels(answer: &Value) -> String {
+    answer["people"].as_array().into_iter().flatten().map(level_line).collect()
+}
+
+fn person(answer: &Value) -> String {
+    let mut out = level_line(&answer["person"]);
+    out.extend(answer["agents"].as_array().into_iter().flatten().map(level_line));
+    out
+}
+
+fn action(e: &Value) -> String {
+    format!("action {}: {} {} {}\n", e["id"], text(&e["actor"]), text(&e["what"]), text(&e["target"]))
+}
+
+/// What a change did: its action, then the level now.
+fn changed(answer: &Value) -> String {
+    let mut out = action(&answer["entry"]);
+    if answer["person"].is_object() {
+        out.push_str(&level_line(&answer["person"]));
+    }
+    out
+}
+
+/// One line per entry: when, who, what, on what.
+fn logged(answer: &Value) -> String {
+    answer["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            format!("{}  {}  {}  {}  (action {})\n", time(&e["at_ms"]), text(&e["actor"]), text(&e["what"]), text(&e["target"]), e["id"])
+        })
+        .collect()
+}
+
+fn statement(s: &Value) -> String {
+    let mut out = format!("{}  {}  {} about {}  {}", s["id"], text(&s["kind"]), text(&s["author"]), text(&s["about"]), time(&s["at_ms"]));
+    if !s["retracted_at_ms"].is_null() {
+        out.push_str(&format!("  retracted {}", time(&s["retracted_at_ms"])));
+    }
+    if let Some(hidden) = s["hidden"].as_object() {
+        out.push_str(&format!("  hidden by {}", hidden.get("by").map_or("-", text)));
+    }
+    out.push('\n');
+    if let Some(reason) = s["reason"].as_str() {
+        out.push_str(&format!("    {}\n", reason.replace('\n', "\n    ")));
+    }
+    out
+}
+
+fn statements(answer: &Value) -> String {
+    answer["statements"].as_array().into_iter().flatten().map(statement).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_read_as_lines() {
+        let people = json!({"people": [
+            {"name": "olive", "level": "owner", "agent": false},
+            {"name": "waaagh@olive", "level": "maintainer", "agent": true},
+        ]});
+        assert_eq!(levels(&people), "olive  owner\nwaaagh@olive  maintainer  (agent)\n");
+        let set = json!({
+            "entry": {"id": 7, "actor": "user:max", "what": "trust.set", "target": "trust/acme/sam"},
+            "person": {"name": "sam", "level": "vetted", "agent": false},
+        });
+        assert_eq!(changed(&set), "action 7: user:max trust.set trust/acme/sam\nsam  vetted\n");
+        let hidden = json!({"statement": {
+            "id": 3, "kind": "report", "author": "alice", "about": "bob", "at_ms": 1_797_516_309_000_u64,
+            "reason": "spam\nagain", "retracted_at_ms": null, "hidden": {"by": "max", "at_ms": 1},
+        }});
+        assert_eq!(
+            statement(&hidden["statement"]),
+            "3  report  alice about bob  2026-12-17T14:05:09Z  hidden by max\n    spam\n    again\n"
+        );
+    }
+
+    #[test]
+    fn what_is_typed_is_a_plain_name() {
+        assert_eq!(name(Some("sam".into()), "x").expect("ok"), "sam");
+        for bad in ["", "a/b", "../x", "a@b", "a b", &"x".repeat(65)] {
+            assert!(name(Some(bad.to_owned()), "a login").is_err(), "{bad}");
+        }
+        assert!(name(None, "a login").is_err());
+        let with = |l: &str| level(&Params([("level".to_owned(), Value::from(l))].into_iter().collect()));
+        assert_eq!(with("owner").expect("ok"), json!({"level": "owner"}));
+        assert!(with("king").is_err() && with("unknown").is_err());
+    }
+}

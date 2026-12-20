@@ -13,6 +13,14 @@
 //! maintainers read: every statement about a person there, standing or retracted, newest first.
 //! Who may read it is decided before the store is asked, as for every other permission.
 //!
+//! A maintainer may hide a report ([`Store::hide`]; the owner's decision of 2026-12-20, issue #76):
+//! it stays stored, whole, with who hid it and when, and the hiding is an entry in the
+//! [action log](crate::action) ([`target`]), written with it. Hiding is a person's decision, never
+//! an agent's, never of a vouch, and never of a report about oneself; a maintainer unhides it the
+//! same way. [`Store::about`] leaves hidden reports out unless asked for them. That the one hiding is a
+//! maintainer is decided before the store is asked, with the rest of who may do what.
+//! An agent can't vouch for or report anyone, so not its own person either.
+//!
 //! The reason is the author's text, which may be a stranger's: it is plain text, capped at
 //! [`MAX_REASON_BYTES`], and is shown to people, never given to an agent. There is no score here:
 //! how statements weigh is the design in docs/vouching.md, for when scoring comes with tot.
@@ -23,12 +31,12 @@
 //! [`PgStore`] (feature `postgres`) is the same contract on Postgres, checked by [`conformance`].
 #![deny(clippy::arithmetic_side_effects)]
 
-use crate::action::{Name, Principal};
+use crate::action::{self, Action, Name, Principal};
 use crate::store::{NameError, Scope};
 use mek_core::cache::BoxFut;
 use mek_core::clock::{Clock, SharedClock};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "postgres")]
 mod pg;
@@ -37,6 +45,15 @@ pub use pg::PgStore;
 
 /// The most statements one read returns.
 pub const MAX_LIST: usize = 100;
+
+/// The action log's `what` for hiding a report, and for showing it again.
+pub const HIDE: &str = "vouch.hide";
+pub const UNHIDE: &str = "vouch.unhide";
+
+/// The action log's target for statement `id` of `project`.
+pub fn target(project: &Project, id: u64) -> String {
+    format!("vouch/{project}/{id}")
+}
 
 /// The longest reason, in bytes, after its line endings are made `\n` and its ends trimmed.
 pub const MAX_REASON_BYTES: usize = 2048;
@@ -106,7 +123,7 @@ pub enum Invalid {
     Project,
     #[error(transparent)]
     Name(NameError),
-    #[error("a person vouches, reports and retracts; an agent never does, even on a person's behalf")]
+    #[error("a person vouches, reports, retracts and hides; an agent never does, even on a person's behalf, nor about its own person")]
     Agent,
     #[error("nobody vouches for or reports themselves")]
     Myself,
@@ -129,6 +146,14 @@ pub enum Refused {
     NotAuthor,
     #[error("statement {0} is already retracted")]
     Retracted(u64),
+    #[error("statement {0} is a vouch: only a report is hidden")]
+    NotAReport(u64),
+    #[error("nobody hides or shows a report about themselves")]
+    AboutYou,
+    #[error("report {0} is hidden already")]
+    AlreadyHidden(u64),
+    #[error("report {0} is not hidden")]
+    NotHidden(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -250,7 +275,15 @@ impl Statement {
     }
 }
 
-/// A recorded statement. mek never deletes one; retracting it stamps `retracted_at_ms`.
+/// Who hid a report, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hidden {
+    pub by: Name,
+    pub at_ms: u64,
+}
+
+/// A recorded statement. mek never deletes one; retracting it stamps `retracted_at_ms`, hiding it
+/// `hidden`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// Unique, given by the store, increasing in the order statements were recorded.
@@ -259,6 +292,8 @@ pub struct Entry {
     pub statement: Statement,
     /// When its author retracted it; `None` while it stands.
     pub retracted_at_ms: Option<u64>,
+    /// Who hid it and when, for a report a maintainer hid; `None` while it is shown.
+    pub hidden: Option<Hidden>,
 }
 
 impl Entry {
@@ -276,6 +311,42 @@ impl Entry {
         }
         Ok(())
     }
+
+    /// Whether `by` may hide it now: a person, who isn't who it is about, and it is a report, shown.
+    /// That `by` is a maintainer is decided before the store is asked.
+    pub fn hideable_by(&self, by: &Principal) -> Result<(), Refused> {
+        self.moderated_by(by)?;
+        if self.hidden.is_some() {
+            return Err(Refused::AlreadyHidden(self.id));
+        }
+        Ok(())
+    }
+
+    /// Whether `by` may show it again: as [`Entry::hideable_by`], and it is hidden.
+    pub fn showable_by(&self, by: &Principal) -> Result<(), Refused> {
+        self.moderated_by(by)?;
+        if self.hidden.is_none() {
+            return Err(Refused::NotHidden(self.id));
+        }
+        Ok(())
+    }
+
+    fn moderated_by(&self, by: &Principal) -> Result<(), Refused> {
+        let who = author(by)?;
+        if self.statement.kind != Kind::Report {
+            return Err(Refused::NotAReport(self.id));
+        }
+        if who == self.statement.subject {
+            return Err(Refused::AboutYou);
+        }
+        Ok(())
+    }
+
+    /// The action log's entry for hiding or showing it: by `by`, with how to reverse it.
+    fn moderation(&self, by: &Principal, hide: bool) -> Result<Action, RecordError> {
+        let (what, undo) = if hide { (HIDE, "unhide") } else { (UNHIDE, "hide") };
+        Action::done(by.clone(), what, &target(&self.statement.project, self.id), undo).map_err(|e| RecordError::Store(e.to_string()))
+    }
 }
 
 /// Where vouches and reports live.
@@ -288,10 +359,22 @@ pub trait Store: Send + Sync {
     /// clock, and answers it as it is now.
     fn retract<'a>(&'a self, project: &'a Project, id: u64, by: &'a Principal) -> BoxFut<'a, Result<Entry, RecordError>>;
 
+    /// Hides report `id` of `project` (`hide`), or shows it again, as the action log's entry
+    /// [`HIDE`] or [`UNHIDE`] by `by` says, written in the same step ([`Entry::hideable_by`],
+    /// [`Entry::showable_by`]). The report stays whole. Answers it as it is now.
+    fn hide<'a>(&'a self, project: &'a Project, id: u64, by: &'a Principal, hide: bool) -> BoxFut<'a, Result<Entry, RecordError>>;
+
     /// The newest `limit` statements (at most [`MAX_LIST`]) about `subject` in `project`, standing
-    /// or retracted, newest first: what the project's maintainers see. A statement of a kind this
-    /// build doesn't know (written by a newer mek) is skipped.
-    fn about<'a>(&'a self, project: &'a Project, subject: &'a Name, limit: usize) -> BoxFut<'a, Result<Vec<Entry>, StoreError>>;
+    /// or retracted, newest first: what the project's maintainers see. Hidden reports are left out
+    /// unless `hidden`. A statement of a kind this build doesn't know (written by a newer mek) is
+    /// skipped.
+    fn about<'a>(
+        &'a self,
+        project: &'a Project,
+        subject: &'a Name,
+        limit: usize,
+        hidden: bool,
+    ) -> BoxFut<'a, Result<Vec<Entry>, StoreError>>;
 }
 
 fn now_ms(clock: &dyn Clock) -> Result<u64, String> {
@@ -301,12 +384,14 @@ fn now_ms(clock: &dyn Clock) -> Result<u64, String> {
 /// [`Store`] in memory, for tests and a server without a database: lost at a restart.
 pub struct MemStore {
     clock: SharedClock,
+    actions: Arc<action::MemStore>,
     entries: Mutex<Vec<Entry>>,
 }
 
 impl MemStore {
-    pub fn new(clock: SharedClock) -> Self {
-        MemStore { clock, entries: Mutex::new(Vec::new()) }
+    /// `actions` is the log that hiding a report is entered in.
+    pub fn new(clock: SharedClock, actions: Arc<action::MemStore>) -> Self {
+        MemStore { clock, actions, entries: Mutex::new(Vec::new()) }
     }
 }
 
@@ -330,6 +415,7 @@ impl Store for MemStore {
                 at_ms: now_ms(self.clock.as_ref()).map_err(RecordError::Store)?,
                 statement: statement.clone(),
                 retracted_at_ms: None,
+                hidden: None,
             };
             entries.push(entry.clone());
             Ok(entry)
@@ -349,11 +435,37 @@ impl Store for MemStore {
         })
     }
 
-    fn about<'a>(&'a self, project: &'a Project, subject: &'a Name, limit: usize) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
+    fn hide<'a>(&'a self, project: &'a Project, id: u64, by: &'a Principal, hide: bool) -> BoxFut<'a, Result<Entry, RecordError>> {
+        Box::pin(async move {
+            let mut entries = mek_core::clock::lock(&self.entries);
+            let found = usize::try_from(id).ok().and_then(|i| i.checked_sub(1)).and_then(|i| entries.get_mut(i));
+            let Some(entry) = found.filter(|e| e.statement.project == *project) else {
+                return Err(Refused::Unknown(id).into());
+            };
+            if hide {
+                entry.hideable_by(by)?;
+            } else {
+                entry.showable_by(by)?;
+            }
+            let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
+            // The entry first: if the log refuses, nothing is hidden.
+            self.actions.append_now(&entry.moderation(by, hide)?).map_err(|e| RecordError::Store(e.to_string()))?;
+            entry.hidden = if hide { Some(Hidden { by: author(by)?, at_ms }) } else { None };
+            Ok(entry.clone())
+        })
+    }
+
+    fn about<'a>(
+        &'a self,
+        project: &'a Project,
+        subject: &'a Name,
+        limit: usize,
+        hidden: bool,
+    ) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
         Box::pin(async move {
             let subject = person(subject).map_err(|e| StoreError::Store(e.to_string()))?;
             let entries = mek_core::clock::lock(&self.entries);
-            let about = |e: &&Entry| e.statement.project == *project && e.statement.subject == subject;
+            let about = |e: &&Entry| e.statement.project == *project && e.statement.subject == subject && (hidden || e.hidden.is_none());
             Ok(entries.iter().rev().filter(about).take(limit.min(MAX_LIST)).cloned().collect())
         })
     }
@@ -363,7 +475,8 @@ impl Store for MemStore {
 /// store whose clock is `clock`.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{Entry, Invalid, Kind, MAX_LIST, Name, Principal, Project, RecordError, Refused, Statement, Store};
+    use super::{Entry, HIDE, Invalid, Kind, MAX_LIST, Name, Principal, Project, RecordError, Refused, Statement, Store, UNHIDE, target};
+    use crate::action;
     use mek_core::clock::{Clock, Fake};
     use std::time::Duration;
 
@@ -396,13 +509,13 @@ pub mod conformance {
 
     /// Statements are recorded with the store's time, one standing per author and person in a project,
     /// retracted only by their author, and read back per project and person, newest first.
-    pub async fn run(store: &dyn Store, clock: &Fake) {
+    pub async fn run(store: &dyn Store, clock: &Fake, actions: &dyn action::Store) {
         let widgets = project("Acme/Widgets");
         let gadgets = project("acme/gadgets");
         let (alice, bob, carol) = (who("alice"), who("bob"), who("carol"));
         let bob_name = name("bob");
 
-        assert_eq!(store.about(&widgets, &bob_name, MAX_LIST).await.expect("about"), Vec::<Entry>::new());
+        assert_eq!(store.about(&widgets, &bob_name, MAX_LIST, false).await.expect("about"), Vec::<Entry>::new());
 
         let vouch = Statement::vouch(widgets.clone(), &alice, &name("Bob"), Some("  Reviewed ten of their changes.\r\n ")).expect("ok");
         let first = store.record(&vouch).await.expect("recorded");
@@ -427,12 +540,12 @@ pub mod conformance {
         let elsewhere = store.record(&Statement::vouch(gadgets.clone(), &alice, &bob_name, None).expect("ok")).await.expect("recorded");
         let other = store.record(&Statement::vouch(widgets.clone(), &alice, &name("carol"), None).expect("ok")).await.expect("recorded");
 
-        assert_eq!(ids(&store.about(&widgets, &bob_name, MAX_LIST).await.expect("about")), vec![second.id, first.id]);
-        assert_eq!(ids(&store.about(&widgets, &name("BOB"), MAX_LIST).await.expect("about")), vec![second.id, first.id]);
-        assert_eq!(ids(&store.about(&gadgets, &bob_name, MAX_LIST).await.expect("about")), vec![elsewhere.id]);
-        assert_eq!(ids(&store.about(&widgets, &name("carol"), MAX_LIST).await.expect("about")), vec![other.id]);
-        assert_eq!(store.about(&widgets, &bob_name, 1).await.expect("about"), vec![second.clone()]);
-        assert_eq!(store.about(&widgets, &name("alice"), MAX_LIST).await.expect("about"), Vec::<Entry>::new());
+        assert_eq!(ids(&store.about(&widgets, &bob_name, MAX_LIST, false).await.expect("about")), vec![second.id, first.id]);
+        assert_eq!(ids(&store.about(&widgets, &name("BOB"), MAX_LIST, false).await.expect("about")), vec![second.id, first.id]);
+        assert_eq!(ids(&store.about(&gadgets, &bob_name, MAX_LIST, false).await.expect("about")), vec![elsewhere.id]);
+        assert_eq!(ids(&store.about(&widgets, &name("carol"), MAX_LIST, false).await.expect("about")), vec![other.id]);
+        assert_eq!(store.about(&widgets, &bob_name, 1, false).await.expect("about"), vec![second.clone()]);
+        assert_eq!(store.about(&widgets, &name("alice"), MAX_LIST, false).await.expect("about"), Vec::<Entry>::new());
 
         // Only the author retracts, in the statement's own project, and only once.
         let agent = Principal::agent(name("waaagh"), name("alice"), name("g1"));
@@ -448,7 +561,7 @@ pub mod conformance {
 
         // Retracted, it stays where maintainers see it, and its author may say something new.
         let third = store.record(&report).await.expect("recorded");
-        let about = store.about(&widgets, &bob_name, MAX_LIST).await.expect("about");
+        let about = store.about(&widgets, &bob_name, MAX_LIST, false).await.expect("about");
         assert_eq!(ids(&about), vec![third.id, second.id, first.id]);
         assert_eq!(about[2], retracted);
         assert_eq!((about[0].statement.kind(), about[0].statement.reason()), (Kind::Report, Some("spam")));
@@ -459,11 +572,66 @@ pub mod conformance {
             let by = who(&format!("u{i}"));
             store.record(&Statement::vouch(many.clone(), &by, &bob_name, None).expect("ok")).await.expect("recorded");
         }
-        let capped = store.about(&many, &bob_name, usize::MAX).await.expect("about");
+        let capped = store.about(&many, &bob_name, usize::MAX, false).await.expect("about");
         assert_eq!(capped.len(), MAX_LIST);
         assert_eq!(capped[0].statement.author().as_str(), format!("u{MAX_LIST}"));
 
         checks_again(store, &bob).await;
+        hiding_a_report(store, clock, actions).await;
+    }
+
+    /// Decided 2026-12-20 (issue #76): a maintainer may hide a report, which is logged, and a report is
+    /// never deleted. The report stays whole, with who hid it; only a person hides it, never one about
+    /// themselves, never a vouch; and it is shown again the same way. (That the one hiding is a
+    /// maintainer is decided before the store is asked.)
+    pub async fn hiding_a_report(store: &dyn Store, clock: &Fake, actions: &dyn action::Store) {
+        let p = project("acme/hide");
+        let (alice, bob, max) = (who("alice"), who("bob"), who("max"));
+        let (bob_name, carol_name) = (name("bob"), name("carol"));
+        let report =
+            store.record(&Statement::report(p.clone(), &alice, &bob_name, "Opened 40 empty issues.").expect("ok")).await.expect("recorded");
+        let vouch = store.record(&Statement::vouch(p.clone(), &alice, &carol_name, Some("good")).expect("ok")).await.expect("recorded");
+        assert_eq!(report.hidden, None);
+
+        // Not an agent, not a vouch, not the one it is about, nothing unknown, nothing from another project.
+        let bot = Principal::agent(name("waaagh"), name("max"), name("g1"));
+        assert_eq!(refused(store.hide(&p, report.id, &bot, true).await), Refused::Invalid(Invalid::Agent));
+        assert_eq!(refused(store.hide(&p, vouch.id, &max, true).await), Refused::NotAReport(vouch.id));
+        assert_eq!(refused(store.hide(&p, report.id, &bob, true).await), Refused::AboutYou);
+        assert_eq!(refused(store.hide(&p, report.id, &who("BOB"), true).await), Refused::AboutYou);
+        assert_eq!(refused(store.hide(&p, 1_000_000, &max, true).await), Refused::Unknown(1_000_000));
+        assert_eq!(refused(store.hide(&project("acme/other"), report.id, &max, true).await), Refused::Unknown(report.id));
+        assert_eq!(refused(store.hide(&p, report.id, &max, false).await), Refused::NotHidden(report.id));
+        assert!(actions.log(&target(&p, report.id), action::MAX_LOG).await.expect("log").is_empty(), "refusals leave no entry");
+
+        // Hidden, it stays: whole, with who hid it and when, and in the log by the same person.
+        clock.advance(Duration::from_millis(9));
+        let hidden = store.hide(&p, report.id, &who("Max"), true).await.expect("hidden");
+        let by_max = hidden.hidden.clone().expect("hidden");
+        assert_eq!((by_max.by.as_str(), by_max.at_ms), ("max", ms(clock)));
+        assert_eq!(hidden.statement, report.statement, "the report is whole");
+        assert_eq!(refused(store.hide(&p, report.id, &max, true).await), Refused::AlreadyHidden(report.id));
+        let log = actions.log(&target(&p, report.id), action::MAX_LOG).await.expect("log");
+        assert_eq!(log.len(), 1);
+        assert_eq!((log[0].action.what.as_str(), &log[0].action.principal), (HIDE, &max));
+        // Left out of the usual read, there when asked for, as it was.
+        let shown = store.about(&p, &bob_name, MAX_LIST, false).await.expect("about");
+        assert_eq!(shown, Vec::<Entry>::new());
+        assert_eq!(store.about(&p, &bob_name, MAX_LIST, true).await.expect("about"), vec![hidden.clone()]);
+        assert_eq!(ids(&store.about(&p, &carol_name, MAX_LIST, false).await.expect("about")), vec![vouch.id], "a vouch is never hidden");
+
+        // Its author may still retract it; it stays hidden, and stays.
+        let retracted = store.retract(&p, report.id, &alice).await.expect("retracted");
+        assert!(retracted.hidden.is_some() && retracted.retracted_at_ms.is_some());
+
+        // Shown again by someone else, logged, and the one it is about still can't.
+        assert_eq!(refused(store.hide(&p, report.id, &bob, false).await), Refused::AboutYou);
+        let shown_again = store.hide(&p, report.id, &who("mia"), false).await.expect("shown");
+        assert_eq!(shown_again.hidden, None);
+        assert_eq!(refused(store.hide(&p, report.id, &max, false).await), Refused::NotHidden(report.id));
+        let log = actions.log(&target(&p, report.id), action::MAX_LOG).await.expect("log");
+        assert_eq!(log.iter().map(|e| e.action.what.as_str()).collect::<Vec<_>>(), vec![UNHIDE, HIDE]);
+        assert_eq!(ids(&store.about(&p, &bob_name, MAX_LIST, false).await.expect("about")), vec![report.id]);
     }
 
     /// A statement built by hand, past the constructors, gets the same refusals from the store.
@@ -485,7 +653,7 @@ pub mod conformance {
         for (statement, why) in cases {
             assert_eq!(refused(store.record(&statement).await), Refused::Invalid(why), "{statement:?}");
         }
-        assert_eq!(store.about(&p, &name("carol"), MAX_LIST).await.expect("about"), Vec::<Entry>::new());
+        assert_eq!(store.about(&p, &name("carol"), MAX_LIST, false).await.expect("about"), Vec::<Entry>::new());
     }
 }
 
@@ -506,7 +674,8 @@ mod tests {
     #[tokio::test]
     async fn the_memory_store_keeps_the_contract() {
         let clock = Fake::default();
-        conformance::run(&MemStore::new(Arc::new(clock.clone())), &clock).await;
+        let actions = Arc::new(action::MemStore::new(Arc::new(clock.clone())));
+        conformance::run(&MemStore::new(Arc::new(clock.clone()), actions.clone()), &clock, actions.as_ref()).await;
     }
 
     #[test]
@@ -526,6 +695,9 @@ mod tests {
         assert_eq!(Statement::vouch(widgets(), &alice, &name("Alice"), None), Err(Invalid::Myself));
         assert_eq!(Statement::report(widgets(), &alice, &name("alice"), "x"), Err(Invalid::Myself));
         assert_eq!(Statement::vouch(widgets(), &agent, &bob, None), Err(Invalid::Agent));
+        // An agent can't vouch for or report its own person (decided 2026-12-20), nor anyone.
+        assert_eq!(Statement::vouch(widgets(), &agent, &name("alice"), None), Err(Invalid::Agent));
+        assert_eq!(Statement::report(widgets(), &agent, &name("alice"), "why"), Err(Invalid::Agent));
         assert_eq!(Statement::report(widgets(), &alice, &bob, " \r\n "), Err(Invalid::NoReason));
         assert_eq!(Statement::report(widgets(), &alice, &bob, "a\tb"), Err(Invalid::Reason));
         // Text that reads in another order, or hides, than it is stored.
@@ -602,7 +774,7 @@ mod tests {
         fn one_standing_statement_per_author_and_person() {
             property(ops(), |cx, ops: Vec<Op>| {
                 let clock = Fake::default();
-                let store = MemStore::new(Arc::new(clock.clone()));
+                let store = MemStore::new(Arc::new(clock.clone()), Arc::new(action::MemStore::new(Arc::new(clock.clone()))));
                 let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
                 let other = Project::parse("acme/gadgets").expect("ok");
                 // (project, author, subject) → the standing statement's id.
@@ -666,7 +838,7 @@ mod tests {
                 // Every statement is still there, standing or not as the model says.
                 for project in [widgets(), other.clone()] {
                     for subject in PEOPLE {
-                        for e in rt.block_on(store.about(&project, &name(subject), MAX_LIST)).expect("about") {
+                        for e in rt.block_on(store.about(&project, &name(subject), MAX_LIST, true)).expect("about") {
                             let (_, _, retracted) = recorded[&e.id];
                             prop_assert_eq!(e.stands(), !retracted);
                         }

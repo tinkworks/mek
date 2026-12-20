@@ -5,7 +5,7 @@
 //! mek, reads as [`Level::Unknown`]: it grants nothing, its person is not changed here, and its tenant
 //! is not founded again.
 
-use super::{ChangeError, Level, Plan, Refused, Store, StoreError, VERB, plan_change, plan_found, plan_undo};
+use super::{ChangeError, Level, Plan, Refused, Store, StoreError, VERB, capped, plan_change, plan_found, plan_undo, split};
 use crate::action::{self, Entry, Name, Principal};
 use mek_core::cache::BoxFut;
 use mek_core::clock::SharedClock;
@@ -62,6 +62,24 @@ async fn level_of(c: &impl GenericClient, tenant: &Name, who: &Name) -> Result<L
     Ok(row.map_or(Level::Stranger, |r| Level::stored(r.get::<_, &str>(0))))
 }
 
+/// What `who` may do: the stored level, and for an agent's name no more than its person's.
+async fn effective_of(c: &impl GenericClient, tenant: &Name, who: &Name) -> Result<Level, String> {
+    let stored = level_of(c, tenant, who).await?;
+    match person_of(c, tenant, who).await? {
+        Some(person) => Ok(capped(stored, person)),
+        None => Ok(stored),
+    }
+}
+
+/// The level of the person an agent's name belongs to; `None` for a person's name.
+async fn person_of(c: &impl GenericClient, tenant: &Name, who: &Name) -> Result<Option<Level>, String> {
+    let Some((_, person)) = split(who) else { return Ok(None) };
+    match Name::new(person) {
+        Ok(person) => level_of(c, tenant, &person).await.map(Some),
+        Err(_) => Ok(Some(Level::Unknown)),
+    }
+}
+
 /// Everyone in `tenant` at a level other than stranger, by name, [`Level::Unknown`] included.
 async fn members_of(c: &impl GenericClient, tenant: &Name) -> Result<Vec<(Name, Level)>, String> {
     let rows = c
@@ -71,7 +89,10 @@ async fn members_of(c: &impl GenericClient, tenant: &Name) -> Result<Vec<(Name, 
     let mut out = Vec::new();
     for r in rows {
         let who = Name::new(r.get::<_, &str>(0)).map_err(|e| e.to_string())?;
-        let level = Level::stored(r.get::<_, &str>(1));
+        let level = match person_of(c, tenant, &who).await? {
+            Some(person) => capped(Level::stored(r.get::<_, &str>(1)), person),
+            None => Level::stored(r.get::<_, &str>(1)),
+        };
         if level != Level::Stranger {
             out.push((who, level));
         }
@@ -89,7 +110,7 @@ impl Store for PgStore {
     fn level<'a>(&'a self, tenant: &'a Name, who: &'a Name) -> BoxFut<'a, Result<Level, StoreError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(|e| StoreError::Store(e.to_string()))?;
-            level_of(&**client, tenant, who).await.map_err(StoreError::Store)
+            effective_of(&**client, tenant, who).await.map_err(StoreError::Store)
         })
     }
 
@@ -113,7 +134,8 @@ impl Store for PgStore {
         Box::pin(self.changing(tenant, async move |tx| {
             let by_level = level_of(tx, tenant, by.user()).await.map_err(ChangeError::Store)?;
             let from = level_of(tx, tenant, who).await.map_err(ChangeError::Store)?;
-            plan_change(tenant, by, by_level, who, from, to)
+            let person = person_of(tx, tenant, who).await.map_err(ChangeError::Store)?;
+            plan_change(tenant, by, by_level, who, from, to, person)
         }))
     }
 

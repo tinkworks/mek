@@ -141,9 +141,22 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
 - **Trust ladder:** stranger (requests), vetted (issues), contributor (change requests), collaborator
   (review), maintainer (merge, moderate), owner. Each step up is a human decision by someone above.
   Built as data (`crates/mek-settings` `trust`, issue #75): a level per person per tenant, each change an
-  entry in the action log that undo reverses exactly. Until the owner decides more, the safe default: only
-  a person changes a level, never an agent; a promotion is one step; whoever changes a level is above both
-  ends, so nobody is made owner or demoted from it, and nobody changes their own.
+  entry in the action log that undo reverses exactly. Decided by the owner on 2026-12-20 (issues #75
+  and #476):
+  1. A level is changed only by someone above both the old and the new level, and never one's own, by
+     any path: a route, a command, an agent acting for them, two requests at once, or undoing an earlier
+     change. Changes in a tenant are serialized, so each is judged on the levels at its turn.
+  2. Trust can be lowered any number of steps at once. A promotion is one step.
+  3. Whoever installs the App is the first owner.
+  4. An owner may make someone else an owner: the exception to rule 1.
+  5. Each agent has its own level, never above its person's, also after the person's level is lowered.
+     It is kept under `agent@person` and changed by the same rules.
+
+  What follows from them, as built: only a person changes a level, never an agent. Nobody lowers an
+  owner, so the promotion to owner can't be undone either. **Open question for the owner:** the
+  decision does not say whether one owner may lower another, so it is refused. The routes and commands
+  (`mek trust`, `/api/owners/{owner}/people`) let only a maintainer or an owner change a level, and
+  say nothing to anyone else, whether the person or the tenant exists.
 - **Strangers send requests, not issues.** Requests live in separate lists and storage that agents never
   read, so they can't be prompt injection. Unlike GitHub's all-or-nothing block, this lets strangers ask
   something of a project.
