@@ -6,7 +6,8 @@
 //! is not founded again.
 
 use super::{
-    ChangeError, Level, Plan, Refused, Seen, Store, StoreError, VERB, agents_of, capped, plan_change, plan_found, plan_undo, split,
+    Accepted, ChangeError, Level, Plan, Refused, Seen, Store, StoreError, Transfer, VERB, agents_of, capped, plan_change, plan_found,
+    plan_undo, split, target, transfer,
 };
 use crate::action::{self, Entry, Name, Principal};
 use mek_core::cache::BoxFut;
@@ -29,10 +30,10 @@ impl PgStore {
         PgStore { pool, clock }
     }
 
-    /// Runs `plan` on the levels it reads, inside one transaction holding the tenant's lock.
-    async fn changing<F>(&self, tenant: &Name, plan: F) -> Result<Entry, ChangeError>
+    /// Runs `step` inside one transaction holding the tenant's lock, committed when it succeeds.
+    async fn locked<R, F>(&self, tenant: &Name, step: F) -> Result<R, ChangeError>
     where
-        F: AsyncFnOnce(&Transaction<'_>) -> Result<Plan, ChangeError>,
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<R, ChangeError>,
     {
         let failed = |e: String| ChangeError::Store(e);
         let mut client = self.pool.get().await.map_err(|e| failed(e.to_string()))?;
@@ -41,8 +42,23 @@ impl PgStore {
         tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &tenant.as_str()])
             .await
             .map_err(|e| failed(e.to_string()))?;
-        let plan = plan(&*tx).await?;
-        let entry = action::pg::append_in(&*tx, self.clock.as_ref(), &plan.action).await?;
+        let out = step(&*tx).await?;
+        tx.commit().await.map_err(|e| failed(e.to_string()))?;
+        Ok(out)
+    }
+
+    /// Runs `plan` on the levels it reads, inside one transaction holding the tenant's lock.
+    async fn changing<F>(&self, tenant: &Name, plan: F) -> Result<Entry, ChangeError>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<Plan, ChangeError>,
+    {
+        self.locked(tenant, async |tx| self.write(tx, tenant, plan(tx).await?).await).await
+    }
+
+    /// Writes what `plan` decided, in the caller's transaction.
+    async fn write(&self, tx: &Transaction<'_>, tenant: &Name, plan: Plan) -> Result<Entry, ChangeError> {
+        let failed = |e: String| ChangeError::Store(e);
+        let entry = action::pg::append_in(tx, self.clock.as_ref(), &plan.action).await?;
         tx.execute(
             "INSERT INTO mek_trust (tenant, subject, level) VALUES ($1, $2, $3) \
              ON CONFLICT (tenant, subject) DO UPDATE SET level = EXCLUDED.level",
@@ -52,7 +68,7 @@ impl PgStore {
         .map_err(|e| failed(e.to_string()))?;
         // Its person's agents lowered with it: each an entry of its own, in this transaction.
         for agent in &plan.lowered {
-            action::pg::append_in(&*tx, self.clock.as_ref(), &agent.action).await?;
+            action::pg::append_in(tx, self.clock.as_ref(), &agent.action).await?;
             tx.execute(
                 "UPDATE mek_trust SET level = $3 WHERE tenant = $1 AND subject = $2",
                 &[&tenant.as_str(), &agent.who.as_str(), &agent.to.name()],
@@ -60,8 +76,41 @@ impl PgStore {
             .await
             .map_err(|e| failed(e.to_string()))?;
         }
-        tx.commit().await.map_err(|e| failed(e.to_string()))?;
+        if let Some(ended) = &plan.ended {
+            action::pg::append_in(tx, self.clock.as_ref(), ended).await?;
+            delete_transfer(tx, tenant).await.map_err(failed)?;
+        }
         Ok(entry)
+    }
+}
+
+/// The tenant's open transfer.
+async fn transfer_of(c: &impl GenericClient, tenant: &Name) -> Result<Option<Transfer>, String> {
+    let sql = "SELECT from_owner, to_owner, entry_id FROM mek_trust_transfer WHERE tenant = $1";
+    let row = c.query_opt(sql, &[&tenant.as_str()]).await.map_err(|e| e.to_string())?;
+    let Some(r) = row else { return Ok(None) };
+    let name = |i: usize| Name::new(r.get::<_, &str>(i)).map_err(|e| e.to_string());
+    let entry = u64::try_from(r.get::<_, i64>(2)).map_err(|e| e.to_string())?;
+    Ok(Some(Transfer { from: name(0)?, to: name(1)?, entry }))
+}
+
+async fn delete_transfer(c: &impl GenericClient, tenant: &Name) -> Result<(), String> {
+    c.execute("DELETE FROM mek_trust_transfer WHERE tenant = $1", &[&tenant.as_str()]).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The tenant's owner: the one row the partial unique index allows.
+async fn owner_of(c: &impl GenericClient, tenant: &Name) -> Result<Option<Name>, String> {
+    let sql = "SELECT subject FROM mek_trust WHERE tenant = $1 AND level = 'owner'";
+    let row = c.query_opt(sql, &[&tenant.as_str()]).await.map_err(|e| e.to_string())?;
+    row.map(|r| Name::new(r.get::<_, &str>(0)).map_err(|e| e.to_string())).transpose()
+}
+
+/// Sets `who`'s level in `tenant`: a statement of its own, so that the index of one owner holds at each.
+async fn set_level(c: &impl GenericClient, tenant: &Name, who: &Name, level: Level) -> Result<(), String> {
+    let sql = "UPDATE mek_trust SET level = $3 WHERE tenant = $1 AND subject = $2";
+    match c.execute(sql, &[&tenant.as_str(), &who.as_str(), &level.name()]).await.map_err(|e| e.to_string())? {
+        1 => Ok(()),
+        n => Err(format!("{who} has {n} rows of levels in {tenant}")),
     }
 }
 
@@ -96,6 +145,7 @@ async fn person_of(c: &impl GenericClient, tenant: &Name, who: &Name) -> Result<
 /// levels of its agents.
 async fn seen_of(c: &impl GenericClient, tenant: &Name, who: &Name) -> Result<Seen, String> {
     let person = person_of(c, tenant, who).await?;
+    let transfer = if split(who).is_some() { None } else { transfer_of(c, tenant).await? };
     let agents = if split(who).is_some() {
         Vec::new()
     } else {
@@ -107,7 +157,7 @@ async fn seen_of(c: &impl GenericClient, tenant: &Name, who: &Name) -> Result<Se
         }
         agents_of(all.iter().map(|(w, l)| (w, *l)), who)
     };
-    Ok(Seen { person, agents })
+    Ok(Seen { person, agents, transfer })
 }
 
 /// Everyone in `tenant` at a level other than stranger, by name, [`Level::Unknown`] included.
@@ -185,6 +235,83 @@ impl Store for PgStore {
                 None => Seen::default(),
             };
             plan_undo(tenant, by, &entry, later, &seen, |w| levels.get(w).copied().unwrap_or(Level::Stranger))
+        }))
+    }
+
+    fn transfer<'a>(&'a self, tenant: &'a Name) -> BoxFut<'a, Result<Option<Transfer>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(|e| StoreError::Store(e.to_string()))?;
+            transfer_of(&**client, tenant).await.map_err(StoreError::Store)
+        })
+    }
+
+    fn start_transfer<'a>(&'a self, tenant: &'a Name, by: &'a Principal, to: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        Box::pin(self.locked(tenant, async move |tx| {
+            let failed = ChangeError::Store;
+            let by_level = level_of(tx, tenant, by.user()).await.map_err(failed)?;
+            let to_level = level_of(tx, tenant, to).await.map_err(failed)?;
+            let action = transfer::plan_start(tenant, by, by_level, to, to_level)?;
+            let entry = action::pg::append_in(tx, self.clock.as_ref(), &action).await?;
+            let sql = "INSERT INTO mek_trust_transfer (tenant, from_owner, to_owner, entry_id) VALUES ($1, $2, $3, $4) \
+                       ON CONFLICT (tenant) DO UPDATE SET from_owner = EXCLUDED.from_owner, to_owner = EXCLUDED.to_owner, \
+                       entry_id = EXCLUDED.entry_id";
+            let id = i64::try_from(entry.id).map_err(|e| failed(e.to_string()))?;
+            tx.execute(sql, &[&tenant.as_str(), &by.user().as_str(), &to.as_str(), &id]).await.map_err(|e| failed(e.to_string()))?;
+            Ok(entry)
+        }))
+    }
+
+    fn withdraw_transfer<'a>(&'a self, tenant: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        Box::pin(self.locked(tenant, async move |tx| {
+            let failed = ChangeError::Store;
+            let by_level = level_of(tx, tenant, by.user()).await.map_err(failed)?;
+            let open = transfer_of(tx, tenant).await.map_err(failed)?;
+            let action = transfer::plan_withdraw(tenant, by, by_level, open.as_ref())?;
+            let entry = action::pg::append_in(tx, self.clock.as_ref(), &action).await?;
+            delete_transfer(tx, tenant).await.map_err(failed)?;
+            Ok(entry)
+        }))
+    }
+
+    fn accept_transfer<'a>(&'a self, tenant: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Accepted, ChangeError>> {
+        Box::pin(self.locked(tenant, async move |tx| {
+            let failed = ChangeError::Store;
+            let by_level = level_of(tx, tenant, by.user()).await.map_err(failed)?;
+            let open = transfer_of(tx, tenant).await.map_err(failed)?;
+            let owner = owner_of(tx, tenant).await.map_err(failed)?;
+            // Under the tenant's lock every change of this level is committed, or not begun.
+            let later = match &open {
+                Some(t) => action::pg::later_in(tx, VERB, &target(tenant, by.user()), t.entry).await.map_err(failed)?,
+                None => None,
+            };
+            let plan = transfer::plan_accept(tenant, by, by_level, open.as_ref(), owner.as_ref(), later)?;
+            let entry = action::pg::append_in(tx, self.clock.as_ref(), &plan.entry).await?;
+            let demoted = action::pg::append_in(tx, self.clock.as_ref(), &plan.demote.1).await?;
+            let promoted = action::pg::append_in(tx, self.clock.as_ref(), &plan.promote.1).await?;
+            // The old owner first: the index `mek_trust_one_owner` allows one owner at each statement, so
+            // the new one is raised only once the old one is not an owner.
+            set_level(tx, tenant, &plan.demote.0, Level::Maintainer).await.map_err(failed)?;
+            set_level(tx, tenant, &plan.promote.0, Level::Owner).await.map_err(failed)?;
+            delete_transfer(tx, tenant).await.map_err(failed)?;
+            Ok(Accepted { entry, demoted, promoted })
+        }))
+    }
+}
+
+#[cfg(any(test, feature = "conformance"))]
+impl super::conformance::VersionBefore for PgStore {
+    fn change_before<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        who: &'a Name,
+        to: Level,
+    ) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        Box::pin(self.changing(tenant, async move |tx| {
+            let by_level = level_of(tx, tenant, by.user()).await.map_err(ChangeError::Store)?;
+            let from = level_of(tx, tenant, who).await.map_err(ChangeError::Store)?;
+            let seen = Seen { transfer: None, ..seen_of(tx, tenant, who).await.map_err(ChangeError::Store)? };
+            plan_change(tenant, by, by_level, who, from, to, &seen)
         }))
     }
 }

@@ -156,6 +156,7 @@ pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("search", "Code and repositories"),
     ("session", "Your app sessions, to pick up where you left off"),
     ("settings", "Settings mek's server stores for a repository or a tenant, and who changed them"),
+    ("transfer", "Handing an org's ownership to another person"),
     ("trust", "The trust ladder: who is at which level, and who changed it"),
     ("vouch", "Vouches and reports about people, per repository"),
 ];
@@ -357,6 +358,10 @@ pub static OPERATIONS: &[Operation] = &[
     settings::SETTINGS_LIST,
     settings::SETTINGS_LOG,
     settings::SETTINGS_SET,
+    people::TRANSFER_ACCEPT,
+    people::TRANSFER_SHOW,
+    people::TRANSFER_START,
+    people::TRANSFER_WITHDRAW,
     people::TRUST_AGENT,
     people::TRUST_LIST,
     people::TRUST_LOG,

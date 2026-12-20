@@ -34,15 +34,6 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedClock, sleeper: S) -> (Receiver, Worker<S>) {
     let queue = Arc::new(Queue::default());
     let suites = Arc::new(crate::rerun::Remembered::default());
-    let receiver = Receiver {
-        secret: hmac::Key::new(hmac::HMAC_SHA256, settings.webhook_secret.0.as_bytes()),
-        repositories: settings.repositories.clone(),
-        queue: queue.clone(),
-        clock: clock.clone(),
-        app_id: settings.app_id,
-        suites: suites.clone(),
-    };
-    let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let github = Arc::new(Github {
         http,
         api: settings.api,
@@ -52,6 +43,17 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         tokens: crate::api::Tokens::default(),
         answers: crate::api::Answers::default(),
     });
+    let receiver = Receiver {
+        secret: hmac::Key::new(hmac::HMAC_SHA256, settings.webhook_secret.0.as_bytes()),
+        repositories: settings.repositories.clone(),
+        queue: queue.clone(),
+        clock: clock.clone(),
+        app_id: settings.app_id,
+        suites: suites.clone(),
+        founding: None,
+        github: github.clone(),
+    };
+    let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let runs: Arc<dyn Store> = Arc::new(MemStore::default());
     let main_runs: Arc<dyn MainRuns> = Arc::new(MemMainRuns::default());
     let worker = Worker {
@@ -1255,7 +1257,7 @@ async fn has_pipeline(github: &InstallationApi<'_>, pull: &Pull, base: &Sha) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::MAX_ANSWER;
     use crate::fake::{
@@ -1592,7 +1594,7 @@ mod tests {
     }
 
     thread_local! {
-        static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        pub(crate) static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     struct ThisThread;
@@ -1610,7 +1612,7 @@ mod tests {
     /// Keeps what each thread logs, for that thread. The subscriber is the whole process's: `cargo test` runs
     /// the tests as threads of one, and with a subscriber for one thread only, tracing lets whichever thread
     /// logs a line first decide whether anyone wants it. Then this test's lines went missing.
-    fn keep_logs() {
+    pub(crate) fn keep_logs() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_writer(|| ThisThread).finish();
@@ -4253,14 +4255,19 @@ mod tests {
     /// A workspace of four crates at the merge, `api` using `core` and `cli` using `api`, plus `desktop/`, a
     /// workspace of its own whose crate shares a name with one here.
     fn reach_app(pipeline: &str) -> App {
-        // As cargo writes it: one-unit reads `Cargo.lock` line by line.
-        let lock = "version = 4\n\n\
+        reach_app_with(pipeline, REACH_LOCK, "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\n")
+    }
+
+    /// As cargo writes it: one-unit reads `Cargo.lock` line by line.
+    const REACH_LOCK: &str = "version = 4\n\n\
                     [[package]]\nname = \"api\"\nversion = \"0.1.0\"\ndependencies = [\n \"core\",\n]\n\n\
                     [[package]]\nname = \"cli\"\nversion = \"0.1.0\"\ndependencies = [\n \"api\",\n]\n\n\
                     [[package]]\nname = \"core\"\nversion = \"0.1.0\"\n\n\
                     [[package]]\nname = \"other\"\nversion = \"0.1.0\"\n";
+
+    fn reach_app_with(pipeline: &str, lock: &str, root: &str) -> App {
         let app = pipeline_app(pipeline, lock);
-        app.github.file_at(&sha(9), "Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\n");
+        app.github.file_at(&sha(9), "Cargo.toml", root);
         for (dir, name) in
             [("crates/api", "api"), ("apps/cli", "cli"), ("crates/core", "core"), ("crates/other", "other"), ("desktop", "core")]
         {
@@ -4321,6 +4328,59 @@ mod tests {
         app.deliver("opened");
         app.work().await;
         assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
+    }
+
+    /// `Cargo.lock` lists a path dependency that the workspace excludes like a member, and `-p` can't select it.
+    #[tokio::test]
+    async fn plan_reach_leaves_out_a_crate_the_workspace_excludes() {
+        let root = "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\nexclude = [\"crates/other\"]\n";
+        for (changed, crates, everything) in [
+            (("crates/other/src/lib.rs", "crates/core/src/lib.rs"), "api,cli,core", false),
+            (("crates/other/src/lib.rs", "crates/other/src/more.rs"), "", false),
+            (("scripts/build.sh", "crates/core/src/lib.rs"), "api,cli,core", true),
+        ] {
+            let pipeline = format!(
+                "const p = await plan({{check: {{rust: {{paths: ['crates/**']}}}}, reach: true}}); \
+                 if (p.reach.everything !== {everything} || p.reach.crates.join() !== '{crates}' \
+                     || p.reach.changed.concat(p.reach.dependents).includes('other') \
+                     || p.reach.platforms.macos.crates.includes('other')) \
+                   throw new Error('reached wrong: ' + JSON.stringify(p.reach)); \
+                 await lockRules({{when: false}});"
+            );
+            let app = reach_app_with(&pipeline, REACH_LOCK, root);
+            app.github.changed(5, &[(changed.0, None), (changed.1, None)]);
+            app.deliver("opened");
+            app.work().await;
+            assert_eq!(
+                app.named().last().map(String::as_str),
+                Some("mek success"),
+                "{changed:?}: {:?}: {}",
+                app.named(),
+                app.summary("mek")
+            );
+        }
+    }
+
+    /// A `Cargo.lock` that lists no package is no list of the workspace's: the crates are the manifests', never none,
+    /// so a call guarded by `crates.length > 0` runs.
+    #[tokio::test]
+    async fn plan_reach_with_a_lockfile_that_lists_nothing_is_every_crate() {
+        let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                        if (!p.reach.everything || p.reach.crates.join() !== 'api,cli,core,other' \
+                            || p.reach.platforms.macos.crates.join() !== 'api,cli,core,other') \
+                          throw new Error('reached wrong: ' + JSON.stringify(p.reach)); \
+                        await lockRules({when: false});";
+        for lock in [
+            "version = 4\n",
+            "",
+            "# nothing\nversion = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        ] {
+            let app = reach_app_with(pipeline, lock, "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\n");
+            app.github.changed(5, &[("crates/core/src/lib.rs", None)]);
+            app.deliver("opened");
+            app.work().await;
+            assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{lock:?}: {:?}: {}", app.named(), app.summary("mek"));
+        }
     }
 
     #[tokio::test]

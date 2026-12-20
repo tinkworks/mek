@@ -268,6 +268,20 @@ can hold a fork's pull request and mek doesn't yet ask whose pull requests it ho
 group has no answer, so `mek` is red and the group fails. Only the jobs that need no machine, and reused
 answers, can pass.
 
+Recording an organization's first owner (#481) needs one more, which the owner adds in the App's settings. It
+can be added at any time, because no other token asks for it: the only request that does asks for a token of
+its own, `members: read` and no repository, and never `PERMISSIONS`'. GitHub refuses a token that asks for more
+than the installation has accepted, so the check must not share a token. GitHub lets only an organization's
+owners install an App that asks for an organization permission (docs.github.com, "Installing a GitHub App from
+a third party"), which is what makes the installer an owner here.
+
+| Permission | Level | For |
+| --- | --- | --- |
+| Members (organization) | read | `GET /orgs/{org}/memberships/{username}`: whether the installer is an active owner |
+
+Until an installation accepts it, only this check has no answer: the token is refused, nobody is recorded and
+the log says why; everything else goes on.
+
 "Re-run" on one of mek's checks needs no permission and no event of its own: GitHub sends `check_run` and
 `check_suite` to every App that may write to Checks ([design.md](design.md#when-someone-presses-re-run)).
 After a rollback to a version from before it, any event on a pull request that was run again posts the first round's

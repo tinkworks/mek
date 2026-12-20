@@ -76,7 +76,7 @@ async fn running_on(tx: &impl GenericClient, tenant: &str, person: &Name, now: u
 /// The first key of an author's advisory lock in a project; the second is the `hashtext` of their name.
 const LOCK: i32 = 1_505_733_266;
 
-const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms, hidden_by, hidden_at_ms, limit_kind, lifted_by, lifted_at_ms";
+const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms, hidden_by, hidden_at_ms, limit_kind, lifted_by, lifted_at_ms, first_hidden_at_ms";
 
 pub struct PgStore {
     pool: Pool,
@@ -132,6 +132,7 @@ fn entry(row: &Row) -> Result<Option<Entry>, String> {
         retracted_at_ms: retracted.map(u64::try_from).transpose().map_err(|e| e.to_string())?,
         hidden,
         lifted,
+        first_hidden_at_ms: row.get::<_, Option<i64>>("first_hidden_at_ms").map(u64::try_from).transpose().map_err(|e| e.to_string())?,
     }))
 }
 
@@ -212,6 +213,7 @@ impl Store for PgStore {
                 retracted_at_ms: None,
                 hidden: None,
                 lifted: None,
+                first_hidden_at_ms: None,
             })
         })
     }
@@ -270,13 +272,16 @@ impl Store for PgStore {
                 .map_err(|e| RecordError::Store(e.to_string()))?;
             let (who, at) = if hide { (Some(author(by)?), Some(signed(at_ms).map_err(RecordError::Store)?)) } else { (None, None) };
             tx.execute(
-                "UPDATE mek_vouch SET hidden_by = $2, hidden_at_ms = $3 WHERE id = $1",
+                "UPDATE mek_vouch SET hidden_by = $2, hidden_at_ms = $3, first_hidden_at_ms = COALESCE(first_hidden_at_ms, $3) WHERE id = $1",
                 &[&key, &who.as_ref().map(Name::as_str), &at],
             )
             .await
             .map_err(failed)?;
             tx.commit().await.map_err(failed)?;
             entry.hidden = who.map(|by| Hidden { by, at_ms });
+            if hide {
+                entry.first_hidden_at_ms.get_or_insert(at_ms);
+            }
             Ok(entry)
         })
     }

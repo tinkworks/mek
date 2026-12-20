@@ -168,6 +168,23 @@ async fn an_agent_never_reads_the_reasons_strangers_wrote() {
     assert!(failed && text.contains("a person's credential"), "{text}");
 }
 
+/// An agent neither starts, withdraws, accepts nor reads a transfer of an org's ownership over MCP, the
+/// owner's own agent included (mek#492): each is a tool, refused before any request.
+#[tokio::test]
+async fn an_agent_neither_starts_nor_accepts_a_transfer() {
+    let calls = [
+        call(1, "transfer_start", json!({"to": "max", "owner": "acme"})),
+        call(2, "transfer_accept", json!({"owner": "acme"})),
+        call(3, "transfer_withdraw", json!({"owner": "acme"})),
+        call(4, "transfer_show", json!({"owner": "acme"})),
+    ];
+    let replies = talk(server(Script::default), &calls).await;
+    for reply in &replies {
+        let (failed, text) = said(reply);
+        assert!(failed && text.contains("a person's credential"), "{text}");
+    }
+}
+
 /// A log that speaks to the model, to the terminal and to the protocol.
 #[tokio::test]
 async fn a_hostile_log_stays_a_string_and_is_labeled() {
