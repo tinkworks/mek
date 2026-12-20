@@ -47,9 +47,7 @@ async fn trust_lock(tx: &impl GenericClient, tenant: &str) -> Result<(), RecordE
 async fn effects_of(tx: &impl GenericClient, tenant: &str, subject: &Name) -> Result<Vec<Entry>, RecordError> {
     let rows = tx
         .query(
-            &format!(
-                "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND subject = $2 AND limit_kind IS NOT NULL ORDER BY id"
-            ),
+            &format!("SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND subject = $2 AND limit_kind IS NOT NULL ORDER BY id"),
             &[&tenant, &subject.as_str()],
         )
         .await
