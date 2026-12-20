@@ -122,6 +122,10 @@ now almost all before the command: the push reaching mek, the machine's start an
   `scripts/ci`, which `shellTest` runs).
 - repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
   repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
+- [brrrlift](https://github.com/tinkworks/brrrlift) at `ci/tools.txt`'s commit, and upstream's Cranelift backend for each
+  toolchain in toolchains.txt (about 16 MB each) from brrrlift's releases, checked against `ci/tools.sha256`, in
+  `BRRRLIFT_HOME=/opt/brrrlift`: `test({ codegen: "cranelift" })` runs `brrrlift cargo nextest run` with no network. A
+  repository whose pin has no backend in the image downloads it in the network phase (`brrrlift install`).
 - A `job` user (uid 1001). `mek job` starts as root, hands the source to `job`, and runs every command
   as `job`; the command also gets a network namespace with only loopback (`unshare --net`, then `ip link set lo up`: a new namespace's loopback is down, and Bazel's client reaches its server over it).
 

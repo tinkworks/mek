@@ -946,7 +946,7 @@ fn has_job_user() -> bool {
 }
 
 /// The command's environment: `PATH` with the job's `~/bin` first, `HOME`, the toolchains' `RUSTUP_HOME`
-/// when this process has one, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded (an empty one
+/// and the Cranelift backends' `BRRRLIFT_HOME` when this process has them, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded (an empty one
 /// unsets the variable).
 /// Nothing else of this process's.
 fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&Path>) -> Vec<(String, String)> {
@@ -967,6 +967,9 @@ fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&
     }
     // `DEVELOPER_DIR` picks the Xcode a Mac's jobs build with.
     env.extend(std::env::var("DEVELOPER_DIR").ok().map(|v| ("DEVELOPER_DIR".to_owned(), v)));
+    // `BRRRLIFT_HOME` holds the image's Cranelift backends (ci/machine/Dockerfile). Without it, as on a Mac runner,
+    // brrrlift keeps them in the job's home.
+    env.extend(std::env::var("BRRRLIFT_HOME").ok().map(|v| ("BRRRLIFT_HOME".to_owned(), v)));
     // An empty value in the spec unsets the variable: a test that takes a slot only for its `.git` gets no
     // `CARGO_TARGET_DIR`, so scripts that default to `./target` see what they would anywhere else.
     for (k, v) in spec_env {
@@ -1580,7 +1583,9 @@ mod tests {
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(names.contains(&"HOME") && names.contains(&"CARGO_HOME") && names.contains(&"RUST_BACKTRACE"));
         assert!(
-            names.iter().all(|n| ["HOME", "CARGO_HOME", "PATH", "RUSTUP_HOME", "DEVELOPER_DIR", "RUST_BACKTRACE"].contains(n)),
+            names
+                .iter()
+                .all(|n| ["HOME", "CARGO_HOME", "PATH", "RUSTUP_HOME", "DEVELOPER_DIR", "BRRRLIFT_HOME", "RUST_BACKTRACE"].contains(n)),
             "{names:?}"
         );
         assert!(env.contains(&("CARGO_HOME".to_owned(), "/work/home/.cargo".to_owned())));

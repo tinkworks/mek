@@ -4,6 +4,12 @@
 
 FROM rust:1.100.1-slim-bookworm AS build
 WORKDIR /src
+# brrrlift at ci/tools.txt's commit, before the source so a change to mek doesn't rebuild it.
+ARG BRRRLIFT=c98084c3b22f0c1ab2be683d89c3ed6acb08adba
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install --locked --git https://github.com/tinkworks/brrrlift --rev "${BRRRLIFT}" --root /opt/brrrlift-bin brrrlift \
+    && cp /opt/brrrlift-bin/bin/brrrlift /brrrlift
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -109,6 +115,24 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && curl -fsSL -o "$f" "https://github.com/tinkworks/repo-rules/releases/download/v${REPO_RULES}/$f" \
     && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
     && tar xzf "$f" -C /usr/local/bin repo-rules && rm "$f"
+
+# brrrlift, and upstream's Cranelift backend for each toolchain in toolchains.txt from tinkworks/brrrlift's releases,
+# each checked against ci/tools.sha256, where `brrrlift cargo` finds it: `test({ codegen: "cranelift" })` runs through it
+# with no network (docs/machines.md). About 16 MB a toolchain. The job owns the directory, so a pin with no backend
+# here installs its own in the network phase.
+COPY --from=build /brrrlift /usr/local/bin/brrrlift
+ENV BRRRLIFT_HOME=/opt/brrrlift
+RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 \
+    --mount=type=bind,source=ci/machine/toolchains.txt,target=/tmp/toolchains.txt \
+    set -e; cd /tmp; f=librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so; \
+    for t in $(grep -v '^#' toolchains.txt); do \
+      curl -fsSL -o "$f" "https://github.com/tinkworks/brrrlift/releases/download/rustc-$t/$f"; \
+      sum="$(grep " brrrlift-rustc-$t-$f\$" tools.sha256 | cut -d' ' -f1)"; [ -n "$sum" ]; echo "$sum  $f" | sha256sum -c -; \
+      c="$(rustup run "$t" rustc -vV | sed -n 's/^commit-hash: //p' | cut -c1-9)"; \
+      install -D -m 0644 "$f" "$BRRRLIFT_HOME/$t-$c/x86_64-unknown-linux-gnu/librustc_codegen_cranelift.so"; rm "$f"; \
+      brrrlift path --toolchain "$t"; \
+    done; \
+    chown -R job:job "$BRRRLIFT_HOME"
 
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work

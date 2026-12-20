@@ -25,7 +25,22 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("pythonTest", &["paths"]),
     ("shellLint", &["tools"]),
     ("shellTest", &["exclude", "paths"]),
-    ("test", &["env", "features", "filter", "ignored", "noDefaultFeatures", "packages", "partition", "profile", "threads", "workspace"]),
+    (
+        "test",
+        &[
+            "codegen",
+            "env",
+            "features",
+            "filter",
+            "ignored",
+            "noDefaultFeatures",
+            "packages",
+            "partition",
+            "profile",
+            "threads",
+            "workspace",
+        ],
+    ),
     ("textLint", &["tools"]),
 ];
 
@@ -131,7 +146,7 @@ pub(crate) const WARM_PATIENCE: std::time::Duration = std::time::Duration::from_
 
 /// The options that change what a build compiles; the rest (`packages`, `filter`, `threads`, `ignored`, `when`)
 /// pick what it runs from the same build.
-const KIND_OPTIONS: &[&str] = &["cfg", "env", "features", "noDefaultFeatures", "profile", "target", "workspace"];
+const KIND_OPTIONS: &[&str] = &["cfg", "codegen", "env", "features", "noDefaultFeatures", "profile", "target", "workspace"];
 
 /// What kind of build a call is, so it takes the slot whose target directory is warm for it: the function and the
 /// options that change what cargo compiles. Test shards over different packages are one kind.
@@ -199,6 +214,13 @@ fn rustup_show() -> Vec<String> {
     ])
 }
 
+/// The backend for the repository's pinned toolchain, with the network: the image has one for each toolchain in
+/// `ci/machine/toolchains.txt` (in `BRRRLIFT_HOME`), so this downloads only for another stable pin, from
+/// tinkworks/brrrlift's release with its SHA-256 checked. A nightly pin has no release, and the command fails here.
+fn brrrlift_install() -> Vec<String> {
+    words(&["sh", "-c", "brrrlift path >/dev/null 2>&1 || brrrlift install"])
+}
+
 /// The command for a call of `function` with `options` (its one object, or none), or why it is refused.
 pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> Result<Command, String> {
     let empty = Map::new();
@@ -208,10 +230,16 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
     let (prepare, argv, limit_secs) = match function {
         "test" => {
             o.env(&mut env)?;
-            let mut argv = words(&["cargo", "nextest", "run", "--locked", "--offline", "--no-fail-fast"]);
+            let mut prepare = cargo();
+            let mut argv = Vec::new();
+            if o.cranelift()? {
+                prepare.push(brrrlift_install());
+                argv.extend(words(&["brrrlift"]));
+            }
+            argv.extend(words(&["cargo", "nextest", "run", "--locked", "--offline", "--no-fail-fast"]));
             argv.extend(o.nextest(o.fields)?);
             argv.extend(o.partition()?);
-            (cargo(), argv, LIMIT_SECS)
+            (prepare, argv, LIMIT_SECS)
         }
         "coverage" => {
             o.env(&mut env)?;
@@ -452,6 +480,18 @@ impl Options<'_> {
         Ok(argv)
     }
 
+    /// `codegen`: `"llvm"`, rustc's own and the default, or `"cranelift"`, upstream's Cranelift backend built for
+    /// the repository's pinned toolchain by tinkworks/brrrlift, which runs cargo as `brrrlift cargo`. Cranelift
+    /// compiles cold builds about 27% faster on simee, but code that catches a panic aborts under it, so it is for a
+    /// lane that isn't required (tinkworks/brrrlift#3).
+    fn cranelift(&self) -> Result<bool, String> {
+        match self.fields.get("codegen").map(Value::as_str) {
+            None | Some(Some("llvm")) => Ok(false),
+            Some(Some("cranelift")) => Ok(true),
+            Some(_) => Err(self.refuse("`codegen` is \"llvm\" or \"cranelift\"")),
+        }
+    }
+
     fn target(&self) -> Result<Option<&'static str>, String> {
         match self.fields.get("target") {
             None => Ok(None),
@@ -649,6 +689,18 @@ mod tests {
     }
 
     #[test]
+    fn test_on_cranelift_runs_through_brrrlift() {
+        let cmd = run("test", json!({"codegen": "cranelift", "packages": ["simee-core"]})).expect("test");
+        assert_eq!(cmd.argv.join(" "), "brrrlift cargo nextest run --locked --offline --no-fail-fast -p simee-core");
+        assert_eq!(cmd.prepare.last(), Some(&brrrlift_install()), "the backend is there before the network goes");
+        assert_eq!(run("test", json!({"codegen": "llvm"})), run("test", json!({})));
+        for bad in [json!("gcc"), json!(true), json!("")] {
+            assert!(run("test", json!({"codegen": bad})).is_err(), "{bad}");
+        }
+        assert_ne!(kind("test", &json!({"codegen": "cranelift"})), kind("test", &json!({})), "its own slot kind");
+    }
+
+    #[test]
     fn lint_for_another_target_adds_it_and_its_cfgs() {
         let cmd = run(
             "lint",
@@ -825,6 +877,7 @@ mod tests {
         // Each option in MACHINE changes the command for some value, so none is listed and then ignored.
         let samples: &[(&str, Value)] = &[
             ("cfg", json!(["x"])),
+            ("codegen", json!("cranelift")),
             ("command", json!("test")),
             ("configs", json!(["ci"])),
             ("env", json!({"X": "1"})),
