@@ -2123,7 +2123,7 @@ mod tests {
     /// the build's machine nor a share's, though the archive is only a way of running its tests.
     #[tokio::test]
     async fn a_fork_or_a_merge_group_gets_no_archive_build_and_no_share() {
-        let (mut app, machines) = archiving_app(TWO_SHARES, true, |_| Some(mek_machines::job::Ending::Passed));
+        let (app, machines) = archiving_app(TWO_SHARES, true, |_| Some(mek_machines::job::Ending::Passed));
         app.github.file_at(&sha(3), crate::pipeline::FILE, TWO_SHARES);
         app.github.fork(5);
         app.deliver("opened");
