@@ -71,6 +71,13 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
 - **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
   that change what cargo compiles, so test shards over different packages are one kind), else one that has run
   none, else any.
+- **Cranelift:** cargo doesn't see brrrlift or the backend it loads, and would take another compiler's output as fresh.
+  So on a slot or a box `brrrlift cargo` builds in `target/brrrlift-<backend>-<brrrlift>`, named by the SHA-256 of the
+  backend `brrrlift path` answers after `prepare` and of brrrlift itself, and the directories of other backends are
+  dropped first: the first build after a new pin is a cold one. With no answer it builds in an empty directory and
+  nothing is kept. The log says what was asked (`apps/mek/src/cmd/job/incremental.rs`). `mek job` reads only the command
+  itself, after an `env NAME=VALUE ...`: on a box, a script that runs `brrrlift cargo` shares `target/` with LLVM's
+  builds unless it sets its own `CARGO_TARGET_DIR`.
 - **Busy or broken:** a job takes a free slot. With none it waits for one, as long as slots have usually taken to
   come: a second over the 90th percentile of the repository's last 100 acquisitions (a free slot counts as zero;
   `Slots::patience`, the owner's rule of 2026-12-19), and never past 90 s (`commands::WARM_PATIENCE`, before any is
@@ -91,7 +98,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   ([ci.md](ci.md#a-broken-target-dir)), the state is dropped and the command run once more, in what is left of its
   time. Before the command, the oldest crates' state goes until `incremental/` is at most 10 GiB (a choice, not a
   measurement). sccache refuses to run with it: a repository whose cargo config has sccache as its `rustc-wrapper`
-  says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it.
+  says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it (`brrrlift cargo ...` too).
 - **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, and a `bazel` job
   16 GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`). Short of it, it drops one rung at a time and
   stops when there is room: a cargo job drops `target/`'s incremental state, then Bazel's output base
@@ -154,11 +161,41 @@ now almost all before the command: the push reaching mek, the machine's start an
   `scripts/ci`, which `shellTest` runs).
 - repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
   repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
+- [brrrlift](https://github.com/tinkworks/brrrlift) at `ci/tools.txt`'s commit, and upstream's Cranelift backend for each
+  toolchain in toolchains.txt (about 16 MB each) in `BRRRLIFT_HOME=/opt/brrrlift`: `test({ codegen: "cranelift" })`
+  runs `brrrlift cargo nextest run` with no network. Each backend is one build, pinned in `ci/tools.sha256` by its
+  release's tag (`rustc-1.100.1-2` is the second build for 1.100.1) and its SHA-256
+  ([moving to a new one](#move-to-a-new-cranelift-backend)). A repository whose pin has no backend in the image
+  downloads it in the network phase: `brrrlift install` takes the newest build published for that toolchain and checks
+  it against the release's own `SHA256SUMS`, so mek pins neither its number nor its sum. With `on: "mac"` the call is
+  refused: a [runner's setup](runners.md) doesn't install brrrlift, and a backend in a runner slot's kept `~/.cache`
+  would never be renewed.
 - A `job` user (uid 1001). `mek job` starts as root, hands the source to `job`, and runs every command
   as `job`; the command also gets a network namespace with only loopback (`unshare --net`, then `ip link set lo up`: a new namespace's loopback is down, and Bazel's client reaches its server over it).
 
 Its layout on the machine: the source in `/work/src`, `HOME` and `CARGO_HOME` in `/work/home`, and what
 only `mek job` reads (the fetch phase's signed URLs, a packed cache) in `/var/tmp/mek-job`, root's alone.
+
+### Move to a new Cranelift backend
+
+brrrlift never changes a release from build 2 on: a rebuild is a new release with the next number. So the image keeps
+the build it names until a line here changes. A warm slot then drops what the old backend built ([Warm slots](#warm-slots)).
+
+- **A new build** for a toolchain: change its one line in `ci/tools.sha256`, the number in the name and the sum. This prints
+  the line for build 3 of 1.100.1, from the release's own sums:
+
+  ```bash
+  tag=rustc-1.100.1-3
+  curl -fsSL "https://github.com/tinkworks/brrrlift/releases/download/$tag/SHA256SUMS" | sed -n "s/  \(.*x86_64-unknown-linux-gnu.so\)$/  brrrlift-$tag-\1/p"
+  ```
+
+- **A new toolchain:** its line in `ci/machine/toolchains.txt`, and a line in `ci/tools.sha256` as above. brrrlift must
+  have published a backend for it.
+- **A new brrrlift:** its commit, in `ci/tools.txt` and in the Dockerfile's `ARG BRRRLIFT`.
+
+The e2e test `machine_toolchains_have_their_cranelift_backends` fails when a toolchain has no line or two, when a tag is
+another toolchain's or has no build number of 2 or more, when a sum is malformed or two lines have the same one, and when
+the two commits differ. It reads no network, so a well-formed sum that isn't the release's fails only where the image is built.
 
 ## A partitioned test builds once
 
@@ -174,7 +211,8 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
 ([the fetch phase's](#the-fetch-phase): `MEK_CACHE_*`):
 
 1. **The build** is a job of its own, started by the first share's call: `cargo nextest archive --locked --offline <the
-   call's build options> --archive-file ~/mek-tests.tar.zst`, with the fetch phase's `rustup show` and `cargo fetch`. When it
+   call's build options> --archive-file ~/mek-tests.tar.zst`, with the fetch phase's `rustup show` and `cargo fetch` (with `codegen:
+   "cranelift"`, `brrrlift cargo nextest archive` into the same `target/`). When it
    passes, `mek job` puts the file to the store (`Spec::handoff`, `apps/mek/src/cmd/job/handoff.rs`) with one `PUT`, at most 4
    GiB (R2's single upload is 5). The report says how long that took (`publish_ms`, "publish" in the time line).
 2. **The shares** are the call's other copies. Each waits for the build, then starts a machine that gets the archive before its
@@ -191,7 +229,7 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    The e2e test `the_shares_of_an_archive_run_every_test_once` has a test of each of the three kinds, which pass
    with the archive extracted and fail without it.
 4. **Which shares take one build:** the same build options (`packages`, `features`, `noDefaultFeatures`, `profile`, `env`,
-   `incremental`, `workspace`), the same n and the same commit. Shares that differ in `filter`, `threads` or `ignored` share it
+   `incremental`, `codegen`, `workspace`), the same n and the same commit. Shares that differ in `filter`, `threads` or `ignored` share it
    too. The archive's key is in every dispatch key of its build and shares (`machines::dispatch_key`), so after a restart no
    job takes the machine, or the report, of another group's on the same commit.
 5. **A build that fails is one failure.** The share that started it shows the build's own result and log tail; the others say
@@ -226,10 +264,21 @@ adds one machine's start and source, the archive's `PUT` and `GET`, and a clean 
 Which is more is a measurement after a deploy: a build's `command` plus `publish` against `start` + `source` + `fetch phase` of
 the share's check, on the same pull request (the `Time:` line of each check).
 
-**Known limits (each an issue):** the installation token a share fetches its source with is copied when the call is made, and
-a build of up to 30 minutes can outlast it ([#477](https://github.com/tinkworks/mek/issues/477)); after a mek restart in the
-middle of a run the build is started again, and a share that waited longer than `mek job`'s 180 s for mek gives up
-([#478](https://github.com/tinkworks/mek/issues/478)). The split is by count, so a slow test lands where it falls, and the
+**Known limits (each an issue):** a share's source token is made when its machine is dispatched
+([#477](https://github.com/tinkworks/mek/issues/477)), not when the call is made: it has at least the 5 minutes mek's token
+cache keeps in hand, and a machine that waits for a start longer than that, or a retry of the same machine long after, can
+still find it expired. After a mek restart the first share asks the store with a signed `HEAD` (good for 5 minutes, used
+once per key and run) whether the archive's object is there, and builds only when it isn't or the store can't say
+([#478](https://github.com/tinkworks/mek/issues/478)). The object counts as whole when the store answers 200 with a length
+from 1 byte to the 4 GiB `mek job` puts: the build puts it once, after it passed, with one `PUT` that names its length,
+and a store makes an object of a `PUT` only when all of it has arrived. The name holds the repository, the merge commit
+and the key, so it is no other run's. The archive's key holds the round when it is over 1 (round 1 keeps the key it had), so a re-run builds its own archive and a bad one doesn't outlive the press (docs/design.md, "Which answers a round may take"); the build's booking and machine are named by the dispatch key, which names the round too. With the archive there, no build is dispatched, but the build an earlier mek started may still hold a booking (an open one counts at its
+maximum, and nothing else closes it): the first share looks it up by its dispatch key, in a task the shares don't wait for. None or closed:
+nothing. Open with its machine running: stopped and paid at what it cost. Ended: paid at its cost. Gone from the provider: paid at the
+most it could cost. Never placed: released. A failure (the store of bookings, the provider) is logged and fails no share; the next share of
+the key tries again, and nothing does on a timer. An archive deleted between the question and a share's `GET` makes that share run as
+a call with no `archive` (point 6), never a green check without its tests. Not measured: the live cost of the `HEAD` on R2.
+The split is by count, so a slow test lands where it falls, and the
 archive is one file, not binaries stored by hash: both are what is left of #407. An `archive: true` build runs on a clean
 machine, with its 8 GB root disk for `target/` and the archive and never a slot's volume; a full disk there is a red check
 with no fallback to building per share. `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
@@ -286,7 +335,8 @@ and never carries the bytes. Its variables, all needed, none with a default: `ME
 `MEK_CACHE_REGION` (default `auto`). Without them a job downloads everything every time. A pull request's
 level is `pr-<number>`. A merge group starts no machine today, so it reads
 nothing and writes nothing. When groups get machines, the code reads main's level for a group and writes nothing.
-Nothing writes main's level until mek runs pipelines on pushes to main. A pull request's level
+Main's level is written by the run that a push to the default branch starts, and only by it
+([Main's own run](design.md#mains-own-run)). A pull request's level
 should go when it closes: a lifecycle rule on `fetch/*/*/pr-*` that expires objects after 14 days does that
 without mek asking the store anything.
 

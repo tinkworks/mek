@@ -18,6 +18,7 @@ use std::time::SystemTime;
 use mek_machines::job::Spec;
 
 const VARIABLE: &str = "CARGO_INCREMENTAL";
+const TARGET_DIR: &str = "CARGO_TARGET_DIR";
 
 /// The most a kept target directory's `incremental/` directories hold when a job's command starts: a choice, not a
 /// measurement, that leaves most of a 100 GB slot to the build itself.
@@ -30,23 +31,121 @@ pub(super) const MAX_STDERR: usize = 256 << 10;
 /// rustc crashes on a crate's state that is half there.
 const DROPPED: &str = "incremental.dropped";
 
-/// How deep below the target directory an `incremental/` is: `llvm-cov-target/<triple>/<profile>/incremental`.
+/// How deep below the target directory an `incremental/` is: `llvm-cov-target/<triple>/<profile>/incremental`, and the same
+/// below a `brrrlift-...`.
 const DEPTH: usize = 4;
 
-/// Whether `argv` builds with cargo: cargo itself, or mek's tool for the functions that run it more than once.
-fn builds(argv: &[String]) -> bool {
-    let argv: Vec<&str> = argv.iter().take(3).map(String::as_str).collect();
-    matches!(argv.as_slice(), ["cargo", ..] | ["mek", "tool", "coverage" | "features" | "rustdoc"])
+/// How every directory of Cranelift output in the kept target directory is named, so the ones to drop are found.
+const CRANELIFT: &str = "brrrlift";
+
+/// The Cranelift target directory of a build whose backend has no name: empty before the build, gone after it.
+const UNNAMED: &str = "brrrlift-unnamed";
+
+/// A command as `env NAME=VALUE... program args` gives it: the variables, then the program and its arguments. An
+/// `env` with a flag of its own (`-u`, `-i`) isn't read: its program is `env`.
+fn read(argv: &[String]) -> (Vec<(&str, &str)>, &[String]) {
+    let Some((_, rest)) = argv.split_first().filter(|(program, _)| *program == "env") else { return (Vec::new(), argv) };
+    let set: Vec<(&str, &str)> = rest.iter().map_while(|a| a.split_once('=').filter(|(name, _)| !name.starts_with('-'))).collect();
+    let program = rest.get(set.len()..).unwrap_or_default();
+    if program.first().is_some_and(|p| p.starts_with('-')) { (Vec::new(), argv) } else { (set, program) }
 }
 
-/// Turns incremental on for a cargo build whose target directory is kept in `cache`, unless the spec says. The kept
-/// target directory, when the command builds incrementally in it.
-pub(super) fn where_kept(spec: &mut Spec, cache: Option<&Path>) -> Option<PathBuf> {
-    let cache = cache?;
-    if !builds(&spec.argv) || spec.env.contains_key("CARGO_TARGET_DIR") {
+/// Whether `argv`, with no `env` before it, builds with cargo: cargo itself, or mek's tool for the functions that run
+/// it more than once.
+fn builds(argv: &[String]) -> bool {
+    let argv: Vec<&str> = argv.iter().take(3).map(String::as_str).collect();
+    matches!(argv.as_slice(), ["cargo", ..] | ["brrrlift", "cargo", ..] | ["mek", "tool", "coverage" | "features" | "rustdoc"])
+}
+
+/// The command that names the backend a Cranelift build in the kept target directory will use, run as the job in the
+/// build's directory and environment after `prepare`, which may install one. It writes two SHA-256 sums to `to`, of
+/// brrrlift itself and of the file `brrrlift path` answers, and fails when either can't be read. `None` for a build that is
+/// not brrrlift's, or that says where its output goes.
+pub(super) fn ask_backend(spec: &Spec, to: &str) -> Option<Vec<String>> {
+    let (set, program) = read(&spec.argv);
+    let ["brrrlift", "cargo", ..] = program.iter().take(2).map(String::as_str).collect::<Vec<_>>()[..] else { return None };
+    if spec.env.contains_key(TARGET_DIR) || set.iter().any(|(name, _)| *name == TARGET_DIR) {
         return None;
     }
-    let value = spec.env.entry(VARIABLE.to_owned()).or_insert_with(|| "1".to_owned());
+    // `brrrlift cargo`'s own options pick the backend, and `brrrlift path` takes the same ones.
+    let mut options = Vec::new();
+    let mut rest = program.iter().skip(2);
+    while let Some(option) = rest.next() {
+        if ["--tag=", "--toolchain="].iter().any(|o| option.starts_with(o)) {
+            options.push(option.clone());
+        } else if ["--tag", "--toolchain"].contains(&option.as_str()) {
+            options.push(option.clone());
+            options.extend(rest.next().cloned());
+        } else {
+            break;
+        }
+    }
+    let script = r#"b=$(brrrlift path "$@") && w=$(command -v brrrlift) && { sha256sum <"$w" && sha256sum <"$b"; } >"$0""#;
+    let before = spec.argv.len().saturating_sub(program.len());
+    let mut argv: Vec<String> = spec.argv.iter().take(before).cloned().collect();
+    argv.extend(["sh", "-c", script, to].map(str::to_owned));
+    argv.extend(options);
+    Some(argv)
+}
+
+/// The name of the target directory for what [`ask_backend`]'s command wrote: 16 hex digits of each sum.
+pub(super) fn backend_name(sums: &str) -> Option<String> {
+    let sums: Vec<&str> = sums.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    let [wrapper, backend] = sums[..] else { return None };
+    let short = |sum: &str| (sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sum[..16].to_owned());
+    Some(format!("{CRANELIFT}-{}-{}", short(backend)?, short(wrapper)?))
+}
+
+/// Readies the kept `target` for a Cranelift build whose directory is called `name` ([`backend_name`]): every other
+/// Cranelift directory goes, all of them when there is no name. The directory to build in.
+pub(super) fn ready_cranelift(target: &Path, name: Option<&str>) -> std::io::Result<PathBuf> {
+    if is_directory(target) {
+        // What a delete that was cut off left.
+        clear(&target.join(DROPPED))?;
+        for (path, _) in directories(target).into_iter().filter(|(_, n)| n.starts_with(CRANELIFT) && Some(n.as_str()) != name) {
+            discard(&path, &path)?;
+        }
+    }
+    Ok(target.join(name.unwrap_or(UNNAMED)))
+}
+
+/// Drops what a Cranelift build with no name for its backend left in the kept `target`.
+pub(super) fn drop_unnamed(target: &Path) -> std::io::Result<()> {
+    if is_directory(target) { clear(&target.join(UNNAMED)) } else { Ok(()) }
+}
+
+/// Turns incremental on for a cargo build whose target directory is kept in `cache`, unless the spec or an `env`
+/// before the command says. The kept target directory, when the command builds incrementally in it.
+///
+/// Which directory a build gets there, so that cargo never takes another compiler's output as fresh. cargo's
+/// fingerprints have what `rustc -vV` says, so two toolchains are told apart in one directory. They don't have
+/// `RUSTC_WRAPPER`, which is how brrrlift works: not that there is one, nor which brrrlift it is, nor the backend it
+/// loads (cargo 1.100.1, 2026-12-20: after a build through one wrapper, a build through another and one with none are both
+/// `Fresh`; another toolchain compiles). So:
+///
+/// - an LLVM build uses `target` itself;
+/// - a Cranelift build (`brrrlift cargo`), incremental or not, uses `cranelift`: `target/brrrlift-<backend>-<brrrlift>`, named by
+///   the SHA-256 of the backend's file and of brrrlift's own, asked when the job runs ([`ask_backend`]). A slot's
+///   volume outlives the image, so a new pin must not find the old one's output. Only the directory of the backend in use
+///   is kept ([`ready_cranelift`]);
+/// - a Cranelift build whose backend can't be named uses `target/brrrlift-unnamed`, empty before it and dropped after it
+///   ([`drop_unnamed`]), with no incremental state.
+///
+/// Only the command itself is read, after an `env NAME=VALUE...`: a script that runs brrrlift gets `target`, as LLVM does.
+pub(super) fn where_kept(spec: &mut Spec, cache: Option<&Path>, cranelift: Option<&Path>) -> Option<PathBuf> {
+    let cache = cache?;
+    let (set, program) = read(&spec.argv);
+    if !builds(program) || spec.env.contains_key(TARGET_DIR) || set.iter().any(|(name, _)| *name == TARGET_DIR) {
+        return None;
+    }
+    let said = set.iter().rev().find(|(name, _)| *name == VARIABLE).map(|(_, value)| (*value).to_owned());
+    if let Some(dir) = cranelift {
+        spec.env.insert(TARGET_DIR.to_owned(), dir.display().to_string());
+        if dir.ends_with(UNNAMED) {
+            return None;
+        }
+    }
+    let value = said.unwrap_or_else(|| spec.env.entry(VARIABLE.to_owned()).or_insert_with(|| "1".to_owned()).clone());
     (value == "1").then(|| cache.join("target"))
 }
 
@@ -160,7 +259,7 @@ pub(super) fn prune(target: &Path, max: u64) -> std::io::Result<u64> {
 fn states(target: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     // A symlink in the target directory's own place leads out of it.
-    let mut level = if std::fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) { vec![target.to_path_buf()] } else { Vec::new() };
+    let mut level = if is_directory(target) { vec![target.to_path_buf()] } else { Vec::new() };
     for _ in 0..DEPTH {
         let mut next = Vec::new();
         for (path, name) in level.iter().flat_map(|dir| directories(dir)) {
@@ -174,6 +273,11 @@ fn states(target: &Path) -> Vec<PathBuf> {
         level = next;
     }
     found
+}
+
+/// Whether `path` is a directory itself, not a symlink to one.
+fn is_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 /// The directories in `dir`, with their names; a symlink isn't one, and what can't be read isn't there.
@@ -225,13 +329,14 @@ mod tests {
         let cache = Path::new("/cache");
         let of = |argv: &[&str], env: &[(&str, &str)], cache: Option<&Path>| {
             let mut spec = spec(argv, env);
-            let kept = where_kept(&mut spec, cache);
+            let kept = where_kept(&mut spec, cache, None);
             (spec.env.get(VARIABLE).cloned(), kept)
         };
         let target = Some(PathBuf::from("/cache/target"));
         let (on, off) = (Some("1".to_owned()), Some("0".to_owned()));
         for argv in [
             &["cargo", "clippy"][..],
+            &["env", "FOO=1", "cargo", "clippy"],
             &["mek", "tool", "coverage", "--floor", "1"],
             &["mek", "tool", "features"],
             &["mek", "tool", "rustdoc", "--run", "{}"],
@@ -243,17 +348,91 @@ mod tests {
             assert_eq!(of(argv, &[], None), (None, None), "{argv:?}");
             assert_eq!(of(argv, &[(VARIABLE, "1")], None), (on.clone(), None), "{argv:?}");
         }
+        // An `env` before the command says it too (docs/machines.md), and wins.
+        assert_eq!(of(&["env", "CARGO_INCREMENTAL=0", "cargo", "build"], &[], Some(cache)), (None, None));
+        assert_eq!(of(&["env", "CARGO_INCREMENTAL=1", "cargo", "build"], &[(VARIABLE, "0")], Some(cache)), (off, target));
+        assert_eq!(of(&["env", "CARGO_TARGET_DIR=t", "cargo", "build"], &[], Some(cache)), (None, None));
+        assert_eq!(of(&["env", "-u", "FOO", "cargo", "build"], &[], Some(cache)), (None, None), "not read");
         // Not cargo's, or not in the kept target directory.
         assert_eq!(of(&["bazel", "build"], &[], Some(cache)), (None, None));
         assert_eq!(of(&["mek", "tool", "shell-test"], &[("CARGO_TARGET_DIR", "")], Some(cache)), (None, None));
         assert_eq!(of(&["cargo", "test"], &[("CARGO_TARGET_DIR", "")], Some(cache)), (None, None));
     }
 
+    const ONE: &str = "brrrlift-aaaaaaaaaaaaaaaa-cccccccccccccccc";
+    const TWO: &str = "brrrlift-bbbbbbbbbbbbbbbb-cccccccccccccccc";
+
+    #[test]
+    fn a_cranelift_build_never_uses_the_target_directory_of_an_llvm_one() {
+        let cache = Some(Path::new("/cache"));
+        let kept = Some(PathBuf::from("/cache/target"));
+        let of = |argv: &[&str], env: &[(&str, &str)], dir: &str| {
+            let mut spec = spec(argv, env);
+            let kept = where_kept(&mut spec, cache, Some(&Path::new("/cache/target").join(dir)));
+            (spec.env.get(TARGET_DIR).cloned(), spec.env.get(VARIABLE).cloned(), kept)
+        };
+        let cranelift = ["brrrlift", "cargo", "nextest", "run"];
+        let (dir, on, off) = (Some(format!("/cache/target/{ONE}")), Some("1".to_owned()), Some("0".to_owned()));
+        assert_eq!(of(&cranelift, &[], ONE), (dir.clone(), on, kept));
+        assert_eq!(of(&cranelift, &[(VARIABLE, "0")], ONE), (dir.clone(), off, None), "with no incremental state too");
+        assert_eq!(of(&["env", "CARGO_INCREMENTAL=0", "brrrlift", "cargo", "build"], &[], ONE), (dir, None, None), "on a box");
+        assert_eq!(of(&cranelift, &[], UNNAMED), (Some("/cache/target/brrrlift-unnamed".to_owned()), None, None), "nothing is kept");
+        let mut llvm = spec(&["cargo", "nextest", "run"], &[]);
+        assert!(ask_backend(&llvm, "to").is_none());
+        where_kept(&mut llvm, cache, None);
+        assert_eq!(llvm.env.get(TARGET_DIR), None, "the slot's own");
+    }
+
+    #[test]
+    fn the_backend_is_asked_for_as_the_build_will_ask() {
+        let ask = |argv: &[&str], env: &[(&str, &str)]| {
+            ask_backend(&spec(argv, env), "~/to").map(|a| a.into_iter().filter(|a| !a.contains("sha256sum")).collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(ask(&["brrrlift", "cargo", "build", "--tag", "x"], &[]).as_deref(), Some("sh -c ~/to"), "cargo's own option");
+        let tagged = ["env", "BRRRLIFT_HOME=/b", "brrrlift", "cargo", "--tag", "rustc-1.100.1-2", "--toolchain=1.100.1", "build"];
+        assert_eq!(ask(&tagged, &[]).as_deref(), Some("env BRRRLIFT_HOME=/b sh -c ~/to --tag rustc-1.100.1-2 --toolchain=1.100.1"));
+        assert_eq!(ask(&["brrrlift", "cargo", "build"], &[(TARGET_DIR, "target")]), None, "what the spec says wins");
+        assert_eq!(ask(&["env", "CARGO_TARGET_DIR=t", "brrrlift", "cargo", "build"], &[]), None);
+        for other in [&["cargo", "build"][..], &["brrrlift", "path"], &["env", "-i", "brrrlift", "cargo", "build"], &["env"], &[]] {
+            assert_eq!(ask(other, &[]), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_directory_is_named_by_both_sums_or_not_at_all() {
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        assert_eq!(backend_name(&format!("{c}  -\n{a}  -\n")).as_deref(), Some(ONE));
+        assert_eq!(backend_name(&format!("{c}  -\n{b}  -\n")).as_deref(), Some(TWO), "another backend");
+        assert_ne!(backend_name(&format!("{b}  -\n{a}  -\n")).as_deref(), Some(ONE), "another brrrlift");
+        for bad in [String::new(), format!("{c}  -\n"), format!("{c}  -\n{}  -\n", &a[1..]), format!("{c}  -\n../{}  -\n", &a[3..])] {
+            assert_eq!(backend_name(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_backend_in_use_keeps_its_output() {
+        let scratch = Scratch::new("cranelift-kept");
+        let target = scratch.path().join("target");
+        assert_eq!(ready_cranelift(&target, Some(ONE)).expect("no target yet"), target.join(ONE));
+        for dir in [ONE, TWO, "brrrlift", UNNAMED, "debug", DROPPED] {
+            file(&target.join(dir).join("debug/deps/liba.rlib"), 1);
+        }
+        let there = || directories(&target).into_iter().map(|(_, name)| name).collect::<BTreeSet<_>>();
+        assert_eq!(ready_cranelift(&target, Some(TWO)).expect("readied"), target.join(TWO));
+        assert_eq!(there(), BTreeSet::from(["debug".to_owned(), TWO.to_owned()]), "LLVM's stays");
+        assert!(target.join(TWO).join("debug/deps/liba.rlib").exists());
+        assert_eq!(ready_cranelift(&target, None).expect("readied"), target.join(UNNAMED));
+        assert_eq!(there(), BTreeSet::from(["debug".to_owned()]), "no name: nothing to trust");
+        file(&target.join(UNNAMED).join("debug/deps/liba.rlib"), 1);
+        drop_unnamed(&target).expect("dropped");
+        assert_eq!(there(), BTreeSet::from(["debug".to_owned()]));
+    }
+
     #[test]
     fn a_clean_machines_spec_is_as_it_was() {
         let mut given = spec(&["cargo", "clippy"], &[("CARGO_TERM_COLOR", "never")]);
         let before = given.clone();
-        assert_eq!(where_kept(&mut given, None), None);
+        assert_eq!(where_kept(&mut given, None, None), None);
         assert_eq!(given, before);
     }
 
@@ -295,7 +474,12 @@ mod tests {
     fn dropping_state_takes_every_profiles_incremental_and_the_named_crates_only() {
         let scratch = Scratch::new("incremental-drop");
         let target = scratch.path().join("target");
-        for profile in ["debug", "wasm32-unknown-unknown/ci", "llvm-cov-target/x86_64-unknown-linux-gnu/debug"] {
+        for profile in [
+            "debug",
+            "wasm32-unknown-unknown/ci",
+            "llvm-cov-target/x86_64-unknown-linux-gnu/debug",
+            "brrrlift-a-b/x86_64-unknown-linux-gnu/debug",
+        ] {
             let dir = target.join(profile);
             file(&dir.join("incremental/a-1/s-x/dep-graph.bin"), 1);
             file(&dir.join(".fingerprint/mek-core-0123456789abcdef/lib"), 1);
@@ -303,7 +487,7 @@ mod tests {
             file(&dir.join("build/mek-core/0123456789abcdef/out"), 1);
             file(&dir.join("deps/libmek_core.rlib"), 1);
         }
-        assert_eq!(states(&target).len(), 3);
+        assert_eq!(states(&target).len(), 4);
         let of = |crates: &[&str]| Stale { why: "", crates: crates.iter().map(|c| (*c).to_owned()).collect() };
         drop_state(&target, &of(&["mek_core"])).expect("dropped");
         assert_eq!(states(&target), Vec::<PathBuf>::new());
@@ -344,6 +528,11 @@ mod tests {
             drop_state(at, &Stale { why: "", crates: BTreeSet::new() }).expect("dropped");
             assert_eq!(prune(at, 0).expect("pruned"), 0);
         }
+        file(&outside.join("brrrlift-a-b/x"), 9);
+        file(&outside.join(UNNAMED).join("x"), 9);
+        ready_cranelift(&scratch.path().join("link"), None).expect("readied");
+        drop_unnamed(&scratch.path().join("link")).expect("dropped");
+        assert!(outside.join("brrrlift-a-b/x").exists() && outside.join(UNNAMED).join("x").exists());
         assert!(outside.join("incremental/a-1/x").exists());
     }
 

@@ -283,6 +283,9 @@ async fn checks(state: &AppState, headers: &HeaderMap, owner: &str, repo: &str, 
         tracing::error!(error = %e, "the run store failed");
         refuse(StatusCode::SERVICE_UNAVAILABLE, "The run store failed; try again")
     })?;
+    // Main's own run (#475) ran the jobs that write the cache and none of the rest: it is no verdict on the commit,
+    // which `ci.yml` and a merge group's run give, and a `mek: success` from it would be a false one.
+    let listed: Vec<Listed> = listed.into_iter().filter(|l| !l.run.about.is_push()).collect();
     if listed.is_empty() {
         return Err(no_commit());
     }
