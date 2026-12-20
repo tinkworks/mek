@@ -47,13 +47,15 @@
 //!
 //! **The limit** (the owner's decision of 2026-12-20, mek#482, answer 6; docs/vouching.md, "The limit"): a report
 //! by someone who counts as vouched puts a rate limit on the reported person for [`LIMIT_MS`], 24 hours, not a
-//! moment more. It is stored with the report ([`Statement::limit`], decided by the store when it records, on
-//! the levels it reads then) and nothing else is stored: the end is the report's own time and the store's
-//! clock, read when the limit is used ([`Store::limit_of`]), so no timer runs. At most one limit runs for a
-//! person in a tenant, and none starts within [`COOLDOWN_MS`] of the last one's end or lift, so a second
-//! report never extends it and nobody is kept limited for ever. A maintainer lifts it ([`Store::lift`]). It
-//! ends at once when the report is retracted or hidden, or when its author stops counting as vouched, and
-//! it never applies to a maintainer or the owner.
+//! moment more. A report that may carry one says so ([`Statement::limit`], decided by the store when it
+//! records, on the levels it reads then) and which limit runs is derived from the reports that stand, when it
+//! is read ([`Store::limit_of`], [`windows`]): its end is the carrying report's own time and 24 hours by the
+//! store's clock, so no timer runs. At most one runs for a person in a tenant, and none starts within
+//! [`COOLDOWN_MS`] of the end of one that ran its 24 hours or was lifted, so a second report never extends it
+//! and nobody is kept limited for ever; one retracted early holds only its own author back, so the reported
+//! person's friend can't switch the limit off. A maintainer lifts it ([`Store::lift`]). It ends at once when
+//! its report is retracted or hidden, or when its author stops counting as vouched (the next report that
+//! stands carries it then), and it never applies to a maintainer or the owner.
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::action::{self, Action, Name, Principal};
@@ -146,40 +148,63 @@ pub(crate) struct Around {
     pub limited: Option<(Strictness, u64)>,
     /// The level of the person a report is about.
     pub subject_level: Level,
-    /// Whether a limit runs on that person, or one ended or was lifted within [`COOLDOWN_MS`].
-    pub cooling: bool,
 }
 
-/// When the limit of a report ended or ends: its own 24 hours, or the moment it was lifted, retracted or hidden if
-/// that was earlier.
-fn limit_end(at_ms: u64, stops: [Option<u64>; 3]) -> u64 {
-    stops.into_iter().flatten().fold(at_ms.saturating_add(LIMIT_MS), u64::min)
+/// The limits that ran or run on one person, as `effects` (the reports about them that may carry a limit) tell:
+/// each is a report and the moment its limit ends. Derived from the reports as they are now, in the order they
+/// were made, by the table in docs/vouching.md ("Several reports"):
+///
+/// - a lifted report is a limit that ended at the lift, whatever became of its author after;
+/// - one retracted or hidden before its 24 hours are up, or whose author no longer counts as vouched, carries
+///   none, and the next report that stands may: the end is that report's time and 24 hours. A retraction
+///   before the end also blocks the same author from carrying another until 24 hours after it (so retracting
+///   and reporting again extends nothing), which nobody else is held by;
+/// - a limit that ran its 24 hours, or was lifted, holds off every report made before 24 hours after its end.
+fn windows<'e>(effects: &[&'e Entry], reporter_level: &impl Fn(&Name) -> Level) -> Vec<(&'e Entry, u64)> {
+    let mut sorted: Vec<&Entry> = effects.to_vec();
+    sorted.sort_by_key(|e| (e.at_ms, e.id));
+    let (mut found, mut cool_until, mut blocked): (Vec<(&Entry, u64)>, u64, Vec<(&Name, u64)>) = (Vec::new(), 0, Vec::new());
+    for e in sorted {
+        let natural = e.at_ms.saturating_add(LIMIT_MS);
+        if let Some(lifted) = &e.lifted {
+            let end = natural.min(lifted.at_ms);
+            cool_until = cool_until.max(end.saturating_add(COOLDOWN_MS));
+            found.push((e, end));
+            continue;
+        }
+        let early = |stop: Option<u64>| stop.filter(|s| *s < natural);
+        if let Some(until) = blocked.iter().find(|(who, _)| **who == e.statement.author).map(|(_, until)| *until) {
+            if until > e.at_ms {
+                continue;
+            }
+        }
+        if let Some(retracted) = early(e.retracted_at_ms) {
+            blocked.push((&e.statement.author, retracted.saturating_add(COOLDOWN_MS)));
+            continue;
+        }
+        let stands = early(e.hidden.as_ref().map(|h| h.at_ms)).is_none() && counts_as_vouched(reporter_level(&e.statement.author));
+        if stands && e.at_ms >= cool_until {
+            cool_until = natural.saturating_add(COOLDOWN_MS);
+            found.push((e, natural));
+        }
+    }
+    found
 }
 
-/// The limit that runs now among `effects` (the reports about one person that carry one), if any: the one whose
-/// report still stands, isn't lifted or hidden, is within its 24 hours and whose author still counts as
-/// vouched on `reporter_level`; and never on someone who is now a maintainer or the owner.
+/// The limit that runs now among `effects`, if any, and never on someone who is now a maintainer or the owner.
 fn running(effects: &[&Entry], now: u64, subject_level: Level, reporter_level: impl Fn(&Name) -> Level) -> Option<Limit> {
     if subject_level >= Level::Maintainer {
         return None;
     }
-    effects.iter().find_map(|e| {
-        let strictness = e.statement.limit?;
-        let until_ms = e.limit_end_ms()?;
-        let runs = until_ms > now && counts_as_vouched(reporter_level(&e.statement.author));
-        runs.then(|| Limit {
+    windows(effects, &reporter_level).into_iter().find(|(_, end)| *end > now).and_then(|(e, until_ms)| {
+        Some(Limit {
             report: e.id,
             project: e.statement.project.clone(),
             reporter: e.statement.author.clone(),
-            strictness,
+            strictness: e.statement.limit?,
             until_ms,
         })
     })
-}
-
-/// Whether a limit on someone ran or ended within [`COOLDOWN_MS`] of `now`, as `effects` tell.
-fn cooling(effects: &[&Entry], now: u64) -> bool {
-    effects.iter().filter_map(|e| e.limit_end_ms()).any(|end| end.saturating_add(COOLDOWN_MS) > now)
 }
 
 /// The person a statement's author stands for: themselves, or the person of an agent (`agent@person`).
@@ -456,8 +481,8 @@ impl Statement {
     ///
     /// `around` is what else the store read in the same step. A limited author is a stranger to the rules
     /// above and may not vouch ([`Refused::Limited`]; at [`Strictness::Quiet`] they may not report either). A
-    /// report that isn't queued carries a limit unless its subject is a maintainer or the owner, or one
-    /// runs on them or has just ended.
+    /// report that isn't queued may carry a limit unless its subject is a maintainer or the owner; whether
+    /// it does is derived when the limit is read ([`windows`]), not decided here.
     pub(crate) fn judged(&self, level: Level, around: &Around) -> Result<Statement, Refused> {
         let mut judged = self.clone();
         let mut level = level;
@@ -472,8 +497,7 @@ impl Statement {
             Kind::Vouch => judged.queued = false,
             Kind::Report => judged.queued = self.by_agent() || !counts_as_vouched(level),
         }
-        judged.limit = (self.kind == Kind::Report && !judged.queued && around.subject_level < Level::Maintainer && !around.cooling)
-            .then_some(self.asks);
+        judged.limit = (self.kind == Kind::Report && !judged.queued && around.subject_level < Level::Maintainer).then_some(self.asks);
         judged.check()?;
         Ok(judged)
     }
@@ -605,7 +629,7 @@ impl Entry {
     pub fn limit_end_ms(&self) -> Option<u64> {
         self.statement.limit?;
         let stops = [self.lifted.as_ref().map(|l| l.at_ms), self.retracted_at_ms, self.hidden.as_ref().map(|h| h.at_ms)];
-        Some(limit_end(self.at_ms, stops))
+        Some(stops.into_iter().flatten().fold(self.at_ms.saturating_add(LIMIT_MS), u64::min))
     }
 
     pub fn stands(&self) -> bool {
@@ -783,12 +807,8 @@ impl Store for MemStore {
             let tenant = statement.project.owner();
             let (person, level) = (statement.person(), self.level_in(tenant, &statement.author)?);
             let own = running(&effects(&entries, tenant, &person), at_ms, self.level_in(tenant, &person)?, |n| self.level_now(tenant, n));
-            let about = effects(&entries, tenant, &statement.subject);
-            let around = Around {
-                limited: own.map(|l| (l.strictness, l.until_ms)),
-                subject_level: self.level_in(tenant, &statement.subject)?,
-                cooling: cooling(&about, at_ms),
-            };
+            let around =
+                Around { limited: own.map(|l| (l.strictness, l.until_ms)), subject_level: self.level_in(tenant, &statement.subject)? };
             let statement = &statement.judged(if statement.by_agent() { Level::Stranger } else { level }, &around)?;
             let standing = entries.iter().find(|e| {
                 e.stands()
@@ -1055,6 +1075,7 @@ pub mod conformance {
         judged_when_recorded(store, trust).await;
         reports_are_bounded(store, trust).await;
         limits(store, clock, actions, trust).await;
+        limit_table(store, clock, trust).await;
     }
 
     /// Decided on mek#482: a report by someone who counts as vouched is in what maintainers read about the
@@ -1315,10 +1336,8 @@ pub mod conformance {
         // A second report, by someone else or in another project of the tenant, extends nothing.
         clock.advance(hour);
         let second = report(&lou, "tia").await.expect("recorded");
-        assert_eq!(second.statement.limit, None);
-        let elsewhere =
-            store.record(&Statement::report(project("acme/gadgets"), &lyn, &tia_name, "rude").expect("ok")).await.expect("recorded");
-        assert_eq!(elsewhere.statement.limit, None);
+        assert_eq!(second.statement.limit, Some(Strictness::Stranger), "it may carry one, if the first stops");
+        store.record(&Statement::report(project("acme/gadgets"), &lyn, &tia_name, "rude").expect("ok")).await.expect("recorded");
         assert_eq!(limit_of(&tia_name).await.map(|l| (l.report, l.until_ms)), Some((first.id, until)));
         // Another tenant's people are strangers there: no limit.
         let other =
@@ -1336,7 +1355,8 @@ pub mod conformance {
         store.retract(&p, second.id, &lou).await.expect("retracted");
 
         // No new limit within a day of the end, by anyone; then one again.
-        assert_eq!(report(&lex, "tia").await.expect("recorded").statement.limit, None, "cooling down");
+        report(&lex, "tia").await.expect("recorded");
+        assert_eq!(limit_of(&tia_name).await, None, "cooling down");
         store.retract(&p, store.about(&p, &tia_name, MAX_LIST, false, None).await.expect("about")[0].id, &lex).await.expect("retracted");
         clock.advance(Duration::from_millis(COOLDOWN_MS));
         let again = report(&lex, "tia").await.expect("recorded");
@@ -1361,7 +1381,8 @@ pub mod conformance {
         assert_eq!((log.len(), log[0].action.what.as_str(), &log[0].action.principal), (1, LIFT, &nat));
         assert_eq!(refused_lift(store.lift(&acme, &tia_name, &nat).await), Refused::NotLimited, "once");
         // Lifted, no report restarts it within a day of the lift; after that one may.
-        assert_eq!(report(&lyn, "tia").await.expect("recorded").statement.limit, None);
+        report(&lyn, "tia").await.expect("recorded");
+        assert_eq!(limit_of(&tia_name).await, None);
         clock.advance(Duration::from_millis(COOLDOWN_MS));
         let later = report(&who("lev"), "tia").await.expect("recorded");
         assert_eq!(later.statement.limit, None, "lev is a stranger");
@@ -1416,6 +1437,127 @@ pub mod conformance {
         assert_eq!(refused(store.record(&Statement::report(p.clone(), &quins_agent, &name("zed"), "why").expect("ok")).await), quiet);
         clock.advance(Duration::from_millis(LIMIT_MS));
         store.record(&Statement::report(p.clone(), &quin, &name("zed"), "why").expect("ok")).await.expect("limited no longer");
+    }
+
+    /// The table in docs/vouching.md ("Several reports"), a row at a time, each on its own person: what a
+    /// report does to the limit that is running, or was, or could be, by who reported, retracted, was
+    /// lifted, was lowered or was hidden. Whatever the order, a limit ends 24 hours after the report that
+    /// carries it, and never because the reported person's side retracted.
+    #[expect(clippy::too_many_lines, reason = "one row after another")]
+    pub async fn limit_table(store: &dyn Store, clock: &Fake, trust: &dyn trust::Store) {
+        let p = project("acme/table");
+        let acme = name("acme");
+        for who in ["ta", "tb", "tc", "td"] {
+            level(trust, who, Level::Vetted).await;
+        }
+        level(trust, "tnat", Level::Maintainer).await;
+        let (ta, tb, tc, td, tnat) = (who("ta"), who("tb"), who("tc"), who("td"), who("tnat"));
+        let report = async |by: &Principal, about: &str| {
+            store.record(&Statement::report(p.clone(), by, &name(about), "rude").expect("ok")).await.expect("recorded")
+        };
+        // Who carries the limit on `about` now, and until when: always its report's time and 24 hours.
+        let carried = async |about: &str| {
+            let limit = store.limit_of(&acme, &name(about)).await.expect("limit")?;
+            let entry =
+                store.about(&p, &name(about), MAX_LIST, true, None).await.expect("about").into_iter().find(|e| e.id == limit.report);
+            let entry = entry.expect("the report is stored");
+            assert_eq!(limit.until_ms, entry.at_ms.saturating_add(LIMIT_MS).min(limit.until_ms), "never past 24 hours of its report");
+            Some((limit.report, limit.until_ms))
+        };
+        let hour = Duration::from_secs(3600);
+        let ms1 = Duration::from_millis(1);
+
+        // Row 1: a limit that runs. Another report in its 24 hours is stored and moves nothing, and the limit
+        // ends by the clock.
+        let r1 = report(&ta, "t1").await;
+        clock.advance(hour);
+        report(&tb, "t1").await;
+        assert_eq!(carried("t1").await, Some((r1.id, r1.at_ms.saturating_add(LIMIT_MS))));
+        clock.advance(Duration::from_millis(LIMIT_MS) - hour - ms1);
+        assert!(carried("t1").await.is_some());
+        clock.advance(ms1);
+        assert_eq!(carried("t1").await, None);
+
+        // Row 2: it ran its 24 hours: nobody's report carries one until 24 hours after its end, then one does.
+        // (The second report of row 1, tb's, is within that day and stays cooled.)
+        let r2 = report(&tc, "t1").await;
+        assert_eq!(carried("t1").await, None);
+        clock.advance(Duration::from_millis(COOLDOWN_MS) - ms1);
+        assert_eq!(carried("t1").await, None);
+        clock.advance(ms1);
+        report(&td, "t2").await;
+        assert_eq!(carried("t1").await, None, "tc's report, from before, doesn't start late: it was cooled when made");
+        store.retract(&p, r2.id, &tc).await.expect("retracted");
+        let r2b = report(&tc, "t1").await;
+        assert_eq!(carried("t1").await, Some((r2b.id, r2b.at_ms.saturating_add(LIMIT_MS))));
+
+        // Row 3: lifted by a maintainer: the reports that stand don't restart it, and none carries one until 24
+        // hours after the lift.
+        let r3 = report(&ta, "t3").await;
+        clock.advance(hour);
+        report(&tb, "t3").await;
+        store.lift(&acme, &name("t3"), &tnat).await.expect("lifted");
+        assert_eq!(carried("t3").await, None);
+        clock.advance(hour);
+        report(&tc, "t3").await;
+        assert_eq!(carried("t3").await, None, "within a day of the lift");
+        clock.advance(Duration::from_millis(COOLDOWN_MS));
+        let r3b = report(&td, "t3").await;
+        assert_eq!(carried("t3").await, Some((r3b.id, r3b.at_ms.saturating_add(LIMIT_MS))));
+        assert_ne!(r3b.id, r3.id);
+
+        // Row 4: retracted by its author within the day. The same author's next report carries none until 24 hours
+        // after the retraction; everybody else's does, from its own time, and so does one made before it.
+        let r4 = report(&ta, "t4").await;
+        clock.advance(hour);
+        store.retract(&p, r4.id, &ta).await.expect("retracted");
+        assert_eq!(carried("t4").await, None);
+        report(&ta, "t4").await;
+        assert_eq!(carried("t4").await, None, "retract and report again extends nothing");
+        let r4b = report(&tb, "t4").await;
+        assert_eq!(carried("t4").await, Some((r4b.id, r4b.at_ms.saturating_add(LIMIT_MS))), "someone else's report carries");
+
+        // Row 4, the friend: the friend reports first, a real report follows, the friend retracts: the real one carries,
+        // from its own time.
+        let r5 = report(&ta, "t5").await;
+        clock.advance(hour);
+        let r5b = report(&tb, "t5").await;
+        assert_eq!(carried("t5").await.map(|c| c.0), Some(r5.id));
+        clock.advance(hour);
+        store.retract(&p, r5.id, &ta).await.expect("retracted");
+        assert_eq!(carried("t5").await, Some((r5b.id, r5b.at_ms.saturating_add(LIMIT_MS))));
+
+        // Row 5: retracted after its 24 hours: it ran them, so as row 2.
+        let r6 = report(&ta, "t6").await;
+        clock.advance(Duration::from_millis(LIMIT_MS) + hour);
+        store.retract(&p, r6.id, &ta).await.expect("retracted");
+        report(&tb, "t6").await;
+        assert_eq!(carried("t6").await, None, "within a day of the end");
+
+        // Row 6: its author is lowered below vetted: the limit ends and its report doesn't shield anyone: the next
+        // report, at any time in the day or after, carries. Vetted again within the day, it is the earlier
+        // report again.
+        let r7 = report(&ta, "t7").await;
+        clock.advance(hour);
+        level(trust, "ta", Level::Stranger).await;
+        assert_eq!(carried("t7").await, None);
+        clock.advance(Duration::from_secs(39 * 3600));
+        let r7b = report(&tb, "t7").await;
+        assert_eq!(carried("t7").await, Some((r7b.id, r7b.at_ms.saturating_add(LIMIT_MS))), "no shield at 40 hours");
+        level(trust, "ta", Level::Vetted).await;
+        assert_eq!(carried("t7").await, None, "ta's own report stands again, ran its 24 hours, and holds the rest back");
+        assert_ne!(r7.id, r7b.id);
+
+        // Row 7: hidden by a maintainer within the day: as row 6, and the author isn't held back; shown again,
+        // it is a report that stands.
+        let r8 = report(&ta, "t8").await;
+        clock.advance(hour);
+        store.hide(&p, r8.id, &tnat, true).await.expect("hidden");
+        assert_eq!(carried("t8").await, None);
+        let r8b = report(&tb, "t8").await;
+        assert_eq!(carried("t8").await, Some((r8b.id, r8b.at_ms.saturating_add(LIMIT_MS))));
+        store.hide(&p, r8.id, &tnat, false).await.expect("shown");
+        assert_eq!(carried("t8").await, Some((r8.id, r8.at_ms.saturating_add(LIMIT_MS))), "the earlier one that stands");
     }
 
     fn refused_lift(r: Result<super::Limit, RecordError>) -> Refused {

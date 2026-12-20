@@ -600,10 +600,16 @@ async fn say(s: AppState, headers: HeaderMap, owner: String, repo: String, reque
         Err(r) => return r,
     };
     let made = if report {
-        // The organization's setting, read now and stored with the report if it limits anyone.
-        let strictness = match asked.api.strictness(&asked.tenant).await {
-            Ok(s) => s,
-            Err(e) => return failed(&e),
+        // The organization's setting, read now and stored with the report if it may limit anyone. Only a person
+        // who counts as vouched has one that may (the store decides again, on the level it reads): an agent's or a
+        // stranger's report is queued and needs no setting, so a setting that can't be read doesn't refuse it.
+        let strictness = if !asked.is_agent() && vouch::counts_as_vouched(asked.level) {
+            match asked.api.strictness(&asked.tenant).await {
+                Ok(s) => s,
+                Err(e) => return failed(&e),
+            }
+        } else {
+            vouch::Strictness::default()
         };
         Statement::report(project, &asked.actor, &about, said.reason.as_deref().unwrap_or_default()).map(|s| s.limited_as(strictness))
     } else {
@@ -919,7 +925,7 @@ mod tests {
     }
 
     /// As [`app`], with the organizations' settings in `settings`.
-    async fn app_with(settings: Option<Arc<mek_settings::store::MemStore>>) -> (Router, Stores) {
+    async fn app_with(settings: Option<Arc<dyn settings_store::Store>>) -> (Router, Stores) {
         let clock = Arc::new(Fake::at_unix(1_000));
         let actions = Arc::new(action::MemStore::new(clock.clone()));
         let trust = Arc::new(trust::MemStore::new(actions.clone()));
@@ -1254,6 +1260,35 @@ mod tests {
         assert_eq!((status, refusal["error"]["code"].clone()), (StatusCode::FORBIDDEN, json!("limited")), "{refusal}");
         let (_, queue) = call(&app, "GET", "/api/repos/acme/widgets/queue", Some(MAX), "").await;
         assert_eq!(queue["queue"].as_array().map(Vec::len), Some(0), "nothing was stored");
+    }
+
+    /// A settings store that fails: a report that can't limit anyone (a stranger's, an agent's) doesn't read it, so
+    /// it is received; one that may does, and the answer is the 503 of any store failing.
+    #[tokio::test]
+    async fn a_report_that_cannot_limit_anyone_needs_no_setting() {
+        use mek_settings::{
+            Stored,
+            store::{Entry, StoreError, Write},
+        };
+        struct Broken;
+        impl settings_store::Store for Broken {
+            fn stored<'a>(&'a self, _: &'a Scope) -> mek_core::cache::BoxFut<'a, Result<Stored, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+            fn write<'a>(&'a self, _: &'a Write) -> mek_core::cache::BoxFut<'a, Result<Option<Entry>, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+            fn log<'a>(&'a self, _: &'a Scope, _: usize) -> mek_core::cache::BoxFut<'a, Result<Vec<Entry>, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+        }
+        let (app, _) = app_with(Some(Arc::new(Broken))).await;
+        let report = r#"{"about":"dana","reason":"rude"}"#;
+        for token in [NICK, BOT] {
+            assert_eq!(call(&app, "POST", "/api/repos/acme/widgets/reports", Some(token), report).await.0, StatusCode::OK, "{token}");
+        }
+        let (status, _) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(MAX), report).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// A person who can sign in reports, a stranger on the ladder too; an agent reports with a grant that

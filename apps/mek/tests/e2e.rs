@@ -3024,7 +3024,7 @@ async fn vouches_on_test_backend() {
 }
 
 /// The limit of a vetted person's report (mek#482), on memory and on Postgres, with requests at once: six
-/// vetted people report one person together and exactly one report starts the limit; a lift against a report
+/// vetted people report one person together and one limit runs; a lift against a report
 /// that starts one leaves either a lifted limit or a running one, never a lift that didn't take; a reporter
 /// lowered while reporting leaves no limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3045,7 +3045,7 @@ async fn limits_at_once_on_test_backend() {
             Statement::report(project.clone(), &Principal::person(name(by)), &name(about), "rude").expect("a report")
         };
 
-        // Six at once about one person: one starts the limit, the others are stored and limit nobody more.
+        // Six at once about one person: all are stored, and one limit runs, carried by the first of them.
         let tries: Vec<_> = ["lr-a", "lr-b", "lr-c", "lr-d", "lr-e", "lr-f"]
             .into_iter()
             .map(|by| {
@@ -3053,16 +3053,13 @@ async fn limits_at_once_on_test_backend() {
                 tokio::spawn(async move { store.record(&statement).await })
             })
             .collect();
-        let mut limiting = Vec::new();
+        let mut recorded = Vec::new();
         for t in tries {
-            let entry = t.await.expect("task").expect("recorded");
-            if entry.statement.limit().is_some() {
-                limiting.push(entry);
-            }
+            recorded.push(t.await.expect("task").expect("recorded"));
         }
-        assert_eq!(limiting.len(), 1, "exactly one report starts the limit: {limiting:?}");
+        let first = recorded.iter().min_by_key(|e| (e.at_ms, e.id)).expect("six");
         let running = store.limit_of(&acme, &name("lr-tia")).await.expect("limit").expect("limited");
-        assert_eq!((running.report, running.until_ms), (limiting[0].id, limiting[0].at_ms.saturating_add(mek_settings::vouch::LIMIT_MS)));
+        assert_eq!((running.report, running.until_ms), (first.id, first.at_ms.saturating_add(mek_settings::vouch::LIMIT_MS)));
 
         // A lift against the report that starts a limit: lifted, or not there yet and then running.
         for i in 0..6 {

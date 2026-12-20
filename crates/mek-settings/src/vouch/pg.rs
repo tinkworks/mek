@@ -18,7 +18,7 @@
 
 use super::{
     Around, Entry, Hidden, Kind, Level, Limit, MAX_REPORTS, MAX_REPORTS_IN_TENANT, Name, Principal, Project, QUEUED, RecordError, Refused,
-    Statement, Store, StoreError, Strictness, author, cooling, now_ms, page, person, running,
+    Statement, Store, StoreError, Strictness, author, now_ms, page, person, running,
 };
 use crate::action;
 use crate::store::Scope;
@@ -154,7 +154,6 @@ impl Store for PgStore {
             let around = Around {
                 limited: own.map(|l| (l.strictness, l.until_ms)),
                 subject_level: level_in(&*tx, tenant, &statement.subject).await?,
-                cooling: cooling(&effects_of(&*tx, tenant, &statement.subject).await?.iter().collect::<Vec<_>>(), at_ms),
             };
             let s = &statement.judged(level, &around)?;
             let key = format!("{}/{}/{}", s.project.owner(), s.project.name(), s.author);

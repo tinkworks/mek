@@ -114,7 +114,8 @@ queue, never with this effect.
 
 - the default strictness is the limits a stranger has;
 - the limit never applies to a maintainer or the owner;
-- no new limit starts within 24 hours of the end or the lift of the last one on the same person;
+- no new limit starts within 24 hours of the end or the lift of the last one on the same person, and a limit whose
+  report is retracted early holds back only that author (the table below);
 - the rest of this section: how several reports, a lift, a lowered reporter and a retracted or hidden report
   behave, and where the limit applies (the tenant).
 
@@ -123,10 +124,11 @@ vetted or above limits the reported person"): a stranger's limits that are keyed
 statement of those that aren't, which a limit can't reach (#511).
 
 **What it is.** A report that counts as vouched (`counts_as_vouched`, read by the store as the report is
-recorded) and is about someone who is not then a maintainer or the owner carries the limit, if none runs or has
-just ended on that person. It is stored with the report (`limit_kind` of `mek_vouch`, migration
-`000030_report_limit`) and nothing else is: **the end is the report's own time and 24 hours, read against the
-store's clock whenever the limit is used** (`vouch::Store::limit_of`), so nothing runs on a timer and nothing asks
+recorded) and is about someone who is not then a maintainer or the owner may carry the limit. It is stored with
+the report (`limit_kind` of `mek_vouch`, migration `000030_report_limit`: the strictness, and who lifted it
+and when) and which report does carry it is **derived from the reports that stand, whenever the limit is
+used** (below). **The end is the carrying report's own time and 24 hours, read against the
+store's clock** (`vouch::Store::limit_of`), so nothing runs on a timer and nothing asks
 the database while mek is idle. It is the tenant's, not a project's: levels are kept per tenant, so a report in
 any repository of the organization limits the person in all of them.
 
@@ -144,12 +146,35 @@ report. A maintainer or the owner reading it also gets the report's id, project 
 agent, another tenant's token, asking about anyone, gets the one 403 that says nothing, whether the person
 exists or not.
 
-**Several reports.** At most one limit runs on a person in a tenant, and a second report **never extends it**:
-a report made while a limit runs, by anyone, in any project of the tenant, is stored and read by maintainers as
-any other and carries none. Nor does one start until 24 hours after the last one ended (by the clock, by a lift,
-or by one of the endings below). So nobody, however many vetted people report, keeps someone limited for ever:
-at most 24 hours of every 48, and starting another needs a vetted person who is allowed to start one then. The
-decision is made under the tenant's trust lock, so six reports at once start exactly one.
+**Several reports.** At most one limit runs on a person in a tenant, and a second report **never extends it**.
+Which report carries it is derived, when it is used, from the reports about that person in the tenant that
+may carry one (vetted or above when made, about someone who isn't a maintainer or the owner), taken in the
+order they were made. **Each report carries a limit from its own time to 24 hours after it, unless one is
+already in its cool-down or it doesn't stand**, so the end is always the first standing report's time and 24
+hours, and no sequence moves it past 24 hours from the report that carries it: only another person's new
+report can carry one when the first stops. The reported person's side can't switch it off: a report that was
+retracted early, or whose author lost the maintainers' trust, shields nobody but, for a retraction, its own
+author. The decision is made on the levels the store reads, under the tenant's trust lock, so six reports at
+once leave exactly one limit.
+
+What a report does to the limit, by what became of the one before it (the table the tests pin, in
+`vouch::conformance::limit_table`, memory and Postgres):
+
+| What happened to the report that carried it | The next report about that person |
+| --- | --- |
+| it stands, within its 24 hours | is stored, carries nothing now, moves nothing |
+| it ran its 24 hours (also when retracted or hidden after them) | carries nothing until 24 hours after the end, then carries |
+| a maintainer lifted it | carries nothing until 24 hours after the lift, then carries |
+| its author retracted it within the 24 hours | **by the same author**: carries nothing until 24 hours after the retraction, so retract and report again extends nothing. **By anyone else, or one made earlier that stands**: carries, from its own time |
+| its author was lowered below vetted | carries, from its own time; the lowered author's report holds nobody back. Vetted again, it is a report that stands again |
+| a maintainer hid it within the 24 hours | as lowered: carries, from its own time; shown again, it is a report that stands again |
+| it was about someone who is now a maintainer or the owner | nothing: they are never limited |
+
+So a vetted friend of the reported person who reports and retracts, or reports first and retracts while a real
+report stands, ends up with the real report carrying the limit from its own time. Nobody, however many vetted
+people report, keeps someone limited for ever: at most 24 hours of every 48, and starting another needs a
+report made after the cool-down. A limit can come back or move when the facts do (a report shown again, an
+author vetted again): it is always carried by a report that stands, and ends 24 hours after it.
 
 **Lifting.** A maintainer or the owner (a person, never an agent, never about themselves) lifts the limit that
 runs on someone: `DELETE /api/owners/{owner}/people/{who}/limit`, `mek vouch lift WHO`, the app's "Lift a
@@ -157,21 +182,21 @@ limit". That the one lifting is a maintainer is decided by the store, in the sam
 reads then. The report stays, whole, stamped with who lifted it and when, and the action log has an entry
 (`vouch.lift`, target `vouch/OWNER/NAME/ID` of the report, so `mek vouch log ID` shows it). A lift has no undo of
 its own: it only ends what ends within a day, and a stronger step is a change of level. Once lifted, **the
-reports that stand don't restart it** and no report does for 24 hours; after that a new one by a vetted person
-may start another. With nothing to lift, the answer is a 409.
+reports that stand don't restart it** and none carries one until 24 hours after the lift. With nothing to lift, the answer is a 409.
 
 **Other endings, and what comes back** (all derived when the limit is read, so a change of the facts moves it
 at once and nothing is stored again):
 
-- *the report is retracted* by its author, or *hidden* by a maintainer: the limit ends then. Shown again
-  within the day, it runs for the rest of its 24 hours;
+- *the report is retracted* by its author, or *hidden* by a maintainer: the limit ends then, or the next
+  report that stands carries it (the table above). A hidden report shown again is a report that stands again;
 - *its author is lowered below vetted* (or is no longer the person they were: any reason `counts_as_vouched`
-  says no): the limit ends. If they are vetted again within the day, it runs again for the rest of it. A
-  report is a vetted person's word, and the limit is that word's effect: it is not kept when they lose it;
-- *the reported person is promoted to maintainer or the owner*: it ends. They are never limited;
+  says no): the limit ends, or the next report
+  that stands carries it. If they are vetted again, their report stands again. A report is a vetted person's
+  word, and the limit is that word's effect: it is not kept, and doesn't shield anyone, when they lose it;
+- *the reported person is promoted to maintainer or the owner*: it ends. They are never limited.
 
-Tests: `vouch::conformance::limits` (memory and Postgres, with the fake clock for the 24 hours, the second
-reporter, the lift, the lowered reporter, the retracted and hidden report and the maintainer), the routes in
+Tests: `vouch::conformance::limits` and `limit_table` (memory and Postgres, with the fake clock for the 24 hours,
+the second reporter, the lift, the lowered reporter, the retracted and hidden report and the maintainer), the routes in
 `mek-server`'s `people` tests, `vouch limit` and `vouch lift` in the e2e suite and, on both stores, a report
 against a lift and six reports at once (`limits_at_once_on_test_backend`).
 
