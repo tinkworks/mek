@@ -411,6 +411,7 @@ mod tests {
             fetch: mek_machines::fetch::Fetch::default(),
             git: false,
             packages: None,
+            round: 0,
             argv: Vec::new(),
             env: BTreeMap::new(),
             time_limit_secs: 60,
