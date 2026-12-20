@@ -604,17 +604,21 @@ gets no machine and writes nothing.
 - **No check.** The run is no verdict on the commit: `ci.yml` is, and nothing about it changes. mek posts no `mek` check, nor
   any job's `report` check, on main's commit, so nothing is red for a job that was left out on purpose. The run
   and its jobs are in the store and the app.
-- **A warm slot is not trusted.** `bazel()` runs on a slot that pull requests' jobs use too, and what one leaves in
-  the slot's `~/.cache` (Bazel's repository cache isn't addressed by its files' hashes, and the output base) must not
-  reach main's level, which every pull request restores. So a job that writes main's level (`Cache::clean`) first drops
-  everything a slot kept that it would read before it saves: the slot's `~/.cache` with the record of keys, the
-  cache's directories, and the downloads with their markers. Then it restores main's level, or fetches anew, and
-  saves when no level had the key. The source is unpacked fresh for each job, and the rest of the home is made for it.
+- **A warm slot is not trusted.** `bazel()` runs on a slot that pull requests' jobs use too, and the slot's volume is
+  writable by the `job` user and outlives its job. What one leaves there must not reach main's level, which every pull
+  request restores. So a job that writes main's level (`Cache::clean`) is given a list of what it may use, not of what
+  to drop: the image's `PATH`, `CARGO_HOME` (in its home) and `RUSTUP_HOME`; a source unpacked into a new empty `src`
+  (never the slot's kept checkout, whose files are moved without looking at their size and time); a new `home`, with
+  `TMPDIR` in it; and of the volume only `~/.cache`, emptied first for its room (and a failure to empty it fails the
+  job). It ends the `job` user's processes first and empties the fetch phase's scratch. Then it restores main's level,
+  or fetches anew, and saves when no level had the key. `drop_kept` in `apps/mek/src/cmd/job.rs` lists each path and
+  variable such a job reads before it saves and who can write it. A Fly machine's own disk is reset at each start, so
+  the volume is the only state that outlives a job there.
   The cost: the slot's warm Bazel output base goes with each push of main, so the next pull request on that slot
-  restores main's cache and analyses again. A slot only main uses would keep it and cost a volume, a machine's
-  start-up and a place in the pool more; not chosen. `lint`'s `shared` level is written by pull requests too (by
-  design) and is not made clean. A job doesn't yet skip when main's level has the key: it restores it and builds
-  (an issue is filed).
+  restores main's cache and analyses again, and the slot's cargo and checkout stay for the jobs that may use them. A
+  slot only main uses would keep it and cost a volume, a machine's start-up and a place in the pool more; not
+  chosen. `lint`'s `shared` level is written by pull requests too (by design) and is not made clean. A job doesn't
+  yet skip when main's level has the key: it restores it and builds (#493).
 - **The checks API.** `/commits/{sha}/check-runs` and `/status` leave out a run of main's push, so they never say
   `mek: success` for a commit from a run that skipped the tests, nor hide a merge group's verdict on the same
   commit. `/runs/` labels it "main, cache only".

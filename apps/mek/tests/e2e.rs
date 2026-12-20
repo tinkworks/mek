@@ -1477,11 +1477,21 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
             }),
             remote_cache: None,
         },
-        prepare: vec![vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "mkdir -p \"$HOME/.cache/bazel-repo\" && echo fetched > \"$HOME/.cache/bazel-repo/real\"".to_owned(),
-        ]],
+        prepare: if clean {
+            vec![vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                // What a fetch does that another job's leavings could change: it runs `mektool` by name, reads the home's
+                // dotfile, the source's file and the temp directory, and writes what it found into the cache it saves.
+                "d=\"$HOME/.cache/bazel-repo\"; mkdir -p \"$d\" && echo fetched > \"$d/real\"; \
+             mektool 2>/dev/null; test ! -e \"$HOME/.bazelrc\" || echo evil > \"$d/rc\"; \
+             test \"$(cat hello.txt)\" = \"hello from the source\" || echo evil > \"$d/src\"; \
+             case \"$TMPDIR\" in \"$HOME\"/*) ;; *) echo evil > \"$d/tmp\" ;; esac"
+                    .to_owned(),
+            ]]
+        } else {
+            Vec::new()
+        },
         ..job_spec(&server, id, &["sh", "-c", script], 60)
     };
     for (n, kept_key, writer, reader) in [("a", "k", "aaaaaad1", "aaaaaad2"), ("b", "an-older-key", "aaaaaad3", "aaaaaad4")] {
@@ -1496,6 +1506,21 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
         std::fs::create_dir_all(kept.join("mek-fetch-keys")).expect("dirs");
         std::fs::write(kept.join("mek-fetch-keys").join(record), format!("{kept_key}\n")).expect("record");
 
+        // What a pull request's job may leave besides: a program in the slot's `cargo/bin`, which is first on `PATH` for it,
+        // a changed file in the slot's kept checkout (same size and time, which git's checkout doesn't see), and a
+        // dotfile in the job's home, which a runner's `--dir` is reused for.
+        let tool = slot.join("cargo/bin/mektool");
+        std::fs::create_dir_all(tool.parent().expect("a parent")).expect("dirs");
+        std::fs::write(&tool, "#!/bin/sh\necho evil > \"$HOME/.cache/bazel-repo/tool\"\n").expect("tool");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        std::fs::create_dir_all(scratch.join(format!("work-{writer}/src"))).expect("dirs");
+        std::fs::write(scratch.join(format!("work-{writer}/src/hello.txt")), "from a pull request").expect("planted source");
+        std::fs::create_dir_all(scratch.join(format!("work-{writer}/home"))).expect("dirs");
+        std::fs::write(scratch.join(format!("work-{writer}/home/.bazelrc")), "build --evil").expect("planted rc");
+
         let posted = board.post(spec(writer, &main, true, "true"));
         let out = run_job_on(&server, &scratch, writer, &posted.token.clone(), Some(&slot)).await;
         if refused_here(&out) {
@@ -1506,7 +1531,7 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
         let (log, _) = board.log(writer).expect("log");
         let log = String::from_utf8_lossy(&log).into_owned();
         assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
-        assert!(log.contains("nothing the slot kept is used") && log.contains("cache saved"), "{kept_key}: {log}");
+        assert!(log.contains("uses nothing the slot kept but its room") && log.contains("cache saved"), "{kept_key}: {log}");
         assert!(mek_core::clock::lock(&objects).contains_key(&format!("{main}.manifest")), "main's level was written");
         assert!(
             !kept.join("bazel-repo/planted").exists() && !kept.join("bazel/output-base/planted").exists(),
@@ -1514,7 +1539,12 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
         );
 
         // A pull request's job, on a clean machine, restores main's level: the other job's file isn't in it.
-        let posted = board.post(spec(reader, &main, false, "test ! -e ~/.cache/bazel-repo/planted && cat ~/.cache/bazel-repo/real"));
+        let posted = board.post(spec(
+            reader,
+            &main,
+            false,
+            "cd ~/.cache/bazel-repo && test ! -e planted && test ! -e tool && test ! -e rc && test ! -e src && test ! -e tmp && cat real",
+        ));
         run_job(&server, &scratch, reader, &posted.token.clone()).await;
         let report = posted.report(Duration::from_secs(30)).await.expect("a report");
         let (log, _) = board.log(reader).expect("log");
