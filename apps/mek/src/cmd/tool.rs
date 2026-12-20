@@ -10,6 +10,10 @@ use std::process::{Command as Process, ExitStatus, Stdio};
 
 use anyhow::{Context as _, bail};
 
+mod rustdoc;
+
+pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
+
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
     /// The shell scripts and workflows: shellcheck and shfmt over the scripts `shfmt -f` finds, actionlint
@@ -49,6 +53,14 @@ pub(crate) enum Command {
     /// dependency with the same features: one that differs is built again, with everything above it, by the
     /// next command on the same target directory. Reads each command's unit graph; compiles nothing.
     Features {
+        #[arg(long = "run", required = true, num_args = 1)]
+        runs: Vec<String>,
+    },
+    /// The lints of `cargo doc` for each `--run` (JSON: `label`, `argv` of a `cargo doc` and its `env`), without
+    /// rendering HTML or sharing an output directory between crates: each crate's rustdoc runs for both lint sets
+    /// (as cargo asks, and with `--document-private-items`) and a crate that passed is not linted again until its
+    /// sources, its dependencies, its flags or the toolchain change.
+    Rustdoc {
         #[arg(long = "run", required = true, num_args = 1)]
         runs: Vec<String>,
     },
@@ -96,6 +108,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
         Command::PythonTest { dirs } => python_test(&dirs)?,
         Command::Coverage { floor, runs } => coverage(floor, &runs)?,
         Command::Features { runs } => features(&runs)?,
+        Command::Rustdoc { runs } => rustdoc::lint(&runs)?,
         Command::KeepLock { argv } => keep_lock(Path::new("Cargo.lock"), &argv)?,
         Command::Once { keys, stamp, argv } => {
             let dir = std::env::var_os(&stamp).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-once"));
