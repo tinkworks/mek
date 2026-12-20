@@ -312,7 +312,7 @@ fn an_included_file_and_a_parents_string_are_cargos_configuration_too() {
     let p = Fixture::new("", &[]);
     p.configure_parent(&format!("[target.{host}]\nrustflags = \"--cfg repo_cfg\"\n"));
     check(&p, None, "a string in the parent's file", false);
-    p.configure_parent(&format!("[build]\nrustflags = \"--cfg repo_cfg\"\n"));
+    p.configure_parent("[build]\nrustflags = \"--cfg repo_cfg\"\n");
     check(&p, None, "build.rustflags as a string in the parent's file", false);
     p.configure(&format!("[target.{host}]\nrustflags = {repo}\n"));
     p.configure_parent(&format!("[target.{host}]\nrustflags = \"--cfg repo_cfg\"\n"));
