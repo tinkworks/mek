@@ -109,8 +109,15 @@ pub struct FlyProvider<H> {
 pub const SPARE_POOL: &str = "mek/spare";
 
 /// How many slots a job that only a slot can run ([`Wait::Slot`]) tries before its start is refused: each try gives a
-/// slot whose machine didn't start back, so the next may be another, or the same one once Fly has settled.
-const SLOT_TRIES: u32 = 3;
+/// slot whose machine didn't start back, so the next may be another, or the same one once Fly has settled. Three
+/// tries in a row were too few on simee (2026-12-19 22:44-00:04 UTC): a slot still stopping its last job ("is busy")
+/// and Fly's 429 both outlast seconds, so the tries are spaced by [`slot_backoff`], about 4 minutes in all.
+const SLOT_TRIES: u32 = 12;
+
+/// The wait before try `n + 1` (from 0) of a job that only a slot can run: 1 s, doubling, at most 30 s.
+fn slot_backoff(n: u32) -> Duration {
+    Duration::from_secs(1u64.checked_shl(n).unwrap_or(u64::MAX).min(30))
+}
 /// How long a job's start waits for an update to its slot or spare machine to be applied: an update to a newer
 /// image pulls its changed layers, about 1 s; a host's first pull, about 20 s.
 const UPDATE_WAIT_SECS: u32 = 30;
@@ -564,7 +571,10 @@ impl<H: Http> Provider for FlyProvider<H> {
         }
         let slot_only = job.pool.as_ref().is_some_and(|p| p.wait == Wait::Slot);
         let mut last = None;
-        for _ in 0..SLOT_TRIES {
+        for n in 0..SLOT_TRIES {
+            if n > 0 {
+                tokio::time::sleep(slot_backoff(n.saturating_sub(1))).await;
+            }
             let Some(taken) = self.take_slot(job).await else { break };
             let Some(slots) = self.slots.as_ref() else { break };
             match self.start_slot(job, &taken).await {
@@ -1237,31 +1247,41 @@ mod tests {
         assert!(lock(&fly.sent).is_empty(), "no spare, no clean machine");
     }
 
-    #[test]
-    fn a_job_that_reads_git_tries_its_slot_again_and_never_falls_back_to_a_clean_machine() {
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_reads_git_tries_its_slot_again_for_minutes_and_never_falls_back_to_a_clean_machine() {
         let (fly, _, p, slots) = slotted();
         let p = p.with_spares(1);
         for _ in 0..SLOT_TRIES {
             fly.answer(200, json!([slot_machine("started")]));
             fly.answer(408, json!({}));
         }
-        let Err(ProviderError::Refused(why)) = ready(p.start(&reads_git("job5", "o/r"))) else { panic!("refused") };
-        assert!(why.contains("3 tries") && why.contains("is busy"), "{why}");
+        let began = tokio::time::Instant::now();
+        let Err(ProviderError::Refused(why)) = p.start(&reads_git("job5", "o/r")).await else { panic!("refused") };
+        assert!(why.contains("12 tries") && why.contains("is busy"), "{why}");
+        let waited = began.elapsed();
+        assert!(waited >= Duration::from_secs(180) && waited <= Duration::from_secs(300), "{waited:?}");
         let sent = lock(&fly.sent).clone();
-        assert_eq!(sent.len(), 6, "a look and a wait per try, nothing else");
+        assert_eq!(sent.len(), 24, "a look and a wait per try, nothing else");
         assert!(sent.iter().all(|s| s.0 == Method::GET), "no machine made or updated");
         assert!(slots.take("o/r").is_some(), "the slot was given back");
     }
 
     #[test]
-    fn a_job_that_reads_git_takes_its_slot_once_it_starts() {
+    fn a_slot_backoff_doubles_to_half_a_minute() {
+        let waits: Vec<u64> = (0..SLOT_TRIES.saturating_sub(1)).map(|n| slot_backoff(n).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30]);
+        assert_eq!(slot_backoff(200), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_reads_git_takes_its_slot_once_it_starts() {
         let (fly, _, p, _) = slotted();
         fly.answer(200, json!([slot_machine("started")]));
         fly.answer(408, json!({}));
         fly.answer(200, json!([]));
         fly.answer(200, json!([{ "id": "vol_slot", "name": slots::volume(&slots::name("o/r", 0)), "state": "created" }]));
         fly.answer(200, json!({ "id": "5683d920b1e08e", "state": "created" }));
-        assert_eq!(ready(p.start(&reads_git("job6", "o/r"))), Ok(MachineId("5683d920b1e08e".to_owned())));
+        assert_eq!(p.start(&reads_git("job6", "o/r")).await, Ok(MachineId("5683d920b1e08e".to_owned())));
     }
 
     fn spare(n: u8, state: &str, image: &str) -> serde_json::Value {
