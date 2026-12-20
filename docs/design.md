@@ -212,6 +212,11 @@ program again from its first line. A call it has seen gets the same job or its a
 starts twice; a test does this to the example. If the new build makes a call differently, that is a new job, and
 the run's verdict no longer counts the old one. Machines run on and report when mek is back.
 
+**An answer is stored only under the inputs of what really ran.** What names a job's inputs can change under an open
+run: the new build has other tools, or a setting was changed. A job without a machine runs again, with the inputs as they
+are now. A machine job may get the report of the machine that ran on, or a new machine, and the store can't tell which:
+called again with other inputs than it has, it loses them, so its answer counts for its own run and is never reused.
+
 psychoscript cancels a program's jobs when its run is dropped. mek must not let a shutdown do that.
 
 ## The $25 limit

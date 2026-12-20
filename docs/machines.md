@@ -140,7 +140,8 @@ now almost all before the command: the push reaching mek, the machine's start an
   `/usr/bin/<program>` is a link: `mek job` points it at the program for a named package, or for every package while the setting isn't set, and else at a script that fails
   and says which setting names it. So Bazel's fixed `PATH`, an absolute path and clang's search for `ld.mold` all find the
   same thing. It tells a repository what to name and is no wall: a job can still run the file under `/opt/mek`. A warm
-  slot's build directory outlives a change of the setting, so a build script cargo doesn't run again keeps what it made.
+  slot's build directory outlives a change of the setting, so a build script cargo doesn't run again keeps what it made; nor does
+  Bazel's remote cache know which packages an action's job saw.
   To add a package: a line there, one in `crates/mek-core/src/packages.rs`, and a release.
 - The Rust toolchains in [toolchains.txt](../ci/machine/toolchains.txt) with clippy and rustfmt, in
   `/opt/rustup`. A repository that pins another installs it in the job's network phase: the machine runs one

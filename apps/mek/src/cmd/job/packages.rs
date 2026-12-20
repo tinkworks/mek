@@ -63,16 +63,18 @@ fn read(dir: &Path) -> anyhow::Result<Vec<std::ffi::OsString>> {
     entries.with_context(|| format!("reading {}", dir.display()))
 }
 
-/// Makes `link` a link to `target`, if it isn't one.
+/// Makes `link` a link to `target`, if it isn't one, in one step: `link` is there all the while.
 fn point(link: &Path, target: &Path) -> anyhow::Result<()> {
     if std::fs::read_link(link).is_ok_and(|at| at == target) {
         return Ok(());
     }
-    match std::fs::remove_file(link) {
+    let mut new = link.as_os_str().to_owned();
+    new.push(".mek-new");
+    match std::fs::remove_file(&new) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("replacing {}", link.display())),
         _ => {}
     }
-    symlink(target, link).with_context(|| format!("linking {}", link.display()))
+    symlink(target, Path::new(&new)).and_then(|()| std::fs::rename(&new, link)).with_context(|| format!("linking {}", link.display()))
 }
 
 #[cfg(unix)]

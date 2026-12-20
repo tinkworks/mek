@@ -23,10 +23,14 @@ impl SettingsPackages {
     /// # Errors
     /// The store didn't answer. That isn't "none": a job would fail for a package its repository names.
     pub async fn named(&self, repository: &str) -> Result<Option<Vec<&'static Package>>, String> {
-        let scope = Scope::parse(repository).map_err(|e| e.to_string())?;
+        // A name the settings store doesn't take, such as an owner with `_`: nobody can have set anything for it.
+        let Ok(scope) = Scope::parse(repository) else { return Ok(None) };
         let stored = self.store.stored(&scope).await.map_err(|e| e.to_string())?;
-        if stored.tenant.was_dropped(Key::Packages.name()) || stored.repository.was_dropped(Key::Packages.name()) {
-            tracing::warn!(repository, "a stored `packages` setting names a package this mek doesn't have: skipped");
+        // Stored by a newer mek, before a rollback: what it names isn't known, and the layer below isn't what was meant.
+        let own = stored.repository.get(Key::Packages).is_some();
+        if stored.repository.was_dropped(Key::Packages.name()) || (!own && stored.tenant.was_dropped(Key::Packages.name())) {
+            tracing::warn!(repository, "the stored `packages` setting names a package this mek doesn't have: its jobs see them all");
+            return Ok(None);
         }
         let settings = Settings::read(self.server.clone(), stored, Change { message: "", fork: false }).map_err(|e| e.to_string())?;
         // The default, `all`, isn't a value `parse` takes.
@@ -55,7 +59,22 @@ mod tests {
         assert_eq!(named("Acme/Widgets").await.as_deref(), Ok("mold,nasm"), "the tenant's, in any case");
         set(&store, Scope::repository("acme", "widgets").expect("a repository"), "none").await;
         assert_eq!(named("acme/widgets").await.as_deref(), Ok("none"), "the repository's wins");
-        assert!(named("not a repository/").await.is_err());
+        assert_eq!(named("under_score/widgets").await.as_deref(), Ok("not set"), "an owner the store has no settings for");
+    }
+
+    #[tokio::test]
+    async fn a_value_a_newer_mek_stored_is_every_package_and_never_the_owners() {
+        let store = Arc::new(MemStore::new());
+        let packages = SettingsPackages::new(store.clone());
+        let repository = Scope::repository("acme", "widgets").expect("a repository");
+        set(&store, Scope::tenant("acme").expect("a tenant"), "none").await;
+        store.insert_raw(&repository, "packages", "nasm,protobuf");
+        assert_eq!(packages.named("acme/widgets").await, Ok(None));
+        assert_eq!(packages.named("acme/other").await, Ok(Some(Vec::new())), "the tenant's still counts for the rest");
+        store.insert_raw(&Scope::tenant("acme").expect("a tenant"), "packages", "protobuf");
+        assert_eq!(packages.named("acme/other").await, Ok(None));
+        set(&store, repository, "none").await;
+        assert_eq!(packages.named("acme/widgets").await, Ok(Some(Vec::new())), "its own value reads");
     }
 
     /// The image installs exactly mek's list, at the versions that name a job's inputs.

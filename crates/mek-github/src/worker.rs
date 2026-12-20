@@ -2557,6 +2557,53 @@ mod tests {
         assert_eq!(posted_in(&github, VERDICT).len(), 1, "the verdict comes from the resumed run");
     }
 
+    /// The `packages` setting changes while a run waits for its machine and mek restarts: the job runs again with the new
+    /// packages, and its answer isn't reused once the setting is back, as nothing ran with the first ones.
+    #[tokio::test(start_paused = true)]
+    async fn a_setting_changed_under_an_open_run_leaves_no_answer_for_the_packages_that_never_ran() {
+        use mek_settings::store::{Actor, MemStore as Settings, Scope as At, Store as _, Write};
+        async fn work(worker: Worker<impl Sleeper>) {
+            let stop = tokio::time::sleep(Duration::from_secs(1));
+            tokio::time::timeout(Duration::from_secs(60), worker.run(stop)).await.expect("stopped");
+        }
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let settings = Arc::new(Settings::new());
+        let set = async |value: &str| {
+            let at = At::parse(crate::fake::REPOSITORY).expect("a repository");
+            let write = Write::set(at, mek_settings::Key::Packages, value, Actor::new("owner").expect("an actor"), 1);
+            settings.write(&write.expect("a write")).await.expect("stored");
+        };
+        let machines = Arc::new(Machined { ending: Some(mek_machines::job::Ending::Passed), specs: std::sync::Mutex::default() });
+        let ran = || {
+            let specs = mek_core::clock::lock(&machines.specs);
+            specs.iter().map(|(_, spec)| spec.packages.clone().unwrap_or_default().join(",")).collect::<Vec<_>>()
+        };
+        let mut app = pipeline_app("await format();", &lockfile("three"));
+        let github = app.github.clone();
+        let (mut resumed, mut last) = (app.another(), app.another());
+        for (app, machines) in
+            [(&mut app, Arc::new(Never) as Arc<dyn crate::Machines>), (&mut resumed, machines.clone()), (&mut last, machines.clone())]
+        {
+            app.worker.runs = store.clone();
+            app.worker.packages = Some(Arc::new(crate::packages::SettingsPackages::new(settings.clone())));
+            app.worker.machines = Some(machines);
+        }
+        set("nasm").await;
+        app.deliver("opened");
+        work(app.worker).await;
+        set("mold").await;
+        work(resumed.worker).await;
+        assert_eq!(ran(), ["mold"], "the run goes on with the setting as it is now");
+        set("nasm").await;
+        github.pull(5, &sha(0x40), &sha(3), &sha(1));
+        github.file_at(&sha(0x50), crate::pipeline::FILE, "await format();");
+        github.lock_at(&sha(0x50), &lockfile("three"));
+        github.merge(5, &sha(0x50));
+        last.deliver("synchronize");
+        work(last.worker).await;
+        assert_eq!(ran(), ["mold", "nasm"]);
+    }
+
     /// One check per commit (owner, 2026-12-19): `mek`, with each job's result in its table and what a red job said
     /// open below it. A job gets no check of its own, which spends one GitHub write per commit, not one per job.
     #[tokio::test]

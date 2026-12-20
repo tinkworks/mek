@@ -205,11 +205,14 @@ mek settings set packages ffmpeg,mold,nasm -R acme/widgets
 - Nothing is installed for a job: the machine's image has every package of the list, and `mek job` lets the job see the
   named ones ([machines.md](machines.md#the-image)). A job that runs a program of another one fails with exit code
   127, and its log names the package and this setting.
-- It is read once at the start of each run, from the stored values only. A change to it counts from the next run: mek
-  doesn't run the same merge again, so push to a pull request that failed for want of a package.
+  A build that looks for the program first (`command -v nasm`, CMake's `find_program`) finds that script, so it fails
+  rather than fall back to building without it.
+- It is read when a run starts, from the stored values only, and again when mek resumes an open run after a restart: the
+  jobs still without an answer then run with the value as it is. mek doesn't run the same merge again, so push to a
+  pull request that failed for want of a package.
 - The named packages with their versions are among the inputs of a machine job's answer, so an answer is reused only
   with the same set. Not set and a list of every package let a job see the same programs, so they share answers: naming
-  all three costs no new run.
+  all three costs no new run. A job whose packages changed under an open run answers for that run only.
 - On the owner's own runner (`on: "mac"`) the setting installs and hides nothing: a job sees what that host has.
 
 ## Not here yet
