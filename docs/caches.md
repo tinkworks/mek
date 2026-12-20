@@ -78,6 +78,46 @@ whether it uses a cache and who may write it.
 - Expiry by a lifecycle rule on the bucket (as machines.md proposes for `pr-*`), and the size limit by mek's server
   at each save, as the bucket can't count a repository's bytes.
 
+## 3. Cached signature and hash checks
+
+For the lookups a verified tool or a package needs (GitHub releases, Maven, npm, crates.io and the like), mek caches the
+answer of a check, so the caches stay fast and the lookups at the sources cost little.
+
+**Decided**
+
+- **A cached check has a TTL:** configurable, 24 hours by default.
+- **Refresh in the background,** automatically and staggered, 10 to 5 minutes before an entry expires, in a job queue.
+- **Yank or revocation before the TTL ends:** where a source has a feed for it, mek follows the feed and drops the
+  cached check at once; where it has none, the TTL applies.
+
+**The conflict with "nothing asks the database on a timer while mek is idle"** (AGENTS.md; it keeps Neon asleep,
+docs/hosting.md, which says a poll every 15 minutes keeps it awake about 40% of the time). *Proposal:* the schedule
+never asks Postgres on a timer, in three parts:
+
+- **Only an entry used since its last check is refreshed.** An entry is a row with its source, its expiry and the time
+  of its last use. A use (a job's signed URL, which already asks the database) sets the last use, and puts the entry in the
+  refresh schedule *in memory* for the minutes before its expiry. When a mek that wasn't used has nothing used since the
+  last check, it schedules nothing: an idle mek asks nothing, and its entries expire and are checked again when next
+  used, which costs that use one lookup.
+- **The schedule is in the process,** a timer in memory per entry, not a table read on an interval. A restart loses it;
+  the entries it loses are refreshed at their next use. One start reads the table once (as the run recovery does at
+  start), and arms only entries used within their last TTL.
+- **The feeds** of yanks and revocations are the sources' own; mek reads them only while something was used since the
+  last read, on the same rule, and a webhook that a source sends (GitHub's) needs no timer at all.
+
+The cost of the rule is that a check that expired while mek was idle is made again by the first job that needs it,
+instead of being fresh already. For a daily TTL that is one lookup per entry per idle day, and no database traffic.
+
+**Open (for the owner).**
+
+- Whether that cost is acceptable, or whether the refresh should keep entries fresh through idle periods and so keep
+  Neon awake, which the rule forbids today.
+- Which sources have yank or revocation feeds, and for the ones without, whether 24 hours is short enough for them
+  (crates.io yanks and npm deprecations are not revocations of the hash, so a cached check can stay true for a yanked
+  version; whether a job should still run it is for the owner).
+- Whether the TTL is set per source, per tool or per org, and by whom (*Proposal:* the same layers and people as the
+  cache settings).
+
 ## What replaces what
 
 | Today (docs/design.md, "Who may write the cache") | Then |
