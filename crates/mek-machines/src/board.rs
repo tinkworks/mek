@@ -45,6 +45,11 @@ pub struct Posted {
 }
 
 impl Posted {
+    /// Whether the report has come.
+    pub(crate) fn reported(&self) -> bool {
+        self.report.borrow().is_some()
+    }
+
     /// The report, or `None` when `limit` passes first or the job is forgotten.
     pub async fn report(mut self, limit: Duration) -> Option<Report> {
         let wait = self.report.wait_for(Option::is_some);

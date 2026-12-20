@@ -158,8 +158,8 @@ pub struct Listed {
 /// What a machine is doing about one job, as [`List::look`] and [`List::end`] find it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Work {
-    /// It works for the job, or is on its way to or from it.
-    Going,
+    /// It works for the job, or is on its way to it or, when `stopping`, from it.
+    Going { stopping: bool },
     /// Its work for the job is over, and cost this. `stopped`: because this call stopped it.
     Over { cost: Cents, stopped: bool },
     /// Its label names another job, or none, and it is `running` or not. What the job cost there is unknown.

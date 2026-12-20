@@ -353,7 +353,7 @@ impl<H: Http> FlyProvider<H> {
             return Ok(Work::Another { running: state != State::Stopped });
         }
         if state != State::Stopped {
-            return Ok(Work::Going);
+            return Ok(Work::Going { stopping: state == State::Stopping });
         }
         Ok(Work::Over { cost: self.cost_so_far(m)?, stopped: false })
     }
@@ -744,7 +744,7 @@ impl<H: Http> List for FlyProvider<H> {
         let _gate = self.gate(id).lock_owned().await;
         let m = self.get(id).await?;
         let work = self.work(&m, job)?;
-        if work != Work::Going {
+        if !matches!(work, Work::Going { .. }) {
             return Ok(work);
         }
         // If Fly forgets the machine once it has stopped, this is its cost, to a moment before.
@@ -1264,7 +1264,7 @@ mod tests {
         assert_eq!(ready(p.end(&id, "run1-linux")), Ok(Work::Over { cost: Cents(4), stopped: false }));
         assert_eq!(ready(p.look(&id, "run1-linux")), Ok(Work::Over { cost: Cents(4), stopped: false }));
         fly.answer(200, machine("started", json!([])));
-        assert_eq!(ready(p.look(&id, "run1-linux")), Ok(Work::Going));
+        assert_eq!(ready(p.look(&id, "run1-linux")), Ok(Work::Going { stopping: false }));
         assert_eq!(paths(&fly).len(), 7);
     }
 
@@ -1904,5 +1904,79 @@ mod tests {
         fly.answer(200, json!({ "id": "148e21ea7e5089" }));
         let started = tokio::time::timeout(Duration::from_secs(60), p.start(&pooled("job2"))).await.expect("in time");
         assert_eq!(started, Ok(MachineId("148e21ea7e5089".to_owned())));
+    }
+
+    /// The first attempt lost its start: its label went on the slot, the start didn't take effect, and the slot was given
+    /// back. The list still shows that label; by the next call another job works there, or has only its seat yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_slot_that_works_for_another_job_by_now_is_not_taken_over() {
+        use crate::bookings::Bookings as _;
+        let slot = "5683d920b1e08e";
+        let key = crate::dispatch::stable_id("o", "k");
+        for labeled in [true, false] {
+            let (fly, clock, p, _slots) = slotted();
+            let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+            let p = Arc::new(p.with_seats(board.clone(), "https://mek.example"));
+            let bookings = Arc::new(crate::bookings::MemBookings::new());
+            let budget = crate::ledger::Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false };
+            bookings.set_budget("o", budget).await.expect("budget");
+            let ask = crate::bookings::Ask {
+                id: key.clone(),
+                tenant: "o".to_owned(),
+                job: "1".to_owned(),
+                size: Size::PERFORMANCE_8X,
+                time_limit: Duration::from_mins(35),
+                now: Duration::from_secs(T0),
+            };
+            bookings.book(&ask).await.expect("booked");
+            let _other = board.post(spec("other001"));
+            board.seat(slot, "other001");
+            let of = |state: &str, job: &str| {
+                let mut m = slot_machine(state);
+                m["config"]["metadata"][JOB_KEY] = json!(job);
+                m["config"]["guest"] = json!({ "cpu_kind": "performance", "cpus": 8, "memory_mb": 16384 });
+                m
+            };
+            fly.answer(200, json!([of("stopped", &key)]));
+            fly.answer(200, of("started", if labeled { "other001" } else { &key }));
+            // It asks for a machine of its own, and Fly refuses.
+            fly.answer(422, json!({}));
+            fly.answer(422, json!({}));
+            let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
+            let d = crate::dispatch::Dispatcher::new(p, bookings.clone(), board.clone(), clock, ids, "https://mek.example");
+            let request = crate::dispatch::Request {
+                tenant: "o".to_owned(),
+                job: "1".to_owned(),
+                size: Size::PERFORMANCE_8X,
+                spec: spec(""),
+                pool: None,
+                key: Some("k".to_owned()),
+            };
+            let ran = tokio::time::timeout(Duration::from_secs(60), d.run(request)).await;
+            assert!(ran.is_ok(), "it waits for a report that can't come");
+            assert_eq!(board.seated(slot, &board.machine_token(slot)).map(|s| s.job), Some("other001".to_owned()));
+            assert_eq!(bookings.get(&key).await.expect("store").expect("booked").machine, None);
+            assert!(!paths(&fly).iter().any(|p| p.ends_with("/stop")), "{:?}", paths(&fly));
+        }
+    }
+
+    fn spec(id: &str) -> crate::job::Spec {
+        crate::job::Spec {
+            id: id.to_owned(),
+            function: "lint".to_owned(),
+            source: crate::job::Source::Tarball { url: "u".to_owned(), token: "t".to_owned(), commit: "c".to_owned() },
+            workspace: String::new(),
+            prepare: vec![],
+            fetch: crate::fetch::Fetch::default(),
+            argv: vec!["true".to_owned()],
+            env: std::collections::BTreeMap::new(),
+            time_limit_secs: 1800,
+            overlay: Vec::new(),
+            git: false,
+            packages: None,
+            network: crate::job::Network::None,
+            handoff: None,
+            round: 0,
+        }
     }
 }

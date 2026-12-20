@@ -183,7 +183,7 @@ impl<P: List> Sweep<'_, P> {
                 Ok(Work::Over { cost, .. }) => cost,
                 // It has run another job since, or is gone.
                 Ok(Work::Another { running: false }) | Err(ProviderError::Unknown(_)) => b.most,
-                Ok(Work::Going | Work::Another { running: true }) => return swept.unsure.push((b.id.clone(), NO_RUN)),
+                Ok(Work::Going { .. } | Work::Another { running: true }) => return swept.unsure.push((b.id.clone(), NO_RUN)),
                 Err(e) => return swept.failed.push((b.id.clone(), e.to_string())),
             };
             cost = Cents(cost.0.saturating_add(here.0));
@@ -221,18 +221,18 @@ impl<P: List> Sweep<'_, P> {
         let (mut cost, mut left) = (Cents::ZERO, false);
         for machine in machines {
             let here = match self.provider.look(&machine, &b.id).await {
-                Ok(Work::Going) if self.protected.contains(machine.0.as_str()) => {
+                Ok(Work::Going { .. }) if self.protected.contains(machine.0.as_str()) => {
                     swept.unsure.push((b.id.clone(), SHARED));
                     left = true;
                     continue;
                 }
-                Ok(Work::Going) if self.unplaced && listed.iter().any(|m| m.id == machine && m.reused) => {
+                Ok(Work::Going { .. }) if self.unplaced && listed.iter().any(|m| m.id == machine && m.reused) => {
                     swept.unsure.push((b.id.clone(), UNPLACED));
                     swept.later(Some(self.now.saturating_add(ON_ITS_WAY)));
                     left = true;
                     continue;
                 }
-                Ok(Work::Going) => self.provider.end(&machine, &b.id).await,
+                Ok(Work::Going { .. }) => self.provider.end(&machine, &b.id).await,
                 other => other,
             };
             let here = match here {
@@ -244,7 +244,7 @@ impl<P: List> Sweep<'_, P> {
                 }
                 Ok(Work::Another { running: false }) | Err(ProviderError::Unknown(_)) => b.most,
                 // Perhaps another job's label, perhaps this job's that didn't go on.
-                Ok(Work::Going | Work::Another { running: true }) => {
+                Ok(Work::Going { .. } | Work::Another { running: true }) => {
                     swept.unsure.push((b.id.clone(), RELABELED));
                     left = true;
                     continue;

@@ -832,8 +832,11 @@ but its documentation doesn't say for how long (read on 2026-12-20), and a slot 
 
 **One job holds one maximum at a time.** A job whose attempt got no answer is tried again under the same key. The
 next attempt goes on with the open booking: it asks the provider for the booking's machines first, takes the report
-of one that runs, and starts another only if none does. If it can't get that list, it starts nothing. The booking
-pays for every machine found for it.
+of one that works for this job, and starts another only if none does. A slot can go on to another job between two
+calls, so mek reads the machine's label and seat again before it takes it over, and before it stops a machine it took
+over: one that works for another job by then is left alone, and one that is stopping isn't taken over. If mek can't
+get the list, it starts nothing. The booking pays for every machine found for it. An attempt books anew in three cases: this mek runs a job
+with that key already, the open booking is too small for the attempt, or the key's booking is closed.
 
 **Limits:**
 

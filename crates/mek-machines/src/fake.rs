@@ -35,12 +35,16 @@ struct Inner {
     destroyed: BTreeMap<MachineId, Machine>,
 }
 
+type OnStart = Box<dyn Fn(&str) + Send>;
+
 /// A provider for tests: a machine runs from `start` to `stop`, and costs its size's price for that
 /// time on the clock. Starts can be refused or lost, stops can fail or take a while, and a machine
 /// can vanish.
 pub struct FakeProvider {
     clock: SharedClock,
     inner: Mutex<Inner>,
+    /// Told the job of each start before the start is answered.
+    starting: Mutex<Option<OnStart>>,
 }
 
 impl std::fmt::Debug for FakeProvider {
@@ -52,7 +56,12 @@ impl std::fmt::Debug for FakeProvider {
 impl FakeProvider {
     /// No machines, on `clock`.
     pub fn new(clock: SharedClock) -> Self {
-        FakeProvider { clock, inner: Mutex::default() }
+        FakeProvider { clock, inner: Mutex::default(), starting: Mutex::default() }
+    }
+
+    /// Calls `f` with the job of each start, before the start is answered: what a machine does meanwhile.
+    pub fn on_start(&self, f: impl Fn(&str) + Send + 'static) {
+        *lock(&self.starting) = Some(Box::new(f));
     }
 
     /// The next `n` starts are refused: no machine is made.
@@ -182,7 +191,7 @@ impl List for FakeProvider {
 
     fn end(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send {
         let ended = self.look_now(id, job).and_then(|work| match work {
-            Work::Going => {
+            Work::Going { .. } => {
                 self.stop_now(id)?;
                 match self.look_now(id, job)? {
                     Work::Over { cost, .. } => Ok(Work::Over { cost, stopped: true }),
@@ -218,11 +227,14 @@ impl FakeProvider {
         Ok(match inner.machines.get(id).or_else(|| inner.destroyed.get(id)) {
             Some(m) if m.job != job => Work::Another { running: !over },
             _ if over => Work::Over { cost: status.cost, stopped: false },
-            _ => Work::Going,
+            _ => Work::Going { stopping: status.state == State::Stopping },
         })
     }
 
     fn start_now(&self, job: &Job) -> Result<MachineId, ProviderError> {
+        if let Some(f) = &*lock(&self.starting) {
+            f(&job.id);
+        }
         let mut inner = lock(&self.inner);
         if let Some(left) = inner.fail_starts.checked_sub(1) {
             inner.fail_starts = left;
