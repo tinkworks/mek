@@ -327,9 +327,10 @@ fn rustup_show() -> Vec<String> {
 }
 
 /// The backend for the repository's pinned toolchain, with the network: the image has one for each toolchain in
-/// `ci/machine/toolchains.txt` (in `BRRRLIFT_HOME`), so this downloads only for another stable pin or on
-/// a Mac runner: the newest build tinkworks/brrrlift has published for that toolchain, checked against its release's own
-/// SHA-256 and not one of mek's. A nightly pin has no release, and the command fails here.
+/// `ci/machine/toolchains.txt` (in `BRRRLIFT_HOME`, which [`env_name`] keeps a call from moving), so this downloads only
+/// for another stable pin: the newest build tinkworks/brrrlift has published for that toolchain, checked against its
+/// release's own SHA-256 and not one of mek's. A nightly pin has no release, and the command fails here. Never on a Mac
+/// runner, where [`Options::cranelift`] is refused.
 fn brrrlift_install() -> Vec<String> {
     words(&["sh", "-c", "brrrlift path >/dev/null 2>&1 || brrrlift install"])
 }
@@ -500,6 +501,7 @@ fn env_name(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && s.as_bytes()[0].is_ascii_uppercase()
+        && !upper.starts_with("BRRRLIFT")
         && !upper.starts_with("CARGO")
         && !upper.starts_with("RUSTC")
         && !upper.starts_with("MEK")
@@ -637,10 +639,19 @@ impl Options<'_> {
     /// `codegen`: `"llvm"`, rustc's own and the default, or `"cranelift"`, upstream's Cranelift backend built for
     /// the repository's pinned toolchain by tinkworks/brrrlift, which runs cargo as `brrrlift cargo`. Cranelift
     /// compiles cold builds about 27% faster on simee (docs/brrrlift.md), but is another compiler than the one that
-    /// ships, so it is for a lane that isn't required (#389).
+    /// ships, so what must pass should pass on LLVM (#389). mek doesn't enforce that: such a job counts in the `mek`
+    /// check like any other, and a repository keeps a `test()` on LLVM beside it. The check says which jobs were built
+    /// with Cranelift (`pipeline::job_verdict`).
+    ///
+    /// Not on a Mac runner: scripts/mac-runner-setup.sh installs no brrrlift, and a backend it installed for itself
+    /// would stay in the slot's kept `~/.cache`, so `brrrlift path` would go on answering it when a newer one is out.
     fn cranelift(&self) -> Result<bool, String> {
         match self.fields.get("codegen").map(Value::as_str) {
             None | Some(Some("llvm")) => Ok(false),
+            Some(Some("cranelift")) if self.fields.get("on").is_some_and(|on| on == "mac") => Err(self.refuse(
+                "`codegen: \"cranelift\"` doesn't run with `on: \"mac\"`: a Mac runner's setup doesn't install brrrlift, \
+                 and a backend kept there would never be renewed",
+            )),
             Some(Some("cranelift")) => Ok(true),
             Some(_) => Err(self.refuse("`codegen` is \"llvm\" or \"cranelift\"")),
         }
@@ -1135,6 +1146,10 @@ mod tests {
         for bad in [json!("gcc"), json!(true), json!("")] {
             assert!(run("test", json!({"codegen": bad})).is_err(), "{bad}");
         }
+        let on = |codegen: &str, place: &str| run("test", json!({"codegen": codegen, "on": place}));
+        let refused = on("cranelift", "mac").expect_err("no brrrlift on a Mac runner");
+        assert!(refused.contains("doesn't install brrrlift") && refused.contains("never be renewed"), "{refused}");
+        assert!(on("cranelift", "fly").is_ok() && on("llvm", "mac").is_ok());
         assert_ne!(kind("test", &json!({"codegen": "cranelift"})), kind("test", &json!({})), "its own slot kind");
         assert_eq!(kind("test", &json!({"codegen": "llvm"})), "test", "the default said aloud is the same build");
     }
@@ -1481,6 +1496,9 @@ mod tests {
             ("test", json!({"env": {"lower": "x"}})),
             ("test", json!({"env": {"Path": "/x"}})),
             ("test", json!({"env": {"Cargo_home": "/x"}})),
+            // brrrlift would leave the image's pinned backends for another place's, or another host's.
+            ("test", json!({"codegen": "cranelift", "env": {"BRRRLIFT_HOME": "/x"}})),
+            ("test", json!({"codegen": "cranelift", "env": {"Brrrlift_Releases": "example.com"}})),
             ("test", json!({"env": {"PROXY": "http://x"}})),
             ("lint", json!({"target": "riscv64gc-unknown-linux-gnu"})),
             ("lint", json!({"cfg": ["a=\"b\""]})),

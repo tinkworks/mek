@@ -70,8 +70,14 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   `shellTest` too: it reads git, which [every machine has](#git-on-every-machine).
 - **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
   that change what cargo compiles, so test shards over different packages are one kind), else one that has run
-  none, else any. As that can be a slot of another kind, `test({ codegen: "cranelift" })` builds in
-  `target/brrrlift` on a slot: cargo can't tell its output from LLVM's, and would take one for the other.
+  none, else any.
+- **Cranelift:** cargo doesn't see brrrlift or the backend it loads, and would take another compiler's output as fresh.
+  So on a slot or a box `brrrlift cargo` builds in `target/brrrlift-<backend>-<brrrlift>`, named by the SHA-256 of the
+  backend `brrrlift path` answers after `prepare` and of brrrlift itself, and the directories of other backends are
+  dropped first: the first build after a new pin is a cold one. With no answer it builds in an empty directory and
+  nothing is kept. The log says what was asked (`apps/mek/src/cmd/job/incremental.rs`). `mek job` reads only the command
+  itself, after an `env NAME=VALUE ...`: on a box, a script that runs `brrrlift cargo` shares `target/` with LLVM's
+  builds unless it sets its own `CARGO_TARGET_DIR`.
 - **Busy or broken:** a job takes a free slot. With none it waits for one, as long as slots have usually taken to
   come: a second over the 90th percentile of the repository's last 100 acquisitions (a free slot counts as zero;
   `Slots::patience`, the owner's rule of 2026-12-19), and never past 90 s (`commands::WARM_PATIENCE`, before any is
@@ -92,7 +98,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   ([ci.md](ci.md#a-broken-target-dir)), the state is dropped and the command run once more, in what is left of its
   time. Before the command, the oldest crates' state goes until `incremental/` is at most 10 GiB (a choice, not a
   measurement). sccache refuses to run with it: a repository whose cargo config has sccache as its `rustc-wrapper`
-  says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it.
+  says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it (`brrrlift cargo ...` too).
 - **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, and a `bazel` job
   16 GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`). Short of it, it drops one rung at a time and
   stops when there is room: a cargo job drops `target/`'s incremental state, then Bazel's output base
@@ -160,9 +166,10 @@ now almost all before the command: the push reaching mek, the machine's start an
   runs `brrrlift cargo nextest run` with no network. Each backend is one build, pinned in `ci/tools.sha256` by its
   release's tag (`rustc-1.100.1-2` is the second build for 1.100.1) and its SHA-256
   ([moving to a new one](#move-to-a-new-cranelift-backend)). A repository whose pin has no backend in the image
-  downloads it in the network phase, as a Mac runner does for every pin: `brrrlift install` takes the newest build
-  published for that toolchain and checks it against the release's own `SHA256SUMS`, so mek pins neither its number
-  nor its sum.
+  downloads it in the network phase: `brrrlift install` takes the newest build published for that toolchain and checks
+  it against the release's own `SHA256SUMS`, so mek pins neither its number nor its sum. With `on: "mac"` the call is
+  refused: a [runner's setup](runners.md) doesn't install brrrlift, and a backend in a runner slot's kept `~/.cache`
+  would never be renewed.
 - A `job` user (uid 1001). `mek job` starts as root, hands the source to `job`, and runs every command
   as `job`; the command also gets a network namespace with only loopback (`unshare --net`, then `ip link set lo up`: a new namespace's loopback is down, and Bazel's client reaches its server over it).
 
@@ -172,7 +179,7 @@ only `mek job` reads (the fetch phase's signed URLs, a packed cache) in `/var/tm
 ### Move to a new Cranelift backend
 
 brrrlift never changes a release from build 2 on: a rebuild is a new release with the next number. So the image keeps
-the build it names until a line here changes.
+the build it names until a line here changes. A warm slot then drops what the old backend built ([Warm slots](#warm-slots)).
 
 - **A new build** for a toolchain: change its one line in `ci/tools.sha256`, the number in the name and the sum. This prints
   the line for build 3 of 1.100.1, from the release's own sums:

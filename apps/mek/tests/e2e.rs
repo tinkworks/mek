@@ -1437,6 +1437,17 @@ fn refused_here(out: &std::process::Output) -> bool {
 
 /// Runs the built `mek job` as a machine would, off the runtime's threads.
 async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, token: &str) -> std::process::Output {
+    run_job_on(server, scratch, id, token, None).await
+}
+
+/// [`run_job`] on a slot whose volume is `cache`.
+async fn run_job_on(
+    server: &Server,
+    scratch: &mek_testkit::Scratch,
+    id: &str,
+    token: &str,
+    cache: Option<std::path::PathBuf>,
+) -> std::process::Output {
     let (url, dir, id, token) = (server.url("http", ""), scratch.join(format!("work-{id}")), id.to_owned(), token.to_owned());
     #[expect(clippy::disallowed_methods, reason = "runs the built `mek job` as a machine would")]
     let run = move || {
@@ -1448,10 +1459,74 @@ async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, toke
             .env("MEK_JOB", &id)
             .env("MEK_JOB_TOKEN", &token)
             .env("MEK_NOT_FOR_THE_JOB", "secret")
+            .envs(cache.map(|c| ("MEK_JOB_CACHE", c)))
             .output()
             .expect("mek job")
     };
     tokio::task::spawn_blocking(run).await.expect("join")
+}
+
+/// On a slot, each Cranelift backend builds in a directory of its own and the one before it goes (#404): cargo would take
+/// the old one's output as fresh. LLVM's stays, and a backend with no name keeps nothing. `brrrlift` and `cargo` are
+/// stand-ins that say where they build; `prepare` installs the backend, so it must be asked after that.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_keeps_a_slots_cranelift_output_for_one_backend_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("mek-job-cranelift");
+    let (server, board) = job_server(&scratch).await;
+    let cache = scratch.join("cache");
+    let bin = cache.join("cargo/bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let build = "mkdir -p \"$CARGO_TARGET_DIR/debug\" && echo built in \"$CARGO_TARGET_DIR\"";
+    let brrrlift =
+        format!("#!/bin/sh\nb=\"${{0%/*}}/backend\"\nif [ \"$1\" = path ]; then [ -s \"$b\" ] && echo \"$b\"; else {build}; fi\n");
+    for (name, text) in [("brrrlift", brrrlift), ("cargo", format!("#!/bin/sh\n{build}\n"))] {
+        std::fs::write(bin.join(name), text).expect("a stand-in");
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+    let target = cache.join("target");
+    let there = || {
+        let mut names: Vec<String> =
+            std::fs::read_dir(&target).expect("target").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let cranelift: &[&str] = &["brrrlift", "cargo", "build"];
+    let mut seen = Vec::new();
+    for (id, argv, backend) in [
+        ("cccccc01", &["cargo", "build"][..], "one"),
+        ("cccccc02", cranelift, "one"),
+        ("cccccc03", cranelift, "one"),
+        ("cccccc04", cranelift, "two"),
+        ("cccccc05", &["env", "CARGO_INCREMENTAL=0", "brrrlift", "cargo", "build"], "two"),
+        ("cccccc06", cranelift, ""),
+    ] {
+        let mut spec = job_spec(&server, id, argv, 60);
+        spec.prepare = vec![["sh", "-c", "printf %s \"$1\" >\"$CARGO_HOME/bin/backend\"", "sh", backend].map(str::to_owned).to_vec()];
+        let posted = board.post(spec);
+        let token = posted.token.clone();
+        let out = run_job_on(&server, &scratch, id, &token, Some(cache.clone())).await;
+        if refused_here(&out) {
+            return;
+        }
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{id}: {report:?}\n{log}");
+        let built = log.lines().find_map(|l| l.strip_prefix("built in ")).unwrap_or_else(|| panic!("{id}: {log}")).to_owned();
+        seen.push((built, there()));
+    }
+    let dir = |i: usize| seen[i].0.strip_prefix(&format!("{}/", target.display())).unwrap_or_default().to_owned();
+    assert_eq!(seen[0], (target.display().to_string(), vec!["debug".to_owned()]), "LLVM's own");
+    assert!(dir(1).starts_with("brrrlift-"), "{seen:?}");
+    assert_eq!(seen[1], seen[2], "the same backend finds its output");
+    assert_ne!(dir(1), dir(3), "another backend never does");
+    assert_eq!(seen[3].1, [dir(3), "debug".to_owned()], "the old one is gone, LLVM's is there");
+    assert_eq!(seen[3], seen[4], "behind an `env` too");
+    assert_eq!(dir(5), "brrrlift-unnamed");
+    assert_eq!(seen[5].1, ["debug"], "a backend with no name keeps nothing");
+    server.shutdown().await;
 }
 
 /// `mek job` reads its spec, unpacks the source, runs the command with only the spec's environment,
