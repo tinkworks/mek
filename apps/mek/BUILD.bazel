@@ -53,13 +53,14 @@ rust_test(
 rust_test(
     name = "e2e",
     size = "medium",
-    # The license test reads git's file list, the fetch phase's tests run curl and zstd, and the rustdoc tests run
+    # The license test reads git's file list, the fetch phase's tests run curl and zstd, and the rustdoc and archive tests run
     # cargo, which a remote machine doesn't have. `cargo t` runs them.
     args = [
         "--skip=license_is_one_choice_",
         "--skip=mek_job_fetches_",
         "--skip=mek_job_refuses_a_download_",
         "--skip=mek_tool_rustdoc_",
+        "--skip=the_shares_of_an_archive_",
     ],
     srcs = glob(["tests/**/*.rs"]),
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
