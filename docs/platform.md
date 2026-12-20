@@ -157,7 +157,7 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
      All other roles and permissions are for the other tiers. No route, command, app action, agent or
      undo sets anyone to owner or changes the owner's level, and so the one exception to rule 1, a
      person's own agent, never reaches the owner's level: the owner's agent stops at maintainer.
-     Ownership moves by a transfer (an org or a repository to another owner), which is not built (#492).
+     Ownership moves by a transfer of the org to another owner, [below](#transferring-an-orgs-ownership).
   5. Each agent has its own level, never above its person's. It is kept under `agent@person` and
      changed by the rules above. When a person is lowered, the stored level of each of their agents goes
      down to the person's new level in the same transaction (an entry of its own in the action log each)
@@ -187,6 +187,66 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   transfer, secret purges, legal takedowns. Any other exception needs the owner's direct approval. Each
   exception needs a second confirmation and a waiting period (configurable, with a default), which an admin
   can override to act at once.
+
+#### Transferring an org's ownership
+
+Decided by the owner (mek#492, 2026-12-20): only the current owner starts a transfer; it takes effect when
+the new owner accepts; the old owner becomes a maintainer; there is no waiting period. The accept is the
+second confirmation that `project.transfer` ([`Exception::OwnershipTransfer`](../crates/mek-settings/src/action.rs))
+asks of an irreversible action, so the waiting period of that exception does not apply and a transfer
+uses its own verbs, `trust.transfer.*`, written by the trust store alone. Built for the org (the
+tenant), in `crates/mek-settings` `trust`.
+
+**One repository apart from its org is not built.** Levels are kept per tenant and none per repository: a
+repository's owner is its org's, so a repository can't have another owner until levels can be set per
+repository (mek#482, 1). A transfer of one repository to another org is a move of code between tenants,
+tracked in its own issue (mek#507).
+
+**State.** A tenant has at most one open transfer, `from` (the owner who started it) and `to` (the person
+named, kept under the same key as the ladder keeps people: the login, in lower case). No transfer is the
+other state.
+
+| From | Step | By | Result |
+| --- | --- | --- | --- |
+| none or open | **start** `to` | the owner, a person | open (`from` the owner, `to` the person); any open one is replaced |
+| open | **withdraw** | the owner | none |
+| open | **accept** | `to`, a person | none, and in one transaction: `from` becomes a maintainer and `to` the owner |
+| open | `to` is lowered below maintainer, or removed (stranger) | a change or an undo of a level | none |
+| open | `from` is no longer the owner | (only a database edited by hand) | accept refused; the next start replaces it |
+
+- **Who.** Start and withdraw: the owner, read by the store in its own transaction (as `trust::Store::change`
+  reads the actor's level), not only by the route. Accept: the named person alone. An agent does none of
+  the three, over a route, a command or MCP, whoever it acts for, the owner's own agent included. It
+  needs a person's token, at `admin` to start or withdraw and `maintain` or more to accept. The old
+  owner's agents stay at most at maintainer, as every agent of an owner does.
+- **Who may be named.** Someone mek already knows: `to` must be a maintainer of the tenant now, and still
+  is when accepting. This is the safe reading: a login that is wrong, mistyped, or reused by someone else
+  after its first user left GitHub is a stranger to the tenant and can't be named, so it can't get the
+  org. The ladder keys people by login (no stable account id exists yet), so the owner is shown that key,
+  with the level it holds, when starting (`mek transfer start` and the app say it; the answer to `PUT` has it):
+  the person who accepts is the token's holder under exactly that key. Not oneself, not an agent's name.
+- **What ends it.** Accept; withdraw; a second start (replaces it); the new owner losing the maintainer level
+  or being removed (a stranger), which ends it in the same transaction as that change and is its own entry
+  in the action log; the old owner no longer being the owner. Accept checks both ends again under the lock,
+  so a rollback to a version that doesn't end it can't make a stale one work for someone who was lowered.
+- **One transaction.** Accept takes the tenant's advisory lock, as every change of level does, and in
+  that transaction lowers the old owner to maintainer first and raises the new owner second, so the partial
+  unique index `mek_trust_one_owner` holds at every statement: there is never a moment with two owners, and
+  none exists only inside the transaction. Overlapping accepts, an accept against a withdrawal and an
+  accept against a change of the new owner's level are serialized by that lock: one wins, the others find
+  the transfer gone or the level changed.
+- **The action log.** `trust.transfer.start`, `.withdraw`, `.accept` and `.end` (the new owner lowered), each
+  on the target `transfer/TENANT` with who did it, and the swap as the two changes of level it is
+  (`trust.set` on each person, by the new owner). Neither is undone: the entries of the swap are refused an
+  undo as the founding is, since the owner's level is changed by nobody.
+- **Rollback.** Migration `000030_trust_transfer` is a table only, which the version before ignores. That
+  version doesn't end a transfer when it lowers someone, so accepting reads both ends again (the owner is
+  still `from`, `to` is still a maintainer) before it swaps.
+- **Anyone else.** The routes answer a person who is neither the owner nor the named one with the same 403
+  as every other refusal: nothing of the tenant, the transfer or the person.
+- Routes `GET|PUT|DELETE /api/owners/{owner}/transfer` and `POST .../transfer/accept`, the commands
+  `mek transfer show|start|withdraw|accept` and the app actions `people.transfer`, `.start`, `.withdraw`
+  and `.accept` match one to one ([cli.md](cli.md)).
 
 ### Operating mek
 
