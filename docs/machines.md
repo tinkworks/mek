@@ -174,7 +174,7 @@ with a store ([the fetch phase's](#the-fetch-phase): `MEK_CACHE_*`), the shares 
 6. **Without a store**, with `on: "mac"`, or with no `partition`, nothing changes: every machine builds and runs as before.
 
 **No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list.
-`commands::tests::the_shares_of_an_archive_run_every_test_once` builds a 13-test workspace into an archive with the
+`the_shares_of_an_archive_run_every_test_once` (`apps/mek/tests/e2e.rs`) builds a 13-test workspace into an archive with the
 commands a machine runs and runs the three shares in a checkout with no `target/`: the union of what they ran is the
 `nextest list` of the archive, each once, and the output has no "Compiling".
 
