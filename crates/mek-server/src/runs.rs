@@ -75,7 +75,7 @@ const STYLE: &str = "body{font:14px/1.4 system-ui,sans-serif;margin:1.5rem;max-w
     h1{font-size:1.3rem}section{border:1px solid #ccc;border-radius:6px;padding:.6rem .8rem;margin:.8rem 0}\
     table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.15rem .5rem;border-top:1px solid #eee;vertical-align:top}\
     code{font:12px ui-monospace,monospace}.success{color:#1a7f37}.failure{color:#cf222e}.neutral,.skipped,.running{color:#6e7781}\
-    .num{text-align:right;font-variant-numeric:tabular-nums}";
+    .num{text-align:right;font-variant-numeric:tabular-nums}.time{font-size:.85em;color:#6e7781}";
 
 fn run(out: &mut String, l: &Listed) {
     let r: &Run = &l.run;
@@ -127,9 +127,11 @@ fn row(out: &mut String, job: &Job, times: Times) {
         mek_runs::Source::Reused => "reused",
         mek_runs::Source::Local => "local",
     };
+    // The time line is for a job a machine ran, passed or failed: a cached job's is how a cache hit shows.
+    let time = mek_github::job_time_line(job).map_or_else(String::new, |line| format!("<div class=\"time\">{}</div>", escape(&line)));
     let _ = write!(
         out,
-        "<tr><td><code>{}</code></td><td><span class=\"{conclusion}\">{conclusion}</span> {title}</td><td class=\"num\">{}</td><td>{source}</td></tr>",
+        "<tr><td><code>{}</code>{time}</td><td><span class=\"{conclusion}\">{conclusion}</span> {title}</td><td class=\"num\">{}</td><td>{source}</td></tr>",
         escape(&mek_github::check_name(job)),
         took(times),
     );
@@ -235,5 +237,58 @@ mod tests {
         assert!(page.contains("No runs yet."), "{page}");
         assert!(page.contains("Every repository"), "{page}");
         assert!(escape("<script>").contains("&lt;script&gt;"));
+    }
+
+    /// #420: the time breakdown is shown for a job a machine ran, passed as failed; a reused job has none of its own.
+    #[test]
+    fn a_machine_jobs_time_is_shown_passed_or_failed() {
+        use mek_runs::{Answer, Commit, NewRun, Outcome, Repository};
+        let run = Run {
+            id: 1,
+            about: NewRun {
+                repository: Repository { id: 1, name: "o/r".to_owned() },
+                scope: Scope::Main,
+                files: Commit::new(&"9".repeat(40)).expect("a commit"),
+                head: None,
+                round: 1,
+            },
+            outcome: Some(Outcome::Failed),
+            summary: None,
+            timing: None,
+        };
+        let value = serde_json::json!({
+            "timing": {"start_ms": 1_000, "report_ms": 10_000, "settle_ms": 500},
+            "phases": {"spec_ms": 100, "fetch_ms": 2_000, "source_ms": 1_500, "ready_ms": 200, "run_ms": 6_000},
+            "machine": "an-internal-machine-id", "cents": 7,
+        });
+        let job = |id, function: &str, outcome, answer_from| mek_runs::Job {
+            id,
+            function: function.to_owned(),
+            arguments: serde_json::json!([]),
+            machine: true,
+            inputs: None,
+            attempt: 1,
+            answer: Some(Answer::new(outcome, value.clone(), "Said.").expect("an answer")),
+            answer_from,
+            local_from: None,
+            taken_back: false,
+        };
+        // A job kept from an earlier round shows the earlier round's time: left out.
+        let kept = |mut j: mek_runs::Job| {
+            let answer = j.answer.take().expect("an answer");
+            j.answer = Some(Answer::new(answer.outcome, answer.value, &format!("{}\n\nSaid.", mek_github::KEPT_NOTE)).expect("an answer"));
+            j
+        };
+        let times = Times { started_ms: Some(0), ended_ms: Some(1_000) };
+        let jobs = vec![
+            (job(1, "lint", Outcome::Passed, None), times),
+            (job(2, "test", Outcome::Failed, None), times),
+            (job(3, "docs", Outcome::Passed, Some(1)), times),
+            (kept(job(4, "kept", Outcome::Failed, None)), times),
+        ];
+        let page = render(None, &[Listed { run, times, jobs }]);
+        let line = "Time: 11.50 s in all: start 1.00 s, boot and report 1.90 s, spec 0.10 s, source 1.50 s, ready 0.20 s, fetch phase 0.30 s, command 6.00 s, settle 0.50 s.";
+        assert_eq!(page.matches(line).count(), 2, "the passed and the failed job, not the reused or the kept: {page}");
+        assert!(!page.contains("an-internal-machine-id") && !page.contains("cents"), "nothing from the answer but its time");
     }
 }
