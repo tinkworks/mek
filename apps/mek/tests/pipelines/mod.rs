@@ -91,6 +91,15 @@ fn value_of(name: &str, key: &str, value: &Value) -> Result<(), String> {
                 && crates.len() <= 512
                 && crates.iter().all(|c| c.as_str().is_some_and(crate_name))
         }),
+        // `rustdoc`: up to 8 runs, each with a target's options and no more, checked as the call's own are.
+        "runs" if name == "rustdoc" => value.as_array().is_some_and(|runs| {
+            let known = ["features", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile"];
+            (1..=8).contains(&runs.len())
+                && runs.iter().all(|run| {
+                    run.as_object()
+                        .is_some_and(|fields| fields.iter().all(|(k, v)| known.contains(&k.as_str()) && value_of(name, k, v).is_ok()))
+                })
+        }),
         // `clippy`: each set is a `lint`'s options with a name of its own, checked as `lint`'s are.
         "sets" => value.as_array().is_some_and(|sets| {
             let known = ["name", "exhaustive", "features", "target", "noDefaultFeatures", "cfg", "env", "profile", "workspace"];
@@ -115,8 +124,11 @@ fn value_of(name: &str, key: &str, value: &Value) -> Result<(), String> {
         "env" => value.as_object().is_some_and(|vars| {
             vars.iter().all(|(key, value)| {
                 named(key, |c| c.is_ascii_uppercase(), |c| c.is_ascii_alphanumeric() || c == '_')
-                    && !key.starts_with("CARGO")
-                    && !matches!(key.as_str(), "PATH" | "RUSTFLAGS" | "RUSTC" | "RUSTC_WRAPPER" | "HOME" | "LD_PRELOAD")
+                    && !["CARGO", "MEK", "RUSTC", "RUSTDOC"].iter().any(|prefix| key.starts_with(prefix))
+                    && !matches!(
+                        key.as_str(),
+                        "PATH" | "RUSTFLAGS" | "HOME" | "LD_PRELOAD" | "LD_LIBRARY_PATH" | "RUSTUP_TOOLCHAIN" | "SHELL"
+                    )
                     && value.as_str().is_some_and(|v| v.len() <= 200 && !v.contains("://") && !v.contains(char::is_control))
             })
         }),
@@ -531,6 +543,12 @@ async fn the_new_options_refuse_what_isnt_data() {
         ("await test({ packages: ['a b'] })", "`packages` can't be"),
         ("await test({ env: { RUSTFLAGS: '-C x' } })", "`env` can't be"),
         ("await test({ env: { CARGO_HOME: '/tmp' } })", "`env` can't be"),
+        ("await rustdoc({ env: { RUSTDOCFLAGS: '-A warnings' } })", "`env` can't be"),
+        ("await rustdoc({ runs: [{ env: { RUSTDOC: 'x' } }] })", "`runs` can't be"),
+        ("await rustdoc({ runs: [] })", "`runs` can't be"),
+        ("await rustdoc({ runs: [{ when: true }] })", "`runs` can't be"),
+        ("await rustdoc({ runs: [{ target: 'x86_64-unknown-freebsd' }] })", "`runs` can't be"),
+        ("await rustdoc({ runs: [{ cfg: ['a b'] }] })", "`runs` can't be"),
         ("await test({ env: { MIRROR: 'https://example.com' } })", "`env` can't be"),
         ("await lint({ target: 'x86_64-unknown-freebsd' })", "`target` can't be"),
         ("await lint({ cfg: ['feature=\\\"x\\\"'] })", "`cfg` can't be"),

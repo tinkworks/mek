@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 const HOST: &str = "mek";
 
 const KEY: Param = Param { name: "key", kind: Kind::Text, need: Need::Always, help: "The setting, such as `trust`." };
-const VALUE: Param = Param { name: "value", kind: Kind::Text, need: Need::Always, help: "Its value, one of its choices." };
+const VALUE: Param = Param { name: "value", kind: Kind::Text, need: Need::Always, help: "Its value, one of those the setting takes." };
 const OWNER: Param = Param {
     name: "owner",
     kind: Kind::Text,
