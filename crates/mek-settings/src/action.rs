@@ -226,7 +226,7 @@ fn irreversible_verb(what: &str) -> bool {
 
 /// Verbs only their domain's store writes, each with the change it records in one transaction or
 /// under one lock: [`Store::append`] refuses them, and so an undo of one (which copies its `what`).
-const RESERVED_PREFIXES: &[&str] = &["trust."];
+const RESERVED_PREFIXES: &[&str] = &["trust.", "vouch."];
 
 fn reserved_verb(what: &str) -> bool {
     RESERVED_PREFIXES.iter().any(|p| what.starts_with(p))

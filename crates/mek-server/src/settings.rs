@@ -62,6 +62,11 @@ pub struct May {
     pub checks: bool,
 }
 
+/// What `mek` sends, with the token, when an agent or a program without a terminal asks: the request is an
+/// agent's whoever's token it carries, `agent:mek for user:NAME` of the token's person. It can only lower
+/// what the token may do, never raise it: the server never reads it as leave to do more.
+pub const ACTING_AS: &str = "x-mek-acting-as";
+
 /// What a principal may do in its tenant: a person's role, or the actions an agent's grant names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grant {
@@ -334,11 +339,21 @@ fn ask<'a>(state: &'a AppState, headers: &HeaderMap, owner: &str, repo: Option<&
         None => Scope::tenant(owner),
     }
     .map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", e.to_string()))?;
-    if !allows(&token.tenant, token.grant, action, &scope) {
+    // `mek` says an agent asks with its person's token: it then acts as that person's agent, which may
+    // write settings if the person may, and is recorded as the agent, not as the person.
+    let acting = headers.get(ACTING_AS).and_then(|v| v.to_str().ok()) == Some("agent");
+    let (grant, principal) = match (&token.principal, token.grant) {
+        (Principal::User(user), Grant::Role(role)) if acting => {
+            let access = if role >= Role::Maintain { Access::Write } else { Access::Read };
+            (Grant::Agent(May { settings: Some(access), checks: false }), format!("agent:mek for user:{user}"))
+        }
+        (principal, grant) => (grant, principal.to_string()),
+    };
+    if !allows(&token.tenant, grant, action, &scope) {
         let what = if action == Action::WriteSettings { "change" } else { "read" };
         return Err(refuse(StatusCode::FORBIDDEN, "forbidden", format!("this token may not {what} the settings of {scope}")));
     }
-    let actor = Actor::new(&token.principal.to_string()).map_err(|e| ApiError::internal(e.to_string()).into_response())?;
+    let actor = Actor::new(&principal).map_err(|e| ApiError::internal(e.to_string()).into_response())?;
     Ok(Asked { api, actor, scope })
 }
 
@@ -621,6 +636,34 @@ mod tests {
             (status, body["value"].as_str(), body["choices"].as_array().map(Vec::len)),
             (StatusCode::OK, Some("grotz-acme"), Some(0))
         );
+    }
+
+    /// `mek` says an agent asks, with its person's token: the change is the agent's, recorded as such and
+    /// never as the person; it may do no more than the token does, and what it says can't raise it.
+    #[tokio::test]
+    async fn an_agent_with_its_persons_token_is_recorded_as_the_agent() {
+        let (app, _) = app();
+        let acting = |method: &'static str, token: &'static str, body: &'static str| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::builder()
+                    .method(method)
+                    .uri("/api/owners/acme/settings/trust")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(ACTING_AS, "agent")
+                    .body(Body::from(body))
+                    .expect("request");
+                let resp = app.oneshot(request).await.expect("response");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                (status, serde_json::from_slice::<JsonValue>(&bytes).unwrap_or(JsonValue::Null))
+            }
+        };
+        let (status, body) = acting("PUT", ALICE, r#"{"value":"local"}"#).await;
+        assert_eq!((status, body["entry"]["actor"].as_str()), (StatusCode::OK, Some("agent:mek for user:alice")), "{body}");
+        // Bob may read and not change; as an agent no more.
+        assert_eq!(acting("GET", BOB, "").await.0, StatusCode::OK);
+        assert_eq!(acting("PUT", BOB, r#"{"value":"remote"}"#).await.0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

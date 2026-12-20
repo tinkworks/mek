@@ -1,0 +1,14 @@
+-- A tenant has exactly one owner (crates/mek-settings `trust`, docs/platform.md, mek#482): the one
+-- `found` records. The store already refuses a second one under the tenant's advisory lock; this index
+-- makes the database refuse it too, whatever writes. An index only: it changes no row, lowers nobody
+-- and the version before this one ignores it (it never writes a second owner: only `found` makes one,
+-- once per tenant).
+--
+-- On a database that already holds two owners in one tenant, which neither version can have written,
+-- this fails, and the runner leaves the database DIRTY at 29 (it marks a version dirty before its file
+-- runs): `mek migrate` then answers "dirty at version 29", and so does `mek serve` at boot, which exits.
+-- The way out, by hand: decide which of the two is the owner and fix the other's row in `mek_trust`
+-- (nothing here does it for you; a migration lowers nobody), then `mek migrate force 28` and run the
+-- migrations again. Look first: SELECT tenant FROM mek_trust WHERE level = 'owner' GROUP BY tenant
+-- HAVING count(*) > 1;
+CREATE UNIQUE INDEX mek_trust_one_owner ON mek_trust (tenant) WHERE level = 'owner';

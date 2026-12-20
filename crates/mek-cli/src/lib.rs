@@ -228,9 +228,9 @@ fn writes(around: &dyn Surroundings) -> Option<Arc<Writes>> {
 }
 
 async fn ask(question: Question, around: &dyn Surroundings) -> Result<u8, Error> {
-    // Settings and sessions live on mek's own server, so asking for them needs no GitHub token.
+    // Settings, sessions, trust and vouches live on mek's own server, so asking for them needs no GitHub token.
     let mut asked = question.asked.clone();
-    if matches!(question.operation.command.0, "settings" | "session") && asked.host.is_none() {
+    if matches!(question.operation.command.0, "settings" | "session" | "trust" | "vouch") && asked.host.is_none() {
         asked.host = Some("mek".to_owned());
     }
     let mut ctx = connect(&asked, around, Limits::TERMINAL, None, |doing| eprintln!("{doing}"))?;

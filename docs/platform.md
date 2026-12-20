@@ -141,9 +141,40 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
 - **Trust ladder:** stranger (requests), vetted (issues), contributor (change requests), collaborator
   (review), maintainer (merge, moderate), owner. Each step up is a human decision by someone above.
   Built as data (`crates/mek-settings` `trust`, issue #75): a level per person per tenant, each change an
-  entry in the action log that undo reverses exactly. Until the owner decides more, the safe default: only
-  a person changes a level, never an agent; a promotion is one step; whoever changes a level is above both
-  ends, so nobody is made owner or demoted from it, and nobody changes their own.
+  entry in the action log that undo reverses exactly. Decided by the owner on 2026-12-20 (issues #75
+  and #476, and on mek#482):
+  1. A level is changed only by a maintainer or the owner who is above both the old and the new level,
+     and never one's own, by any path: a route, a command, an agent acting for them, two requests at
+     once, or undoing an earlier change. Changes in a tenant are serialized, so each is judged on the
+     levels at its turn. The one exception (mek#482): any person sets the level of their own agent, up
+     to their own level, logged like every change. Not an agent for itself or for another agent of the
+     same person, not with a `read` token, not somebody else's agent, and it changes no person's level.
+  2. Trust can be lowered any number of steps at once. A promotion is one step.
+  3. Whoever installs the App is the first owner.
+  4. A tenant has exactly one owner (owner, mek#482, 2026-12-20; this replaces the first reading of
+     the decision, that an owner may make someone else an owner). The org's owner is the owner of its
+     repositories: levels are kept per tenant, none per repository, so there is nothing to override.
+     All other roles and permissions are for the other tiers. No route, command, app action, agent or
+     undo sets anyone to owner or changes the owner's level, and so the one exception to rule 1, a
+     person's own agent, never reaches the owner's level: the owner's agent stops at maintainer.
+     Ownership moves by a transfer (an org or a repository to another owner), which is not built (#492).
+  5. Each agent has its own level, never above its person's. It is kept under `agent@person` and
+     changed by the rules above. When a person is lowered, the stored level of each of their agents goes
+     down to the person's new level in the same transaction (an entry of its own in the action log each)
+     and stays there until someone raises it: raising the person again, by a change or an undo, raises
+     no agent. A level is also read as the lower of the two, so nothing depends on the write alone. The
+     owner's agent stops at maintainer, since there is one owner.
+
+  What follows from them, as built: only a person changes a level, never an agent. Nobody is above
+  the owner, so nobody changes theirs, and `found` is the one thing that makes an owner, once per
+  tenant (the store refuses a second, also when two ask at once, and the database has an index to
+  that effect). An undo restores no agent level above its person's, as a change would not set one, and
+  agent changes have an undo like any other. The routes and commands
+  (`mek trust`, `/api/owners/{owner}/people`) let only a maintainer or an owner change a level, and
+  say nothing to anyone else, whether the person or the tenant exists. The token's grant counts too, the
+  lower of it and the person's level: changing a level or undoing one needs `maintain` or `admin`, as
+  settings do; vouching, reporting, retracting and hiding need `triage` or more; a `read` token writes
+  nothing on these routes. Vouching and reporting, queued reports and an agent's report: [vouching.md](vouching.md).
 - **Strangers send requests, not issues.** Requests live in separate lists and storage that agents never
   read, so they can't be prompt injection. Unlike GitHub's all-or-nothing block, this lets strangers ask
   something of a project.

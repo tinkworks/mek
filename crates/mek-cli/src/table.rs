@@ -156,6 +156,8 @@ pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("search", "Code and repositories"),
     ("session", "Your app sessions, to pick up where you left off"),
     ("settings", "Settings mek's server stores for a repository or a tenant, and who changed them"),
+    ("trust", "The trust ladder: who is at which level, and who changed it"),
+    ("vouch", "Vouches and reports about people, per repository"),
 ];
 
 const RUN_FIELDS: &[&str] = &[
@@ -355,6 +357,19 @@ pub static OPERATIONS: &[Operation] = &[
     settings::SETTINGS_LIST,
     settings::SETTINGS_LOG,
     settings::SETTINGS_SET,
+    people::TRUST_AGENT,
+    people::TRUST_LIST,
+    people::TRUST_LOG,
+    people::TRUST_SET,
+    people::TRUST_UNDO,
+    people::VOUCH_ADD,
+    people::VOUCH_HIDE,
+    people::VOUCH_LIST,
+    people::VOUCH_LOG,
+    people::VOUCH_QUEUE,
+    people::VOUCH_REPORT,
+    people::VOUCH_RETRACT,
+    people::VOUCH_UNHIDE,
 ];
 
 impl Operation {
@@ -648,9 +663,11 @@ pub(crate) fn judge(entries: usize, number: u64, found: Checks) -> ChecksView {
 
 mod forge;
 mod land;
+mod people;
 mod session;
 mod settings;
 pub(crate) use land::StackView;
+pub(crate) use people::PeopleView;
 pub(crate) use session::SessionView;
 pub(crate) use settings::SettingsView;
 
