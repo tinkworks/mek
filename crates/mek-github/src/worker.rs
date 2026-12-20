@@ -921,6 +921,7 @@ impl<S: Sleeper> Worker<S> {
             held,
             base: &files.base,
             merge: &files.merge,
+            head: subject.head,
             change,
             trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_file: std::sync::Mutex::new(None),
@@ -2029,6 +2030,167 @@ mod tests {
         app.work().await;
         assert_eq!(app.checks(), [expected(2, "failure", 1)], "posted once");
         assert_eq!(app.github.checks()[0]["started_at"], json!(null));
+    }
+
+    impl App {
+        /// The checks named `name` as `status conclusion external_id`, oldest first.
+        fn posted(&self, name: &str) -> Vec<String> {
+            posted_in(&self.github, name)
+        }
+
+        /// Where the newest check named `name` is among all posted, so one can be said to come before another.
+        fn position(&self, name: &str) -> Option<usize> {
+            self.github.checks().iter().rposition(|c| c["name"] == name)
+        }
+    }
+
+    /// The checks named `name` as `status conclusion external_id`, oldest first.
+    fn posted_in(github: &FakeGithub, name: &str) -> Vec<String> {
+        {
+            let text = |c: &serde_json::Value, key: &str| c[key].as_str().unwrap_or("none").to_owned();
+            let line = |c: &serde_json::Value| format!("{} {} {}", text(c, "status"), text(c, "conclusion"), text(c, "external_id"));
+            github.checks().iter().filter(|c| c["name"] == name).map(line).collect()
+        }
+    }
+
+    /// A call that names a `report` gets its own check, `mek / <name>`, before the verdict (which waits for the rest),
+    /// and the verdict's table lists the job as before.
+    #[tokio::test]
+    async fn a_reported_job_has_its_own_check_before_the_verdict() {
+        let app = pipeline_app("await Promise.all([lockRules({ report: \"locks\" }), repoRules()]);", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        let (job, verdict) = (app.position("mek / locks").expect("the job's check"), app.position(VERDICT).expect("the verdict"));
+        assert!(job < verdict, "the job's check first: {job} {verdict}");
+        let posted = app.posted("mek / locks");
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(posted[0].starts_with("completed success "), "{posted:?}");
+        assert!(posted[0].ends_with(" locks passed"), "its id says the answer: {posted:?}");
+        assert_eq!(app.named().iter().filter(|n| n.starts_with("mek / lockRules")).count(), 1, "the table lists it as before");
+        let on = app.github.checks().into_iter().find(|c| c["name"] == "mek / locks").expect("the check");
+        assert_eq!(on["head_sha"], sha(2).as_str(), "on the branch's commit, where a required check is read");
+    }
+
+    /// The job's answer is its own: red when it failed, whatever else passes, and neutral when `when` skipped it.
+    #[tokio::test]
+    async fn a_reported_job_says_failed_or_skipped_itself() {
+        let program = "await Promise.all([lockRules({ report: \"locks\" }), repoRules({ report: \"rules\", when: false })]);";
+        let app = pipeline_app(program, &lockfile("two"));
+        app.deliver("opened");
+        app.work().await;
+        assert!(app.posted("mek / locks")[0].starts_with("completed failure "), "{:?}", app.posted("mek / locks"));
+        assert!(app.posted("mek / rules")[0].starts_with("completed neutral "), "{:?}", app.posted("mek / rules"));
+        let skipped = app.github.checks().into_iter().find(|c| c["name"] == "mek / rules").expect("the check");
+        assert_eq!(skipped["output"]["title"], "Skipped");
+    }
+
+    /// A pipeline that names nothing posts the one check, as before.
+    #[tokio::test]
+    async fn a_pipeline_that_reports_nothing_posts_only_the_verdict() {
+        let app = pipeline_app("await Promise.all([lockRules(), repoRules({ when: false })]);", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        let names: Vec<_> = app.github.checks().iter().map(|c| c["name"].clone()).collect();
+        assert_eq!(names, [json!(VERDICT)]);
+    }
+
+    /// A `report` isn't part of what the job is: its name in the verdict and its answers reused stay the same.
+    #[test]
+    fn a_report_is_not_part_of_the_job() {
+        let (args, report) = pipeline::take_report(json!([{ "report": "locks", "warn": true }]));
+        assert_eq!((args, report.as_deref()), (json!([{ "warn": true }]), Some("locks")));
+        let (args, report) = pipeline::take_report(json!([{ "report": "locks" }]));
+        assert_eq!((args, report.as_deref()), (json!([]), Some("locks")), "the same job as a call with no options");
+        assert_eq!(pipeline::take_report(json!([])), (json!([]), None));
+    }
+
+    /// A name that can't be a check's, the verdict's own, or one used for two jobs is refused at the call.
+    #[tokio::test]
+    async fn a_report_name_is_checked_and_belongs_to_one_job() {
+        for (call, why) in [
+            ("repoRules({ report: \"\" })", "`report` must be a name"),
+            ("repoRules({ report: \"mek\" })", "`report` must be a name"),
+            ("repoRules({ report: \"a b\" })", "`report` must be a name"),
+            ("repoRules({ report: 3 })", "`report` must be a name"),
+            ("Promise.all([repoRules({ report: \"x\" }), lockRules({ report: \"x\" })])", "names two different jobs"),
+        ] {
+            let app = pipeline_app(&format!("await {call};"), &lockfile("three"));
+            app.deliver("opened");
+            app.work().await;
+            assert!(app.summary("mek").contains(why), "{call}: {}", app.summary("mek"));
+            assert_eq!(app.github.checks().last().expect("a check")["name"], VERDICT, "{call}");
+        }
+    }
+
+    /// A new push is a new commit: its job's check is on it, and the older commit's answer stays on the older one.
+    #[tokio::test]
+    async fn a_new_push_gets_its_own_answer_for_the_job() {
+        let app = pipeline_app("await lockRules({ report: \"locks\" });", &lockfile("two"));
+        app.deliver("opened");
+        app.work().await;
+        app.github.lock_at(&sha(4), &lockfile("three"));
+        app.github.pull(5, &sha(4), &sha(3), &sha(1));
+        app.github.file_at(&sha(10), crate::pipeline::FILE, "await lockRules({ report: \"locks\" });");
+        app.github.lock_at(&sha(10), &lockfile("three"));
+        app.github.merge(5, &sha(10));
+        app.deliver("synchronize");
+        app.work().await;
+        let of = |head: u8| -> Vec<String> {
+            let checks = app.github.checks();
+            checks
+                .iter()
+                .filter(|c| c["name"] == "mek / locks" && c["head_sha"] == sha(head).as_str())
+                .map(|c| c["conclusion"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        assert_eq!(of(2), ["failure"], "the first commit keeps its own");
+        assert_eq!(of(4), ["success"], "the new one has its own, and never the old answer");
+    }
+
+    /// The same commit judged again on new files (the target moved): until the job ends, the newest check of its name
+    /// says it is running, so a reader never takes the answer for the older files as this one's.
+    #[tokio::test]
+    async fn an_older_answer_is_covered_while_the_job_runs_again() {
+        let app = pipeline_app("await lockRules({ report: \"locks\" });", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        // Main moved: GitHub's merge of the same branch commit is another commit.
+        app.github.file_at(&sha(10), crate::pipeline::FILE, "await lockRules({ report: \"locks\" });");
+        app.github.lock_at(&sha(10), &lockfile("two"));
+        app.github.merge(5, &sha(10));
+        app.deliver("synchronize");
+        app.work().await;
+        let posted = app.posted("mek / locks");
+        let states: Vec<String> = posted.iter().map(|p| p.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(states, ["completed success", "in_progress none", "completed failure"], "{posted:?}");
+        assert!(posted[1].ends_with(" locks running") && posted[0] != posted[2], "{posted:?}");
+    }
+
+    /// mek restarts after the job was answered and before the verdict: the run is taken over, the job's answer is
+    /// kept, and its check isn't posted twice nor changed.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_after_the_job_ended_keeps_its_answer_and_posts_it_once() {
+        let program = "const slow = test(); await lockRules({ report: \"locks\" }); await slow;";
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut app = pipeline_app(program, &lockfile("three"));
+        app.worker = app.worker.with_runs(store.clone());
+        app.worker.machines = Some(Arc::new(Never));
+        app.deliver("opened");
+        let stop = async { tokio::time::sleep(Duration::from_secs(1)).await };
+        let github = app.github.clone();
+        let mut later = app.another();
+        tokio::time::timeout(Duration::from_secs(60), app.worker.run(stop)).await.expect("the worker stopped");
+        let before = posted_in(&github, "mek / locks");
+        assert_eq!(before.len(), 1, "answered while the machine job was still running: {before:?}");
+        assert!(posted_in(&github, VERDICT).is_empty(), "no verdict yet");
+
+        later.worker = later.worker.with_runs(store);
+        later.worker.machines =
+            Some(Arc::new(Machined { ending: Some(mek_machines::job::Ending::Passed), specs: std::sync::Mutex::default() }));
+        let stop = async { tokio::time::sleep(Duration::from_secs(1)).await };
+        tokio::time::timeout(Duration::from_secs(60), later.worker.run(stop)).await.expect("the worker stopped");
+        assert_eq!(posted_in(&github, "mek / locks"), before, "the answer given before the restart stays, once");
+        assert_eq!(posted_in(&github, VERDICT).len(), 1, "the verdict comes from the resumed run");
     }
 
     /// One check per commit (owner, 2026-12-19): `mek`, with each job's result in its table and what a red job said

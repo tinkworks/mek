@@ -234,7 +234,7 @@ its answer came from.
 Only the owner can read it, also for a public repository: mek asks for a sign-in with GitHub and
 allows one account. The server refuses everyone when that isn't set up. Other people see what mek
 posts on GitHub: one `mek` check per commit, with each job's result and reason in its summary
-(owner, 2026-12-19: one GitHub write per commit, not one per job).
+(owner, 2026-12-19: one GitHub write per commit, not one per job). A repository may name a few jobs that also get a check of their own, as each ends: [`report`](#a-jobs-own-answer-report).
 
 ## Order
 
@@ -317,7 +317,44 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `verify({ check })` | `check` is `"tla"` (TLC on the specs) or `"loom"` (the `cfg(loom)` tests); nothing else, and no default | Java and the pinned `tla2tools.jar`; the toolchain |
 | `dependencyPolicy()`, `unusedDependencies()`, `publicApi()` | cargo-deny, cargo-shear, cargo-semver-checks | pinned in mek's image |
 
-All but `plan` also take `when`. `change` is data: the pull request's number, commits and labels.
+All but `plan` also take `when` and `report`. `change` is data: the pull request's number, commits and labels.
+
+### A job's own answer: `report`
+
+*Built (#416).* Since #349 `mek` is posted once, when every job has ended, so a required check that hands over one
+fast job waits for the slowest (simee's `mek` took 572 to 1411 s on 4 pull requests, 2026-12-20, from the check's
+`started_at` to `completed_at`; its own `ci-ok` about 420 s). A call that names a `report` also gets a check of its
+own, as soon as that job ends:
+
+```js
+await Promise.all([
+  bazel({ report: "ondevice-android", when: ondevice, targets: ["//ondevice/android:apks"] }),
+  actions({ workflow: "ci-dispatch.yml", inputs: { workflow: "ci", jobs: "windows" } }), // the slow one, no report
+]);
+```
+
+- **The check** is named `mek / <report>` (`mek / ondevice-android`), on the pull request's commit, posted by mek's App
+  like `mek`. The name is the repository's, not the call's: the arguments aren't in it, so it doesn't change when the
+  call does, and `report` isn't part of the job, so adding it keeps the job's inputs and every answer reused for it.
+  1 to 64 of `A-Z a-z 0-9 . _ -`, never `mek`; one name for one job (two jobs with the same name refuse the run).
+- **Which jobs** is the pipeline's, in the repository's own `mek/pull-request.js` at the merged files, so a fork can't
+  add one. Only the named jobs cost a write; every other job is in `mek`'s table as before, and a pipeline that names
+  nothing posts exactly what it did.
+- **Reading it.** `completed` with `success` or `neutral` (skipped by `when`, or by the plan) passes; `failure` is the job's own, whatever the
+  others do. No check yet: the job has not ended, until `mek` is `completed`; then it was not planned (the program
+  never made the call). `in_progress`: the same commit is being judged again on newer files (the target moved) and the
+  job has not ended on them: the older answer is covered by that, never read as this one's.
+- **Trust.** Only mek's App posts it and its `external_id` is `<judge> pipeline <merge commit> <name> <outcome>`, so it
+  names the exact files and the answer. A new push is a new commit with its own checks.
+- **A restart** in the middle of a run keeps it: the run is resumed from the store, the job's answer is the stored
+  one, and a check already on GitHub with that id isn't written again.
+- **Writes.** One per reported job, as it ends (one more only when an older answer must be covered). At simee's volume
+  (about 90 runs a day) one handed-over job is about 90 writes a day, against about 2,700 (an estimate: 30 jobs a run) for updating `mek` after each of
+  a run's jobs, and no read of mek's API with a credential in CI (mekkee.com is behind Cloudflare Access).
+- **If GitHub refuses it** mek tries again when the program ends, and then leaves the run open to be run again, like any
+  other failure of GitHub's.
+
+simee's `scripts/ci/mek-check.sh ondevice-android` already reads `mek / ondevice-android` from mek's App id.
 
 The build options of `lint`, `docs` and `check`, most of them also `test`'s, are what auto-mobile-oss/simee's Linux jobs
 pass cargo (#163):
