@@ -49,6 +49,9 @@ pub enum Key {
     /// mek's own organization (docs/hosting.md). Free text, not a choice; unset is "". Its key is never stored:
     /// mek derives it from the app's name and its own root secret (`mek_machines::grotz`).
     Grotz,
+    /// The packages of mek's list the jobs of a repository see (#164, `mek_core::packages`): `none`, or their names
+    /// separated by commas; `all`, which can't be written, while nobody has set it. Stored layers only: a change never names one for itself.
+    Packages,
     /// Only in tests: a setting any layer may set, to check the layers' order.
     #[cfg(test)]
     Sample,
@@ -62,9 +65,9 @@ pub enum Key {
 
 impl Key {
     #[cfg(not(test))]
-    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz];
+    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz, Key::Packages];
     #[cfg(test)]
-    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz, Key::Sample, Key::Fixed, Key::Local];
+    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz, Key::Packages, Key::Sample, Key::Fixed, Key::Local];
 
     /// The name the API, the CLI and the store use. Never `log`: the routes use that word.
     pub fn name(self) -> &'static str {
@@ -73,6 +76,7 @@ impl Key {
             Key::Trust => "trust",
             Key::Nav => "nav",
             Key::Grotz => "grotz",
+            Key::Packages => "packages",
             #[cfg(test)]
             Key::Sample => "sample",
             #[cfg(test)]
@@ -94,6 +98,7 @@ impl Key {
             Key::Trust => "Mek-Trust",
             Key::Nav => "Mek-Nav",
             Key::Grotz => "Mek-Grotz",
+            Key::Packages => "Mek-Packages",
             #[cfg(test)]
             Key::Sample => "Mek-Sample",
             #[cfg(test)]
@@ -112,7 +117,7 @@ impl Key {
             // The presets' ids, a new person's first (mek-ux's tests check they agree).
             Key::Nav => &["solo", "team", "admin", "all"],
             // Free text: see `Key::is_text`.
-            Key::Grotz => &[],
+            Key::Grotz | Key::Packages => &[],
             #[cfg(test)]
             Key::Sample | Key::Fixed | Key::Local => &["a", "b"],
         }
@@ -129,6 +134,8 @@ impl Key {
             Key::Nav => &[Source::Server, Source::Tenant],
             // The tenant's alone: a repository's maintainer or a CR's author doesn't choose which app a key goes to.
             Key::Grotz => &[Source::Server, Source::Tenant],
+            // The repository's, never a change's: what a job sees is the maintainers' to say.
+            Key::Packages => &[Source::Server, Source::Tenant, Source::Repository],
             #[cfg(test)]
             Key::Sample => &[Source::Server, Source::Tenant, Source::Repository, Source::Cr],
             #[cfg(test)]
@@ -140,7 +147,7 @@ impl Key {
 
     /// Whether the setting is free text, checked by its own rule when written and read, and not one of [`Key::choices`].
     pub fn is_text(self) -> bool {
-        matches!(self, Key::Grotz)
+        matches!(self, Key::Grotz | Key::Packages)
     }
 
     /// Whether no two tenants may hold the same value: an app's key is derived from its name alone, so a name
@@ -149,8 +156,11 @@ impl Key {
         self == Key::Grotz
     }
 
-    /// The server's default: the first choice, or "" (not set) for free text.
+    /// The server's default: the first choice, every package (until each repository has named its own), or "" (not set) for other free text.
     fn default_value(self) -> &'static str {
+        if self == Key::Packages {
+            return mek_core::packages::ALL;
+        }
         self.choices().first().copied().unwrap_or("")
     }
 
@@ -175,6 +185,12 @@ impl Key {
                         mek_core::grotz::MAX_APP
                     ),
                 })
+            };
+        }
+        if self == Key::Packages {
+            return match mek_core::packages::parse(raw) {
+                Some(named) => Ok(Value(mek_core::packages::text(&named).into())),
+                None => Err(Error::BadValue { layer, key: self.name(), value: raw.to_owned(), allowed: mek_core::packages::allowed() }),
             };
         }
         match self.choices().iter().find(|c| **c == raw) {
@@ -539,7 +555,8 @@ mod tests {
     #[test]
     fn the_default_of_every_key_is_its_most_restrictive_choice() {
         for key in Key::ALL {
-            assert_eq!(Settings::builtin_server().get(*key).expect("a value").as_str(), key.choices().first().copied().unwrap_or(""));
+            let least = if *key == Key::Packages { "all" } else { key.choices().first().copied().unwrap_or("") };
+            assert_eq!(Settings::builtin_server().get(*key).expect("a value").as_str(), least);
         }
         assert_eq!(Key::Trust.choices()[0], "remote");
     }
@@ -564,6 +581,29 @@ mod tests {
         assert_eq!(s.warnings().count(), 2);
         assert!(matches!(empty(Source::Repository).set(Key::Grotz, "grotz-acme"), Err(Error::NotAllowed { .. })));
         assert!(matches!(empty(Source::Cr).set(Key::Grotz, "grotz-acme"), Err(Error::NotAllowed { .. })));
+    }
+
+    #[test]
+    fn packages_are_names_from_meks_list_and_no_change_names_one() {
+        let s = settings(tenant(&[("packages", "nasm,ffmpeg")]), empty(Source::Repository), empty(Source::Cr));
+        assert_eq!(get(&s, Key::Packages), ("ffmpeg,nasm", Source::Tenant), "stored one way, whatever the order");
+        let s = settings(tenant(&[("packages", "nasm")]), repo(&[("packages", "none")]), empty(Source::Cr));
+        assert_eq!(get(&s, Key::Packages), ("none", Source::Repository));
+        // Never set is a state of its own, shown as `all` and not one to write.
+        let s = settings(empty(Source::Tenant), empty(Source::Repository), empty(Source::Cr));
+        assert_eq!(get(&s, Key::Packages), ("all", Source::Server));
+        assert!(matches!(empty(Source::Repository).set(Key::Packages, "all"), Err(Error::BadValue { .. })));
+        let refused = empty(Source::Repository).set(Key::Packages, "nasm,openssl").expect_err("not on the list").to_string();
+        assert_eq!(
+            refused,
+            "repository: `packages` can't be `nasm,openssl` (allowed: `none`, or names from mek's list separated by commas: ffmpeg, mold, nasm)"
+        );
+        // A fork's trailer, and one of the repository's own change: neither counts.
+        for fork in [true, false] {
+            let s = read(&[("packages", "mold")], "S\n\nMek-Packages: ffmpeg\n", fork);
+            assert_eq!(get(&s, Key::Packages), ("mold", Source::Repository), "fork: {fork}");
+            assert_eq!(s.warnings().count(), 1);
+        }
     }
 
     #[test]
@@ -643,7 +683,7 @@ mod tests {
         assert_eq!(
             messages,
             [
-                "repository: stored `trsut` skipped: repository: unknown setting `trsut` (known: boxes, trust, nav, grotz, sample, fixed, local)",
+                "repository: stored `trsut` skipped: repository: unknown setting `trsut` (known: boxes, trust, nav, grotz, packages, sample, fixed, local)",
                 "repository: stored `sample` skipped: repository: `sample` can't be `c` (allowed: a, b)",
             ]
         );
@@ -697,7 +737,11 @@ mod tests {
         assert_eq!(l.get(Key::Sample).expect("a value").as_str(), "b");
         assert_eq!(l.warnings().len(), 1);
         assert!(l.warnings()[0].message.contains("unknown setting `Mek-Trsut`"), "{:?}", l.warnings());
-        assert!(l.warnings()[0].message.contains("known: Mek-Boxes, Mek-Trust, Mek-Nav, Mek-Grotz, Mek-Sample"), "{:?}", l.warnings());
+        assert!(
+            l.warnings()[0].message.contains("known: Mek-Boxes, Mek-Trust, Mek-Nav, Mek-Grotz, Mek-Packages, Mek-Sample"),
+            "{:?}",
+            l.warnings()
+        );
         let l = cr("S\n\nMek-Sample: sometimes\nMek-Sample:\n");
         assert_eq!(l.get(Key::Sample), None);
         assert_eq!(l.warnings().len(), 2);

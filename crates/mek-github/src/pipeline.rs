@@ -17,6 +17,7 @@ use crate::time;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use mek_core::clock::{Clock, lock};
+use mek_core::packages::Package;
 use mek_machines::Size;
 use mek_machines::dispatch::Done;
 use mek_machines::fetch;
@@ -834,13 +835,15 @@ fn agree_files(text: &str) -> Option<Vec<String>> {
 /// version stays 0.1.0 across deploys, so it can't stand for these. Read through the links in `machine/`.
 pub(crate) fn machine_tools() -> String {
     static TOOLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let parts: [&[u8]; 6] = [
+        let parts: &[&[u8]] = &[
             include_bytes!("../machine/tools.txt"),
             include_bytes!("../machine/tools.sha256"),
             include_bytes!("../machine/Dockerfile"),
+            include_bytes!("../machine/listed-packages.txt"),
             include_bytes!("../machine/packages.txt"),
             include_bytes!("../machine/toolchains.txt"),
             include_bytes!("../machine/tool.rs"),
+            include_bytes!("../machine/unnamed-package.sh"),
         ];
         let mut context = ring::digest::Context::new(&ring::digest::SHA256);
         for part in parts {
@@ -881,6 +884,9 @@ pub(crate) struct Context<'a> {
     /// Whether a job of this change may take an answer from the owner's machine (the `trust` setting, mek#46): only
     /// for a pull request from the repository itself, and only a [neutral](commands::is_neutral) function's.
     pub(crate) trust_local: bool,
+    /// The packages of mek's list the repository names (the `packages` setting, #164); `None`: never set, so its jobs see
+    /// them all. What they see is one of a machine job's inputs.
+    pub(crate) packages: Option<Vec<&'static Package>>,
     /// Whether the change comes from the repository itself, not a fork: only then does a job get a machine.
     pub(crate) own: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
@@ -1130,7 +1136,10 @@ impl Context<'_> {
         let bucket = self.fetch_cache.as_deref()?;
         let archived = commands::archived(&job.function, options_of(&job.arguments)).ok().flatten()?;
         let workspace = workspace(&job.arguments).unwrap_or_default();
-        let key = archive::key(&archived.group, self.merge.as_str(), &workspace);
+        // An archive built with other packages isn't this one.
+        let group =
+            format!("{} packages:{}", archived.group, mek_core::packages::text(&mek_core::packages::seen(self.packages.as_deref())));
+        let key = archive::key(&group, self.merge.as_str(), &workspace);
         // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
         let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
         let (put, get) = fetch::handoff(bucket, &self.repository, self.merge.as_str(), &key, commands::ARCHIVE, self.clock.unix(), life);
@@ -1186,6 +1195,7 @@ impl Context<'_> {
             time_limit_secs: command.limit_secs,
             overlay: Vec::new(),
             git: commands::needs_git(function),
+            packages: self.packages.as_ref().map(|named| named.iter().map(|p| p.name.to_owned()).collect()),
             network: mek_machines::job::Network::None,
             handoff: None,
         }
@@ -1511,7 +1521,13 @@ impl Context<'_> {
                     Err(error) => return Err(error),
                 };
                 let files: Vec<(String, Kind, String)> = entries.iter().map(|e| (e.path.clone(), e.kind, e.sha.clone())).collect();
-                let facts = [("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
+                let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
+                // What the job sees, not how the setting says it: never set and all of them named are the same programs.
+                facts.extend(
+                    mek_core::packages::seen(self.packages.as_deref())
+                        .iter()
+                        .map(|p| ("package".to_owned(), format!("{} {}", p.name, p.version))),
+                );
                 Ok(Some(digest(function, arguments, &facts, &files)))
             }
             _ => Ok(None),

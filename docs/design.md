@@ -71,10 +71,14 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   SHA-256 and restores a cache kept by the hash of the files that declare it; then the job's `prepare` commands
   (`bazel fetch`) run; then the command runs with no network. Only main writes main's level of that cache
   ([machines.md](machines.md#the-fetch-phase)). First user: simee's `ondevice-android`, a Bazel build.
+- mek keeps the list of system packages (owner, 2026-12-20, [#164](https://github.com/tinkworks/mek/issues/164)): a
+  repository's settings name packages from a short list that mek pins and ships in its image, starting with `nasm`,
+  `mold` and `ffmpeg` ([settings.md](settings.md#packages)). Adding one is a mek release. A tenant can't bring its own
+  image. A repository that names none explicitly keeps all of them for now; the default becomes `none` once every
+  repository has named its own.
 
 Decided without asking the owner, who was told and hasn't objected: the $25 is everything mek spends on
-Fly for itself, its own server included. And a machine's system packages are mek's: a short list in mek's
-image ([machines.md](machines.md)), which a repository asks to grow; adding one is a mek release ([#164](https://github.com/tinkworks/mek/issues/164), 2026-12-19).
+Fly for itself, its own server included.
 
 Everything else is a **proposal**.
 
@@ -86,8 +90,9 @@ Everything else is a **proposal**.
    reads the pipeline file in them and runs it. Each call of one of mek's functions is a job.
 3. A job with the same inputs as one that passed before gets that answer. If it needs a machine, only an
    answer from [the same pull request or from main](#who-may-write-the-cache) counts. Its inputs are the
-   files it can read, its arguments, mek's version, which fixes the version of every tool, and for a job
-   that uses Rust the version of that ([a new one](#a-new-rust-version)).
+   files it can read, its arguments, mek's version, which fixes the version of every tool, the system packages
+   its repository names with their versions ([settings.md](settings.md#packages)), and for a job that uses Rust the
+   version of that ([a new one](#a-new-rust-version)).
 4. Some jobs need only paths and a few files from GitHub's API, and mek answers them itself. For the
    others it starts one machine for the whole run.
 5. Each job gets a check on the commit. The required one, `mek`, is mek's own verdict.
@@ -207,6 +212,11 @@ program again from its first line. A call it has seen gets the same job or its a
 starts twice; a test does this to the example. If the new build makes a call differently, that is a new job, and
 the run's verdict no longer counts the old one. Machines run on and report when mek is back.
 
+**An answer is stored only under the inputs of what really ran.** What names a job's inputs can change under an open
+run: the new build has other tools, or a setting was changed. A job without a machine runs again, with the inputs as they
+are now. A machine job may get the report of the machine that ran on, or a new machine, and the store can't tell which:
+called again with other inputs than it has, it loses them, so its answer counts for its own run and is never reused.
+
 psychoscript cancels a program's jobs when its run is dropped. mek must not let a shutdown do that.
 
 ## The $25 limit
@@ -317,11 +327,11 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `lint({ features, target, ... })` | clippy, warnings fail; takes the build options below | the toolchain |
 | `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
-| `docs({ features, ... })` | rustdoc, broken links fail; takes the build options below | the toolchain |
+| `docs({ features, ... })` | rustdoc, broken links fail, with the `cfg` the call names (rustdoc gets them in `RUSTDOCFLAGS`, not only the compiler); takes the build options below | the toolchain |
 | `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)) | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
-| `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while its sources, flags, dependencies and the toolchain are the same. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
-| `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
+| `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
+| `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
 | `pythonTest({ paths })` | `python3 -I -m unittest discover -s` each directory `paths` names | Ubuntu's python3 |
 | `textLint({ tools })` | spelling and links: `typos`, and `lychee --offline` (links within the repository, as its `lychee.toml` says, or else in the Markdown); `tools` picks some | pinned in mek's image |
 | `shellLint({ tools })` | shell scripts and workflows: shellcheck and `shfmt -d` over the scripts `shfmt -f` finds (less what `.editorconfig` ignores), actionlint and zizmor over `.github/workflows`, `yamllint --strict` where the repository has a yamllint config; `tools` picks some, in that order | pinned in mek's image |
