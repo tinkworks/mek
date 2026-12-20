@@ -12,7 +12,8 @@ pub(crate) const NAGZ: &str = "nagz 0.1.0";
 /// The most findings an answer lists; the count is always whole.
 const MAX_LISTED: usize = 200;
 
-/// Is `path` a file nagz reads: a `.rs` file or a `Cargo.toml`, outside `target/`, `vendor/`, `node_modules/`
+/// Is `path` a file nagz reads: a `.rs` file, a `Cargo.toml` or a `clippy.toml` (its thresholds and
+/// `allow-*-in-tests`), outside `target/`, `vendor/`, `node_modules/`
 /// and hidden directories (nagz drops those itself; not reading them saves the read).
 pub(crate) fn wanted(path: &str, kind: Kind) -> bool {
     if kind == Kind::Submodule || kind == Kind::Link {
@@ -20,7 +21,8 @@ pub(crate) fn wanted(path: &str, kind: Kind) -> bool {
     }
     let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
     let skipped = dirs.split('/').any(|d| d.starts_with('.') || matches!(d, "target" | "vendor" | "node_modules"));
-    (std::path::Path::new(name).extension().is_some_and(|e| e == "rs") || name == "Cargo.toml") && !skipped
+    (std::path::Path::new(name).extension().is_some_and(|e| e == "rs") || matches!(name, "Cargo.toml" | "clippy.toml" | ".clippy.toml"))
+        && !skipped
 }
 
 /// `nagz({ allowWarnings })`: whether a warning passes. By default it fails, as clippy's `-D warnings`.
@@ -70,6 +72,8 @@ mod tests {
     fn reads_rust_files_and_manifests_and_nothing_built_or_hidden() {
         assert!(wanted("crates/a/src/lib.rs", Kind::File));
         assert!(wanted("Cargo.toml", Kind::File));
+        assert!(wanted("clippy.toml", Kind::File));
+        assert!(wanted("crates/a/.clippy.toml", Kind::File));
         assert!(!wanted("crates/a/README.md", Kind::File));
         assert!(!wanted("target/debug/build/x.rs", Kind::File));
         assert!(!wanted(".github/x.rs", Kind::File));
