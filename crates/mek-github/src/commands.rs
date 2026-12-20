@@ -44,6 +44,7 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
         "test",
         &[
             "archive",
+            "codegen",
             "env",
             "features",
             "filter",
@@ -102,7 +103,7 @@ pub(crate) const ARCHIVE: &str = "mek-tests.tar.zst";
 
 /// The options that change what a partitioned test builds, so the shares of one `test()` that differ only in what
 /// they run (`partition`'s m, `filter`, `threads`, `ignored`) take one build between them.
-const ARCHIVE_OPTIONS: &[&str] = &["env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "workspace"];
+const ARCHIVE_OPTIONS: &[&str] = &["codegen", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "workspace"];
 
 /// A partitioned `test()` as one build and its runners (#407): `cargo nextest archive` once, then each share runs from
 /// the archive with no build.
@@ -130,7 +131,14 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     o.env(&mut build_env)?;
     o.incremental(&mut build_env)?;
     let home = format!("~/{ARCHIVE}");
-    let mut argv = words(&["cargo", "nextest", "archive", "--locked", "--offline"]);
+    let mut argv = Vec::new();
+    if o.cranelift()? {
+        argv.extend(words(&["brrrlift"]));
+        // Not brrrlift's own `target/brrrlift`: the shares put the archive's `target/` back in the source (below). The
+        // build is on a clean machine, so there is no LLVM build in it.
+        build_env.insert("CARGO_TARGET_DIR".to_owned(), "target".to_owned());
+    }
+    argv.extend(words(&["cargo", "nextest", "archive", "--locked", "--offline"]));
     argv.extend(o.cargo_options(fields, "--cargo-profile")?);
     argv.extend(["--archive-file".to_owned(), home.clone()]);
     let build = Command { prepare: whole.prepare, argv, env: build_env, limit_secs: LIMIT_SECS };
@@ -144,8 +152,11 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     argv.extend(o.selection(fields)?);
     argv.extend(o.partition()?);
     let run = Command { prepare: vec![rustup_show()], argv, env: whole.env, limit_secs: LIMIT_SECS };
-    let shared: Map<String, Value> =
-        fields.iter().filter(|(k, _)| ARCHIVE_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let shared: Map<String, Value> = fields
+        .iter()
+        .filter(|(k, v)| ARCHIVE_OPTIONS.contains(&k.as_str()) && !is_llvm(k, v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     Ok(Some(Archived { build, run, group: serde_json::json!({"build": shared, "n": n}).to_string() }))
 }
 
@@ -229,7 +240,13 @@ pub(crate) const WARM_PATIENCE: std::time::Duration = std::time::Duration::from_
 
 /// The options that change what a build compiles; the rest (`packages`, `filter`, `threads`, `ignored`, `when`)
 /// pick what it runs from the same build.
-const KIND_OPTIONS: &[&str] = &["cfg", "env", "features", "incremental", "noDefaultFeatures", "profile", "sets", "target", "workspace"];
+const KIND_OPTIONS: &[&str] =
+    &["cfg", "codegen", "env", "features", "incremental", "noDefaultFeatures", "profile", "sets", "target", "workspace"];
+
+/// Whether an option is `codegen: "llvm"`, which is the same build as a call that says nothing.
+fn is_llvm(option: &str, value: &Value) -> bool {
+    option == "codegen" && value == "llvm"
+}
 
 /// What kind of build a call is, so it takes the slot whose target directory is warm for it: the function and the
 /// options that change what cargo compiles. Test shards over different packages are one kind, and so are a call with
@@ -238,7 +255,7 @@ pub(crate) fn kind(function: &str, options: Option<&Map<String, Value>>) -> Stri
     let of = |given: &Map<String, Value>| -> Map<String, Value> {
         given
             .iter()
-            .filter(|(k, v)| KIND_OPTIONS.contains(&k.as_str()) && !(*k == "incremental" && **v == Value::Bool(true)))
+            .filter(|(k, v)| KIND_OPTIONS.contains(&k.as_str()) && !(*k == "incremental" && **v == Value::Bool(true)) && !is_llvm(k, v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     };
@@ -309,6 +326,15 @@ fn rustup_show() -> Vec<String> {
     ])
 }
 
+/// The backend for the repository's pinned toolchain, with the network: the image has one for each toolchain in
+/// `ci/machine/toolchains.txt` (in `BRRRLIFT_HOME`, which [`env_name`] keeps a call from moving), so this downloads only
+/// for another stable pin: the newest build tinkworks/brrrlift has published for that toolchain, checked against its
+/// release's own SHA-256 and not one of mek's. A nightly pin has no release, and the command fails here. Never on a Mac
+/// runner, where [`Options::cranelift`] is refused.
+fn brrrlift_install() -> Vec<String> {
+    words(&["sh", "-c", "brrrlift path >/dev/null 2>&1 || brrrlift install"])
+}
+
 /// The toolchain and the lockfile of another workspace of the repository, as [`rustup_show`] and [`fetch_locked`] do
 /// for the root's: `dir`'s own `rust-toolchain.toml` and `Cargo.lock`.
 fn in_workspace(dir: &str) -> Vec<Vec<String>> {
@@ -341,10 +367,16 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         "test" => {
             o.env(&mut env)?;
             o.incremental(&mut env)?;
-            let mut argv = words(&["cargo", "nextest", "run", "--locked", "--offline", "--no-fail-fast"]);
+            let mut prepare = cargo();
+            let mut argv = Vec::new();
+            if o.cranelift()? {
+                prepare.push(brrrlift_install());
+                argv.extend(words(&["brrrlift"]));
+            }
+            argv.extend(words(&["cargo", "nextest", "run", "--locked", "--offline", "--no-fail-fast"]));
             argv.extend(o.nextest(o.fields)?);
             argv.extend(o.partition()?);
-            (cargo(), argv, LIMIT_SECS)
+            (prepare, argv, LIMIT_SECS)
         }
         "coverage" => {
             o.env(&mut env)?;
@@ -469,6 +501,7 @@ fn env_name(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && s.as_bytes()[0].is_ascii_uppercase()
+        && !upper.starts_with("BRRRLIFT")
         && !upper.starts_with("CARGO")
         && !upper.starts_with("RUSTC")
         && !upper.starts_with("MEK")
@@ -601,6 +634,27 @@ impl Options<'_> {
             Some(_) => return Err(self.refuse(&format!("`filter` is a nextest filterset, as one line of at most {MAX_FILTER} bytes"))),
         }
         Ok(argv)
+    }
+
+    /// `codegen`: `"llvm"`, rustc's own and the default, or `"cranelift"`, upstream's Cranelift backend built for
+    /// the repository's pinned toolchain by tinkworks/brrrlift, which runs cargo as `brrrlift cargo`. Cranelift
+    /// compiles cold builds about 27% faster on simee (docs/brrrlift.md), but is another compiler than the one that
+    /// ships, so what must pass should pass on LLVM (#389). mek doesn't enforce that: such a job counts in the `mek`
+    /// check like any other, and a repository keeps a `test()` on LLVM beside it. The check says which jobs were built
+    /// with Cranelift (`pipeline::job_verdict`).
+    ///
+    /// Not on a Mac runner: scripts/mac-runner-setup.sh installs no brrrlift, and a backend it installed for itself
+    /// would stay in the slot's kept `~/.cache`, so `brrrlift path` would go on answering it when a newer one is out.
+    fn cranelift(&self) -> Result<bool, String> {
+        match self.fields.get("codegen").map(Value::as_str) {
+            None | Some(Some("llvm")) => Ok(false),
+            Some(Some("cranelift")) if self.fields.get("on").is_some_and(|on| on == "mac") => Err(self.refuse(
+                "`codegen: \"cranelift\"` doesn't run with `on: \"mac\"`: a Mac runner's setup doesn't install brrrlift, \
+                 and a backend kept there would never be renewed",
+            )),
+            Some(Some("cranelift")) => Ok(true),
+            Some(_) => Err(self.refuse("`codegen` is \"llvm\" or \"cranelift\"")),
+        }
     }
 
     fn target(&self) -> Result<Option<&'static str>, String> {
@@ -1098,6 +1152,43 @@ mod tests {
     }
 
     #[test]
+    fn test_on_cranelift_runs_through_brrrlift() {
+        let cmd = run("test", json!({"codegen": "cranelift", "packages": ["simee-core"]})).expect("test");
+        assert_eq!(cmd.argv.join(" "), "brrrlift cargo nextest run --locked --offline --no-fail-fast -p simee-core");
+        assert_eq!(cmd.prepare.last(), Some(&brrrlift_install()), "the backend is there before the network goes");
+        assert_eq!(run("test", json!({"codegen": "llvm"})), run("test", json!({})));
+        for bad in [json!("gcc"), json!(true), json!("")] {
+            assert!(run("test", json!({"codegen": bad})).is_err(), "{bad}");
+        }
+        let on = |codegen: &str, place: &str| run("test", json!({"codegen": codegen, "on": place}));
+        let refused = on("cranelift", "mac").expect_err("no brrrlift on a Mac runner");
+        assert!(refused.contains("doesn't install brrrlift") && refused.contains("never be renewed"), "{refused}");
+        assert!(on("cranelift", "fly").is_ok() && on("llvm", "mac").is_ok());
+        assert_ne!(kind("test", &json!({"codegen": "cranelift"})), kind("test", &json!({})), "its own slot kind");
+        assert_eq!(kind("test", &json!({"codegen": "llvm"})), "test", "the default said aloud is the same build");
+    }
+
+    /// A partitioned test on Cranelift (#407): the archive is built through brrrlift, under a name of its own, with
+    /// `target/` where every share puts the archive's back. A share builds nothing, so it needs no backend.
+    #[test]
+    fn a_cranelift_archive_is_never_an_llvm_ones() {
+        let of = |options: Value| archived_of(options).expect("allowed").expect("partitioned");
+        let llvm = of(json!({"partition": "1/2"}));
+        let cranelift = of(json!({"partition": "1/2", "codegen": "cranelift"}));
+        assert_ne!(llvm.group, cranelift.group, "no share of one takes the other's build");
+        assert_eq!(cranelift.group, of(json!({"partition": "2/2", "codegen": "cranelift"})).group, "its own shares do");
+        assert_eq!(llvm, of(json!({"partition": "1/2", "codegen": "llvm"})));
+        assert_eq!(
+            cranelift.build.argv.join(" "),
+            "brrrlift cargo nextest archive --locked --offline --workspace --archive-file ~/mek-tests.tar.zst"
+        );
+        assert_eq!(cranelift.build.prepare.last(), Some(&brrrlift_install()));
+        assert_eq!(cranelift.build.env.get("CARGO_TARGET_DIR").map(String::as_str), Some("target"), "not brrrlift's target/brrrlift");
+        assert!(!llvm.build.env.contains_key("CARGO_TARGET_DIR"));
+        assert_eq!(cranelift.run, llvm.run, "a share runs what is built");
+    }
+
+    #[test]
     fn lint_for_another_target_adds_it_and_its_cfgs() {
         let cmd = run(
             "lint",
@@ -1425,6 +1516,9 @@ mod tests {
             ("test", json!({"env": {"lower": "x"}})),
             ("test", json!({"env": {"Path": "/x"}})),
             ("test", json!({"env": {"Cargo_home": "/x"}})),
+            // brrrlift would leave the image's pinned backends for another place's, or another host's.
+            ("test", json!({"codegen": "cranelift", "env": {"BRRRLIFT_HOME": "/x"}})),
+            ("test", json!({"codegen": "cranelift", "env": {"Brrrlift_Releases": "example.com"}})),
             ("test", json!({"env": {"PROXY": "http://x"}})),
             ("lint", json!({"target": "riscv64gc-unknown-linux-gnu"})),
             ("lint", json!({"cfg": ["a=\"b\""]})),
@@ -1467,6 +1561,7 @@ mod tests {
         // Each option in MACHINE changes the command for some value, so none is listed and then ignored.
         let samples: &[(&str, Value)] = &[
             ("cfg", json!(["x"])),
+            ("codegen", json!("cranelift")),
             ("command", json!("test")),
             ("configs", json!(["ci"])),
             ("env", json!({"X": "1"})),

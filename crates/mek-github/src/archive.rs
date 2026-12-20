@@ -8,6 +8,14 @@
 //! - **A build that fails is one failure:** the share that started it answers with the build's own result and log, the
 //!   others say they did not run because of it. A build that got no answer (its machine failed, not the code) is
 //!   started again by the next share that asks, which is how a share's second attempt gets a build of its own.
+//! - **A restart doesn't build again (#478):** before it builds, the share that would start the build asks the store
+//!   ([`Presence`], a signed `HEAD`) whether this key's archive is there, and if it is, only the shares start. What makes
+//!   what it finds whole: the object's name has the repository, the merge commit and the key in it; `mek job` puts it
+//!   once, after the build passed, with one `PUT` that names its length, and a store makes an object of a `PUT` only when
+//!   all of it arrived; and the answer must be a 200 with a length above 0 and within what mek puts. A question that
+//!   fails is no answer: the build runs. A share that then can't get the archive runs as a call with no `archive` would.
+//! - **A share's token is made when it starts (#477):** the call's token can be an hour old when a share starts after a
+//!   long build, so each share's machine gets one from [`Mint`] as it is dispatched.
 //! - **Nothing is read from main:** the archive's name has the merge commit in it ([`mek_machines::fetch::handoff`]), so
 //!   no other run, and no pull request, reads or writes what another's jobs use.
 
@@ -18,26 +26,67 @@ use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
 use mek_machines::Size;
 use mek_machines::dispatch::Done;
-use mek_machines::job::{Ending, HANDOFF_FAILED, Spec};
+use mek_machines::job::{Ending, HANDOFF_FAILED, MAX_HANDOFF, Source, Spec};
 use mek_machines::money::Cents;
 use mek_machines::provider::Pool;
 
 use crate::machines::Machines;
 use crate::pipeline::time_line;
 
-/// A build on its way or done, which every share of its group waits for.
-pub(crate) type Build = Shared<BoxFuture<'static, Result<Done, String>>>;
+/// A build on its way or done, which every share of its group waits for. `Ok(None)` is no build: the archive was in
+/// the store already.
+pub(crate) type Build = Shared<BoxFuture<'static, Result<Option<Done>, String>>>;
+
+/// A new source token for a share, made as it is dispatched. The error never holds a token.
+pub(crate) type Mint = Arc<dyn Fn() -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+/// Whether an archive is in the store: a signed `HEAD`, which is a secret and is in no log or error.
+pub(crate) trait Presence: Send + Sync {
+    fn present(&self, url: String) -> BoxFuture<'static, Result<bool, String>>;
+}
+
+/// [`Presence`] over mek's HTTP client.
+pub(crate) struct HttpPresence(pub Arc<dyn crate::api::Http>);
+
+impl Presence for HttpPresence {
+    fn present(&self, url: String) -> BoxFuture<'static, Result<bool, String>> {
+        let http = self.0.clone();
+        async move {
+            // The client's error can quote the URL: it is not passed on.
+            let answer = http.send(http::Method::HEAD, &url, &[], None).await.map_err(|_| "the store did not answer".to_owned())?;
+            whole(answer.status, answer.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()))
+        }
+        .boxed()
+    }
+}
+
+/// What the store's answer to a `HEAD` says: `Ok(true)` for an object of a length that `mek job` could have put,
+/// `Ok(false)` for none, an error for anything else (a refusal, an outage), which is no answer.
+fn whole(status: http::StatusCode, length: Option<&str>) -> Result<bool, String> {
+    if status == http::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if status != http::StatusCode::OK {
+        return Err(format!("the store answered {}", status.as_u16()));
+    }
+    match length.and_then(|l| l.parse::<u64>().ok()) {
+        Some(bytes) if (1..=MAX_HANDOFF).contains(&bytes) => Ok(true),
+        _ => Ok(false),
+    }
+}
 
 /// The builds of one run, by [`key`]. When the run is dropped (a newer push supersedes it), the shares still waiting
 /// for a build start no machine: the build, already on its machine, ends as it would.
 pub(crate) struct Builds {
     known: BTreeMap<String, Build>,
+    /// Whether the earlier build's booking was settled, for each build the store's archive made unnecessary.
+    settled: BTreeMap<String, Arc<tokio::sync::Mutex<bool>>>,
     alive: tokio::sync::watch::Sender<()>,
 }
 
 impl Default for Builds {
     fn default() -> Self {
-        Builds { known: BTreeMap::new(), alive: tokio::sync::watch::channel(()).0 }
+        Builds { known: BTreeMap::new(), settled: BTreeMap::new(), alive: tokio::sync::watch::channel(()).0 }
     }
 }
 
@@ -53,24 +102,47 @@ pub(crate) struct Plan {
     /// archive could not be handed over (the store refused it, or it is over the limit).
     pub fallback: Spec,
     pub fallback_pool: Option<Pool>,
+    /// A signed `HEAD` of the archive's object (a secret).
+    pub head: String,
+    /// Makes a share's source token as it starts.
+    pub mint: Mint,
 }
 
-/// What the shares that take one build have in common: the group's build options, the commit and the workspace.
-pub(crate) fn key(group: &str, commit: &str, workspace: &str) -> String {
+/// `spec` with `token` to fetch its source with.
+fn with_token(mut spec: Spec, token: String) -> Spec {
+    let Source::Tarball { token: old, .. } = &mut spec.source;
+    *old = token;
+    spec
+}
+
+/// What the shares that take one build have in common: the group's build options, the commit, the workspace and, after
+/// the first, the round. A round that runs again never takes an earlier round's archive (docs/design.md, "Which answers
+/// a round may take"), so a bad one doesn't outlive the press; the first round's key is as it was before rounds, for a
+/// mek deployed in the middle of a run.
+pub(crate) fn key(group: &str, commit: &str, workspace: &str, round: i32) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     for part in [group, commit, workspace] {
         ctx.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
         ctx.update(part.as_bytes());
     }
+    if round > 1 {
+        ctx.update(b"round");
+        ctx.update(&round.to_le_bytes());
+    }
     ctx.finish().as_ref().iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Whether a build's answer is the code's, not the machine's: it passed, or its command failed or ran out of time, or
-/// the archive could not be handed over (which another build would not change). One that got none is no build another
-/// share should wait for again.
-fn answered(done: &Result<Done, String>) -> bool {
-    matches!(done, Ok(done) if matches!(done.report.as_ref().map(|r| r.ending), Some(Ending::Passed | Ending::Failed | Ending::TimedOut))
-        || no_handoff(done))
+/// the archive could not be handed over (which another build would not change), or the archive was there already. One
+/// that got none is no build another share should wait for again.
+fn answered(done: &Result<Option<Done>, String>) -> bool {
+    match done {
+        Ok(None) => true,
+        Ok(Some(done)) => {
+            matches!(done.report.as_ref().map(|r| r.ending), Some(Ending::Passed | Ending::Failed | Ending::TimedOut)) || no_handoff(done)
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether the job ended because the archive could not be put or fetched (`HANDOFF_FAILED`): not the code's fault.
@@ -82,22 +154,47 @@ fn passed(done: &Done) -> bool {
     done.report.as_ref().is_some_and(|r| r.ending == Ending::Passed)
 }
 
-/// Starts this share: the group's build if no share has, then, once the archive is there, the share's own machine.
-/// The task ends as the share's machine job does, or with the build's failure. When the archive could not be handed
-/// over, in either direction, the share runs as a call with no `archive` would: its own machine builds and runs.
+/// Starts this share: the group's build if no share has and the store doesn't hold the archive already, then, once
+/// the archive is there, the share's own machine, with a source token made now. The task ends as the share's machine
+/// job does, or with the build's failure. When the archive could not be handed over, in either direction, the share
+/// runs as a call with no `archive` would: its own machine builds and runs.
 pub(crate) fn dispatch(
     builds: &mut Builds,
     machines: &Arc<dyn Machines>,
+    presence: &Arc<dyn Presence>,
     tenant: String,
     job: String,
     size: Size,
     plan: Plan,
 ) -> tokio::task::JoinHandle<Result<Done, String>> {
     let (build, owner) = match builds.known.get(&plan.key) {
-        Some(known) if known.peek().is_none_or(answered) => (known.clone(), false),
+        Some(known) if known.peek().is_none_or(answered) => {
+            // The archive was there and settling the earlier build failed: the next share tries again.
+            if matches!(known.peek(), Some(Ok(None)))
+                && let Some(settled) = builds.settled.get(&plan.key)
+            {
+                settle_earlier(machines, &tenant, &plan.build, settled);
+            }
+            (known.clone(), false)
+        }
         _ => {
+            let settled = Arc::new(tokio::sync::Mutex::new(false));
+            builds.settled.insert(plan.key.clone(), settled.clone());
+            let settle = (machines.clone(), tenant.clone(), plan.build.clone(), settled);
             // On a clean machine, as the shares: both must see the source and `target/` where the build did.
-            let running = tokio::spawn(machines.run(tenant.clone(), None, job.clone(), size, plan.build));
+            let (machines, presence, head, tenant, job) = (machines.clone(), presence.clone(), plan.head, tenant.clone(), job.clone());
+            let build_spec = plan.build;
+            let running = tokio::spawn(async move {
+                // A restart in the middle of a run finds the archive its earlier start put. A store that can't say is
+                // no store that has it: the build runs.
+                if presence.present(head).await == Ok(true) {
+                    // The earlier build may still be booked, and nothing else will ever settle it. Not waited for:
+                    // the shares start now, and a failure is tried again by the next share, never on a timer.
+                    settle_earlier(&settle.0, &settle.1, &settle.2, &settle.3);
+                    return Ok(None);
+                }
+                machines.run(tenant, None, job, size, build_spec).await.map(Some)
+            });
             let build: Build =
                 async move { running.await.unwrap_or_else(|e| Err(format!("the build's task ended: {e}"))) }.boxed().shared();
             builds.known.insert(plan.key, build.clone());
@@ -105,30 +202,56 @@ pub(crate) fn dispatch(
         }
     };
     let machines = machines.clone();
-    let (run, fallback, fallback_pool) = (plan.run, plan.fallback, plan.fallback_pool);
+    let (run, fallback, fallback_pool, mint) = (plan.run, plan.fallback, plan.fallback_pool, plan.mint);
     let mut alive = builds.alive.subscribe();
     tokio::spawn(async move {
         let built = tokio::select! {
             built = build => built?,
             _ = alive.changed() => return Err("the run ended before the build did".to_owned()),
         };
-        let own = |spec: Spec, pool: Option<Pool>| machines.run(tenant.clone(), pool, job.clone(), size, spec);
-        let mut done = if passed(&built) {
+        // The token is from now, not from the call: a build can take 30 minutes and a token lasts an hour.
+        let own = |spec: Spec, pool: Option<Pool>| {
+            let (machines, mint, tenant, job) = (machines.clone(), mint.clone(), tenant.clone(), job.clone());
+            async move {
+                let spec = with_token(spec, mint().await?);
+                machines.run(tenant, pool, job, size, spec).await
+            }
+        };
+        // A build that failed, or ran out of time, is the share's answer too; it starts no machine.
+        let built = match built {
+            Some(b) if !passed(&b) && !no_handoff(&b) => return Ok(if owner { b } else { not_run(b) }),
+            other => other,
+        };
+        let mut done = if built.as_ref().is_some_and(no_handoff) {
+            own(fallback, fallback_pool).await?
+        } else {
             if alive.has_changed().is_err() {
                 return Err("the run ended before this share started".to_owned());
             }
             let done = own(run, None).await?;
             if no_handoff(&done) { own(fallback, fallback_pool).await? } else { done }
-        } else if no_handoff(&built) {
-            own(fallback, fallback_pool).await?
-        } else {
-            return Ok(if owner { built } else { not_run(built) });
         };
         if owner {
-            fold(&mut done, &built);
+            fold(&mut done, built.as_ref());
         }
         Ok(done)
     })
+}
+
+/// Settles the booking an earlier mek left of `build`, in a task of its own: a failure is logged (its text holds no URL
+/// or token) and leaves `settled` false, so the next call tries again.
+fn settle_earlier(machines: &Arc<dyn Machines>, tenant: &str, build: &Spec, settled: &Arc<tokio::sync::Mutex<bool>>) {
+    let (machines, tenant, build, settled) = (machines.clone(), tenant.to_owned(), build.clone(), settled.clone());
+    tokio::spawn(async move {
+        let mut done = settled.lock().await;
+        if *done {
+            return;
+        }
+        match machines.settle_earlier(tenant, &build).await {
+            Ok(()) => *done = true,
+            Err(error) => tracing::warn!(%error, "the booking of an earlier build was not settled; the next share tries again"),
+        }
+    });
 }
 
 /// The share that started a build that failed shows it as it ended; the others show why they didn't run.
@@ -143,8 +266,14 @@ fn not_run(built: Done) -> Done {
 }
 
 /// The build's time and cost go to the share that started it, which is in a check unless that share's own machine fails
-/// to start (then they are only in the booking ledger).
-fn fold(done: &mut Done, built: &Done) {
+/// to start (then they are only in the booking ledger). A build that was not run, as the archive was there, says so.
+fn fold(done: &mut Done, built: Option<&Done>) {
+    let Some(built) = built else {
+        if let Some(report) = &mut done.report {
+            report.summary = format!("{}\n\nThe archive of test binaries was in the store already: no build ran.", report.summary);
+        }
+        return;
+    };
     let cost = Cents(done.cost.0.saturating_add(built.cost.0));
     let time = time_line(&built.timing, built.report.as_ref().map(|r| &r.phases));
     if let Some(report) = &mut done.report {
@@ -181,16 +310,97 @@ mod tests {
     struct Held {
         gate: Arc<tokio::sync::Notify>,
         runs: std::sync::Mutex<Vec<bool>>,
+        /// The source token of each spec it was asked to run.
+        tokens: std::sync::Mutex<Vec<String>>,
+        /// Whether a share's run (not the build) ends as an archive that could not be fetched.
+        no_archive: bool,
+        /// How many times the earlier build was asked to be settled, and how many of the first asks fail.
+        settles: std::sync::Mutex<u32>,
+        settle_fails: std::sync::Mutex<u32>,
+    }
+
+    impl Held {
+        fn new(no_archive: bool) -> Arc<Held> {
+            Arc::new(Held {
+                gate: Arc::new(tokio::sync::Notify::new()),
+                runs: std::sync::Mutex::default(),
+                tokens: std::sync::Mutex::default(),
+                no_archive,
+                settles: std::sync::Mutex::default(),
+                settle_fails: std::sync::Mutex::default(),
+            })
+        }
+    }
+
+    /// Presence with a fixed answer, counting its questions.
+    struct Says(Result<bool, String>, std::sync::Mutex<u32>);
+
+    impl Presence for Says {
+        fn present(&self, _url: String) -> BoxFuture<'static, Result<bool, String>> {
+            let mut asked = self.1.lock().expect("lock");
+            *asked = asked.saturating_add(1);
+            std::future::ready(self.0.clone()).boxed()
+        }
+    }
+
+    fn says(answer: Result<bool, String>) -> Arc<Says> {
+        Arc::new(Says(answer, std::sync::Mutex::default()))
+    }
+
+    /// A mint that gives a token naming the fake time it was made at.
+    fn mint_at(clock: &mek_core::clock::Fake) -> Mint {
+        use mek_core::clock::Clock as _;
+        let clock = clock.clone();
+        Arc::new(move || std::future::ready(Ok(format!("minted-at-{}", clock.unix().as_secs()))).boxed())
+    }
+
+    fn plan(mint: Mint) -> Plan {
+        Plan {
+            key: "k".to_owned(),
+            build: spec(true),
+            run: spec(false),
+            fallback: Spec { handoff: None, ..spec(false) },
+            fallback_pool: None,
+            head: "https://x/h".to_owned(),
+            mint,
+        }
+    }
+
+    fn token_of(spec: &Spec) -> String {
+        let Source::Tarball { token, .. } = &spec.source;
+        token.clone()
     }
 
     impl Machines for Held {
+        fn settle_earlier(&self, _tenant: String, _spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
+            let mut asked = self.settles.lock().expect("lock");
+            *asked = asked.saturating_add(1);
+            let mut fails = self.settle_fails.lock().expect("lock");
+            let answer = if *fails > 0 {
+                *fails = fails.saturating_sub(1);
+                Err("the store of bookings is down".to_owned())
+            } else {
+                Ok(())
+            };
+            std::future::ready(answer).boxed()
+        }
+
         fn run(&self, _tenant: String, _pool: Option<Pool>, _job: String, _size: Size, spec: Spec) -> crate::Running {
             let build = spec.handoff.as_ref().is_some_and(|h| h.put.is_some());
             self.runs.lock().expect("lock").push(build);
+            self.tokens.lock().expect("lock").push(token_of(&spec));
             let gate = self.gate.clone();
+            let lost = self.no_archive && !build && spec.handoff.is_some();
             Box::pin(async move {
                 if build {
                     gate.notified().await;
+                }
+                if lost {
+                    let mut gone = done(Some(Ending::Broken), 1);
+                    if let Some(r) = &mut gone.report {
+                        r.summary = format!("{HANDOFF_FAILED}: no archive");
+                    }
+                    return Ok(gone);
                 }
                 Ok(done(Some(Ending::Passed), 1))
             })
@@ -198,7 +408,7 @@ mod tests {
     }
 
     fn spec(put: bool) -> Spec {
-        use mek_machines::job::{Handoff, Network, Source};
+        use mek_machines::job::{Handoff, Network};
         Spec {
             id: String::new(),
             function: "test".to_owned(),
@@ -226,11 +436,13 @@ mod tests {
     /// A run that ends (a newer push supersedes it) while the build is on its machine starts no share's machine.
     #[tokio::test]
     async fn a_run_that_ended_starts_no_share_machine() {
-        let held = Arc::new(Held { gate: Arc::new(tokio::sync::Notify::new()), runs: std::sync::Mutex::default() });
+        let held = Held::new(false);
         let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(false));
         let mut builds = Builds::default();
-        let plan = Plan { key: "k".to_owned(), build: spec(true), run: spec(false), fallback: spec(false), fallback_pool: None };
-        let share = dispatch(&mut builds, &machines, "t".to_owned(), "j".to_owned(), Size::PERFORMANCE_8X, plan);
+        let clock = mek_core::clock::Fake::default();
+        let share =
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), "j".to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)));
         tokio::task::yield_now().await;
         drop(builds);
         held.gate.notify_one();
@@ -239,24 +451,297 @@ mod tests {
         assert_eq!(*held.runs.lock().expect("lock"), [true], "only the build was started, no share");
     }
 
+    /// #477: a build that outlasts the call's token. The share gets a token made when it starts, not the one the call
+    /// had, which by then has expired.
+    #[tokio::test]
+    async fn a_share_after_a_long_build_gets_a_token_made_when_it_starts() {
+        let held = Held::new(false);
+        let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(false));
+        let clock = mek_core::clock::Fake::default();
+        let mut builds = Builds::default();
+        let share =
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), "j".to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)));
+        let started = mek_core::clock::Clock::unix(&clock).as_secs();
+        tokio::task::yield_now().await;
+        clock.advance(std::time::Duration::from_mins(50));
+        held.gate.notify_one();
+        share.await.expect("the task ends").expect("the share ran");
+        let tokens = held.tokens.lock().expect("lock").clone();
+        assert_eq!(tokens[0], "t", "the build starts at the call, with the call's token");
+        assert_eq!(tokens[1], format!("minted-at-{}", started + 50 * 60), "the share's token is from its own start: {tokens:?}");
+    }
+
+    /// The fallback, a machine that builds and runs, gets a new token too.
+    #[tokio::test]
+    async fn the_fallback_gets_a_token_made_when_it_starts() {
+        let held = Held::new(true);
+        let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(false));
+        let clock = mek_core::clock::Fake::default();
+        let mut builds = Builds::default();
+        let share =
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), "j".to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)));
+        tokio::task::yield_now().await;
+        held.gate.notify_one();
+        share.await.expect("the task ends").expect("the fallback ran");
+        let tokens = held.tokens.lock().expect("lock").clone();
+        assert_eq!(tokens.len(), 3, "build, share, fallback: {tokens:?}");
+        assert!(tokens[1].starts_with("minted-at-") && tokens[2].starts_with("minted-at-"), "{tokens:?}");
+    }
+
+    /// A share whose token can't be made is no green check: it ends with an error, and starts no machine.
+    #[tokio::test]
+    async fn a_share_with_no_token_starts_no_machine() {
+        let held = Held::new(false);
+        let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(true));
+        let broken: Mint = Arc::new(|| std::future::ready(Err("asking for a token failed".to_owned())).boxed());
+        let mut builds = Builds::default();
+        let share = dispatch(&mut builds, &machines, &presence, "t".to_owned(), "j".to_owned(), Size::PERFORMANCE_8X, plan(broken));
+        assert!(share.await.expect("the task ends").is_err());
+        assert!(held.runs.lock().expect("lock").is_empty());
+    }
+
+    /// #478: after a restart the archive is in the store: no build, only the shares, and the share that asked says so.
+    #[tokio::test]
+    async fn an_archive_in_the_store_is_not_built_again() {
+        let held = Held::new(false);
+        let machines: Arc<dyn Machines> = held.clone();
+        let probe = says(Ok(true));
+        let presence: Arc<dyn Presence> = probe.clone();
+        let clock = mek_core::clock::Fake::default();
+        let mut builds = Builds::default();
+        let mut shares = Vec::new();
+        for job in ["a", "b"] {
+            shares.push(dispatch(
+                &mut builds,
+                &machines,
+                &presence,
+                "t".to_owned(),
+                job.to_owned(),
+                Size::PERFORMANCE_8X,
+                plan(mint_at(&clock)),
+            ));
+        }
+        let mut summaries = Vec::new();
+        for share in shares {
+            let done = share.await.expect("the task ends").expect("the share ran");
+            summaries.push(done.report.expect("a report").summary);
+        }
+        assert_eq!(*held.runs.lock().expect("lock"), [false, false], "no build, two shares");
+        assert_eq!(*probe.1.lock().expect("lock"), 1, "the store is asked once for the key");
+        assert_eq!(summaries.iter().filter(|s| s.contains("was in the store already")).count(), 1, "{summaries:?}");
+    }
+
+    /// An archive that is there but can't be fetched is no green share: the share runs as a call with no `archive`.
+    #[tokio::test]
+    async fn an_archive_that_is_gone_when_the_share_fetches_it_runs_the_fallback() {
+        let held = Held::new(true);
+        let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(true));
+        let clock = mek_core::clock::Fake::default();
+        let mut builds = Builds::default();
+        let share =
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), "j".to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)));
+        let done = share.await.expect("the task ends").expect("the fallback ran");
+        assert_eq!(done.report.map(|r| r.ending), Some(Ending::Passed));
+        assert_eq!(held.runs.lock().expect("lock").len(), 2, "the share, then the fallback: no build");
+    }
+
+    /// #478: with the archive there, the earlier build's booking is settled, the shares do not wait for it, a failure
+    /// to settle fails no share, and the next share tries again until it works; then nothing asks again.
+    #[tokio::test]
+    async fn an_earlier_build_is_settled_without_the_shares_waiting_and_again_after_a_failure() {
+        let held = Held::new(false);
+        *held.settle_fails.lock().expect("lock") = 1;
+        let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(true));
+        let clock = mek_core::clock::Fake::default();
+        let mut builds = Builds::default();
+        let asked = |n: u32| *held.settles.lock().expect("lock") == n;
+        let mut run = |job: &str| {
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), job.to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)))
+        };
+        let done = run("a").await.expect("the task ends").expect("a failure to settle fails no share");
+        assert_eq!(done.report.map(|r| r.ending), Some(Ending::Passed));
+        while !asked(1) {
+            tokio::task::yield_now().await;
+        }
+        // The first ask failed: the next share asks again, and it works.
+        run("b").await.expect("the task ends").expect("the share ran");
+        while !asked(2) {
+            tokio::task::yield_now().await;
+        }
+        // Settled: no share after that asks.
+        run("c").await.expect("the task ends").expect("the share ran");
+        tokio::task::yield_now().await;
+        assert!(asked(2));
+        assert_eq!(held.runs.lock().expect("lock").iter().filter(|build| **build).count(), 0, "no build ran");
+    }
+
+    /// #478: a build that runs has nothing earlier to settle.
+    #[tokio::test]
+    async fn a_build_that_ran_settles_nothing_earlier() {
+        let held = Held::new(false);
+        let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(false));
+        let clock = mek_core::clock::Fake::default();
+        let mut builds = Builds::default();
+        let share =
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), "a".to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)));
+        held.gate.notify_one();
+        share.await.expect("the task ends").expect("the share ran");
+        assert_eq!(*held.settles.lock().expect("lock"), 0);
+    }
+
+    /// A store that can't say, or says no, is no archive: the build runs.
+    #[tokio::test]
+    async fn a_store_that_cannot_say_means_a_build() {
+        for answer in [Ok(false), Err("the store answered 503".to_owned())] {
+            let held = Held::new(false);
+            let machines: Arc<dyn Machines> = held.clone();
+            let presence: Arc<dyn Presence> = says(answer.clone());
+            let clock = mek_core::clock::Fake::default();
+            let mut builds = Builds::default();
+            let share =
+                dispatch(&mut builds, &machines, &presence, "t".to_owned(), "j".to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)));
+            tokio::task::yield_now().await;
+            held.gate.notify_one();
+            share.await.expect("the task ends").expect("the share ran");
+            assert_eq!(*held.runs.lock().expect("lock"), [true, false], "{answer:?}");
+        }
+    }
+
+    /// Answers every request with `Ok(response)` or a failure that quotes the URL, and notes the method.
+    struct Store(Option<(http::StatusCode, &'static str)>, std::sync::Mutex<Vec<http::Method>>);
+
+    impl crate::api::Http for Store {
+        fn send<'a>(
+            &'a self,
+            method: http::Method,
+            url: &'a str,
+            _headers: &'a [(http::HeaderName, http::HeaderValue)],
+            _body: Option<bytes::Bytes>,
+        ) -> BoxFuture<'a, Result<mek_client::Response, mek_client::Error>> {
+            self.1.lock().expect("lock").push(method);
+            let answer = match self.0 {
+                Some((status, length)) => {
+                    let mut headers = http::HeaderMap::new();
+                    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static(length));
+                    Ok(mek_client::Response { status, version: http::Version::HTTP_11, headers, body: bytes::Bytes::new() })
+                }
+                None => Err(mek_client::Error::Url(url.to_owned(), "refused".to_owned())),
+            };
+            std::future::ready(answer).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_question_is_a_head_and_a_failure_of_it_quotes_no_url() {
+        let ok = Arc::new(Store(Some((http::StatusCode::OK, "10")), std::sync::Mutex::default()));
+        assert_eq!(HttpPresence(ok.clone()).present("https://s/o?X-Amz-Signature=secret".to_owned()).await, Ok(true));
+        assert_eq!(*ok.1.lock().expect("lock"), [http::Method::HEAD]);
+        let down = Arc::new(Store(None, std::sync::Mutex::default()));
+        let error = HttpPresence(down).present("https://s/o?X-Amz-Signature=secret".to_owned()).await.expect_err("no answer");
+        assert!(!error.contains("secret") && !error.contains("https"), "{error}");
+    }
+
+    #[test]
+    fn only_a_whole_object_counts_as_there() {
+        use http::StatusCode as S;
+        assert_eq!(whole(S::OK, Some("1048576")), Ok(true));
+        assert_eq!(whole(S::NOT_FOUND, None), Ok(false));
+        assert_eq!(whole(S::OK, Some("0")), Ok(false), "empty");
+        assert_eq!(whole(S::OK, None), Ok(false), "no length");
+        assert_eq!(whole(S::OK, Some("x")), Ok(false));
+        assert_eq!(whole(S::OK, Some(&(MAX_HANDOFF + 1).to_string())), Ok(false), "more than mek puts");
+        assert!(whole(S::FORBIDDEN, Some("5")).is_err(), "a refusal is no answer");
+        assert!(whole(S::INTERNAL_SERVER_ERROR, None).is_err());
+        assert!(!format!("{:?}", whole(S::FORBIDDEN, None)).contains("http"), "no URL in an error");
+    }
+
     #[test]
     fn shares_with_the_same_build_share_a_key_and_nothing_else_does() {
-        let a = key(r#"{"n":2}"#, "abc", "");
-        assert_eq!(a, key(r#"{"n":2}"#, "abc", ""));
+        let a = key(r#"{"n":2}"#, "abc", "", 1);
+        assert_eq!(a, key(r#"{"n":2}"#, "abc", "", 1));
         assert_eq!(a.len(), 32);
-        assert_ne!(a, key(r#"{"n":3}"#, "abc", ""));
-        assert_ne!(a, key(r#"{"n":2}"#, "abe", ""), "another commit's archive is another object");
-        assert_ne!(a, key(r#"{"n":2}"#, "abc", "sub"));
-        assert_ne!(key("ab", "c", ""), key("a", "bc", ""), "parts are told apart, not only joined");
+        assert_ne!(a, key(r#"{"n":3}"#, "abc", "", 1));
+        assert_ne!(a, key(r#"{"n":2}"#, "abe", "", 1), "another commit's archive is another object");
+        assert_ne!(a, key(r#"{"n":2}"#, "abc", "sub", 1));
+        assert_ne!(key("ab", "c", "", 1), key("a", "bc", "", 1), "parts are told apart, not only joined");
+    }
+
+    #[test]
+    fn a_later_round_has_an_archive_of_its_own_and_the_first_keeps_its_key() {
+        let of = |round| key("g", "abc", "", round);
+        assert_eq!(of(1), of(0), "the first round's key is as before rounds, so a deploy finds the version before's archives");
+        assert_ne!(of(1), of(2), "a re-run never finds the round before's archive");
+        assert_ne!(of(2), of(3));
+        assert_eq!(of(2), of(2));
+    }
+
+    /// What the store holds: the objects whose signed `HEAD` names them.
+    struct Objects(std::sync::Mutex<Vec<String>>);
+
+    impl Presence for Objects {
+        fn present(&self, url: String) -> BoxFuture<'static, Result<bool, String>> {
+            std::future::ready(Ok(self.0.lock().expect("lock").contains(&url))).boxed()
+        }
+    }
+
+    fn plan_in(round: i32, mint: Mint) -> Plan {
+        let key = key("g", "abc", "", round);
+        Plan { key: key.clone(), head: format!("https://x/{key}"), ..plan(mint) }
+    }
+
+    /// A re-run builds its own archive though the round before's is in the store; a restart inside the re-run, with
+    /// its own archive put, builds nothing; and a late share of the round before reads and answers for it only.
+    #[tokio::test]
+    async fn a_rerun_builds_its_own_archive_and_a_restart_inside_it_does_not() {
+        let clock = mek_core::clock::Fake::default();
+        let first = plan_in(1, mint_at(&clock));
+        let store = Arc::new(Objects(std::sync::Mutex::new(vec![first.head.clone()])));
+        let presence: Arc<dyn Presence> = store.clone();
+        let held = Held::new(false);
+        let machines: Arc<dyn Machines> = held.clone();
+        let mut builds = Builds::default();
+        // Round 2: the round before's archive is there, and is not taken: the build runs.
+        let share =
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), "a".to_owned(), Size::PERFORMANCE_8X, plan_in(2, mint_at(&clock)));
+        held.gate.notify_one();
+        share.await.expect("the task ends").expect("the share ran");
+        assert_eq!(*held.runs.lock().expect("lock"), [true, false], "a build, then the share");
+        // A late share of round 1 (the same Builds, as a run's shares are) has its own build: it never answers for round 2.
+        let late = dispatch(
+            &mut builds,
+            &machines,
+            &presence,
+            "t".to_owned(),
+            "late".to_owned(),
+            Size::PERFORMANCE_8X,
+            plan_in(1, mint_at(&clock)),
+        );
+        late.await.expect("the task ends").expect("the share ran");
+        assert_eq!(*held.runs.lock().expect("lock"), [true, false, false], "round 1's archive is there: its share runs, no build");
+        // The restart inside round 2, with its archive put: no build.
+        store.0.lock().expect("lock").push(plan_in(2, mint_at(&clock)).head);
+        let mut again = Builds::default();
+        dispatch(&mut again, &machines, &presence, "t".to_owned(), "b".to_owned(), Size::PERFORMANCE_8X, plan_in(2, mint_at(&clock)))
+            .await
+            .expect("the task ends")
+            .expect("the share ran");
+        assert_eq!(*held.runs.lock().expect("lock"), [true, false, false, false], "only the share");
     }
 
     #[test]
     fn a_build_is_the_codes_answer_unless_it_got_none() {
-        assert!(answered(&Ok(done(Some(Ending::Passed), 1))));
-        assert!(answered(&Ok(done(Some(Ending::Failed), 1))), "a build that doesn't compile fails every share, once");
-        assert!(answered(&Ok(done(Some(Ending::TimedOut), 1))));
-        assert!(!answered(&Ok(done(Some(Ending::Broken), 1))), "the machine's fault: the next share builds again");
-        assert!(!answered(&Ok(done(None, 1))));
+        assert!(answered(&Ok(Some(done(Some(Ending::Passed), 1)))));
+        assert!(answered(&Ok(None)), "an archive in the store is an answer");
+        assert!(answered(&Ok(Some(done(Some(Ending::Failed), 1)))), "a build that doesn't compile fails every share, once");
+        assert!(answered(&Ok(Some(done(Some(Ending::TimedOut), 1)))));
+        assert!(!answered(&Ok(Some(done(Some(Ending::Broken), 1)))), "the machine's fault: the next share builds again");
+        assert!(!answered(&Ok(Some(done(None, 1)))));
         assert!(!answered(&Err("no machine".to_owned())));
     }
 
@@ -271,7 +756,7 @@ mod tests {
     #[test]
     fn the_share_that_started_the_build_carries_its_time_and_cost() {
         let mut share = done(Some(Ending::Passed), 30);
-        fold(&mut share, &done(Some(Ending::Passed), 70));
+        fold(&mut share, Some(&done(Some(Ending::Passed), 70)));
         assert_eq!(share.cost, Cents(100));
         let summary = share.report.expect("a report").summary;
         assert!(summary.contains("built once for every share (70 ¢ of the 100 ¢ here)"), "{summary}");
