@@ -94,13 +94,23 @@ pub(super) struct Sources {
     /// Directories that are no source of the package above them: the other path packages' and cargo's target
     /// directories. If a crate does read one, its dep-info says so.
     skipped: BTreeSet<PathBuf>,
+    /// What `skipped` is made from, which can exist only after cargo ran.
+    skip: Vec<PathBuf>,
     read: HashMap<PathBuf, Rc<Source>>,
 }
 
 impl Sources {
     pub(super) fn new(packages: impl Iterator<Item = PathBuf>, targets: impl Iterator<Item = PathBuf>) -> Sources {
         // One that doesn't exist yet can't be walked into either.
-        Sources { skipped: packages.chain(targets).filter_map(|d| d.canonicalize().ok()).collect(), read: HashMap::new() }
+        let skip: Vec<PathBuf> = packages.chain(targets).collect();
+        Sources { skipped: skip.iter().filter_map(|d| d.canonicalize().ok()).collect(), skip, read: HashMap::new() }
+    }
+
+    /// Drops what was read, so the next [`Sources::get`] reads the files again, and looks for the directories to skip
+    /// again: a target directory is there once cargo has run.
+    pub(super) fn forget(&mut self) {
+        self.read.clear();
+        self.skipped = self.skip.iter().filter_map(|d| d.canonicalize().ok()).collect();
     }
 
     pub(super) fn get(&mut self, dir: &Path) -> anyhow::Result<Rc<Source>> {
@@ -217,12 +227,25 @@ pub(super) struct Base {
     pub sensitive: bool,
     /// Why no crate can have a stamp.
     pub unprovable: Option<&'static str>,
+    /// What it was made from, to make it again.
+    toolchain: String,
+    packages: BTreeSet<PathBuf>,
 }
 
 impl Base {
+    /// The same base from the files as they are now.
+    pub(super) fn again(&self, set: &Set) -> anyhow::Result<Base> {
+        Base::new(&self.workspace, set, &self.toolchain, &self.packages)
+    }
+
     /// `packages` is the directories of the packages the set's graph lints.
     pub(super) fn new(workspace: &Path, set: &Set, toolchain: &str, packages: &BTreeSet<PathBuf>) -> anyhow::Result<Base> {
-        let mut base = Base { workspace: workspace.canonicalize().context("reading the workspace's directory")?, ..Base::default() };
+        let mut base = Base {
+            workspace: workspace.canonicalize().context("reading the workspace's directory")?,
+            toolchain: toolchain.to_owned(),
+            packages: packages.clone(),
+            ..Base::default()
+        };
         let mut ctx = digest();
         feed(&mut ctx, toolchain);
         let env = configuring(set);
