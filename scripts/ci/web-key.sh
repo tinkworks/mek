@@ -78,10 +78,20 @@ stages=$(awk '/^FROM .* AS first$/ { on = 1 } /^FROM scratch AS app$/ { on = 0 }
 # Every COPY from the build context in those stages must be a source the key covers.
 while read -r _ args; do
   case " $args " in *" --from="*) continue ;; esac
-  set -- $args
-  while (($# > 1)); do
-    src=$1
-    shift
+  # Words split on blanks; a backslash before a blank (`a\ b`) keeps it in the word.
+  read -r -a words <<<"$args"
+  srcs=()
+  word=""
+  for w in "${words[@]}"; do
+    if [[ "$w" == *\\ ]]; then
+      word+="${w%\\} "
+      continue
+    fi
+    srcs+=("$word$w")
+    word=""
+  done
+  for ((i = 0; i < ${#srcs[@]} - 1; i++)); do
+    src=${srcs[i]}
     case "$src" in
       --*) continue ;;
       . | ./) continue ;;

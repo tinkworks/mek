@@ -122,6 +122,9 @@ refuses() { # refuses WHY: no key on stdout, exit 1
 }
 edit ci/Dockerfile 'RUN web' $'COPY docs/a.md /x\nRUN web'; refuses "a COPY of a file the list leaves out"
 edit ci/Dockerfile 'RUN web' $'COPY --chown=1 crates/server /x\nRUN web'; refuses "a COPY of a directory the list leaves out"
+edit ci/Dockerfile 'RUN web' $'COPY sp\\ docs/a.md /x\nRUN web'; echo s >"sp docs"; commit "a COPY of a path with a space, which no pattern covers"
+[[ "$(key)" != "$base" ]] || fail "a COPY of a path with a space: no key"
+git reset -q --hard HEAD~1
 edit ci/Dockerfile 'RUN web' $'COPY ux.txt /x\nRUN web'; echo u >ux.txt; commit "a COPY of a file it covers"
 withcopy=$(key)
 echo v >ux.txt; commit "that file changed"; [[ "$(key)" != "$withcopy" ]] || fail "the file a COPY names didn't move the key"
