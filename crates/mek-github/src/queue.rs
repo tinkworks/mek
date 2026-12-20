@@ -1,5 +1,6 @@
 //! The pull requests waiting to be looked at, in memory: a restart loses them (docs/hosting.md).
 
+use crate::rerun::RerunJob;
 use crate::settings::Repository;
 use mek_core::clock::lock;
 use mek_runs::{Commit, RunConclusion, RunStatus};
@@ -41,6 +42,8 @@ pub(crate) enum Kind {
     /// Something was pushed: bring the repository's git mirror up to date (#51). One waiting is enough,
     /// since the fetch takes every ref as it is then.
     Mirror,
+    /// Someone pressed "Re-run" on a check of mek's.
+    Rerun(RerunJob),
 }
 
 /// A `merge_group` delivery's group: the commit to judge, and what the queue says it was made on. Both are
@@ -69,6 +72,7 @@ impl PartialEq for Kind {
             (Kind::Run(a), Kind::Run(b)) => a == b,
             (Kind::Group(a), Kind::Group(b)) => (&a.head, &a.base, &a.base_ref) == (&b.head, &b.base, &b.base_ref),
             (Kind::Mirror, Kind::Mirror) => true,
+            (Kind::Rerun(a), Kind::Rerun(b)) => a == b,
             _ => false,
         }
     }
@@ -193,6 +197,7 @@ mod tests {
                 Kind::Run(run) => (1, run.run),
                 Kind::Group(group) => (2, u64::from_str_radix(group.head.as_str(), 16).expect("made from a number")),
                 Kind::Mirror => (3, 0),
+                Kind::Rerun(_) => (5, 0),
             }
         }
 

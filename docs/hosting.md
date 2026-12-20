@@ -268,6 +268,9 @@ can hold a fork's pull request and mek doesn't yet ask whose pull requests it ho
 group has no answer, so `mek` is red and the group fails. Only the jobs that need no machine, and reused
 answers, can pass.
 
+"Re-run" on one of mek's checks needs no permission and no event of its own: GitHub sends `check_run` and
+`check_suite` to every App that may write to Checks ([design.md](design.md#when-someone-presses-re-run)).
+
 ### Switching it on
 
 mek has to be deployed first (steps 3 and 4 above). No secret is shown, saved in a file or typed.

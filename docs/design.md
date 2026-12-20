@@ -198,6 +198,64 @@ A machine still runs code nobody here wrote, in the dependencies. So:
 - Machines live in a Fly app with a private network of its own, so they can't reach mek's internal
   port, and they never get the database's URL.
 
+## When someone presses "Re-run"
+
+GitHub tells the App that made a check when someone asks for it again: `check_run` with the action `rerequested`
+for one check, `check_suite` with `rerequested` for all of the App's checks on a commit. It is for what a new
+commit shouldn't be needed for: a machine broke, GitHub failed, or mek was old. The rules are in
+`crates/mek-github/src/rerun.rs`.
+
+**Which run.** Only a check of mek's own App, named `mek`, `mek / Cargo.lock` or `mek / <report>`. mek finds the pull
+request from its own runs on the check's commit, or else from GitHub's list of that commit's pull requests; the event's
+own list isn't used (GitHub leaves it empty for a fork). The commit must be the newest of an open pull request, as
+GitHub says now. If it isn't, mek does nothing and logs that: an old commit is never judged again, and its answer is
+never put on a newer one. A merge group's commit is no pull request's newest: the queue asks again by itself. The
+default branch has no checks of mek's to run again.
+
+**What runs again.** The run gets another `round` in `mek_runs`: the same files, with new jobs.
+
+| Pressed on | Runs again | Keeps its answer |
+| --- | --- | --- |
+| `mek / <report>` | that job, and the verdict | every other job, a red one too |
+| `mek`, or all checks | every job that didn't pass, and the verdict | every job that passed |
+
+- A passed answer is reused as on any run: by its inputs, if it wasn't taken back. If the inputs changed since (mek has
+  newer tools), the job runs. A passed job whose inputs can't be named (a `bazel()` that reads downloads) keeps its
+  answer from the round before, as the files are the same; if it is the check that was pressed, it runs.
+- A failure is never reused, so a job asked for again that failed does its work again. A red job that wasn't asked for
+  keeps its red answer, and `mek` says so under its name, so one re-run job can't make `mek` green alone.
+- The program runs again from its first line, with the pull request's labels as they are now. A call it didn't make
+  before is a new job and runs.
+- If main has moved and GitHub has made a new merge, the files are others. Then it is an ordinary run on those, and
+  nothing is kept but what any run reuses.
+- A repository without a pipeline gets its check on `Cargo.lock` judged and posted again.
+
+**Trust.** The signature is checked before the body is parsed, as for every event. GitHub shows the button only to
+people who can write to the repository, but mek has only the event's word for that, so a re-run gives nothing that
+a push by the same author wouldn't: it goes the way of any look at the pull request. Whether it is a fork's, the
+`trust` setting, the month's limit and the number of machines at once are all asked again now, and nothing of them is
+copied from the round before. A fork still gets no machine.
+
+**Repeats.** What was asked is in memory, beside the queue; nothing is polled and there is no timer.
+
+- *The same delivery twice, or two clicks on one check:* once a round has started, `mek` shows "Running again" and each
+  job that runs covers its old check. An event for a check that isn't the newest of its name does nothing.
+  An event for all checks names no check, so mek remembers the last 64 of them by their signature and ignores a copy.
+- *While the run is still going:* a check that the run is about to answer again needs nothing. One that it won't (its
+  job has ended in this run, or only another job was asked for) waits in memory for the run's end, then gets a round of
+  its own. Clicks that wait together are one round.
+- *With a new push:* the push wins. The commit isn't the newest any more, so what was asked is dropped, and the push's
+  own run judges the new one.
+- *mek restarts:* a round that had started is resumed like any run. Which one job was asked for is lost with the
+  memory, so every job that didn't pass runs. What was asked and hadn't started is lost: press again.
+
+**What the App needs.** Nothing new. [GitHub's documentation](https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run)
+says (read 2026-12-20) that an App with write access to Checks, which mek's has, is subscribed to both events
+automatically, and that `rerequested` goes only to the App whose check it is. Neither is in the App's list of events
+(`pull_request`, `push`, `workflow_run`), and no delivery of one has been seen yet: after the first click, look for it
+under the App's Advanced settings. If none is there, turn on `Check run` and `Check suite` in the App's events.
+The same subscription sends each check's `created` and `completed`, which mek ignores.
+
 ## When mek restarts
 
 Every deploy restarts mek in the middle of something. psychoscript can save a waiting program, but
@@ -358,7 +416,7 @@ await Promise.all([
   never made the call). `in_progress`: the same commit is being judged again on newer files (the target moved) and the
   job has not ended on them: the older answer is covered by that, never read as this one's.
 - **Trust.** Only mek's App posts it and its `external_id` is `<judge> pipeline <merge commit> <name> <outcome>`, so it
-  names the exact files and the answer. A new push is a new commit with its own checks.
+  names the exact files and the answer; ` round <n>` follows when the files were [run again](#when-someone-presses-re-run). A new push is a new commit with its own checks.
 - **A restart** in the middle of a run keeps it: the run is resumed from the store, the job's answer is the stored
   one, and a check already on GitHub with that id isn't written again.
 - **Writes.** One per reported job, as it ends (one more only when an older answer must be covered). At simee's volume
