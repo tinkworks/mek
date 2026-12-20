@@ -246,15 +246,22 @@ mod tests {
             local_from: None,
             taken_back: false,
         };
+        // A job kept from an earlier round shows the earlier round's time: left out.
+        let kept = |mut j: mek_runs::Job| {
+            let answer = j.answer.take().expect("an answer");
+            j.answer = Some(Answer::new(answer.outcome, answer.value, &format!("{}\n\nSaid.", mek_github::KEPT_NOTE)).expect("an answer"));
+            j
+        };
         let times = Times { started_ms: Some(0), ended_ms: Some(1_000) };
         let jobs = vec![
             (job(1, "lint", Outcome::Passed, None), times),
             (job(2, "test", Outcome::Failed, None), times),
             (job(3, "docs", Outcome::Passed, Some(1)), times),
+            (kept(job(4, "kept", Outcome::Failed, None)), times),
         ];
         let page = render(None, &[Listed { run, times, jobs }]);
         let line = "Time: 11.50 s in all: start 1.00 s, boot and report 1.90 s, spec 0.10 s, source 1.50 s, ready 0.20 s, fetch phase 0.30 s, command 6.00 s, settle 0.50 s.";
-        assert_eq!(page.matches(line).count(), 2, "the passed and the failed job, not the reused: {page}");
+        assert_eq!(page.matches(line).count(), 2, "the passed and the failed job, not the reused or the kept: {page}");
         assert!(!page.contains("an-internal-machine-id") && !page.contains("cents"), "nothing from the answer but its time");
     }
 }

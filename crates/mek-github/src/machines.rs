@@ -69,6 +69,12 @@ pub(crate) fn dispatch_key(spec: &Spec) -> String {
     {
         parts.push(serde_json::json!({"packages": packages}));
     }
+    // A later round does the work again: never the machine of an earlier one. Left out for the first, whose key stays.
+    if spec.round > 1
+        && let serde_json::Value::Array(parts) = &mut key
+    {
+        parts.push(serde_json::json!({"round": spec.round}));
+    }
     key.to_string()
 }
 
@@ -104,6 +110,7 @@ mod tests {
             packages: None,
             network: mek_machines::job::Network::None,
             handoff: None,
+            round: 0,
         }
     }
 
@@ -113,6 +120,13 @@ mod tests {
         assert_ne!(dispatch_key(&with(&["nasm"])), dispatch_key(&with(&[])));
         assert_ne!(dispatch_key(&with(&[])), dispatch_key(&spec("t1", &["x"])), "none is not the same as never set");
         assert_ne!(dispatch_key(&with(&["nasm"])), dispatch_key(&with(&["mold", "nasm"])));
+    }
+
+    #[test]
+    fn a_later_rounds_job_is_another_dispatch() {
+        let of = |round| dispatch_key(&Spec { round, ..spec("t1", &["x"]) });
+        assert_eq!(of(1), of(0), "the first round's key is as before");
+        assert!(of(2) != of(1) && of(3) != of(2) && of(2) == of(2));
     }
 
     #[test]
