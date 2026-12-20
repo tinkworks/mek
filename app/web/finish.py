@@ -103,7 +103,7 @@ def compress_one(path):
 def compress(out):
     files = [p for p in out.rglob("*") if p.is_file() and p.suffix in COMPRESSED]
     # Brotli 11 of the two `main` wasms is most of this script's time: biggest first, one thread per
-    # core (the compressors release the GIL), so the largest files overlap instead of queueing.
+    # core (the compressors release the GIL), so the largest files overlap instead of waiting in a queue.
     files.sort(key=lambda p: (-p.stat().st_size, p.name))
     total = {"raw": 0, "br": 0, "gzip": 0}
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
