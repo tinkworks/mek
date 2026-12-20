@@ -1832,6 +1832,7 @@ mod tests {
                 log: b"test a::b ... ok\n".to_vec(),
                 dropped: 0,
                 cost: mek_machines::Cents(3),
+                over: None,
                 timing: mek_machines::dispatch::Timing::default(),
             };
             Box::pin(async move { Ok(done) })

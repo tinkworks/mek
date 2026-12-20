@@ -2,7 +2,8 @@
 //!
 //! The month starts with mek's own server booked. Before a machine starts, the most it can cost is
 //! booked; [`Ledger::book`] refuses when the month's sum is at the limit or the booking would pass
-//! it. When the machine is gone, [`Ledger::settle`] turns the booking into what it did cost.
+//! it, unless the budget only [warns](Budget::warns). When the machine is gone, [`Ledger::settle`]
+//! turns the booking into what it did cost.
 //!
 //! A machine still running when the month turns is booked in the new month too, for the part of its
 //! booking its time has not reached: a booking of `most` for `time`, made at `from`, keeps
@@ -33,17 +34,34 @@ pub struct Budget {
     pub limit: Cents,
     /// mek's own server for 30 days, as Fly prices it; [`Budget::server_in`] gives a month's.
     pub server: Cents,
+    /// Past the limit mek warns and books on, with no upper bound, instead of refusing.
+    pub warns: bool,
 }
 
 impl Default for Budget {
     /// $25 a month, with mek's `shared-cpu-1x` server at $6.70 for 30 days (docs/design.md, "What
     /// Fly bills").
     fn default() -> Self {
-        Budget { limit: Cents(2_500), server: Cents(670) }
+        Budget { limit: Cents(2_500), server: Cents(670), warns: false }
     }
 }
 
 impl Budget {
+    /// One entry of `MEK_MACHINE_BUDGETS`: `owner=cents`, a cap, or `owner=cents:warn`, where the limit
+    /// only warns. The owner, and the budget with no server. `None` when it reads as neither: a mistyped
+    /// word is never taken for a cap that doesn't hold, nor for one that does.
+    pub fn parse(entry: &str) -> Option<(&str, Budget)> {
+        let (owner, rest) = entry.split_once('=')?;
+        let (cents, warns) = match rest.split_once(':') {
+            None => (rest, false),
+            Some((cents, word)) if word.trim() == "warn" => (cents, true),
+            Some(_) => return None,
+        };
+        let owner = owner.trim();
+        let limit = Cents(cents.trim().parse().ok()?);
+        (!owner.is_empty()).then_some((owner, Budget { limit, server: Cents::ZERO, warns }))
+    }
+
     /// The server for `month`: its 30-day price times the month's days over 30, rounded up, so a
     /// 31-day month books $6.93 and February $6.26 or $6.48. `u64::MAX` cents when it doesn't fit,
     /// which is past any limit.
@@ -192,13 +210,13 @@ impl Ledger {
     }
 
     /// Books `most` for a machine that may run for `time`, or refuses when the month's sum is at the
-    /// limit or `most` would pass it.
+    /// limit or `most` would pass it, unless the budget only [warns](Budget::warns).
     pub fn book(&self, most: Cents, time: Duration) -> Result<Booking, Refusal> {
         let mut inner = self.current();
         let committed = read(&inner, self.budget.limit).committed();
         let limit = self.budget.limit;
         let after = committed.checked_add(most).ok_or(Refusal::Overflow)?;
-        if committed >= limit || after > limit {
+        if !self.budget.warns && (committed >= limit || after > limit) {
             return Err(Refusal::AtLimit { committed, asked: most, limit });
         }
         let id = inner.next;
@@ -296,7 +314,33 @@ mod tests {
             [Cents(670), Cents(693), Cents(626), Cents(648)]
         );
         assert_eq!(ledger(&Fake::at_unix(MID_NOVEMBER)).spending().server, Cents(670));
-        assert_eq!(Budget { limit: Cents(1), server: Cents(u64::MAX) }.server_in(Month { year: 2026, month: 12 }), Cents(u64::MAX));
+        assert_eq!(
+            Budget { limit: Cents(1), server: Cents(u64::MAX), warns: false }.server_in(Month { year: 2026, month: 12 }),
+            Cents(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn a_budget_that_warns_books_past_its_limit_but_never_an_overflow() {
+        let budget = Budget { warns: true, ..Budget::default() };
+        let l = Ledger::new(Arc::new(Fake::at_unix(NEW_YEARS_EVE)), budget);
+        let _ = l.book(Cents(1_807), HOUR).expect("at the limit");
+        let _ = l.book(Cents(500), HOUR).expect("past it");
+        assert_eq!(l.spending().committed(), Cents(3_000), "the sum still counts it");
+        assert_eq!(l.book(Cents(u64::MAX), HOUR), Err(Refusal::Overflow));
+    }
+
+    #[test]
+    fn a_budget_entry_is_a_cap_unless_it_says_warn() {
+        let cap = Budget { limit: Cents(500), server: Cents::ZERO, warns: false };
+        assert_eq!(Budget::parse("tinkworks=500"), Some(("tinkworks", cap)));
+        assert_eq!(Budget::parse(" box:tinkworks = 500 "), Some(("box:tinkworks", cap)));
+        assert_eq!(Budget::parse("tinkworks=500:warn"), Some(("tinkworks", Budget { warns: true, ..cap })));
+        for bad in
+            ["", "tinkworks", "=500", "tinkworks=", "tinkworks=5.00", "tinkworks=500:", "tinkworks=500:wran", "tinkworks=500:warn:warn"]
+        {
+            assert_eq!(Budget::parse(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -427,7 +471,7 @@ mod tests {
             let limits = gens::tuple((gens::u64_range(0..=5_000), gens::u64_range(0..=3_000)));
             property(gens::tuple((limits, gens::vec(act, 0..=60))), |_cx, ((limit, server), acts): ((u64, u64), Vec<Act>)| {
                 let clock = Fake::at_unix(NEW_YEARS_EVE);
-                let budget = Budget { limit: Cents(limit), server: Cents(server) };
+                let budget = Budget { limit: Cents(limit), server: Cents(server), warns: false };
                 let l = Ledger::new(Arc::new(clock.clone()), budget);
                 let server_in = |m: Month| (u128::from(server) * u128::from(m.days())).div_ceil(30);
                 let mut open: Vec<Held> = Vec::new();

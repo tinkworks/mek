@@ -54,6 +54,7 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(23, "trust_ladder", "000023_trust_ladder"),
     migration!(24, "vouches", "000024_vouches"),
     migration!(25, "run_job_started", "000025_run_job_started"),
+    migration!(26, "budget_warns", "000026_budget_warns"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
