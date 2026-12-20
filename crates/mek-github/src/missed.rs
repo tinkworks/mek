@@ -10,7 +10,7 @@ pub(crate) const LOOKBACK_MS: i64 = 60 * 60 * 1000;
 pub(crate) const MAX_REDELIVERED: usize = 50;
 
 /// The events mek acts on (`webhook.rs`); the App's other deliveries aren't asked for again.
-const EVENTS: &[&str] = &["merge_group", "pull_request", "push", "workflow_run"];
+const EVENTS: &[&str] = &["check_run", "check_suite", "merge_group", "pull_request", "push", "workflow_run"];
 
 /// One delivery as `GET /app/hook/deliveries` lists it: each attempt, a redelivery too, is its own entry,
 /// with the `guid` of the event it carries.
@@ -23,6 +23,17 @@ pub(crate) struct Delivery {
     #[serde(default)]
     pub status_code: u16,
     pub event: String,
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+impl Delivery {
+    /// Whether mek acts on it. Of the events about checks only a re-run counts: each check's `created` and
+    /// `completed` would take the room of what matters.
+    fn counts(&self) -> bool {
+        let checks = matches!(self.event.as_str(), "check_run" | "check_suite");
+        EVENTS.contains(&self.event.as_str()) && (!checks || self.action.as_deref() == Some(crate::rerun::REREQUESTED))
+    }
 }
 
 /// The ids to send again: the newest attempt of each event mek acts on, delivered since `now_ms - LOOKBACK_MS`,
@@ -33,7 +44,7 @@ pub(crate) fn to_redeliver(deliveries: &[Delivery], now_ms: i64) -> Vec<u64> {
     let mut missed: Vec<(i64, &Delivery)> = Vec::new();
     for delivery in deliveries {
         let Some(at) = crate::time::rfc3339_ms(&delivery.delivered_at) else { continue };
-        if at < since || !EVENTS.contains(&delivery.event.as_str()) || answered(&delivery.guid) {
+        if at < since || !delivery.counts() || answered(&delivery.guid) {
             continue;
         }
         match missed.iter_mut().find(|(_, d)| d.guid == delivery.guid) {
@@ -51,7 +62,7 @@ mod tests {
     use super::*;
 
     fn delivery(id: u64, guid: &str, at: &str, status_code: u16, event: &str) -> Delivery {
-        Delivery { id, guid: guid.to_owned(), delivered_at: at.to_owned(), status_code, event: event.to_owned() }
+        Delivery { id, guid: guid.to_owned(), delivered_at: at.to_owned(), status_code, event: event.to_owned(), action: None }
     }
 
     fn now() -> i64 {
@@ -73,6 +84,21 @@ mod tests {
             delivery(8, "g", "not a time", 503, "push"),
         ];
         assert_eq!(to_redeliver(&deliveries, now()), [7, 1]);
+    }
+
+    #[test]
+    fn of_the_events_about_checks_only_a_rerun_is_sent_again() {
+        let check = |id: u64, event: &str, action: &str| Delivery {
+            action: Some(action.to_owned()),
+            ..delivery(id, &format!("g{id}"), "2026-12-19T17:40:00Z", 503, event)
+        };
+        let deliveries = [
+            check(1, "check_run", "created"),
+            check(2, "check_run", "rerequested"),
+            check(3, "check_suite", "completed"),
+            check(4, "check_suite", "rerequested"),
+        ];
+        assert_eq!(to_redeliver(&deliveries, now()), [2, 4]);
     }
 
     /// An event whose every attempt failed is asked for once, by its newest attempt.

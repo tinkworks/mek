@@ -1360,8 +1360,10 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            packages: None,
             network: crate::job::Network::None,
             handoff: None,
+            round: 0,
         };
 
         // Its config names an older job: one update, to a config with no job in it.
@@ -1422,8 +1424,10 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            packages: None,
             network: crate::job::Network::None,
             handoff: None,
+            round: 0,
         };
 
         // Its config names an older job: one update, to a config with no job in it.

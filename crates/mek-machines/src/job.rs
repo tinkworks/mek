@@ -62,6 +62,10 @@ pub struct Spec {
     /// fetches the commit with git instead of the tarball, and says so as its own failure when that fails.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git: bool,
+    /// The packages of mek's list the job sees, by name (#164, `mek_core::packages`): the machine has them all, and one
+    /// that isn't named says which setting names it. `None`: the repository never set the setting, and sees them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<Vec<String>>,
     /// The command and its arguments, run with no shell and no network. In `prepare`, `argv` and `env`'s
     /// values, a leading `~/` is the job's home ([`crate::fetch::HOME`]). mek's functions build it; no
     /// pipeline writes it.
@@ -82,6 +86,10 @@ pub struct Spec {
     /// A file the jobs of one run pass to each other, such as a partitioned `test()`'s archive of test binaries (#407).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Handoff>,
+    /// Which run of the same files a pipeline's job is of, from 1: more when someone asked for it again. It tells mek's
+    /// dispatches apart (`mek-github`'s `dispatch_key`), and the machine isn't told.
+    #[serde(skip)]
+    pub round: i32,
 }
 
 /// A file handed from one job to others of the same run, through the store ([`crate::fetch::handoff`]): the job that
@@ -321,8 +329,10 @@ mod tests {
             time_limit_secs: 1800,
             overlay: Vec::new(),
             git: false,
+            packages: None,
             network: crate::job::Network::None,
             handoff: None,
+            round: 0,
         };
         let json = serde_json::to_string(&spec).expect("json");
         assert!(json.contains(r#""kind":"tarball""#));

@@ -133,9 +133,17 @@ now almost all before the command: the push reaching mek, the machine's start an
 ([hosting.md](hosting.md)):
 
 - Ubuntu 24.04, pinned by digest, as GitHub's runners: a tenant's C dependencies build here as there.
-- The system packages in [packages.txt](../ci/machine/packages.txt). A pipeline can't install anything;
-  a repository that needs a package asks for it there, and adding one is a mek release (owner's choice,
-  [#164](https://github.com/tinkworks/mek/issues/164)).
+- The system packages in [packages.txt](../ci/machine/packages.txt), which every job sees. A pipeline can't install
+  anything.
+- mek's list, [listed-packages.txt](../ci/machine/listed-packages.txt): the packages a repository names in its
+  [`packages` setting](settings.md#packages), each pinned to a version (`name=version`; a version apt doesn't have fails
+  the build), in a layer of their own near the end. Each one's programs are in `/opt/mek/packages/<name>`, and
+  `/usr/bin/<program>` is a link: `mek job` points it at the program for a named package, or for every package while the setting isn't set, and else at a script that fails
+  and says which setting names it. So Bazel's fixed `PATH`, an absolute path and clang's search for `ld.mold` all find the
+  same thing. It tells a repository what to name and is no wall: a job can still run the file under `/opt/mek`. A warm
+  slot's build directory outlives a change of the setting, so a build script cargo doesn't run again keeps what it made; nor does
+  Bazel's remote cache know which packages an action's job saw.
+  To add a package: a line there, one in `crates/mek-core/src/packages.rs`, and a release.
 - The Rust toolchains in [toolchains.txt](../ci/machine/toolchains.txt) with clippy and rustfmt, in
   `/opt/rustup`. A repository that pins another installs it in the job's network phase: the machine runs one
   job, so `/opt/rustup` belongs to the job's user.
@@ -148,16 +156,39 @@ now almost all before the command: the push reaching mek, the machine's start an
 - repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
   repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
 - [brrrlift](https://github.com/tinkworks/brrrlift) at `ci/tools.txt`'s commit, and upstream's Cranelift backend for each
-  toolchain in toolchains.txt (about 16 MB each) from brrrlift's releases, checked against `ci/tools.sha256`, in
-  `BRRRLIFT_HOME=/opt/brrrlift`: `test({ codegen: "cranelift" })` runs `brrrlift cargo nextest run` with no network. A
-  repository whose pin has no backend in the image downloads it in the network phase (`brrrlift install`). brrrlift
-  replaces a release's files when it builds a backend again, so the image's build then fails on the checksum until
-  `ci/tools.sha256` has the new one.
+  toolchain in toolchains.txt (about 16 MB each) in `BRRRLIFT_HOME=/opt/brrrlift`: `test({ codegen: "cranelift" })`
+  runs `brrrlift cargo nextest run` with no network. Each backend is one build, pinned in `ci/tools.sha256` by its
+  release's tag (`rustc-1.100.1-2` is the second build for 1.100.1) and its SHA-256
+  ([moving to a new one](#move-to-a-new-cranelift-backend)). A repository whose pin has no backend in the image
+  downloads it in the network phase, as a Mac runner does for every pin: `brrrlift install` takes the newest build
+  published for that toolchain and checks it against the release's own `SHA256SUMS`, so mek pins neither its number
+  nor its sum.
 - A `job` user (uid 1001). `mek job` starts as root, hands the source to `job`, and runs every command
   as `job`; the command also gets a network namespace with only loopback (`unshare --net`, then `ip link set lo up`: a new namespace's loopback is down, and Bazel's client reaches its server over it).
 
 Its layout on the machine: the source in `/work/src`, `HOME` and `CARGO_HOME` in `/work/home`, and what
 only `mek job` reads (the fetch phase's signed URLs, a packed cache) in `/var/tmp/mek-job`, root's alone.
+
+### Move to a new Cranelift backend
+
+brrrlift never changes a release from build 2 on: a rebuild is a new release with the next number. So the image keeps
+the build it names until a line here changes.
+
+- **A new build** for a toolchain: change its one line in `ci/tools.sha256`, the number in the name and the sum. This prints
+  the line for build 3 of 1.100.1, from the release's own sums:
+
+  ```bash
+  tag=rustc-1.100.1-3
+  curl -fsSL "https://github.com/tinkworks/brrrlift/releases/download/$tag/SHA256SUMS" | sed -n "s/  \(.*x86_64-unknown-linux-gnu.so\)$/  brrrlift-$tag-\1/p"
+  ```
+
+- **A new toolchain:** its line in `ci/machine/toolchains.txt`, and a line in `ci/tools.sha256` as above. brrrlift must
+  have published a backend for it.
+- **A new brrrlift:** its commit, in `ci/tools.txt` and in the Dockerfile's `ARG BRRRLIFT`.
+
+The e2e test `machine_toolchains_have_their_cranelift_backends` fails when a toolchain has no line or two, when a tag is
+another toolchain's or has no build number of 2 or more, when a sum is malformed or two lines have the same one, and when
+the two commits differ. It reads no network, so a well-formed sum that isn't the release's fails only where the image is built.
 
 ## A partitioned test builds once
 
@@ -284,8 +315,9 @@ object and method (AWS Signature Version 4, `crates/mek-machines/src/store.rs`, 
 and never carries the bytes. Its variables, all needed, none with a default: `MEK_CACHE_ENDPOINT`
 (`https://<account>.r2.cloudflarestorage.com`), `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, and
 `MEK_CACHE_REGION` (default `auto`). Without them a job downloads everything every time. A pull request's
-level is `pr-<number>`; a merge group reads main's and writes nothing. Nothing writes main's level until mek runs
-pipelines on pushes to main. A pull request's level
+level is `pr-<number>`. A merge group starts no machine today, so it reads
+nothing and writes nothing. When groups get machines, the code reads main's level for a group and writes nothing.
+Nothing writes main's level until mek runs pipelines on pushes to main. A pull request's level
 should go when it closes: a lifecycle rule on `fetch/*/*/pr-*` that expires objects after 14 days does that
 without mek asking the store anything.
 
@@ -330,6 +362,7 @@ On 2026-12-19, in a cloud dev container (x86_64), built with `docker build -f ci
 | Image, gzip -1 (`docker save \| gzip -1 \| wc -c`) | 897 MB: a Fly host pulls this once, then keeps it |
 | Cold build | about 3 minutes; a deploy that changes only mek rebuilds the last layers |
 | The machine functions' tools (2026-12-19, layers built alone on `ubuntu:24.04` with `docker build`) | 70 MB unpacked: shellcheck 16 MB, shfmt 3.6 MB, actionlint 6 MB, zizmor 40 MB, cargo-llvm-cov 4.6 MB; yamllint 47 MB on a bare Ubuntu with its Python, less here where packages.txt has python3 |
+| mek's list (ffmpeg, mold, nasm), 2026-12-20, the layer built alone on the base and packages.txt's layer for linux/amd64 on an arm64 Mac (`docker build --platform linux/amd64`, then each layer's size in `docker save`'s output) | 435 MB unpacked, 157 MB gzipped, nearly all of it what they depend on (their programs are 23 MB, `du -sm /opt/mek`); packages.txt's layer without them is 718 MB, 244 MB gzipped. The image had all three before, in that layer |
 | A job: repo-rules at 03c924e, `cargo fetch --locked` then `cargo nextest run --offline` | 11.4 s in all: spec 4 ms, fetch and unpack 1.4 s, prepare and run 9.4 s; 49 of 50 tests passed |
 
 The test that failed reads `git ls-files`: a tarball has no `.git`. A job that reads git gets one on any machine

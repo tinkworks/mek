@@ -9,6 +9,8 @@
 # fetched and checked against ci/tools.sha256 (stay on a release: v1.8.0 is a pre-release rebuilt
 # daily, so its checksum changes), and kani-verifier is installed by hand when a crate has harnesses
 # (docs/verification.md).
+# brrrlift is a commit; which build of each Cranelift backend the machine image has is in the names in
+# ci/tools.sha256 (docs/machines.md#move-to-a-new-cranelift-backend).
 #
 # tool                 version   crate on crates.io for `cargo binstall` (- = not through binstall)
 cargo-binstall         1.30.0
@@ -32,4 +34,4 @@ repo-rules             0.5.1     -
 lock-rules             0.5.0     -
 ci-verdict             0.4.3     -
 ci-setup               0.3.9     -
-brrrlift               c98084c3b22f0c1ab2be683d89c3ed6acb08adba -
+brrrlift               cdb74c39947bf0d7527cb91a1ab37ae8c14c3b97 -

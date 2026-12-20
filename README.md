@@ -7,8 +7,9 @@ backend of a GitHub App that:
 2. decides which checks the change needs;
 3. answers from an earlier result when the inputs are the same;
 4. otherwise runs the job on a machine it starts, Fly Machines first, behind a small interface so
-   that another provider can be added. At a monthly limit, $25, it starts no more machines and
-   leaves the jobs to GitHub's runners, as it always does for a fork;
+   that another provider can be added. At a monthly limit, $25, it starts no more machines, and the
+   jobs that need one have no answer; it is to leave them to GitHub's runners, as it is for a fork
+   (planned, not built). A tenant's limit can be a warning instead, and then machines start past it;
 5. posts the result as a check.
 
 **Little of that exists yet.** For a pull request, mek can post one check about `Cargo.lock`, once its

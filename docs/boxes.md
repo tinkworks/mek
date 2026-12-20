@@ -24,7 +24,8 @@ mek box run --size 16x-64gb --limit 45m -- cargo build --release
 3. On the machine, `mek job` fetches the base commit's tarball from GitHub, writes the overlay over
    it (`GET /machine/jobs/{id}/blobs/{hash}`, 16 at a time, every blob's SHA-256 checked before
    anything is written; never through a symlink, never under `.git`), and runs the command.
-4. The command runs as the `job` user with the network on (the owner's decision on #279; CI jobs stay
+4. The command sees the system packages the repository's [`packages` setting](settings.md#packages) names, as its jobs do.
+   It runs as the `job` user with the network on (the owner's decision on #279; CI jobs stay
    offline), but never Fly's private network, where mek, grotz and other tenants' machines are: before the switch
    to `job`, `mek job` adds policy routing rules for that user's uid alone (`ip -6 rule ... uidrange`) that make
    every `fdaa::/16` address unreachable but Fly's resolver on port 53. `mek job` itself, as root, still reaches
@@ -106,7 +107,7 @@ through the daemon's blob routes, scanned with erk as the daemon's are; a box to
 ## Setting up
 
 `MEK_BOXES=owner/name=gb` names the repositories with a box and the size of each volume;
-`MEK_BOX_BUDGETS=owner=cents` is each tenant's monthly box limit ([hosting.md](hosting.md)). A
+`MEK_BOX_BUDGETS=owner=cents` is each tenant's monthly box limit, a cap unless the entry ends in `:warn` ([hosting.md](hosting.md)). A
 volume is booked every month whether or not it is used: 100 GB is $15.
 
 Not yet: a box per developer (today a repository's developers share its box, one run at a time), a tenant setting its

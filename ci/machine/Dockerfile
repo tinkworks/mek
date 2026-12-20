@@ -5,7 +5,7 @@
 FROM rust:1.100.1-slim-bookworm AS build
 WORKDIR /src
 # brrrlift at ci/tools.txt's commit, before the source so a change to mek doesn't rebuild it.
-ARG BRRRLIFT=c98084c3b22f0c1ab2be683d89c3ed6acb08adba
+ARG BRRRLIFT=cdb74c39947bf0d7527cb91a1ab37ae8c14c3b97
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo install --locked --git https://github.com/tinkworks/brrrlift --rev "${BRRRLIFT}" --root /opt/brrrlift-bin brrrlift \
@@ -16,8 +16,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --locked --profile release -p mek && cp target/release/mek /mek
 
-# Ubuntu, as GitHub's runners and simee's: tenants' C dependencies build here as there. Pinned by digest,
-# which pins packages.txt's versions too. Newer glibc than bookworm's, so /mek runs here.
+# Ubuntu, as GitHub's runners and simee's: tenants' C dependencies build here as there. Pinned by digest; what apt
+# installs from packages.txt is Ubuntu 24.04's newest at the build. Newer glibc than bookworm's, so /mek runs here.
 FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 ENV DEBIAN_FRONTEND=noninteractive
 COPY ci/machine/packages.txt /tmp/packages.txt
@@ -116,23 +116,40 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
     && tar xzf "$f" -C /usr/local/bin repo-rules && rm "$f"
 
-# brrrlift, and upstream's Cranelift backend for each toolchain in toolchains.txt from tinkworks/brrrlift's releases,
-# each checked against ci/tools.sha256, where `brrrlift cargo` finds it: `test({ codegen: "cranelift" })` runs through it
-# with no network (docs/machines.md). About 16 MB a toolchain. The job owns the directory, so a pin with no backend
-# here installs its own in the network phase.
+# brrrlift, and upstream's Cranelift backend for each toolchain in toolchains.txt, where `brrrlift cargo` finds it:
+# `test({ codegen: "cranelift" })` runs through it with no network (docs/machines.md). ci/tools.sha256 pins each one: its
+# name there has the release's tag, build number included, so a new build is a change of that line alone. brrrlift
+# downloads it and names its place; it must have the pinned SHA-256 and be the one a job gets. About 16 MB a toolchain.
+# The job owns the directory, so a pin with no backend here installs its own in the network phase.
 COPY --from=build /brrrlift /usr/local/bin/brrrlift
 ENV BRRRLIFT_HOME=/opt/brrrlift
 RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 \
     --mount=type=bind,source=ci/machine/toolchains.txt,target=/tmp/toolchains.txt \
     set -e; cd /tmp; f=librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so; \
     for t in $(grep -v '^#' toolchains.txt); do \
-      curl -fsSL -o "$f" "https://github.com/tinkworks/brrrlift/releases/download/rustc-$t/$f"; \
-      sum="$(grep " brrrlift-rustc-$t-$f\$" tools.sha256 | cut -d' ' -f1)"; [ -n "$sum" ]; echo "$sum  $f" | sha256sum -c -; \
-      c="$(rustup run "$t" rustc -vV | sed -n 's/^commit-hash: //p' | cut -c1-9)"; \
-      install -D -m 0644 "$f" "$BRRRLIFT_HOME/$t-$c/x86_64-unknown-linux-gnu/librustc_codegen_cranelift.so"; rm "$f"; \
-      brrrlift path --toolchain "$t"; \
+      pin="$(grep -E "^[0-9a-f]{64}  brrrlift-rustc-$t-[0-9]+-$f\$" tools.sha256)"; \
+      sum="${pin%% *}"; tag="${pin##* brrrlift-}"; tag="${tag%-"$f"}"; \
+      so="$(brrrlift install --toolchain "$t" --tag "$tag")"; echo "$sum  $so" | sha256sum -c -; \
+      [ "$(brrrlift path --toolchain "$t")" = "$so" ]; \
     done; \
     chown -R job:job "$BRRRLIFT_HOME"
+
+# mek's list: the packages a repository names in its `packages` setting (docs/settings.md), at the versions the list
+# pins; a version apt doesn't have fails the build. Each one's programs move to /opt/mek/packages/<name>, and /usr/bin
+# has a link in their place: to the script that says which setting names the package, until `mek job` points the links
+# of a job's named packages at the programs (apps/mek/src/cmd/job/packages.rs). Near the end, so a machine that has
+# the image before pulls only this layer when the list grows.
+COPY ci/machine/listed-packages.txt ci/machine/unnamed-package.sh /opt/mek/
+RUN cd /opt/mek && apt-get update \
+    && grep -v '^#' listed-packages.txt | xargs apt-get install -y --no-install-recommends \
+    && mkdir -p packages unnamed \
+    && for name in $(grep -v '^#' listed-packages.txt | cut -d= -f1); do \
+        sed "s/PACKAGE/$name/" unnamed-package.sh > "unnamed/$name" && chmod 0755 "unnamed/$name" && mkdir "packages/$name" \
+        && for program in $(dpkg -L "$name" | grep '^/usr/bin/'); do \
+            mv "$program" "packages/$name/" && ln -s "/opt/mek/unnamed/$name" "$program" || exit 1; \
+        done || exit 1; \
+    done \
+    && rm -rf /var/lib/apt/lists/* listed-packages.txt unnamed-package.sh
 
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work

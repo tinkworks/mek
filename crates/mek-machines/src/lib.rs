@@ -8,7 +8,8 @@
 //!   becomes what it did cost when it is gone; one running when the month turns is booked in the
 //!   new month for what is left of it.
 //! - [`decide()`]: a fork never gets a machine; when the booking would pass the limit, the
-//!   repository's `ci.yml` runs on GitHub's runners instead; otherwise a machine.
+//!   repository's `ci.yml` is to run on GitHub's runners instead; otherwise a machine. Not called by
+//!   the pipeline yet: it books through `dispatch::Dispatcher`, and a job past a cap has no answer.
 //! - [`Machines`]: the three together, for one job.
 //! - [`Runners`] and [`RunnerProvider`]: machines someone keeps themselves, such as the owner's Mac,
 //!   that ask mek for work over an outgoing connection and cost nothing (#231).

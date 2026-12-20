@@ -37,7 +37,7 @@ const DEPTH: usize = 4;
 /// Whether `argv` builds with cargo: cargo itself, or mek's tool for the functions that run it more than once.
 fn builds(argv: &[String]) -> bool {
     let argv: Vec<&str> = argv.iter().take(3).map(String::as_str).collect();
-    matches!(argv.as_slice(), ["cargo", ..] | ["brrrlift", "cargo", ..] | ["mek", "tool", "coverage" | "features"])
+    matches!(argv.as_slice(), ["cargo", ..] | ["brrrlift", "cargo", ..] | ["mek", "tool", "coverage" | "features" | "rustdoc"])
 }
 
 /// Turns incremental on for a cargo build whose target directory is kept in `cache`, unless the spec says. The kept
@@ -243,6 +243,7 @@ mod tests {
             &["brrrlift", "cargo", "nextest", "run"],
             &["mek", "tool", "coverage", "--floor", "1"],
             &["mek", "tool", "features"],
+            &["mek", "tool", "rustdoc", "--run", "{}"],
         ] {
             assert_eq!(of(argv, &[], Some(cache)), (on.clone(), target.clone()), "{argv:?}");
             assert_eq!(of(argv, &[(VARIABLE, "1")], Some(cache)), (on.clone(), target.clone()), "{argv:?}");

@@ -53,7 +53,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN` | the Fly app machines start in, and a token that may create machines there (a secret, no default) | no machines start; the boot log names the missing variable |
 | `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked in the owner's box budget every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
 | `MEK_GITHUB_CLIENT_ID` | the GitHub App's client id (public; the App's settings, with "Enable Device Flow" ticked): developers sign in for boxes with `mek box login`, and their tokens are signed under `MEK_MACHINE_SECRET` ([boxes.md](boxes.md#who-may)) | only `MEK_DAEMON_TOKEN` runs boxes |
-| `MEK_BOX_BUDGETS` | each tenant's monthly limit for boxes, `owner=cents` separated by commas (`auto-mobile-oss=5000`), apart from its CI budget | a box run is refused for want of money |
+| `MEK_BOX_BUDGETS` | each tenant's monthly limit for boxes, `owner=cents` separated by commas (`auto-mobile-oss=5000`), apart from its CI budget; `owner=cents:warn` makes it a warning, and then only the log tells | a box run is refused for want of money |
 | `MEK_MACHINE_BUDGETS` | each tenant's monthly limit for machines, `owner=cents` separated by commas (`tinkworks=500`); stored on boot. Past it no machine starts; `owner=cents:warn` makes it a warning instead: machines start past it with no upper bound, the checks say by how much, and mek logs it ([design.md](design.md#the-25-limit)) | no machines start |
 | `MEK_MACHINE_REGION` | the Fly region machines start in | `iad` |
 | `MEK_MACHINE_SLOTS` | warm slots: `owner/name=count:gb` separated by commas (`auto-mobile-oss/simee=2:100`); their volumes are booked in the owner's budget every month ([machines.md](machines.md#warm-slots)) | every job gets a clean machine |
@@ -263,6 +263,16 @@ or the check on `Cargo.lock` where the base has no pipeline. Its run is main's, 
 request's answers for the same inputs. For the queue to land on `mek`, the branch's ruleset requires `mek`
 and the merge queue is turned on.
 
+**Don't turn the merge queue on yet if a pipeline has machine jobs.** A group gets no machine, because it
+can hold a fork's pull request and mek doesn't yet ask whose pull requests it holds. Each machine job in a
+group has no answer, so `mek` is red and the group fails. Only the jobs that need no machine, and reused
+answers, can pass.
+
+"Re-run" on one of mek's checks needs no permission and no event of its own: GitHub sends `check_run` and
+`check_suite` to every App that may write to Checks ([design.md](design.md#when-someone-presses-re-run)).
+After a rollback to a version from before it, any event on a pull request that was run again posts the first round's
+verdict over the later one's, because that version doesn't know rounds. Push a commit to such a pull request.
+
 ### Switching it on
 
 mek has to be deployed first (steps 3 and 4 above). No secret is shown, saved in a file or typed.
@@ -439,6 +449,8 @@ next merge to main deploys forward. Migrations are not rolled back, so a migrati
 previous version working. One effect a migration can't hide: the version before the tenants' grotz (#268) doesn't
 know the `grotz` setting, so after a rollback to it a tenant with a grotz builds against the shared one
 (`GROTZ_APP`, `GROTZ_KEY`), or with no remote cache where those aren't set. Deploying forward again restores its own.
+The same for `packages`: a version that doesn't know the setting, or a package it names, lets that repository's jobs see
+every package its image has.
 
 ## Push to verdict, in parts
 
