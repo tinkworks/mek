@@ -46,7 +46,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_DAEMON_TOKEN` | the bearer token the `/daemon/*` routes ask for; no default | the daemon routes are off, and the boot log names `MEK_DAEMON_TOKEN` |
 | `MEK_MACHINE_SECRET` | the key that signs each machine job's token (32 characters or more); no default | the machine job routes are off, and the boot log names `MEK_MACHINE_SECRET` |
 | `MEK_MACHINE_IMAGE` | the image machines start from; deploy.yml sets it to the one it just pushed; not a secret | no machines start |
-| `MEK_APP_KEY` | mek reads nothing from it: deploy.yml sets it to a hash of the web app's inputs (scripts/ci/web-key.sh: app/, the crates it compiles, the recipe of the `first` and `web` stages), and the next deploy with the same key reuses the live image's `/app` instead of building it (`--build-arg APP_FROM`) | the next deploy builds the web app |
+| `MEK_APP_KEY` | mek reads nothing from it: deploy.yml sets it to a hash of the web app's inputs (scripts/ci/web-key.sh: every file the `first` and `web` stages copy, less `scripts/ci/web-key.ignore`, and those stages' recipe), and the next deploy with the same key reuses the live image's `/app` instead of building it (`--build-arg APP_FROM`) | the next deploy builds the web app |
 | `MEK_GROTZ_ROOT` | the one secret every tenant's grotz key comes from (32 printable characters or more; no default). A tenant's grotz is its `grotz` setting, the name of a `grotz-*` app in mek's own Fly organization, and its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex, derived when needed and never stored, logged or returned ([machines.md](machines.md#the-remote-cache), [settings.md](settings.md)). Changing it changes every tenant's key: set the new value on each tenant's app too (`GROTZ_KEY` there), so rotate by bumping `v1` or by a planned reset, never by accident | tenants' grotz is off (a tenant that has one gets no remote cache, never the shared one); `mek serve` starts and the boot log names `MEK_GROTZ_ROOT` |
 | `GROTZ_APP`, `GROTZ_KEY` | the fallback grotz, for repositories whose tenant has none: `bazel()`'s remote cache at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | those repositories' `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
 | `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)); the key's secret is a secret, no default | every `bazel()` job downloads everything; the boot log names the first missing variable |
@@ -451,9 +451,12 @@ every package its image has.
 
 `ci/Dockerfile`'s `first` and `web` stages build the app (app/README.md, "Build"); deploy.yml skips both
 when the live machine has the same `MEK_APP_KEY`. `scripts/ci/web-key.sh` computes that key from what the
-wasm and the page are built from: app/ (less its README, `BUILD.bazel` and unit tests), every crate the app
-compiles by path (`mek-core`, `mek-fake`, `mek-ux`), the root `Cargo.toml` entries those crates inherit, and
-the two stages' own text, which holds the Rune and wasm-bindgen versions. Before 2026-12-20 the key was
+stages copy (`COPY . .`: every tracked file) less the files `scripts/ci/web-key.ignore` names, each with its
+reason (prose, Bazel's files, lint settings, scripts, the crates only the server uses), and the two stages' own
+text, which holds the Rune and wasm-bindgen versions. So `rust-toolchain.toml`, `.cargo/config.toml` and the root
+`Cargo.toml` are inputs, and so is a new file until the list says it isn't. The script refuses a pattern over a
+crate the app compiles and a `COPY` of a source a pattern covers; if git or the script fails it prints nothing and
+exits 1, and deploy.yml then builds the web app and sets no key. Before 2026-12-20 the key was
 `git rev-parse HEAD:app` and the Dockerfile's versions: a change to `crates/mek-ux` rebuilt nothing, and the
 live app kept the old surfaces.
 

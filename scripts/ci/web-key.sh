@@ -2,21 +2,31 @@
 # The key of everything the web app is built from, for deploy.yml's MEK_APP_KEY: when the live machine
 # has the same key, its /app is reused and ci/Dockerfile's `first` and `web` stages are skipped.
 #
-#   scripts/ci/web-key.sh        16 hex digits, from the commit checked out
+#   scripts/ci/web-key.sh        16 hex digits, from the commit checked out; on any failure nothing on
+#                                stdout and exit 1 (deploy.yml then builds and never reuses)
 #
-# The inputs are app/ (less its README, BUILD.bazel and unit tests), every crate it compiles by path (found in the Cargo.toml files, `workspace = true`
-# dependencies resolved through the root one), the entries of the root Cargo.toml they inherit, and the two stages'
-# own text in ci/Dockerfile, which holds the Rune and wasm-bindgen versions and the build's flags. The
-# server's stage and the crates only the server uses are not inputs: a change there reuses the app.
+# Both stages `COPY . .`, so the inputs are every tracked file of the commit except those named in
+# scripts/ci/web-key.ignore (each with its reason), plus the two stages' own text in ci/Dockerfile, which
+# holds the Rune and wasm-bindgen versions and the build's flags. A new file is an input until someone says
+# it isn't. Two checks keep that list honest: no pattern may cover a crate the app compiles (found in the
+# Cargo.toml files), and no `COPY` in those stages may name a source a pattern covers.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-# What sits in app/ but is no input of the wasm or the page: the README, Bazel's file, the unit tests
-# (`#[cfg(test)] mod tests;`).
-not_built=$'\tapp/(README\\.md|BUILD\\.bazel|src/tests\\.rs)$'
+ignore=${WEB_KEY_IGNORE:-scripts/ci/web-key.ignore}
+fail() { echo "web-key.sh: $*" >&2; exit 1; }
 
-dirs=$(python3 -I - <<'PY'
-import json, pathlib, tomllib
+# The patterns, one per line; a line without a reason is an error.
+patterns=$(awk -F' :: ' '/^#/ || !NF { next } NF < 2 || $2 == "" { print "web-key.sh: no reason: " $0 > "/dev/stderr"; bad = 1 } { print $1 } END { exit bad }' "$ignore")
+
+# covered PATH: succeeds when a pattern leaves PATH out of the key.
+covered() {
+  awk -v p="$1" '$0 != "" { pat[++n] = $0 } END { for (i = 1; i <= n; i++) if (p ~ pat[i]) exit 0; exit 1 }' <<<"$patterns"
+}
+
+# The crates the app compiles, by the path dependencies in the Cargo.toml files.
+crates=$(python3 -I - <<'PY'
+import pathlib, tomllib
 
 def load(path):
     return tomllib.loads(pathlib.Path(path).read_text())
@@ -32,7 +42,7 @@ def normal(p):
             parts.append(part)
     return "/".join(parts)
 
-seen, todo, inherited = set(), ["app"], set()
+seen, todo = set(), ["app"]
 while todo:
     here = todo.pop()
     if here in seen:
@@ -47,26 +57,45 @@ while todo:
                 continue
             path = dep.get("path")
             if dep.get("workspace"):
-                inherited.add(name)
                 path = root.get(name, {}).get("path") if isinstance(root.get(name), dict) else None
                 if path:
                     todo.append(normal(path))
             elif path:
                 todo.append(normal(f"{here}/{path}"))
 print("\n".join(sorted(seen)))
-# What the crates inherit from the root Cargo.toml: the entries they name, not its member list or the
-# server's dependencies.
-w = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]
-print("inherit " + json.dumps({"package": w.get("package"), "lints": w.get("lints"), "dependencies": {n: root.get(n) for n in sorted(inherited)}}, sort_keys=True))
 PY
 )
+while IFS= read -r dir; do
+  for file in "$dir/Cargo.toml" "$dir/src/lib.rs"; do
+    ! covered "$file" || fail "$ignore leaves out $file, but the app compiles $dir"
+  done
+done <<<"$crates"
 
-{
-  while IFS= read -r line; do
-    case "$line" in
-      "inherit "*) echo "$line" ;;
-      *) echo "$line $(git ls-tree -r HEAD -- "$line" | grep -v -E "$not_built" | sha256sum)" ;;
+# The two stages' text.
+stages=$(awk '/^FROM .* AS first$/ { on = 1 } /^FROM scratch AS app$/ { on = 0 } on' ci/Dockerfile)
+[[ -n "$stages" ]] || fail "ci/Dockerfile has no first stage"
+
+# Every COPY from the build context in those stages must be a source the key covers.
+while read -r _ args; do
+  case " $args " in *" --from="*) continue ;; esac
+  set -- $args
+  while (($# > 1)); do
+    src=$1
+    shift
+    case "$src" in
+      --*) continue ;;
+      . | ./) continue ;;
     esac
-  done <<<"$dirs"
-  awk '/^FROM .* AS first$/ { on = 1 } /^FROM scratch AS app$/ { on = 0 } on' ci/Dockerfile
-} | sha256sum | cut -c1-16
+    src=${src#./}
+    if covered "$src" || covered "${src%/}/"; then
+      fail "ci/Dockerfile copies $src into the web build, but $ignore leaves it out of the key"
+    fi
+  done
+done < <(grep -E '^COPY ' <<<"$stages" || true)
+
+tree=$(git ls-tree -r HEAD)
+inputs=$(awk -F'\t' 'NR == FNR { if ($0 != "") pat[++n] = $0; next } { for (i = 1; i <= n; i++) if ($2 ~ pat[i]) next; print }' <(printf '%s\n' "$patterns") - <<<"$tree")
+[[ -n "$inputs" ]] || fail "no input files"
+
+key=$(printf '%s\n%s\n' "$inputs" "$stages" | sha256sum | cut -c1-16)
+echo "$key"
