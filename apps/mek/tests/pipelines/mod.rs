@@ -87,7 +87,7 @@ fn value_of(name: &str, key: &str, value: &Value) -> Result<(), String> {
         // Up to the 512 mek takes, as `packages: p.reach.crates` can name every crate. For the functions that run one
         // cargo command, an empty list is the workspace, as in mek.
         "packages" => value.as_array().is_some_and(|crates| {
-            (!crates.is_empty() || matches!(name, "check" | "docs" | "lint" | "rustdoc" | "test"))
+            (!crates.is_empty() || matches!(name, "check" | "clippy" | "docs" | "lint" | "rustdoc" | "test"))
                 && crates.len() <= 512
                 && crates.iter().all(|c| c.as_str().is_some_and(crate_name))
         }),
@@ -103,10 +103,14 @@ fn value_of(name: &str, key: &str, value: &Value) -> Result<(), String> {
         // `clippy`: each set is a `lint`'s options with a name of its own, checked as `lint`'s are.
         "sets" => value.as_array().is_some_and(|sets| {
             let known = ["name", "exhaustive", "features", "target", "noDefaultFeatures", "cfg", "env", "profile", "workspace"];
+            // Each set has a name of its own, and `exhaustive` is a boolean, as mek has them.
+            let names: std::collections::BTreeSet<&str> = sets.iter().filter_map(|set| set.get("name").and_then(Value::as_str)).collect();
             (1..=8).contains(&sets.len())
+                && names.len() == sets.len()
                 && sets.iter().all(|set| {
                     let Some(fields) = set.as_object() else { return false };
                     fields.get("name").and_then(Value::as_str).is_some_and(crate_name)
+                        && fields.get("exhaustive").is_none_or(Value::is_boolean)
                         && fields.keys().all(|k| known.contains(&k.as_str()))
                         && fields
                             .iter()
@@ -197,6 +201,14 @@ fn check(name: &str, options: &[&str], args: &[HostValue]) -> Result<(), HostVal
         if !chosen.is_some_and(|c| choices.contains(&c)) {
             return Err(refuse(format!("{name}: `{option}` is one of {choices:?}")));
         }
+    }
+    // `clippy`'s `packages: []` is a change that reaches no crate: refused, unless `when` skips the call, as mek does.
+    let skipped = fields.iter().any(|(key, value)| {
+        *key == "when" && (matches!(value, HostValue::Bool(false)) || matches!(value.get("run"), Some(HostValue::Bool(false))))
+    });
+    let empty = fields.iter().any(|(key, value)| *key == "packages" && value.to_json() == Some(json!([])));
+    if name == "clippy" && empty && !skipped {
+        return Err(refuse("clippy: `packages` is empty: leave it out for the workspace, or skip the call with `when: false`".to_owned()));
     }
     for (key, value) in fields {
         if !options.iter().any(|o| *key == **o) {
@@ -556,11 +568,31 @@ async fn the_new_options_refuse_what_isnt_data() {
         ("await lint({ features: ['a/b/c'] })", "`features` can't be"),
         ("await shellTest({ paths: ['scripts/*.py'] })", "`paths` can't be"),
         ("await check({ version: '1.0' })", "there is no option `version`"),
+        ("await clippy({ sets: [{ name: 'a', exhaustive: 'yes' }] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a', exhaustive: 1 }] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a' }, { name: 'a' }] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a' }], packages: [] })", "`packages` is empty"),
+        ("await clippy({ sets: [{ name: 'a' }], packages: [], when: true })", "`packages` is empty"),
     ] {
         let mek = Mek::new(&["rust"]);
         let outcome = mek.run(code, &[]).await.expect("the run");
         let error = outcome.result.as_ref().expect_err(code);
         assert!(error.message_lossy().contains(message), "{code}: {error:?}");
         assert!(mek.begun().is_empty(), "{code}");
+    }
+}
+
+/// `when: false` skips the call, whose options are checked all the same: an empty `packages` is a change that
+/// reaches no crate, and mek takes it there.
+#[tokio::test]
+async fn a_clippy_that_is_skipped_may_name_no_crates() {
+    for code in [
+        "await clippy({ sets: [{ name: 'a', exhaustive: true }], packages: [], when: false })",
+        "await clippy({ sets: [{ name: 'a' }, { name: 'b' }], packages: [], when: { run: false } })",
+    ] {
+        let mek = Mek::new(&["rust"]);
+        let outcome = mek.run(code, &[]).await.expect("the run");
+        assert!(outcome.result.is_ok(), "{code}: {:?}", outcome.result);
+        assert!(mek.begun().is_empty(), "{code}: a skipped call begins no job");
     }
 }

@@ -429,7 +429,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 
 | Function | Does | With |
 | --- | --- | --- |
-| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
+| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
 | `release({ changelog })` | decides what merging would release | release-plan, no machine |
 | `repoRules()` | checks `repo-rules.toml` | repo-rules |
@@ -502,7 +502,7 @@ pass cargo (#163):
   image's cross gcc), `x86_64-pc-windows-msvc` (`cargo xwin`, pinned in mek's image; its MSVC SDK is downloaded in
   `prepare` and kept by a warm slot, and choosing the target accepts its license) or `wasm32-unknown-unknown`. A target other than the machine's is linted, documented and
   checked, never linked or run.
-- `cfg`: names for `--cfg`, on that target's rustflags, such as `simee_no_apple_sdk`.
+- `cfg`: names for `--cfg`, on the rustflags of what the call builds (below), such as `simee_no_apple_sdk`.
 - `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `BRRRLIFT*`, `CARGO*`, `RUSTC*`,
   `RUSTFLAGS`, `PATH`, `HOME` or `LD_PRELOAD`, and no value with `://`.
 - `incremental`: true or false sets `CARGO_INCREMENTAL` to 1 or 0, which wins over the profile's own; also `test`'s,
@@ -554,8 +554,27 @@ What it does, in `mek tool clippy` on one machine and one target directory:
   Not seen: what a downloaded dependency's build script or procedural macro reads from the machine without telling rustc.
 - **One lint per key.** The sets run in order; a crate is linted in the first set that gives it its key and skipped in the
   later sets that give it the same, and not at all when a stamp (a file named by the key, in the warm slot's `CARGO_HOME`)
-  says it passed with this key. A stamp is written only when the set's whole clippy passed, so a failure is never reused.
+  says it passed with this key. A stamp is written only when the set's whole clippy passed, so a failure is never reused,
+  and only for a crate whose key, made again from the files after cargo ran, is the one linted: a file edited meanwhile
+  means no stamp. A directory keeps at most 10,000 stamps, the ones used longest ago go first (a stamp that answers is
+  written again, so its modification time says when).
   The sets share one target directory, so a unit that two graphs have in common is built once.
+- **A set's `cfg` always reaches cargo.** cargo takes a unit's rustflags from the first of `CARGO_ENCODED_RUSTFLAGS`,
+  `RUSTFLAGS`, the joined `target.<triple>.rustflags` and `target.'cfg(..)'.rustflags` that match (when the join isn't
+  empty: `[]` counts as not set) and `build.rustflags`, never two. So the names go in `target.<triple>.rustflags` for
+  each triple cargo will build for (`--target`, else `build.target`, one name or a list, which `CARGO_BUILD_TARGET` joins when it is a list and replaces when it is a string, else the
+  host's), and `build.rustflags` goes in with them when the triple has no flags of its own, as the entry now shadows it.
+  The tool works from an allow-list (the module comment of `cfgflags.rs`): every way cargo lets a call set rustflags or
+  choose a target is either read (`build.target` as a string or list with `CARGO_BUILD_TARGET`, `host-tuple` for the machine's
+  own, `build.rustflags`, `target.<triple>.rustflags`, `target.'cfg(..)'.rustflags`) or exits 2 and lints nothing:
+  `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` present at all, even empty; `CARGO_BUILD_RUSTFLAGS` or
+  `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` not empty; `host`, `target-applies-to-host`, `profile.<name>.rustflags` and the
+  matching `[unstable]` keys; a rustflags of another shape; a target that is a path; a `--config`, `-Z` or other
+  `--target` in the command; a `target.'cfg(..)'.rustflags` of the repository where `build.rustflags` is set and the
+  triple has none (whether `build.rustflags` applies depends on the cfg, which mek doesn't evaluate). `lint`, `check`,
+  `docs` and `rustdoc` with a `cfg` run through `mek tool with-cfg`, the same rule, tested against cargo for each way of
+  configuring rustflags. Not seen: what a program in the command does to its own environment (`cargo xwin` sets rustflags
+  for the Windows target), so a `cfg` on that target is as checked as that program lets it be.
 - **Every target is linted.** The key always holds the target, so no crate is answered on one target from its lint on
   another. Source that names no platform can still differ: `PathBuf` is larger on Windows, so `result_large_err` can fail
   there and pass on macOS. A set without a `target`, as `linux` above, shares no key with one that names the machine's own:

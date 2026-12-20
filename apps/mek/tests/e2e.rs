@@ -4725,3 +4725,77 @@ fn mek_tool_rustdoc_walks_the_files_of_a_submodule() {
     let out = mek_rustdoc(&root, &["user"], Some(&path));
     assert_eq!(out.status.code(), Some(1), "a file in the submodule: {}", text_of(&out));
 }
+
+/// `reach` leaves out the packages cargo excludes from a workspace, by cargo's rule for each form of an `exclude` and a
+/// `members` entry. Here cargo is asked, with `crates/a` a path dependency of the member `m` (which cargo makes a member
+/// itself, unless it is excluded): the tool agrees on every form, or, where it can't be sure (an absolute path, a drive
+/// or a backslash in `members`), keeps the crate in.
+#[test]
+fn cargo_metadata_agrees_with_reach_on_which_packages_a_workspace_excludes() {
+    let scratch = mek_testkit::Scratch::new("workspace-excludes");
+    let root = scratch.path();
+    for (dir, extra) in [("m", "[dependencies]\na = { path = \"../crates/a\" }\n"), ("crates/a", ""), ("crates/ab", "")] {
+        std::fs::create_dir_all(root.join(dir).join("src")).expect("dirs");
+        let name = dir.rsplit('/').next().unwrap_or(dir);
+        std::fs::write(
+            root.join(dir).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}"),
+        )
+        .expect("manifest");
+        std::fs::write(root.join(dir).join("src/lib.rs"), "").expect("lib");
+    }
+    let members_of = |manifest: &str| -> Option<Vec<String>> {
+        std::fs::write(root.join("Cargo.toml"), manifest).expect("root");
+        #[expect(clippy::disallowed_methods, reason = "asks cargo what a workspace's members are")]
+        let mut cargo = std::process::Command::new("cargo");
+        cargo.args(["metadata", "--offline", "--no-deps", "--format-version", "1"]);
+        let out = in_fixture(&mut cargo, root).output().expect("cargo metadata");
+        let json: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let ids = json["workspace_members"].as_array()?;
+        Some(ids.iter().filter_map(|i| i.as_str()?.split('#').next()?.rsplit('/').next().map(str::to_owned)).collect())
+    };
+    let mut asked = 0;
+    let mut check = |exclude: &str, members: &str| {
+        let manifest = format!("[workspace]\nmembers = [\"m\"{members}]\nexclude = [{exclude}]\nresolver = \"3\"\n");
+        let ours = mek_github::excluded_from_workspace(&manifest, "crates/a");
+        match members_of(&manifest) {
+            Some(cargo) => {
+                asked += 1;
+                let cargo_excludes = !cargo.contains(&"a".to_owned());
+                // Never leaves a package out that cargo keeps; and agrees wherever the tool is sure.
+                assert!(!ours || cargo_excludes, "the tool excludes what cargo keeps: exclude [{exclude}] members [\"m\"{members}]");
+                if !members.contains(['/', ':', '\\']) || members.contains("crates/*") {
+                    assert_eq!(ours, cargo_excludes, "exclude [{exclude}] members [\"m\"{members}]: cargo has {cargo:?}");
+                }
+            }
+            // cargo can't load a member that isn't there (an absolute or drive path): the tool keeps the crate.
+            None => assert!(!ours, "cargo refuses it, and the tool excludes: exclude [{exclude}] members [\"m\"{members}]"),
+        }
+    };
+    for form in [
+        "crates/a",
+        "/crates/a",
+        "./crates/a",
+        "crates/a/",
+        "crates//a",
+        "crates/./a",
+        "crates/../crates/a",
+        "crates/*",
+        "crates/a*",
+        "",
+        ".",
+        "C:/crates/a",
+        "crates\\a",
+        "crates",
+        "crates/a/src",
+        "../x",
+        "crates/ab",
+    ] {
+        check(&format!("\"{form}\""), "");
+    }
+    for form in ["crates/a", "/crates/a", "./crates/a", "crates/a/", "crates//a", "crates/*", "crates/../crates/a", "C:/crates/a", "", "."]
+    {
+        check("\"crates\"", &format!(", \"{form}\""));
+    }
+    assert!(asked >= 24, "cargo answered {asked} of the cases: the fixture is wrong");
+}
