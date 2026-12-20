@@ -863,6 +863,88 @@ fn tool_pins_have_their_checksums() {
     }
 }
 
+/// The release tag and the SHA-256 that `ci/tools.sha256` (`sums`) pins for the Cranelift backend of each toolchain of
+/// `ci/machine/toolchains.txt`: one line a toolchain, whose name carries the tag, `rustc-<toolchain>-<build>`. Build 1
+/// has no number and its files were replaced once (brrrlift's README), so a pin is build 2 or later.
+fn cranelift_pins(toolchains: &str, sums: &str) -> Result<Vec<(String, String)>, String> {
+    const FILE: &str = "-librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so";
+    let mut pins: Vec<(&str, &str)> = Vec::new();
+    for line in sums.lines().filter(|l| l.contains("brrrlift-")) {
+        let (sum, name) = line.split_once("  ").ok_or_else(|| format!("not `<sum>  <name>`: {line}"))?;
+        if sum.len() != 64 || !sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(format!("not a SHA-256: {line}"));
+        }
+        let tag =
+            name.strip_prefix("brrrlift-").and_then(|n| n.strip_suffix(FILE)).ok_or_else(|| format!("not a backend's name: {line}"))?;
+        if let Some((other, _)) = pins.iter().find(|(_, s)| *s == sum) {
+            return Err(format!("{tag} has the SHA-256 of {other}"));
+        }
+        pins.push((tag, sum));
+    }
+    let mut found = Vec::new();
+    for toolchain in toolchains.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+        let build = |tag: &str| {
+            let number = tag.strip_prefix("rustc-")?.strip_prefix(toolchain)?.strip_prefix('-')?;
+            number.parse::<u32>().ok().filter(|n| *n >= 2 && n.to_string() == number)
+        };
+        let of: Vec<usize> = (0..pins.len()).filter(|i| build(pins[*i].0).is_some()).collect();
+        let [one] = of[..] else {
+            return Err(format!("{} pins named rustc-{toolchain}-<build, 2 or later>, not one", of.len()));
+        };
+        let (tag, sum) = pins.swap_remove(one);
+        found.push((tag.to_owned(), sum.to_owned()));
+    }
+    match pins.first() {
+        Some((tag, _)) => Err(format!("{tag} is no build of a toolchain in toolchains.txt")),
+        None => Ok(found),
+    }
+}
+
+/// The machine image has a Cranelift backend for exactly the toolchains it has (`test({ codegen: "cranelift" })`), each
+/// from a release of brrrlift's that never changes, and builds brrrlift at the commit ci/tools.txt pins: a toolchain
+/// added without its backend, or a pin whose build number, tag or sum is wrong in itself, fails here, not in a deploy.
+#[test]
+fn machine_toolchains_have_their_cranelift_backends() {
+    let toolchains = repo_file("ci/machine/toolchains.txt");
+    if let Err(why) = cranelift_pins(&toolchains, &repo_file("ci/tools.sha256")) {
+        panic!("ci/tools.sha256 and ci/machine/toolchains.txt: {why}");
+    }
+    let tools = repo_file("ci/tools.txt");
+    let commit = tools.lines().find_map(|l| l.strip_prefix("brrrlift ")).and_then(|l| l.split_whitespace().next()).expect("a pin");
+    assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "a whole commit: {commit}");
+    let dockerfile = repo_file("ci/machine/Dockerfile");
+    assert!(dockerfile.lines().any(|l| l == format!("ARG BRRRLIFT={commit}")), "ci/machine/Dockerfile builds another brrrlift");
+    // The tag is ci/tools.sha256's, so a new build is a change of that line alone.
+    assert!(dockerfile.contains(r#"brrrlift install --toolchain "$t" --tag "$tag""#), "the image installs the pinned build");
+    assert!(!dockerfile.contains("/releases/download/rustc-"), "ci/machine/Dockerfile names a release itself");
+
+    // What the check refuses.
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let line = |sum: &str, tag: &str| format!("{sum}  brrrlift-{tag}-librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so\n");
+    let pins = |lines: &[(&str, &str)]| {
+        let sums: String = lines.iter().map(|(sum, tag)| line(sum, tag)).collect();
+        cranelift_pins("# mek's\n1.100.1\n1.99.1\n", &format!("{}  shfmt_v3\n{sums}", "c".repeat(64)))
+    };
+    let good = pins(&[(&a, "rustc-1.99.1-2"), (&b, "rustc-1.100.1-13")]).expect("each toolchain has its own build");
+    assert_eq!(good, [("rustc-1.100.1-13".to_owned(), b.clone()), ("rustc-1.99.1-2".to_owned(), a.clone())]);
+    let other = (b.as_str(), "rustc-1.100.1-2");
+    for (bad, why) in [
+        (vec![other], "no backend for 1.99.1"),
+        (vec![other, (&a, "rustc-1.99.1")], "build 1, which was replaced"),
+        (vec![other, (&a, "rustc-1.99.1-1")], "no such tag"),
+        (vec![other, (&a, "rustc-1.99.1-02")], "no such tag"),
+        (vec![other, (&a, "rustc-1.99.1-")], "no number"),
+        (vec![other, (&a, "rustc-1.99.10-2")], "another toolchain's tag"),
+        (vec![other, (&a, "1.99.1-2")], "not the tag"),
+        (vec![other, (&b, "rustc-1.99.1-2")], "the other toolchain's sum"),
+        (vec![other, (&a[1..], "rustc-1.99.1-2")], "a cut sum"),
+        (vec![other, (&a, "rustc-1.99.1-2"), (&"d".repeat(64), "rustc-1.99.1-3")], "two builds of one toolchain"),
+        (vec![other, (&a, "rustc-1.99.1-2"), (&"d".repeat(64), "rustc-1.98.0-2")], "a toolchain the image lacks"),
+    ] {
+        assert!(pins(&bad).is_err(), "{why}: {bad:?}");
+    }
+}
+
 /// MSRV policy (docs/development.md#msrv): `rust-version` is the pinned toolchain's minor version,
 /// and clippy's `msrv` says the same, so a toolchain bump moves all three together.
 #[test]
@@ -1383,6 +1465,69 @@ async fn run_job_on(
             .expect("mek job")
     };
     tokio::task::spawn_blocking(run).await.expect("join")
+}
+
+/// On a slot, each Cranelift backend builds in a directory of its own and the one before it goes (#404): cargo would take
+/// the old one's output as fresh. LLVM's stays, and a backend with no name keeps nothing. `brrrlift` and `cargo` are
+/// stand-ins that say where they build; `prepare` installs the backend, so it must be asked after that.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_keeps_a_slots_cranelift_output_for_one_backend_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("mek-job-cranelift");
+    let (server, board) = job_server(&scratch).await;
+    let cache = scratch.join("cache");
+    let bin = cache.join("cargo/bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let build = "mkdir -p \"$CARGO_TARGET_DIR/debug\" && echo built in \"$CARGO_TARGET_DIR\"";
+    let brrrlift =
+        format!("#!/bin/sh\nb=\"${{0%/*}}/backend\"\nif [ \"$1\" = path ]; then [ -s \"$b\" ] && echo \"$b\"; else {build}; fi\n");
+    for (name, text) in [("brrrlift", brrrlift), ("cargo", format!("#!/bin/sh\n{build}\n"))] {
+        std::fs::write(bin.join(name), text).expect("a stand-in");
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+    let target = cache.join("target");
+    let there = || {
+        let mut names: Vec<String> =
+            std::fs::read_dir(&target).expect("target").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let cranelift: &[&str] = &["brrrlift", "cargo", "build"];
+    let mut seen = Vec::new();
+    for (id, argv, backend) in [
+        ("cccccc01", &["cargo", "build"][..], "one"),
+        ("cccccc02", cranelift, "one"),
+        ("cccccc03", cranelift, "one"),
+        ("cccccc04", cranelift, "two"),
+        ("cccccc05", &["env", "CARGO_INCREMENTAL=0", "brrrlift", "cargo", "build"], "two"),
+        ("cccccc06", cranelift, ""),
+    ] {
+        let mut spec = job_spec(&server, id, argv, 60);
+        spec.prepare = vec![["sh", "-c", "printf %s \"$1\" >\"$CARGO_HOME/bin/backend\"", "sh", backend].map(str::to_owned).to_vec()];
+        let posted = board.post(spec);
+        let token = posted.token.clone();
+        let out = run_job_on(&server, &scratch, id, &token, Some(&cache)).await;
+        if refused_here(&out) {
+            return;
+        }
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{id}: {report:?}\n{log}");
+        let built = log.lines().find_map(|l| l.strip_prefix("built in ")).unwrap_or_else(|| panic!("{id}: {log}")).to_owned();
+        seen.push((built, there()));
+    }
+    let dir = |i: usize| seen[i].0.strip_prefix(&format!("{}/", target.display())).unwrap_or_default().to_owned();
+    assert_eq!(seen[0], (target.display().to_string(), vec!["debug".to_owned()]), "LLVM's own");
+    assert!(dir(1).starts_with("brrrlift-"), "{seen:?}");
+    assert_eq!(seen[1], seen[2], "the same backend finds its output");
+    assert_ne!(dir(1), dir(3), "another backend never does");
+    assert_eq!(seen[3].1, [dir(3), "debug".to_owned()], "the old one is gone, LLVM's is there");
+    assert_eq!(seen[3], seen[4], "behind an `env` too");
+    assert_eq!(dir(5), "brrrlift-unnamed");
+    assert_eq!(seen[5].1, ["debug"], "a backend with no name keeps nothing");
+    server.shutdown().await;
 }
 
 /// `mek job` reads its spec, unpacks the source, runs the command with only the spec's environment,
