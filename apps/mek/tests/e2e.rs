@@ -1297,6 +1297,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         time_limit_secs: limit,
         overlay: Vec::new(),
         git: false,
+        packages: None,
         network: mek_machines::job::Network::None,
         handoff: None,
     }
@@ -1657,10 +1658,8 @@ fn real(cmd: &[String], dir: &std::path::Path, home: &std::path::Path) -> std::p
     let argv: Vec<String> = cmd.iter().map(|a| a.replace("~/", &format!("{}/", home.display()))).collect();
     #[expect(clippy::disallowed_methods, reason = "runs the cargo nextest that a machine runs, on a fixture")]
     let mut command = std::process::Command::new(&argv[0]);
-    command.args(&argv[1..]).current_dir(dir).env("CARGO_TERM_COLOR", "never");
-    for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_MAKEFLAGS", "MAKEFLAGS"] {
-        command.env_remove(name);
-    }
+    command.args(&argv[1..]);
+    in_fixture(&mut command, dir);
     // Not the outer nextest's profile, run id or archive: the fixture's own run is another.
     for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
         command.env_remove(name);
@@ -2823,7 +2822,10 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let set = ok(settings_command(&server, SETTINGS_ADMIN, &["set", "trust", "local", "--owner", "acme"]));
     assert_eq!(set, "acme: trust unset -> local; trust is local (from tenant)\n");
     let list = ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets"]));
-    assert_eq!(list, "boxes  off    server\ntrust  local  tenant\nnav    solo   server\ngrotz  -      server\n");
+    assert_eq!(
+        list,
+        "boxes     off    server\ntrust     local  tenant\nnav       solo   server\ngrotz     -      server\npackages  all    server\n"
+    );
     let json: Value =
         serde_json::from_str(&ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets", "--json", "settings"])))
             .expect("json");
@@ -2834,6 +2836,12 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("403"), "{refused:?}");
     let bad = settings_command(&server, SETTINGS_ADMIN, &["set", "trust", "maybe", "-R", "acme/widgets"]);
     assert!(String::from_utf8_lossy(&bad.stderr).contains("can't be `maybe`"), "{bad:?}");
+
+    // Packages are names from mek's list, which a refusal shows.
+    let package = settings_command(&server, SETTINGS_ADMIN, &["set", "packages", "nasm,openssl", "-R", "acme/widgets"]);
+    assert!(String::from_utf8_lossy(&package.stderr).contains("mek's list separated by commas: ffmpeg, mold, nasm"), "{package:?}");
+    let package = ok(settings_command(&server, SETTINGS_ADMIN, &["set", "packages", "nasm,ffmpeg", "-R", "acme/widgets"]));
+    assert_eq!(package, "acme/widgets: packages unset -> ffmpeg,nasm; packages is ffmpeg,nasm (from repository)\n");
 
     // Where a new member starts in the app is the tenant's to say, never a repository's.
     let nav = settings_command(&server, SETTINGS_ADMIN, &["set", "nav", "team", "-R", "acme/widgets"]);
@@ -3584,15 +3592,20 @@ fn cargo_doc(root: &std::path::Path, packages: &[&str], flags: &str) -> std::pro
     in_fixture(&mut cargo, root).env("RUSTDOCFLAGS", flags).output().expect("cargo doc")
 }
 
-/// `command` in the fixture at `root`, without what the outer cargo set.
+/// `command`, a cargo, in the fixture at `root`, without what the outer cargo set or the host configures: every child
+/// cargo of a test starts here.
 fn in_fixture<'a>(command: &'a mut std::process::Command, root: &std::path::Path) -> &'a mut std::process::Command {
-    command.current_dir(root).env("CARGO_TERM_COLOR", "never");
+    // The target directory is the fixture's own `target/`, whatever the host's `~/.cargo/config.toml` says: an
+    // environment variable beats the file.
+    command.current_dir(root).env("CARGO_TERM_COLOR", "never").env("CARGO_TARGET_DIR", root.join("target"));
     // The host's git settings are not the fixture's.
     command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
-    // Not the outer cargo's: its target directory, flags and jobserver are not the fixture's.
+    // Not the outer cargo's, nor the host's: its flags, incremental mode, target and jobserver are not the fixture's.
     for name in [
-        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET",
         "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_INCREMENTAL",
         "RUSTFLAGS",
         "RUSTDOCFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",

@@ -132,9 +132,17 @@ now almost all before the command: the push reaching mek, the machine's start an
 ([hosting.md](hosting.md)):
 
 - Ubuntu 24.04, pinned by digest, as GitHub's runners: a tenant's C dependencies build here as there.
-- The system packages in [packages.txt](../ci/machine/packages.txt). A pipeline can't install anything;
-  a repository that needs a package asks for it there, and adding one is a mek release (owner's choice,
-  [#164](https://github.com/tinkworks/mek/issues/164)).
+- The system packages in [packages.txt](../ci/machine/packages.txt), which every job sees. A pipeline can't install
+  anything.
+- mek's list, [listed-packages.txt](../ci/machine/listed-packages.txt): the packages a repository names in its
+  [`packages` setting](settings.md#packages), each pinned to a version (`name=version`; a version apt doesn't have fails
+  the build), in a layer of their own near the end. Each one's programs are in `/opt/mek/packages/<name>`, and
+  `/usr/bin/<program>` is a link: `mek job` points it at the program for a named package, or for every package while the setting isn't set, and else at a script that fails
+  and says which setting names it. So Bazel's fixed `PATH`, an absolute path and clang's search for `ld.mold` all find the
+  same thing. It tells a repository what to name and is no wall: a job can still run the file under `/opt/mek`. A warm
+  slot's build directory outlives a change of the setting, so a build script cargo doesn't run again keeps what it made; nor does
+  Bazel's remote cache know which packages an action's job saw.
+  To add a package: a line there, one in `crates/mek-core/src/packages.rs`, and a release.
 - The Rust toolchains in [toolchains.txt](../ci/machine/toolchains.txt) with clippy and rustfmt, in
   `/opt/rustup`. A repository that pins another installs it in the job's network phase: the machine runs one
   job, so `/opt/rustup` belongs to the job's user.
@@ -324,6 +332,7 @@ On 2026-12-19, in a cloud dev container (x86_64), built with `docker build -f ci
 | Image, gzip -1 (`docker save \| gzip -1 \| wc -c`) | 897 MB: a Fly host pulls this once, then keeps it |
 | Cold build | about 3 minutes; a deploy that changes only mek rebuilds the last layers |
 | The machine functions' tools (2026-12-19, layers built alone on `ubuntu:24.04` with `docker build`) | 70 MB unpacked: shellcheck 16 MB, shfmt 3.6 MB, actionlint 6 MB, zizmor 40 MB, cargo-llvm-cov 4.6 MB; yamllint 47 MB on a bare Ubuntu with its Python, less here where packages.txt has python3 |
+| mek's list (ffmpeg, mold, nasm), 2026-12-20, the layer built alone on the base and packages.txt's layer for linux/amd64 on an arm64 Mac (`docker build --platform linux/amd64`, then each layer's size in `docker save`'s output) | 435 MB unpacked, 157 MB gzipped, nearly all of it what they depend on (their programs are 23 MB, `du -sm /opt/mek`); packages.txt's layer without them is 718 MB, 244 MB gzipped. The image had all three before, in that layer |
 | A job: repo-rules at 03c924e, `cargo fetch --locked` then `cargo nextest run --offline` | 11.4 s in all: spec 4 ms, fetch and unpack 1.4 s, prepare and run 9.4 s; 49 of 50 tests passed |
 
 The test that failed reads `git ls-files`: a tarball has no `.git`. A job that reads git gets one on any machine

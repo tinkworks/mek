@@ -1,0 +1,7 @@
+# mek's list: the packages a repository may name in its `packages` setting (docs/settings.md, the owner's decision in
+# #164). Every machine has them, and a job sees only those its repository names. Adding one is a mek release: a line
+# here and one in crates/mek-core/src/packages.rs (a test compares them). One per line, sorted, as apt takes it:
+# NAME=VERSION, from Ubuntu 24.04's `noble` pocket, which keeps a version when `noble-updates` has a newer one.
+ffmpeg=7:6.1.1-3ubuntu5
+mold=2.30.0+dfsg-1build1
+nasm=2.16.01-1build1

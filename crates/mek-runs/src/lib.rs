@@ -631,8 +631,11 @@ pub trait Store: Send + Sync {
     /// The job of this call: the one the run already has, or a new one. If it has no answer yet and an earlier
     /// job has one that it may use, it gets that. The work of a job without an answer is the caller's to do.
     ///
-    /// A restart begins work without a machine again, perhaps in another version of mek, so the job then gets
-    /// the new call's inputs. Work on a machine goes on, and keeps those it began with.
+    /// **An answer is stored only under the inputs of what really ran.** A restart begins work without a machine
+    /// again, perhaps in another version of mek, so the job then gets the new call's inputs. A machine may go on with
+    /// what it began with, or be gone and another start with what holds now (a setting, the image's tools), and the
+    /// store can't tell which. So a machine job without an answer that is called with other inputs than it has loses
+    /// them for good: its answer counts for its own run and is never reused.
     fn call<'a>(&'a self, held: Held, call: &'a Call) -> BoxFut<'a, Result<Job, Error>>;
 
     /// Keeps a local answer for the jobs of its pull request that may use it, and returns its number. The same

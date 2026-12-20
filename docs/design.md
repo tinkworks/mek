@@ -75,10 +75,14 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   [#475](https://github.com/tinkworks/mek/issues/475)): the fetch cache, `bazel()` results, later `main/`. One run at a
   time per repository, always at the newest commit, counted toward the monthly limit
   ([Main's own run](#mains-own-run)). Until then `ci.yml` alone judges main, and it still does.
+- mek keeps the list of system packages (owner, 2026-12-20, [#164](https://github.com/tinkworks/mek/issues/164)): a
+  repository's settings name packages from a short list that mek pins and ships in its image, starting with `nasm`,
+  `mold` and `ffmpeg` ([settings.md](settings.md#packages)). Adding one is a mek release. A tenant can't bring its own
+  image. A repository that names none explicitly keeps all of them for now; the default becomes `none` once every
+  repository has named its own.
 
 Decided without asking the owner, who was told and hasn't objected: the $25 is everything mek spends on
-Fly for itself, its own server included. And a machine's system packages are mek's: a short list in mek's
-image ([machines.md](machines.md)), which a repository asks to grow; adding one is a mek release ([#164](https://github.com/tinkworks/mek/issues/164), 2026-12-19).
+Fly for itself, its own server included.
 
 Everything else is a **proposal**.
 
@@ -90,8 +94,9 @@ Everything else is a **proposal**.
    reads the pipeline file in them and runs it. Each call of one of mek's functions is a job.
 3. A job with the same inputs as one that passed before gets that answer. If it needs a machine, only an
    answer from [the same pull request or from main](#who-may-write-the-cache) counts. Its inputs are the
-   files it can read, its arguments, mek's version, which fixes the version of every tool, and for a job
-   that uses Rust the version of that ([a new one](#a-new-rust-version)).
+   files it can read, its arguments, mek's version, which fixes the version of every tool, the system packages
+   its repository names with their versions ([settings.md](settings.md#packages)), and for a job that uses Rust the
+   version of that ([a new one](#a-new-rust-version)).
 4. Some jobs need only paths and a few files from GitHub's API, and mek answers them itself. For the
    others it starts one machine for the whole run.
 5. Each job gets a check on the commit. The required one, `mek`, is mek's own verdict.
@@ -210,6 +215,11 @@ keeps the jobs in Postgres, each under its run, function and arguments, and afte
 program again from its first line. A call it has seen gets the same job or its answer, so nothing
 starts twice; a test does this to the example. If the new build makes a call differently, that is a new job, and
 the run's verdict no longer counts the old one. Machines run on and report when mek is back.
+
+**An answer is stored only under the inputs of what really ran.** What names a job's inputs can change under an open
+run: the new build has other tools, or a setting was changed. A job without a machine runs again, with the inputs as they
+are now. A machine job may get the report of the machine that ran on, or a new machine, and the store can't tell which:
+called again with other inputs than it has, it loses them, so its answer counts for its own run and is never reused.
 
 psychoscript cancels a program's jobs when its run is dropped. mek must not let a shutdown do that.
 

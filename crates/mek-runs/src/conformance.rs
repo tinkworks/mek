@@ -541,20 +541,37 @@ pub async fn only_a_later_mek_takes_over(s: &dyn Store) {
     }
 }
 
-/// A deploy between the two calls: the second mek does the work, so the answer is for its inputs.
+/// A deploy or a changed setting between the two calls. Work without a machine is the second mek's, so the answer is for
+/// its inputs; a machine may have run with either, so the answer is for none, and nobody gets it.
 pub async fn work_that_begins_again_has_new_inputs(s: &dyn Store) {
-    let inputs = |call: &Call| call.inputs;
     let held = opened(s, &about("conformance/versions", Scope::Main, 1)).await;
+    // A run for each of the inputs asked for later: a run that has the call already doesn't look again.
+    let later = opened(s, &about("conformance/versions", Scope::Main, 2)).await;
+    let last = opened(s, &about("conformance/versions", Scope::Main, 3)).await;
     for machine in [false, true] {
         let name = if machine { "test" } else { "lint" };
         let (one, two) = (call(name, machine, Some("1")), call(name, machine, Some("2")));
         let first = s.call(held, &one).await.expect("call");
         let then = s.call(held, &two).await.expect("call");
-        assert_eq!((then.id, then.inputs), (first.id, inputs(if machine { &one } else { &two })), "machine: {machine}");
+        assert_eq!((then.id, then.inputs), (first.id, if machine { None } else { two.inputs }), "machine: {machine}");
+        // The first inputs again, as when a setting is changed back: what ran in between isn't known to be theirs.
+        let back = s.call(held, &one).await.expect("call");
+        assert_eq!(back.inputs, if machine { None } else { one.inputs }, "machine: {machine}");
+        let then = if machine { back } else { s.call(held, &two).await.expect("call") };
         s.finish(held, first.id, 1, &answer(Outcome::Passed)).await.expect("finish");
         assert_eq!(s.call(held, &call(name, machine, Some("3"))).await.expect("call").inputs, then.inputs, "an answer keeps its inputs");
+        assert_eq!(s.call(later, &one).await.expect("call").answer_from, None, "machine: {machine}");
+        assert_eq!(s.call(last, &two).await.expect("call").answer_from, (!machine).then_some(first.id), "machine: {machine}");
     }
+    // Called again with the inputs it has, as by any restart, a machine job keeps them, and its answer is reused.
+    let same = call("same", true, Some("1"));
+    let first = s.call(held, &same).await.expect("call");
+    assert_eq!(s.call(held, &same).await.expect("call").inputs, same.inputs);
+    s.finish(held, first.id, 1, &answer(Outcome::Passed)).await.expect("finish");
+    assert_eq!(s.call(later, &same).await.expect("call").answer_from, Some(first.id));
     s.end(held, Ending::Done, "").await.expect("end");
+    s.end(later, Ending::Done, "").await.expect("end");
+    s.end(last, Ending::Done, "").await.expect("end");
 }
 
 /// A finished run's timing is stored once and read back whole: a second write (a verdict posted
