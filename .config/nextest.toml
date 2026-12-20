@@ -9,7 +9,13 @@ slow-timeout = { period = "10s", terminate-after = 3 }
 leak-timeout = { period = "500ms", result = "fail" }
 
 # A heavy test joins a test group (`[test-groups]`, a cap on how many run at once) with a reason; a
-# slow test gets its own override with a reason, never a global timeout bump. None does yet.
+# slow test gets its own override with a reason, never a global timeout bump.
+
+# The vouch store's contract on pgmem: some 400 statements and 150 changes of level, each a transaction
+# under two advisory locks, all of it CPU in the in-process server (the limits it checks are 50 and 100).
+[[profile.default.overrides]]
+filter = 'test(=vouches_on_test_backend)'
+slow-timeout = { period = "30s", terminate-after = 4 }
 
 [profile.ci]
 fail-fast = false

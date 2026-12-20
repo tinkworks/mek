@@ -18,6 +18,7 @@ mod health;
 pub mod local;
 pub mod machine_jobs;
 pub mod mail;
+pub mod people;
 pub mod provenance;
 pub mod requests;
 pub mod runners;

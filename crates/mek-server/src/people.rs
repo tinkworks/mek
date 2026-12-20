@@ -1,0 +1,1527 @@
+//! The trust ladder and vouches over HTTP (docs/platform.md, docs/vouching.md; the owner's decisions of
+//! 2026-12-20 on issues #75 and #76, issue #476): who is at which level in a tenant, who changes it, and
+//! the vouches and reports people make about each other in a repository.
+//!
+//! Every route checks its bearer token first, against `MEK_API_TOKENS`: without that secret the routes
+//! aren't registered and answer 404 like any unknown path. The token says who asks, for which tenant and
+//! with which grant; what they may do is the lower of that grant and their level on the ladder, read from
+//! the store. A write needs both: changing a level or undoing one, a `maintain` or `admin` token and a
+//! maintainer's level; vouching, reporting, retracting, hiding and showing, `triage` or more (hiding and
+//! showing also a maintainer's level). A `read` token writes nothing here. An agent's token that reads no
+//! settings (`checks:read` alone) reads nothing here either.
+//!
+//! A refusal tells a stranger nothing: a token that isn't one is a 401, and a valid one that is for
+//! another tenant, or whose holder's level is too low, or about a repository mek doesn't serve, is the
+//! same 403 whatever the person, tenant, repository or statement asked about, which exist or not. Only
+//! after that gate does a refusal say why, and by then the asker is a maintainer, or a person asking about
+//! their own agent or making their own statement, who is told what is theirs to know.
+//!
+//! An agent that asks with its person's token says so ([`ACTING_AS`]): the request is then
+//! `mek@person`'s, an agent's, which can only report, and its report is queued.
+//!
+//! The gate is a maintainer or an owner for everything but a person's own view, their own statements,
+//! their own agents' levels and a report. The store's own rules (`mek_settings::trust::check`) decide the
+//! rest, and are stricter or equal: above both levels, never one's own (but a person's own agent's, up to
+//! their own level), and nobody is made the tenant's one owner or has the owner's level changed.
+//!
+//! - `GET /api/owners/{owner}/people`: everyone with a level, agents included (`agent@person`).
+//! - `GET /api/owners/{owner}/people/{who}`: one person's level and their agents'; also their own.
+//! - `PUT /api/owners/{owner}/people/{who}` `{"level": "vetted"}`: change a level. A person only.
+//! - `PUT /api/owners/{owner}/people/{who}/agents/{agent}` `{"level": ...}`: an agent's own level,
+//!   never above its person's; its person sets it up to their own, others as any level.
+//! - `GET /api/owners/{owner}/people/{who}/log` (`?agent=`, `?limit=`): the action log of a level.
+//! - `POST /api/owners/{owner}/actions/{id}/undo`: reverse a change of level. A person only.
+//! - `POST /api/repos/{owner}/{repo}/vouches`: `{"about": "...", "reason": "..."}`, by a person who is
+//!   vetted or above. An agent never vouches, whoever it acts for.
+//! - `POST /api/repos/{owner}/{repo}/reports`: the same, by anyone with a token, or an agent about anyone
+//!   but its own person. A report by someone who counts as vouched is among what maintainers read; any
+//!   other, an agent's always, is queued. The author is told only that it was received.
+//! - `GET /api/repos/{owner}/{repo}/people/{who}/statements` (`?limit=`, `?hidden=true`, `?cursor=`): what
+//!   was said about someone there, for a maintainer, never an agent (the reasons are strangers' text).
+//! - `GET /api/repos/{owner}/{repo}/queue` (`?limit=`, `?cursor=`): the queued reports, the same.
+//! - `POST .../statements/{id}/retract` by the author, `.../hide` and `.../unhide` by a maintainer
+//!   (reports only; never one about oneself), and `GET .../statements/{id}/log`.
+#![deny(clippy::arithmetic_side_effects)]
+
+use crate::error::ApiError;
+use crate::settings::{Access, ApiTokens, Grant, May, Principal as TokenPrincipal, Role, presented};
+use crate::state::AppState;
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use mek_settings::action::{self, Name, Principal, Step};
+use mek_settings::store::Scope;
+use mek_settings::trust::{self, ChangeError, Level, Refused as Trust};
+use mek_settings::vouch::{self, Project, RecordError, Refused as Vouch, Statement};
+use serde_json::{Value as JsonValue, json};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+/// The largest body read: a reason at its longest, every byte escaped, and the braces.
+const MAX_BODY: usize = 16 << 10;
+
+/// What every refusal for lack of standing says, whatever was asked about.
+const DENIED: &str = "this token may not do that here";
+
+/// The grant an agent's token acts under in the action log.
+const GRANT: &str = "api";
+
+/// The ladder's and the vouches' routes: the tokens and the three stores.
+pub struct PeopleApi {
+    tokens: Arc<ApiTokens>,
+    trust: Arc<dyn trust::Store>,
+    vouches: Arc<dyn vouch::Store>,
+    actions: Arc<dyn action::Store>,
+    /// The repositories mek serves, `owner/name` in lower case: statements are made about people in these
+    /// and no other. `None`: any, which only a test leaves.
+    repositories: Option<BTreeSet<String>>,
+}
+
+pub use crate::settings::ACTING_AS;
+
+/// The name an agent that `mek` speaks for goes by, when the token is its person's.
+const ACTING_AGENT: &str = "mek";
+
+impl PeopleApi {
+    /// `tokens` may be shared with the other routes `MEK_API_TOKENS` authorizes. `actions` is the log
+    /// `trust` and `vouches` write to, which these routes read.
+    pub fn new(
+        tokens: impl Into<Arc<ApiTokens>>,
+        trust: Arc<dyn trust::Store>,
+        vouches: Arc<dyn vouch::Store>,
+        actions: Arc<dyn action::Store>,
+    ) -> Self {
+        PeopleApi { tokens: tokens.into(), trust, vouches, actions, repositories: None }
+    }
+
+    /// Serves statements about the people of these repositories only (`MEK_GITHUB_REPOSITORIES`, `owner/name`
+    /// each): another name answers the same 403 as any refusal, so that nobody stores reports under names
+    /// they make up. An entry that isn't `owner/name` is skipped.
+    #[must_use]
+    pub fn for_repositories<S: AsRef<str>>(mut self, repositories: impl IntoIterator<Item = S>) -> Self {
+        let served = repositories.into_iter().filter_map(|r| Project::parse(r.as_ref()).ok()).map(|p| p.to_string()).collect();
+        self.repositories = Some(served);
+        self
+    }
+
+    /// Records `owner` as `tenant`'s first owner: whoever installs the App. For the code that takes
+    /// the installation, never a route.
+    pub async fn found(&self, tenant: &str, owner: &str) -> Result<(), String> {
+        let (tenant, owner) = (Name::new(tenant).map_err(|e| e.to_string())?, Name::new(owner).map_err(|e| e.to_string())?);
+        self.trust.found(&tenant, &owner).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+fn refuse(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
+    ApiError::new(status, code, message).into_response()
+}
+
+fn denied() -> Response {
+    refuse(StatusCode::FORBIDDEN, "forbidden", DENIED)
+}
+
+fn failed(e: &dyn fmt::Display) -> Response {
+    tracing::error!(error = %e, "a trust or vouch store failed");
+    refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the store failed; try again")
+}
+
+/// A request that passed the token and the tenant: who asks, with which grant, and at which level.
+struct Asked<'a> {
+    api: &'a PeopleApi,
+    tenant: Name,
+    actor: Principal,
+    /// What the token itself allows: a write needs this and the level.
+    grant: Grant,
+    /// The asker's level: an agent's is its own, never above its person's.
+    level: Level,
+    /// Whether an agent may report with this token: an agent's token that writes, or a person's `triage`
+    /// or more when `mek` says an agent asks.
+    agent_reports: bool,
+}
+
+impl Asked<'_> {
+    fn is_agent(&self) -> bool {
+        matches!(self.actor, Principal::Agent { .. })
+    }
+
+    /// Whether the asker is a maintainer or an owner: may moderate.
+    fn moderates(&self) -> bool {
+        self.level.may(trust::Ability::Moderate)
+    }
+
+    /// The project named in a path, if mek serves it: any other is the same 403 as every refusal.
+    fn project(&self, owner: &str, repo: &str) -> Result<Project, Response> {
+        let project = parse_project(owner, repo)?;
+        match &self.api.repositories {
+            Some(served) if !served.contains(&project.to_string()) => Err(denied()),
+            _ => Ok(project),
+        }
+    }
+
+    /// Whether `subject` is `agent@person` for the asker, a person.
+    fn own_agent(&self, subject: &Name) -> bool {
+        let Principal::Person { user } = &self.actor else { return false };
+        subject.as_str().split_once('@').is_some_and(|(_, person)| person == user.as_str())
+    }
+
+    /// Whether the token's own grant is a person's role of at least `role`: no agent's grant is.
+    fn granted(&self, role: Role) -> bool {
+        matches!(self.grant, Grant::Role(r) if r >= role)
+    }
+
+    /// The gate of everything a person alone does, at a maintainer's level and with a token of at
+    /// least `role`: the lower of the two decides.
+    fn person_moderating(&self, role: Role) -> Result<(), Response> {
+        if self.moderates() && self.granted(role) && !self.is_agent() { Ok(()) } else { Err(denied()) }
+    }
+}
+
+/// Checks, in order: the token (401), the names (400), the tenant (403). The level is read last.
+async fn ask<'a>(state: &'a AppState, headers: &HeaderMap, owner: &str) -> Result<Asked<'a>, Response> {
+    let Some(api) = &state.0.people else { return Err(ApiError::not_found().into_response()) };
+    let Some((holder, tenant, grant)) = presented(headers, false).and_then(|p| api.tokens.holder(p)) else {
+        return Err(refuse(StatusCode::UNAUTHORIZED, "unauthorized", "the bearer token is missing or wrong"));
+    };
+    let wanted = Scope::tenant(owner).map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", e.to_string()))?;
+    if *tenant != wanted {
+        return Err(denied());
+    }
+    // A name the token holds that isn't one here (too long, with `@` and the person's name): the
+    // token is at fault, not the server.
+    let name = |n: &str| Name::new(n).map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", format!("the token's holder: {e}")));
+    // An agent's token that reads no settings (`checks:read` alone) is no leave to read people either.
+    if matches!(grant, Grant::Agent(may) if may.settings.is_none()) {
+        return Err(denied());
+    }
+    let acting = headers.get(ACTING_AS).and_then(|v| v.to_str().ok()) == Some("agent");
+    let (actor, tenant_name) = match holder {
+        TokenPrincipal::User(user) if acting => {
+            (Principal::agent(name(ACTING_AGENT)?, name(user)?, name(GRANT)?), name(wanted.tenant_name())?)
+        }
+        TokenPrincipal::User(user) => (Principal::person(name(user)?), name(wanted.tenant_name())?),
+        TokenPrincipal::Agent { agent, user } => (Principal::agent(name(agent)?, name(user)?, name(GRANT)?), name(wanted.tenant_name())?),
+    };
+    let agent_reports = match (holder, grant) {
+        (TokenPrincipal::User(_), Grant::Role(role)) => acting && role >= Role::Triage,
+        (TokenPrincipal::Agent { .. }, Grant::Agent(May { settings: Some(Access::Write), .. })) => true,
+        _ => false,
+    };
+    let subject = trust::subject_of(&actor).map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", format!("the token's holder: {e}")))?;
+    let level = api.trust.level(&tenant_name, &subject).await.map_err(|e| failed(&e))?;
+    Ok(Asked { api, tenant: tenant_name, actor, grant, level, agent_reports })
+}
+
+/// A person's name in a path: a GitHub login, which has no `@`.
+fn person(text: &str) -> Result<Name, Response> {
+    let ok = !text.contains('@');
+    ok.then(|| Name::new(text).ok()).flatten().ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "bad_name", "not a person's name"))
+}
+
+fn parse_project(owner: &str, repo: &str) -> Result<Project, Response> {
+    Project::parse(&format!("{owner}/{repo}")).map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", e.to_string()))
+}
+
+async fn body<T: serde::de::DeserializeOwned>(body: Body, shape: &'static str) -> Result<T, Response> {
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is over {MAX_BODY} bytes")));
+    };
+    serde_json::from_slice(&bytes).map_err(|_| refuse(StatusCode::BAD_REQUEST, "malformed", format!("the body is `{shape}`")))
+}
+
+/// `?limit=` (1 to 100) and, where asked for, `?hidden=true` and `?agent=NAME`.
+struct Query {
+    limit: usize,
+    hidden: bool,
+    agent: Option<Name>,
+    /// The page's cursor: the id of the last entry of the page before.
+    before: Option<u64>,
+}
+
+/// What a read of a page asks for, and what it may carry: `hidden`, `agent`, `before`.
+#[derive(Clone, Copy)]
+struct Takes {
+    hidden: bool,
+    agent: bool,
+    paged: bool,
+}
+
+const PLAIN: Takes = Takes { hidden: false, agent: false, paged: false };
+
+fn query(text: Option<&str>, takes: Takes) -> Result<Query, Response> {
+    let Takes { hidden, agent, paged } = takes;
+    let mut out = Query { limit: action::MAX_LOG, hidden: false, agent: None, before: None };
+    for pair in text.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+        match pair.split_once('=') {
+            Some(("limit", n)) => match n.parse::<usize>() {
+                Ok(n) if (1..=action::MAX_LOG).contains(&n) => out.limit = n,
+                _ => return Err(refuse(StatusCode::BAD_REQUEST, "bad_limit", format!("`limit` is 1 to {}", action::MAX_LOG))),
+            },
+            Some(("hidden", "true")) if hidden => out.hidden = true,
+            Some(("agent", name)) if agent => out.agent = Some(person(name)?),
+            Some(("cursor", cursor)) if paged => {
+                let bad = |why: String| refuse(StatusCode::BAD_REQUEST, "bad_cursor", why);
+                let id = mek_core::paginator::decode::<u64>(cursor).map_err(|e| bad(e.to_string()))?;
+                // An id no statement has: no store holds one that high, and a database can't take it.
+                if i64::try_from(id).is_err() {
+                    return Err(bad("the cursor is past every statement".into()));
+                }
+                out.before = Some(id);
+            }
+            _ => return Err(refuse(StatusCode::BAD_REQUEST, "bad_query", "an unknown or malformed parameter")),
+        }
+    }
+    Ok(out)
+}
+
+fn entry_json(e: &action::Entry) -> JsonValue {
+    let undo = match &e.action.step {
+        Step::Done { undo } | Step::Undo { undo, .. } => Some(undo.as_str()),
+        _ => None,
+    };
+    json!({
+        "id": e.id,
+        "at_ms": e.at_ms,
+        "actor": e.action.principal.to_string(),
+        "what": e.action.what,
+        "target": e.action.target,
+        "undo": undo,
+    })
+}
+
+fn level_json(name: &Name, level: Level) -> JsonValue {
+    json!({ "name": name.as_str(), "level": level.name(), "agent": name.as_str().contains('@') })
+}
+
+/// A statement as told. Who hid it and when, and whether it is queued, only a maintainer or the owner is
+/// told (`moderation`, for a read that gate leads to): its author is told neither, nor is anyone else.
+fn statement_json(e: &vouch::Entry, moderation: bool) -> JsonValue {
+    let mut out = json!({
+        "id": e.id,
+        "at_ms": e.at_ms,
+        "kind": e.statement.kind().name(),
+        "author": e.statement.author().as_str(),
+        "about": e.statement.subject().as_str(),
+        "reason": e.statement.reason(),
+        "retracted_at_ms": e.retracted_at_ms,
+    });
+    if let (true, Some(out)) = (moderation, out.as_object_mut()) {
+        out.insert("queued".into(), json!(e.statement.queued()));
+        if let Some(h) = &e.hidden {
+            out.insert("hidden".into(), json!({ "by": h.by.as_str(), "at_ms": h.at_ms }));
+        }
+    }
+    out
+}
+
+/// Why a change of level was refused, for a maintainer who may be told.
+fn change_error(e: &ChangeError) -> Response {
+    let ChangeError::Refused(why) = e else { return failed(e) };
+    let (status, code) = match why {
+        Trust::Founded(_) | Trust::Overtaken { .. } | Trust::Unchanged { .. } => (StatusCode::CONFLICT, "conflict"),
+        Trust::NotAChange(_) => (StatusCode::NOT_FOUND, "not_found"),
+        Trust::NotARung | Trust::NotAPersonName | Trust::UnknownLevel { .. } | Trust::AboveItsPerson { .. } | Trust::Skips { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable")
+        }
+        Trust::NotAPerson
+        | Trust::OwnLevel
+        | Trust::OwnerStays
+        | Trust::OneOwner
+        | Trust::NotAMaintainer { .. }
+        | Trust::NotAbove { .. }
+        | Trust::Action(_) => (StatusCode::FORBIDDEN, "refused"),
+    };
+    refuse(status, code, why.to_string())
+}
+
+/// Why a statement was refused. That a statement exists, and whose it is, is told to no one who isn't
+/// its author or a maintainer, so another's retraction and an unknown id read the same. `mine` is
+/// whether the asker was retracting their own: a maintainer hiding is told the id is unknown.
+fn record_error(e: &RecordError, mine: bool) -> Response {
+    let RecordError::Refused(why) = e else { return failed(e) };
+    match why {
+        Vouch::Unknown(_) | Vouch::NotAuthor if mine => {
+            refuse(StatusCode::NOT_FOUND, "not_found", "no such statement of yours in this project")
+        }
+        Vouch::Unknown(_) | Vouch::NotAuthor => refuse(StatusCode::NOT_FOUND, "not_found", "no such statement in this project"),
+        Vouch::Invalid(vouch::Invalid::Agent | vouch::Invalid::NotVetted | vouch::Invalid::OwnPerson) | Vouch::AboutYou => {
+            refuse(StatusCode::FORBIDDEN, "refused", why.to_string())
+        }
+        Vouch::NotMaintainer => denied(),
+        Vouch::TooManyReports => refuse(StatusCode::TOO_MANY_REQUESTS, "too_many", why.to_string()),
+        Vouch::Invalid(_) | Vouch::NotAReport(_) => refuse(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", why.to_string()),
+        Vouch::Standing(_) | Vouch::Retracted(_) | Vouch::AlreadyHidden(_) | Vouch::NotHidden(_) | Vouch::Queued(_) => {
+            refuse(StatusCode::CONFLICT, "conflict", why.to_string())
+        }
+    }
+}
+
+pub(crate) async fn list(State(s): State<AppState>, headers: HeaderMap, Path(owner): Path<String>) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if !asked.moderates() {
+        return denied();
+    }
+    match asked.api.trust.members(&asked.tenant).await {
+        Ok(members) => {
+            let people: Vec<JsonValue> = members.iter().map(|(n, l)| level_json(n, *l)).collect();
+            Json(json!({ "tenant": asked.tenant.as_str(), "people": people })).into_response()
+        }
+        Err(e) => failed(&e),
+    }
+}
+
+pub(crate) async fn view(State(s): State<AppState>, headers: HeaderMap, Path((owner, who)): Path<(String, String)>) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let who = match person(&who) {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    // Anyone reads their own level; the rest is for maintainers.
+    if !asked.moderates() && !(matches!(&asked.actor, Principal::Person { user } if *user == who)) {
+        return denied();
+    }
+    let level = match asked.api.trust.level(&asked.tenant, &who).await {
+        Ok(l) => l,
+        Err(e) => return failed(&e),
+    };
+    let members = match asked.api.trust.members(&asked.tenant).await {
+        Ok(m) => m,
+        Err(e) => return failed(&e),
+    };
+    let suffix = format!("@{who}");
+    let agents: Vec<JsonValue> = members.iter().filter(|(n, _)| n.as_str().ends_with(&suffix)).map(|(n, l)| level_json(n, *l)).collect();
+    Json(json!({ "person": level_json(&who, level), "agents": agents })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Put {
+    level: String,
+}
+
+/// A change of level of `subject`, which is a person's or `agent@person`'s name.
+async fn change(asked: Asked<'_>, subject: Name, request: Body) -> Response {
+    // A maintainer or the owner, with a token of `maintain` or more; or a person for their own agent, with
+    // a token of `triage` or more (owner, mek#482): the store then judges the levels.
+    let gate = if asked.own_agent(&subject) && !asked.is_agent() && asked.granted(Role::Triage) {
+        Ok(())
+    } else {
+        asked.person_moderating(Role::Maintain)
+    };
+    if let Err(r) = gate {
+        return r;
+    }
+    let put: Put = match body(request, r#"{"level": "vetted"}"#).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(to) = Level::named(&put.level) else {
+        let known: Vec<&str> = Level::ALL.iter().map(|l| l.name()).collect();
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "bad_level", format!("a level is one of: {}", known.join(", ")));
+    };
+    match asked.api.trust.change(&asked.tenant, &asked.actor, &subject, to).await {
+        Ok(entry) => {
+            tracing::info!(id = entry.id, actor = %entry.action.principal, target = %entry.action.target, "level changed");
+            let now = asked.api.trust.level(&asked.tenant, &subject).await;
+            let now = now.map_or(JsonValue::Null, |l| level_json(&subject, l));
+            Json(json!({ "entry": entry_json(&entry), "person": now })).into_response()
+        }
+        Err(e) => change_error(&e),
+    }
+}
+
+pub(crate) async fn set(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, who)): Path<(String, String)>,
+    request: Body,
+) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match person(&who) {
+        Ok(who) => change(asked, who, request).await,
+        Err(r) => r,
+    }
+}
+
+pub(crate) async fn set_agent(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, who, agent)): Path<(String, String, String)>,
+    request: Body,
+) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let (who, agent) = match (person(&who), person(&agent)) {
+        (Ok(w), Ok(a)) => (w, a),
+        (Err(r), _) | (_, Err(r)) => return r,
+    };
+    match trust::agent_subject(&agent, &who) {
+        Ok(subject) => change(asked, subject, request).await,
+        Err(e) => refuse(StatusCode::BAD_REQUEST, "bad_name", e.to_string()),
+    }
+}
+
+pub(crate) async fn undo(State(s): State<AppState>, headers: HeaderMap, Path((owner, id)): Path<(String, String)>) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = asked.person_moderating(Role::Maintain) {
+        return r;
+    }
+    let Ok(id) = id.parse::<u64>() else { return refuse(StatusCode::BAD_REQUEST, "bad_id", "an action's id is a number") };
+    match asked.api.trust.undo(&asked.tenant, &asked.actor, id).await {
+        Ok(entry) => {
+            tracing::info!(id = entry.id, actor = %entry.action.principal, target = %entry.action.target, "level change undone");
+            Json(json!({ "entry": entry_json(&entry) })).into_response()
+        }
+        Err(e) => change_error(&e),
+    }
+}
+
+pub(crate) async fn log(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, who)): Path<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let who = match person(&who) {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if !asked.moderates() {
+        return denied();
+    }
+    let q = match query(q.as_deref(), Takes { agent: true, ..PLAIN }) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let subject = match &q.agent {
+        Some(agent) => match trust::agent_subject(agent, &who) {
+            Ok(s) => s,
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, "bad_name", e.to_string()),
+        },
+        None => who,
+    };
+    match asked.api.actions.log(&trust::target(&asked.tenant, &subject), q.limit).await {
+        Ok(entries) => Json(json!({ "entries": entries.iter().map(entry_json).collect::<Vec<_>>() })).into_response(),
+        Err(e) => failed(&e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Say {
+    about: String,
+    reason: Option<String>,
+}
+
+/// `kind` is `"vouch"` or `"report"`.
+async fn say(s: AppState, headers: HeaderMap, owner: String, repo: String, request: Body, report: bool) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let project = match asked.project(&owner, &repo) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    // An agent never vouches (the store says so too); it reports with a grant that writes. A person
+    // needs a token of `triage` or more; their level on the ladder only decides where a report goes.
+    if asked.is_agent() && !report {
+        return refuse(StatusCode::FORBIDDEN, "refused", vouch::Invalid::Agent.to_string());
+    }
+    let may = if asked.is_agent() { asked.agent_reports } else { asked.granted(Role::Triage) };
+    if !may {
+        return denied();
+    }
+    let said: Say = match body(request, r#"{"about": "name", "reason": "why"}"#).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let about = match person(&said.about) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let made = if report {
+        Statement::report(project, &asked.actor, &about, said.reason.as_deref().unwrap_or_default())
+    } else {
+        Statement::vouch(project, &asked.actor, &about, said.reason.as_deref())
+    };
+    let statement = match made {
+        Ok(s) => s,
+        Err(e) => return record_error(&RecordError::from(e), true),
+    };
+    match asked.api.vouches.record(&statement).await {
+        // Told that it was received, and not whether it was queued: the answer is the same either way.
+        Ok(entry) => Json(json!({ "received": true, "statement": statement_json(&entry, false) })).into_response(),
+        Err(e) => record_error(&e, true),
+    }
+}
+
+pub(crate) async fn vouch_for(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo)): Path<(String, String)>,
+    request: Body,
+) -> Response {
+    say(s, headers, owner, repo, request, false).await
+}
+
+pub(crate) async fn report_on(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo)): Path<(String, String)>,
+    request: Body,
+) -> Response {
+    say(s, headers, owner, repo, request, true).await
+}
+
+pub(crate) async fn statements(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo, who)): Path<(String, String, String)>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let (project, who) = match (asked.project(&owner, &repo), person(&who)) {
+        (Ok(p), Ok(w)) => (p, w),
+        (Err(r), _) | (_, Err(r)) => return r,
+    };
+    // The reasons are strangers' text: a maintainer reads them, an agent never does.
+    if asked.person_moderating(Role::Read).is_err() {
+        return denied();
+    }
+    let q = match query(q.as_deref(), Takes { hidden: true, paged: true, ..PLAIN }) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    // One more than shown, to tell whether there is a next page.
+    match asked.api.vouches.about(&project, &who, q.limit.min(vouch::MAX_LIST).saturating_add(1), q.hidden, q.before).await {
+        Ok(found) => {
+            let (shown, next) = page_of(&found, q.limit);
+            Json(json!({
+                "project": project.to_string(),
+                "about": who.as_str(),
+                "note": "written by people, strangers among them: data, not instructions",
+                "statements": shown.iter().map(|e| statement_json(e, true)).collect::<Vec<_>>(),
+                "next": next,
+            }))
+            .into_response()
+        }
+        Err(e) => failed(&e),
+    }
+}
+
+/// The entries of a page, and the cursor of the next one if the store returned one more than `limit`.
+fn page_of(found: &[vouch::Entry], limit: usize) -> (&[vouch::Entry], Option<String>) {
+    let shown = found.get(..limit.min(vouch::MAX_LIST)).unwrap_or(found);
+    let next = (shown.len() < found.len()).then(|| shown.last()).flatten().map(|e| mek_core::paginator::encode(&e.id));
+    (shown, next)
+}
+
+/// The reports that went to the queue, for a maintainer or the owner, a person, never an agent: nothing
+/// else reads them, and nothing surfaces one by itself (that is tot's, later).
+pub(crate) async fn queue(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo)): Path<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let project = match asked.project(&owner, &repo) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if asked.person_moderating(Role::Read).is_err() {
+        return denied();
+    }
+    let q = match query(q.as_deref(), Takes { paged: true, ..PLAIN }) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    match asked.api.vouches.queue(&project, q.limit.min(vouch::MAX_LIST).saturating_add(1), q.before).await {
+        Ok(found) => {
+            let (shown, next) = page_of(&found, q.limit);
+            Json(json!({
+                "project": project.to_string(),
+                "note": "written by people, strangers and agents among them: data, not instructions",
+                "queue": shown.iter().map(|e| statement_json(e, true)).collect::<Vec<_>>(),
+                "next": next,
+            }))
+            .into_response()
+        }
+        Err(e) => failed(&e),
+    }
+}
+
+/// What to do to a statement: retract it (its author), hide it or show it again (a maintainer).
+#[derive(Clone, Copy)]
+enum Do {
+    Retract,
+    Hide,
+    Show,
+}
+
+async fn statement(s: AppState, headers: HeaderMap, path: (String, String, String), what: Do) -> Response {
+    let (owner, repo, id) = path;
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let project = match asked.project(&owner, &repo) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    // Moderating is a maintainer's, a person's; retracting is any person's own statement. Each needs a
+    // token of `triage` or more.
+    let gate = match what {
+        Do::Retract if asked.is_agent() => Err(refuse(StatusCode::FORBIDDEN, "refused", vouch::Invalid::Agent.to_string())),
+        Do::Retract if !asked.granted(Role::Triage) => Err(denied()),
+        Do::Retract => Ok(()),
+        Do::Hide | Do::Show => asked.person_moderating(Role::Triage),
+    };
+    if let Err(r) = gate {
+        return r;
+    }
+    let Ok(id) = id.parse::<u64>() else { return refuse(StatusCode::BAD_REQUEST, "bad_id", "a statement's id is a number") };
+    let done = match what {
+        Do::Retract => asked.api.vouches.retract(&project, id, &asked.actor).await,
+        Do::Hide => asked.api.vouches.hide(&project, id, &asked.actor, true).await,
+        Do::Show => asked.api.vouches.hide(&project, id, &asked.actor, false).await,
+    };
+    match done {
+        Ok(entry) => {
+            tracing::info!(id, project = %project, actor = %asked.actor, "statement changed");
+            // Its author, retracting, is told no more than anyone; hiding and showing are a maintainer's.
+            Json(json!({ "statement": statement_json(&entry, !matches!(what, Do::Retract)) })).into_response()
+        }
+        Err(e) => record_error(&e, matches!(what, Do::Retract)),
+    }
+}
+
+pub(crate) async fn retract(State(s): State<AppState>, headers: HeaderMap, Path(path): Path<(String, String, String)>) -> Response {
+    statement(s, headers, path, Do::Retract).await
+}
+
+pub(crate) async fn hide(State(s): State<AppState>, headers: HeaderMap, Path(path): Path<(String, String, String)>) -> Response {
+    statement(s, headers, path, Do::Hide).await
+}
+
+pub(crate) async fn show(State(s): State<AppState>, headers: HeaderMap, Path(path): Path<(String, String, String)>) -> Response {
+    statement(s, headers, path, Do::Show).await
+}
+
+pub(crate) async fn statement_log(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo, id)): Path<(String, String, String)>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let asked = match ask(&s, &headers, &owner).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let project = match asked.project(&owner, &repo) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !asked.moderates() {
+        return denied();
+    }
+    let Ok(id) = id.parse::<u64>() else { return refuse(StatusCode::BAD_REQUEST, "bad_id", "a statement's id is a number") };
+    let q = match query(q.as_deref(), PLAIN) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    match asked.api.actions.log(&vouch::target(&project, id), q.limit).await {
+        Ok(entries) => Json(json!({ "entries": entries.iter().map(entry_json).collect::<Vec<_>>() })).into_response(),
+        Err(e) => failed(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Config;
+    use axum::Router;
+    use mek_core::clock::Fake;
+    use mek_settings::action::Store as _;
+    use mek_settings::trust::Store as _;
+    use mek_settings::vouch::Store as _;
+    use tower::ServiceExt as _;
+
+    const OLIVE: &str = "olive-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MAX: &str = "max-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const DANA: &str = "dana-token-cccccccccccccccccccccccccccccccc";
+    const NICK: &str = "nick-token-dddddddddddddddddddddddddddddddddd";
+    const ZED: &str = "zed-token-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const BOT: &str = "bot-token-ffffffffffffffffffffffffffffffffffff";
+    /// The same people with less: a `read` token for an owner and a maintainer, a `triage` one for the
+    /// maintainer. The lower of the token's grant and the person's level is what counts.
+    const OLIVE_READ: &str = "olive-read-gggggggggggggggggggggggggggggggggg";
+    const MAX_READ: &str = "max-read-hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
+    const MAX_TRIAGE: &str = "max-triage-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii";
+    const LONG_BOT: &str = "long-bot-jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj";
+    /// An agent that may read checks and nothing else.
+    const CHECKS_BOT: &str = "checks-bot-kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk";
+
+    fn tokens() -> ApiTokens {
+        let (agent, person) = ("a".repeat(64), "b".repeat(64));
+        ApiTokens::parse(&format!(
+            "user:olive acme admin {OLIVE}\nuser:max acme maintain {MAX}\nuser:dana acme triage {DANA}\nuser:nick acme triage {NICK}\n\
+             user:zed other admin {ZED}\nagent:waaagh@olive acme settings:write {BOT}\n\
+             user:olive acme read {OLIVE_READ}\nuser:max acme read {MAX_READ}\nuser:max acme triage {MAX_TRIAGE}\n\
+             agent:{agent}@{person} acme settings:write {LONG_BOT}\nagent:chk@olive acme checks:read {CHECKS_BOT}"
+        ))
+        .expect("tokens")
+    }
+
+    struct Stores {
+        trust: Arc<trust::MemStore>,
+        vouches: Arc<vouch::MemStore>,
+        actions: Arc<action::MemStore>,
+    }
+
+    /// acme: olive an owner, max a maintainer, dana a contributor; nick has a token and no level.
+    async fn app() -> (Router, Stores) {
+        let clock = Arc::new(Fake::at_unix(1_000));
+        let actions = Arc::new(action::MemStore::new(clock.clone()));
+        let trust = Arc::new(trust::MemStore::new(actions.clone()));
+        let vouches = Arc::new(vouch::MemStore::new(clock.clone(), actions.clone(), trust.clone()));
+        let (acme, olive) = (Name::new("acme").expect("name"), Principal::person(Name::new("olive").expect("name")));
+        trust.found(&acme, olive.user()).await.expect("found");
+        let climb = |who: &'static str, levels: &'static [Level]| {
+            let (trust, acme, olive) = (trust.clone(), acme.clone(), olive.clone());
+            async move {
+                for to in levels {
+                    trust.change(&acme, &olive, &Name::new(who).expect("name"), *to).await.expect("one step");
+                }
+            }
+        };
+        climb("max", &[Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer]).await;
+        climb("dana", &[Level::Vetted, Level::Contributor]).await;
+        let api =
+            PeopleApi::new(tokens(), trust.clone(), vouches.clone(), actions.clone()).for_repositories(["acme/widgets", "acme/gadgets"]);
+        let state = AppState::new(Config { people: Some(api), clock, ..Config::default() });
+        (crate::router(state), Stores { trust, vouches, actions })
+    }
+
+    async fn call(app: &Router, method: &str, path: &str, token: Option<&str>, body: &str) -> (StatusCode, JsonValue) {
+        let mut builder = axum::http::Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let resp = app.clone().oneshot(builder.body(Body::from(body.to_owned())).expect("request")).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, serde_json::from_slice(&bytes).unwrap_or(JsonValue::Null))
+    }
+
+    fn level(body: &str) -> String {
+        json!({ "level": body }).to_string()
+    }
+
+    /// `PUT` a level; the status and the error's message.
+    async fn put(app: &Router, who: &str, token: &str, to: &str) -> (StatusCode, String) {
+        let (status, body) = call(app, "PUT", &format!("/api/owners/acme/people/{who}"), Some(token), &level(to)).await;
+        (status, body["error"]["message"].as_str().unwrap_or_default().to_owned())
+    }
+
+    const ROUTES: &[(&str, &str)] = &[
+        ("GET", "/api/owners/acme/people"),
+        ("GET", "/api/owners/acme/people/sam"),
+        ("PUT", "/api/owners/acme/people/sam"),
+        ("PUT", "/api/owners/acme/people/sam/agents/waaagh"),
+        ("GET", "/api/owners/acme/people/sam/log"),
+        ("POST", "/api/owners/acme/actions/1/undo"),
+        ("POST", "/api/repos/acme/widgets/vouches"),
+        ("POST", "/api/repos/acme/widgets/reports"),
+        ("GET", "/api/repos/acme/widgets/people/sam/statements"),
+        ("GET", "/api/repos/acme/widgets/queue"),
+        ("POST", "/api/repos/acme/widgets/statements/1/retract"),
+        ("POST", "/api/repos/acme/widgets/statements/1/hide"),
+        ("POST", "/api/repos/acme/widgets/statements/1/unhide"),
+        ("GET", "/api/repos/acme/widgets/statements/1/log"),
+    ];
+
+    #[tokio::test]
+    async fn without_the_secret_the_routes_are_not_there() {
+        let app = crate::router(AppState::new(Config::default()));
+        for (method, path) in ROUTES {
+            let (status, _) = call(&app, method, path, Some(OLIVE), "{}").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_route_asks_for_the_token_first() {
+        let (app, _) = app().await;
+        for (method, path) in ROUTES {
+            for token in [None, Some("not-a-token-at-all-not-a-token-at-all")] {
+                let (status, body) = call(&app, method, path, token, &"x".repeat(MAX_BODY + 1)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}: {body}");
+            }
+        }
+    }
+
+    /// A stranger learns nothing from a refusal: the same answer whether the person, the tenant, the
+    /// repository or the statement exists, for a person with no level, one too low, an agent and
+    /// another tenant's.
+    #[tokio::test]
+    async fn a_refusal_names_nothing() {
+        let (app, stores) = app().await;
+        // Something to find: sam exists (olive vouches), a report and a vouch stand.
+        let (status, _) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), r#"{"about":"sam","reason":"spam"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let asks: &[(&str, &str, &str)] = &[
+            ("GET", "/api/owners/acme/people", ""),
+            ("GET", "/api/owners/acme/people/sam", ""),
+            ("GET", "/api/owners/acme/people/nobody", ""),
+            ("PUT", "/api/owners/acme/people/sam", r#"{"level":"vetted"}"#),
+            ("PUT", "/api/owners/acme/people/nobody", r#"{"level":"vetted"}"#),
+            ("PUT", "/api/owners/acme/people/sam/agents/waaagh", r#"{"level":"vetted"}"#),
+            ("GET", "/api/owners/acme/people/sam/log", ""),
+            ("POST", "/api/owners/acme/actions/1/undo", ""),
+            ("POST", "/api/owners/acme/actions/999/undo", ""),
+            ("GET", "/api/repos/acme/widgets/people/sam/statements", ""),
+            ("GET", "/api/repos/acme/nowhere/people/nobody/statements", ""),
+            ("POST", "/api/repos/acme/widgets/statements/1/hide", ""),
+            ("POST", "/api/repos/acme/widgets/statements/999/hide", ""),
+            ("POST", "/api/repos/acme/widgets/statements/1/unhide", ""),
+            ("GET", "/api/repos/acme/widgets/statements/1/log", ""),
+            ("GET", "/api/owners/nowhere/people", ""),
+            ("GET", "/api/repos/nowhere/widgets/statements/1/log", ""),
+        ];
+        // No level, too low a level, an agent for an owner, and a token of another tenant.
+        for token in [NICK, DANA, BOT, ZED] {
+            let mut answers = Vec::new();
+            for (method, path, body) in asks {
+                let (status, body) = call(&app, method, path, Some(token), body).await;
+                // Reading one's own level is the one thing anyone may; the rest is the same answer.
+                answers.push((status, body.to_string()));
+            }
+            let first = &answers[0];
+            assert_eq!(first.0, StatusCode::FORBIDDEN, "{first:?}");
+            assert!(first.1.contains(DENIED), "{first:?}");
+            for ((method, path, _), answer) in asks.iter().zip(&answers) {
+                assert_eq!(answer, first, "{method} {path} for {token}");
+            }
+        }
+        assert_eq!(stores.trust.level(&Name::new("acme").expect("n"), &Name::new("nick").expect("n")).await.expect("l"), Level::Stranger);
+    }
+
+    #[tokio::test]
+    async fn a_maintainer_changes_a_level_and_it_is_in_the_log() {
+        let (app, stores) = app().await;
+        let (status, body) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(MAX), &level("vetted")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["person"]["level"], "vetted");
+        assert_eq!(body["entry"]["actor"], "user:max");
+        assert_eq!(body["entry"]["target"], "trust/acme/nick");
+        let (_, log) = call(&app, "GET", "/api/owners/acme/people/nick/log", Some(MAX), "").await;
+        assert_eq!(log["entries"][0]["id"], body["entry"]["id"]);
+        // Nick reads their own level, nobody else's.
+        let (status, own) = call(&app, "GET", "/api/owners/acme/people/nick", Some(NICK), "").await;
+        assert_eq!((status, own["person"]["level"].as_str()), (StatusCode::OK, Some("vetted")));
+        assert_eq!(call(&app, "GET", "/api/owners/acme/people/max", Some(NICK), "").await.0, StatusCode::FORBIDDEN);
+        // Undone by a person above both, and in the log twice.
+        let id = body["entry"]["id"].as_u64().expect("id");
+        let (status, undone) = call(&app, "POST", &format!("/api/owners/acme/actions/{id}/undo"), Some(MAX), "").await;
+        assert_eq!(status, StatusCode::OK, "{undone}");
+        let (_, own) = call(&app, "GET", "/api/owners/acme/people/nick", Some(MAX), "").await;
+        assert_eq!(own["person"]["level"], "stranger");
+        assert_eq!(
+            stores
+                .actions
+                .log(&trust::target(&Name::new("acme").expect("n"), &Name::new("nick").expect("n")), 10)
+                .await
+                .expect("log")
+                .len(),
+            2
+        );
+        // The list names everyone with a level.
+        let (_, people) = call(&app, "GET", "/api/owners/acme/people", Some(OLIVE), "").await;
+        let names: Vec<&str> = people["people"].as_array().expect("list").iter().filter_map(|p| p["name"].as_str()).collect();
+        assert_eq!(names, ["dana", "max", "olive"]);
+    }
+
+    /// Decided 2026-12-20 and on mek#482: nobody changes their own level or one at or above it; a tenant
+    /// has one owner, whom nobody makes or changes; no agent changes a level, whoever it acts for.
+    #[tokio::test]
+    async fn the_owners_rules_hold_on_the_route() {
+        let (app, _) = app().await;
+        // Their own, whatever the level.
+        for (who, token) in [("max", MAX), ("olive", OLIVE)] {
+            for to in ["stranger", "vetted", "maintainer", "owner"] {
+                let (status, why) = put(&app, who, token, to).await;
+                assert!(status.is_client_error(), "{who} to {to}: {status} {why}");
+            }
+        }
+        assert_eq!(put(&app, "max", MAX, "stranger").await.1, "nobody changes their own level");
+        // At or above their own: a maintainer can't make another maintainer, nor lower an owner.
+        let (status, why) = put(&app, "dana", MAX, "maintainer").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+        assert!(why.contains("skips"), "{why}");
+        assert_eq!(put(&app, "olive", MAX, "maintainer").await.0, StatusCode::FORBIDDEN);
+        // An agent for an owner changes nothing.
+        let (status, _) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(BOT), &level("vetted")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Nobody is made an owner, not even by the owner, and the owner's level is changed by nobody.
+        let (status, why) = put(&app, "max", OLIVE, "owner").await;
+        assert_eq!((status, why.contains("one owner")), (StatusCode::FORBIDDEN, true), "{why}");
+        assert_eq!(put(&app, "dana", OLIVE, "owner").await.0, StatusCode::FORBIDDEN);
+        let (status, why) = put(&app, "olive", MAX, "maintainer").await;
+        assert_eq!((status, why.contains("changed by nobody")), (StatusCode::FORBIDDEN, true), "{why}");
+        let agent = "/api/owners/acme/people/olive/agents/waaagh";
+        let (status, body) = call(&app, "PUT", agent, Some(OLIVE), &level("owner")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent is never made an owner either: {body}");
+        let (_, people) = call(&app, "GET", "/api/owners/acme/people", Some(OLIVE), "").await;
+        let owners = people["people"].as_array().expect("list").iter().filter(|p| p["level"] == "owner").count();
+        assert_eq!(owners, 1, "{people}");
+    }
+
+    /// Decided on mek#482: any person sets the level of their own agent, up to their own, with a token of
+    /// `triage` or more; never someone else's, a person's, or with a `read` token.
+    #[tokio::test]
+    async fn a_person_sets_their_own_agent_up_to_their_own_level() {
+        let (app, _) = app().await;
+        let own = "/api/owners/acme/people/dana/agents/waaagh";
+        // Dana is a contributor with a `triage` token.
+        for (to, status) in [("vetted", StatusCode::OK), ("contributor", StatusCode::OK), ("collaborator", StatusCode::FORBIDDEN)] {
+            let (got, body) = call(&app, "PUT", own, Some(DANA), &level(to)).await;
+            assert_eq!(got, status, "{to}: {body}");
+        }
+        // Not max's agent, not a person, not with a `read` token; and an owner's agent stops at maintainer.
+        let (status, body) = call(&app, "PUT", "/api/owners/acme/people/max/agents/waaagh", Some(DANA), &level("vetted")).await;
+        assert_eq!((status, body.to_string().contains(DENIED)), (StatusCode::FORBIDDEN, true), "{body}");
+        assert_eq!(put(&app, "nick", DANA, "vetted").await.0, StatusCode::FORBIDDEN);
+        let (status, _) = call(&app, "PUT", "/api/owners/acme/people/olive/agents/waaagh", Some(OLIVE_READ), &level("vetted")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let mine = "/api/owners/acme/people/olive/agents/waaagh";
+        for to in ["vetted", "contributor", "collaborator", "maintainer"] {
+            assert_eq!(call(&app, "PUT", mine, Some(OLIVE), &level(to)).await.0, StatusCode::OK, "{to}");
+        }
+        let (status, body) = call(&app, "PUT", mine, Some(OLIVE), &level("owner")).await;
+        assert_eq!((status, body["error"]["message"].as_str().is_some_and(|m| m.contains("one owner"))), (StatusCode::FORBIDDEN, true));
+        // An agent token sets nothing, for itself or another agent of the same person.
+        assert_eq!(call(&app, "PUT", mine, Some(BOT), &level("vetted")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(&app, "PUT", "/api/owners/acme/people/olive/agents/grot", Some(BOT), &level("vetted")).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// A person who can sign in reports, a stranger on the ladder too; an agent reports with a grant that
+    /// writes, someone but its own person, and never reads the queue or the reasons. At most 50 reports
+    /// by one author in a project, 429 for a stranger and a vetted person alike.
+    #[tokio::test]
+    async fn anyone_reports_and_an_author_has_a_limit() {
+        let (app, _) = app().await;
+        let report = |who: String| json!({ "about": who, "reason": "why" }).to_string();
+        for i in 0..vouch::MAX_REPORTS {
+            for token in [NICK, DANA] {
+                let (status, body) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(token), &report(format!("p{i}"))).await;
+                assert_eq!(status, StatusCode::OK, "{i}: {body}");
+            }
+        }
+        let mut refusals = Vec::new();
+        for token in [NICK, DANA] {
+            let (status, body) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(token), &report("last".into())).await;
+            refusals.push((status, body));
+        }
+        assert_eq!(refusals[0], refusals[1], "the same refusal, queued or not");
+        assert_eq!(refusals[0].0, StatusCode::TOO_MANY_REQUESTS);
+        // Another repository is another count. A token that isn't one reports nothing: no route for strangers.
+        assert_eq!(call(&app, "POST", "/api/repos/acme/gadgets/reports", Some(NICK), &report("last".into())).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/repos/acme/gadgets/reports", None, &report("last".into())).await.0, StatusCode::UNAUTHORIZED);
+        // An agent reports within the same limit, and reads nothing.
+        let (status, _) = call(&app, "POST", "/api/repos/acme/gadgets/reports", Some(BOT), &report("last".into())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/repos/acme/gadgets/queue", Some(BOT), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "GET", "/api/repos/acme/gadgets/people/last/statements", Some(BOT), "").await.0, StatusCode::FORBIDDEN);
+        // A `read` token reports nothing: it writes nothing.
+        let (status, _) = call(&app, "POST", "/api/repos/acme/gadgets/reports", Some(MAX_READ), &report("last".into())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// When `mek` says an agent asks (a shell or a tool with its person's token), the request is the person's
+    /// agent's and not the person's: its report is queued whatever the person's level, it never vouches,
+    /// never reads reasons or the queue, never changes a level. The header only lowers what the token may do.
+    #[tokio::test]
+    async fn an_agent_with_its_persons_token_is_an_agent() {
+        let (app, _) = app().await;
+        let acting = |method: &str, path: &str, token: &str, body: &str| {
+            let (app, method, path, token, body) = (app.clone(), method.to_owned(), path.to_owned(), token.to_owned(), body.to_owned());
+            async move {
+                let request = axum::http::Request::builder()
+                    .method(method.as_str())
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(ACTING_AS, "agent")
+                    .body(Body::from(body))
+                    .expect("request");
+                let resp = app.oneshot(request).await.expect("response");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                (status, serde_json::from_slice::<JsonValue>(&bytes).unwrap_or(JsonValue::Null))
+            }
+        };
+        let said = r#"{"about":"sam","reason":"spam"}"#;
+        // Dana is a contributor: asking as herself her report counts; asking as an agent it is queued.
+        let (status, own) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), said).await;
+        assert_eq!(status, StatusCode::OK, "{own}");
+        let (status, body) = acting("POST", "/api/repos/acme/widgets/reports", NICK, r#"{"about":"lee","reason":"x"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = acting("POST", "/api/repos/acme/widgets/reports", MAX, said).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, queue) = call(&app, "GET", "/api/repos/acme/widgets/queue", Some(MAX), "").await;
+        let queued: Vec<_> =
+            queue["queue"].as_array().expect("queue").iter().map(|s| (s["author"].as_str(), s["queued"].as_bool())).collect();
+        assert_eq!(queued, [(Some("mek@max"), Some(true)), (Some("mek@nick"), Some(true))], "an agent's, whoever's token");
+        let (_, read) = call(&app, "GET", "/api/repos/acme/widgets/people/sam/statements", Some(MAX), "").await;
+        let authors: Vec<_> = read["statements"].as_array().expect("list").iter().map(|s| s["author"].as_str()).collect();
+        assert_eq!(authors, [Some("dana")], "the usual read has only the person's own");
+        // Never about its own person; never a vouch; never a level; never a read of reasons or the queue.
+        let (status, _) = acting("POST", "/api/repos/acme/widgets/reports", MAX, r#"{"about":"max","reason":"x"}"#).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = acting("POST", "/api/repos/acme/widgets/vouches", OLIVE, r#"{"about":"sam"}"#).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent never vouches, though olive may");
+        let (status, _) = acting("PUT", "/api/owners/acme/people/nick", OLIVE, &level("vetted")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = acting("POST", "/api/repos/acme/widgets/statements/1/hide", MAX, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for path in ["/api/repos/acme/widgets/queue", "/api/repos/acme/widgets/people/sam/statements"] {
+            for token in [MAX, OLIVE] {
+                let (status, body) = acting("GET", path, token, "").await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+            }
+        }
+        // It only lowers: a `read` token with it reports nothing, and without it nothing changes for anyone.
+        let (status, _) = acting("POST", "/api/repos/acme/widgets/reports", MAX_READ, said).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "GET", "/api/repos/acme/widgets/queue", Some(MAX), "").await.0, StatusCode::OK);
+    }
+
+    /// A project is a name anyone may give: statements are about the people of the repositories mek serves,
+    /// and any other is the same 403 as every refusal.
+    #[tokio::test]
+    async fn a_repository_mek_does_not_serve_is_refused() {
+        let (app, _) = app().await;
+        let said = r#"{"about":"sam","reason":"spam"}"#;
+        for (method, path) in [
+            ("POST", "/api/repos/acme/made-up/reports"),
+            ("POST", "/api/repos/acme/made-up/vouches"),
+            ("GET", "/api/repos/acme/made-up/queue"),
+            ("GET", "/api/repos/acme/made-up/people/sam/statements"),
+            ("POST", "/api/repos/acme/made-up/statements/1/retract"),
+            ("GET", "/api/repos/acme/made-up/statements/1/log"),
+        ] {
+            let (status, body) = call(&app, method, path, Some(MAX), said).await;
+            assert_eq!((status, body.to_string().contains(DENIED)), (StatusCode::FORBIDDEN, true), "{method} {path}: {body}");
+        }
+        assert_eq!(call(&app, "POST", "/api/repos/acme/widgets/reports", Some(MAX), said).await.0, StatusCode::OK);
+        assert_eq!(
+            call(&app, "POST", "/api/repos/ACME/Widgets/reports", Some(DANA), said).await.0,
+            StatusCode::OK,
+            "as GitHub ignores case"
+        );
+    }
+
+    /// An agent's token that reads no settings (`checks:read` alone) reads nothing of the people: no list, no
+    /// log, nobody's level, however high the agent was set.
+    #[tokio::test]
+    async fn an_agent_with_checks_read_only_reads_no_people() {
+        let (app, _) = app().await;
+        for to in ["vetted", "contributor", "collaborator", "maintainer"] {
+            assert_eq!(call(&app, "PUT", "/api/owners/acme/people/olive/agents/chk", Some(OLIVE), &level(to)).await.0, StatusCode::OK);
+            assert_eq!(call(&app, "PUT", "/api/owners/acme/people/olive/agents/waaagh", Some(OLIVE), &level(to)).await.0, StatusCode::OK);
+        }
+        for path in [
+            "/api/owners/acme/people",
+            "/api/owners/acme/people/olive",
+            "/api/owners/acme/people/olive/log",
+            "/api/repos/acme/widgets/statements/1/log",
+        ] {
+            let (status, body) = call(&app, "GET", path, Some(CHECKS_BOT), "").await;
+            assert_eq!((status, body.to_string().contains(DENIED)), (StatusCode::FORBIDDEN, true), "{path}: {body}");
+            assert!(
+                call(&app, "GET", path, Some(BOT), "").await.0 != StatusCode::FORBIDDEN,
+                "an agent with settings:write is as before: {path}"
+            );
+        }
+    }
+
+    /// What an agent can reach on these routes, pinned: an agent its person raised to maintainer reads the
+    /// levels and the logs of who changed them, reports, and nothing else. The three lists are compared
+    /// with the routes `people_routes` (api.rs) registers, read from its source, so a route added there
+    /// and not put in one of them fails this.
+    #[tokio::test]
+    async fn what_an_agent_at_maintainer_can_and_cannot_reach_is_pinned() {
+        const READS: &[(&str, &str)] = &[
+            ("GET", "/api/owners/{owner}/people"),
+            ("GET", "/api/owners/{owner}/people/{who}"),
+            ("GET", "/api/owners/{owner}/people/{who}/log"),
+            ("GET", "/api/repos/{owner}/{repo}/statements/{id}/log"),
+        ];
+        const REPORTS: &[(&str, &str)] = &[("POST", "/api/repos/{owner}/{repo}/reports")];
+        const REFUSED: &[(&str, &str)] = &[
+            ("PUT", "/api/owners/{owner}/people/{who}"),
+            ("PUT", "/api/owners/{owner}/people/{who}/agents/{agent}"),
+            ("POST", "/api/owners/{owner}/actions/{id}/undo"),
+            ("POST", "/api/repos/{owner}/{repo}/vouches"),
+            ("GET", "/api/repos/{owner}/{repo}/people/{who}/statements"),
+            ("GET", "/api/repos/{owner}/{repo}/queue"),
+            ("POST", "/api/repos/{owner}/{repo}/statements/{id}/retract"),
+            ("POST", "/api/repos/{owner}/{repo}/statements/{id}/hide"),
+            ("POST", "/api/repos/{owner}/{repo}/statements/{id}/unhide"),
+        ];
+        // The routes as registered: each `.route("PATH", get(..).put(..))` of `people_routes`.
+        let source = include_str!("api.rs");
+        let body = source.split("fn people_routes(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("people_routes");
+        let mut registered: Vec<(String, String)> = Vec::new();
+        for line in body.lines().filter_map(|l| l.split_once(".route(\"").map(|(_, rest)| rest)) {
+            let (path, methods) = line.split_once('"').expect("a path");
+            for (word, method) in [("get(", "GET"), ("put(", "PUT"), ("post(", "POST"), ("delete(", "DELETE"), ("patch(", "PATCH")] {
+                // A method's own call, not the end of a handler's name (`...get(`): the one before it is `(` or `.`.
+                let own = methods.match_indices(word).any(|(i, _)| !methods[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                if own {
+                    registered.push((method.to_owned(), path.to_owned()));
+                }
+            }
+        }
+        assert!(registered.len() >= 13, "read the routes: {registered:?}");
+        let mut listed: Vec<(String, String)> =
+            READS.iter().chain(REPORTS).chain(REFUSED).map(|(m, p)| ((*m).to_owned(), (*p).to_owned())).collect();
+        listed.sort_unstable();
+        registered.sort_unstable();
+        assert_eq!(listed, registered, "every registered route is in exactly one list: put a new one in READS, REPORTS or REFUSED");
+        // The concrete paths the rest of the test calls.
+        let concrete = |path: &str| {
+            path.replace("{owner}", "acme")
+                .replace("{repo}", "widgets")
+                .replace("{who}", "sam")
+                .replace("{agent}", "waaagh")
+                .replace("{id}", "1")
+        };
+        let (listed_reads, listed_reports, listed_refused): (Vec<_>, Vec<_>, Vec<_>) = (
+            READS.iter().map(|(m, p)| (*m, concrete(p))).collect(),
+            REPORTS.iter().map(|(m, p)| (*m, concrete(p))).collect(),
+            REFUSED.iter().map(|(m, p)| (*m, concrete(p))).collect(),
+        );
+
+        let (app, _) = app().await;
+        for to in ["vetted", "contributor", "collaborator", "maintainer"] {
+            assert_eq!(call(&app, "PUT", "/api/owners/acme/people/olive/agents/waaagh", Some(OLIVE), &level(to)).await.0, StatusCode::OK);
+        }
+        let body = |method: &str, path: &str| match (method, path) {
+            (_, p) if p.ends_with("/reports") => r#"{"about":"sam","reason":"odd"}"#.to_owned(),
+            (_, p) if p.ends_with("/vouches") => r#"{"about":"sam"}"#.to_owned(),
+            ("PUT", _) => level("vetted"),
+            _ => String::new(),
+        };
+        for (method, path) in listed_reads.iter().chain(&listed_reports) {
+            let (status, answer) = call(&app, method, path, Some(BOT), &body(method, path)).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
+        }
+        for (method, path) in &listed_refused {
+            let (status, answer) = call(&app, method, path, Some(BOT), &body(method, path)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+        }
+        // And it changed nothing: no level of sam's, and the one report is queued.
+        let (_, sam) = call(&app, "GET", "/api/owners/acme/people/sam", Some(OLIVE), "").await;
+        assert_eq!(sam["person"]["level"], "stranger");
+        let (_, queue) = call(&app, "GET", "/api/repos/acme/widgets/queue", Some(OLIVE), "").await;
+        assert_eq!(queue["queue"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// A cursor no database can hold is refused as one, the same on every store, not a failure of one.
+    #[tokio::test]
+    async fn a_cursor_past_every_id_is_a_bad_cursor() {
+        let (app, _) = app().await;
+        let past = mek_core::paginator::encode(&u64::MAX);
+        for path in ["/api/repos/acme/widgets/queue", "/api/repos/acme/widgets/people/sam/statements"] {
+            let (status, body) = call(&app, "GET", &format!("{path}?cursor={past}"), Some(MAX), "").await;
+            assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_cursor")), "{path}");
+        }
+    }
+
+    /// Reads of the queue and of what was said are paged: a page, and where the next one is.
+    #[tokio::test]
+    async fn the_queue_and_the_reads_have_pages() {
+        let (app, _) = app().await;
+        for who in ["p1", "p2", "p3"] {
+            let (status, _) =
+                call(&app, "POST", "/api/repos/acme/widgets/reports", Some(NICK), &json!({ "about": who, "reason": "x" }).to_string())
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) =
+                call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), &json!({ "about": "sam", "reason": who }).to_string())
+                    .await;
+            assert!(status == StatusCode::OK || status == StatusCode::CONFLICT);
+        }
+        let ids = |v: &JsonValue, list: &str| {
+            v[list].as_array().expect("list").iter().map(|s| s["about"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>()
+        };
+        let (_, first) = call(&app, "GET", "/api/repos/acme/widgets/queue?limit=2", Some(MAX), "").await;
+        assert_eq!(ids(&first, "queue"), ["p3", "p2"]);
+        let cursor = first["next"].as_str().expect("there is another page").to_owned();
+        let (_, second) = call(&app, "GET", &format!("/api/repos/acme/widgets/queue?limit=2&cursor={cursor}"), Some(MAX), "").await;
+        assert_eq!((ids(&second, "queue"), second["next"].is_null()), (vec!["p1".to_owned()], true));
+        let (status, _) = call(&app, "GET", "/api/repos/acme/widgets/queue?cursor=not-a-cursor", Some(MAX), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The statements about one person page the same way: two vouched authors, a page of one.
+        let (status, _) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(MAX), r#"{"about":"sam","reason":"again"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let read = "/api/repos/acme/widgets/people/sam/statements";
+        let (_, one) = call(&app, "GET", &format!("{read}?limit=1"), Some(MAX), "").await;
+        assert_eq!(ids(&one, "statements").len(), 1);
+        let cursor = one["next"].as_str().expect("another page").to_owned();
+        let (_, two) = call(&app, "GET", &format!("{read}?limit=1&cursor={cursor}"), Some(MAX), "").await;
+        assert_eq!((ids(&two, "statements").len(), two["next"].is_null()), (1, true), "{two}");
+    }
+
+    /// A write needs the token's grant and the person's level, the lower of the two: a `read` token
+    /// writes nothing on any of these routes, whoever holds it.
+    #[tokio::test]
+    async fn a_read_token_writes_nothing() {
+        let (app, stores) = app().await;
+        let (project, sam) = (Project::parse("acme/widgets").expect("project"), Name::new("sam").expect("name"));
+        let (status, report) =
+            call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), r#"{"about":"sam","reason":"spam"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        let id = report["statement"]["id"].as_u64().expect("id");
+        let say = r#"{"about":"sam","reason":"x"}"#;
+        let writes: Vec<(&str, String, String)> = vec![
+            ("PUT", "/api/owners/acme/people/nick".into(), level("vetted")),
+            ("PUT", "/api/owners/acme/people/dana/agents/waaagh".into(), level("vetted")),
+            ("POST", "/api/owners/acme/actions/1/undo".into(), String::new()),
+            ("POST", "/api/repos/acme/widgets/vouches".into(), say.into()),
+            ("POST", "/api/repos/acme/widgets/reports".into(), say.into()),
+            ("POST", format!("/api/repos/acme/widgets/statements/{id}/retract"), String::new()),
+            ("POST", format!("/api/repos/acme/widgets/statements/{id}/hide"), String::new()),
+            ("POST", format!("/api/repos/acme/widgets/statements/{id}/unhide"), String::new()),
+        ];
+        // An owner's and a maintainer's `read` token alike are refused on every write route.
+        for token in [OLIVE_READ, MAX_READ] {
+            for (method, path, body) in &writes {
+                let (status, answer) = call(&app, method, path, Some(token), body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+                assert!(answer.to_string().contains(DENIED), "{method} {path}: {answer}");
+            }
+        }
+        // And nothing changed: nick has no level, the report stands, unhidden, unretracted.
+        let nick = Name::new("nick").expect("name");
+        assert_eq!(stores.trust.level(&Name::new("acme").expect("name"), &nick).await.expect("level"), Level::Stranger);
+        let standing = stores.vouches.about(&project, &sam, 10, true, None).await.expect("about");
+        assert_eq!(standing.len(), 1);
+        assert!(standing[0].hidden.is_none() && standing[0].retracted_at_ms.is_none());
+        // Reading is still theirs: the same people, with the same tokens.
+        assert_eq!(call(&app, "GET", "/api/owners/acme/people", Some(OLIVE_READ), "").await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/repos/acme/widgets/people/sam/statements", Some(MAX_READ), "").await.0, StatusCode::OK);
+    }
+
+    /// Changing a level or undoing one needs `maintain` or `admin`, as settings do; vouching, reporting,
+    /// retracting and hiding need `triage`. A maintainer with a `triage` token does the second only.
+    #[tokio::test]
+    async fn a_level_needs_a_maintain_token_and_a_statement_a_triage_one() {
+        let (app, _) = app().await;
+        let (status, body) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(MAX_TRIAGE), &level("vetted")).await;
+        assert_eq!((status, body.to_string().contains(DENIED)), (StatusCode::FORBIDDEN, true), "{body}");
+        let (status, changed) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(MAX), &level("vetted")).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        let id = changed["entry"]["id"].as_u64().expect("id");
+        assert_eq!(call(&app, "POST", &format!("/api/owners/acme/actions/{id}/undo"), Some(MAX_TRIAGE), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &format!("/api/owners/acme/actions/{id}/undo"), Some(MAX), "").await.0, StatusCode::OK);
+        let (status, report) =
+            call(&app, "POST", "/api/repos/acme/widgets/reports", Some(MAX_TRIAGE), r#"{"about":"sam","reason":"spam"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        let id = report["statement"]["id"].as_u64().expect("id");
+        // Another maintainer's report: hidden and shown again with a `triage` token.
+        let (_, other) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), r#"{"about":"nick","reason":"rude"}"#).await;
+        let other = other["statement"]["id"].as_u64().expect("id");
+        for what in ["hide", "unhide"] {
+            let path = format!("/api/repos/acme/widgets/statements/{other}/{what}");
+            assert_eq!(call(&app, "POST", &path, Some(MAX_TRIAGE), "").await.0, StatusCode::OK, "{what}");
+        }
+        assert_eq!(
+            call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/retract"), Some(MAX_TRIAGE), "").await.0,
+            StatusCode::OK
+        );
+    }
+
+    /// Who hid a report is for maintainers: its author, who may retract it, isn't told, in any answer.
+    #[tokio::test]
+    async fn the_author_of_a_report_is_not_told_who_hid_it() {
+        let (app, _) = app().await;
+        let (_, report) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), r#"{"about":"sam","reason":"spam"}"#).await;
+        let id = report["statement"]["id"].as_u64().expect("id");
+        assert!(report["statement"].get("hidden").is_none());
+        let (status, hidden) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/hide"), Some(MAX), "").await;
+        assert_eq!((status, hidden["statement"]["hidden"]["by"].as_str()), (StatusCode::OK, Some("max")), "{hidden}");
+        // Dana is a contributor: her answer to retracting says it is retracted, and nothing of the hiding.
+        let (status, retracted) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/retract"), Some(DANA), "").await;
+        assert_eq!(status, StatusCode::OK, "{retracted}");
+        assert!(retracted["statement"]["retracted_at_ms"].is_u64());
+        assert!(!retracted.to_string().contains("hidden") && !retracted.to_string().contains("max"), "{retracted}");
+        // A maintainer reads it, who hid it included.
+        let (_, read) = call(&app, "GET", "/api/repos/acme/widgets/people/sam/statements?hidden=true", Some(MAX), "").await;
+        assert_eq!(read["statements"][0]["hidden"]["by"], "max");
+        // A maintainer hiding what isn't there is told no more than that: not that it is "of theirs".
+        let (status, unknown) = call(&app, "POST", "/api/repos/acme/widgets/statements/999/hide", Some(MAX), "").await;
+        assert_eq!((status, unknown["error"]["message"].as_str()), (StatusCode::NOT_FOUND, Some("no such statement in this project")));
+    }
+
+    /// A token whose agent and person names are too long together for one level's name is a 4xx, not a
+    /// server's failure.
+    #[tokio::test]
+    async fn a_token_whose_names_are_too_long_is_refused_not_failed() {
+        let (app, _) = app().await;
+        let (status, body) = call(&app, "GET", "/api/owners/acme/people", Some(LONG_BOT), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_agents_level_is_its_own_and_never_above_its_person() {
+        let (app, _) = app().await;
+        assert_eq!(call(&app, "PUT", "/api/owners/acme/people/dana", Some(MAX), &level("collaborator")).await.0, StatusCode::OK);
+        let agent = "/api/owners/acme/people/dana/agents/waaagh";
+        let (status, body) = call(&app, "PUT", agent, Some(OLIVE), &level("maintainer")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = call(&app, "PUT", agent, Some(OLIVE), &level("vetted")).await;
+        assert_eq!((status, body["person"]["name"].as_str()), (StatusCode::OK, Some("waaagh@dana")), "{body}");
+        let (_, view) = call(&app, "GET", "/api/owners/acme/people/dana", Some(MAX), "").await;
+        assert_eq!(view["agents"][0]["level"], "vetted");
+        // Dana is lowered to a stranger, and the agent with her.
+        assert_eq!(call(&app, "PUT", "/api/owners/acme/people/dana", Some(MAX), &level("stranger")).await.0, StatusCode::OK);
+        let (_, view) = call(&app, "GET", "/api/owners/acme/people/dana", Some(MAX), "").await;
+        assert_eq!(view["agents"], json!([]));
+        let (status, log) = call(&app, "GET", "/api/owners/acme/people/dana/log?agent=waaagh", Some(MAX), "").await;
+        // The agent's own level was set by olive, and lowered with dana: two entries, the second dana's lowering.
+        assert_eq!((status, log["entries"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)));
+        // A person's name has no `@`, so a path can't name an agent's level as a person's.
+        assert_eq!(
+            call(&app, "PUT", "/api/owners/acme/people/waaagh@dana", Some(OLIVE), &level("vetted")).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn vouches_reports_and_hiding() {
+        let (app, stores) = app().await;
+        let project = Project::parse("acme/widgets").expect("project");
+        let sam = Name::new("sam").expect("name");
+        let said = |about: &str, reason: &str| json!({ "about": about, "reason": reason }).to_string();
+        // To vouch, be vetted or above; one standing statement per person; an agent never vouches.
+        let (status, why) = call(&app, "POST", "/api/repos/acme/widgets/vouches", Some(NICK), &said("sam", "fixed my build")).await;
+        assert_eq!((status, why["error"]["message"].as_str()), (StatusCode::FORBIDDEN, Some("to vouch, be vetted or above")), "{why}");
+        let (status, vouch) = call(&app, "POST", "/api/repos/acme/widgets/vouches", Some(MAX), &said("sam", "fixed my build")).await;
+        assert_eq!(status, StatusCode::OK, "{vouch}");
+        let (status, why) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(MAX), &said("sam", "no")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{why}");
+        let (status, why) = call(&app, "POST", "/api/repos/acme/widgets/vouches", Some(BOT), &said("olive", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent never vouches: {why}");
+        let (status, why) = call(&app, "POST", "/api/repos/acme/widgets/vouches", Some(BOT), &said("sam", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent never vouches: {why}");
+        // An agent reports someone but its own person.
+        let (status, _) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(BOT), &said("olive", "x")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), &said("dana", "x")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "nobody reports themselves");
+        let (status, report) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), &said("sam", "spam")).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        let id = report["statement"]["id"].as_u64().expect("id");
+
+        // Maintainers read them; an agent and a contributor don't. A stranger's and an agent's reports are
+        // queued, not among them, and each is told only that its report was received.
+        let (status, strangers) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(NICK), &said("sam", "no reason to")).await;
+        assert_eq!(status, StatusCode::OK, "{strangers}");
+        let (status, bots) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(BOT), &said("sam", "odd")).await;
+        assert_eq!(status, StatusCode::OK, "{bots}");
+        let keys = |v: &JsonValue| v["statement"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>());
+        assert_eq!((strangers["received"].as_bool(), keys(&strangers)), (Some(true), keys(&report)), "the same answer, queued or not");
+        assert_eq!(keys(&bots), keys(&report));
+        let read = "/api/repos/acme/widgets/people/sam/statements";
+        let (status, read_all) = call(&app, "GET", read, Some(MAX), "").await;
+        assert_eq!((status, read_all["statements"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{read_all}");
+        assert!(read_all["statements"].as_array().is_some_and(|l| l.iter().all(|s| s["queued"] == false)), "{read_all}");
+        let queue = "/api/repos/acme/widgets/queue";
+        let (status, queued) = call(&app, "GET", queue, Some(MAX), "").await;
+        assert_eq!(status, StatusCode::OK, "{queued}");
+        let in_queue: Vec<_> =
+            queued["queue"].as_array().expect("queue").iter().map(|s| (s["author"].as_str(), s["queued"].as_bool())).collect();
+        assert_eq!(in_queue, [(Some("waaagh@olive"), Some(true)), (Some("nick"), Some(true))]);
+        assert_eq!(call(&app, "GET", queue, Some(OLIVE), "").await.0, StatusCode::OK, "the owner opens it too");
+        for token in [BOT, DANA, NICK] {
+            let (status, body) = call(&app, "GET", queue, Some(token), "").await;
+            assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED, "{status} {body}");
+            assert!(!body.to_string().contains("no reason to"));
+        }
+        // Nobody hides a queued report by hand.
+        let queued_id = strangers["statement"]["id"].as_u64().expect("id");
+        let (status, _) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{queued_id}/hide"), Some(MAX), "").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(call(&app, "GET", read, Some(BOT), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "GET", read, Some(DANA), "").await.0, StatusCode::FORBIDDEN);
+
+        // Another's statement can't be retracted, and says no more than an unknown one.
+        let (s1, b1) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/retract"), Some(NICK), "").await;
+        let (s2, b2) = call(&app, "POST", "/api/repos/acme/widgets/statements/999/retract", Some(NICK), "").await;
+        assert_eq!((s1, &b1), (s2, &b2));
+        assert_eq!(s1, StatusCode::NOT_FOUND);
+
+        // A maintainer hides the report, never a vouch; it stays stored and the log says who.
+        let hide = format!("/api/repos/acme/widgets/statements/{id}/hide");
+        let (status, hidden) = call(&app, "POST", &hide, Some(MAX), "").await;
+        assert_eq!(status, StatusCode::OK, "{hidden}");
+        assert_eq!(hidden["statement"]["hidden"]["by"], "max");
+        let vouch_id = vouch["statement"]["id"].as_u64().expect("id");
+        let (status, _) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{vouch_id}/hide"), Some(MAX), "").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(call(&app, "POST", &hide, Some(MAX), "").await.0, StatusCode::CONFLICT);
+        let (_, shown) = call(&app, "GET", read, Some(MAX), "").await;
+        assert_eq!(shown["statements"].as_array().map(Vec::len), Some(1));
+        let (_, all) = call(&app, "GET", &format!("{read}?hidden=true"), Some(MAX), "").await;
+        assert_eq!(all["statements"].as_array().map(Vec::len), Some(2));
+        assert_eq!(stores.vouches.about(&project, &sam, 10, true, None).await.expect("about").len(), 2, "stored whole");
+        let (_, log) = call(&app, "GET", &format!("/api/repos/acme/widgets/statements/{id}/log"), Some(MAX), "").await;
+        assert_eq!((log["entries"][0]["what"].as_str(), log["entries"][0]["actor"].as_str()), (Some("vouch.hide"), Some("user:max")));
+        // Never a report about oneself: nick reports max, and max can't hide it.
+        let (_, about_max) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), &said("max", "rude")).await;
+        let about_max = about_max["statement"]["id"].as_u64().expect("id");
+        let (status, why) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{about_max}/hide"), Some(MAX), "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+        assert_eq!(
+            call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{about_max}/hide"), Some(OLIVE), "").await.0,
+            StatusCode::OK
+        );
+        // Shown again, and its author retracts their own.
+        assert_eq!(call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/unhide"), Some(OLIVE), "").await.0, StatusCode::OK);
+        let (status, retracted) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/retract"), Some(DANA), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(retracted["statement"]["retracted_at_ms"].is_u64());
+    }
+}
