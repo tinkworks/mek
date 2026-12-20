@@ -49,7 +49,7 @@
 //! by someone who counts as vouched puts a rate limit on the reported person for [`LIMIT_MS`], 24 hours, not a
 //! moment more. A report that may carry one says so ([`Statement::limit`], decided by the store when it
 //! records, on the levels it reads then) and which limit runs is derived from the reports that stand, when it
-//! is read ([`Store::limit_of`], [`windows`]): its end is the carrying report's own time and 24 hours by the
+//! is read ([`Store::limit_of`]): its end is the carrying report's own time and 24 hours by the
 //! store's clock, so no timer runs. At most one runs for a person in a tenant, and none starts within
 //! [`COOLDOWN_MS`] of the end of one that ran its 24 hours or was lifted, so a second report never extends it
 //! and nobody is kept limited for ever; one retracted early holds only its own author back, so the reported
@@ -481,7 +481,7 @@ impl Statement {
     /// `around` is what else the store read in the same step. A limited author is a stranger to the rules
     /// above and may not vouch ([`Refused::Limited`]; at [`Strictness::Quiet`] they may not report either). A
     /// report that isn't queued may carry a limit unless its subject is a maintainer or the owner; whether
-    /// it does is derived when the limit is read ([`windows`]), not decided here.
+    /// it does is derived when the limit is read, not decided here.
     pub(crate) fn judged(&self, level: Level, around: &Around) -> Result<Statement, Refused> {
         let mut judged = self.clone();
         let mut level = level;
