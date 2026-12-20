@@ -313,6 +313,9 @@ fn refuse(message: String) -> HostValue {
     HostError::located("TypeError", message)
 }
 
+/// Why a machine function has no answer for a fork's pull request, or for a merge group, which can hold one.
+const NOT_FOR_A_FORK: &str = "a fork's code gets no machine: this is a fork's pull request, or a merge group, which can hold one";
+
 /// What the program gets when mek, not the program, failed: the run isn't judged, and is run again.
 const MEK_FAILED: &str = "mek failed to do this, and will run the pipeline again";
 
@@ -868,6 +871,8 @@ pub(crate) struct Context<'a> {
     /// Whether a job of this change may take an answer from the owner's machine (the `trust` setting, mek#46): only
     /// for a pull request from the repository itself, and only a [neutral](commands::is_neutral) function's.
     pub(crate) trust_local: bool,
+    /// Whether the change comes from the repository itself, not a fork: only then does a job get a machine.
+    pub(crate) own: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
     /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
@@ -1059,9 +1064,13 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// Starts `job` on a machine, unless this mek has none: then waiting on it answers so. `prepared` is
-    /// its spec when the call already made it (`bazel()`'s, which reads files).
+    /// Starts `job` on a machine, unless this mek has none or the change isn't the repository's own: then waiting on it
+    /// answers so. `prepared` is its spec when the call already made it (`bazel()`'s, which reads files).
     fn dispatch(&self, job: &Job, prepared: Option<Spec>) -> tokio::task::JoinHandle<Result<Done, String>> {
+        // Before anything else: a machine would run the fork's code, whosever machine it is.
+        if !self.own {
+            return tokio::spawn(async { Err(NOT_FOR_A_FORK.to_owned()) });
+        }
         let place = place(&job.arguments).unwrap_or_default();
         let machines = match place {
             None => self.machines.clone(),
