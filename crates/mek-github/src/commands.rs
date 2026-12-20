@@ -13,20 +13,48 @@ use std::collections::BTreeMap;
 /// The functions that need a machine, and the options each takes besides `when` and `on`.
 pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("bazel", &["command", "configs", "sdk", "targets", "workspace"]),
-    ("check", &["cfg", "env", "features", "locked", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
+    ("check", &["cfg", "env", "features", "incremental", "locked", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
     (
         "coverage",
-        &["env", "features", "filter", "floor", "ignored", "noDefaultFeatures", "packages", "profile", "runs", "threads", "workspace"],
+        &[
+            "env",
+            "features",
+            "filter",
+            "floor",
+            "ignored",
+            "incremental",
+            "noDefaultFeatures",
+            "packages",
+            "profile",
+            "runs",
+            "threads",
+            "workspace",
+        ],
     ),
-    ("docs", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
-    ("features", &["runs", "workspace"]),
+    ("docs", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
+    ("features", &["incremental", "runs", "workspace"]),
     ("format", &["files", "workspace"]),
-    ("lint", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
+    ("lint", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
     ("pythonTest", &["paths"]),
     ("rustdoc", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "runs", "target", "workspace"]),
     ("shellLint", &["tools"]),
     ("shellTest", &["exclude", "paths"]),
-    ("test", &["env", "features", "filter", "ignored", "noDefaultFeatures", "packages", "partition", "profile", "threads", "workspace"]),
+    (
+        "test",
+        &[
+            "env",
+            "features",
+            "filter",
+            "ignored",
+            "incremental",
+            "noDefaultFeatures",
+            "packages",
+            "partition",
+            "profile",
+            "threads",
+            "workspace",
+        ],
+    ),
     ("textLint", &["tools"]),
 ];
 
@@ -143,19 +171,23 @@ pub(crate) const WARM_PATIENCE: std::time::Duration = std::time::Duration::from_
 
 /// The options that change what a build compiles; the rest (`packages`, `filter`, `threads`, `ignored`, `when`)
 /// pick what it runs from the same build.
-const KIND_OPTIONS: &[&str] = &["cfg", "env", "features", "noDefaultFeatures", "profile", "target", "workspace"];
+const KIND_OPTIONS: &[&str] = &["cfg", "env", "features", "incremental", "noDefaultFeatures", "profile", "target", "workspace"];
 
 /// What kind of build a call is, so it takes the slot whose target directory is warm for it: the function and the
-/// options that change what cargo compiles. Test shards over different packages are one kind.
-pub(crate) fn kind(function: &str, arguments: &Value) -> String {
-    let of = |given: &Value| -> Map<String, Value> {
+/// options that change what cargo compiles. Test shards over different packages are one kind, and so are a call with
+/// `incremental: true` and one that says nothing: on a slot both build incrementally (`apps/mek/src/cmd/job/incremental.rs`).
+pub(crate) fn kind(function: &str, options: Option<&Map<String, Value>>) -> String {
+    let of = |given: &Map<String, Value>| -> Map<String, Value> {
         given
-            .as_object()
-            .map_or_default(|o| o.iter().filter(|(k, _)| KIND_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+            .iter()
+            .filter(|(k, v)| KIND_OPTIONS.contains(&k.as_str()) && !(*k == "incremental" && **v == Value::Bool(true)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     };
-    let mut options = of(arguments);
     // Each of `runs` is a build of its own, with the same options.
-    let runs: Vec<Map<String, Value>> = arguments.get("runs").and_then(Value::as_array).map_or_default(|r| r.iter().map(of).collect());
+    let runs = options.and_then(|o| o.get("runs")).and_then(Value::as_array);
+    let runs: Vec<Map<String, Value>> = runs.map_or_default(|r| r.iter().map(|run| run.as_object().map_or_default(of)).collect());
+    let mut options = options.map_or_default(of);
     if runs.iter().any(|run| !run.is_empty()) {
         options.insert("runs".to_owned(), runs.into());
     }
@@ -228,6 +260,7 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
     let (prepare, argv, limit_secs) = match function {
         "test" => {
             o.env(&mut env)?;
+            o.incremental(&mut env)?;
             let mut argv = words(&["cargo", "nextest", "run", "--locked", "--offline", "--no-fail-fast"]);
             argv.extend(o.nextest(o.fields)?);
             argv.extend(o.partition()?);
@@ -235,15 +268,20 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         }
         "coverage" => {
             o.env(&mut env)?;
+            o.incremental(&mut env)?;
             let mut prepare = cargo();
             prepare.insert(1, words(&["rustup", "component", "add", "llvm-tools-preview"]));
             (prepare, o.coverage()?, COVERAGE_LIMIT_SECS)
         }
         "lint" | "check" | "docs" => {
             o.env(&mut env)?;
+            o.incremental(&mut env)?;
             o.build_command(&mut env)?
         }
-        "features" => (cargo(), o.features()?, LIMIT_SECS),
+        "features" => {
+            o.incremental(&mut env)?;
+            (cargo(), o.features()?, LIMIT_SECS)
+        }
         "rustdoc" => {
             let (prepare, argv) = o.rustdoc()?;
             (prepare, argv, LIMIT_SECS)
@@ -512,6 +550,17 @@ impl Options<'_> {
         Ok(())
     }
 
+    /// `incremental`: `CARGO_INCREMENTAL`, which wins over the cargo profile's own. Without the option it isn't set
+    /// here, where nobody knows yet which machine the job gets: `mek job` turns it on where the target directory is
+    /// kept (a slot, a box), and a clean machine builds as the profile says.
+    fn incremental(&self, env: &mut BTreeMap<String, String>) -> Result<(), String> {
+        if self.fields.contains_key("incremental") {
+            let on = self.flag("incremental")?;
+            env.insert("CARGO_INCREMENTAL".to_owned(), if on { "1" } else { "0" }.to_owned());
+        }
+        Ok(())
+    }
+
     /// `coverage`'s argv: each run without a report, then one report held to `floor`.
     fn coverage(&self) -> Result<Vec<String>, String> {
         let mut argv = words(&["mek", "tool", "coverage", "--floor"]);
@@ -735,6 +784,41 @@ mod tests {
             assert!(run("test", json!({"partition": bad})).is_err(), "{bad}");
         }
         assert_eq!(kind("test", &json!({"partition": "1/2"})), kind("test", &json!({"partition": "2/2"})), "shares are one kind");
+    }
+
+    /// [`super::kind`] of a call with these options.
+    fn kind(function: &str, options: &Value) -> String {
+        super::kind(function, options.as_object())
+    }
+
+    #[test]
+    fn incremental_is_set_only_when_the_call_says() {
+        for function in ["check", "coverage", "docs", "features", "lint", "test"] {
+            let mut options = json!({});
+            match function {
+                "coverage" => options["floor"] = json!(1),
+                "features" => options["runs"] = json!([{"function": "lint"}, {"function": "test"}]),
+                _ => {}
+            }
+            let absent = run(function, options.clone()).expect("a command");
+            assert!(!absent.env.contains_key("CARGO_INCREMENTAL"), "{function}: the machine decides: {absent:?}");
+            assert_eq!(kind(function, &json!({"incremental": true})), function, "a slot's default is on, so one kind");
+            assert_ne!(kind(function, &json!({"incremental": false})), function);
+            for (given, value) in [(true, "1"), (false, "0")] {
+                options["incremental"] = json!(given);
+                let mut said = run(function, options.clone()).expect("a command");
+                assert_eq!(said.env.remove("CARGO_INCREMENTAL").as_deref(), Some(value), "{function}");
+                assert_eq!(said, absent, "{function}: nothing else changes");
+            }
+            for bad in [json!("true"), json!(1), json!(null)] {
+                options["incremental"] = bad.clone();
+                assert!(run(function, options.clone()).is_err(), "{function}: {bad}");
+            }
+        }
+        // What a clean machine ran before the option existed (#409).
+        let lint = run("lint", json!({"profile": "ci"})).expect("lint");
+        assert_eq!(lint.argv.join(" "), "cargo clippy --locked --offline --all-targets --workspace --profile ci -- -D warnings");
+        assert_eq!(lint.env, BTreeMap::from([("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]));
     }
 
     #[test]
@@ -1012,6 +1096,7 @@ mod tests {
             ("files", json!(["a.rs"])),
             ("filter", json!("test(a)")),
             ("ignored", json!("only")),
+            ("incremental", json!(true)),
             ("locked", json!(true)),
             ("noDefaultFeatures", json!(true)),
             ("packages", json!(["p"])),
