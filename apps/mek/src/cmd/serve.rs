@@ -179,7 +179,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let runs_page = runs.clone();
     let checks = match (&tokens, runs) {
         (Some(tokens), Some(runs)) => {
-            tracing::info!("GitHub's check-runs and status on /repos/*, authorized by MEK_API_TOKENS");
+            tracing::info!(
+                agent_tokens_with_checks_read = tokens.checks_readers(),
+                "GitHub's check-runs and status on /repos/*, authorized by MEK_API_TOKENS"
+            );
             Some(mek_server::checks::ChecksApi::new(tokens.clone(), runs))
         }
         (Some(_), None) => {
