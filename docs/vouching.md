@@ -83,7 +83,8 @@ token's grant decide, the lower of the two: a `read` token writes nothing here):
     (who hid or showed a statement). No reasons are in these.
   - **refused (403) at any level:** the report queue (`GET .../queue`), what was said about someone
     (`GET .../people/{who}/statements`), every change of a level (`PUT .../people/{who}`,
-    `PUT .../agents/{agent}`, `POST .../actions/{id}/undo`), vouching, retracting, hiding and showing.
+    `PUT .../agents/{agent}`, `POST .../actions/{id}/undo`), every step of an ownership transfer (`GET|PUT|DELETE
+    .../transfer`, `POST .../transfer/accept`), vouching, retracting, hiding and showing.
   - **allowed:** `POST .../reports`, which is queued. A test pins these lists against the routes `people_routes` registers
     (it reads them from `api.rs`): a new route has to be put in one of them.
   The header can only lower what a token may do. The same goes for settings, which such an agent may
