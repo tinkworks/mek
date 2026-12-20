@@ -40,6 +40,7 @@ mod scrub;
 mod settings;
 mod sources;
 mod stages;
+mod summary;
 mod time;
 pub mod trust;
 mod webhook;

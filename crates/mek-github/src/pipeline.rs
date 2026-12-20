@@ -13,6 +13,7 @@ use crate::archive;
 use crate::commands;
 use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
+use crate::summary;
 use crate::time;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -207,10 +208,8 @@ pub fn run_verdict(run: &Run) -> Verdict {
     Verdict::new(conclusion, title, run.summary.clone().unwrap_or_default())
 }
 
-/// The most a check's summary may hold, in bytes: GitHub refuses a longer `output.summary` with a 422. Counting
-/// characters let a summary of jobs' logs with `✅` and `🔍` in them through at over 65,535 bytes, and simee 4420's
-/// verdict went unposted (2026-12-19, 18:42 UTC).
-const MAX_SUMMARY: usize = 65_535;
+/// The longest a job's name or title is in the verdict: a longer one is cut, so that every failed job fits.
+const NAME_MAX: usize = 200;
 
 /// The one check mek posts on a commit for a pipeline run (owner, 2026-12-19): the run's verdict, every job in a
 /// table, then what each job said, open when it failed and folded when it didn't. One check instead of one per job
@@ -220,41 +219,35 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     if jobs.is_empty() {
         return verdict;
     }
-    let mut table = String::from("| Job | Result | | Time |\n| --- | --- | --- | --- |\n");
-    let (mut failed, mut folded) = (String::new(), String::new());
+    let (mut rows, mut failed, mut passed) = (Vec::new(), Vec::new(), Vec::new());
     for job in jobs {
-        let name = job_name(job);
+        let name = summary::small(&job_name(job), NAME_MAX);
         let shown = job_verdict(job);
+        let title = summary::small(&shown.title, NAME_MAX);
         let time = job_time(job).unwrap_or_default();
-        table.push_str(&format!("| `{}` | {} | {} | {time} |\n", cell(&name), mark(shown.conclusion), cell(&shown.title)));
+        let is_failed = shown.conclusion == Conclusion::Failure;
+        let line = format!("| `{}` | {} | {} | {time} |\n", cell(&name), mark(shown.conclusion), cell(&title));
+        rows.push(summary::Row { failed: is_failed, name, line });
         if shown.summary.is_empty() {
             continue;
         }
-        let is_failed = shown.conclusion == Conclusion::Failure;
-        let part = if is_failed { &mut failed } else { &mut folded };
-        part.push_str(&section_start(&name, &shown.title, is_failed));
-        part.push_str(shown.summary.trim_end());
-        part.push_str(section_end(is_failed));
+        let name = rows.last().map_or_else(String::new, |r| r.name.clone());
+        let part = summary::Section {
+            start: section_start(&name, &title, is_failed),
+            body: shown.summary.trim_end().to_owned(),
+            end: section_end(is_failed).to_owned(),
+        };
+        if is_failed { failed.push(part) } else { passed.push(part) }
     }
     // The table says more than the run's short list of jobs, so it takes its place.
     let short = job_list(jobs.iter());
-    let mut summary = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end().to_owned();
-    if !summary.is_empty() {
-        summary.push_str("\n\n");
+    let mut prefix = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end().to_owned();
+    if !prefix.is_empty() {
+        prefix.push_str("\n\n");
     }
-    summary.push_str("## Jobs\n\n");
-    summary.push_str(&table);
-    summary.push_str(&failed);
-    summary.push_str(&folded);
-    if summary.len() > MAX_SUMMARY {
-        let note = "\n\n…cut here: GitHub takes at most 65,535 bytes. Every job's answer is in mek's app.";
-        let mut keep = MAX_SUMMARY.saturating_sub(note.len());
-        while !summary.is_char_boundary(keep) {
-            keep = keep.saturating_sub(1);
-        }
-        summary.truncate(keep);
-        summary.push_str(note);
-    }
+    prefix.push_str("## Jobs\n\n");
+    failed.extend(passed);
+    let summary = summary::assemble(&prefix, &rows, failed);
     verdict.summary = summary;
     verdict
 }
@@ -759,7 +752,7 @@ fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, 
     let cut = if start > 0 || done.dropped > 0 { "Only the log's end is here.\n\n" } else { "" };
     let time = time_line(&done.timing, done.report.as_ref().map(|r| &r.phases));
     let over = done.over.map_or_else(String::new, |over| format!("Booked past the budget: {over}.\n\n"));
-    let summary = format!("{said}\n\n{over}{time}\n\n{cut}```\n{tail}\n```\n");
+    let summary = format!("{said}\n\n{over}{time}\n\n{cut}{}", summary::fenced(&tail));
     Answer::new(outcome, value, &summary)
 }
 
@@ -2394,6 +2387,26 @@ mod tests {
         assert!(!machine_answer("test", Ok(done(None))).expect("an answer").summary.contains("budget"));
     }
 
+    /// A log with a fence in it can't end its block and write the rest of the check (#418).
+    #[test]
+    fn a_log_cannot_leave_its_fence() {
+        let log = "ok\n```\n## Injected\n````\n";
+        let done = Done {
+            id: "job00001".to_owned(),
+            machine: mek_machines::MachineId("m1".to_owned()),
+            report: None,
+            log: log.as_bytes().to_vec(),
+            dropped: 0,
+            cost: mek_machines::Cents(3),
+            over: None,
+            timing: mek_machines::dispatch::Timing::default(),
+        };
+        let summary = machine_answer("test", Ok(done)).expect("an answer").summary;
+        let from = summary.find("`````\n").expect("a fence longer than the log's longest run");
+        assert!(summary[from..].contains("## Injected\n````\n\n`````\n"), "{summary}");
+        assert!(summary::open_fence(&summary).is_none());
+    }
+
     #[test]
     fn the_verdict_lists_every_job_and_stays_under_githubs_limit() {
         let run = Run {
@@ -2430,7 +2443,7 @@ mod tests {
         let verdict = run_verdict_with_jobs(&run, &jobs);
         assert_eq!(verdict.conclusion, Conclusion::Failure);
         let summary = &verdict.summary;
-        assert!(summary.len() <= MAX_SUMMARY, "{} bytes", summary.len());
+        assert!(summary.len() <= summary::MAX, "{} bytes", summary.len());
         assert!(summary.starts_with("Why.\n\n## Jobs\n\n| Job | Result | | Time |\n"), "{summary:.200}");
         assert!(
             summary.contains("| passed | passed | 12.34 s |"),
