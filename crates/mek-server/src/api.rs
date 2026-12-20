@@ -4,6 +4,7 @@ use crate::bodies::Unread;
 use crate::checks;
 use crate::daemon;
 use crate::error::ApiError;
+use crate::people;
 use crate::provenance;
 use crate::requests;
 use crate::sessions;
@@ -16,7 +17,7 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use mek_github::{Answer, Signature};
 use serde::Serialize;
 use tower::ServiceBuilder;
@@ -28,6 +29,24 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// The trust ladder and vouches (`people`), only with `MEK_API_TOKENS`.
+fn people_routes(app: Router<AppState>) -> Router<AppState> {
+    use people::{hide, list, log, queue, report_on, retract, set, set_agent, show, statement_log, statements, undo, view, vouch_for};
+    app.route("/api/owners/{owner}/people", get(list))
+        .route("/api/owners/{owner}/people/{who}", get(view).put(set))
+        .route("/api/owners/{owner}/people/{who}/agents/{agent}", put(set_agent))
+        .route("/api/owners/{owner}/people/{who}/log", get(log))
+        .route("/api/owners/{owner}/actions/{id}/undo", post(undo))
+        .route("/api/repos/{owner}/{repo}/vouches", post(vouch_for))
+        .route("/api/repos/{owner}/{repo}/reports", post(report_on))
+        .route("/api/repos/{owner}/{repo}/people/{who}/statements", get(statements))
+        .route("/api/repos/{owner}/{repo}/queue", get(queue))
+        .route("/api/repos/{owner}/{repo}/statements/{id}/retract", post(retract))
+        .route("/api/repos/{owner}/{repo}/statements/{id}/hide", post(hide))
+        .route("/api/repos/{owner}/{repo}/statements/{id}/unhide", post(show))
+        .route("/api/repos/{owner}/{repo}/statements/{id}/log", get(statement_log))
+}
 
 /// People's accounts (`accounts`), only with `MEK_ACCOUNTS=on`.
 fn account_routes(app: Router<AppState>) -> Router<AppState> {
@@ -85,6 +104,9 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   signed check receipt, only when `MEK_DAEMON_TOKEN` and `MEK_LOCAL_SIGNERS` are set and there is a run store
 /// - `/api/owners/{owner}/settings...` and `/api/repos/{owner}/{repo}/settings...` read and change
 ///   the settings stored for a tenant and a repository, only when `MEK_API_TOKENS` is set
+/// - `/api/owners/{owner}/people...`, `/api/owners/{owner}/actions/{id}/undo` and
+///   `/api/repos/{owner}/{repo}/vouches`, `reports`, `queue`, `people/{who}/statements`, `statements/{id}/...` are
+///   the trust ladder and vouches, only when `MEK_API_TOKENS` is set (`people`)
 /// - `POST /api/repos/{owner}/{repo}/requests` takes a stranger's request with no token, for a tenant
 ///   `MEK_API_TOKENS` names; `GET` lists them to its maintainers, never to an agent (`requests`)
 /// - `GET /api/sessions`, `GET` and `PUT /api/sessions/{id}`: the app's sessions of the person holding
@@ -176,6 +198,9 @@ pub fn router(state: AppState) -> Router {
             .route("/api/repos/{owner}/{repo}/settings", get(repo_list))
             .route("/api/repos/{owner}/{repo}/settings/log", get(repo_log))
             .route("/api/repos/{owner}/{repo}/settings/{key}", get(repo_get).put(repo_put).delete(repo_delete));
+    }
+    if state.0.people.is_some() {
+        app = people_routes(app);
     }
     if state.0.requests.is_some() {
         app = app.route("/api/repos/{owner}/{repo}/requests", get(requests::list).post(requests::submit));
