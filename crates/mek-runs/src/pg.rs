@@ -175,7 +175,11 @@ impl PgStore {
         }
         let known = format!("UPDATE mek_run_job j SET called = $3 WHERE j.run_id = $1 AND j.call = $2 RETURNING {JOB}");
         let id: JobId = if let Some(row) = tx.query_opt(&known, &[&held.run, &key, &held.epoch]).await.map_err(err)? {
-            let job = job(&row)?;
+            let mut job = job(&row)?;
+            if job.answer.is_none() && job.machine && job.inputs != call.inputs {
+                tx.execute("UPDATE mek_run_job SET inputs = NULL WHERE id = $1", &[&job.id]).await.map_err(err)?;
+                job.inputs = None;
+            }
             if job.answer.is_some() || job.machine {
                 tx.commit().await.map_err(err)?;
                 return Ok(job);

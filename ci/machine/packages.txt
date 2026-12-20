@@ -1,16 +1,12 @@
-# The system packages every mek machine has, beside Rust (docs/machines.md, the owner's choice in #164).
-# A pipeline can't install anything; a repository that needs a package asks for it here, and adding
-# one is a mek release. One per line, sorted. Ubuntu 24.04's names; the base image's digest pins them.
+# The system packages every mek job sees, beside Rust (docs/machines.md). One per line, sorted. Ubuntu 24.04's
+# names. The packages a repository names in its `packages` setting are in listed-packages.txt instead.
 build-essential
 ca-certificates
 clang
 cmake
 curl
-ffmpeg
 git
 iproute2
-mold
-nasm
 pkg-config
 procps
 python3

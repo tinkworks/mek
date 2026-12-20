@@ -9,11 +9,13 @@ mek_library(
     compile_data = [
         "ci-verdict.toml",
         "machine/Dockerfile",
+        "machine/listed-packages.txt",
         "machine/packages.txt",
         "machine/tool.rs",
         "machine/toolchains.txt",
         "machine/tools.sha256",
         "machine/tools.txt",
+        "machine/unnamed-package.sh",
         "mek-pull-request.js",
         "repo-rules.toml",
         "workspace-Cargo.lock",

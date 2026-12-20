@@ -63,6 +63,12 @@ pub(crate) fn dispatch_key(spec: &Spec) -> String {
         parts.push(serde_json::json!(spec.overlay));
         parts.push(serde_json::json!(spec.env));
     }
+    // Another set of packages may give another answer: a setting changed while mek restarted starts the job again.
+    if let Some(packages) = &spec.packages
+        && let serde_json::Value::Array(parts) = &mut key
+    {
+        parts.push(serde_json::json!({"packages": packages}));
+    }
     key.to_string()
 }
 
@@ -95,9 +101,18 @@ mod tests {
             time_limit_secs: 600,
             overlay: Vec::new(),
             git: false,
+            packages: None,
             network: mek_machines::job::Network::None,
             handoff: None,
         }
+    }
+
+    #[test]
+    fn a_job_with_other_packages_is_another_job() {
+        let with = |packages: &[&str]| Spec { packages: Some(packages.iter().map(|&p| p.to_owned()).collect()), ..spec("t1", &["x"]) };
+        assert_ne!(dispatch_key(&with(&["nasm"])), dispatch_key(&with(&[])));
+        assert_ne!(dispatch_key(&with(&[])), dispatch_key(&spec("t1", &["x"])), "none is not the same as never set");
+        assert_ne!(dispatch_key(&with(&["nasm"])), dispatch_key(&with(&["mold", "nasm"])));
     }
 
     #[test]

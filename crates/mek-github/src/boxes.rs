@@ -72,6 +72,9 @@ pub enum Refused {
     /// GitHub didn't give a token for the repository.
     #[error("couldn't read {0} from GitHub: {1}")]
     Github(String, String),
+    /// The settings store didn't say which packages the repository names.
+    #[error("couldn't read the `packages` setting of {0}")]
+    Settings(String),
 }
 
 /// A started box run: the job's id on the machine (its log is read by it while it runs) and its end.
@@ -99,12 +102,14 @@ pub struct Boxes {
     repositories: BTreeMap<String, u32>,
     /// grotz, read as a remote cache by a box run's Bazel as by `bazel()`'s (#281): never written.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
+    /// The `packages` setting: a box sees what its repository's jobs see.
+    packages: Option<Arc<crate::packages::SettingsPackages>>,
 }
 
 impl Boxes {
     pub(crate) fn new(github: Arc<Github>, machines: Arc<dyn Machines>, repositories: BTreeMap<String, u32>) -> Self {
         let repositories = repositories.into_iter().map(|(repo, gb)| (repo.to_ascii_lowercase(), gb)).collect();
-        Boxes { github, machines, repositories, grotz: None }
+        Boxes { github, machines, repositories, grotz: None, packages: None }
     }
 
     /// Box runs read `grotz` as Bazel's remote cache, as the repository's pull requests do: through `mek job`'s
@@ -112,6 +117,13 @@ impl Boxes {
     #[must_use]
     pub(crate) fn with_grotz(mut self, grotz: Option<Arc<mek_machines::grotz::Grotz>>) -> Self {
         self.grotz = grotz;
+        self
+    }
+
+    /// Box runs see the packages of mek's list that `packages` says their repository names, as its jobs do (#164).
+    #[must_use]
+    pub(crate) fn with_packages(mut self, packages: Option<Arc<crate::packages::SettingsPackages>>) -> Self {
+        self.packages = packages;
         self
     }
 
@@ -163,6 +175,13 @@ impl Boxes {
             Some(grotz) => grotz.remote_cache(&request.repository.to_ascii_lowercase(), false).await,
             None => None,
         };
+        if let Some(packages) = &self.packages {
+            let named = packages.named(&request.repository).await.map_err(|error| {
+                tracing::warn!(error, "a box run's packages");
+                Refused::Settings(request.repository.clone())
+            })?;
+            spec.packages = named.map(|named| named.iter().map(|p| p.name.to_owned()).collect());
+        }
         let tenant = tenant(&request.repository);
         let job = crate::machines::booking_id(&tenant, &spec);
         let pool = Pool { repo: slot(&request.repository), kind: "box".to_owned(), wait: Wait::Always };
@@ -189,6 +208,7 @@ fn spec(request: &Request, token: String) -> Spec {
         time_limit_secs: request.limit_secs,
         overlay: request.overlay.clone(),
         git: false,
+        packages: None,
         network: Network::of(request.tier),
         handoff: None,
     }
