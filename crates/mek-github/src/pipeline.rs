@@ -682,7 +682,12 @@ fn validate_call(function: &str, arguments: &Value) -> Result<(), String> {
         "lockRules" => lock_options(function, arguments).map(|_| ()),
         "actions" => crate::actions::options(options_of(arguments)).map(|_| ()),
         f if commands::is_machine(f) => {
-            workspace(arguments).and_then(|_| place(arguments)).and_then(|_| commands::command(f, options_of(arguments))).map(|_| ())
+            workspace(arguments)
+                .and_then(|_| place(arguments))
+                .and_then(|_| commands::command(f, options_of(arguments)))
+                // `archive: "yes"` is refused here, not read as no `archive` at the job's dispatch.
+                .and_then(|_| commands::archived(f, options_of(arguments)))
+                .map(|_| ())
         }
         _ => Ok(()),
     }
@@ -2435,6 +2440,14 @@ mod tests {
         assert!(check_name(&long).chars().count() <= 255, "{}", check_name(&long));
         assert!(check_name(&long).starts_with("mek / plan "), "{}", check_name(&long));
         assert_ne!(check_name(&long), check_name(&other));
+    }
+
+    #[test]
+    fn a_call_with_an_archive_that_isnt_true_or_false_is_refused() {
+        let call = |archive: Value| validate_call("test", &json!([{"partition": "1/2", "archive": archive}]));
+        assert!(call(json!(true)).is_ok() && call(json!(false)).is_ok());
+        let refused = call(json!("yes")).expect_err("a string");
+        assert!(refused.contains("archive"), "{refused}");
     }
 
     #[test]

@@ -1469,6 +1469,13 @@ async fn mek_job_hands_a_file_to_another_job_of_the_run() {
     assert_eq!(report.ending, Ending::Broken, "{report:?}");
     assert!(report.summary.contains("without following a link"), "{report:?}");
     assert!(mek_core::clock::lock(&objects).is_empty(), "a link's target is never put");
+    // A FIFO left in its place doesn't hold the machine: it is opened without waiting and refused as not a file.
+    let posted = board.post(job("aaaaaab4", "mkdir -p ~/archive && mkfifo ~/archive/tests.tar.zst", end(false, true)));
+    run_job(&server, &scratch, "aaaaaab4", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.contains("isn't a regular file"), "{report:?}");
+    assert!(mek_core::clock::lock(&objects).is_empty(), "a FIFO is never put");
     // One that passes puts the file.
     let posted = board.post(job("aaaaaaa8", "mkdir -p ~/archive && echo the-archive > ~/archive/tests.tar.zst", end(false, true)));
     let out = run_job(&server, &scratch, "aaaaaaa8", &posted.token.clone()).await;

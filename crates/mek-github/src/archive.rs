@@ -142,7 +142,8 @@ fn not_run(built: Done) -> Done {
     Done { report, log: why.as_bytes().to_vec(), dropped: 0, cost: Cents::ZERO, ..built }
 }
 
-/// The build's time and cost go to the share that started it, so the run's cost and its time are all in some check.
+/// The build's time and cost go to the share that started it, which is in a check unless that share's own machine fails
+/// to start (then they are only in the booking ledger).
 fn fold(done: &mut Done, built: &Done) {
     let cost = Cents(done.cost.0.saturating_add(built.cost.0));
     let time = time_line(&built.timing, built.report.as_ref().map(|r| &r.phases));

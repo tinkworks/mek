@@ -77,7 +77,7 @@ pub(super) async fn after(spec: &Spec, t: &Tools<'_>, ending: Ending, summary: S
 }
 
 /// Opens the file the command wrote, as this program (root) must: its directories checked to lead nowhere else, then the
-/// file itself opened once, refusing a link (`O_NOFOLLOW`), and checked on that descriptor to be a regular file. Nothing
+/// file itself opened once, refusing a link (`O_NOFOLLOW`) and not waiting on a FIFO (`O_NONBLOCK`), and checked on that descriptor to be a regular file. Nothing
 /// of the job runs any more (the caller ended it), so the path can't change between the checks; what is uploaded is what
 /// was opened, never a path looked up again.
 #[cfg(unix)]
@@ -89,7 +89,7 @@ fn written(h: &Handoff, home: &Path) -> anyhow::Result<(std::fs::File, u64)> {
     let parent = source.parent().context("a path with no parent")?;
     let (real, root) = (std::fs::canonicalize(parent)?, std::fs::canonicalize(home)?);
     anyhow::ensure!(real.starts_with(&root), "{} is reached through a link", h.path);
-    let opened = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&source);
+    let opened = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&source);
     let opened =
         opened.with_context(|| format!("the command passed but left no {} that can be opened without following a link", h.path))?;
     let meta = opened.metadata()?;

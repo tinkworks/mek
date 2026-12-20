@@ -222,7 +222,9 @@ the share's check, on the same pull request (the `Time:` line of each check).
 a build of up to 30 minutes can outlast it ([#477](https://github.com/tinkworks/mek/issues/477)); after a mek restart in the
 middle of a run the build is started again, and a share that waited longer than `mek job`'s 180 s for mek gives up
 ([#478](https://github.com/tinkworks/mek/issues/478)). The split is by count, so a slow test lands where it falls, and the
-archive is one file, not binaries stored by hash: both are what is left of #407.
+archive is one file, not binaries stored by hash: both are what is left of #407. An `archive: true` build runs on a clean
+machine, with its 8 GB root disk for `target/` and the archive and never a slot's volume; a full disk there is a red check
+with no fallback to building per share. `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
 
 ## The fetch phase
 
