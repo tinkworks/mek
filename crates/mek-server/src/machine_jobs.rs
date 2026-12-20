@@ -138,6 +138,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            packages: None,
             network: mek_machines::job::Network::None,
             handoff: None,
         }

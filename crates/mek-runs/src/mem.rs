@@ -137,6 +137,9 @@ impl Inner {
         let known = row.jobs.iter().position(|e| e.key == call.key);
         if let Some(entry) = known.map(|n| &mut row.jobs[n]) {
             entry.called = held.epoch;
+            if entry.job.answer.is_none() && entry.job.machine && entry.job.inputs != call.inputs {
+                entry.job.inputs = None;
+            }
             if entry.job.answer.is_some() || entry.job.machine {
                 return Ok(entry.job.clone());
             }

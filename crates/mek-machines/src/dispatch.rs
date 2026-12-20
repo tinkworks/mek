@@ -298,6 +298,7 @@ mod tests {
             time_limit_secs: limit_secs,
             overlay: Vec::new(),
             git: false,
+            packages: None,
             network: crate::job::Network::None,
             handoff: None,
         };

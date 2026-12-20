@@ -1297,6 +1297,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         time_limit_secs: limit,
         overlay: Vec::new(),
         git: false,
+        packages: None,
         network: mek_machines::job::Network::None,
         handoff: None,
     }
@@ -2694,7 +2695,10 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let set = ok(settings_command(&server, SETTINGS_ADMIN, &["set", "trust", "local", "--owner", "acme"]));
     assert_eq!(set, "acme: trust unset -> local; trust is local (from tenant)\n");
     let list = ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets"]));
-    assert_eq!(list, "boxes  off    server\ntrust  local  tenant\nnav    solo   server\ngrotz  -      server\n");
+    assert_eq!(
+        list,
+        "boxes     off    server\ntrust     local  tenant\nnav       solo   server\ngrotz     -      server\npackages  all    server\n"
+    );
     let json: Value =
         serde_json::from_str(&ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets", "--json", "settings"])))
             .expect("json");
@@ -2705,6 +2709,12 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("403"), "{refused:?}");
     let bad = settings_command(&server, SETTINGS_ADMIN, &["set", "trust", "maybe", "-R", "acme/widgets"]);
     assert!(String::from_utf8_lossy(&bad.stderr).contains("can't be `maybe`"), "{bad:?}");
+
+    // Packages are names from mek's list, which a refusal shows.
+    let package = settings_command(&server, SETTINGS_ADMIN, &["set", "packages", "nasm,openssl", "-R", "acme/widgets"]);
+    assert!(String::from_utf8_lossy(&package.stderr).contains("mek's list separated by commas: ffmpeg, mold, nasm"), "{package:?}");
+    let package = ok(settings_command(&server, SETTINGS_ADMIN, &["set", "packages", "nasm,ffmpeg", "-R", "acme/widgets"]));
+    assert_eq!(package, "acme/widgets: packages unset -> ffmpeg,nasm; packages is ffmpeg,nasm (from repository)\n");
 
     // Where a new member starts in the app is the tenant's to say, never a repository's.
     let nav = settings_command(&server, SETTINGS_ADMIN, &["set", "nav", "team", "-R", "acme/widgets"]);
