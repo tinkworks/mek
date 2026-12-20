@@ -228,11 +228,11 @@ answers `UpdateActionResult` with `PERMISSION_DENIED`: a pull request reads what
 nothing. Whose grotz it is comes from the repository's tenant (#268): the tenant's `grotz` setting is the name of its
 Fly app, always in mek's own organization and always `grotz-*` (`mek_core::grotz::valid_app`, checked when the setting
 is stored and again when it is read, so a setting can't point a key or a job at another app), and no two tenants hold
-one name. Its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex (`mek_machines::grotz`), derived for
-each job's spec and stored nowhere. The settings read is the one the run already makes; no Fly call. A tenant with no
+one name, now or after: a name once held stays its tenant's, also unset, until #270 releases it. Its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex (`mek_machines::grotz`), derived for
+each job's spec and stored nowhere. Each job's spec reads the repository's settings from the store, a query of its own; no Fly call. A tenant with no
 grotz gets the fallback, the variables `GROTZ_APP` and `GROTZ_KEY` (both needed, no default), which keeps working until
-every tenant has its own. A tenant that has a grotz never falls back: with no `MEK_GROTZ_ROOT`, an app that isn't
-`grotz-*` or a settings read that fails, its jobs build with no remote cache. Without any of them Bazel jobs build with no remote
+every tenant has its own. A tenant that has a grotz never falls back: with no `MEK_GROTZ_ROOT`, a stored name that isn't
+`grotz-*` (the read answers an error, not "no grotz") or a settings read that fails, its jobs build with no remote cache. Without any of them Bazel jobs build with no remote
 cache. (Making the apps is #270.) Before the command, `mek job` makes one `GetCapabilities` call upstream (5 s at most): Bazel stops a
 build whose remote cache won't answer it, so when grotz doesn't, the job drops the remote flags, says so in its
 log and builds without the cache. grotz's app needs a flycast address and a plain HTTP/2 service on 8081 for

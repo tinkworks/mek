@@ -436,7 +436,9 @@ other branch. An e2e test keeps the first two true.
 
 To roll back, re-run the Deploy run of the last good commit: it deploys that commit again. The
 next merge to main deploys forward. Migrations are not rolled back, so a migration must leave the
-previous version working.
+previous version working. One effect a migration can't hide: the version before the tenants' grotz (#268) doesn't
+know the `grotz` setting, so after a rollback to it a tenant with a grotz builds against the shared one
+(`GROTZ_APP`, `GROTZ_KEY`), or with no remote cache where those aren't set. Deploying forward again restores its own.
 
 ## Push to verdict, in parts
 

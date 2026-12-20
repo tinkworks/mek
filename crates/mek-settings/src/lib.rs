@@ -18,7 +18,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub mod action;
@@ -270,11 +270,13 @@ pub struct Layer {
     source: Source,
     values: BTreeMap<Key, Value>,
     warnings: Vec<Warning>,
+    /// The names of stored rows [`Layer::from_stored`] skipped.
+    dropped: BTreeSet<String>,
 }
 
 impl Layer {
     pub fn new(source: Source) -> Layer {
-        Layer { source, values: BTreeMap::new(), warnings: Vec::new() }
+        Layer { source, values: BTreeMap::new(), warnings: Vec::new(), dropped: BTreeSet::new() }
     }
 
     pub fn source(&self) -> Source {
@@ -310,6 +312,12 @@ impl Layer {
         &self.warnings
     }
 
+    /// Whether a stored row named `name` was skipped when the layer was read ([`Layer::from_stored`]): the layer has
+    /// no value for it, but not because none was stored.
+    pub fn was_dropped(&self, name: &str) -> bool {
+        self.dropped.contains(name)
+    }
+
     fn warn(&mut self, message: String) {
         self.warnings.push(Warning { layer: self.source, message });
     }
@@ -323,6 +331,7 @@ impl Layer {
             let result = lookup(source, &name, |k| k.name() == name).and_then(|key| out.set(key, &raw));
             if let Err(e) = result {
                 out.warn(format!("stored `{name}` skipped: {e}"));
+                out.dropped.insert(name);
             }
         }
         out

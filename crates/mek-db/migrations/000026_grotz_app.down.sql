@@ -1,1 +1,1 @@
-DROP INDEX mek_setting_grotz_app;
+DROP TABLE mek_setting_owner;

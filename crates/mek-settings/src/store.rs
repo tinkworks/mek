@@ -217,7 +217,7 @@ pub struct Entry {
 pub enum StoreError {
     #[error("settings store: {0}")]
     Store(String),
-    /// The value is held by another tenant and the key's values are unique ([`Key::unique_across_tenants`]).
+    /// Another tenant holds, or once held, that value, and the key's values are unique ([`Key::unique_across_tenants`]).
     #[error("another tenant holds that value")]
     Taken,
 }
@@ -246,6 +246,8 @@ pub struct MemStore {
 struct MemState {
     /// `(tenant, repository or "", key)` → value, as the table is keyed.
     values: BTreeMap<(String, String, String), String>,
+    /// `(key, value)` → the tenant that first wrote it, for a key whose values are unique. Unsetting keeps it.
+    owners: BTreeMap<(String, String), String>,
     log: Vec<Entry>,
 }
 
@@ -295,16 +297,22 @@ impl Store for MemStore {
             if old.as_deref() == write.value.as_ref().map(Value::as_str) {
                 return Ok(None);
             }
-            if let Some(v) = write.value.as_ref().filter(|_| write.key.unique_across_tenants()) {
-                let key = write.key.name();
-                if state.values.iter().any(|((t, _, k), held)| k == key && held == v.as_str() && *t != write.scope.tenant) {
-                    return Err(StoreError::Taken);
-                }
+            let claim = write
+                .value
+                .as_ref()
+                .filter(|_| write.key.unique_across_tenants())
+                .map(|v| (write.key.name().to_owned(), v.as_str().to_owned()));
+            let held = |claim: &(String, String)| state.owners.get(claim).is_some_and(|owner| *owner != write.scope.tenant);
+            if claim.as_ref().is_some_and(held) {
+                return Err(StoreError::Taken);
             }
             match &write.value {
                 Some(v) => state.values.insert(at, v.as_str().to_owned()),
                 None => state.values.remove(&at),
             };
+            if let Some(claim) = claim {
+                state.owners.entry(claim).or_insert_with(|| write.scope.tenant.clone());
+            }
             let id =
                 u64::try_from(state.log.len()).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| StoreError::Store("log full".into()))?;
             let entry = write.entry(id, old);
@@ -408,9 +416,17 @@ pub mod conformance {
         assert_eq!(values(&store.stored(&other).await.expect("stored").tenant), vec![]);
         let moved = store.write(&grotz(&acme, "grotz-acme-2").expect("a write")).await.expect("write").expect("a change");
         assert_eq!(moved.old.as_deref(), Some("grotz-acme"));
-        store.write(&grotz(&theirs, "grotz-acme").expect("a write")).await.expect("free now").expect("a change");
-        store.write(&Write::unset(theirs, Key::Grotz, alice.clone(), 21)).await.expect("write");
+        // A name once held stays its tenant's: after a change, after unsetting, and for the tenant to take back.
+        assert_eq!(store.write(&grotz(&theirs, "grotz-acme").expect("a write")).await, Err(StoreError::Taken), "left by a change");
+        store.write(&Write::unset(acme.clone(), Key::Grotz, alice.clone(), 21)).await.expect("write").expect("a change");
+        assert_eq!(store.stored(&acme).await.expect("stored").tenant.get(Key::Grotz), None);
+        assert_eq!(store.write(&grotz(&theirs, "grotz-acme").expect("a write")).await, Err(StoreError::Taken), "left by unsetting");
+        assert_eq!(store.write(&grotz(&theirs, "grotz-acme-2").expect("a write")).await, Err(StoreError::Taken), "left by unsetting");
+        assert_eq!(store.stored(&theirs).await.expect("stored").tenant.get(Key::Grotz), None);
+        store.write(&grotz(&acme, "grotz-acme").expect("a write")).await.expect("its own back").expect("a change");
         store.write(&Write::unset(acme.clone(), Key::Grotz, alice.clone(), 22)).await.expect("write");
+        store.write(&grotz(&theirs, "grotz-theirs").expect("a write")).await.expect("a name of its own").expect("a change");
+        store.write(&Write::unset(theirs, Key::Grotz, alice.clone(), 23)).await.expect("write");
 
         // The limit is capped.
         for at in 0..=u64::try_from(MAX_LOG).expect("small") {
@@ -478,5 +494,6 @@ mod tests {
         let stored = store.stored(&widgets).await.expect("stored");
         assert_eq!(stored.repository.get(Key::Trust).as_ref().map(Value::as_str), Some("local"));
         assert_eq!(stored.repository.warnings().len(), 1);
+        assert!(stored.repository.was_dropped("retired") && !stored.repository.was_dropped("trust"));
     }
 }

@@ -1937,7 +1937,7 @@ async fn settings_on_test_backend() {
             test_migrator(Some(db)).up_all().await.expect("migrations");
             let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
             let conn = pool.get().await.expect("conn");
-            conn.execute("TRUNCATE mek_setting, mek_setting_audit", &[]).await.expect("truncate");
+            conn.execute("TRUNCATE mek_setting, mek_setting_audit, mek_setting_owner", &[]).await.expect("truncate");
             drop(conn);
             mek_settings::store::conformance::run(&mek_settings::store::PgStore::new(pool)).await;
         }
@@ -1958,6 +1958,18 @@ async fn grotz_on_test_backend() {
         store.write(&set("other", "grotz-other").expect("write")).await.expect("stored");
         // One tenant's app is never another's, so no key opens two tenants' caches.
         assert_eq!(store.write(&set("third", "grotz-acme").expect("write")).await, Err(StoreError::Taken));
+        // Nor is a name once held: not after the tenant moved on, and not by the next one to ask at once.
+        store.write(&Write::unset(Scope::tenant("other").expect("tenant"), Key::Grotz, owner.clone(), 2)).await.expect("unset");
+        assert_eq!(store.write(&set("third", "grotz-other").expect("write")).await, Err(StoreError::Taken));
+        store.write(&set("other", "grotz-other").expect("write")).await.expect("its own back");
+        let race = |tenant: &'static str| {
+            let (store, write) = (store.clone(), set(tenant, "grotz-race").expect("write"));
+            tokio::spawn(async move { store.write(&write).await })
+        };
+        let (one, two) = (race("racer-one"), race("racer-two"));
+        let results = [one.await.expect("task"), two.await.expect("task")];
+        assert_eq!(results.iter().filter(|r| matches!(r, Ok(Some(_)))).count(), 1, "one wins: {results:?}");
+        assert_eq!(results.iter().filter(|r| **r == Err(StoreError::Taken)).count(), 1, "one is refused: {results:?}");
         let root = "0123456789abcdef0123456789abcdef";
         let env = |name: &str| match name {
             "MEK_GROTZ_ROOT" => Some(root.to_owned()),
@@ -1987,7 +1999,7 @@ async fn grotz_on_test_backend() {
             test_migrator(Some(db)).up_all().await.expect("migrations");
             let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
             let conn = pool.get().await.expect("conn");
-            conn.execute("TRUNCATE mek_setting, mek_setting_audit", &[]).await.expect("truncate");
+            conn.execute("TRUNCATE mek_setting, mek_setting_audit, mek_setting_owner", &[]).await.expect("truncate");
             drop(conn);
             run(Arc::new(mek_settings::store::PgStore::new(pool))).await;
         }

@@ -84,26 +84,33 @@ impl Store for PgStore {
                 // Two tenants' writes take different tenant locks, so a second lock, taken after the tenant's
                 // in every write, serializes the writes of a key whose values are unique across tenants.
                 tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &format!("unique:{key}")]).await.map_err(store)?;
-                let held = tx
-                    .query_opt("SELECT 1 FROM mek_setting WHERE key = $1 AND value = $2 AND tenant <> $3", &[&key, &value, tenant])
+                let owner: Option<String> = tx
+                    .query_opt("SELECT tenant FROM mek_setting_owner WHERE key = $1 AND value = $2", &[&key, &value])
                     .await
-                    .map_err(store)?;
-                if held.is_some() {
-                    return Err(StoreError::Taken);
+                    .map_err(store)?
+                    .map(|row| row.get(0));
+                match owner {
+                    Some(owner) if owner != *tenant => return Err(StoreError::Taken),
+                    Some(_) => {}
+                    None => {
+                        // The primary key is the last word on who owns a value, whatever the locks did.
+                        let claim = tx
+                            .execute("INSERT INTO mek_setting_owner (key, value, tenant) VALUES ($1, $2, $3)", &[&key, &value, tenant])
+                            .await;
+                        if let Err(e) = claim {
+                            return Err(if e.code() == Some(&SqlState::UNIQUE_VIOLATION) { StoreError::Taken } else { store(e) });
+                        }
+                    }
                 }
             }
             if let Some(value) = new {
-                // The index of migration `000026_grotz_app` is the last word on a unique value, whatever the locks did.
-                let put = tx
-                    .execute(
-                        "INSERT INTO mek_setting (tenant, repository, key, value) VALUES ($1, $2, $3, $4) \
-                         ON CONFLICT (tenant, repository, key) DO UPDATE SET value = EXCLUDED.value",
-                        &[tenant, &repository, &key, &value],
-                    )
-                    .await;
-                if let Err(e) = put {
-                    return Err(if e.code() == Some(&SqlState::UNIQUE_VIOLATION) { StoreError::Taken } else { store(e) });
-                }
+                tx.execute(
+                    "INSERT INTO mek_setting (tenant, repository, key, value) VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (tenant, repository, key) DO UPDATE SET value = EXCLUDED.value",
+                    &[tenant, &repository, &key, &value],
+                )
+                .await
+                .map_err(store)?;
             } else {
                 tx.execute("DELETE FROM mek_setting WHERE tenant = $1 AND repository = $2 AND key = $3", &[tenant, &repository, &key])
                     .await
