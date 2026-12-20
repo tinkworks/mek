@@ -1143,7 +1143,8 @@ impl Context<'_> {
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
-    /// request's job reads its own level, then main's, and writes its own; a merge group's reads main's and writes nothing.
+    /// request's job reads its own level, then main's, and writes its own. A merge group's would read main's and write
+    /// nothing, but `dispatch` starts no machine for a group yet, so this branch isn't reached for a job's machine.
     fn fetch_cache_for(&self, key: &str, paths: &[&str], limit_secs: u64) -> Option<fetch::Cache> {
         let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
         self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {

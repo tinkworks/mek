@@ -21,7 +21,7 @@ In this order, as [docs/design.md](docs/design.md) explains; its "Decided" list 
    names a job's inputs (docs/design.md); `crates/mek-runs` reuses a passed answer.
 4. The runner interface, with Fly Machines first, small enough to add another provider. A fork never
    gets a machine. mek enforces its limit of $25 a month, its own server included: at the limit it
-   starts the repository's `ci.yml` on GitHub's runners instead.
+   is to start `ci.yml` on GitHub's runners (planned), or warns.
 5. The functions that need a machine, beside rust-build's `ci.yml` until both always agree.
 6. The Rune interface, desktop and browser.
 
