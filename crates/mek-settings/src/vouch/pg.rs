@@ -41,13 +41,14 @@ async fn trust_lock(tx: &impl GenericClient, tenant: &str) -> Result<(), RecordE
     Ok(())
 }
 
-/// The reports about `subject` in `tenant` that put a limit on them, newest first. A few only: no two limits
-/// overlap, and a cool-down is read from the latest.
+/// The reports about `subject` in `tenant` that may carry a limit on them, oldest first. All of them: which one
+/// carries it is derived from every report that stands (`vouch::windows`), and a cut would change the answer.
+/// They are vetted people's reports about one person, found by the partial index on `(tenant, subject)`.
 async fn effects_of(tx: &impl GenericClient, tenant: &str, subject: &Name) -> Result<Vec<Entry>, RecordError> {
     let rows = tx
         .query(
             &format!(
-                "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND subject = $2 AND limit_kind IS NOT NULL ORDER BY id DESC LIMIT 4"
+                "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND subject = $2 AND limit_kind IS NOT NULL ORDER BY id"
             ),
             &[&tenant, &subject.as_str()],
         )
