@@ -928,6 +928,22 @@ impl InstallationApi<'_> {
         Ok(answer.into_iter().filter(|pull| pull.merged_at.is_some()).map(|pull| (pull.number, pull.html_url)).collect())
     }
 
+    /// The open pull requests whose newest commit is `at`.
+    pub(crate) async fn pulls_at(&self, at: &Sha) -> Result<Vec<u64>, Error> {
+        #[derive(Deserialize)]
+        struct Head {
+            sha: String,
+        }
+        #[derive(Deserialize)]
+        struct Listed {
+            number: u64,
+            state: String,
+            head: Head,
+        }
+        let answer: Vec<Listed> = self.get("listing the commit's pull requests", &format!("/commits/{at}/pulls?per_page=10")).await?;
+        Ok(answer.into_iter().filter(|pull| pull.state == "open" && pull.head.sha == at.as_str()).map(|pull| pull.number).collect())
+    }
+
     /// The open issues with `label` that the App's bot `login` opened, newest first. GitHub filters them:
     /// anyone may open an issue in a public repository and write anything in it, but setting a label takes
     /// triage, and the creator is who opened it, so a stranger's text is never downloaded. Each is checked
@@ -1044,6 +1060,11 @@ impl InstallationApi<'_> {
         Ok(self.newest_checks(at).await?.into_iter().find(|(n, _)| n == name).map(|(_, id)| id))
     }
 
+    /// The newest check named `name` that this App posted on the commit, as GitHub's number for it and mek's id.
+    pub(crate) async fn newest_posted(&self, at: &Sha, name: &str) -> Result<Option<(u64, String)>, Error> {
+        Ok(self.listed_checks(at, "latest").await?.into_iter().find(|(_, n, _)| n == name).map(|(number, _, id)| (number, id)))
+    }
+
     /// The newest check of each name that this App posted on the commit, as name and id.
     pub(crate) async fn newest_checks(&self, at: &Sha) -> Result<Vec<(String, String)>, Error> {
         self.check_ids(at, "latest").await
@@ -1056,8 +1077,14 @@ impl InstallationApi<'_> {
     }
 
     async fn check_ids(&self, at: &Sha, filter: &str) -> Result<Vec<(String, String)>, Error> {
+        Ok(self.listed_checks(at, filter).await?.into_iter().map(|(_, name, id)| (name, id)).collect())
+    }
+
+    /// Each check's number at GitHub, its name and mek's id.
+    async fn listed_checks(&self, at: &Sha, filter: &str) -> Result<Vec<(u64, String, String)>, Error> {
         #[derive(Deserialize)]
         struct Run {
+            id: u64,
             name: String,
             external_id: Option<String>,
         }
@@ -1067,7 +1094,7 @@ impl InstallationApi<'_> {
         }
         let path = format!("/commits/{at}/check-runs?app_id={}&filter={filter}&per_page=100", self.github.app_id);
         let answer: Answer = self.get("listing the commit's checks", &path).await?;
-        Ok(answer.check_runs.into_iter().map(|run| (run.name, run.external_id.unwrap_or_default())).collect())
+        Ok(answer.check_runs.into_iter().map(|run| (run.id, run.name, run.external_id.unwrap_or_default())).collect())
     }
 
     /// Posts a check that is still running, so that the check it covers on the commit isn't the newest.

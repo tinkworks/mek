@@ -13,6 +13,7 @@ use crate::archive;
 use crate::commands;
 use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
+use crate::rerun::{Again, with_round, without_round};
 use crate::time;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -379,7 +380,7 @@ const MAX_REPORT: usize = 64;
 
 /// `name` if a call's `report` may be it: it becomes the check `mek / <name>`, so it is short, plain and never the
 /// verdict's own name.
-fn report_name(name: &str) -> Option<&str> {
+pub(crate) fn report_name(name: &str) -> Option<&str> {
     let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     (plain && !name.is_empty() && name.len() <= MAX_REPORT && name != VERDICT).then_some(name)
 }
@@ -897,6 +898,10 @@ pub(crate) struct Context<'a> {
     pub(crate) judge: &'a Judge,
     pub(crate) store: &'a dyn Store,
     pub(crate) held: Held,
+    /// Which run of these files this is, from 1: more when someone asked for it again.
+    pub(crate) round: i32,
+    /// What was asked to run again, and the answers of the round before that others keep.
+    pub(crate) again: Option<Again>,
     /// The target's commit that the merge was made on.
     pub(crate) base: &'a Sha,
     /// GitHub's merge: the files tested.
@@ -972,6 +977,10 @@ struct Ran {
     reports: BTreeMap<String, JobId>,
     /// The names in `reports` whose check is on GitHub, by this run.
     reported: BTreeSet<String>,
+    /// The jobs that had their answer at the call.
+    answered: BTreeSet<JobId>,
+    /// The jobs that were asked to run again, by one of their `report` names.
+    named: BTreeSet<JobId>,
 }
 
 impl Context<'_> {
@@ -1053,9 +1062,10 @@ impl Context<'_> {
         let (check, id) = (Self::report_check(name), self.report_id(name));
         let done = async {
             match self.github.newest_check(self.head, &check).await? {
-                Some(newest) if !newest.starts_with(&format!("{id} ")) => {
+                Some(newest) if !newest.starts_with(&format!("{id} ")) || newest != with_round(without_round(&newest), self.round) => {
                     let running = Verdict::new(Conclusion::Neutral, "Running", "mek is running this job for the commit's newest files.");
-                    self.github.post_running(self.head, &check, &format!("{id} running"), &running, Some(self.receipt)).await
+                    let id = with_round(&format!("{id} running"), self.round);
+                    self.github.post_running(self.head, &check, &id, &running, Some(self.receipt)).await
                 }
                 _ => Ok(()),
             }
@@ -1098,8 +1108,14 @@ impl Context<'_> {
         let check = Self::report_check(name);
         let shown = job_verdict(job);
         let outcome = job.answer.as_ref().map_or("none", |answer| answer.outcome.as_str());
-        let id = format!("{} {outcome}", self.report_id(name));
-        if self.github.newest_check(self.head, &check).await?.as_deref() != Some(&id) {
+        let answer = format!("{} {outcome}", self.report_id(name));
+        let id = with_round(&answer, self.round);
+        let newest = self.github.newest_check(self.head, &check).await?;
+        // In a later round, a job that wasn't asked for and didn't run has its check already.
+        let stands = ran.answered.contains(&job.id)
+            && self.again.as_ref().is_some_and(|again| !again.names(Some(name)))
+            && newest.as_deref().map(without_round) == Some(&answer);
+        if newest.as_deref() != Some(&id) && !stands {
             self.github.post_check(self.head, &check, &id, &shown, Some(self.receipt)).await?;
         }
         ran.reported.insert(name.to_owned());
@@ -1214,6 +1230,7 @@ impl Context<'_> {
             packages: self.packages.as_ref().map(|named| named.iter().map(|p| p.name.to_owned()).collect()),
             network: mek_machines::job::Network::None,
             handoff: None,
+            round: self.round,
         }
     }
 
@@ -1353,7 +1370,7 @@ impl Context<'_> {
             other => other,
         };
         let call = match checked {
-            Ok(args) => match self.inputs(function, &args).await {
+            Ok(args) => match self.inputs_of(function, &args).await {
                 Ok(inputs) => Call::new(function, args, commands::is_machine(function), inputs)
                     .map(|call| if self.trust_local && commands::is_neutral(function) { call.trusting_local() } else { call })
                     .map(|call| match &self.below {
@@ -1370,7 +1387,10 @@ impl Context<'_> {
             Err(refused) => Err(refused),
         };
         let job = match call {
-            Ok(call) => self.store.call(self.held, &call).await,
+            Ok(call) => match self.store.call(self.held, &call).await {
+                Ok(job) => self.keep(job, report.as_deref(), ran).await,
+                Err(error) => Err(error),
+            },
             Err(refused) => Err(mek_runs::Error::Refused(refused)),
         };
         match job {
@@ -1378,6 +1398,9 @@ impl Context<'_> {
                 let id = job.id;
                 if !ran.jobs.contains_key(&id) && job.answer_from.is_some() {
                     ran.reused = ran.reused.saturating_add(1);
+                }
+                if job.answer.is_some() {
+                    ran.answered.insert(id);
                 }
                 if job.answer.is_none() && job.machine && !when_false(&job) && !ran.machines.contains_key(&id) {
                     if let Some(spec) = &prepared {
@@ -1409,6 +1432,26 @@ impl Context<'_> {
                 Err(MEK_FAILED.to_owned())
             }
         }
+    }
+
+    /// Gives `job` the answer it keeps of the round before, if it has none and wasn't asked to run again.
+    async fn keep(&self, mut job: Job, report: Option<&str>, ran: &mut Ran) -> Result<Job, mek_runs::Error> {
+        let Some(again) = &self.again else { return Ok(job) };
+        if again.names(report) {
+            ran.named.insert(job.id);
+        }
+        // Another call of the same job may have been the one that was asked for.
+        if job.answer.is_some() || ran.named.contains(&job.id) {
+            return Ok(job);
+        }
+        let Some(answer) = again.kept(&job, report, self.own) else { return Ok(job) };
+        // "No answer" on a first attempt only counts it.
+        for _ in 0..mek_runs::MAX_ATTEMPTS {
+            if job.answer.is_none() {
+                job = self.store.finish(self.held, job.id, job.attempt, &answer).await?;
+            }
+        }
+        Ok(job)
     }
 
     async fn wait(&self, id: Option<JobId>, ran: &mut Ran) -> Result<Value, String> {
@@ -1477,6 +1520,16 @@ impl Context<'_> {
                 Err(MEK_FAILED.to_owned())
             }
         }
+    }
+
+    /// [`Self::inputs`], but none for a job that a later round began without a machine before this look: with them the
+    /// store could answer it from another run, and it does its work in this one. A machine's job keeps its own: the
+    /// store looks for an earlier answer only at its first call.
+    async fn inputs_of(&self, function: &str, arguments: &Value) -> Result<Option<Inputs>, Error> {
+        if !commands::is_machine(function) && self.again.as_ref().is_some_and(|again| again.has_begun(function, arguments)) {
+            return Ok(None);
+        }
+        self.inputs(function, arguments).await
     }
 
     /// The inputs a call's answer depends on, named before the job is made so the store can reuse an
