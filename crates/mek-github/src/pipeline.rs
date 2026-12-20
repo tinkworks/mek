@@ -176,8 +176,18 @@ pub fn job_verdict(job: &Job) -> Verdict {
         Outcome::Skipped => Conclusion::Neutral,
         Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled => Conclusion::Failure,
     };
-    let title = answer.value["title"].as_str().map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
+    let mut title = answer.value["title"].as_str().map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
+    if on_cranelift(job) {
+        title.push_str(" (Cranelift, not LLVM)");
+    }
     Verdict::new(conclusion, title, with_source(&answer.summary, answer.outcome, job.source()))
+}
+
+/// Whether `job` ran a build by another compiler than the one that ships, `codegen: "cranelift"`: its check and the
+/// verdict say so, as nothing keeps a repository from having no LLVM `test()` beside it.
+fn on_cranelift(job: &Job) -> bool {
+    let asked = options_of(&job.arguments).and_then(|o| o.get("codegen")).is_some_and(|c| c == "cranelift");
+    asked && job.answer.as_ref().is_some_and(|a| a.outcome != Outcome::Skipped)
 }
 
 /// The summary, then where the answer came from. A skipped job was not run, so it has no source to show.
@@ -220,6 +230,11 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     let mut verdict = run_verdict(run);
     if jobs.is_empty() {
         return verdict;
+    }
+    match jobs.iter().filter(|job| on_cranelift(job)).count() {
+        0 => {}
+        1 => verdict.title.push_str(", 1 job on Cranelift, not LLVM"),
+        n => verdict.title.push_str(&format!(", {n} jobs on Cranelift, not LLVM")),
     }
     let mut table = String::from("| Job | Result | | Time |\n| --- | --- | --- | --- |\n");
     let (mut failed, mut folded) = (String::new(), String::new());
@@ -800,6 +815,14 @@ fn when_false_args(arguments: &Value) -> bool {
     options_of(arguments).and_then(|fields| fields.get("when")) == Some(&Value::Bool(false))
 }
 
+/// Whether a call writes something a pull request reads, which is all that main's own run does: the fetch cache of
+/// `bazel()`, and of a function whose command keeps files in it (`commands::kept`). What is still to come goes here:
+/// the action results `bazel()` uploads to grotz (#269) and a copy of main's target directory for a slot (#405).
+fn writes_for_pulls(function: &str, arguments: &Value) -> bool {
+    function == "bazel"
+        || commands::command(function, options_of(arguments)).is_ok_and(|command| commands::kept(&command.prepare).is_some())
+}
+
 /// `repo-rules.toml` as fetched once for a run: naming a job's inputs takes the same read its check does.
 #[derive(Clone)]
 pub(crate) enum RulesFile {
@@ -904,6 +927,10 @@ pub(crate) struct Context<'a> {
     pub(crate) packages: Option<Vec<&'static Package>>,
     /// Whether the change comes from the repository itself, not a fork: only then does a job get a machine.
     pub(crate) own: bool,
+    /// Whether this is main's own run, started by a push to the default branch (a merge group's run is `Scope::Main`
+    /// too, and has `own: false`). It runs only what writes something a pull request reads ([`writes_for_pulls`]), may
+    /// write main's level of the fetch cache, and posts no check (docs/design.md, "Who may write the cache").
+    pub(crate) push: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
     /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
@@ -933,7 +960,14 @@ pub(crate) struct Context<'a> {
     pub(crate) fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
     /// grotz, `bazel()`'s remote cache (#59); `None`: Bazel jobs build without one.
     pub(crate) grotz: Option<Arc<mek_machines::grotz::Grotz>>,
+    /// Asks the store whether a partitioned `test()`'s archive is there already (#478).
+    pub(crate) presence: Arc<dyn archive::Presence>,
+    /// Makes the installation token a partitioned `test()`'s share fetches its source with, as the share starts (#477).
+    pub(crate) mint: archive::Mint,
 }
+
+/// How long the signed `HEAD` that asks for a partitioned `test()`'s archive is good: it is used at once.
+const HEAD_LIFE: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// `path` below the workspace `dir`, or at the root when `dir` is empty.
 fn join(dir: &str, path: &str) -> String {
@@ -1088,7 +1122,8 @@ impl Context<'_> {
     /// restart the program asks again, and nothing is written twice. Its id says the answer, so a later answer of
     /// the same job (another run of the same files) replaces it.
     async fn report(&self, name: &str, job: &Job, ran: &mut Ran) -> Result<(), Error> {
-        if ran.reported.contains(name) {
+        // Main's run posts no check, a job's own included.
+        if ran.reported.contains(name) || self.push {
             return Ok(());
         }
         let check = Self::report_check(name);
@@ -1106,6 +1141,17 @@ impl Context<'_> {
         }
         ran.reported.insert(name.to_owned());
         Ok(())
+    }
+
+    /// Whether main's own run leaves this call out: it writes nothing a pull request reads. `plan` runs, with every
+    /// file as changed, so that what it gates (a `when` on a job that writes) opens.
+    fn left_out(&self, function: &str, arguments: &Value) -> bool {
+        self.push && function != "plan" && !writes_for_pulls(function, arguments)
+    }
+
+    /// Whether `job` does no work in this run: its `when` is false, or main's run leaves it out.
+    fn idle(&self, job: &Job) -> bool {
+        when_false(job) || self.left_out(&job.function, &job.arguments)
     }
 
     /// Starts `job` on a machine, unless this mek has none or the change isn't the repository's own: then waiting on it
@@ -1140,7 +1186,7 @@ impl Context<'_> {
         if place.is_none()
             && let Some(plan) = self.archive_plan(job)
         {
-            return archive::dispatch(builds, &machines, tenant, job.id.to_string(), size, plan);
+            return archive::dispatch(builds, &machines, &self.presence, tenant, job.id.to_string(), size, plan);
         }
         let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
         // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
@@ -1158,15 +1204,16 @@ impl Context<'_> {
         // An archive built with other packages isn't this one.
         let group =
             format!("{} packages:{}", archived.group, mek_core::packages::text(&mek_core::packages::seen(self.packages.as_deref())));
-        let key = archive::key(&group, self.merge.as_str(), &workspace);
+        let key = archive::key(&group, self.merge.as_str(), &workspace, self.round);
         // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
         let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
         let (put, get) = fetch::handoff(bucket, &self.repository, self.merge.as_str(), &key, commands::ARCHIVE, self.clock.unix(), life);
+        let head = fetch::handoff_head(bucket, &self.repository, self.merge.as_str(), &key, self.clock.unix(), HEAD_LIFE);
         let build = Spec { handoff: Some(put), ..self.spec(&job.function, &job.arguments, archived.build) };
         let run = Spec { handoff: Some(get), ..self.spec(&job.function, &job.arguments, archived.run) };
         let fallback = self.spec(&job.function, &job.arguments, commands::command(&job.function, options_of(&job.arguments)).ok()?);
         let fallback_pool = pool_for(&self.repository, &job.function, &job.arguments);
-        Some(archive::Plan { key, build, run, fallback, fallback_pool })
+        Some(archive::Plan { key, build, run, fallback, fallback_pool, head, mint: self.mint.clone() })
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
@@ -1176,6 +1223,12 @@ impl Context<'_> {
         let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
         self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {
             Some(number) => fetch::cache(bucket, &self.repository, fetch::Level::Pull(number), key, paths, self.clock.unix(), life),
+            // Only main's own run writes main's level: a merge group's reads it (`own: false` besides).
+            None if self.push => fetch::Cache {
+                // A warm slot is shared with pull requests' jobs: nothing it kept goes into main's level.
+                clean: true,
+                ..fetch::cache(bucket, &self.repository, fetch::Level::Main, key, paths, self.clock.unix(), life)
+            },
             None => fetch::Cache {
                 put: None,
                 ..fetch::cache(bucket, &self.repository, fetch::Level::Main, key, paths, self.clock.unix(), life)
@@ -1235,7 +1288,8 @@ impl Context<'_> {
         let planned = fetch::bazel(&ask).map_err(|refused| format!("bazel: {refused}"))?;
         let key = fetch::key(&files, &planned.downloads, &planned.prepare);
         let cache = self.fetch_cache_for(&key, &planned.paths, command.limit_secs);
-        // No pipeline writes action results yet: a pull request's job reads what main's builds left.
+        // No pipeline writes action results yet: a pull request's job reads what main's builds left. Main's
+        // run is where they will be written, with `self.push` (#269).
         let remote_cache = match self.grotz.as_deref() {
             Some(grotz) => grotz.remote_cache(&self.repository, false).await,
             None => None,
@@ -1295,7 +1349,7 @@ impl Context<'_> {
                 let _ = reply.send(self.start(function, arguments, ran).await);
             }
             Request::Wait { job: Some(id), reply }
-                if ran.jobs.get(&id).is_some_and(|job| job.function == "actions" && job.answer.is_none() && !when_false(job)) =>
+                if ran.jobs.get(&id).is_some_and(|job| job.function == "actions" && job.answer.is_none() && !self.idle(job)) =>
             {
                 let Some(job) = ran.jobs.get(&id).cloned() else { return };
                 let started = self.clock.now();
@@ -1305,7 +1359,7 @@ impl Context<'_> {
                 }));
             }
             Request::Wait { job: Some(id), reply }
-                if ran.jobs.get(&id).is_some_and(|job| job.answer.is_none() && !when_false(job)) && ran.machines.contains_key(&id) =>
+                if ran.jobs.get(&id).is_some_and(|job| job.answer.is_none() && !self.idle(job)) && ran.machines.contains_key(&id) =>
             {
                 let Some(running) = ran.machines.remove(&id) else { return };
                 let started = self.clock.now();
@@ -1388,7 +1442,7 @@ impl Context<'_> {
                 if job.answer.is_some() {
                     ran.answered.insert(id);
                 }
-                if job.answer.is_none() && job.machine && !when_false(&job) && !ran.machines.contains_key(&id) {
+                if job.answer.is_none() && job.machine && !self.idle(&job) && !ran.machines.contains_key(&id) {
                     if let Some(spec) = &prepared {
                         ran.prepared.insert(id, spec.clone());
                     }
@@ -1448,10 +1502,16 @@ impl Context<'_> {
             self.report_ended(&job, ran).await;
             return Ok(value);
         }
-        let answer = if when_false(&job) {
-            // Generically, for every function but `plan` (which takes no `when`): no work, and no reads.
+        let answer = if self.idle(&job) {
+            // Generically, for every function but `plan` (which takes no `when`): no work, and no reads. The value is
+            // the same when main's run leaves a call out, so a pipeline written for pull requests goes on.
             let value = json!({"skipped": true, "conclusion": "neutral", "title": "Skipped"});
-            Answer::new(Outcome::Skipped, value, "`when` is false, so mek did no work for this call.").map_err(Error::Runs)
+            let why = if when_false(&job) {
+                "`when` is false, so mek did no work for this call."
+            } else {
+                "Main's run only does what writes something a pull request reads, so mek did no work for this call."
+            };
+            Answer::new(Outcome::Skipped, value, why).map_err(Error::Runs)
         } else {
             let started = self.clock.now();
             let answer = match job.function.as_str() {
@@ -1523,7 +1583,7 @@ impl Context<'_> {
     /// call, or rules that cannot be read as rules): then nothing is reused. Naming them reads trees and,
     /// for `repoRules`, the rules file — never the contents a reused answer would have made work.
     async fn inputs(&self, function: &str, arguments: &Value) -> Result<Option<Inputs>, Error> {
-        if when_false_args(arguments) {
+        if when_false_args(arguments) || self.left_out(function, arguments) {
             return Ok(None);
         }
         match function {
@@ -1680,6 +1740,18 @@ impl Context<'_> {
         if let Some(changed) = lock(&self.changed).clone() {
             return Ok(changed);
         }
+        let changed = if self.push {
+            // Main's run has no change to look at: every file is one, so every check that writes is needed.
+            self.tree_entries(self.merge).await?.into_iter().map(|entry| entry.path).collect()
+        } else {
+            self.compared().await?
+        };
+        *lock(&self.changed) = Some(changed.clone());
+        Ok(changed)
+    }
+
+    /// The files that differ between the target's newest commit and the merge.
+    async fn compared(&self) -> Result<Vec<String>, Error> {
         let changed = match &self.mirror {
             Some(mirror) => match mirror.changed(self.base, self.merge).await {
                 Ok(changed) => changed,
@@ -1690,7 +1762,6 @@ impl Context<'_> {
             },
             None => self.github.changed_files(self.base, self.merge).await?,
         };
-        *lock(&self.changed) = Some(changed.clone());
         Ok(changed)
     }
 
@@ -2521,6 +2592,14 @@ mod tests {
         assert!(summary.contains("\\|x"), "a `|` in a name doesn't end its cell");
         assert!(summary.find("### `").expect("a failed job's part") < summary.find("<details>").unwrap_or(usize::MAX));
         assert!(summary.ends_with("Every job's answer is in mek's app."), "cut with a note");
+        assert_eq!(verdict.title, "Failed");
+
+        let on = |id, outcome, codegen: &str| Job { arguments: json!([{ "codegen": codegen }]), ..job(id, outcome, "") };
+        let jobs = [on(1, Outcome::Passed, "cranelift"), on(2, Outcome::Skipped, "cranelift"), on(3, Outcome::Passed, "llvm")];
+        assert_eq!(jobs.each_ref().map(|j| job_verdict(j).title), ["passed (Cranelift, not LLVM)", "skipped", "passed"]);
+        let verdict = run_verdict_with_jobs(&run, &jobs);
+        assert_eq!(verdict.title, "Failed, 1 job on Cranelift, not LLVM");
+        assert!(verdict.summary.contains("| passed | passed (Cranelift, not LLVM) |"), "{}", verdict.summary);
     }
 
     #[test]

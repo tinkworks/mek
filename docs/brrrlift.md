@@ -2,7 +2,8 @@
 
 **Decided 2026-12-20** ([#389](https://github.com/tinkworks/mek/issues/389)): tinkworks owns a build of upstream's
 backend, pinned per toolchain, and no codegen of its own. It is [tinkworks/brrrlift](https://github.com/tinkworks/brrrlift),
-whose README says how to install and use it. Required checks stay on LLVM.
+whose README says how to install and use it. Required checks stay on LLVM; mek doesn't
+enforce that, so a repository keeps an LLVM `test()` beside a Cranelift one ([design.md](design.md#what-a-pipeline-can-call)).
 
 This is the research for [#359](https://github.com/tinkworks/mek/issues/359) that the decision was made on, run on
 2026-12-19 with a prototype, before the tool existed.

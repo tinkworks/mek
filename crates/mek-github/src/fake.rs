@@ -85,6 +85,19 @@ pub fn run_delivery(action: &str, run: u64, head_branch: &str, head_sha: &str, c
     .into_bytes()
 }
 
+/// The body of a `push` event: `pushed` is the ref that moved, such as `refs/heads/trunk`, and the event names
+/// the default branch as GitHub does. What it says of the commits is a hint that mek checks.
+pub fn push_delivery(pushed: &str, after: &str) -> Vec<u8> {
+    json!({
+        "ref": pushed,
+        "after": after,
+        "repository": {"full_name": REPOSITORY, "default_branch": DEFAULT_BRANCH},
+        "installation": {"id": INSTALLATION},
+    })
+    .to_string()
+    .into_bytes()
+}
+
 /// The body of the `check_run` event of someone asking for mek's check `id` again: the fake's nth check, from 1.
 pub fn rerun_delivery(head_sha: &str, id: u64, name: &str) -> Vec<u8> {
     json!({
