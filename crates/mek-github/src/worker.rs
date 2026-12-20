@@ -917,6 +917,18 @@ impl<S: Sleeper> Worker<S> {
         }
     }
 
+    /// Makes a source token for `job`'s repository whenever it is called: a share's, as its machine is dispatched.
+    fn mint_for(&self, job: &Job) -> crate::archive::Mint {
+        let (github, installation, repository) = (self.github.clone(), job.installation, job.repository.clone());
+        Arc::new(move || {
+            let (github, repository) = (github.clone(), repository.clone());
+            Box::pin(async move {
+                let api = github.installation(installation, &repository).await.map_err(|e| e.to_string())?;
+                Ok(api.token())
+            })
+        })
+    }
+
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
     /// recorded when it first ended, or can't be measured.
@@ -1024,16 +1036,7 @@ impl<S: Sleeper> Worker<S> {
             fetch_cache: self.fetch_cache.clone(),
             grotz: self.grotz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
-            mint: {
-                let (github, installation, repository) = (self.github.clone(), job.installation, job.repository.clone());
-                Arc::new(move || {
-                    let (github, repository) = (github.clone(), repository.clone());
-                    Box::pin(async move {
-                        let api = github.installation(installation, &repository).await.map_err(|e| e.to_string())?;
-                        Ok(api.token())
-                    })
-                })
-            },
+            mint: self.mint_for(job),
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
