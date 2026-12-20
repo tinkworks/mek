@@ -13,10 +13,12 @@ database faked in its tests. [Reference](#reference), the second half, is for lo
   when it is released, ci-setup. It doesn't download them.
 - A pipeline says what it wants done, never with which version of a tool. Updating a tool means
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
-- A fork never gets a machine. mek answers what needs none, and GitHub's runners do the rest.
-- mek spends at most $25 a month and enforces it. At the limit it starts the repository's `ci.yml`
-  on GitHub's runners instead, so its GitHub App may write to Actions. A tenant's limit can be made a
-  warning instead, which mek books past (owner, 2026-12-20, for simee's alone; [below](#the-25-limit)).
+- A fork never gets a machine. mek answers what needs none, and GitHub's runners are to do the rest
+  (planned: today a fork's machine jobs have no answer).
+- mek spends at most $25 a month and enforces it. At the limit it is to start the repository's `ci.yml`
+  on GitHub's runners instead, so its GitHub App may write to Actions (planned: today no machine starts
+  and the job has no answer). A tenant's limit can be made a warning instead, which mek books past and
+  starts machines past (owner, 2026-12-20, for simee's alone; [below](#the-25-limit)).
 - Jobs that need macOS run on the owner's own Mac through a runner that asks mek for work over an
   outgoing connection, only for the owner's repositories, each slot as its own macOS user with no
   network (2026-12-18, #231; [runners.md](runners.md)). Windows and KVM hosts follow the same way.
@@ -102,7 +104,7 @@ nothing is red.
 ## Which files are tested
 
 The pull request merged into main, the same everywhere: for the pipeline file, for each job's inputs, on
-the machine, and in `ci.yml`, also at the limit. Two changes can each be right and break main together;
+the machine, and in `ci.yml`. Two changes can each be right and break main together;
 the branch alone wouldn't show it.
 
 GitHub [makes that commit](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) when mek asks
@@ -188,9 +190,10 @@ The file is `mek/pull-request.js`.
   write; it doesn't believe the webhook about that.
 
 A fork's code never runs on mek's machines. mek only reads files of it, such as `Cargo.lock`, with
-limits. The jobs that need a machine take the answer of [`ci.yml`](#what-ciyml-still-does), which GitHub
-starts for a fork by itself. The fork can change `ci.yml` too, as it can today: the review has to look at
-that.
+limits. A job that needs a machine has no answer in a fork's pull request today, so `mek` is red and the
+check says why. Planned, not built: the job takes the answer of [`ci.yml`](#what-ciyml-still-does), which
+GitHub starts for a fork by itself. The fork can change `ci.yml` too, as it can today: the review has to
+look at that.
 
 A machine still runs code nobody here wrote, in the dependencies. So:
 
@@ -223,8 +226,11 @@ on costing. So mek also asks Fly which machines there are, and removes each that
 The owner is an open run, or the [stock of prepared machines](#machines-prepared-ahead).
 Only when that program hangs and mek is down as well does a machine cost more than its booking.
 
-If the sum would pass $25, no machine starts. mek starts [`ci.yml`](#what-ciyml-still-does) instead, and
-the jobs that need a machine take its answer. The exact commit goes in that file's `ref` input, and GitHub
+If the sum would pass the limit, no machine starts, and a job that needs one has no answer: `mek` is red
+and the check says the booking was refused. Planned, not built: mek starts
+[`ci.yml`](#what-ciyml-still-does) instead, and the jobs that need a machine take its answer.
+`mek_machines::decide` holds that choice, but the pipeline doesn't call it. The exact commit goes in that
+file's `ref` input, and GitHub
 [returns the run's id](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event).
 mek follows the id: the run's own commit is the branch's, whatever it tests.
 
