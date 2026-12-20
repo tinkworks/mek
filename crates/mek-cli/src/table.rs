@@ -369,6 +369,8 @@ pub static OPERATIONS: &[Operation] = &[
     people::TRUST_UNDO,
     people::VOUCH_ADD,
     people::VOUCH_HIDE,
+    people::VOUCH_LIFT,
+    people::VOUCH_LIMIT,
     people::VOUCH_LIST,
     people::VOUCH_LOG,
     people::VOUCH_QUEUE,

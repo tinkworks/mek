@@ -190,6 +190,22 @@ pub(super) const VOUCH_UNHIDE: Operation = Operation {
     fields: &["statement"],
     handler: vouch_unhide,
 };
+pub(super) const VOUCH_LIMIT: Operation = Operation {
+    command: ("vouch", "limit"),
+    help: "Whether the rate limit of a vetted person's report runs on a person, and until when: your own to read, and a maintainer's. You are never told who reported you. It ends by itself after 24 hours.",
+    safety: Safety::Person { instead: None },
+    params: &[ABOUT, OWNER, SERVER],
+    fields: &["limited", "person", "report", "strictness", "until", "until_ms"],
+    handler: vouch_limit,
+};
+pub(super) const VOUCH_LIFT: Operation = Operation {
+    command: ("vouch", "lift"),
+    help: "Lift the rate limit that runs on a person, as a maintainer or the owner. The report stays and the action log keeps who lifted it. For a stronger step, change their level.",
+    safety: Safety::Person { instead: None },
+    params: &[ABOUT, OWNER, SERVER],
+    fields: &["lifted"],
+    handler: vouch_lift,
+};
 pub(super) const VOUCH_LOG: Operation = Operation {
     command: ("vouch", "log"),
     help: "Who hid or showed a statement, newest first.",
@@ -220,6 +236,8 @@ enum Shape {
     /// What was said, as told to its author: that it was received.
     Said,
     Queue,
+    Limit,
+    Lifted,
 }
 
 impl PeopleView {
@@ -235,6 +253,8 @@ impl PeopleView {
             Shape::Statement => statement(&answer["statement"]),
             Shape::Said => format!("received\n{}", statement(&answer["statement"])),
             Shape::Queue => queue(&answer),
+            Shape::Limit => limit_line(&answer),
+            Shape::Lifted => lifted_line(&answer),
         }
     }
 }
@@ -425,6 +445,22 @@ fn vouch_queue(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     })
 }
 
+fn vouch_limit(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let about = name(p.text(ABOUT.name), "a person's login")?;
+        let path = format!("/api/owners/{}/people/{about}/limit", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::GET, path, None, Shape::Limit).await
+    })
+}
+
+fn vouch_lift(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let about = name(p.text(ABOUT.name), "a person's login")?;
+        let path = format!("/api/owners/{}/people/{about}/limit", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::DELETE, path, None, Shape::Lifted).await
+    })
+}
+
 fn vouch_log(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let path = format!("{}?limit={}", on_statement(ctx, &p, "log")?, limit(&p)?);
@@ -532,6 +568,25 @@ fn paged(list: &Value, answer: &Value) -> String {
     out
 }
 
+/// `NAME is limited until TIME (strictness)`, and for a maintainer the report that did it; or `not limited`.
+fn limit_line(answer: &Value) -> String {
+    let who = text(&answer["person"]);
+    if answer["limited"].as_bool() != Some(true) {
+        return format!("{who} is not limited\n");
+    }
+    let mut out = format!("{who} is limited until {} ({})\n", time(&answer["until_ms"]), text(&answer["strictness"]));
+    if let Some(report) = answer["report"].as_object() {
+        let field = |k: &str| report.get(k).map_or_else(|| "-".to_owned(), |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned));
+        out.push_str(&format!("report {} in {} by {}\n", field("id"), field("project"), field("author")));
+    }
+    out
+}
+
+fn lifted_line(answer: &Value) -> String {
+    let l = &answer["lifted"];
+    format!("lifted the limit on {} (report {})\n", text(&l["person"]), l["report"])
+}
+
 fn queue(answer: &Value) -> String {
     paged(&answer["queue"], answer)
 }
@@ -583,6 +638,19 @@ mod tests {
         );
         let accepted = json!({"entry": entry, "owner": {"name": "max"}, "previous": {"name": "olive"}});
         assert!(transfer(&accepted).ends_with("max is the owner now, and olive a maintainer\n"));
+    }
+
+    #[test]
+    fn a_limit_reads_as_who_until_when_and_for_a_maintainer_which_report() {
+        let own = json!({"person": "nick", "limited": true, "until_ms": 1_797_516_309_000_u64, "strictness": "stranger"});
+        assert_eq!(limit_line(&own), "nick is limited until 2026-12-17T14:05:09Z (stranger)\n");
+        let seen = json!({
+            "person": "nick", "limited": true, "until_ms": 1_797_516_309_000_u64, "strictness": "quiet",
+            "report": {"id": 3, "project": "acme/widgets", "author": "max"},
+        });
+        assert_eq!(limit_line(&seen), "nick is limited until 2026-12-17T14:05:09Z (quiet)\nreport 3 in acme/widgets by max\n");
+        assert_eq!(limit_line(&json!({"person": "nick", "limited": false})), "nick is not limited\n");
+        assert_eq!(lifted_line(&json!({"lifted": {"person": "nick", "report": 3}})), "lifted the limit on nick (report 3)\n");
     }
 
     #[test]

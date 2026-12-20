@@ -59,6 +59,7 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(28, "vouch_hidden", "000028_vouch_hidden"),
     migration!(29, "trust_one_owner", "000029_trust_one_owner"),
     migration!(30, "trust_transfer", "000030_trust_transfer"),
+    migration!(31, "report_limit", "000031_report_limit"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
