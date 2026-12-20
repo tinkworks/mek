@@ -220,7 +220,7 @@ pub(super) fn server_of(ctx: &Context, given: Option<String>) -> Result<String, 
 }
 
 fn text(v: &Value) -> &str {
-    v.as_str().unwrap_or("-")
+    v.as_str().filter(|t| !t.is_empty()).unwrap_or("-")
 }
 
 /// `KEY  VALUE  SOURCE` columns, then the warnings.

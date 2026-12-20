@@ -7,6 +7,7 @@ pub mod cache;
 pub mod circuitbreaker;
 pub mod clock;
 pub mod eventbus;
+pub mod grotz;
 pub mod idgen;
 pub mod kv;
 pub mod paginator;

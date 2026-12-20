@@ -1162,7 +1162,10 @@ impl Context<'_> {
         let key = fetch::key(&files, &planned.downloads, &planned.prepare);
         let cache = self.fetch_cache_for(&key, &planned.paths, command.limit_secs);
         // No pipeline writes action results yet: a pull request's job reads what main's builds left.
-        let remote_cache = self.grotz.as_deref().map(|grotz| grotz.remote_cache(&self.repository, false));
+        let remote_cache = match self.grotz.as_deref() {
+            Some(grotz) => grotz.remote_cache(&self.repository, false).await,
+            None => None,
+        };
         let mut spec = self.spec("bazel", arguments, command);
         if let Some(remote) = &remote_cache {
             let at = spec.argv.iter().position(|a| a == "--").unwrap_or(spec.argv.len());

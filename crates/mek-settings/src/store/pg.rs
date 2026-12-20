@@ -6,6 +6,7 @@ use super::{Entry, MAX_LOG, Scope, Store, StoreError, Write, stored_from};
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::Row;
+use mek_db::pg::tokio_postgres::error::SqlState;
 
 /// The lock's first half: every settings write in this database. The second is the tenant's hash.
 const LOCK: i32 = 1_505_733_262;
@@ -66,7 +67,7 @@ impl Store for PgStore {
             let tenant = &write.scope.tenant;
             let repository = write.scope.repository.clone().unwrap_or_default();
             let key = write.key.name();
-            let new = write.value.map(crate::Value::as_str);
+            let new = write.value.as_ref().map(crate::Value::as_str);
             let at_ms = i64::try_from(write.at_ms).map_err(store)?;
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
@@ -79,14 +80,30 @@ impl Store for PgStore {
             if old.as_deref() == new {
                 return Ok(None);
             }
+            if let Some(value) = new.filter(|_| write.key.unique_across_tenants()) {
+                // Two tenants' writes take different tenant locks, so a second lock, taken after the tenant's
+                // in every write, serializes the writes of a key whose values are unique across tenants.
+                tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &format!("unique:{key}")]).await.map_err(store)?;
+                let held = tx
+                    .query_opt("SELECT 1 FROM mek_setting WHERE key = $1 AND value = $2 AND tenant <> $3", &[&key, &value, tenant])
+                    .await
+                    .map_err(store)?;
+                if held.is_some() {
+                    return Err(StoreError::Taken);
+                }
+            }
             if let Some(value) = new {
-                tx.execute(
-                    "INSERT INTO mek_setting (tenant, repository, key, value) VALUES ($1, $2, $3, $4) \
-                     ON CONFLICT (tenant, repository, key) DO UPDATE SET value = EXCLUDED.value",
-                    &[tenant, &repository, &key, &value],
-                )
-                .await
-                .map_err(store)?;
+                // The index of migration `000026_grotz_app` is the last word on a unique value, whatever the locks did.
+                let put = tx
+                    .execute(
+                        "INSERT INTO mek_setting (tenant, repository, key, value) VALUES ($1, $2, $3, $4) \
+                         ON CONFLICT (tenant, repository, key) DO UPDATE SET value = EXCLUDED.value",
+                        &[tenant, &repository, &key, &value],
+                    )
+                    .await;
+                if let Err(e) = put {
+                    return Err(if e.code() == Some(&SqlState::UNIQUE_VIOLATION) { StoreError::Taken } else { store(e) });
+                }
             } else {
                 tx.execute("DELETE FROM mek_setting WHERE tenant = $1 AND repository = $2 AND key = $3", &[tenant, &repository, &key])
                     .await

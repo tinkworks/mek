@@ -127,13 +127,19 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             worker
         }
     });
-    let github_worker = github_worker.map(|worker| match mek_machines::grotz::Grotz::from_env(|name| std::env::var(name).ok()) {
-        Ok(grotz) => {
+    let github_worker = github_worker.map(|worker| {
+        // Each tenant's `grotz` setting names its app and `MEK_GROTZ_ROOT` makes its key; `GROTZ_APP` and
+        // `GROTZ_KEY` serve the repositories whose tenant has none. Only variable names are logged.
+        let grotz = mek_machines::grotz::Grotz::from_env(|name| std::env::var(name).ok())
+            .with_apps(Arc::new(mek_github::grotz::SettingsApps::new(settings_store.clone())));
+        for variable in grotz.unusable() {
+            tracing::info!(variable, "grotz: not set or malformed, what needs it is left off");
+        }
+        if grotz.is_on() {
             tracing::info!(?grotz, "bazel() jobs use grotz as their remote cache over Fly's private network");
             worker.with_grotz(grotz)
-        }
-        Err(variable) => {
-            tracing::info!(variable, "no grotz: bazel() jobs build without a remote cache");
+        } else {
+            tracing::info!("no grotz: bazel() jobs build without a remote cache");
             worker
         }
     });

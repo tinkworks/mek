@@ -24,6 +24,7 @@ mod commands;
 mod credentials;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+pub mod grotz;
 mod lock;
 mod machines;
 mod mirrored;

@@ -2323,8 +2323,7 @@ mod tests {
             "GROTZ_APP" => Some("grotz".to_owned()),
             "GROTZ_KEY" => Some("sekrit".to_owned()),
             _ => None,
-        })
-        .expect("grotz");
+        });
         app.worker.grotz = Some(Arc::new(grotz));
         app.deliver("opened");
         app.work().await;
