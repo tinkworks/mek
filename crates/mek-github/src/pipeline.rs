@@ -46,8 +46,9 @@ type Polling<'a> = std::pin::Pin<
 /// mek's version, one of a job's inputs: its tools, and the words of its answers, are fixed by it.
 const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs.
-const ONE_UNIT: &str = "one-unit 0.3.4";
+/// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
+/// (`one-unit = "=x.y.z"`; a test compares them).
+const ONE_UNIT: &str = "one-unit 0.3.5";
 
 /// Where a repository has its pipeline.
 pub(crate) const FILE: &str = "mek/pull-request.js";
@@ -613,6 +614,20 @@ fn platform_input(path: &str) -> bool {
         || name.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext, "rs" | "c" | "h" | "cc" | "cpp" | "hpp" | "m" | "mm" | "swift"))
 }
 
+/// Whether cargo leaves the package in `dir` out of the workspace whose root manifest is `root`, as cargo's own
+/// `is_excluded` does: `dir` is at or below a path of `[workspace] exclude`, and not at or below one that
+/// `members` names itself (a glob in `members` names nothing). Such a package can be in `Cargo.lock`, as a path
+/// dependency of a member, and no `-p` can select it.
+fn excluded_from_workspace(root: &str, dir: &str) -> bool {
+    let Ok(table) = root.parse::<toml::Table>() else { return false };
+    let paths = |key: &str| -> Vec<String> {
+        let list = table.get("workspace").and_then(|w| w.get(key)).and_then(toml::Value::as_array);
+        list.into_iter().flatten().filter_map(toml::Value::as_str).map(|p| p.trim_start_matches("./").to_owned()).collect()
+    };
+    let under = |path: &String| std::path::Path::new(dir).starts_with(path);
+    paths("exclude").iter().any(under) && !paths("members").iter().any(under)
+}
+
 /// A manifest's `[package] name`, or `None` for a virtual manifest or one that isn't TOML.
 fn package_name(text: &str) -> Option<String> {
     let table: toml::Table = text.parse().ok()?;
@@ -624,7 +639,12 @@ fn package_name(text: &str) -> Option<String> {
 fn reach_value(reach: &one_unit::reach::Reach, all: &[String]) -> (Value, Vec<String>) {
     match reach {
         one_unit::reach::Reach::Crates { changed, dependents } => {
-            let mut crates: Vec<String> = changed.iter().chain(dependents).cloned().collect();
+            // Only what `-p` can select: the lockfile also lists a path dependency the workspace excludes.
+            let (changed, dependents): (Vec<&String>, Vec<&String>) = (
+                changed.iter().filter(|c| all.binary_search(c).is_ok()).collect(),
+                dependents.iter().filter(|c| all.binary_search(c).is_ok()).collect(),
+            );
+            let mut crates: Vec<String> = changed.iter().chain(&dependents).map(|c| (*c).clone()).collect();
             crates.sort();
             let line = if crates.is_empty() {
                 "reach: no crate".to_owned()
@@ -651,8 +671,12 @@ fn platforms_value(platforms: &one_unit::platforms::Platforms, tests: &BTreeMap<
     let target = one_unit::cfg::AARCH64_MACOS.triple;
     match platforms {
         one_unit::platforms::Platforms::Crates(found) => {
-            let crates: Vec<&String> = found.keys().collect();
-            let why: Map<String, Value> = found.iter().map(|(name, reasons)| (name.clone(), json!(reasons.first()))).collect();
+            let crates: Vec<&String> = found.keys().filter(|name| all.binary_search(name).is_ok()).collect();
+            let why: Map<String, Value> = found
+                .iter()
+                .filter(|(name, _)| crates.contains(name))
+                .map(|(name, reasons)| (name.clone(), json!(reasons.first())))
+                .collect();
             let line = format!("platforms: {} of {} crates can behave differently on macOS than on Linux", crates.len(), all.len());
             (
                 json!({"macos": {"target": target, "against": against, "everything": false, "crates": crates, "why": why, "tests": tests}}),
@@ -1787,12 +1811,16 @@ impl Context<'_> {
         // Each package by path: its name, its directory and its manifest.
         let mut packages: Vec<(String, String, String)> = Vec::new();
         let mut unread = None;
+        let mut root_manifest = None;
         if manifests.len() > MAX_MANIFESTS {
             unread = Some(format!("the workspace has over {MAX_MANIFESTS} Cargo.toml files"));
         }
         for manifest in manifests.iter().take(MAX_MANIFESTS) {
             match self.text_at(self.merge, &manifest.path).await? {
                 Text::Read(text) => {
+                    if manifest.path == "Cargo.toml" {
+                        root_manifest = Some(text.clone());
+                    }
                     if let Some(name) = package_name(&text) {
                         let dir = manifest.path.strip_suffix("Cargo.toml").unwrap_or_default().trim_end_matches('/');
                         packages.push((name, dir.to_owned(), text));
@@ -1807,10 +1835,18 @@ impl Context<'_> {
             Text::Read(text) => Some(text),
             Text::Missing | Text::Unreadable(_) => None,
         };
-        if let Some(members) = lock.as_deref().and_then(locked_by_path) {
+        // A lockfile that names none of the manifests' packages (cut down to `version = 4`) says nothing about which
+        // are ours: all of them stay, and one-unit says it can't tell.
+        if let Some(members) = lock.as_deref().and_then(locked_by_path)
+            && packages.iter().any(|(name, _, _)| members.contains(name))
+        {
             packages.retain(|(name, _, _)| members.contains(name));
         }
-        let mut all: Vec<String> = packages.iter().map(|(name, _, _)| name.clone()).collect();
+        let mut all: Vec<String> = packages
+            .iter()
+            .filter(|(_, dir, _)| !root_manifest.as_deref().is_some_and(|root| excluded_from_workspace(root, dir)))
+            .map(|(name, _, _)| name.clone())
+            .collect();
         all.sort();
         all.dedup();
         let everything = |why: String| {
@@ -2316,6 +2352,34 @@ fn pool_for(repository: &str, function: &str, arguments: &Value) -> Option<Pool>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_reuse_key_names_the_one_unit_the_workspace_pins() {
+        let manifest = include_str!("../../../Cargo.toml");
+        let pinned = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("one-unit = ")?.split("version = \"=").nth(1)?.split('"').next())
+            .expect("the workspace pins one-unit with `=`");
+        assert_eq!(ONE_UNIT, format!("one-unit {pinned}"));
+    }
+
+    #[test]
+    fn a_package_is_excluded_as_cargo_has_it() {
+        let root = |exclude: &str, members: &str| format!("[workspace]\nmembers = [{members}]\nexclude = [{exclude}]\n");
+        let one = root("\"crates/x\"", "\"crates/*\"");
+        assert!(excluded_from_workspace(&one, "crates/x") && excluded_from_workspace(&one, "crates/x/inner"), "at or below");
+        assert!(
+            !excluded_from_workspace(&one, "crates/xy")
+                && !excluded_from_workspace(&one, "crates")
+                && !excluded_from_workspace(&one, "crates/y"),
+            "by components, not text"
+        );
+        assert!(excluded_from_workspace(&root("\"./crates/x/\"", ""), "crates/x"), "as written with a `./` and a slash");
+        assert!(!excluded_from_workspace(&root("\"crates/x\"", "\"crates/x\""), "crates/x"), "a member named itself stays");
+        assert!(!excluded_from_workspace("[workspace]\nmembers = [\"a\"]\n", "a"));
+        assert!(!excluded_from_workspace("[package]\nname = \"a\"\n", "a"));
+        assert!(!excluded_from_workspace("not toml [", "a"), "an unreadable manifest excludes nothing");
+    }
 
     #[test]
     fn a_job_that_reads_git_takes_no_slot_and_asks_for_a_git_source() {

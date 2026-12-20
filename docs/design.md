@@ -316,7 +316,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 
 | Function | Does | With |
 | --- | --- | --- |
-| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
+| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
 | `release({ changelog })` | decides what merging would release | release-plan, no machine |
 | `repoRules()` | checks `repo-rules.toml` | repo-rules |
@@ -441,8 +441,18 @@ What it does, in `mek tool clippy` on one machine and one target directory:
   Not seen: what a downloaded dependency's build script or procedural macro reads from the machine without telling rustc.
 - **One lint per key.** The sets run in order; a crate is linted in the first set that gives it its key and skipped in the
   later sets that give it the same, and not at all when a stamp (a file named by the key, in the warm slot's `CARGO_HOME`)
-  says it passed with this key. A stamp is written only when the set's whole clippy passed, so a failure is never reused.
+  says it passed with this key. A stamp is written only when the set's whole clippy passed, so a failure is never reused,
+  and only for a crate whose key, made again from the files after cargo ran, is the one linted: a file edited meanwhile
+  means no stamp. A directory keeps at most 10,000 stamps, the ones used longest ago go first (a stamp that answers is
+  written again, so its modification time says when).
   The sets share one target directory, so a unit that two graphs have in common is built once.
+- **A set's `cfg` always reaches cargo.** The names go in `target.<triple>.rustflags` (the set's target, or the host's), the
+  only place cargo joins with the repository's own entry of that name; `build.rustflags` would be dropped as soon as the
+  repository's `.cargo/config.toml` has a `target.<host>.rustflags`. When it has none, `build.rustflags` (read with
+  `cargo config get`) goes into the entry with the names, as the entry now shadows it. With `RUSTFLAGS` or
+  `CARGO_ENCODED_RUSTFLAGS` in the environment cargo ignores both, so the tool exits 2 and lints nothing. Not told
+  apart: a `target.'cfg(..)'.rustflags` table of the repository that matches the target, which cargo uses in place of
+  `build.rustflags`; the carried `build.rustflags` then adds flags (a lint that fails more often, never less).
 - **Every target is linted.** The key always holds the target, so no crate is answered on one target from its lint on
   another. Source that names no platform can still differ: `PathBuf` is larger on Windows, so `result_large_err` can fail
   there and pass on macOS. A set without a `target`, as `linux` above, shares no key with one that names the machine's own:
