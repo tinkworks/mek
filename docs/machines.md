@@ -78,6 +78,13 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   which a clean machine's disk can't hold, waits for as long as it takes (`commands::needs_room`); a repository with
   no slots gives every job a clean machine at once. A start that got no answer may be running the job, so it gets
   no second machine.
+- **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
+  (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
+  kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state
+  ([ci.md](ci.md#a-broken-target-dir)), the state is dropped and the command run once more, in what is left of its
+  time. Before the command, the oldest crates' state goes until `incremental/` is at most 10 GiB (a choice, not a
+  measurement). sccache refuses to run with it: a repository whose cargo config has sccache as its `rustc-wrapper`
+  says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it.
 - **Full:** at 80% of the volume, the job drops `target/` first and builds cold once.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine.

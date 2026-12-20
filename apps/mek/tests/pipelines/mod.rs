@@ -15,19 +15,34 @@ const SIMEE: &str = "apps/mek/tests/pipelines/simee.js";
 
 /// What a pipeline may call, and the options each call takes. `plan` takes one more argument.
 const ACTIONS: &[(&str, &[&str])] = &[
-    ("check", &["when", "features", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
+    ("check", &["when", "features", "incremental", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
     ("checkUnsafe", &["when"]),
     ("clippy", &["when", "sets", "packages"]),
     ("dependencyPolicy", &["when"]),
-    ("docs", &["when", "features", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
+    ("docs", &["when", "features", "incremental", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
     ("format", &["when", "files", "workspace"]),
-    ("lint", &["when", "features", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
+    ("lint", &["when", "features", "incremental", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
     ("lockRules", &["when", "warn", "allowDuplicate", "second"]),
     ("publicApi", &["when"]),
     ("repoRules", &["when"]),
     ("shellLint", &["when"]),
     ("shellTest", &["when", "paths"]),
-    ("test", &["when", "features", "noDefaultFeatures", "packages", "env", "profile", "threads", "ignored", "filter", "workspace"]),
+    (
+        "test",
+        &[
+            "when",
+            "features",
+            "incremental",
+            "noDefaultFeatures",
+            "packages",
+            "env",
+            "profile",
+            "threads",
+            "ignored",
+            "filter",
+            "workspace",
+        ],
+    ),
     ("textLint", &["when"]),
     ("unusedDependencies", &["when"]),
     ("verify", &["when", "check"]),
@@ -67,7 +82,7 @@ fn value_of(name: &str, key: &str, value: &Value) -> Result<(), String> {
                     None => crate_name(f),
                 })
         }
-        "noDefaultFeatures" => value.is_boolean(),
+        "incremental" | "noDefaultFeatures" => value.is_boolean(),
         "packages" => strings(&crate_name),
         // `clippy`: each set is a `lint`'s options with a name of its own, checked as `lint`'s are.
         "sets" => value.as_array().is_some_and(|sets| {
