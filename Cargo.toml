@@ -211,7 +211,8 @@ lto = "thin"
 strip = true
 
 # CI: from-scratch builds where incremental state is never reused, so skip writing it, and skip
-# debuginfo entirely. `cargo nextest run --cargo-profile ci`.
+# debuginfo entirely. `cargo nextest run --cargo-profile ci`. A mek job whose target directory is kept
+# sets CARGO_INCREMENTAL=1, which wins over this.
 [profile.ci]
 inherits = "dev"
 debug = false
