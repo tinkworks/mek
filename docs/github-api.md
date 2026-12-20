@@ -22,8 +22,17 @@ GitHub's body, `{"message": "..."}`:
 | --- | --- |
 | no token, or one that isn't in `MEK_API_TOKENS` | 401 |
 | a token of another tenant | 404, as GitHub hides a repository from whoever may not read it |
-| an agent's token: its grant (`settings:read`, `settings:write`) names settings, not checks | 403 |
+| an agent's token without `checks:read` (`settings:read` and `settings:write` name settings, not checks) | 403 |
+| an agent's token with `checks:read`, for a repository of its tenant | the answer |
 | a person's token with any role in the tenant | the answer |
+
+`checks:read` is a grant of its own, read-only and off unless the token's entry in `MEK_API_TOKENS`
+names it when the token is made: `agent:scout@alice acme checks:read <token>`, or beside a settings
+grant, `settings:read+checks:read` ([settings.md](settings.md#who-may-change-them)). It reads nothing
+else, changes nothing, and no other grant implies it, so a token made before it existed sees nothing
+new. A refusal doesn't depend on what exists: the 403 of a token without the grant is the same body for
+a repository or commit that has checks and one that doesn't, and a token of another tenant gets the
+same 404 for every repository. The boot log counts the agent tokens that hold it, never their names.
 
 Without `MEK_API_TOKENS`, or without a run store (`DATABASE_URL`), the routes stay 501 as above. The
 design's "only the owner can read it" ([design.md](design.md#the-interface)) is kept by the tokens:
@@ -77,8 +86,8 @@ a stranger has none.
 
 | Endpoint or command | Status | What would make it served |
 | --- | --- | --- |
-| `GET repos/{r}/commits/{sha}/check-runs` | served | |
-| `GET repos/{r}/commits/{sha}/status` | served | |
+| `GET repos/{r}/commits/{sha}/check-runs` | partial: `app_id` answers 501; no `Link` header | `app_id` (mek's checks all come from one app), a `Link` header |
+| `GET repos/{r}/commits/{sha}/status` | partial: no `Link` header | a `Link` header |
 | `GET repos/{r}/commits/{sha}/statuses` | not served | mek's own status results served over HTTP |
 | `GET repos/{r}/branches/{b}` | not served | a branch mirror (#51) |
 | `GET repos/{r}/branches/{b}/protection` | not served | branch-protection rules stored and served |
@@ -99,7 +108,8 @@ first. On GitHub the jobs are only rows in the `mek` check's summary (one check 
   runs), `started_at`, `completed_at`, `details_url` (`null`: mek has no page for a run yet),
   `external_id`, `output.title`, `output.summary`, `app.slug` (`mek`) and `pull_requests` (empty).
   `filter=latest`, the default, keeps the newest check of each name, `filter=all` every one;
-  `check_name` and `status` filter as on GitHub.
+  `check_name` and `status` filter as on GitHub. `app_id` is a 501 naming it, not ignored: it would
+  answer other checks than asked for. A `filter` of any other value is a 422.
 - **status** answers `state`, `sha`, `total_count` and `statuses`: the newest check of each name as a
   status (`context` its name, `description` its title, `state` `success` for a passed or neutral check,
   `failure` or `pending`). `state` is `failure` if one failed, else `pending` if one runs, else

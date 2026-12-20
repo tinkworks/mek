@@ -354,7 +354,7 @@ impl RunnerDispatcher {
             let _ = provider.stop(&machine).await;
         }
         let timing = crate::dispatch::Timing { report_ms, ..crate::dispatch::Timing::default() };
-        Ok(crate::dispatch::Done { id, machine, report, log, dropped, cost: Cents(0), timing })
+        Ok(crate::dispatch::Done { id, machine, report, log, dropped, cost: Cents(0), over: None, timing })
     }
 }
 
@@ -604,6 +604,7 @@ mod tests {
             overlay: Vec::new(),
             git: false,
             network: crate::job::Network::None,
+            handoff: None,
         }
     }
 

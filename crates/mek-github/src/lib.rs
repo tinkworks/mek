@@ -18,12 +18,14 @@
 
 mod actions;
 mod api;
+mod archive;
 mod bisect;
 pub mod boxes;
 mod commands;
 mod credentials;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+pub mod grotz;
 mod lock;
 mod machines;
 mod mirrored;
@@ -63,3 +65,12 @@ pub const PERMISSIONS: &[(&str, &str)] = &[
 
 /// The events the App subscribes to.
 pub const EVENTS: &[&str] = &["pull_request", "push"];
+
+/// The commands of a partitioned `test()` call: what builds its archive and what runs its share. For the e2e suite's
+/// proof that the shares cover every test once, with real nextest; not an interface.
+#[doc(hidden)]
+#[must_use]
+pub fn archive_commands(options: &serde_json::Map<String, serde_json::Value>) -> Option<(Vec<String>, Vec<String>)> {
+    let archived = commands::archived("test", Some(options)).ok().flatten()?;
+    Some((archived.build.argv, archived.run.argv))
+}

@@ -45,9 +45,16 @@ impl<P: Provider + 'static> Machines for Arc<Dispatcher<P>> {
 /// starts again runs the pull request's pipeline again, with new job ids; with this key, the job it dispatches
 /// finds the machine an earlier start left running and takes its report rather than start another
 /// ([`Dispatcher::run`]). Tokens and presigned URLs differ between dispatches, so they are left out.
-fn dispatch_key(spec: &Spec) -> String {
+pub(crate) fn dispatch_key(spec: &Spec) -> String {
     let mek_machines::job::Source::Tarball { commit, .. } = &spec.source;
     let mut key = serde_json::json!([commit, spec.workspace, spec.function, spec.argv]);
+    // The archive a job builds or runs from is part of what it is: shares of other builds have the same command, as
+    // theirs hold no build options.
+    if let Some(handoff) = &spec.handoff
+        && let serde_json::Value::Array(parts) = &mut key
+    {
+        parts.push(serde_json::json!(handoff.key));
+    }
     // A box run's overlay and run id make it a job of its own: the same command over another working tree, or run
     // again, is another job. Left out for a pipeline's jobs, whose keys stay as they were.
     if (!spec.overlay.is_empty() || spec.env.contains_key("MEK_BOX_RUN"))
@@ -89,6 +96,7 @@ mod tests {
             overlay: Vec::new(),
             git: false,
             network: mek_machines::job::Network::None,
+            handoff: None,
         }
     }
 
@@ -107,6 +115,25 @@ mod tests {
             serde_json::json!(["abc", "", "lint", ["x"]]).to_string(),
             "a pipeline job's key is as before"
         );
+    }
+
+    #[test]
+    fn jobs_of_different_archives_are_different_dispatches() {
+        let with = |key: &str| {
+            let mut s = spec("t1", &["cargo", "nextest", "run", "--partition", "count:1/2"]);
+            s.handoff = Some(mek_machines::job::Handoff {
+                key: key.to_owned(),
+                path: "a".to_owned(),
+                get: Some("https://x/1".to_owned()),
+                put: None,
+            });
+            s
+        };
+        assert_ne!(dispatch_key(&with("one")), dispatch_key(&with("two")), "same command, another archive");
+        let mut moved = with("one");
+        moved.handoff.as_mut().expect("a handoff").get = Some("https://x/2".to_owned());
+        assert_eq!(dispatch_key(&with("one")), dispatch_key(&moved), "a new signature is the same job");
+        assert_ne!(dispatch_key(&with("one")), dispatch_key(&spec("t1", &["cargo", "nextest", "run", "--partition", "count:1/2"])));
     }
 
     #[test]

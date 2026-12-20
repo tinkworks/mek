@@ -159,7 +159,10 @@ impl Boxes {
         let installation = self.github.installation_of(&repository).await.map_err(github_error)?;
         let token = self.github.installation(installation, &repository).await.map_err(github_error)?.token();
         let mut spec = spec(&request, token);
-        spec.fetch.remote_cache = self.grotz.as_deref().map(|grotz| grotz.remote_cache(&request.repository.to_ascii_lowercase(), false));
+        spec.fetch.remote_cache = match self.grotz.as_deref() {
+            Some(grotz) => grotz.remote_cache(&request.repository.to_ascii_lowercase(), false).await,
+            None => None,
+        };
         let tenant = tenant(&request.repository);
         let job = crate::machines::booking_id(&tenant, &spec);
         let pool = Pool { repo: slot(&request.repository), kind: "box".to_owned(), wait: Wait::Always };
@@ -187,6 +190,7 @@ fn spec(request: &Request, token: String) -> Spec {
         overlay: request.overlay.clone(),
         git: false,
         network: Network::of(request.tier),
+        handoff: None,
     }
 }
 

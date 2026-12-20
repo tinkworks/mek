@@ -52,6 +52,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+libc.workspace = true
 mek-accounts.workspace = true
 mek-cli.workspace = true
 mek-client.workspace = true

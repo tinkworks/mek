@@ -57,7 +57,7 @@ Not yet: `services` (hosts and ports a tenant lists in its settings), a tenant's
 
 ## Bazel on a box
 
-With grotz configured (`GROTZ_APP`, `GROTZ_KEY`), a box run reads grotz as Bazel's remote cache, as the repository's
+With grotz configured (the repository's tenant has a `grotz` setting and `MEK_GROTZ_ROOT` is set, or else `GROTZ_APP` and `GROTZ_KEY` are: [machines.md](machines.md#the-remote-cache)), a box run reads grotz as Bazel's remote cache, as the repository's
 pull requests do (#281): `mek job` serves the cache's socket (`~/.mek-cache.sock`), adding grotz's key outside the
 command, and writes `~/.bazelrc` with `build --remote_cache=grpc://mek-cache --remote_proxy=unix:...
 --remote_upload_local_results=false`, so a plain `mek box run -- bazel test //...` reads what CI and main built and

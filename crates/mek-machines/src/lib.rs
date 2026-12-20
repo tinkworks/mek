@@ -17,7 +17,8 @@
 //! - [`fetch`]: a job's fetch phase (#230): pinned downloads and a cache, before an offline command;
 //!   [`store`] signs the cache's URLs for an S3-compatible bucket.
 //!
-//! What a month can bill past the limit: a machine that ran over its booking, a machine carried
+//! A budget that only warns ([`Budget::warns`]) books past its limit, and has no upper bound. What a
+//! month can bill past a limit that is a cap: a machine that ran over its booking, a machine carried
 //! into the month for more than the limit leaves, and what is not booked at all, the disks of
 //! stopped machines and traffic out (docs/design.md, "What Fly bills"), which mek does not yet
 //! count.
@@ -40,7 +41,7 @@ pub mod slots;
 pub mod store;
 pub mod sweep;
 
-pub use bookings::{Ask, Booked, BookingError, Bookings, MemBookings, Spent};
+pub use bookings::{Ask, Booked, BookingError, Bookings, MemBookings, Over, Spent};
 pub use decide::{Decision, Machines, Origin, Placement, Started, Unplaced, decide};
 pub use fake::FakeProvider;
 pub use fly::{FlyProvider, Template};

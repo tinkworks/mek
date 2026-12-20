@@ -335,7 +335,7 @@ fn put(url: &str, file: &Path, scratch: &Path) -> anyhow::Result<()> {
 
 /// Writes a curl config naming `url` into `scratch`, readable only by this program's user, so the
 /// signed URL never appears in a process's arguments.
-fn config(scratch: &Path, name: &str, url: &str) -> anyhow::Result<PathBuf> {
+pub(super) fn config(scratch: &Path, name: &str, url: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(url.starts_with("https://") || url.starts_with("http://"), "a cache URL that isn't http");
     anyhow::ensure!(!url.contains(['"', '\\', '\n', '\r']), "a cache URL with a character curl's config would misread");
     let path = scratch.join(format!("{name}.curl"));

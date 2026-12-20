@@ -22,6 +22,7 @@ use std::time::Duration;
 use ring::digest;
 use serde::{Deserialize, Serialize};
 
+use crate::job::Handoff;
 use crate::store::Bucket;
 
 /// Changes when what a cache holds, or how it is packed, changes: every key changes with it.
@@ -80,6 +81,11 @@ pub struct Cache {
     pub part_bytes: u64,
     /// The directories it holds, relative to the job's home.
     pub paths: Vec<String>,
+    /// The job writes a level that pull requests read (main's own run): it trusts nothing a warm slot kept, as another
+    /// job may have left anything there. Its home cache and its downloads are dropped first, then the levels are
+    /// restored or fetched anew, and the cache is saved when no level had it (docs/design.md, "Main's own run").
+    #[serde(default)]
+    pub clean: bool,
 }
 
 fn part_bytes() -> u64 {
@@ -88,7 +94,7 @@ fn part_bytes() -> u64 {
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { key: String::new(), levels: Vec::new(), put: None, part_bytes: PART_BYTES, paths: Vec::new() }
+        Cache { key: String::new(), levels: Vec::new(), put: None, part_bytes: PART_BYTES, paths: Vec::new(), clean: false }
     }
 }
 
@@ -100,6 +106,7 @@ impl std::fmt::Debug for Cache {
             .field("put", &self.put.is_some())
             .field("part_bytes", &self.part_bytes)
             .field("paths", &self.paths)
+            .field("clean", &self.clean)
             .finish()
     }
 }
@@ -276,7 +283,33 @@ pub fn cache(bucket: &Bucket, repository: &str, level: Level, key: &str, paths: 
         put: Some(signed(bucket, "PUT", &object(repository, level, key), now, life)),
         part_bytes: PART_BYTES,
         paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+        clean: false,
     }
+}
+
+/// The object a run's handoff `key` of `repository` is stored under: the commit is in its name, so only the jobs of one
+/// run (one merge, one pull request head) ever name it, and no run's reads another's. It is not main's cache.
+pub fn handoff_object(repository: &str, commit: &str, key: &str) -> String {
+    format!("handoff/{repository}/{commit}/{key}")
+}
+
+/// The two ends of one handoff of `path` (relative to the job's home): what the job that builds it puts, and what
+/// the jobs that use it get. URLs live for `life` from `now` (since the Unix epoch).
+pub fn handoff(
+    bucket: &Bucket,
+    repository: &str,
+    commit: &str,
+    key: &str,
+    path: &str,
+    now: Duration,
+    life: Duration,
+) -> (Handoff, Handoff) {
+    let name = handoff_object(repository, commit, key);
+    let end = |method: &str| Some(bucket.presign(method, &name, now, life));
+    (
+        Handoff { key: key.to_owned(), path: path.to_owned(), get: None, put: end("PUT") },
+        Handoff { key: key.to_owned(), path: path.to_owned(), get: end("GET"), put: None },
+    )
 }
 
 /// The key of a fetch phase: SHA-256 over [`FORMAT`], the files that declare what it fetches (path and
@@ -531,6 +564,20 @@ mod tests {
             key_id: "id".to_owned(),
             secret: "s".to_owned(),
         }
+    }
+
+    /// The builder only puts, the users only get, both the one object named by the commit: no level, so no pull request
+    /// can write what main or another run reads (docs/design.md, "Who may write the cache").
+    #[test]
+    fn a_handoff_is_one_object_of_one_commit_put_by_its_builder_and_got_by_its_users() {
+        let now = Duration::from_secs(1_797_642_000);
+        let (build, run) = handoff(&bucket(), "o/r", "abc123", "k", "tests.tar.zst", now, Duration::from_secs(3600));
+        let (put, get) = (build.put.as_deref().expect("a put"), run.get.as_deref().expect("a get"));
+        assert!(build.get.is_none() && run.put.is_none());
+        assert!(put.contains("/handoff/o/r/abc123/k?") && get.contains("/handoff/o/r/abc123/k?"), "{put} {get}");
+        assert!(put.contains("X-Amz-Signature=") && put != get, "each method has its own signature");
+        assert_eq!((build.path.as_str(), run.path.as_str()), ("tests.tar.zst", "tests.tar.zst"));
+        assert!(!put.contains("/fetch/"), "never a cache level");
     }
 
     #[test]

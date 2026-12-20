@@ -15,7 +15,8 @@ database faked in its tests. [Reference](#reference), the second half, is for lo
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
 - A fork never gets a machine. mek answers what needs none, and GitHub's runners do the rest.
 - mek spends at most $25 a month and enforces it. At the limit it starts the repository's `ci.yml`
-  on GitHub's runners instead, so its GitHub App may write to Actions.
+  on GitHub's runners instead, so its GitHub App may write to Actions. A tenant's limit can be made a
+  warning instead, which mek books past (owner, 2026-12-20, for simee's alone; [below](#the-25-limit)).
 - Jobs that need macOS run on the owner's own Mac through a runner that asks mek for work over an
   outgoing connection, only for the owner's repositories, each slot as its own macOS user with no
   network (2026-12-18, #231; [runners.md](runners.md)). Windows and KVM hosts follow the same way.
@@ -226,6 +227,12 @@ the jobs that need a machine take its answer. The exact commit goes in that file
 [returns the run's id](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event).
 mek follows the id: the run's own commit is the branch's, whatever it tests.
 
+**A limit that only warns** (owner, 2026-12-20, for simee's budget): an entry `owner=cents:warn` in
+`MEK_MACHINE_BUDGETS` books past the limit, with no upper bound. The month's sum counts everything as before;
+a check booked past the limit says how much was spent or booked (unless mek restarted while it ran), and mek
+logs a warning. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
+at the limit stored last. `MEK_BOX_BUDGETS` takes the word as well; there only the log tells.
+
 The server's $6.70 for 30 days leaves $18.30 a month ($18.07 in a 31-day month). That buys about 200 hours with 2 CPUs or 50 with 8.
 
 ## The interface
@@ -309,7 +316,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail; takes the build options below | the toolchain |
-| `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests | nextest |
+| `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)) | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while its sources, flags, dependencies and the toolchain are the same. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
@@ -591,8 +598,23 @@ gets no machine and writes nothing.
 - **No check.** The run is no verdict on the commit: `ci.yml` is, and nothing about it changes. mek posts no `mek` check, nor
   any job's `report` check, on main's commit, so nothing is red for a job that was left out on purpose. The run
   and its jobs are in the store and the app.
+- **A warm slot is not trusted.** `bazel()` runs on a slot that pull requests' jobs use too, and what one leaves in
+  the slot's `~/.cache` (Bazel's repository cache isn't addressed by its files' hashes, and the output base) must not
+  reach main's level, which every pull request restores. So a job that writes main's level (`Cache::clean`) first drops
+  everything a slot kept that it would read before it saves: the slot's `~/.cache` with the record of keys, the
+  cache's directories, and the downloads with their markers. Then it restores main's level, or fetches anew, and
+  saves when no level had the key. The source is unpacked fresh for each job, and the rest of the home is made for it.
+  The cost: the slot's warm Bazel output base goes with each push of main, so the next pull request on that slot
+  restores main's cache and analyses again. A slot only main uses would keep it and cost a volume, a machine's
+  start-up and a place in the pool more; not chosen. `lint`'s `shared` level is written by pull requests too (by
+  design) and is not made clean. A job doesn't yet skip when main's level has the key: it restores it and builds
+  (an issue is filed).
+- **The checks API.** `/commits/{sha}/check-runs` and `/status` leave out a run of main's push, so they never say
+  `mek: success` for a commit from a run that skipped the tests, nor hide a merge group's verdict on the same
+  commit. `/runs/` labels it "main, cache only".
 - **The limit.** Booked like any other job. When the booking is refused at the limit the run ends without an
-  answer, and nothing is started on GitHub's runners for it: a call to `actions()` is among those left out.
+  answer, and nothing is started on GitHub's runners for it: a call to `actions()` is among those left out. A limit
+  that only warns (`owner=cents:warn`, above) books on, as it does for every job.
 - **Not built:** reuse is checked daily by a run of main from an empty cache (#48), the map of tests (#406), and
   taking back a local answer (#431).
 

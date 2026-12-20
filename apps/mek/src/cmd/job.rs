@@ -32,6 +32,7 @@ use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec
 mod checkout;
 mod egress;
 mod fetching;
+mod handoff;
 mod incremental;
 mod overlay;
 mod proxy;
@@ -173,6 +174,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     drop(proxy);
     let (ending, exit, summary) = ended(executed, &spec);
     phases.run_ms = ms(running.elapsed());
+    let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
+    let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases }).await
 }
 
@@ -564,6 +567,9 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         make_private(t.scratch)?;
     }
     let restoring = Instant::now();
+    if let Some(cache) = fetch.cache.as_ref().filter(|c| c.clean) {
+        drop_kept(cache, fetch, t).await?;
+    }
     let kept = fetch.cache.as_ref().map(|cache| kept(cache, t.home));
     let restored = match (&fetch.cache, kept) {
         (Some(cache), Some(Kept::Nothing)) => fetching::restore(cache, t).await?,
@@ -599,6 +605,11 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         }
     }
     phases.download_ms = ms(downloading.elapsed());
+    if let Some(h) = &spec.handoff {
+        let restoring = Instant::now();
+        handoff::restore(h, t).await?;
+        phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
+    }
     prepare(spec, dir, t.home, t.host, t.mek).await?;
     if let Some(cache) = &fetch.cache {
         let saving = Instant::now();
@@ -615,6 +626,45 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         phases.save_ms = ms(saving.elapsed());
     }
     Ok(())
+}
+
+/// Before a job that writes a level pull requests read ([`Cache::clean`](mek_machines::fetch::Cache)): drops everything
+/// another job left that this one would read before it saves. The slot's `~/.cache` (the volume's: the repository cache,
+/// Bazel's output base, the record of keys), the cache's directories and the downloads with their markers (a marker
+/// says "this file is the pinned one" and is the job's to write, so a planted file with one would be kept). The source
+/// is this job's own, unpacked into an empty directory, and the rest of the home is made for the job.
+async fn drop_kept(cache: &mek_machines::fetch::Cache, fetch: &mek_machines::fetch::Fetch, t: &Tools<'_>) -> anyhow::Result<()> {
+    // A process another job left could write into what is dropped, or after.
+    t.host.end_job_processes();
+    let link = t.home.join(".cache");
+    // Through the link, which on a slot is the volume's directory: its children go, not the link or the directory.
+    if let Ok(entries) = std::fs::read_dir(&link) {
+        for entry in entries.flatten() {
+            remove_any(&entry.path())?;
+        }
+    }
+    for p in cache.paths.iter().filter(|p| mek_machines::fetch::inside(p)) {
+        remove_any(&t.home.join(p))?;
+    }
+    for d in fetch.downloads.iter().filter(|d| mek_machines::fetch::inside(&d.to)) {
+        remove_any(&t.home.join(&d.to))?;
+        remove_any(&t.home.join(format!("{}.mek-sha256", d.to)))?;
+    }
+    fetching::say(t, "mek job: this job writes a level pull requests read: nothing the slot kept is used\n".to_owned()).await;
+    Ok(())
+}
+
+/// Removes a file, a link (not what it points to) or a directory; nothing there is fine.
+fn remove_any(path: &Path) -> anyhow::Result<()> {
+    let gone = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match gone {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::Error::new(e).context(format!("dropping {}", path.display()))),
+        _ => Ok(()),
+    }
 }
 
 /// What a warm slot's volume holds of a fetch phase's cache, from the key it recorded ([`KEPT`]).
@@ -1462,12 +1512,11 @@ mod tests {
     #[test]
     fn a_box_runs_bazel_reads_the_remote_cache_from_its_home_rc_and_never_writes() {
         let scratch = mek_testkit::Scratch::new("bazel-rc");
-        let grotz = mek_machines::grotz::Grotz::from_env(|name| match name {
-            "GROTZ_APP" => Some("grotz-x".to_owned()),
-            "GROTZ_KEY" => Some("a-key".to_owned()),
-            _ => None,
-        })
-        .expect("grotz");
+        let remote = mek_machines::grotz::RemoteCache {
+            upstream: "grotz-x.flycast:8081".to_owned(),
+            headers: std::collections::BTreeMap::from([("x-grotz-key".to_owned(), "a-key".to_owned())]),
+            action_results: false,
+        };
         let host = Host {
             mac: false,
             mac_no_network: false,
@@ -1478,7 +1527,7 @@ mod tests {
             setpriv: false,
             job_user: false,
         };
-        bazel_rc(scratch.path(), &grotz.remote_cache("acme/app", false), &host).expect("written");
+        bazel_rc(scratch.path(), &remote, &host).expect("written");
         let rc = std::fs::read_to_string(scratch.path().join(".bazelrc")).expect("an rc");
         let socket = format!("--remote_proxy=unix:{}/{}", scratch.path().display(), mek_machines::grotz::SOCKET);
         let line = rc.lines().find(|l| l.starts_with("build ")).expect("a line");

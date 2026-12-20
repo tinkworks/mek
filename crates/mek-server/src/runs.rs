@@ -81,6 +81,7 @@ fn run(out: &mut String, l: &Listed) {
     let r: &Run = &l.run;
     let name = escape(&r.about.repository.name);
     let what = match r.about.scope {
+        Scope::Main if r.about.is_push() => "main, cache only".to_owned(),
         Scope::Main => "main".to_owned(),
         Scope::Pull(n) => format!("<a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>"),
     };
@@ -200,6 +201,32 @@ mod tests {
         assert_eq!(millis(12_345), "12.3 s");
         assert_eq!(millis(245_000), "4 min 05 s");
         assert_eq!(millis(-5), "0 ms");
+    }
+
+    /// Main's own run (#475) says it ran the jobs that write the cache, never just "main": a merge group's run is that.
+    #[test]
+    fn a_run_of_mains_push_is_labelled_as_cache_only_and_a_merge_groups_is_not() {
+        use mek_runs::{Commit, NewRun, Repository};
+        let at = |round| Listed {
+            run: Run {
+                id: 1,
+                about: NewRun {
+                    repository: Repository { id: 1, name: "o/r".to_owned() },
+                    scope: Scope::Main,
+                    files: Commit::new(&"ab".repeat(20)).expect("a commit"),
+                    head: None,
+                    round,
+                },
+                outcome: Some(mek_runs::Outcome::Passed),
+                summary: None,
+                timing: None,
+            },
+            times: Times::default(),
+            jobs: Vec::new(),
+        };
+        let page = render(None, &[at(mek_runs::PUSH_ROUND), at(1)]);
+        assert_eq!(page.matches("main, cache only").count(), 1, "{page}");
+        assert_eq!(page.matches(" main ").count(), 1, "{page}");
     }
 
     #[test]

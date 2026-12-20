@@ -152,6 +152,80 @@ now almost all before the command: the push reaching mek, the machine's start an
 Its layout on the machine: the source in `/work/src`, `HOME` and `CARGO_HOME` in `/work/home`, and what
 only `mek job` reads (the fetch phase's signed URLs, a packed cache) in `/var/tmp/mek-job`, root's alone.
 
+## A partitioned test builds once
+
+`test({ partition: "m/n" })` starts n machines that each build the same thing and run every n-th test
+([#407](https://github.com/tinkworks/mek/issues/407)). On simee's pull request 4609 (2026-12-20) the owner reported
+its three `test` jobs at 266, 255 and 258 s, two of them partitions 1/2 and 2/2 that each built the same. Read on
+2026-12-20 from the `mek` check's job table (`gh api "repos/auto-mobile-oss/simee/commits/<sha>/check-runs?check_name=mek"`,
+heads 3ce8f7a, 730fbf2 and 92e5aa7), the partitions took 244 to 257 s; the table gives each passed job's total only, so how
+much of that is the build is **not measured** (a warm slot's clippy command over the same crates was 85 s).
+
+**Building once is something a repository asks for:** `test({ partition: "m/n", archive: true })`. Without `archive: true`
+nothing changes, whatever mek's settings, so a deploy changes no repository that didn't ask. With it, on a mek with a store
+([the fetch phase's](#the-fetch-phase): `MEK_CACHE_*`):
+
+1. **The build** is a job of its own, started by the first share's call: `cargo nextest archive --locked --offline <the
+   call's build options> --archive-file ~/mek-tests.tar.zst`, with the fetch phase's `rustup show` and `cargo fetch`. When it
+   passes, `mek job` puts the file to the store (`Spec::handoff`, `apps/mek/src/cmd/job/handoff.rs`) with one `PUT`, at most 4
+   GiB (R2's single upload is 5). The report says how long that took (`publish_ms`, "publish" in the time line).
+2. **The shares** are the call's other copies. Each waits for the build, then starts a machine that gets the archive before its
+   command, runs `rustup show` only and then `cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst
+   --workspace-remap . --extract-to . --extract-overwrite --partition count:m/n`, with the call's `threads`, `ignored`,
+   `filter` and `env`. Nothing is compiled and no crate is fetched.
+3. **Same paths:** paths compiled into tests (`env!("CARGO_MANIFEST_DIR")`, `env!("CARGO_BIN_EXE_*")`, `env!("OUT_DIR")`) lead
+   where the build had them: the build and every share run on a clean machine (a spare or a new one, never a warm slot),
+   whose source is `/work/src` on all of them, and the share puts the archive's `target/` back in the source (`--extract-to .`)
+   where the build wrote it. A job with a handoff that lands on a warm slot refuses to run (`/cache/src` is not `/work/src`).
+   So a build with `archive: true` **doesn't get a slot's warm `target/`**: the price of the same paths; compare it with the
+   per-share builds it replaces before you turn it on. A repository that sets `target-dir` or `build.target-dir` in its cargo
+   config, or `CARGO_TARGET_DIR` in `env`, moves `target/` where the share does not look: don't.
+   The e2e test `the_shares_of_an_archive_run_every_test_once` has a test of each of the three kinds, which pass
+   with the archive extracted and fail without it.
+4. **Which shares take one build:** the same build options (`packages`, `features`, `noDefaultFeatures`, `profile`, `env`,
+   `incremental`, `workspace`), the same n and the same commit. Shares that differ in `filter`, `threads` or `ignored` share it
+   too. The archive's key is in every dispatch key of its build and shares (`machines::dispatch_key`), so after a restart no
+   job takes the machine, or the report, of another group's on the same commit.
+5. **A build that fails is one failure.** The share that started it shows the build's own result and log tail; the others say
+   they did not run because of it and start no machine. A build with no answer (its machine failed, not the code) is built
+   again by the next share that asks, which is how a share's second attempt gets one; a share's own machine failing is tried
+   again on the same archive.
+6. **When the archive can't be handed over:** the store refuses the `PUT`, the file is over 4 GiB, or a share can't get it. The
+   report says "mek handoff failed" and the call runs as it would without `archive`: its own machine builds and runs (on a
+   warm slot, as before). The build's cost is then spent for nothing, and it is on the first share's check.
+7. **A run that ends** (a newer push replaced it) while the build is on its machine starts no share. The build ends as it was.
+8. **A fork's change and a merge group get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("a fork's code gets no machine").
+9. **Without a store**, with `on: "mac"`, with no `partition`, or without `archive: true`: every machine builds and runs as before.
+10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line and cents are on its
+   check ("built once for every share") and its cost is the sum of both. When that machine failed to start or the run ended
+   first, the build's cost is in mek's booking ledger only and in no check. The ledger is exact either way.
+
+**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list.
+`the_shares_of_an_archive_run_every_test_once` builds a 16-test workspace into an archive with the commands a machine runs,
+moves the build's directory away and runs the three shares in fresh checkouts at the same path with no `target/`: the union
+of what they ran is the `nextest list` of the archive, each once, and the output has no "Compiling".
+
+**Who may read it:** the object is `handoff/<owner>/<repo>/<merge commit>/<key>` and is signed for that one object, so only the
+jobs of that run's build and shares can name it. It is not main's cache, and no pull request writes what another run reads
+([design.md](design.md#who-may-write-the-cache)). `mek job` ends the job's processes, then opens the file once without
+following a link, checks that it is a regular file inside the job's home, and uploads from that descriptor, so a link the
+command left is never read as root. Nothing deletes the objects: a lifecycle rule on `handoff/` that expires them after a day
+does, as for `fetch/*/*/pr-*` (the owner's setting in the bucket).
+
+**What it costs:** machines are performance-8x, 37 cents an hour, at least a cent a job. For n shares the build is paid once
+instead of n times, and one more machine runs (the build's) with a transfer between machines: it saves `(n - 1)` builds and
+adds one machine's start and source, the archive's `PUT` and `GET`, and a clean machine's cold build where a slot's was warm.
+Which is more is a measurement after a deploy: a build's `command` plus `publish` against `start` + `source` + `fetch phase` of
+the share's check, on the same pull request (the `Time:` line of each check).
+
+**Known limits (each an issue):** the installation token a share fetches its source with is copied when the call is made, and
+a build of up to 30 minutes can outlast it ([#477](https://github.com/tinkworks/mek/issues/477)); after a mek restart in the
+middle of a run the build is started again, and a share that waited longer than `mek job`'s 180 s for mek gives up
+([#478](https://github.com/tinkworks/mek/issues/478)). The split is by count, so a slow test lands where it falls, and the
+archive is one file, not binaries stored by hash: both are what is left of #407. An `archive: true` build runs on a clean
+machine, with its 8 GB root disk for `target/` and the archive and never a slot's volume; a full disk there is a red check
+with no fallback to building per share. `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
+
 ## The fetch phase
 
 A job that needs downloads gets them before its command, with the network on, and then runs offline
@@ -225,8 +299,15 @@ Fly's private network, where traffic within `iad` isn't billed and `.flycast` wa
 the targets. The proxy adds `x-grotz-key` and `x-grotz-client: <owner>/<repo>/mek` to every call, replacing any the
 job sent, so the key is in the spec's fetch phase only and never in the command's arguments, environment or log. It
 answers `UpdateActionResult` with `PERMISSION_DENIED`: a pull request reads what main's builds left and writes
-nothing. Variables, both needed, no default: `GROTZ_APP`, `GROTZ_KEY`. Without them Bazel jobs build with no remote
-cache. Before the command, `mek job` makes one `GetCapabilities` call upstream (5 s at most): Bazel stops a
+nothing. Whose grotz it is comes from the repository's tenant (#268): the tenant's `grotz` setting is the name of its
+Fly app, always in mek's own organization and always `grotz-*` (`mek_core::grotz::valid_app`, checked when the setting
+is stored and again when it is read, so a setting can't point a key or a job at another app), and no two tenants hold
+one name, now or after: a name once held stays its tenant's, also unset, until #270 releases it (without a database, mek's memory holds who owns a name, and a restart forgets it). Its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex (`mek_machines::grotz`), derived for
+each job's spec and stored nowhere. Each job's spec reads the repository's settings from the store, a query of its own; no Fly call. A tenant with no
+grotz gets the fallback, the variables `GROTZ_APP` and `GROTZ_KEY` (both needed, no default), which keeps working until
+every tenant has its own. A tenant that has a grotz never falls back: with no `MEK_GROTZ_ROOT`, a stored name that isn't
+`grotz-*` (the read answers an error, not "no grotz") or a settings read that fails, its jobs build with no remote cache. Without any of them Bazel jobs build with no remote
+cache. (Making the apps is #270.) Before the command, `mek job` makes one `GetCapabilities` call upstream (5 s at most): Bazel stops a
 build whose remote cache won't answer it, so when grotz doesn't, the job drops the remote flags, says so in its
 log and builds without the cache. grotz's app needs a flycast address and a plain HTTP/2 service on 8081 for
 this route (`fly ips allocate-v6 --private` on grotz's side).

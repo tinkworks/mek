@@ -12,8 +12,10 @@
 //!
 //! The routes are there only with `MEK_API_TOKENS` and a run store. The token comes first (401, as
 //! `Authorization: Bearer TOKEN` or `token TOKEN`, which `gh` sends); a token of another tenant gets a
-//! 404, as GitHub hides a repository from whoever may not read it; an agent's grant, which names
-//! settings only, a 403. Errors are GitHub's `{"message": ...}`.
+//! 404, as GitHub hides a repository from whoever may not read it; an agent's token without the
+//! separate, read-only `checks:read` grant, a 403 whatever repository or commit it asks for, so that
+//! the answer says nothing of whether they exist. Errors are GitHub's `{"message": ...}`. A
+//! parameter mek doesn't serve (`app_id`) is a 501, never ignored.
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::settings::{Action, ApiTokens, Grant, allows, presented};
@@ -197,6 +199,12 @@ fn asked(query: Option<&str>) -> Result<Asked, &'static str> {
     Ok(asked)
 }
 
+/// Whether the query names `param`: a parameter mek doesn't serve (`app_id`, as mek's checks all
+/// come from one app) must be refused, not ignored, so that no answer is of other checks than asked for.
+fn names(query: Option<&str>, param: &str) -> bool {
+    query.unwrap_or_default().split('&').any(|pair| decoded(pair.split_once('=').map_or(pair, |(name, _)| name)) == param)
+}
+
 /// A query value with its `%XX` escapes and `+` decoded; a broken escape stays as it was.
 fn decoded(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -272,6 +280,9 @@ async fn checks(state: &AppState, headers: &HeaderMap, owner: &str, repo: &str, 
         tracing::error!(error = %e, "the run store failed");
         refuse(StatusCode::SERVICE_UNAVAILABLE, "The run store failed; try again")
     })?;
+    // Main's own run (#475) ran the jobs that write the cache and none of the rest: it is no verdict on the commit,
+    // which `ci.yml` and a merge group's run give, and a `mek: success` from it would be a false one.
+    let listed: Vec<Listed> = listed.into_iter().filter(|l| !l.run.about.is_push()).collect();
     if listed.is_empty() {
         return Err(no_commit());
     }
@@ -306,6 +317,10 @@ pub(crate) async fn check_runs(
         Ok(all) => all,
         Err(r) => return r,
     };
+    if names(query.as_deref(), "app_id") {
+        let why = "`app_id` is not served: every check here is mek's own, so leave it out (docs/github-api.md)";
+        return refuse(StatusCode::NOT_IMPLEMENTED, why);
+    }
     let asked = match asked(query.as_deref()) {
         Ok(asked) => asked,
         Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
@@ -368,6 +383,66 @@ mod tests {
         for out in [-1, 253_402_300_800_000, i64::MAX, i64::MIN] {
             assert_eq!(utc(out), None, "{out}");
         }
+    }
+
+    /// A completed check run, with a job's answer.
+    fn recorded_check() -> Check {
+        let times = Times { started_ms: Some(1_525_396_492_000), ended_ms: Some(1_525_396_492_000) };
+        Check {
+            id: Some(8),
+            name: "mek / lint".to_owned(),
+            head: "ce587453ced02b1526dfb4cb910479d431683101".to_owned(),
+            files: "00".repeat(20),
+            conclusion: Some("success"),
+            title: Some("Clean".to_owned()),
+            summary: Some("No warnings.".to_owned()),
+            times,
+        }
+    }
+
+    /// The answer has the shape of one GitHub recorded (`testdata/github-check-runs.json`: the example of
+    /// its REST documentation for a commit's check runs, which holds no private data): the same
+    /// envelope, no key GitHub's check run lacks, and each value of GitHub's type or `null`. What mek
+    /// has no value for is `null`, never another type.
+    #[test]
+    fn a_check_run_has_the_shape_github_recorded() {
+        let recorded: Value = serde_json::from_str(include_str!("../testdata/github-check-runs.json")).expect("json");
+        let theirs = &recorded["check_runs"][0];
+        let ours = recorded_check().check_run();
+        let kind = |v: &Value| match v {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        let compare = |ours: &Value, theirs: &Value, at: &str| {
+            let (ours, theirs) = (ours.as_object().expect("an object"), theirs.as_object().expect("an object"));
+            for (key, value) in ours {
+                let other = theirs.get(key).unwrap_or_else(|| panic!("{at}{key} is not in GitHub's answer"));
+                assert!(value.is_null() || kind(value) == kind(other), "{at}{key}: {value} against {other}");
+            }
+            let missing: Vec<&String> = theirs.keys().filter(|k| !ours.contains_key(*k)).collect();
+            (missing.into_iter().cloned().collect::<Vec<_>>(), at.to_owned())
+        };
+        // `node_id` is GraphQL's id, which mek has none of.
+        assert_eq!(compare(&ours, theirs, "").0, ["node_id"]);
+        assert_eq!(compare(&ours["output"], &theirs["output"], "output.").0, Vec::<String>::new());
+        assert_eq!(compare(&ours["app"], &theirs["app"], "app.").0, ["id"]);
+        let envelope = json!({ "total_count": 1, "check_runs": [ours] });
+        assert_eq!(
+            envelope.as_object().expect("an object").keys().collect::<Vec<_>>(),
+            recorded.as_object().expect("an object").keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_parameter_that_is_not_served_is_named() {
+        assert!(names(Some("per_page=2&app_id=15368"), "app_id"));
+        assert!(names(Some("app_id"), "app_id") && names(Some("%61pp_id=1"), "app_id"));
+        assert!(!names(Some("check_name=app_id&x=app_id"), "app_id"));
+        assert!(!names(None, "app_id") && !names(Some(""), "app_id"));
     }
 
     #[test]
