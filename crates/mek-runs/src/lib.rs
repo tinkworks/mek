@@ -142,6 +142,16 @@ pub enum Scope {
     Main,
     /// The pull request with this number.
     Pull(u64),
+    /// A merge group that holds the pull request with this number alone, or `Group(0)` for one whose pull requests
+    /// aren't known (a pull request's number is never 0). Its machine answers are its own: no run of another scope
+    /// reads them, main's included, since the group may never land. It reads main's machine answers and those that
+    /// need no machine, as any run does, and, with [`Call::proved_by`], those of its pull request's run.
+    ///
+    /// A deploy rolls back, not the database: the mek before reads `group/<n>` as a scope it doesn't know. It reports
+    /// the run when it takes runs over ([`Found::unknown`]) and leaves it alone, but its listings
+    /// ([`Store::recent`], [`Store::at_head`]) fail while the run is among those they read, and the run is never
+    /// written by it. That is the cost of a scope the group's answers can't leak from (docs/hosting.md).
+    Group(u64),
 }
 
 impl std::fmt::Display for Scope {
@@ -149,6 +159,7 @@ impl std::fmt::Display for Scope {
         match self {
             Scope::Main => f.write_str("main"),
             Scope::Pull(number) => write!(f, "pull/{number}"),
+            Scope::Group(number) => write!(f, "group/{number}"),
         }
     }
 }
@@ -156,9 +167,10 @@ impl std::fmt::Display for Scope {
 impl Scope {
     #[cfg_attr(not(any(test, feature = "postgres")), expect(dead_code, reason = "only a database has text"))]
     fn parse(text: &str) -> Option<Scope> {
-        let scope = match text.strip_prefix("pull/") {
-            Some(number) => Scope::Pull(number.parse().ok()?),
-            None => Scope::Main,
+        let scope = match (text.strip_prefix("pull/"), text.strip_prefix("group/")) {
+            (Some(number), _) => Scope::Pull(number.parse().ok()?),
+            (_, Some(number)) => Scope::Group(number.parse().ok()?),
+            _ => Scope::Main,
         };
         (scope.to_string() == text).then_some(scope)
     }
@@ -365,6 +377,7 @@ pub struct Call {
     key: [u8; 32],
     local: bool,
     below: Option<Below>,
+    proof: Option<RunId>,
 }
 
 /// The pull request below another in a stack (docs/stacks.md): the run's files have its newest commit in them, so
@@ -388,7 +401,7 @@ impl Call {
         }
         let text = storable(&arguments).map_err(|why| Error::Refused(format!("{function}: its arguments {why}")))?;
         let key = digest([function, &text]);
-        Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false, below: None })
+        Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false, below: None, proof: None })
     }
 
     /// Lets the job take a [`LocalAnswer`] of its own pull request when no answer of mek's fits: for a change whose
@@ -397,6 +410,21 @@ impl Call {
     #[must_use]
     pub fn trusting_local(mut self) -> Call {
         self.local = self.machine;
+        self
+    }
+
+    /// Lets a job of a [`Scope::Group`] run take the answer that `proof`, a passed run of the pull request that the
+    /// group holds alone, has for the same call (the same function and arguments), when the group has the very tree that
+    /// run was judged on: the caller proved that, and the store checks only what it can: the run is of the
+    /// repository, of `Scope::Pull(n)` for this group's `Scope::Group(n)`, and passed.
+    ///
+    /// For a call that needs a machine. The answer is the proof's own, never a copy of another's, and still not taken
+    /// back. A call with inputs needs the same inputs there, and one without needs none there: the run's code is the
+    /// group's, so what was not named is the same too (owner, 2026-12-20). Otherwise nothing is reused for a call
+    /// without inputs.
+    #[must_use]
+    pub fn proved_by(mut self, proof: RunId) -> Call {
+        self.proof = self.machine.then_some(proof);
         self
     }
 
@@ -711,10 +739,24 @@ mod tests {
 
     #[test]
     fn names_have_one_spelling() {
-        for scope in [Scope::Main, Scope::Pull(0), Scope::Pull(u64::MAX)] {
+        for scope in [Scope::Main, Scope::Pull(0), Scope::Pull(u64::MAX), Scope::Group(0), Scope::Group(u64::MAX)] {
             assert_eq!(Scope::parse(&scope.to_string()), Some(scope));
         }
-        for bad in ["", "Main", "main ", "pull", "pull/", "pull/05", "pull/+5", "pull/-1", "branch/main"] {
+        for bad in [
+            "",
+            "Main",
+            "main ",
+            "pull",
+            "pull/",
+            "pull/05",
+            "pull/+5",
+            "pull/-1",
+            "group",
+            "group/",
+            "group/05",
+            "group/+5",
+            "branch/main",
+        ] {
             assert_eq!(Scope::parse(bad), None, "{bad}");
         }
         assert!(Commit::new(&"a1".repeat(20)).is_some() && Commit::new(&"0".repeat(64)).is_some());

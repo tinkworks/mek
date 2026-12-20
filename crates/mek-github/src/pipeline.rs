@@ -896,6 +896,9 @@ pub(crate) struct Context<'a> {
     pub(crate) own: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
+    /// A merge group's proof: the passed run of its pull request, with the group's tree, whose machine answers it takes
+    /// ([`crate::group`]).
+    pub(crate) proof: Option<mek_runs::RunId>,
     /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
     pub(crate) trees: Mutex<BTreeMap<String, Vec<TreeEntry>>>,
     /// `repo-rules.toml` as first read in this run, so naming `repoRules` inputs and checking them read it once.
@@ -1160,8 +1163,9 @@ impl Context<'_> {
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
-    /// request's job reads its own level, then main's, and writes its own. A merge group's would read main's and write
-    /// nothing, but `dispatch` starts no machine for a group yet, so this branch isn't reached for a job's machine.
+    /// request's job reads its own level, then main's, and writes its own. A merge group's (no `number`: it is not a
+    /// pull request, though it can have a machine, for one of the repository's own pull requests alone) reads main's and
+    /// writes nothing.
     fn fetch_cache_for(&self, key: &str, paths: &[&str], limit_secs: u64) -> Option<fetch::Cache> {
         let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
         self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {
@@ -1351,6 +1355,11 @@ impl Context<'_> {
                     .map(|call| if self.trust_local && commands::is_neutral(function) { call.trusting_local() } else { call })
                     .map(|call| match &self.below {
                         Some(below) if commands::is_machine(function) => call.sharing_below(below.clone()),
+                        _ => call,
+                    })
+                    // A job that reads git sees the commit id and its history, which are not the pull request's.
+                    .map(|call| match self.proof {
+                        Some(proof) if !commands::needs_git(function) => call.proved_by(proof),
                         _ => call,
                     })
                     .map_err(|e| e.to_string()),

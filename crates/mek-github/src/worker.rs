@@ -187,6 +187,9 @@ struct Subject<'a> {
     own: bool,
     /// The layer below in a stack, whose machine answers its jobs may take (`mek_runs::Below`).
     below: Option<mek_runs::Below>,
+    /// The run of its pull request that proved a merge group's code, whose machine answers the group takes
+    /// ([`crate::group`]).
+    proof: Option<RunId>,
     /// A line for the top of the check's summary: whose pull requests a merge group holds.
     note: Option<String>,
 }
@@ -448,9 +451,13 @@ impl<S: Sleeper> Worker<S> {
     ///
     /// The delivery is a hint: the queue must be on the default branch as GitHub says now, and the base on the
     /// group's line of first parents, or nothing is judged. The pipeline is the base's, never one that a pull
-    /// request of the group brings: a fork's pull request can be in a group, and a group's head is never
-    /// asked whose commits it has. A pull request that changes the pipeline is judged by its own pipeline
-    /// on the pull request, and by it in the queue once it has landed.
+    /// request of the group brings: a fork's pull request can be in a group. A pull request that changes the
+    /// pipeline is judged by its own pipeline on the pull request, and by it in the queue once it has landed.
+    ///
+    /// What the group may start and take is [`crate::group`]'s rule: a machine only for a group that is one of the
+    /// repository's own pull requests alone, with the code that passed; its machine answers are its own, in
+    /// `Scope::Group`, and it takes the passed machine answers of that pull request's run. Nothing is asked of GitHub
+    /// when the verdict is there already.
     async fn check_group(&self, job: &Job, group: &GroupJob, stages: &Stages) -> Result<Outcome, Error> {
         let github = self.github.installation(job.installation, &job.repository).await?;
         let repository = github.repository().await?;
@@ -467,24 +474,34 @@ impl<S: Sleeper> Worker<S> {
                 post_once(&github, &head, VERDICT, &format!("{JUDGE} unread {head}"), &verdict, receipt(job), false).await?
             }
             Some(Ok(source)) => {
-                let members = group::name(&github, &head, &group.head_ref, &merges).await?;
+                if self.verdict_stands(&github, job, &head).await? {
+                    return Ok(Outcome::AlreadyPosted);
+                }
+                let members = group::name(&github, &*self.runs, &job.repository.to_string(), &head, &group.head_ref, &merges).await?;
                 let files = Pipeline { source, base, merge: head.clone() };
                 let subject = Subject {
                     head: &head,
                     repository_id: repository.id,
-                    scope: Scope::Main,
+                    scope: members.scope(),
                     change: json!({ "number": null, "labels": [], "mergeGroup": true }),
                     // A group can hold a fork's pull request: a machine only when GitHub says whose it holds.
                     own: members.own(),
-                    below: members.alone().and_then(|member| {
-                        Some(mek_runs::Below { number: member.number, head: mek_runs::Commit::new(member.head.as_str())? })
-                    }),
+                    below: None,
+                    proof: members.alone().map(|member| member.proof),
                     note: Some(members.summary()),
                 };
                 self.pipeline(&github, job, &subject, &files, stages).await?
             }
         };
         Ok(conclusion.map_or(Outcome::AlreadyPosted, Outcome::Posted))
+    }
+
+    /// Whether the group's verdict is on its commit already and nobody asks for it again.
+    async fn verdict_stands(&self, github: &InstallationApi<'_>, job: &Job, head: &Sha) -> Result<bool, Error> {
+        let id = crate::pipeline::external_id(&head.to_string());
+        let newest = github.newest_checks(head).await?;
+        let shown = newest.iter().find(|(name, _)| name == VERDICT).map(|(_, id)| id.as_str());
+        Ok(shown.is_some_and(|shown| crate::rerun::without_round(shown) == id) && !self.wanted(job, head))
     }
 
     /// Posts a red "not judged" on the group's commit, once, unless a check of that name is there.
@@ -799,6 +816,7 @@ impl<S: Sleeper> Worker<S> {
                         change: json!({ "number": number, "labels": pull.labels }),
                         own: !pull.fork,
                         below,
+                        proof: None,
                         note: None,
                     };
                     self.pipeline(&github, job, &subject, &files, stages).await?
@@ -986,7 +1004,7 @@ impl<S: Sleeper> Worker<S> {
             nap: &nap,
         };
         let trust_local = match &self.trust {
-            Some(trust) if subject.own && subject.scope != Scope::Main => {
+            Some(trust) if subject.own && matches!(subject.scope, Scope::Pull(_)) => {
                 trust.local(&job.repository.to_string()).await.unwrap_or_else(|error| {
                     tracing::warn!(%error, "could not read the trust setting: no local answer counts");
                     false
@@ -1007,6 +1025,7 @@ impl<S: Sleeper> Worker<S> {
             packages,
             own: subject.own,
             below: subject.below.clone(),
+            proof: subject.proof,
             workflows: Some(&workflows),
             github,
             judge: &self.judge,
@@ -4247,7 +4266,7 @@ mod tests {
         let boot = store.boot().await.expect("boot");
         let about = NewRun {
             repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
-            scope: Scope::Main,
+            scope: Scope::Group(0),
             files: commit(&sha(0x30)),
             head: Some(commit(&sha(0x30))),
             round: 1,
@@ -4257,15 +4276,21 @@ mod tests {
         assert_eq!(job_of(&jobs, "lockRules").answer_from, Some(first.id));
     }
 
-    /// Pull request 5 (`mek / test` in its pipeline, tested as `sha(9)`) and the queue's group `sha(0x30)` of it alone on
-    /// main at `sha(3)`: the group has the tree of the tested merge.
-    fn queued_app(program: &str) -> App {
-        let app = pipeline_app(program, &lockfile("three"));
+    /// Every machine function that a test can call with the least it takes, called together.
+    const ALL_MACHINES: &str = "await Promise.all([format(), shellLint(), textLint(), test(), lint(), check(), docs(), \
+        coverage({ floor: 1 }), pythonTest({ paths: [\"t\"] }), features({ runs: [{ function: \"lint\" }, { function: \"test\" }] }), shellTest()]);";
+
+    /// Pull request 5 judged on `sha(9)` with `program`, on machines that pass it, and the queue's group `sha(0x30)` of it
+    /// alone on main at `sha(3)`, which has the tree of the tested merge. Returns what the pull request started.
+    async fn queued_app(program: &str) -> (App, Arc<Scripted>) {
+        let (app, machines) = archiving_app(program, false, |_| Some(mek_machines::job::Ending::Passed));
         app.github.file_at(&sha(3), crate::pipeline::FILE, program);
         app.github.main_line(&[sha(3), sha(0x30)]);
         app.github.lock_at(&sha(0x30), &lockfile("three"));
         app.github.same_tree(&sha(9), &sha(0x30));
-        app
+        app.deliver("opened");
+        app.work().await;
+        (app, machines)
     }
 
     impl App {
@@ -4276,13 +4301,13 @@ mod tests {
             assert_eq!(self.receiver.receive(&signature, Some(b"merge_group"), &body), Answer::Queued);
         }
 
-        /// How many machines started, with `Counted`'s, after a group of pull request `number` was judged.
-        async fn machines_for_group_of(&mut self, number: u64) -> usize {
-            let machines = Arc::new(Counted::default());
-            self.worker.machines = Some(machines.clone());
+        /// The machines that started for the group of pull request `number`, as their commands.
+        async fn machines_for_group_of(&self, machines: &Scripted, number: u64) -> Vec<String> {
+            let before = mek_core::clock::lock(&machines.specs).len();
             self.deliver_group_of(number);
             self.work().await;
-            mek_core::clock::lock(&machines.0).len()
+            let specs = mek_core::clock::lock(&machines.specs);
+            specs[before..].iter().map(|spec| spec.argv.join(" ")).collect()
         }
 
         fn group_summary(&self) -> String {
@@ -4290,127 +4315,184 @@ mod tests {
             let check = checks.iter().rev().find(|c| c["head_sha"] == sha(0x30).as_str() && c["name"] == "mek").expect("the group's check");
             check["output"]["summary"].as_str().unwrap_or_default().to_owned()
         }
+
+        /// The jobs of the run of the group `sha(0x30)` in `scope`, if there is one.
+        async fn group_jobs(&self, scope: Scope) -> Option<Vec<mek_runs::Job>> {
+            let store = &*self.worker.runs;
+            let boot = store.boot().await.expect("boot");
+            let about = NewRun {
+                repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+                scope,
+                files: commit(&sha(0x30)),
+                head: Some(commit(&sha(0x30))),
+                round: 1,
+            };
+            let Opened::New(held) = store.open(boot, &about).await.expect("open") else {
+                let Opened::Known(run) = store.open(boot, &about).await.expect("open") else { panic!("an open run") };
+                return Some(store.look(run).await.expect("look").expect("the run").1);
+            };
+            // Nothing was there: end what this opened, so that nothing is left behind.
+            store.end(held, mek_runs::Ending::Cancelled, "").await.expect("end");
+            None
+        }
     }
 
-    /// A group of one pull request, with the tree it was tested with, is that pull request's: its jobs get a machine,
-    /// and the check says whose group it is.
+    /// A group of one pull request, with the tested tree, is that pull request's: a job that must run again gets a
+    /// machine, the check says whose group it is, and its run is the group's own, not main's or a pull request's.
     #[tokio::test]
     async fn a_group_of_one_pull_request_with_the_tested_tree_gets_a_machine_and_names_it() {
-        let mut app = queued_app("await test();");
-        assert!(app.machines_for_group_of(5).await > 0);
+        let (app, machines) = queued_app("await shellTest();").await;
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 1, "shellTest reads git: the commit isn't the pull request's");
         assert!(app.group_summary().starts_with("Pull requests in this group: #5."), "{}", app.group_summary());
-        assert!(app.summary("mek / test").contains("counted"), "it ran on a machine: {}", app.summary("mek / test"));
+        assert!(app.named().contains(&format!("mek success on {}", sha(0x30))), "{:?}", app.named());
+        assert!(app.group_jobs(Scope::Group(5)).await.is_some(), "its scope is its own");
+        assert!(app.group_jobs(Scope::Main).await.is_none(), "not main's");
+        assert!(app.group_jobs(Scope::Pull(5)).await.is_none(), "not the pull request's");
     }
 
     /// Each reason a member is not known leaves the group with no machine, and the check says so.
     #[tokio::test]
     async fn a_group_with_an_unknown_member_gets_no_machine() {
         type Change = fn(&App);
-        let cases: [(&str, u64, Change); 8] = [
+        let cases: [(&str, u64, Change); 11] = [
             ("a member closed meanwhile", 5, |a| a.github.close(5)),
-            ("a member pushed to meanwhile", 5, |a| a.github.merge(5, &sha(10))),
-            ("no tested merge yet", 5, |a| a.github.pull(5, &sha(2), &sha(3), &sha(1))),
+            ("a member pushed to meanwhile", 5, |a| a.github.pull(5, &sha(10), &sha(3), &sha(1))),
+            ("a member pushed to, and its old merge still shown", 5, |a| {
+                // GitHub shows the merge of the old head for a while: mek's run of that merge isn't of the new head.
+                a.github.pull(5, &sha(10), &sha(3), &sha(1));
+                a.github.merge(5, &sha(9));
+            }),
+            ("a merge that is not of the run's head", 5, |a| a.github.parents_of(&sha(9), &[sha(3), sha(10)])),
             ("the branch names a pull request GitHub doesn't have", 77, |_| {}),
             ("the branch names another pull request", 6, |a| a.github.pull(6, &sha(4), &sha(3), &sha(1))),
             ("several pull requests", 5, |a| a.github.main_line(&[sha(3), sha(0x20), sha(0x30)])),
-            ("the group's code isn't the tested code", 5, |a| a.github.same_tree(&sha(0x30), &sha(9))),
+            ("the group's code isn't the tested code", 5, |a| a.github.same_tree(&sha(0x31), &sha(0x30))),
             ("the pull request is for another branch", 5, |a| a.github.pull_into("other", 5, &sha(2), &sha(3), &sha(1))),
+            ("GitHub refuses to say", 5, |a| a.github.trouble(Trouble::Forbidden("/repos/octo/repo/pulls/"))),
+            ("the run was another pull request's", 6, |a| {
+                // Pull request 6 has the same head and merge as 5's run, which is of 5: its number is not on the run.
+                a.github.pull(6, &sha(2), &sha(3), &sha(1));
+            }),
         ];
         for (name, number, change) in cases {
-            let mut app = queued_app("await test();");
+            let (app, machines) = queued_app("await shellTest();").await;
             change(&app);
-            if name.contains("code isn't") {
-                // Another tree for the group, not the one it was tested with.
-                app.github.same_tree(&sha(0x31), &sha(0x30));
-            }
-            assert_eq!(app.machines_for_group_of(number).await, 0, "{name}");
+            assert_eq!(app.machines_for_group_of(&machines, number).await.len(), 0, "{name}");
             assert!(app.group_summary().contains("not known"), "{name}: {}", app.group_summary());
-            assert!(app.summary("mek / test").contains("a fork's code gets no machine"), "{name}");
+            assert!(app.summary("mek / shellTest").contains("a fork's code gets no machine"), "{name}");
+            assert!(app.group_jobs(Scope::Group(0)).await.is_some(), "{name}: a group of no known member has the scope of none");
         }
+    }
+
+    /// A pull request whose merge GitHub hasn't made again (`mergeable: null`) is still known: the proof is mek's run.
+    #[tokio::test]
+    async fn a_group_does_not_need_githubs_merge_of_its_pull_request() {
+        let (app, machines) = queued_app("await shellTest();").await;
+        app.github.pull(5, &sha(2), &sha(3), &sha(1));
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 1);
     }
 
     /// A fork's pull request in a group has no more rights than alone, and is named as a fork's.
     #[tokio::test]
     async fn a_group_with_a_forks_pull_request_gets_no_machine() {
-        let mut app = queued_app("await test();");
+        let (app, machines) = queued_app("await shellTest();").await;
         app.github.fork(5);
-        assert_eq!(app.machines_for_group_of(5).await, 0);
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 0);
         assert!(app.group_summary().contains("#5 (a fork's)"), "{}", app.group_summary());
+        assert!(app.summary("mek / shellTest").contains("a fork's code gets no machine"));
     }
 
-    /// A branch name is anyone's: one that names a fork's pull request with other code than the group's is no member,
-    /// and one that names a pull request of the repository's own that is not in the group gives it no rights either.
+    /// A branch name is anyone's: one that names another pull request, with other code than the group's, makes no member.
     #[tokio::test]
     async fn a_branch_name_alone_makes_no_member() {
-        let mut app = queued_app("await test();");
+        let (app, machines) = queued_app("await shellTest();").await;
         app.github.pull(6, &sha(4), &sha(3), &sha(1));
         app.github.merge(6, &sha(11));
-        assert_eq!(app.machines_for_group_of(6).await, 0, "pull request 6's tested tree isn't the group's");
+        assert_eq!(app.machines_for_group_of(&machines, 6).await.len(), 0, "pull request 6 has no run with the group's tree");
         assert!(app.group_summary().contains("not known"), "{}", app.group_summary());
     }
 
-    /// The delivery twice, or after the verdict is there, posts one verdict and starts no more machines.
+    /// GitHub refusing the question is said as that, not as a pull request that isn't there.
     #[tokio::test]
-    async fn a_group_delivered_twice_is_judged_once() {
-        let mut app = queued_app("await test();");
-        let first = app.machines_for_group_of(5).await;
-        assert!(first > 0);
-        let posted = app.github.checks().len();
-        assert_eq!(app.machines_for_group_of(5).await, 0, "the second delivery starts nothing");
-        assert_eq!(app.github.checks().len(), posted);
+    async fn a_refusal_by_github_is_not_a_missing_pull_request() {
+        for (what, change, said) in [
+            ("a refusal", (|a: &App| a.github.trouble(Trouble::Forbidden("/repos/octo/repo/pulls/"))) as fn(&App), "wouldn't answer"),
+            ("no such pull request", |_| {}, "no such pull request"),
+        ] {
+            let (app, machines) = queued_app("await shellTest();").await;
+            change(&app);
+            let number = if said == "no such pull request" { 77 } else { 5 };
+            assert_eq!(app.machines_for_group_of(&machines, number).await.len(), 0, "{what}");
+            assert!(app.group_summary().contains(said), "{what}: {}", app.group_summary());
+        }
     }
 
-    /// The group before the pull request has its merge: unknown, and nothing is lost by it.
+    /// The delivery twice, or after the verdict is there, posts one verdict and starts no more machines, and asks
+    /// GitHub nothing about the pull request: it is broken, and that changes nothing.
     #[tokio::test]
-    async fn a_group_before_its_pull_requests_merge_is_known_gets_no_machine() {
-        let mut app = queued_app("await test();");
-        app.github.pull(5, &sha(2), &sha(3), &sha(1));
-        assert_eq!(app.machines_for_group_of(5).await, 0);
+    async fn a_group_delivered_twice_is_judged_once() {
+        let (app, machines) = queued_app("await shellTest();").await;
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 1);
+        let posted = app.github.checks().len();
+        app.github.trouble(Trouble::Broken("/repos/octo/repo/pulls/"));
+        app.github.trouble(Trouble::Broken("/repos/octo/repo/git/commits/"));
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 0, "the second delivery starts nothing");
+        assert_eq!(app.github.checks().len(), posted);
+        assert!(!app.named().iter().any(|n| n.contains("failure")), "{:?}", app.named());
     }
 
     /// GitHub failing once is tried again; failing for good is not a verdict that gives rights.
     #[tokio::test]
     async fn a_github_error_while_naming_the_members_is_retried_and_never_gives_a_machine() {
-        let mut app = queued_app("await test();");
+        let (app, machines) = queued_app("await shellTest();").await;
         app.github.trouble(Trouble::Status(502));
-        assert!(app.machines_for_group_of(5).await > 0, "one 502 is retried");
-        let mut app = queued_app("await test();");
-        app.github.trouble(Trouble::Broken(Box::leak(format!("/repos/{}/git/commits/", crate::fake::REPOSITORY).into_boxed_str())));
-        assert_eq!(app.machines_for_group_of(5).await, 0);
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 1, "one 502 is retried");
+        let (app, machines) = queued_app("await shellTest();").await;
+        app.github.trouble(Trouble::Broken("/repos/octo/repo/git/commits/"));
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 0);
         assert!(app.named().iter().any(|n| n.contains("failure")), "{:?}", app.named());
     }
 
-    /// A group of one reuses every answer of its pull request's run, a machine's too, and runs nothing again.
+    /// The same code as the pull request passed with is instant: a group of one takes the passed machine answer of the
+    /// pull request's run for every function that needs a machine, those with no named inputs too, and for the ones
+    /// that can't, a machine starts. Each function is tried first by the pull request, then by the group.
     #[tokio::test]
-    async fn a_group_of_one_reuses_every_answer_of_its_pull_request() {
-        let (app, machines) = archiving_app("await format();", false, |_| Some(mek_machines::job::Ending::Passed));
-        app.github.file_at(&sha(3), crate::pipeline::FILE, "await format();");
-        app.github.main_line(&[sha(3), sha(0x30)]);
-        app.github.lock_at(&sha(0x30), &lockfile("three"));
-        app.github.file_at(&sha(0x30), crate::pipeline::FILE, "await format();");
-        app.github.same_tree(&sha(9), &sha(0x30));
-        app.deliver("opened");
-        app.work().await;
-        let ran = mek_core::clock::lock(&machines.specs).len();
-        assert!(ran > 0);
+    async fn a_group_of_one_takes_every_machine_answer_of_its_pull_requests_run() {
+        let (app, machines) = queued_app(ALL_MACHINES).await;
+        let by_the_pull_request = mek_core::clock::lock(&machines.specs).len();
+        let started: Vec<String> = mek_core::clock::lock(&machines.specs).iter().map(|s| s.argv.join(" ")).collect();
+        assert_eq!(by_the_pull_request, 11, "the pull request ran every function on a machine: {started:#?}");
+        let by_the_group = app.machines_for_group_of(&machines, 5).await;
+        assert_eq!(by_the_group.len(), 1, "only the one that reads git started: {by_the_group:?}");
+        assert!(app.named().contains(&format!("mek success on {}", sha(0x30))), "{:?}", app.named());
+        let jobs = app.group_jobs(Scope::Group(5)).await.expect("the group's run");
+        let first = jobs_of(&app, 5, &sha(9), &sha(2)).await;
+        for function in ["format", "shellLint", "textLint", "test", "lint", "check", "docs", "coverage", "pythonTest", "features"] {
+            let (group, pull) = (job_of(&jobs, function), job_of(&first, function));
+            assert_eq!(group.answer_from, Some(pull.id), "{function}: taken from the pull request's run, inputs or none");
+        }
+        assert_eq!(job_of(&jobs, "shellTest").answer_from, None, "it reads git: the commit id and its history differ");
+        // Without a member there is no proof: no machine, and none of the pull request's machine answers, the ones with
+        // inputs included, since they are the pull request's alone.
+        let (app, machines) = queued_app(ALL_MACHINES).await;
+        app.github.close(5);
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 0);
+        let jobs = app.group_jobs(Scope::Group(0)).await.expect("the group's run");
+        assert!(jobs.iter().all(|job| job.answer_from.is_none()), "{jobs:?}");
+        assert!(job_of(&jobs, "format").answer.as_ref().is_some_and(|a| a.outcome != mek_runs::Outcome::Passed));
+    }
+
+    /// What names the commit or the base is another job's, and the group runs it again: here a workflow's run.
+    #[tokio::test]
+    async fn a_group_runs_a_workflow_again_as_it_names_the_merge() {
+        let program = r#"await actions({ workflow: "ci-dispatch.yml", inputs: { workflow: "ci", jobs: "windows" } });"#;
+        let (app, _machines) = queued_app(program).await;
+        assert_eq!(app.github.dispatches().len(), 1);
         app.deliver_group_of(5);
         app.work().await;
-        assert_eq!(mek_core::clock::lock(&machines.specs).len(), ran, "the group started no machine");
-        assert!(app.named().contains(&format!("mek success on {}", sha(0x30))), "{:?}", app.named());
-        let first = jobs_of(&app, 5, &sha(9), &sha(2)).await;
-        let first = job_of(&first, "format").clone();
-        let store = &*app.worker.runs;
-        let boot = store.boot().await.expect("boot");
-        let about = NewRun {
-            repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
-            scope: Scope::Main,
-            files: commit(&sha(0x30)),
-            head: Some(commit(&sha(0x30))),
-            round: 1,
-        };
-        let Opened::Known(run) = store.open(boot, &about).await.expect("open") else { panic!("the group's run has ended") };
-        let jobs = store.look(run).await.expect("look").expect("the run").1;
-        assert_eq!(job_of(&jobs, "format").answer_from, Some(first.id));
+        let dispatched = app.github.dispatches();
+        assert_eq!(dispatched.len(), 2, "a run of the group's commit: {dispatched:?}");
+        assert_eq!(dispatched[1]["inputs"]["ref"], sha(0x30).as_str());
     }
 
     #[tokio::test]
@@ -4467,7 +4549,7 @@ mod tests {
         let boot = store.boot().await.expect("boot");
         let about = NewRun {
             repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
-            scope: Scope::Main,
+            scope: Scope::Group(0),
             files: commit(&sha(0x30)),
             head: Some(commit(&sha(0x30))),
             round: 1,

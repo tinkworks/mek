@@ -88,6 +88,21 @@ impl Inner {
         .max_by_key(|(id, _)| *id)
     }
 
+    /// The answer that the call's proof run has for it, for a group of that pull request ([`Call::proved_by`]).
+    fn proved(&self, call: &Call, repository: u64, scope: Scope) -> Option<(JobId, Answer)> {
+        let (Scope::Group(number), Some(proof)) = (scope, call.proof) else { return None };
+        let row = self.runs.get(&proof)?;
+        let about = &row.run.about;
+        if about.repository.id != repository || about.scope != Scope::Pull(number) || row.run.outcome != Some(Outcome::Passed) {
+            return None;
+        }
+        let entry = row.jobs.iter().find(|e| e.key == call.key)?;
+        let job = &entry.job;
+        let first = job.answer_from.is_none() && job.local_from.is_none() && !job.taken_back;
+        let answer = job.answer.clone().filter(|a| a.outcome == Outcome::Passed)?;
+        (first && job.machine && job.inputs == call.inputs).then_some((job.id, answer))
+    }
+
     /// The newest local answer that passed and that a job of `repository` and `scope` may use.
     fn local(&self, call: &Call, repository: u64, scope: Scope) -> Option<(LocalId, Answer)> {
         let inputs = call.inputs.filter(|_| call.local && scope != Scope::Main)?;
@@ -144,7 +159,7 @@ impl Inner {
                 return Ok(entry.job.clone());
             }
         }
-        let (answer_from, answer) = self.answer(call, repository, scope).unzip();
+        let (answer_from, answer) = self.answer(call, repository, scope).or_else(|| self.proved(call, repository, scope)).unzip();
         let (local_from, answer) = match answer {
             Some(answer) => (None, Some(answer)),
             None => self.local(call, repository, scope).unzip(),

@@ -104,7 +104,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   used and free), and a fetch phase that fails with either under 1 GiB free says the disk filled.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine: a machine function in its pull request has no answer, so `mek` is red. Nor
-  does a merge group, as it can hold a fork's pull request and mek doesn't ask whose commits it has.
+  does a merge group unless mek knows it is one of the repository's own pull requests alone, with the code that passed
+  (docs/design.md, "Who may write the cache"); a group of several is not named yet and gets none.
 - **Paid for:** each job its own run, from its `start` event to the `exit` after it. The volumes every month, run
   or not: Fly's $0.15 per GB, booked in the owner's budget when mek starts (`auto-mobile-oss/simee=2:100` is
   $30 of a month).
@@ -202,7 +203,7 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    report says "mek handoff failed" and the call runs as it would without `archive`: its own machine builds and runs (on a
    warm slot, as before). The build's cost is then spent for nothing, and it is on the first share's check.
 7. **A run that ends** (a newer push replaced it) while the build is on its machine starts no share. The build ends as it was.
-8. **A fork's change and a merge group get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("a fork's code gets no machine").
+8. **A fork's change and a merge group that isn't known to be one own pull request's get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("a fork's code gets no machine").
 9. **Without a store**, with `on: "mac"`, with no `partition`, or without `archive: true`: every machine builds and runs as before.
 10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line and cents are on its
    check ("built once for every share") and its cost is the sum of both. When that machine failed to start or the run ended
@@ -284,8 +285,8 @@ object and method (AWS Signature Version 4, `crates/mek-machines/src/store.rs`, 
 and never carries the bytes. Its variables, all needed, none with a default: `MEK_CACHE_ENDPOINT`
 (`https://<account>.r2.cloudflarestorage.com`), `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, and
 `MEK_CACHE_REGION` (default `auto`). Without them a job downloads everything every time. A pull request's
-level is `pr-<number>`. A merge group starts no machine today, so it reads
-nothing and writes nothing. When groups get machines, the code reads main's level for a group and writes nothing.
+level is `pr-<number>`. A merge group that has a machine reads
+main's level and writes nothing.
 Nothing writes main's level until mek runs pipelines on pushes to main. A pull request's level
 should go when it closes: a lifecycle rule on `fetch/*/*/pr-*` that expires objects after 14 days does that
 without mek asking the store anything.

@@ -263,16 +263,28 @@ or the check on `Cargo.lock` where the base has no pipeline. Its run is main's, 
 request's answers for the same inputs. For the queue to land on `mek`, the branch's ruleset requires `mek`
 and the merge queue is turned on.
 
-**A group gets a machine only when mek knows whose pull requests it holds.** mek asks GitHub, never the branch's
-name (which anyone with push access can give a branch; it is only the pull request to ask about). A group is
-one pull request's when its commit is the one commit after the queue's base, and that pull request is open, for
-the default branch, and its tested merge has the same tree as the group's commit: the group holds the code the
-pull request passed with. Then the group has the rights that pull request has alone: a fork's gets no machine,
-and the check's summary starts with "Pull requests in this group". The group takes every answer of that pull
-request's run, a machine's too, so a group of one that held the tested code runs nothing again. A group of
-several, a pull request pushed to or closed since, or one GitHub can't say anything of is not known: no machine,
-and each machine job in it has no answer, so `mek` is red and the group fails unless every answer is reused.
-Naming the members of a group of several is still to be built. Nothing of this runs while the merge queue is off.
+**A group gets a machine only when mek knows whose pull requests it holds.** mek asks GitHub and its own
+runs, never the branch's name (which anyone with push access can give a branch; it is only the pull request to ask
+about). A group is one pull request's when its commit is the one commit after the queue's base, GitHub says that
+pull request is open and for the default branch, and mek has a run of the pull request's newest commit that passed,
+on GitHub's merge of exactly that commit, with the tree of the group's commit: the group holds the code the pull
+request passed with. The proof is mek's record of the run, not the merge that GitHub shows now, so a pull request
+pushed to since is not known. Then the group has the rights that pull request has alone: a fork's gets no machine,
+and the check's summary starts with "Pull requests in this group".
+
+A group of one takes every passed answer of that run's machines, those with no named inputs too, so a group that
+held the tested code starts no machine for them. It starts one for what can't be taken: `shellTest` (it reads
+git, so the commit and its history), and `actions()` runs a workflow again (it names the merge commit). What
+needs no machine and names the commit or the base (`plan`, `repoRules`, `lockRules`) is computed again, as it
+costs nothing. The machine answers a group makes are its own (`group/<number>` in the database), and no other run
+reads them, main's included. A group of several, a pull request pushed to or closed since, one that mek or
+GitHub can't say anything of, or code other than the pull request passed with (main moved on since its last run)
+is not known: no machine, and each machine job in it has no answer, so `mek` is red and the group fails unless every
+answer is reused. Naming the members of a group of several is still to be built. Nothing of this runs while the
+merge queue is off. A deploy that rolls back leaves `group/<number>` runs in the database, as the migrations' rule
+allows for a scope the mek before doesn't know: it reports such a run when it takes runs over and leaves it, and
+never writes to it. But its runs page and `Store::recent` fail while one is among the newest runs, until newer runs
+push it out (measured by no test: the mek before isn't in this repository).
 
 "Re-run" on one of mek's checks needs no permission and no event of its own: GitHub sends `check_run` and
 `check_suite` to every App that may write to Checks ([design.md](design.md#when-someone-presses-re-run)).

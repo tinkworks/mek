@@ -677,6 +677,15 @@ A machine runs dependencies that nobody here wrote, and they could leave a bad f
   request only, whether the job has ended or another run waits for it, and for the layer above it in a stack
   whose files have its newest commit in them, from runs of that commit (owner, 2026-12-19; [stacks.md](stacks.md)):
   that layer runs all of its code anyway.
+- **Answers from a merge group's machine:** the group's own, in a scope that no run of another scope reads, main's
+  included: the group may never land, and a fork's pull request with the same files must not take what it made.
+  A machine starts for a group only when it is one of the repository's own pull requests alone, as GitHub says, and
+  mek has a passed run of that pull request's newest commit whose files are GitHub's merge of it and have the group's
+  tree (owner, 2026-12-20). The same code as the pull request passed with is instant: the group takes each passed
+  answer that run's machine made, for the same call and the same inputs, and for a call with no named inputs. Not
+  `actions()` (it names the merge commit), a job that reads git, nor what names the commit or the base (`plan`,
+  `repoRules`, `lockRules`: they need no machine). The proof is mek's record of the run, not what GitHub shows now.
+  Rules, and each case of them: `crates/mek-github/src/group.rs`.
 
 That is because a job's inputs don't tell everything that its answer came from. All jobs of a run use one
 machine, so a bad dependency of one can leave a file that the next one uses, and that one's inputs don't name
