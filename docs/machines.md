@@ -276,8 +276,10 @@ object and method (AWS Signature Version 4, `crates/mek-machines/src/store.rs`, 
 and never carries the bytes. Its variables, all needed, none with a default: `MEK_CACHE_ENDPOINT`
 (`https://<account>.r2.cloudflarestorage.com`), `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, and
 `MEK_CACHE_REGION` (default `auto`). Without them a job downloads everything every time. A pull request's
-level is `pr-<number>`; a merge group reads main's and writes nothing. Main's level is written by the run that a push to the
-default branch starts, and only by it ([Main's own run](design.md#mains-own-run)). A pull request's level
+level is `pr-<number>`. A merge group starts no machine today, so it reads
+nothing and writes nothing. When groups get machines, the code reads main's level for a group and writes nothing.
+Main's level is written by the run that a push to the default branch starts, and only by it
+([Main's own run](design.md#mains-own-run)). A pull request's level
 should go when it closes: a lifecycle rule on `fetch/*/*/pr-*` that expires objects after 14 days does that
 without mek asking the store anything.
 

@@ -106,7 +106,7 @@ through the daemon's blob routes, scanned with erk as the daemon's are; a box to
 ## Setting up
 
 `MEK_BOXES=owner/name=gb` names the repositories with a box and the size of each volume;
-`MEK_BOX_BUDGETS=owner=cents` is each tenant's monthly box limit ([hosting.md](hosting.md)). A
+`MEK_BOX_BUDGETS=owner=cents` is each tenant's monthly box limit, a cap unless the entry ends in `:warn` ([hosting.md](hosting.md)). A
 volume is booked every month whether or not it is used: 100 GB is $15.
 
 Not yet: a box per developer (today a repository's developers share its box, one run at a time), a tenant setting its
