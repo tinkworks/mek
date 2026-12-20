@@ -2657,7 +2657,7 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
     let tokens = Arc::new(
         mek_server::settings::ApiTokens::parse(&format!(
             "user:maya acme maintain {MAINTAINER}\nuser:wes acme write {WRITER}\nagent:fixer@maya acme settings:write {BOT}\n\
-             agent:scout@maya acme settings:read {CHECKS_AGENT}"
+             agent:scout@maya acme settings:read {CHECKS_AGENT}\nagent:reader@maya acme checks:read {CHECKS_READER}"
         ))
         .expect("tokens"),
     );
@@ -2687,7 +2687,7 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
     let (code, read) = send("GET", "/api/repos/acme/widgets/requests", Some(format!("Bearer {MAINTAINER}")), "").await;
     assert_eq!(code, 200, "{read}");
     assert!(read.contains(STRANGER_MARK), "the maintainer reads it: {read}");
-    for token in [WRITER, BOT, CHECKS_AGENT] {
+    for token in [WRITER, BOT, CHECKS_AGENT, CHECKS_READER] {
         let (code, body) = send("GET", "/api/repos/acme/widgets/requests", Some(format!("Bearer {token}")), "").await;
         assert_eq!(code, 403, "{body}");
     }
@@ -2707,7 +2707,7 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
             .replace("{index}", "0")
             .replace("{*path}", "index.html");
         for method in methods.split(", ") {
-            for token in [BOT, CHECKS_AGENT] {
+            for token in [BOT, CHECKS_AGENT, CHECKS_READER] {
                 for form in ["Bearer", "token"] {
                     let body = r#"{"value":"local","title":"x"}"#;
                     let (code, answer) = send(method, &path, Some(format!("{form} {token}")), body).await;
@@ -2717,7 +2717,7 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
             }
         }
     }
-    assert!(asked >= 4 * 15, "the walk asked every route: {asked}");
+    assert!(asked >= 6 * 15, "the walk asked every route: {asked}");
     srv.shutdown().await;
 }
 
@@ -2747,6 +2747,8 @@ fn no_operation_or_tool_names_strangers_requests() {
 
 const CHECKS_AGENT: &str = "e2e-agent-token-cccccccccccccccccccccccccccc";
 const CHECKS_STRANGER: &str = "e2e-other-tenant-token-dddddddddddddddddddddd";
+const CHECKS_READER: &str = "e2e-checks-reader-token-eeeeeeeeeeeeeeeeeeeeeeee";
+const CHECKS_BOTH: &str = "e2e-checks-and-settings-token-ffffffffffffffff";
 
 /// The run store on the test database, or in memory on `clock`.
 #[cfg_attr(not(feature = "postgres"), expect(clippy::unused_async, reason = "the `postgres` build's migrates"))]
@@ -2804,6 +2806,107 @@ async fn checks_runs(runs: &dyn mek_runs::Store, clock: &mek_core::clock::Fake) 
     let build = runs.call(run, &call("build", false)).await.expect("call");
     runs.finish(run, build.id, 1, &answer(Outcome::Passed, "Built", "")).await.expect("finish");
     runs.end(run, Ending::Done, "A job failed.").await.expect("end");
+}
+
+/// `checks:read` is its own, read-only grant: a token with only it reads no settings and changes none, one
+/// with `settings:read` beside it still changes none, and what mek doesn't serve under `/repos/` answers
+/// 501 for it as for anyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checks_read_reads_checks_and_nothing_else_on_test_backend() {
+    checks_read(None).await;
+    if let Some(db) = test_database().await {
+        checks_read(Some(&db)).await;
+    }
+}
+
+async fn checks_read(db: Option<&TestDb>) {
+    let clock = Arc::new(mek_core::clock::Fake::at_unix(1_700_000_000));
+    let runs = checks_store(db, &clock).await;
+    checks_runs(&*runs, &clock).await;
+    let tokens = Arc::new(
+        mek_server::settings::ApiTokens::parse(&format!(
+            "agent:scout@bob acme checks:read {CHECKS_READER}\nagent:both@bob acme settings:read+checks:read {CHECKS_BOTH}\n\
+             agent:waaagh@bob acme settings:write {CHECKS_AGENT}\nuser:bob acme read {SETTINGS_READER}\nuser:eve other admin {CHECKS_STRANGER}"
+        ))
+        .expect("tokens"),
+    );
+    assert_eq!(tokens.checks_readers(), 2, "only the entries that name it");
+    let state = AppState::new(Config {
+        settings: Some(mek_server::settings::SettingsApi::new(tokens.clone(), Arc::new(mek_settings::store::MemStore::new()))),
+        checks: Some(mek_server::checks::ChecksApi::new(tokens, runs)),
+        ..Config::default()
+    });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let http = client(ClientOptions::default());
+    let send = async |method: &str, path: &str, token: Option<&str>, body: &str| {
+        let headers: Vec<_> = token
+            .map(|t| (http::header::AUTHORIZATION, http::HeaderValue::from_str(&format!("Bearer {t}")).expect("a header")))
+            .into_iter()
+            .collect();
+        let method = http::Method::from_bytes(method.as_bytes()).expect("a method");
+        let r = http.send(method, &srv.url("http", path), &headers, Some(body.as_bytes().to_vec().into())).await.expect("an answer");
+        (r.status.as_u16(), String::from_utf8_lossy(&r.body).into_owned())
+    };
+    let head = checks_commit(0xa2);
+    let checks = format!("/repos/acme/widgets/commits/{}/check-runs", head.as_str());
+    let settings = "/api/repos/acme/widgets/settings/trust";
+    let put = r#"{"value":"local"}"#;
+
+    // A token with `checks:read`, alone or beside a settings grant, reads what a person does.
+    let (code, person) = send("GET", &checks, Some(SETTINGS_READER), "").await;
+    assert_eq!(code, 200, "{person}");
+    for token in [CHECKS_READER, CHECKS_BOTH] {
+        assert_eq!(send("GET", &checks, Some(token), "").await, (200, person.clone()), "{token}");
+        let status = format!("/repos/acme/widgets/commits/{}/status", head.as_str());
+        assert_eq!(send("GET", &status, Some(token), "").await.0, 200);
+        assert_eq!(send("GET", &format!("{checks}?filter=newest"), Some(token), "").await.0, 422);
+        // A parameter mek doesn't serve is refused, not ignored; after the token is.
+        let (code, body) = send("GET", &format!("{checks}?per_page=1&app_id=15368"), Some(token), "").await;
+        assert!(code == 501 && body.contains("app_id") && !body.contains("check_runs"), "{code} {body}");
+    }
+    assert_eq!(send("GET", &format!("{checks}?app_id=15368"), None, "").await.0, 401);
+    assert_eq!(send("GET", &format!("{checks}?app_id=15368"), Some(CHECKS_AGENT), "").await.0, 403);
+
+    // A token without the grant is told the same of a commit that has checks, one that has none, a
+    // branch and a repository that isn't there; a token of another tenant the same of all of them.
+    let path = |owner: &str, repo: &str, sha: &str| format!("/repos/{owner}/{repo}/commits/{sha}/check-runs");
+    let a3 = checks_commit(0xa3);
+    let mut told = Vec::new();
+    for (owner, repo, sha, token) in [
+        ("acme", "widgets", head.as_str(), CHECKS_AGENT),
+        ("acme", "widgets", a3.as_str(), CHECKS_AGENT),
+        ("acme", "widgets", "main", CHECKS_AGENT),
+        ("acme", "gadgets", head.as_str(), CHECKS_AGENT),
+        ("acme", "widgets", head.as_str(), CHECKS_STRANGER),
+        ("acme", "gadgets", a3.as_str(), CHECKS_STRANGER),
+        ("other", "widgets", head.as_str(), CHECKS_READER),
+        ("other", "gadgets", head.as_str(), CHECKS_READER),
+    ] {
+        told.push(send("GET", &path(owner, repo, sha), Some(token), "").await);
+    }
+    assert!(told[..4].iter().all(|a| a.0 == 403 && *a == told[0]), "{told:?}");
+    assert!(told[4..].iter().all(|a| a.0 == 404 && *a == told[4]), "{told:?}");
+    assert_eq!(send("GET", &checks, Some(CHECKS_AGENT), "").await.0, 403, "settings:write doesn't read checks");
+    for (token, reads, writes) in [(CHECKS_READER, 403, 403), (CHECKS_BOTH, 200, 403), (CHECKS_AGENT, 200, 200)] {
+        assert_eq!(send("GET", settings, Some(token), "").await.0, reads, "{token}");
+        assert_eq!(send("PUT", settings, Some(token), put).await.0, writes, "{token}");
+    }
+    assert_eq!(send("GET", "/api/owners/acme/settings", Some(CHECKS_READER), "").await.0, 403);
+    // Not served, as for anyone: a 501 and not a wrong shape; and a read-only grant writes nothing.
+    for (method, path) in [
+        ("GET", format!("/repos/acme/widgets/commits/{}/statuses", head.as_str())),
+        ("GET", "/repos/acme/widgets/pulls".to_owned()),
+        ("GET", "/repos/acme/widgets/branches/main".to_owned()),
+        ("POST", "/repos/acme/widgets/check-runs".to_owned()),
+        ("PUT", "/repos/acme/widgets/pulls/1/merge".to_owned()),
+    ] {
+        for token in [Some(CHECKS_READER), None] {
+            let (code, body) = send(method, &path, token, "{}").await;
+            assert!(code == 501 || code == 405, "{method} {path}: {code} {body}");
+            assert!(!body.contains("check_runs") && !body.contains("total_count"), "{body}");
+        }
+    }
+    srv.shutdown().await;
 }
 
 /// `gh api repos/{owner}/{repo}/commits/{sha}/check-runs` and `.../status` against mek: a run with a
