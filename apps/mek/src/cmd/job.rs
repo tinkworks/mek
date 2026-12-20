@@ -35,6 +35,7 @@ mod fetching;
 mod handoff;
 mod incremental;
 mod overlay;
+mod packages;
 mod proxy;
 mod room;
 
@@ -110,7 +111,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let fetched = match sourced {
         Ok(src) => {
             let readying = Instant::now();
-            let ready = host.hand_over(&a.dir, &home).and_then(|()| match job_cache() {
+            let ready = packages::here(&spec, &mek).and_then(|()| host.hand_over(&a.dir, &home)).and_then(|()| match job_cache() {
                 Some(c) => host.ready_cache(&c, &spec).and_then(|note| host.keep_home_cache(&c, &home).map(|()| note)),
                 None => Ok(String::new()),
             });

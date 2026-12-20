@@ -10,10 +10,12 @@
 //! - **Both lint sets.** Once as cargo asked, once more with `--document-private-items`, the two at the same time:
 //!   private items' docs are linted only by the second, and the first words some lints differently (the
 //!   `private_intra_doc_links` note). A diagnostic both report is printed once.
-//! - **Reuse.** A crate that passed is recorded under a key of the toolchain, rustdoc's arguments (the target,
-//!   the features, the `--cfg`s) and the contents of the crates it was given, with every file and environment
-//!   variable it read (rustdoc's dep-info), and answers at once while all of them are as they were, even when a
-//!   checkout has made every mtime new, which is all cargo looks at.
+//! - **Reuse.** A crate that passed is recorded, one record for each set of rustdoc's arguments (the target, the
+//!   features, the `--cfg`s), under a state of the toolchain, those arguments, the contents of the crates it was given
+//!   and of every file of its package ([`package_files`]), with every file and environment variable it read (rustdoc's
+//!   dep-info). It answers at once while all of them are as they were, even when a checkout has made every mtime
+//!   new, which is all cargo looks at. The package's files are in the state because a proc macro can read a file
+//!   without telling rustdoc, and then dep-info doesn't name it.
 //! - **Only the record answers for a crate.** cargo calls a crate fresh when its sources' mtimes and
 //!   `RUSTDOCFLAGS` are those of the last `cargo doc` there, whichever program that ran: after `docs()` it would
 //!   start no rustdoc here, and nobody would have read the private items. So each run's flags hold an id of its own
@@ -21,7 +23,7 @@
 //!
 //! cargo runs the crates in parallel, as its jobs allow, and runs only the crates `-p` names.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -41,9 +43,10 @@ pub(crate) const WRAP_ENV: &str = "MEK_RUSTDOC_WRAPPER";
 const RUN_FLAG: &str = "--cfg=mek_rustdoc_run=";
 
 /// Bumped when what a record means changes, so older ones are never read.
-const RECORD_VERSION: &str = "2";
+const RECORD_VERSION: &str = "3";
 
-/// `mek tool rustdoc --run`: for each, `{"label": "...", "argv": ["cargo", "doc", ...], "env": {"NAME": "value"}}`.
+/// `mek tool rustdoc --run`: for each, `{"label": "...", "argv": ["cargo", "doc", ...], "env": {"NAME": "value"},
+/// "cfg": ["name"]}`, the last the `--cfg`s that rustdoc gets (cargo gives them to the compiler and not to rustdoc).
 /// All run, one after another, and any that fails fails the command.
 pub(super) fn lint(runs: &[String]) -> anyhow::Result<i32> {
     let exe = std::env::current_exe().context("finding mek's own path")?;
@@ -64,7 +67,12 @@ pub(super) fn lint(runs: &[String]) -> anyhow::Result<i32> {
         }
         // Last, so nothing in `env` replaces them.
         // cargo reads the encoded form before any other, and it can't be split on a space.
-        let flags = ["-D", "warnings", &format!("{RUN_FLAG}\"{}\"", ids.next_id())].join("\u{1f}");
+        let cfg = run.get("cfg").map_or_else(|| Some(Vec::new()), |cfg| strings(Some(cfg)));
+        let cfg = cfg.context("a run's `cfg` is a list of strings")?;
+        let mut flags = vec!["-D".to_owned(), "warnings".to_owned()];
+        flags.extend(cfg.into_iter().flat_map(|c| ["--cfg".to_owned(), c]));
+        flags.push(format!("{RUN_FLAG}\"{}\"", ids.next_id()));
+        let flags = flags.join("\u{1f}");
         cargo.env("RUSTDOC", &exe).env(WRAP_ENV, "1").env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
         let status = cargo.stdin(Stdio::null()).status().with_context(|| format!("running {program}"))?;
         if exit_of(status) != 0 {
@@ -141,18 +149,22 @@ struct Pass {
 
 /// One crate: its lints in both sets, or the record that it passed.
 fn wrap(args: &[String]) -> anyhow::Result<i32> {
-    let cache = out_dir(args).and_then(|out| out.parent().map(|dir| dir.join("mek-rustdoc")));
+    let out = out_dir(args);
     let version = {
         let out = real(&[OsString::from("-vV")]).output().context("running rustdoc")?;
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let key = key(args, &version);
-    if let Some(cache) = &cache
-        && fresh(&cache.join(&key))
+    // Without the package's files there is no telling what a file changed, so nothing is reused or recorded.
+    let package = std::env::var_os("CARGO_MANIFEST_DIR").and_then(|dir| package_files(Path::new(&dir), out.as_deref()));
+    let cache = out.as_deref().and_then(Path::parent).map(|dir| dir.join("mek-rustdoc")).filter(|_| package.is_some());
+    let slot = fingerprint(args, &version, false);
+    let state = package.as_ref().map(|package| state(&fingerprint(args, &version, true), package));
+    if let (Some(cache), Some(state)) = (&cache, &state)
+        && fresh(&cache.join(&slot), state)
     {
         return Ok(0);
     }
-    let scratch = |name: &str| cache.as_ref().map(|dir| dir.join(format!("scratch-{key}-{name}")));
+    let scratch = |name: &str| cache.as_ref().map(|dir| dir.join(format!("scratch-{slot}-{name}")));
     let depfile = scratch("plain.d");
     if let Some(dir) = &cache {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -171,26 +183,30 @@ fn wrap(args: &[String]) -> anyhow::Result<i32> {
         let two = two.map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a rustdoc thread panicked"))));
         (one, two)
     });
-    let plain = plain?;
-    let with_private = with_private.transpose()?;
     for dir in ["plain", "private"] {
         if let Some(dir) = scratch(dir) {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
-    let passes: Vec<&Pass> = std::iter::once(&plain).chain(with_private.as_ref()).collect();
-    let (stdout, stderr) = merge(&passes);
-    print!("{stdout}");
-    eprint!("{stderr}");
-    let code = passes.iter().map(|p| p.code).find(|c| *c != 0).unwrap_or(0);
-    if code == 0
-        && let (Some(cache), Some(depfile), Some(started)) = (&cache, &depfile, started)
-    {
-        // A record that can't be written only means the next run lints this crate again.
-        let _ = record(&cache.join(&key), depfile, started);
+    let done = plain.and_then(|plain| Ok((plain, with_private.transpose()?))).map(|(plain, with_private)| {
+        let passes: Vec<&Pass> = std::iter::once(&plain).chain(with_private.as_ref()).collect();
+        let (stdout, stderr) = merge(&passes);
+        print!("{stdout}");
+        eprint!("{stderr}");
+        let code = passes.iter().map(|p| p.code).find(|c| *c != 0).unwrap_or(0);
+        if code == 0
+            && let (Some(cache), Some(depfile), Some(started), Some(state), Some(package)) = (&cache, &depfile, started, &state, &package)
+        {
+            // A record that can't be written only means the next run lints this crate again.
+            let _ = record(&cache.join(&slot), depfile, started, state, &package.files);
+        }
+        code
+    });
+    if let Some(depfile) = &depfile {
+        // Whatever happened: a crate that failed would leave it until its slot is used again.
         let _ = std::fs::remove_file(depfile);
     }
-    Ok(code)
+    done
 }
 
 /// The directory cargo gave rustdoc for its HTML.
@@ -315,16 +331,20 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The SHA-256 of a file's bytes, or `None` when it can't be read.
+/// The SHA-256 of a regular file's bytes, or `None` when it isn't one or can't be read.
 fn hash_file(path: &Path) -> Option<String> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     Some(hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()))
 }
 
-/// The key of a crate's passing record: the toolchain and mek's own version, rustdoc's arguments but where it
-/// writes and where it looks (`-o`, `-L`), and for each `--extern` the crate's name and the bytes of the file it
-/// names, since cargo's file names say which build it is, not what it holds.
-fn key(args: &[String], toolchain: &str) -> String {
+/// What names a crate's record: the toolchain and mek's own version, and rustdoc's arguments but where it writes and
+/// where it looks (`-o`, `-L`), with the name of each `--extern` and, when `contents`, the bytes of the file it names,
+/// since cargo's file names say which build it is, not what it holds. A crate has one record for each set of
+/// arguments, so the host's and a target's are both kept, and a new state replaces the old one.
+fn fingerprint(args: &[String], toolchain: &str, contents: bool) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut part = |text: &str| {
         ctx.update(text.as_bytes());
@@ -344,7 +364,9 @@ fn key(args: &[String], toolchain: &str) -> String {
                 match given.split_once('=') {
                     Some((name, path)) => {
                         part(name);
-                        part(&hash_file(Path::new(path)).unwrap_or_else(|| "missing".to_owned()));
+                        if contents {
+                            part(&hash_file(Path::new(path)).unwrap_or_else(|| "missing".to_owned()));
+                        }
                     }
                     None => part(given),
                 }
@@ -356,32 +378,220 @@ fn key(args: &[String], toolchain: &str) -> String {
     hex(ctx.finish().as_ref())
 }
 
+/// What a record answers for: the arguments with what the dependencies hold, and the package's files.
+fn state(fingerprint: &str, package: &Package) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(fingerprint.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(package.digest.as_bytes());
+    hex(ctx.finish().as_ref())
+}
+
+/// The files of a package, and what they hold.
+struct Package {
+    /// Each entry that is there, as a path (a link too).
+    files: Vec<PathBuf>,
+    /// The SHA-256 over every file's path and bytes.
+    digest: String,
+}
+
+/// The files of the package in `dir`, the ones cargo and git say it has: those git tracks and those it doesn't but
+/// would not ignore (`git ls-files --cached --others --exclude-standard`), or, with no repository to ask, every file but
+/// `.git` and the package's own `target/`. Never the cargo target directory (`target`'s root: where `CACHEDIR.TAG` is,
+/// above `out`, unless it holds the package) nor a nested package's, as cargo says: a directory below `dir` with a
+/// `Cargo.toml` of its own. `None`, so no record and a run again, when anything can't be listed and hashed file by file
+/// (see `digest_entry`), or the list lacks the package's `Cargo.toml`.
+fn package_files(dir: &Path, out: Option<&Path>) -> Option<Package> {
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let target = out.and_then(|out| out.ancestors().find(|a| a.join("CACHEDIR.TAG").is_file())).and_then(|t| std::fs::canonicalize(t).ok());
+    // A tag above the package is not the target directory's: cargo adds none to a directory that existed.
+    let target = target.filter(|t| !dir.starts_with(t));
+    let walked = || {
+        let mut found = Vec::new();
+        walk(&dir, Path::new(""), &mut found).ok()?;
+        Some(found)
+    };
+    // git's list is trusted when it names the package's own `Cargo.toml`: an empty one is a directory an outer
+    // repository ignores. A submodule is a directory in it, and its files are walked.
+    let listed = match git_files(&dir) {
+        Some(listed) if listed.iter().any(|f| f == Path::new("Cargo.toml")) => {
+            let mut all = Vec::new();
+            for relative in listed {
+                if std::fs::symlink_metadata(dir.join(&relative)).is_ok_and(|m| m.is_dir()) {
+                    walk(&dir, &relative, &mut all).ok()?;
+                } else {
+                    all.push(relative);
+                }
+            }
+            all
+        }
+        _ => walked()?,
+    };
+    let mut nested: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    let mut files = BTreeSet::new();
+    for relative in listed {
+        let owned = relative.parent().is_some_and(|parent| {
+            parent
+                .ancestors()
+                .filter(|a| !a.as_os_str().is_empty())
+                .any(|a| *nested.entry(a.to_owned()).or_insert_with(|| dir.join(a).join("Cargo.toml").exists()))
+        });
+        let path = dir.join(&relative);
+        if !owned && !target.as_ref().is_some_and(|t| path.starts_with(t)) && std::fs::symlink_metadata(&path).is_ok() {
+            files.insert(relative);
+        }
+    }
+    // Whatever can't be listed and hashed file by file, here and in `digest_entry`, is `None`: no record, run again.
+    if !files.contains(Path::new("Cargo.toml")) {
+        return None;
+    }
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    for relative in &files {
+        ctx.update(relative.to_string_lossy().as_bytes());
+        ctx.update(b"\0");
+        digest_entry(&mut ctx, &dir, &files, &dir.join(relative))?;
+        ctx.update(b"\0");
+    }
+    let files = files.into_iter().map(|f| dir.join(f)).collect();
+    Some(Package { files, digest: hex(ctx.finish().as_ref()) })
+}
+
+/// Adds what an entry of the package holds to `ctx`: a regular file's bytes. A symlink is its own text, where it leads
+/// to (inside the package, as a path) and what it leads to: a file's bytes, or a directory's files, every one of them
+/// in `files`, so that a directory with a nested package's, an ignored or a target's files is `None`, as is one outside
+/// the package. A link that is dangling or loops is its text alone. A pipe, a device or a socket, a read that fails:
+/// `None`, since they can't be hashed (and reading some would never end).
+fn digest_entry(ctx: &mut ring::digest::Context, dir: &Path, files: &BTreeSet<PathBuf>, path: &Path) -> Option<()> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.is_file() {
+        return digest_bytes(ctx, path);
+    }
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    ctx.update(b"link:");
+    ctx.update(std::fs::read_link(path).ok()?.to_string_lossy().as_bytes());
+    ctx.update(b"\0");
+    let Ok(real) = std::fs::canonicalize(path) else {
+        ctx.update(b"unresolved");
+        return Some(());
+    };
+    let metadata = std::fs::metadata(&real).ok()?;
+    if metadata.is_dir() {
+        let inside = real.strip_prefix(dir).ok()?;
+        ctx.update(inside.to_string_lossy().as_bytes());
+        ctx.update(b"\0");
+        return listed(dir, files, &real).then_some(());
+    }
+    if let Ok(inside) = real.strip_prefix(dir) {
+        ctx.update(inside.to_string_lossy().as_bytes());
+        ctx.update(b"\0");
+    }
+    digest_bytes(ctx, &real)
+}
+
+/// Whether every entry below `directory` (links are entries, not followed) is one of the package's `files`.
+fn listed(dir: &Path, files: &BTreeSet<PathBuf>, directory: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else { return false };
+    entries.into_iter().all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => listed(dir, files, &path),
+            Ok(_) => path.strip_prefix(dir).is_ok_and(|relative| files.contains(relative)),
+            Err(_) => false,
+        }
+    })
+}
+
+/// A regular file's bytes into `ctx`; `None` for anything else, which `open` could wait on for ever.
+fn digest_bytes(ctx: &mut ring::digest::Context, path: &Path) -> Option<()> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buffer = vec![0u8; 64 << 10];
+    loop {
+        match std::io::Read::read(&mut file, &mut buffer).ok()? {
+            0 => return Some(()),
+            n => ctx.update(buffer.get(..n)?),
+        }
+    }
+}
+
+/// Paths below `dir`, relative to it, that git tracks or would not ignore; `None` outside a repository or without git.
+fn git_files(dir: &Path) -> Option<Vec<PathBuf>> {
+    let out = process("git")
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(text.split('\0').filter(|p| !p.is_empty()).map(PathBuf::from).collect())
+}
+
+/// Every file below `dir/relative` but `.git` and a top-level `target`, with no repository to ask what is ignored.
+fn walk(dir: &Path, relative: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir.join(relative))? {
+        let entry = entry?;
+        let path = relative.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if entry.file_name() == ".git" || (relative.as_os_str().is_empty() && entry.file_name() == "target") {
+                continue;
+            }
+            walk(dir, &path, found)?;
+        } else {
+            found.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// The files and environment variables a record says the crate read, with what they held. None is kept when that isn't
 /// known: rustdoc named no file, or one was written since `started`, perhaps after rustdoc read it.
-fn record(path: &Path, depfile: &Path, started: SystemTime) -> anyhow::Result<()> {
+/// Nor is one kept when a file of the package was written then, as `state` was made before.
+fn record(path: &Path, depfile: &Path, started: SystemTime, state: &str, package: &[PathBuf]) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(depfile).context("reading rustdoc's dep-info")?;
     let (files, env) = parse_depfile(&text);
     ensure!(!files.is_empty(), "rustdoc's dep-info names no file");
     let mut hashes = BTreeMap::new();
     for file in files {
+        // The bytes first, then the mtime: a write between the two is seen, and a write after the bytes were read
+        // can't be taken for the ones rustdoc read.
+        let Some(hash) = hash_file(Path::new(&file)) else { bail!("{file} was read and can't be hashed") };
         let written = std::fs::metadata(&file).and_then(|m| m.modified()).with_context(|| format!("reading {file}"))?;
         ensure!(written < started, "{file} was written while rustdoc ran");
-        match hash_file(Path::new(&file)) {
-            Some(hash) => hashes.insert(file, Value::from(hash)),
-            None => bail!("{file} was read and can't be hashed"),
-        };
+        hashes.insert(file, Value::from(hash));
     }
-    let record = serde_json::json!({ "files": hashes, "env": env });
+    for file in package {
+        // A link's own time, and its target's when that is a file: both are read.
+        let own = std::fs::symlink_metadata(file).with_context(|| format!("reading {}", file.display()))?;
+        let mut times = vec![own.modified().with_context(|| format!("reading {}", file.display()))?];
+        if own.file_type().is_symlink() {
+            times.extend(std::fs::metadata(file).ok().filter(std::fs::Metadata::is_file).and_then(|m| m.modified().ok()));
+        }
+        ensure!(times.iter().all(|t| *t < started), "{} was written while rustdoc ran", file.display());
+    }
+    let record = serde_json::json!({ "state": state, "files": hashes, "env": env });
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temp, record.to_string()).context("writing the record")?;
-    std::fs::rename(&temp, path).context("keeping the record")?;
+    std::fs::rename(&temp, path).inspect_err(|_| drop(std::fs::remove_file(&temp))).context("keeping the record")?;
     Ok(())
 }
 
-/// Whether a record exists and everything it names is as it was.
-fn fresh(path: &Path) -> bool {
+/// Whether a record exists for `state` and everything it names is as it was.
+fn fresh(path: &Path, state: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else { return false };
     let Ok(record) = serde_json::from_str::<Value>(&text) else { return false };
+    if record.get("state").and_then(Value::as_str) != Some(state) {
+        return false;
+    }
     let files = record.get("files").and_then(Value::as_object);
     let env = record.get("env").and_then(Value::as_object);
     let (Some(files), Some(env)) = (files, env) else { return false };
@@ -497,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn the_key_follows_what_rustdoc_reads_not_where_it_writes_or_looks() {
+    fn the_fingerprint_follows_what_rustdoc_reads_not_where_it_writes_or_looks() {
         let scratch = mek_testkit::Scratch::new("rustdoc-key");
         let lib = scratch.join("libb.rmeta");
         std::fs::write(&lib, b"one").expect("write");
@@ -505,15 +715,23 @@ mod tests {
         let args = |out: &str, deps: &str, extern_arg: &str| -> Vec<String> {
             ["--crate-name", "a", "-o", out, "-L", deps, "--extern", extern_arg, "--cfg", "x"].map(str::to_owned).to_vec()
         };
+        let key = |args: &[String], toolchain: &str| fingerprint(args, toolchain, true);
         let base = key(&args("/t/doc", "dependency=/t/deps", &extern_arg), "rustdoc 1");
         assert_eq!(base, key(&args("/u/doc", "dependency=/u/deps", &extern_arg), "rustdoc 1"));
         assert_ne!(base, key(&args("/t/doc", "dependency=/t/deps", &extern_arg), "rustdoc 2"), "the toolchain");
         let mut cfg = args("/t/doc", "dependency=/t/deps", &extern_arg);
         cfg.pop();
         cfg.push("y".to_owned());
-        assert_ne!(base, key(&cfg, "rustdoc 1"), "a flag");
+        assert_ne!(base, key(&cfg, "rustdoc 1"), "a flag, such as a --cfg");
+        assert_ne!(
+            fingerprint(&cfg, "rustdoc 1", false),
+            fingerprint(&args("/t/doc", "x", &extern_arg), "rustdoc 1", false),
+            "a record of its own"
+        );
         std::fs::write(&lib, b"two").expect("write");
         assert_ne!(base, key(&args("/t/doc", "dependency=/t/deps", &extern_arg), "rustdoc 1"), "what a dependency holds");
+        let (one, two) = (args("/t/doc", "dependency=/t/deps", &extern_arg), args("/t/doc", "dependency=/t/deps", "b=/elsewhere"));
+        assert_eq!(fingerprint(&one, "rustdoc 1", false), fingerprint(&two, "rustdoc 1", false), "the slot holds no bytes");
     }
 
     #[test]
@@ -536,21 +754,82 @@ mod tests {
         let written = std::fs::metadata(&source).and_then(|m| m.modified()).expect("mtime");
         let after = written + std::time::Duration::from_secs(1);
         let at = scratch.join("record");
-        assert!(!fresh(&at), "no record");
-        assert!(record(&at, &depfile, written).is_err() && !fresh(&at), "written as rustdoc ran: what it read isn't known");
-        record(&at, &depfile, after).expect("record");
-        assert!(fresh(&at));
+        assert!(!fresh(&at, "s"), "no record");
+        assert!(record(&at, &depfile, written, "s", &[]).is_err() && !fresh(&at, "s"), "written as rustdoc ran: what it read isn't known");
+        let other = scratch.join("other.rs");
+        std::fs::write(&other, "x").expect("write");
+        let other_written = std::fs::metadata(&other).and_then(|m| m.modified()).expect("mtime");
+        assert!(
+            record(&at, &depfile, other_written, "s", std::slice::from_ref(&other)).is_err(),
+            "a file of the package written as it ran"
+        );
+        // A link's own time counts, not only its target's.
+        let old = scratch.join("old");
+        std::fs::write(&old, "x").expect("write");
+        let long_ago = written - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&old).and_then(|f| f.set_modified(long_ago)).expect("set mtime");
+        let link = scratch.join("link");
+        std::os::unix::fs::symlink(&old, &link).expect("symlink");
+        let link_written = std::fs::symlink_metadata(&link).and_then(|m| m.modified()).expect("mtime");
+        assert!(
+            record(&at, &depfile, link_written, "s", std::slice::from_ref(&link)).is_err(),
+            "a link written as it ran, its target long before"
+        );
+        record(&at, &depfile, after, "s", &[other]).expect("record");
+        assert!(fresh(&at, "s"));
+        assert!(!fresh(&at, "t"), "another state");
         std::fs::write(&source, "//! two").expect("write");
-        assert!(!fresh(&at), "a file changed");
+        assert!(!fresh(&at, "s"), "a file changed");
         std::fs::write(&source, "//! one").expect("write");
-        assert!(fresh(&at), "and changed back");
+        assert!(fresh(&at, "s"), "and changed back");
         std::fs::remove_file(&source).expect("remove");
-        assert!(!fresh(&at), "a file is gone");
+        assert!(!fresh(&at, "s"), "a file is gone");
 
         // Dep-info that names nothing would hold for ever.
         std::fs::write(&depfile, "").expect("write");
         let empty = scratch.join("empty");
-        assert!(record(&empty, &depfile, after).is_err() && !fresh(&empty));
+        assert!(record(&empty, &depfile, after, "s", &[]).is_err() && !fresh(&empty, "s"));
+    }
+
+    #[test]
+    fn a_package_is_every_file_below_its_manifest_but_a_nested_package_and_the_target() {
+        let scratch = mek_testkit::Scratch::new("rustdoc-package");
+        let dir = scratch.join("a");
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+            std::fs::write(path, text).expect("write");
+        };
+        for file in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "data/words.txt",
+            "inner/Cargo.toml",
+            "inner/src/lib.rs",
+            "target/doc/x",
+            "target/CACHEDIR.TAG",
+            ".git/HEAD",
+        ] {
+            write(file, "one");
+        }
+        let out = dir.join("target/doc");
+        let of = |package: &Package| -> Vec<String> {
+            let root = std::fs::canonicalize(&dir).expect("root");
+            package.files.iter().map(|f| f.strip_prefix(&root).expect("inside").display().to_string()).collect()
+        };
+        let before = package_files(&dir, Some(&out)).expect("package");
+        assert_eq!(of(&before), ["Cargo.toml", "data/words.txt", "src/lib.rs"]);
+        write("data/words.txt", "two");
+        assert_ne!(before.digest, package_files(&dir, Some(&out)).expect("package").digest, "a file nothing declared");
+        let changed = package_files(&dir, Some(&out)).expect("package").digest;
+        write("inner/src/lib.rs", "two");
+        write("target/doc/y", "two");
+        assert_eq!(changed, package_files(&dir, Some(&out)).expect("package").digest, "a nested package's file, and the target's");
+        write("data/new.txt", "x");
+        assert_ne!(changed, package_files(&dir, Some(&out)).expect("package").digest, "a new file");
+        std::fs::remove_file(dir.join("data/new.txt")).expect("remove");
+        assert_eq!(changed, package_files(&dir, Some(&out)).expect("package").digest, "and a file that is gone again");
+        assert!(package_files(&scratch.join("none"), None).is_none(), "no directory, nothing is known");
     }
 
     #[test]

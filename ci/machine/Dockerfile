@@ -10,8 +10,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --locked --profile release -p mek && cp target/release/mek /mek
 
-# Ubuntu, as GitHub's runners and simee's: tenants' C dependencies build here as there. Pinned by digest,
-# which pins packages.txt's versions too. Newer glibc than bookworm's, so /mek runs here.
+# Ubuntu, as GitHub's runners and simee's: tenants' C dependencies build here as there. Pinned by digest; what apt
+# installs from packages.txt is Ubuntu 24.04's newest at the build. Newer glibc than bookworm's, so /mek runs here.
 FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 ENV DEBIAN_FRONTEND=noninteractive
 COPY ci/machine/packages.txt /tmp/packages.txt
@@ -109,6 +109,23 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && curl -fsSL -o "$f" "https://github.com/tinkworks/repo-rules/releases/download/v${REPO_RULES}/$f" \
     && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
     && tar xzf "$f" -C /usr/local/bin repo-rules && rm "$f"
+
+# mek's list: the packages a repository names in its `packages` setting (docs/settings.md), at the versions the list
+# pins; a version apt doesn't have fails the build. Each one's programs move to /opt/mek/packages/<name>, and /usr/bin
+# has a link in their place: to the script that says which setting names the package, until `mek job` points the links
+# of a job's named packages at the programs (apps/mek/src/cmd/job/packages.rs). Near the end, so a machine that has
+# the image before pulls only this layer when the list grows.
+COPY ci/machine/listed-packages.txt ci/machine/unnamed-package.sh /opt/mek/
+RUN cd /opt/mek && apt-get update \
+    && grep -v '^#' listed-packages.txt | xargs apt-get install -y --no-install-recommends \
+    && mkdir -p packages unnamed \
+    && for name in $(grep -v '^#' listed-packages.txt | cut -d= -f1); do \
+        sed "s/PACKAGE/$name/" unnamed-package.sh > "unnamed/$name" && chmod 0755 "unnamed/$name" && mkdir "packages/$name" \
+        && for program in $(dpkg -L "$name" | grep '^/usr/bin/'); do \
+            mv "$program" "packages/$name/" && ln -s "/opt/mek/unnamed/$name" "$program" || exit 1; \
+        done || exit 1; \
+    done \
+    && rm -rf /var/lib/apt/lists/* listed-packages.txt unnamed-package.sh
 
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work

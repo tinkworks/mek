@@ -449,6 +449,8 @@ next merge to main deploys forward. Migrations are not rolled back, so a migrati
 previous version working. One effect a migration can't hide: the version before the tenants' grotz (#268) doesn't
 know the `grotz` setting, so after a rollback to it a tenant with a grotz builds against the shared one
 (`GROTZ_APP`, `GROTZ_KEY`), or with no remote cache where those aren't set. Deploying forward again restores its own.
+The same for `packages`: a version that doesn't know the setting, or a package it names, lets that repository's jobs see
+every package its image has.
 
 ## Push to verdict, in parts
 

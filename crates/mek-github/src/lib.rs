@@ -31,6 +31,7 @@ mod machines;
 mod mirrored;
 mod missed;
 mod nagz;
+pub mod packages;
 mod pipeline;
 mod provenance;
 mod queue;

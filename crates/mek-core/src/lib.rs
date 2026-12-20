@@ -10,6 +10,7 @@ pub mod eventbus;
 pub mod grotz;
 pub mod idgen;
 pub mod kv;
+pub mod packages;
 pub mod paginator;
 pub mod quota;
 pub mod random;
