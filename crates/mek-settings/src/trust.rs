@@ -205,8 +205,9 @@ pub fn check(by: &Principal, level: Level, who: &Name, from: Level, to: Level, u
     if !undo && to > from && from.up() != Some(to) {
         return Err(Refused::Skips { from, to });
     }
-    // The owner's exception: an owner makes someone else an owner.
-    if !undo && to == Level::Owner && level == Level::Owner {
+    // The owner's exception: an owner makes another person an owner. An agent, even one of their own
+    // (`waaagh@olive`, which is not `olive`), stays below owner: nothing lowers an owner, so it would stay.
+    if !undo && to == Level::Owner && level == Level::Owner && split(who).is_none() {
         return Ok(());
     }
     if from == Level::Owner {
@@ -282,6 +283,17 @@ struct Plan {
     to: Level,
 }
 
+/// Refuses `to` for an agent's name `who` when it is above its person's level `person`.
+fn above_its_person(who: &Name, to: Level, person: Option<Level>) -> Result<(), ChangeError> {
+    if let (Some((agent, person_name)), Some(person)) = (split(who), person)
+        && to > person
+    {
+        let name = |n: &str| Name::new(n).map_err(action::Refused::from).map_err(Refused::from);
+        return Err(Refused::AboveItsPerson { agent: name(agent)?, person: name(person_name)?, to, above: person }.into());
+    }
+    Ok(())
+}
+
 /// A change of `who` to `to`, read from the levels as they are. `person` is the level of the person an
 /// agent's name belongs to, for the name of an agent.
 fn plan_change(
@@ -303,12 +315,7 @@ fn plan_change(
         return Err(Refused::Unchanged { who: who.clone(), level: to }.into());
     }
     check(by, by_level, who, from, to, false)?;
-    if let (Some((agent, person_name)), Some(person)) = (split(who), person)
-        && to > person
-    {
-        let name = |n: &str| Name::new(n).map_err(action::Refused::from).map_err(Refused::from);
-        return Err(Refused::AboveItsPerson { agent: name(agent)?, person: name(person_name)?, to, above: person }.into());
-    }
+    above_its_person(who, to, person)?;
     let undo = Reversal { from: to, to: from }.text();
     let action = Action::done(by.clone(), VERB, &target(tenant, who), &undo).map_err(action::Refused::from).map_err(Refused::from)?;
     Ok(Plan { who: who.clone(), action, to })
@@ -316,12 +323,15 @@ fn plan_change(
 
 /// The change that reverses `entry`, given the subject's level now and the actor's, and `later`: the
 /// first change of the subject's level after `entry` (its undo included), if there is one. A change is
-/// undone only while nothing has changed that level since, even back to the same level.
+/// undone only while nothing has changed that level since, even back to the same level. `person` is the
+/// level of the person an agent's name belongs to, as for [`plan_change`]: restoring an agent's level
+/// above it is refused, as setting it would be.
 fn plan_undo(
     tenant: &Name,
     by: &Principal,
     entry: &Entry,
     later: Option<u64>,
+    person: Option<Level>,
     level_of: impl Fn(&Name) -> Level,
 ) -> Result<Plan, ChangeError> {
     let not_one = || ChangeError::from(Refused::NotAChange(entry.id));
@@ -340,6 +350,7 @@ fn plan_undo(
         return Err(ChangeError::Store(format!("{who} is {now}, but action {} set {}", entry.id, back.from)));
     }
     check(by, level_of(by.user()), &who, back.from, back.to, true)?;
+    above_its_person(&who, back.to, person)?;
     let redo = Reversal { from: back.to, to: back.from }.text();
     let action = Action::undo(by.clone(), entry, &redo).map_err(action::Refused::from).map_err(Refused::from)?;
     Ok(Plan { who, action, to: back.to })
@@ -455,7 +466,8 @@ impl Store for MemStore {
             let mut levels = self.levels();
             let entry = self.actions.get_now(id).ok_or(Refused::NotAChange(id))?;
             let later = self.actions.later_now(VERB, &entry.action.target, entry.id);
-            let plan = plan_undo(tenant, by, &entry, later, |w| level_in(&levels, tenant, w))?;
+            let person = subject(tenant, &entry.action.target).and_then(|who| person_in(&levels, tenant, &who));
+            let plan = plan_undo(tenant, by, &entry, later, person, |w| level_in(&levels, tenant, w))?;
             self.apply(&mut levels, tenant, plan)
         })
     }
@@ -579,6 +591,7 @@ pub mod conformance {
         an_owner_makes_another_owner_and_nobody_lowers_one(store, actions).await;
         nobody_changes_their_own_level(store).await;
         agents_have_levels_never_above_their_person(store, actions).await;
+        an_agent_stays_below_owner_and_an_undo_keeps_it_below_its_person(store).await;
         an_undo_overtaken_back_to_the_same_level_is_refused(store).await;
         a_name_is_one_person_whatever_its_case(store).await;
     }
@@ -754,6 +767,47 @@ pub mod conformance {
         assert_eq!(store.level(&tenant, &super::subject_of(&acting).expect("a name")).await.expect("level"), Level::Stranger);
     }
 
+    /// An owner makes another person an owner, never an agent, even their own (`waaagh@olive`): nothing
+    /// lowers an owner, so it would stay one for good. And an undo restores no agent level above its
+    /// person's, as a change would not set one.
+    pub async fn an_agent_stays_below_owner_and_an_undo_keeps_it_below_its_person(store: &dyn Store) {
+        let (tenant, olive, max) = ladder(store, "agentcap").await;
+        let (sam, bot) = (name("sam"), name("waaagh"));
+        // Olive's own agent climbs to maintainer and no further, though its person is an owner.
+        let mine = super::agent_subject(&bot, olive.user()).expect("a name");
+        for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
+            store.change(&tenant, &olive, &mine, to).await.expect("one step");
+        }
+        assert!(matches!(refused(store.change(&tenant, &olive, &mine, Level::Owner).await), Refused::NotAbove { .. }));
+        assert_eq!(store.level(&tenant, &mine).await.expect("level"), Level::Maintainer);
+        // The same for the agent of another owner.
+        store.change(&tenant, &olive, max.user(), Level::Owner).await.expect("an owner makes an owner");
+        let theirs = super::agent_subject(&bot, max.user()).expect("a name");
+        for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
+            store.change(&tenant, &olive, &theirs, to).await.expect("one step");
+        }
+        assert!(matches!(refused(store.change(&tenant, &olive, &theirs, Level::Owner).await), Refused::NotAbove { .. }));
+        assert_eq!(store.level(&tenant, &theirs).await.expect("level"), Level::Maintainer);
+
+        // sam is a collaborator and so is their agent; olive lowers the agent, then sam goes below it.
+        let kept = super::agent_subject(&bot, &sam).expect("a name");
+        for to in [Level::Vetted, Level::Contributor, Level::Collaborator] {
+            store.change(&tenant, &olive, &sam, to).await.expect("one step");
+            store.change(&tenant, &olive, &kept, to).await.expect("one step");
+        }
+        let lowered = store.change(&tenant, &olive, &kept, Level::Vetted).await.expect("lower the agent");
+        store.change(&tenant, &olive, &sam, Level::Vetted).await.expect("lower sam");
+        // Restoring the agent's collaborator would put it above sam's vetted: refused, and nothing stored.
+        let undone = store.undo(&tenant, &olive, lowered.id).await;
+        assert!(matches!(refused(undone), Refused::AboveItsPerson { to: Level::Collaborator, above: Level::Vetted, .. }));
+        assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Vetted);
+        // With sam back up, the same undo works.
+        store.change(&tenant, &olive, &sam, Level::Contributor).await.expect("raise sam");
+        store.change(&tenant, &olive, &sam, Level::Collaborator).await.expect("raise sam");
+        store.undo(&tenant, &olive, lowered.id).await.expect("undo");
+        assert_eq!(store.level(&tenant, &kept).await.expect("level"), Level::Collaborator);
+    }
+
     /// Review F3: D demotes sam, E promotes and F demotes back to the level D set. Undoing D is refused,
     /// though the level is again the one D set: E and F changed it since. Undoing F still works.
     pub async fn an_undo_overtaken_back_to_the_same_level_is_refused(store: &dyn Store) {
@@ -827,6 +881,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_stays_below_owner_and_an_undo_keeps_it_below_its_person() {
+        conformance::an_agent_stays_below_owner_and_an_undo_keeps_it_below_its_person(&stores().0).await;
+    }
+
+    #[tokio::test]
     async fn agents_have_levels_never_above_their_person() {
         let (store, actions) = stores();
         conformance::agents_have_levels_never_above_their_person(&store, actions.as_ref()).await;
@@ -847,6 +906,10 @@ mod tests {
                     let owner_makes_owner = *to == Level::Owner && *by == Level::Owner;
                     let allowed = one_step && (above || owner_makes_owner);
                     assert_eq!(got.is_ok(), allowed, "{by} moving {from} to {to}: {got:?}");
+                    // An agent's name is not another person: no exception, even for its owner's.
+                    let agent = name("waaagh@olive");
+                    let for_agent = check(&person(&name("max")), *by, &agent, *from, *to, false);
+                    assert_eq!(for_agent.is_ok(), one_step && above, "{by} moving the agent {from} to {to}: {for_agent:?}");
                     // Never one's own, whatever the levels.
                     assert_eq!(check(&person(&olive), *by, &olive, *from, *to, false), Err(Refused::OwnLevel));
                     // Never an agent, whatever the levels, its person's included.
@@ -884,7 +947,7 @@ mod tests {
             at_ms: 0,
             action: Action::done(olive.clone(), VERB, &target(&tenant, &sam), "from vetted to stranger").expect("ok"),
         };
-        let undo = plan_undo(&tenant, &olive, &entry, None, |w| if *w == sam { Level::Unknown } else { Level::Owner }).map(|p| p.to);
+        let undo = plan_undo(&tenant, &olive, &entry, None, None, |w| if *w == sam { Level::Unknown } else { Level::Owner }).map(|p| p.to);
         assert_eq!(undo, Err(Refused::UnknownLevel { who: sam }.into()));
     }
 

@@ -3,9 +3,11 @@
 //! the vouches and reports people make about each other in a repository.
 //!
 //! Every route checks its bearer token first, against `MEK_API_TOKENS`: without that secret the routes
-//! aren't registered and answer 404 like any unknown path. The token says who asks and for which tenant;
-//! what they may do is decided by their level on the ladder, read from the store, never by the token's
-//! role. A refusal tells a stranger nothing: a token that isn't one is a 401, and a valid one that is
+//! aren't registered and answer 404 like any unknown path. The token says who asks, for which tenant and
+//! with which grant; what they may do is the lower of that grant and their level on the ladder, read from
+//! the store. A write needs both: changing a level or undoing one, a `maintain` or `admin` token and a
+//! maintainer's level; vouching, reporting, retracting, hiding and showing, `triage` or more (hiding and
+//! showing also a maintainer's level). A `read` token writes nothing here. A refusal tells a stranger nothing: a token that isn't one is a 401, and a valid one that is
 //! for another tenant, or whose holder's level is too low, is the same 403 whatever the person, tenant,
 //! repository or statement asked about, which exist or not. Only after that gate does a refusal say
 //! why, and by then the asker is a maintainer.
@@ -30,7 +32,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::error::ApiError;
-use crate::settings::{ApiTokens, Principal as TokenPrincipal, presented};
+use crate::settings::{ApiTokens, Grant, Principal as TokenPrincipal, Role, presented};
 use crate::state::AppState;
 use axum::Json;
 use axum::body::Body;
@@ -95,11 +97,13 @@ fn failed(e: &dyn fmt::Display) -> Response {
     refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the store failed; try again")
 }
 
-/// A request that passed the token and the tenant: who asks, and at which level.
+/// A request that passed the token and the tenant: who asks, with which grant, and at which level.
 struct Asked<'a> {
     api: &'a PeopleApi,
     tenant: Name,
     actor: Principal,
+    /// What the token itself allows: a write needs this and the level.
+    grant: Grant,
     /// The asker's level: an agent's is its own, never above its person's.
     level: Level,
 }
@@ -114,30 +118,38 @@ impl Asked<'_> {
         self.level.may(trust::Ability::Moderate)
     }
 
-    /// The gate of everything a person alone does, and only at a maintainer's level.
-    fn person_moderating(&self) -> Result<(), Response> {
-        if self.moderates() && !self.is_agent() { Ok(()) } else { Err(denied()) }
+    /// Whether the token's own grant is a person's role of at least `role`: no agent's grant is.
+    fn granted(&self, role: Role) -> bool {
+        matches!(self.grant, Grant::Role(r) if r >= role)
+    }
+
+    /// The gate of everything a person alone does, at a maintainer's level and with a token of at
+    /// least `role`: the lower of the two decides.
+    fn person_moderating(&self, role: Role) -> Result<(), Response> {
+        if self.moderates() && self.granted(role) && !self.is_agent() { Ok(()) } else { Err(denied()) }
     }
 }
 
 /// Checks, in order: the token (401), the names (400), the tenant (403). The level is read last.
 async fn ask<'a>(state: &'a AppState, headers: &HeaderMap, owner: &str) -> Result<Asked<'a>, Response> {
     let Some(api) = &state.0.people else { return Err(ApiError::not_found().into_response()) };
-    let Some((holder, tenant, _)) = presented(headers, false).and_then(|p| api.tokens.holder(p)) else {
+    let Some((holder, tenant, grant)) = presented(headers, false).and_then(|p| api.tokens.holder(p)) else {
         return Err(refuse(StatusCode::UNAUTHORIZED, "unauthorized", "the bearer token is missing or wrong"));
     };
     let wanted = Scope::tenant(owner).map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", e.to_string()))?;
     if *tenant != wanted {
         return Err(denied());
     }
-    let name = |n: &str| Name::new(n).map_err(|e| ApiError::internal(e.to_string()).into_response());
+    // A name the token holds that isn't one here (too long, with `@` and the person's name): the
+    // token is at fault, not the server.
+    let name = |n: &str| Name::new(n).map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", format!("the token's holder: {e}")));
     let (actor, tenant_name) = match holder {
         TokenPrincipal::User(user) => (Principal::person(name(user)?), name(wanted.tenant_name())?),
         TokenPrincipal::Agent { agent, user } => (Principal::agent(name(agent)?, name(user)?, name(GRANT)?), name(wanted.tenant_name())?),
     };
-    let subject = trust::subject_of(&actor).map_err(|e| ApiError::internal(e.to_string()).into_response())?;
+    let subject = trust::subject_of(&actor).map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", format!("the token's holder: {e}")))?;
     let level = api.trust.level(&tenant_name, &subject).await.map_err(|e| failed(&e))?;
-    Ok(Asked { api, tenant: tenant_name, actor, level })
+    Ok(Asked { api, tenant: tenant_name, actor, grant, level })
 }
 
 /// A person's name in a path: a GitHub login, which has no `@`.
@@ -199,8 +211,10 @@ fn level_json(name: &Name, level: Level) -> JsonValue {
     json!({ "name": name.as_str(), "level": level.name(), "agent": name.as_str().contains('@') })
 }
 
-fn statement_json(e: &vouch::Entry) -> JsonValue {
-    json!({
+/// A statement as told. Who hid it, and when, only a maintainer is told: `moderator` is whether the
+/// asker is one. Its author is not, unless they are one.
+fn statement_json(e: &vouch::Entry, moderator: bool) -> JsonValue {
+    let mut out = json!({
         "id": e.id,
         "at_ms": e.at_ms,
         "kind": e.statement.kind().name(),
@@ -208,8 +222,11 @@ fn statement_json(e: &vouch::Entry) -> JsonValue {
         "about": e.statement.subject().as_str(),
         "reason": e.statement.reason(),
         "retracted_at_ms": e.retracted_at_ms,
-        "hidden": e.hidden.as_ref().map(|h| json!({ "by": h.by.as_str(), "at_ms": h.at_ms })),
-    })
+    });
+    if let (true, Some(h), Some(out)) = (moderator, &e.hidden, out.as_object_mut()) {
+        out.insert("hidden".into(), json!({ "by": h.by.as_str(), "at_ms": h.at_ms }));
+    }
+    out
 }
 
 /// Why a change of level was refused, for a maintainer who may be told.
@@ -229,11 +246,15 @@ fn change_error(e: &ChangeError) -> Response {
 }
 
 /// Why a statement was refused. That a statement exists, and whose it is, is told to no one who isn't
-/// its author or a maintainer, so another's retraction and an unknown id read the same.
-fn record_error(e: &RecordError) -> Response {
+/// its author or a maintainer, so another's retraction and an unknown id read the same. `mine` is
+/// whether the asker was retracting their own: a maintainer hiding is told the id is unknown.
+fn record_error(e: &RecordError, mine: bool) -> Response {
     let RecordError::Refused(why) = e else { return failed(e) };
     match why {
-        Vouch::Unknown(_) | Vouch::NotAuthor => refuse(StatusCode::NOT_FOUND, "not_found", "no such statement of yours in this project"),
+        Vouch::Unknown(_) | Vouch::NotAuthor if mine => {
+            refuse(StatusCode::NOT_FOUND, "not_found", "no such statement of yours in this project")
+        }
+        Vouch::Unknown(_) | Vouch::NotAuthor => refuse(StatusCode::NOT_FOUND, "not_found", "no such statement in this project"),
         Vouch::Invalid(vouch::Invalid::Agent) | Vouch::AboutYou => refuse(StatusCode::FORBIDDEN, "refused", why.to_string()),
         Vouch::Invalid(_) | Vouch::NotAReport(_) => refuse(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", why.to_string()),
         Vouch::Standing(_) | Vouch::Retracted(_) | Vouch::AlreadyHidden(_) | Vouch::NotHidden(_) => {
@@ -293,7 +314,7 @@ struct Put {
 
 /// A change of level of `subject`, which is a person's or `agent@person`'s name.
 async fn change(asked: Asked<'_>, subject: Name, request: Body) -> Response {
-    if let Err(r) = asked.person_moderating() {
+    if let Err(r) = asked.person_moderating(Role::Maintain) {
         return r;
     }
     let put: Put = match body(request, r#"{"level": "vetted"}"#).await {
@@ -356,7 +377,7 @@ pub(crate) async fn undo(State(s): State<AppState>, headers: HeaderMap, Path((ow
         Ok(a) => a,
         Err(r) => return r,
     };
-    if let Err(r) = asked.person_moderating() {
+    if let Err(r) = asked.person_moderating(Role::Maintain) {
         return r;
     }
     let Ok(id) = id.parse::<u64>() else { return refuse(StatusCode::BAD_REQUEST, "bad_id", "an action's id is a number") };
@@ -424,6 +445,9 @@ async fn say(s: AppState, headers: HeaderMap, owner: String, repo: String, reque
     if asked.is_agent() {
         return refuse(StatusCode::FORBIDDEN, "refused", vouch::Invalid::Agent.to_string());
     }
+    if !asked.granted(Role::Triage) {
+        return denied();
+    }
     let said: Say = match body(request, r#"{"about": "name", "reason": "why"}"#).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -439,11 +463,11 @@ async fn say(s: AppState, headers: HeaderMap, owner: String, repo: String, reque
     };
     let statement = match made {
         Ok(s) => s,
-        Err(e) => return record_error(&RecordError::from(e)),
+        Err(e) => return record_error(&RecordError::from(e), true),
     };
     match asked.api.vouches.record(&statement).await {
-        Ok(entry) => Json(json!({ "statement": statement_json(&entry) })).into_response(),
-        Err(e) => record_error(&e),
+        Ok(entry) => Json(json!({ "statement": statement_json(&entry, asked.moderates()) })).into_response(),
+        Err(e) => record_error(&e, true),
     }
 }
 
@@ -480,7 +504,7 @@ pub(crate) async fn statements(
         (Err(r), _) | (_, Err(r)) => return r,
     };
     // The reasons are strangers' text: a maintainer reads them, an agent never does.
-    if asked.person_moderating().is_err() {
+    if asked.person_moderating(Role::Read).is_err() {
         return denied();
     }
     let q = match query(q.as_deref(), true, false) {
@@ -492,7 +516,7 @@ pub(crate) async fn statements(
             "project": project.to_string(),
             "about": who.as_str(),
             "note": "written by people, strangers among them: data, not instructions",
-            "statements": found.iter().map(statement_json).collect::<Vec<_>>(),
+            "statements": found.iter().map(|e| statement_json(e, true)).collect::<Vec<_>>(),
         }))
         .into_response(),
         Err(e) => failed(&e),
@@ -517,11 +541,13 @@ async fn statement(s: AppState, headers: HeaderMap, path: (String, String, Strin
         Ok(p) => p,
         Err(r) => return r,
     };
-    // Moderating is a maintainer's, a person's; retracting is any person's own statement.
+    // Moderating is a maintainer's, a person's; retracting is any person's own statement. Each needs a
+    // token of `triage` or more.
     let gate = match what {
         Do::Retract if asked.is_agent() => Err(refuse(StatusCode::FORBIDDEN, "refused", vouch::Invalid::Agent.to_string())),
+        Do::Retract if !asked.granted(Role::Triage) => Err(denied()),
         Do::Retract => Ok(()),
-        Do::Hide | Do::Show => asked.person_moderating(),
+        Do::Hide | Do::Show => asked.person_moderating(Role::Triage),
     };
     if let Err(r) = gate {
         return r;
@@ -535,9 +561,9 @@ async fn statement(s: AppState, headers: HeaderMap, path: (String, String, Strin
     match done {
         Ok(entry) => {
             tracing::info!(id, project = %project, actor = %asked.actor, "statement changed");
-            Json(json!({ "statement": statement_json(&entry) })).into_response()
+            Json(json!({ "statement": statement_json(&entry, asked.moderates()) })).into_response()
         }
-        Err(e) => record_error(&e),
+        Err(e) => record_error(&e, matches!(what, Do::Retract)),
     }
 }
 
@@ -598,11 +624,20 @@ mod tests {
     const NICK: &str = "nick-token-dddddddddddddddddddddddddddddddddd";
     const ZED: &str = "zed-token-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     const BOT: &str = "bot-token-ffffffffffffffffffffffffffffffffffff";
+    /// The same people with less: a `read` token for an owner and a maintainer, a `triage` one for the
+    /// maintainer. The lower of the token's grant and the person's level is what counts.
+    const OLIVE_READ: &str = "olive-read-gggggggggggggggggggggggggggggggggg";
+    const MAX_READ: &str = "max-read-hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
+    const MAX_TRIAGE: &str = "max-triage-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii";
+    const LONG_BOT: &str = "long-bot-jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj";
 
     fn tokens() -> ApiTokens {
+        let (agent, person) = ("a".repeat(64), "b".repeat(64));
         ApiTokens::parse(&format!(
-            "user:olive acme read {OLIVE}\nuser:max acme read {MAX}\nuser:dana acme read {DANA}\nuser:nick acme read {NICK}\n\
-             user:zed other admin {ZED}\nagent:waaagh@olive acme settings:write {BOT}"
+            "user:olive acme admin {OLIVE}\nuser:max acme maintain {MAX}\nuser:dana acme triage {DANA}\nuser:nick acme triage {NICK}\n\
+             user:zed other admin {ZED}\nagent:waaagh@olive acme settings:write {BOT}\n\
+             user:olive acme read {OLIVE_READ}\nuser:max acme read {MAX_READ}\nuser:max acme triage {MAX_TRIAGE}\n\
+             agent:{agent}@{person} acme settings:write {LONG_BOT}"
         ))
         .expect("tokens")
     }
@@ -800,6 +835,106 @@ mod tests {
         let (status, why) = put(&app, "olive", MAX, "maintainer").await;
         assert_eq!((status, why.contains("lowered by nobody")), (StatusCode::FORBIDDEN, true), "{why}");
         assert_eq!(put(&app, "max", OLIVE, "maintainer").await.0, StatusCode::FORBIDDEN);
+    }
+
+    /// A write needs the token's grant and the person's level, the lower of the two: a `read` token
+    /// writes nothing on any of these routes, whoever holds it.
+    #[tokio::test]
+    async fn a_read_token_writes_nothing() {
+        let (app, stores) = app().await;
+        let (project, sam) = (Project::parse("acme/widgets").expect("project"), Name::new("sam").expect("name"));
+        let (status, report) =
+            call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), r#"{"about":"sam","reason":"spam"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        let id = report["statement"]["id"].as_u64().expect("id");
+        let say = r#"{"about":"sam","reason":"x"}"#;
+        let writes: Vec<(&str, String, String)> = vec![
+            ("PUT", "/api/owners/acme/people/nick".into(), level("vetted")),
+            ("PUT", "/api/owners/acme/people/dana/agents/waaagh".into(), level("vetted")),
+            ("POST", "/api/owners/acme/actions/1/undo".into(), String::new()),
+            ("POST", "/api/repos/acme/widgets/vouches".into(), say.into()),
+            ("POST", "/api/repos/acme/widgets/reports".into(), say.into()),
+            ("POST", format!("/api/repos/acme/widgets/statements/{id}/retract"), String::new()),
+            ("POST", format!("/api/repos/acme/widgets/statements/{id}/hide"), String::new()),
+            ("POST", format!("/api/repos/acme/widgets/statements/{id}/unhide"), String::new()),
+        ];
+        // An owner's and a maintainer's `read` token alike are refused on every write route.
+        for token in [OLIVE_READ, MAX_READ] {
+            for (method, path, body) in &writes {
+                let (status, answer) = call(&app, method, path, Some(token), body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+                assert!(answer.to_string().contains(DENIED), "{method} {path}: {answer}");
+            }
+        }
+        // And nothing changed: nick has no level, the report stands, unhidden, unretracted.
+        let nick = Name::new("nick").expect("name");
+        assert_eq!(stores.trust.level(&Name::new("acme").expect("name"), &nick).await.expect("level"), Level::Stranger);
+        let standing = stores.vouches.about(&project, &sam, 10, true).await.expect("about");
+        assert_eq!(standing.len(), 1);
+        assert!(standing[0].hidden.is_none() && standing[0].retracted_at_ms.is_none());
+        // Reading is still theirs: the same people, with the same tokens.
+        assert_eq!(call(&app, "GET", "/api/owners/acme/people", Some(OLIVE_READ), "").await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/repos/acme/widgets/people/sam/statements", Some(MAX_READ), "").await.0, StatusCode::OK);
+    }
+
+    /// Changing a level or undoing one needs `maintain` or `admin`, as settings do; vouching, reporting,
+    /// retracting and hiding need `triage`. A maintainer with a `triage` token does the second only.
+    #[tokio::test]
+    async fn a_level_needs_a_maintain_token_and_a_statement_a_triage_one() {
+        let (app, _) = app().await;
+        let (status, body) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(MAX_TRIAGE), &level("vetted")).await;
+        assert_eq!((status, body.to_string().contains(DENIED)), (StatusCode::FORBIDDEN, true), "{body}");
+        let (status, changed) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(MAX), &level("vetted")).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        let id = changed["entry"]["id"].as_u64().expect("id");
+        assert_eq!(call(&app, "POST", &format!("/api/owners/acme/actions/{id}/undo"), Some(MAX_TRIAGE), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &format!("/api/owners/acme/actions/{id}/undo"), Some(MAX), "").await.0, StatusCode::OK);
+        let (status, report) =
+            call(&app, "POST", "/api/repos/acme/widgets/reports", Some(MAX_TRIAGE), r#"{"about":"sam","reason":"spam"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        let id = report["statement"]["id"].as_u64().expect("id");
+        // Another maintainer's report: hidden and shown again with a `triage` token.
+        let (_, other) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), r#"{"about":"nick","reason":"rude"}"#).await;
+        let other = other["statement"]["id"].as_u64().expect("id");
+        for what in ["hide", "unhide"] {
+            let path = format!("/api/repos/acme/widgets/statements/{other}/{what}");
+            assert_eq!(call(&app, "POST", &path, Some(MAX_TRIAGE), "").await.0, StatusCode::OK, "{what}");
+        }
+        assert_eq!(
+            call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/retract"), Some(MAX_TRIAGE), "").await.0,
+            StatusCode::OK
+        );
+    }
+
+    /// Who hid a report is for maintainers: its author, who may retract it, isn't told, in any answer.
+    #[tokio::test]
+    async fn the_author_of_a_report_is_not_told_who_hid_it() {
+        let (app, _) = app().await;
+        let (_, report) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(DANA), r#"{"about":"sam","reason":"spam"}"#).await;
+        let id = report["statement"]["id"].as_u64().expect("id");
+        assert!(report["statement"].get("hidden").is_none());
+        let (status, hidden) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/hide"), Some(MAX), "").await;
+        assert_eq!((status, hidden["statement"]["hidden"]["by"].as_str()), (StatusCode::OK, Some("max")), "{hidden}");
+        // Dana is a contributor: her answer to retracting says it is retracted, and nothing of the hiding.
+        let (status, retracted) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/retract"), Some(DANA), "").await;
+        assert_eq!(status, StatusCode::OK, "{retracted}");
+        assert!(retracted["statement"]["retracted_at_ms"].is_u64());
+        assert!(!retracted.to_string().contains("hidden") && !retracted.to_string().contains("max"), "{retracted}");
+        // A maintainer reads it, who hid it included.
+        let (_, read) = call(&app, "GET", "/api/repos/acme/widgets/people/sam/statements?hidden=true", Some(MAX), "").await;
+        assert_eq!(read["statements"][0]["hidden"]["by"], "max");
+        // A maintainer hiding what isn't there is told no more than that: not that it is "of theirs".
+        let (status, unknown) = call(&app, "POST", "/api/repos/acme/widgets/statements/999/hide", Some(MAX), "").await;
+        assert_eq!((status, unknown["error"]["message"].as_str()), (StatusCode::NOT_FOUND, Some("no such statement in this project")));
+    }
+
+    /// A token whose agent and person names are too long together for one level's name is a 4xx, not a
+    /// server's failure.
+    #[tokio::test]
+    async fn a_token_whose_names_are_too_long_is_refused_not_failed() {
+        let (app, _) = app().await;
+        let (status, body) = call(&app, "GET", "/api/owners/acme/people", Some(LONG_BOT), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
 
     #[tokio::test]

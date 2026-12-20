@@ -48,8 +48,9 @@ no command and tool, or a command has no action. The commands of mek's own surfa
 `access`) are designed and answer that they aren't served yet. `settings` is served: it asks mek's own
 server, with `MEK_TOKEN`, and that token decides who may change what (docs/settings.md). So are `trust`
 (the trust ladder: levels, agents' levels, undo, log) and `vouch` (vouches and reports, hiding a report):
-they ask mek's server the same way, the asker's level on the ladder decides, and every operation that
-changes something is a person's, never an agent's (docs/platform.md, docs/vouching.md).
+they ask mek's server the same way, the asker's level on the ladder and the token's grant decide (the
+lower of the two), and every operation that changes something is a person's, never an agent's, as is
+`vouch list`, whose reasons are strangers' text (docs/platform.md, docs/vouching.md).
 
 **Every operation is a tool, also one only a person may do,** such as `review approve` or `billing
 limit`: the caller's credential decides, not whether the tool exists. Until mek has credentials, every

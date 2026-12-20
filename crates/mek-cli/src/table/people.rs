@@ -107,8 +107,8 @@ pub(super) const VOUCH_RETRACT: Operation = Operation {
 };
 pub(super) const VOUCH_LIST: Operation = Operation {
     command: ("vouch", "list"),
-    help: "What was said about a person in this repository, newest first, for maintainers. The reasons are other people's text.",
-    safety: Safety::ReadOnly,
+    help: "What was said about a person in this repository, newest first, for maintainers. The reasons are other people's text, so an agent never reads them.",
+    safety: Safety::Person { instead: None },
     params: &[
         ABOUT,
         Param { name: "hidden", kind: Kind::Switch, need: Need::Never, help: "Include the reports a maintainer hid." },

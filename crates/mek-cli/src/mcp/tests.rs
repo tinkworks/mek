@@ -153,6 +153,21 @@ async fn an_operation_only_a_person_may_do_is_a_tool_that_refuses_an_agent() {
     assert_eq!(tool(&TABLE[0]).annotations.and_then(|hints| hints.destructive_hint), Some(true));
 }
 
+/// The reasons in vouches and reports are strangers' text, which an agent never reads: `vouch list` is a
+/// tool, and `mek mcp` refuses it before any request, whoever's token it runs under.
+#[tokio::test]
+async fn an_agent_never_reads_the_reasons_strangers_wrote() {
+    let replies = talk(
+        server(Script::default),
+        &[ask(1, "tools/list", json!({})), call(2, "vouch_list", json!({"about": "sam", "repo": "acme/widgets"}))],
+    )
+    .await;
+    let tool = replies[0]["result"]["tools"].as_array().and_then(|t| t.iter().find(|t| t["name"] == "vouch_list")).expect("a tool");
+    assert_eq!(tool["annotations"]["readOnlyHint"], false, "{tool}");
+    let (failed, text) = said(&replies[1]);
+    assert!(failed && text.contains("a person's credential"), "{text}");
+}
+
 /// A log that speaks to the model, to the terminal and to the protocol.
 #[tokio::test]
 async fn a_hostile_log_stays_a_string_and_is_labeled() {

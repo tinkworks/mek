@@ -150,7 +150,11 @@ impl Store for PgStore {
             levels.insert(by.user().clone(), level_of(tx, tenant, by.user()).await.map_err(ChangeError::Store)?);
             // Under the tenant's lock every later change of this level is committed, or not begun.
             let later = action::pg::later_in(tx, VERB, &entry.action.target, entry.id).await.map_err(ChangeError::Store)?;
-            plan_undo(tenant, by, &entry, later, |w| levels.get(w).copied().unwrap_or(Level::Stranger))
+            let person = match super::subject(tenant, &entry.action.target) {
+                Some(who) => person_of(tx, tenant, &who).await.map_err(ChangeError::Store)?,
+                None => None,
+            };
+            plan_undo(tenant, by, &entry, later, person, |w| levels.get(w).copied().unwrap_or(Level::Stranger))
         }))
     }
 }

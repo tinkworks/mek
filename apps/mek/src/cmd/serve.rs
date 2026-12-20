@@ -554,16 +554,20 @@ fn runners(clock: &mek_core::clock::SharedClock) -> Option<Arc<mek_server::runne
 
 fn api_tokens() -> Option<Arc<mek_server::settings::ApiTokens>> {
     let Some(text) = std::env::var("MEK_API_TOKENS").ok().filter(|v| !v.trim().is_empty()) else {
-        tracing::info!("MEK_API_TOKENS is not set: the settings routes are off, and answer 404");
+        tracing::info!(
+            "MEK_API_TOKENS is not set: the routes it authorizes (settings, trust ladder and vouches, requests, sessions, checks) are off"
+        );
         return None;
     };
     match mek_server::settings::ApiTokens::parse(&text) {
         Ok(tokens) => {
-            tracing::info!("settings API on /api/owners/* and /api/repos/*, authorized by MEK_API_TOKENS");
+            tracing::info!(
+                "the routes under /api/owners/*, /api/repos/* and /api/sessions, and GitHub's check routes, are authorized by MEK_API_TOKENS"
+            );
             Some(Arc::new(tokens))
         }
         Err(error) => {
-            tracing::error!(%error, "the settings and check routes are off, and answer 404 and 501, until this is corrected");
+            tracing::error!(%error, "the routes MEK_API_TOKENS authorizes (settings, trust ladder and vouches, requests, sessions, checks) are off until this is corrected");
             None
         }
     }

@@ -1,4 +1,4 @@
-//! Postgres [`Store`], over `mek-db`'s pool (migrations `000024_vouches`, `000026_vouch_hidden`). One standing statement per
+//! Postgres [`Store`], over `mek-db`'s pool (migrations `000024_vouches`, `000028_vouch_hidden`). One standing statement per
 //! author and person in a project is a partial unique index, so two records at once can't both stand:
 //! the second insert does nothing and is refused with the one that won. A retraction locks the row
 //! (`FOR UPDATE`), checks it with [`Entry::retractable_by`] and stamps it in one transaction.

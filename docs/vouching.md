@@ -7,7 +7,7 @@ recorded now and how scoring is meant to work once it comes with tot.
 ## What is recorded
 
 `mek_settings::vouch`, in memory or in Postgres (`mek_vouch`, migrations `000024_vouches` and
-`000026_vouch_hidden`). The owner decided its rules on 2026-12-20 (issues #76 and #476):
+`000028_vouch_hidden`). The owner decided its rules on 2026-12-20 (issues #76 and #476):
 
 - **A statement** is a vouch or a report: who made it, about whom, in which project, when (the
   store's clock) and why, in the author's own words. A report must say why; a vouch may.
@@ -33,14 +33,16 @@ recorded now and how scoring is meant to work once it comes with tot.
 
 ## Who may do what
 
-On mek's server (`MEK_API_TOKENS` names the tenants; the asker's level on the trust ladder decides):
+On mek's server (`MEK_API_TOKENS` names the tenants; the asker's level on the trust ladder and their
+token's grant decide, the lower of the two: a `read` token writes nothing here):
 
-- Any person with a token for the tenant vouches or reports (`mek vouch add|report`), and retracts
-  their own statement. A refusal to retract says only that the asker has no such statement, whether
+- Any person with a token of `triage` or more for the tenant vouches or reports (`mek vouch
+  add|report`), and retracts their own statement. A refusal to retract says only that the asker has no such statement, whether
   it exists or not.
 - A maintainer or an owner reads what was said about someone (`mek vouch list`), hides and shows
-  reports and reads who did (`mek vouch hide|unhide|log`). An agent never reads them: a reason may
-  be a stranger's text.
+  reports (with a token of `triage` or more) and reads who did (`mek vouch hide|unhide|log`). An agent
+  never reads them: a reason may be a stranger's text, so `vouch list` is a person's operation and
+  `mek mcp` refuses it. Who hid a report is told to maintainers only, not to its author.
 - Anyone else gets one answer, a 403 that names nothing, whichever repository, person or statement
   they asked about.
 

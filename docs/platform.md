@@ -153,10 +153,15 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
      It is kept under `agent@person` and changed by the same rules.
 
   What follows from them, as built: only a person changes a level, never an agent. Nobody lowers an
-  owner, so the promotion to owner can't be undone either. **Open question for the owner:** the
+  owner, so the promotion to owner can't be undone either; an owner makes another person an owner,
+  never an agent, even their own, which stays below owner. An undo restores no agent level above its
+  person's, as a change would not set one, and agent changes have an undo like any other. **Open question for the owner:** the
   decision does not say whether one owner may lower another, so it is refused. The routes and commands
   (`mek trust`, `/api/owners/{owner}/people`) let only a maintainer or an owner change a level, and
-  say nothing to anyone else, whether the person or the tenant exists.
+  say nothing to anyone else, whether the person or the tenant exists. The token's grant counts too, the
+  lower of it and the person's level: changing a level or undoing one needs `maintain` or `admin`, as
+  settings do; vouching, reporting, retracting and hiding need `triage` or more; a `read` token writes
+  nothing on these routes.
 - **Strangers send requests, not issues.** Requests live in separate lists and storage that agents never
   read, so they can't be prompt injection. Unlike GitHub's all-or-nothing block, this lets strangers ask
   something of a project.
