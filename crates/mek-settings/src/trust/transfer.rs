@@ -4,8 +4,9 @@
 //!
 //! A tenant has at most one open [`Transfer`]: `from` the owner who started it, `to` the person named. Only
 //! the owner starts or withdraws one; only `to` accepts, and `to` has to be a maintainer then, as when
-//! named; the old owner becomes a maintainer in the same step. An agent does none of it, whoever it acts
-//! for. A transfer ends by accept, withdraw, a second start, or `to` being lowered below maintainer.
+//! named, with no change of their level in between; the old owner becomes a maintainer in the same step. An
+//! agent does none of it, whoever it acts for. A transfer ends by accept, withdraw, a second start, or `to`
+//! being lowered below maintainer.
 //!
 //! Each step is an entry of the action log on [`target`], by who did it, written with it in one step:
 //! [`START`], [`WITHDRAW`], [`ACCEPT`] and [`END`] (`to` lowered). The swap is also the two changes of level
@@ -97,13 +98,17 @@ pub(super) struct Accept {
     pub promote: (Name, Action),
 }
 
-/// Accepting the open transfer by `by`, at `by_level`, when `owner` is the tenant's owner.
+/// Accepting the open transfer by `by`, at `by_level`, when `owner` is the tenant's owner and `later` is the
+/// first change of `by`'s level after the transfer's entry, if there is one. This version ends the transfer
+/// when it lowers `to`, the version before migration 30 doesn't; both write the change to the log, so any
+/// change there since the start refuses, also when `by` is a maintainer again.
 pub(super) fn plan_accept(
     tenant: &Name,
     by: &Principal,
     by_level: Level,
     open: Option<&Transfer>,
     owner: Option<&Name>,
+    later: Option<u64>,
 ) -> Result<Accept, ChangeError> {
     let to = person(by)?;
     // No transfer and one for somebody else are the same answer: a stranger learns nothing.
@@ -113,6 +118,9 @@ pub(super) fn plan_accept(
     }
     if by_level != Level::Maintainer {
         return Err(Refused::NotKnown { who: to.clone(), level: by_level }.into());
+    }
+    if let Some(by) = later {
+        return Err(Refused::OutlivedTransfer { who: to.clone(), by }.into());
     }
     let moved = |who: &Name, from: Level, to: Level| action(by, VERB, &level_target(tenant, who), &Reversal { from: to, to: from }.text());
     Ok(Accept {

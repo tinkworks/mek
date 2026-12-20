@@ -325,9 +325,11 @@ fn statement_json(e: &vouch::Entry, moderation: bool) -> JsonValue {
 fn change_error(e: &ChangeError) -> Response {
     let ChangeError::Refused(why) = e else { return failed(e) };
     let (status, code) = match why {
-        Trust::Founded(_) | Trust::Overtaken { .. } | Trust::Unchanged { .. } | Trust::StaleTransfer { .. } => {
-            (StatusCode::CONFLICT, "conflict")
-        }
+        Trust::Founded(_)
+        | Trust::Overtaken { .. }
+        | Trust::Unchanged { .. }
+        | Trust::StaleTransfer { .. }
+        | Trust::OutlivedTransfer { .. } => (StatusCode::CONFLICT, "conflict"),
         Trust::NotAChange(_) | Trust::NoTransfer => (StatusCode::NOT_FOUND, "not_found"),
         Trust::NotARung
         | Trust::NotAPersonName

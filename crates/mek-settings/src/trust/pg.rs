@@ -7,7 +7,7 @@
 
 use super::{
     Accepted, ChangeError, Level, Plan, Refused, Seen, Store, StoreError, Transfer, VERB, agents_of, capped, plan_change, plan_found,
-    plan_undo, split, transfer,
+    plan_undo, split, target, transfer,
 };
 use crate::action::{self, Entry, Name, Principal};
 use mek_core::cache::BoxFut;
@@ -279,7 +279,12 @@ impl Store for PgStore {
             let by_level = level_of(tx, tenant, by.user()).await.map_err(failed)?;
             let open = transfer_of(tx, tenant).await.map_err(failed)?;
             let owner = owner_of(tx, tenant).await.map_err(failed)?;
-            let plan = transfer::plan_accept(tenant, by, by_level, open.as_ref(), owner.as_ref())?;
+            // Under the tenant's lock every change of this level is committed, or not begun.
+            let later = match &open {
+                Some(t) => action::pg::later_in(tx, VERB, &target(tenant, by.user()), t.entry).await.map_err(failed)?,
+                None => None,
+            };
+            let plan = transfer::plan_accept(tenant, by, by_level, open.as_ref(), owner.as_ref(), later)?;
             let entry = action::pg::append_in(tx, self.clock.as_ref(), &plan.entry).await?;
             let demoted = action::pg::append_in(tx, self.clock.as_ref(), &plan.demote.1).await?;
             let promoted = action::pg::append_in(tx, self.clock.as_ref(), &plan.promote.1).await?;
@@ -289,6 +294,24 @@ impl Store for PgStore {
             set_level(tx, tenant, &plan.promote.0, Level::Owner).await.map_err(failed)?;
             delete_transfer(tx, tenant).await.map_err(failed)?;
             Ok(Accepted { entry, demoted, promoted })
+        }))
+    }
+}
+
+#[cfg(any(test, feature = "conformance"))]
+impl super::conformance::VersionBefore for PgStore {
+    fn change_before<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        who: &'a Name,
+        to: Level,
+    ) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        Box::pin(self.changing(tenant, async move |tx| {
+            let by_level = level_of(tx, tenant, by.user()).await.map_err(ChangeError::Store)?;
+            let from = level_of(tx, tenant, who).await.map_err(ChangeError::Store)?;
+            let seen = Seen { transfer: None, ..seen_of(tx, tenant, who).await.map_err(ChangeError::Store)? };
+            plan_change(tenant, by, by_level, who, from, to, &seen)
         }))
     }
 }

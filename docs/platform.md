@@ -154,9 +154,10 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   4. A tenant has exactly one owner (owner, mek#482, 2026-12-20; this replaces the first reading of
      the decision, that an owner may make someone else an owner). The org's owner is the owner of its
      repositories: levels are kept per tenant, none per repository, so there is nothing to override.
-     All other roles and permissions are for the other tiers. No route, command, app action, agent or
-     undo sets anyone to owner or changes the owner's level, and so the one exception to rule 1, a
-     person's own agent, never reaches the owner's level: the owner's agent stops at maintainer.
+     All other roles and permissions are for the other tiers. No change of level, by a route, a command,
+     an app action, an agent or an undo, sets anyone to owner or touches the owner's level,
+     and so the one exception to rule 1, a person's own agent, never reaches the owner's level: the
+     owner's agent stops at maintainer.
      Ownership moves by a transfer of the org to another owner, [below](#transferring-an-orgs-ownership).
   5. Each agent has its own level, never above its person's. It is kept under `agent@person` and
      changed by the rules above. When a person is lowered, the stored level of each of their agents goes
@@ -166,10 +167,11 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
      owner's agent stops at maintainer, since there is one owner.
 
   What follows from them, as built: only a person changes a level, never an agent. Nobody is above
-  the owner, so nobody changes theirs, and `found` is the one thing that makes an owner, once per
-  tenant (the store refuses a second, also when two ask at once, and the database has an index to
-  that effect). An undo restores no agent level above its person's, as a change would not set one, and
-  agent changes have an undo like any other. The routes and commands
+  the owner, so no change or undo of a level touches theirs. Two things make an owner: `found`, the first
+  one, once per tenant (the store refuses a second, also when two ask at once), and an accepted
+  [transfer](#transferring-an-orgs-ownership), which makes the old owner a maintainer in the same step. The
+  database has an index that allows one owner per tenant. An undo restores no agent level above its
+  person's, as a change would not set one, and agent changes have an undo like any other. The routes and commands
   (`mek trust`, `/api/owners/{owner}/people`) let only a maintainer or an owner change a level, and
   say nothing to anyone else, whether the person or the tenant exists. The token's grant counts too, the
   lower of it and the person's level: changing a level or undoing one needs `maintain` or `admin`, as
@@ -220,15 +222,19 @@ other state.
   needs a person's token, at `admin` to start or withdraw and `maintain` or more to accept. The old
   owner's agents stay at most at maintainer, as every agent of an owner does.
 - **Who may be named.** Someone mek already knows: `to` must be a maintainer of the tenant now, and still
-  is when accepting. This is the safe reading: a login that is wrong, mistyped, or reused by someone else
-  after its first user left GitHub is a stranger to the tenant and can't be named, so it can't get the
-  org. The ladder keys people by login (no stable account id exists yet), so the owner is shown that key,
-  with the level it holds, when starting (`mek transfer start` and the app say it; the answer to `PUT` has it):
-  the person who accepts is the token's holder under exactly that key. Not oneself, not an agent's name.
+  is when accepting. So a login that never got a level in the tenant, such as a mistyped one, is a stranger
+  and can't be named. That doesn't cover a login that changed hands: the ladder keys levels by login (no
+  stable account id exists yet), so whoever holds a maintainer's login after them, renamed or given up and
+  taken again, has that maintainer's level, can be named and, with a token from `MEK_API_TOKENS` for that
+  login, can accept (mek#509). The owner is therefore shown that key, with the level it holds, when
+  starting (`mek transfer start` and the app say it; the answer to `PUT` has it): the person who
+  accepts is the token's holder under exactly that key. Not oneself, not an agent's name.
 - **What ends it.** Accept; withdraw; a second start (replaces it); the new owner losing the maintainer level
   or being removed (a stranger), which ends it in the same transaction as that change and is its own entry
   in the action log; the old owner no longer being the owner. Accept checks both ends again under the lock,
-  so a rollback to a version that doesn't end it can't make a stale one work for someone who was lowered.
+  and refuses when the action log has any change of `to`'s level after the start, whoever made it and
+  with whichever version: an offer can't outlive a lowering, also when `to` is a maintainer again. The owner
+  then starts a new one.
 - **One transaction.** Accept takes the tenant's advisory lock, as every change of level does, and in
   that transaction lowers the old owner to maintainer first and raises the new owner second, so the partial
   unique index `mek_trust_one_owner` holds at every statement: there is never a moment with two owners, and
@@ -240,8 +246,9 @@ other state.
   (`trust.set` on each person, by the new owner). Neither is undone: the entries of the swap are refused an
   undo as the founding is, since the owner's level is changed by nobody.
 - **Rollback.** Migration `000030_trust_transfer` is a table only, which the version before ignores. That
-  version doesn't end a transfer when it lowers someone, so accepting reads both ends again (the owner is
-  still `from`, `to` is still a maintainer) before it swaps.
+  version doesn't end a transfer when it lowers someone, so the offer is still listed as open when this
+  version returns. Accepting it is refused, by the levels (the owner is still `from`, `to` is still a
+  maintainer) and by the action log (no `trust.set` on `to` since the start), which that version writes too.
 - **Anyone else.** The routes answer a person who is neither the owner nor the named one with the same 403
   as every other refusal: nothing of the tenant, the transfer or the person.
 - Routes `GET|PUT|DELETE /api/owners/{owner}/transfer` and `POST .../transfer/accept`, the commands

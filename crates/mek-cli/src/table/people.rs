@@ -59,7 +59,7 @@ pub(super) const TRUST_LIST: Operation = Operation {
 };
 pub(super) const TRUST_SET: Operation = Operation {
     command: ("trust", "set"),
-    help: "Change a person's level. Only a maintainer or the owner does, above both the old and the new level, never for themselves; nobody is made the owner, who is the one who installed the App. The action log keeps who.",
+    help: "Change a person's level. Only a maintainer or the owner does, above both the old and the new level, never for themselves; nobody is made the owner this way: `mek transfer` moves ownership. The action log keeps who.",
     safety: Safety::Person { instead: None },
     params: &[WHO, LEVEL, OWNER, SERVER],
     fields: &["entry", "person"],

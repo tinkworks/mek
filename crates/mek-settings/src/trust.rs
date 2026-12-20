@@ -19,7 +19,7 @@
 //!   or undo sets anyone to owner, and nobody changes the owner's level: there is no exception to the
 //!   rule above, since nobody is above the owner. Moving ownership to someone else is a transfer
 //!   ([`Store::start_transfer`]).
-//! - A tenant's one owner is recorded once, by [`Store::found`], before anyone else has a level:
+//! - A tenant's first owner is recorded once, by [`Store::found`], before anyone else has a level:
 //!   whoever installs the App. A second `found`, at once or later, is refused ([`Refused::Founded`]).
 //! - Each agent has a level of its own, kept under [`agent_subject`] (`agent@person`) and changed by
 //!   the same rules. It is never above its person's: not when set, and not after the person's level is
@@ -160,7 +160,7 @@ pub enum Refused {
     NotAPersonName,
     #[error("the owner's level is changed by nobody; moving ownership is a transfer")]
     OwnerStays,
-    #[error("a tenant has one owner, who installed the App: nobody is made one; moving ownership is a transfer")]
+    #[error("a tenant has one owner, and no change of level makes another; moving ownership is a transfer")]
     OneOwner,
     #[error("{agent}'s level can't be {to}: its person {person} is {above}")]
     AboveItsPerson { agent: Name, person: Name, to: Level, above: Level },
@@ -190,6 +190,8 @@ pub enum Refused {
     NoTransfer,
     #[error("the transfer was started by {from}, who is no longer the owner")]
     StaleTransfer { from: Name },
+    #[error("{who}'s level changed in action {by}, after this transfer was started: the owner has to start it again")]
+    OutlivedTransfer { who: Name, by: u64 },
     #[error("action {0} is not a change of level in this tenant")]
     NotAChange(u64),
     #[error("tenant {0} has an owner already")]
@@ -233,7 +235,7 @@ pub fn check(by: &Principal, level: Level, who: &Name, from: Level, to: Level, u
     if user == who {
         return Err(Refused::OwnLevel);
     }
-    // One owner per tenant, made by `found` alone: no change or undo sets anyone to owner, an agent
+    // One owner per tenant, made by `found` or an accepted transfer: no change or undo sets anyone to owner, an agent
     // (`waaagh@olive`) included, and nobody is above the owner to change theirs.
     if to == Level::Owner {
         return Err(Refused::OneOwner);
@@ -642,7 +644,8 @@ impl Store for MemStore {
             let open = self.transfers().get(tenant).cloned();
             let owner = levels.iter().find(|((t, _), l)| t == tenant && **l == Level::Owner).map(|((_, w), _)| w.clone());
             let by_level = level_in(&levels, tenant, by.user());
-            let plan = transfer::plan_accept(tenant, by, by_level, open.as_ref(), owner.as_ref())?;
+            let later = open.as_ref().and_then(|t| self.actions.later_now(VERB, &target(tenant, by.user()), t.entry));
+            let plan = transfer::plan_accept(tenant, by, by_level, open.as_ref(), owner.as_ref(), later)?;
             let entry = self.actions.append_now(&plan.entry)?;
             let demoted = self.actions.append_now(&plan.demote.1)?;
             let promoted = self.actions.append_now(&plan.promote.1)?;
@@ -654,12 +657,45 @@ impl Store for MemStore {
     }
 }
 
+#[cfg(any(test, feature = "conformance"))]
+impl conformance::VersionBefore for MemStore {
+    fn change_before<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        who: &'a Name,
+        to: Level,
+    ) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        Box::pin(async move {
+            let mut levels = self.levels();
+            let by_level = level_in(&levels, tenant, by.user());
+            let seen = seen_in(&levels, tenant, who, None);
+            let plan = plan_change(tenant, by, by_level, who, level_in(&levels, tenant, who), to, &seen)?;
+            self.apply(&mut levels, tenant, plan)
+        })
+    }
+}
+
 /// The [`Store`] contract, for the e2e suite to run on memory and on Postgres. It expects empty
 /// stores: `store` writing to `actions`.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
     use super::{ChangeError, Level, Refused, Store, Transfer, VERB, target};
-    use crate::action::{self, Name, Principal, State, Step};
+    use crate::action::{self, Entry, Name, Principal, State, Step};
+    use mek_core::cache::BoxFut;
+
+    /// A store that can also write as the version before migration 30 does, which a rollback brings back.
+    pub trait VersionBefore: Store {
+        /// [`Store::change`] as that version makes it: the level and its entry, with no look at the open
+        /// transfer, which it doesn't know and so never ends.
+        fn change_before<'a>(
+            &'a self,
+            tenant: &'a Name,
+            by: &'a Principal,
+            who: &'a Name,
+            to: Level,
+        ) -> BoxFut<'a, Result<Entry, ChangeError>>;
+    }
 
     fn name(n: &str) -> Name {
         Name::new(n).expect("a name")
@@ -1218,6 +1254,45 @@ pub mod conformance {
         assert_eq!(store.transfer(&other).await.expect("transfer"), None);
         assert_eq!(refused(store.start_transfer(&other, &olive, &mia).await), Refused::NotTheOwner { by: name("olive") });
         assert_eq!(refused(store.accept_transfer(&other, &person("mia")).await), Refused::NotTheNewOwner);
+    }
+
+    /// Review of mek#516: the version before doesn't end a transfer when it lowers the person named, so after
+    /// a rollback the offer is still there. It is refused by the log, whoever raises them again and with
+    /// whichever version; a new start is accepted. A change of anyone else, or in another tenant, by
+    /// either version leaves the offer as it was.
+    pub async fn an_offer_does_not_outlive_a_lowering_by_the_version_before(store: &dyn VersionBefore) {
+        for (tenant, raised_before) in [("rollback-new", false), ("rollback-old", true)] {
+            let (tenant, olive, max) = ladder(store, tenant).await;
+            store.start_transfer(&tenant, &olive, max.user()).await.expect("start");
+            let lowered = store.change_before(&tenant, &olive, max.user(), Level::Collaborator).await.expect("lowered");
+            assert!(store.transfer(&tenant).await.expect("transfer").is_some(), "the version before leaves the offer");
+            assert_eq!(
+                refused(store.accept_transfer(&tenant, &max).await),
+                Refused::NotKnown { who: name("max"), level: Level::Collaborator }
+            );
+            if raised_before {
+                store.change_before(&tenant, &olive, max.user(), Level::Maintainer).await.expect("raised");
+            } else {
+                store.change(&tenant, &olive, max.user(), Level::Maintainer).await.expect("raised");
+            }
+            let outlived = Refused::OutlivedTransfer { who: name("max"), by: lowered.id };
+            assert_eq!(refused(store.accept_transfer(&tenant, &max).await), outlived, "raised by the version before: {raised_before}");
+            assert_eq!(level(store, &tenant, "olive").await, Level::Owner);
+            assert_eq!(level(store, &tenant, "max").await, Level::Maintainer);
+            store.start_transfer(&tenant, &olive, max.user()).await.expect("a new offer");
+            store.accept_transfer(&tenant, &max).await.expect("the new offer is accepted");
+            assert_eq!(level(store, &tenant, "max").await, Level::Owner);
+        }
+
+        // Changes of other people, and of a person of the same login elsewhere, are no reason to refuse.
+        let (tenant, olive, max) = ladder(store, "rollback-others").await;
+        let (elsewhere, ..) = ladder(store, "rollback-elsewhere").await;
+        store.start_transfer(&tenant, &olive, max.user()).await.expect("start");
+        store.change_before(&tenant, &olive, &name("sam"), Level::Vetted).await.expect("sam, by the version before");
+        store.change(&tenant, &olive, &name("sam"), Level::Contributor).await.expect("sam, by this version");
+        store.change_before(&elsewhere, &olive, max.user(), Level::Vetted).await.expect("max in another tenant");
+        store.accept_transfer(&tenant, &max).await.expect("accept");
+        assert_eq!(level(store, &tenant, "max").await, Level::Owner);
     }
 
     async fn level(store: &dyn Store, tenant: &Name, who: &str) -> Level {

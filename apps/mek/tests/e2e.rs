@@ -3394,6 +3394,20 @@ async fn transfers_at_once_on_test_backend() {
     }
 }
 
+/// After a rollback, an offer whose person the version before lowered is not accepted, also once they are a
+/// maintainer again (review of mek#516): in memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_does_not_outlive_a_lowering_by_the_version_before_on_test_backend() {
+    use mek_settings::trust::conformance::an_offer_does_not_outlive_a_lowering_by_the_version_before as check;
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    check(&trust::MemStore::new(actions)).await;
+    #[cfg(feature = "postgres")]
+    if let Some((_db, _pool, trust, _)) = trust_on_test_backend().await {
+        check(trust.as_ref()).await;
+    }
+}
+
 /// The transfer's model (docs/platform.md) on the store, from fixed seeds: in memory and on Postgres.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_model_on_test_backend() {
