@@ -1402,6 +1402,7 @@ pub mod conformance {
     /// report does to the limit, by who reported, retracted, was lifted, was lowered or was hidden. A limit
     /// ends by the clock, 24 hours after the report that carries it at the latest, and the person is limited
     /// 24 hours in 48 at most whatever is done to the reports (`limit_never_more_than_24_in_48` tries it).
+    #[expect(clippy::too_many_lines, reason = "one row after another")]
     pub async fn limit_table(store: &dyn Store, clock: &Fake, trust: &dyn trust::Store) {
         let p = project("acme/table");
         let acme = name("acme");
@@ -1595,8 +1596,10 @@ pub mod conformance {
         }
         level(trust, "pm", Level::Maintainer).await;
         let maintainer = who("pm");
-        let (mut reports, mut at, mut limited, mut lifts): (Vec<(u64, usize, bool)>, BTreeMap<u64, u64>, Vec<(u64, u64)>, Vec<u64>) =
-            (Vec::new(), BTreeMap::new(), Vec::new(), Vec::new());
+        // (id, author, retracted) of each report made; when each was made; the stretches limited; the times of lifts.
+        let mut reports: Vec<(u64, usize, bool)> = Vec::new();
+        let mut at: BTreeMap<u64, u64> = BTreeMap::new();
+        let (mut limited, mut lifts): (Vec<(u64, u64)>, Vec<u64>) = (Vec::new(), Vec::new());
         let nth = |n: u8| usize::from(n);
         for (step, op) in ops.iter().enumerate() {
             match *op {
@@ -1614,7 +1617,7 @@ pub mod conformance {
                     }
                 }
                 LimitOp::Hide(n) | LimitOp::Show(n) => {
-                    if let Some((id, ..)) = reports.get(nth(n) % reports.len().max(1)) {
+                    if let Some((id, ..)) = reports.get(nth(n).checked_rem(reports.len()).unwrap_or(0)) {
                         let _ = store.hide(&p, *id, &maintainer, matches!(op, LimitOp::Hide(_))).await;
                     }
                 }

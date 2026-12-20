@@ -94,7 +94,8 @@ pub(super) fn derive<'e>(effects: &[&'e Entry], reporter_level: &impl Fn(&Name) 
     let mut sorted: Vec<&Entry> = effects.to_vec();
     sorted.sort_by_key(|e| (e.at_ms, e.id));
     let lifts: Vec<i128> = effects.iter().filter_map(|e| e.lifted.as_ref().map(|l| time(l.at_ms))).collect();
-    let (mut counted, mut found): (Vec<Span>, Vec<(&Entry, Vec<(u64, u64)>)>) = (Vec::new(), Vec::new());
+    let mut counted: Vec<Span> = Vec::new();
+    let mut found = Vec::new();
     for e in sorted {
         let at = time(e.at_ms);
         let stops = [e.retracted_at_ms, e.first_hidden_at_ms, e.hidden.as_ref().map(|h| h.at_ms), e.lifted.as_ref().map(|l| l.at_ms)];
