@@ -1070,6 +1070,31 @@ impl InstallationApi<'_> {
         Ok(answer.check_runs.into_iter().map(|run| (run.name, run.external_id.unwrap_or_default())).collect())
     }
 
+    /// Posts a check that is still running, so that the check it covers on the commit isn't the newest.
+    pub(crate) async fn post_running(
+        &self,
+        at: &Sha,
+        name: &str,
+        id: &str,
+        verdict: &Verdict,
+        started_ms: Option<i64>,
+    ) -> Result<(), Error> {
+        let what = "posting the running check";
+        let now = crate::time::unix_ms(&*self.github.clock);
+        let mut body = json!({
+            "name": name,
+            "head_sha": at.to_string(),
+            "external_id": id,
+            "status": "in_progress",
+            "output": {"title": verdict.title, "summary": verdict.summary},
+        });
+        if let Some(started) = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339) {
+            body["started_at"] = json!(started);
+        }
+        let path = format!("/repos/{}/check-runs", self.repository);
+        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
+    }
+
     /// Posts a finished check. With `started_ms`, when its work began (milliseconds since the Unix epoch), it
     /// carries `started_at`, and GitHub shows how long it took. `completed_at` is left to GitHub: it orders
     /// `filter=latest` by it, and the newest check must be the last posted by GitHub's clock, not mek's.

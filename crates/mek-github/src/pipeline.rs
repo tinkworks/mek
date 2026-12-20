@@ -59,19 +59,19 @@ pub(crate) const MAX_SOURCE: usize = 64 << 10;
 /// What a pipeline may call, and the options each takes. Only the functions that need no machine are here.
 /// Every function but `plan` takes `when`; `plan`'s one object is its config, whose keys are listed here.
 const FUNCTIONS: &[(&str, &[&str])] = &[
-    ("actions", &["inputs", "when", "workflow"]),
-    ("lockRules", &["allowDuplicate", "second", "stale", "warn", "when"]),
-    ("nagz", &["allowWarnings", "when"]),
+    ("actions", &["inputs", "report", "when", "workflow"]),
+    ("lockRules", &["allowDuplicate", "report", "second", "stale", "warn", "when"]),
+    ("nagz", &["allowWarnings", "report", "when"]),
     ("plan", &["check", "full", "nothing", "reach", "strict"]),
-    ("provenance", &["when"]),
-    ("repoRules", &["when"]),
+    ("provenance", &["report", "when"]),
+    ("repoRules", &["report", "when"]),
 ];
 
 /// The most files a `bazel()` fetch phase's key reads: `MODULE.bazel` and what it includes.
 const MAX_BAZEL_FILES: usize = 32;
 
 /// The options every machine function ([`commands::MACHINE`]) takes besides its own.
-const MACHINE_OPTIONS: &[&str] = &["on", "when"];
+const MACHINE_OPTIONS: &[&str] = &["on", "report", "when"];
 
 /// The options `function` takes: a function that needs no machine's, or a machine function's with
 /// [`MACHINE_OPTIONS`]. A function mek doesn't have takes none.
@@ -357,10 +357,37 @@ fn arguments(name: &str, options: &[&str], arguments: Option<Value>) -> Result<V
             {
                 return Err(format!("{name}: `when` must be true or false"));
             }
+            if let Some(report) = fields.get("report") {
+                report.as_str().and_then(report_name).ok_or_else(|| {
+                    format!("{name}: `report` must be a name of 1 to {MAX_REPORT} letters, digits, `.`, `_` or `-`, not `{VERDICT}`")
+                })?;
+            }
         }
         _ => return Err(format!("{name}: takes one object of options")),
     }
     Ok(arguments)
+}
+
+/// The longest name a call's `report` may have.
+const MAX_REPORT: usize = 64;
+
+/// `name` if a call's `report` may be it: it becomes the check `mek / <name>`, so it is short, plain and never the
+/// verdict's own name.
+fn report_name(name: &str) -> Option<&str> {
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    (plain && !name.is_empty() && name.len() <= MAX_REPORT && name != VERDICT).then_some(name)
+}
+
+/// A call's arguments without its `report`, and the name it gave. The name isn't part of what the job is: adding
+/// one to a call keeps the job's name, its inputs and every answer reused for it.
+pub(crate) fn take_report(arguments: Value) -> (Value, Option<String>) {
+    let Value::Array(mut list) = arguments else { return (arguments, None) };
+    let Some(Value::Object(fields)) = list.first_mut() else { return (Value::Array(list), None) };
+    let report = fields.remove("report").and_then(|name| name.as_str().map(str::to_owned));
+    if fields.is_empty() {
+        list.clear();
+    }
+    (Value::Array(list), report)
 }
 
 /// The one object of options a call took, or none when it took none.
@@ -834,6 +861,8 @@ pub(crate) struct Context<'a> {
     pub(crate) base: &'a Sha,
     /// GitHub's merge: the files tested.
     pub(crate) merge: &'a Sha,
+    /// The commit the checks are on: the branch's, or the merge group's.
+    pub(crate) head: &'a Sha,
     /// What the program gets as `change`.
     pub(crate) change: Value,
     /// Whether a job of this change may take an answer from the owner's machine (the `trust` setting, mek#46): only
@@ -892,6 +921,10 @@ struct Ran {
     computed: i64,
     /// The time spent computing jobs, in milliseconds.
     computed_ms: i64,
+    /// The jobs whose call named a `report`, by that name: each gets its own check, `mek / <name>`, as it ends.
+    reports: BTreeMap<String, JobId>,
+    /// The names in `reports` whose check is on GitHub, by this run.
+    reported: BTreeSet<String>,
 }
 
 impl Context<'_> {
@@ -930,6 +963,9 @@ impl Context<'_> {
         if let Some(failure) = ran.failure {
             return Err(failure);
         }
+        // A job the program never waited on, or whose check GitHub refused above: its check goes up before the run
+        // ends, and a failure now leaves the run open to be tried again, as any other failure of GitHub's.
+        self.report_rest(&mut ran).await?;
         let error = match &outcome {
             Ok(outcome) => outcome.result.as_ref().err().map(|e| format!("{}: {}", e.kind.name(), e.message_lossy())),
             Err(interrupted) => Some(format!("interrupted: {interrupted:?}")),
@@ -950,6 +986,77 @@ impl Context<'_> {
             api_calls: None,
         };
         Ok((run, timing))
+    }
+
+    /// The check `mek / <name>` of a call that named a `report`.
+    fn report_check(name: &str) -> String {
+        format!("{VERDICT} / {name}")
+    }
+
+    /// What identifies a job's checks of this run, the answer apart: the same files give the same id.
+    fn report_id(&self, name: &str) -> String {
+        format!("{} {name}", external_id(&self.merge.to_string()))
+    }
+
+    /// A job that reports and has no answer yet: if the newest `mek / <name>` on the commit is another run's (the
+    /// target moved, and the same commit is judged again on new files), it is covered by one saying "running", so a
+    /// reader never takes the old answer for this one. One write, and only then: no check is posted for a job that
+    /// has nothing earlier on the commit.
+    async fn supersede(&self, name: &str, ran: &mut Ran) {
+        let (check, id) = (Self::report_check(name), self.report_id(name));
+        let done = async {
+            match self.github.newest_check(self.head, &check).await? {
+                Some(newest) if !newest.starts_with(&format!("{id} ")) => {
+                    let running = Verdict::new(Conclusion::Neutral, "Running", "mek is running this job for the commit's newest files.");
+                    self.github.post_running(self.head, &check, &format!("{id} running"), &running, Some(self.receipt)).await
+                }
+                _ => Ok(()),
+            }
+        };
+        if let Err(error) = done.await {
+            tracing::warn!(%error, check, "could not mark a reported job as running");
+            ran.reported.remove(name);
+        }
+    }
+
+    /// Posts the check of each name that `job` reports, the moment it ends. A failure is logged and tried again
+    /// when the run ends ([`Self::report_rest`]).
+    async fn report_ended(&self, job: &Job, ran: &mut Ran) {
+        let names: Vec<String> = ran.reports.iter().filter(|(_, id)| **id == job.id).map(|(name, _)| name.clone()).collect();
+        for name in names {
+            if let Err(error) = self.report(&name, job, ran).await {
+                tracing::warn!(%error, check = Self::report_check(&name), "could not post a job's own check");
+            }
+        }
+    }
+
+    /// Posts what is left of the reported jobs' checks when the program has ended.
+    async fn report_rest(&self, ran: &mut Ran) -> Result<(), Error> {
+        let rest: Vec<(String, JobId)> = ran.reports.iter().map(|(name, id)| (name.clone(), *id)).collect();
+        for (name, id) in rest {
+            if let Some(job) = ran.jobs.get(&id).cloned() {
+                self.report(&name, &job, ran).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One reported job's check, unless the newest of its name on the commit is this run's answer already: after a
+    /// restart the program asks again, and nothing is written twice. Its id says the answer, so a later answer of
+    /// the same job (another run of the same files) replaces it.
+    async fn report(&self, name: &str, job: &Job, ran: &mut Ran) -> Result<(), Error> {
+        if ran.reported.contains(name) {
+            return Ok(());
+        }
+        let check = Self::report_check(name);
+        let shown = job_verdict(job);
+        let outcome = job.answer.as_ref().map_or("none", |answer| answer.outcome.as_str());
+        let id = format!("{} {outcome}", self.report_id(name));
+        if self.github.newest_check(self.head, &check).await?.as_deref() != Some(&id) {
+            self.github.post_check(self.head, &check, &id, &shown, Some(self.receipt)).await?;
+        }
+        ran.reported.insert(name.to_owned());
+        Ok(())
     }
 
     /// Starts `job` on a machine, unless this mek has none: then waiting on it answers so. `prepared` is
@@ -1155,6 +1262,13 @@ impl Context<'_> {
     async fn start(&self, function: &str, given: Option<Value>, ran: &mut Ran) -> Result<JobId, String> {
         let options = options_for(function);
         let checked = arguments(function, &options, given).and_then(|a| validate_call(function, &a).map(|()| a));
+        let (checked, report) = match checked {
+            Ok(args) => {
+                let (args, report) = take_report(args);
+                (Ok(args), report)
+            }
+            Err(refused) => (Err(refused), None),
+        };
         // `bazel()`'s spec reads the repository's module files: a call mek can't run is refused here, where the
         // verdict says why.
         let mut prepared = None;
@@ -1199,6 +1313,17 @@ impl Context<'_> {
                     let running = self.dispatch(&job, prepared);
                     ran.machines.insert(id, running);
                 }
+                if let Some(name) = report {
+                    if ran.reports.get(&name).is_some_and(|other| *other != id) {
+                        let refused = format!("`report: \"{name}\"` names two different jobs");
+                        ran.refused.push(refused.clone());
+                        return Err(refused);
+                    }
+                    ran.reports.insert(name.clone(), id);
+                    if job.answer.is_none() {
+                        self.supersede(&name, ran).await;
+                    }
+                }
                 ran.jobs.insert(id, job);
                 Ok(id)
             }
@@ -1217,7 +1342,9 @@ impl Context<'_> {
         let Some(job) = id.and_then(|id| ran.jobs.get(&id)).cloned() else { return Err(MEK_FAILED.to_owned()) };
         if let Some(answer) = &job.answer {
             // Answered at its call (an earlier run's answer, reused).
-            return Ok(answer.value.clone());
+            let value = answer.value.clone();
+            self.report_ended(&job, ran).await;
+            return Ok(value);
         }
         let answer = if when_false(&job) {
             // Generically, for every function but `plan` (which takes no `when`): no work, and no reads.
@@ -1267,6 +1394,7 @@ impl Context<'_> {
             }
             Ok(job) => {
                 let value = job.answer.as_ref().map_or(Value::Null, |answer| answer.value.clone());
+                self.report_ended(&job, ran).await;
                 ran.jobs.insert(job.id, job);
                 Ok(value)
             }
