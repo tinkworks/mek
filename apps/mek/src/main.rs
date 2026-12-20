@@ -69,6 +69,10 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<std::process::ExitCode> {
+    // cargo runs this binary as `rustdoc` for `mek tool rustdoc`: before the command line is read as mek's own.
+    if let Some(code) = cmd::tool::rustdoc_wrapper() {
+        return Ok(std::process::ExitCode::from(code));
+    }
     let cli = Cli::parse();
     let telemetry = mek_telemetry::Config {
         filter: cli.log.clone(),

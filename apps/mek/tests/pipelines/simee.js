@@ -33,7 +33,8 @@ await Promise.all([
 
   // linux-lint
   lint({ when: linux, ...ci }),
-  docs({ when: linux, ...ci }),
+  // The doc lints of the crates the change reaches, with nothing rendered (docs/rustdoc.md).
+  rustdoc({ when: linux, ...ci, packages: p.reach.crates }),
   lint({ when: linux, ...ci, features: [...codecs, "simee-emu/openh264", "simee-emu/hevc", "simee-emu/vp9", "simee-emu/av1"] }),
 
   // linux, and linux-tls-off: the same crates without the codecs.
@@ -56,7 +57,7 @@ await Promise.all([
 
   // mac-cross-lint and windows-cross-lint: lint another target from Linux.
   lint({ when: p.mac, ...ci, ...mac }),
-  docs({ when: p.mac, ...ci, ...mac }),
+  rustdoc({ when: p.mac, ...ci, ...mac, packages: p.reach.crates }),
   lint({ when: p.mac, ...ci, ...mac, workspace: "desktop", noDefaultFeatures: false, env: { ...mac.env, CC_aarch64_apple_darwin: "clang" } }),
   lint({ when: p.mac, ...ci, target: "x86_64-pc-windows-msvc", noDefaultFeatures: true }),
 

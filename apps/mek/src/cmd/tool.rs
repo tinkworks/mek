@@ -11,6 +11,9 @@ use std::process::{Command as Process, ExitStatus, Stdio};
 use anyhow::{Context as _, bail};
 
 mod clippy;
+mod rustdoc;
+
+pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -66,6 +69,14 @@ pub(crate) enum Command {
         #[arg(long = "run", required = true, num_args = 1)]
         runs: Vec<String>,
     },
+    /// The lints of `cargo doc` for each `--run` (JSON: `label`, `argv` of a `cargo doc` and its `env`), without
+    /// rendering HTML or sharing an output directory between crates: each crate's rustdoc runs for both lint sets
+    /// (as cargo asks, and with `--document-private-items`) and a crate that passed is not linted again until its
+    /// sources, its dependencies, its flags or the toolchain change.
+    Rustdoc {
+        #[arg(long = "run", required = true, num_args = 1)]
+        runs: Vec<String>,
+    },
     /// Run a command, then put `Cargo.lock` back as it was: a fetch that may rewrite a stale lockfile.
     KeepLock {
         #[arg(last = true, required = true)]
@@ -114,6 +125,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             let dir = stamp.and_then(std::env::var_os).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-clippy"));
             clippy::clippy(Path::new("."), &sets, &packages, dir.as_deref())?
         }
+        Command::Rustdoc { runs } => rustdoc::lint(&runs)?,
         Command::KeepLock { argv } => keep_lock(Path::new("Cargo.lock"), &argv)?,
         Command::Once { keys, stamp, argv } => {
             let dir = std::env::var_os(&stamp).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-once"));

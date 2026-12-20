@@ -37,6 +37,7 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("format", &["files", "workspace"]),
     ("lint", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
     ("pythonTest", &["paths"]),
+    ("rustdoc", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "runs", "target", "workspace"]),
     ("shellLint", &["tools"]),
     ("shellTest", &["exclude", "paths"]),
     (
@@ -61,8 +62,14 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
 /// The options one entry of `coverage({ runs })` takes: a nextest run's own.
 const RUN_OPTIONS: &[&str] = &["features", "filter", "ignored", "noDefaultFeatures", "packages", "profile", "threads"];
 
+/// The options one entry of `rustdoc({ runs })` takes: what differs between a host's and a target's documentation.
+const RUSTDOC_RUN_OPTIONS: &[&str] = &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "target"];
+
+/// The most runs `rustdoc` takes: each is a `cargo doc` on its own target.
+const MAX_RUNS: usize = 8;
+
 /// The functions `features({ runs })` compares, and the options each of its runs takes besides `function`.
-const FEATURE_FUNCTIONS: &[&str] = &["check", "docs", "lint", "test"];
+const FEATURE_FUNCTIONS: &[&str] = &["check", "docs", "lint", "rustdoc", "test"];
 const FEATURE_RUN_OPTIONS: &[&str] = &["features", "function", "noDefaultFeatures", "packages", "profile"];
 
 /// The targets `lint`, `check` and `docs` take. A target other than the machine's is checked, never linked or
@@ -105,13 +112,14 @@ const MAX_FILTER: usize = 8 << 10;
 const COVERAGE_LIMIT_SECS: u64 = 60 * 60;
 
 /// Environment names a pipeline may not set: they would change the tools rather than the build.
-const FORBIDDEN_ENV: &[&str] = &["HOME", "LD_LIBRARY_PATH", "LD_PRELOAD", "PATH", "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTUP_TOOLCHAIN", "SHELL"];
+const FORBIDDEN_ENV: &[&str] =
+    &["HOME", "LD_LIBRARY_PATH", "LD_PRELOAD", "PATH", "RUSTDOC", "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTUP_TOOLCHAIN", "SHELL"];
 
 /// The most entries any list option takes.
 const MAX_LIST: usize = 64;
 
-/// The most crates `clippy({ packages })` names: the crates a change reaches, which is every crate of a large
-/// workspace when it can't tell.
+/// The most crates `packages` names: `plan`'s `reach.crates`, which is every crate of a large workspace when it can't
+/// tell.
 const MAX_CRATES: usize = 512;
 
 /// The most sets `clippy({ sets })` takes, and the options of one.
@@ -133,7 +141,7 @@ pub(crate) struct Command {
 /// the slot's `~/.cache` (also more room than a machine's 8 GB root file system, which an Android build outgrows).
 /// Only these take one. The rest (`format`, the shell and Python checks) run as fast on a clean machine, and would
 /// hold a slot a build could use.
-const WARM: &[&str] = &["bazel", "check", "clippy", "coverage", "docs", "features", "lint", "test"];
+const WARM: &[&str] = &["bazel", "check", "clippy", "coverage", "docs", "features", "lint", "rustdoc", "test"];
 
 /// The functions whose commands read the repository's git (`git ls-files`, `git archive HEAD`, the history):
 /// shell tests do, as simee's `scripts/test-repo-rules.sh` and `scripts/ci/test-job-scope.sh` do. A clean machine's
@@ -174,12 +182,20 @@ const KIND_OPTIONS: &[&str] = &["cfg", "env", "features", "incremental", "noDefa
 /// options that change what cargo compiles. Test shards over different packages are one kind, and so are a call with
 /// `incremental: true` and one that says nothing: on a slot both build incrementally (`apps/mek/src/cmd/job/incremental.rs`).
 pub(crate) fn kind(function: &str, options: Option<&Map<String, Value>>) -> String {
-    let options: Map<String, Value> = options.map_or_default(|o| {
-        o.iter()
+    let of = |given: &Map<String, Value>| -> Map<String, Value> {
+        given
+            .iter()
             .filter(|(k, v)| KIND_OPTIONS.contains(&k.as_str()) && !(*k == "incremental" && **v == Value::Bool(true)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
-    });
+    };
+    // Each of `runs` is a build of its own, with the same options.
+    let runs = options.and_then(|o| o.get("runs")).and_then(Value::as_array);
+    let runs: Vec<Map<String, Value>> = runs.map_or_default(|r| r.iter().map(|run| run.as_object().map_or_default(of)).collect());
+    let mut options = options.map_or_default(of);
+    if runs.iter().any(|run| !run.is_empty()) {
+        options.insert("runs".to_owned(), runs.into());
+    }
     if options.is_empty() { function.to_owned() } else { format!("{function} {}", Value::Object(options)) }
 }
 
@@ -296,6 +312,10 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         "features" => {
             o.incremental(&mut env)?;
             (cargo(), o.features()?, LIMIT_SECS)
+        }
+        "rustdoc" => {
+            let (prepare, argv) = o.rustdoc()?;
+            (prepare, argv, LIMIT_SECS)
         }
         "format" => {
             let mut argv = words(&["mek", "tool", "fmt"]);
@@ -442,11 +462,15 @@ impl Options<'_> {
 
     /// A list of names, each one `ok` accepts.
     fn names(&self, key: &str, ok: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+        self.names_up_to(MAX_LIST, key, ok)
+    }
+
+    fn names_up_to(&self, most: usize, key: &str, ok: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
         let Some(given) = self.fields.get(key) else { return Ok(Vec::new()) };
         let items = given
             .as_array()
-            .filter(|a| a.len() <= MAX_LIST)
-            .ok_or_else(|| self.refuse(&format!("`{key}` is a list of at most {MAX_LIST} names")))?;
+            .filter(|a| a.len() <= most)
+            .ok_or_else(|| self.refuse(&format!("`{key}` is a list of at most {most} names")))?;
         items
             .iter()
             .map(|item| match item.as_str() {
@@ -465,7 +489,7 @@ impl Options<'_> {
     fn cargo_options(&self, fields: &Map<String, Value>, profile_flag: &str) -> Result<Vec<String>, String> {
         let inner = Options { function: self.function, fields };
         let mut argv = Vec::new();
-        let packages = inner.names("packages", plain_name)?;
+        let packages = inner.names_up_to(MAX_CRATES, "packages", plain_name)?;
         if packages.is_empty() {
             argv.push("--workspace".to_owned());
         }
@@ -609,7 +633,7 @@ impl Options<'_> {
             let mut cargo = match function {
                 "lint" => words(&["check", "--all-targets"]),
                 "check" => words(&["check"]),
-                "docs" => words(&["doc", "--no-deps"]),
+                "docs" | "rustdoc" => words(&["doc", "--no-deps"]),
                 _ => words(&["test", "--no-run"]),
             };
             cargo.extend(self.cargo_options(fields, "--profile")?);
@@ -712,6 +736,83 @@ impl Options<'_> {
         Ok((prepare, argv))
     }
 
+    /// `target` and `cfg` of the cargo command `argv` (cargo first): `--target`, cargo-xwin's command for Windows and
+    /// the `--cfg`s as the target's rustflags; and what the machine prepares for them.
+    fn target_and_cfg(
+        &self,
+        prepare: &mut Vec<Vec<String>>,
+        argv: &mut Vec<String>,
+        env: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let target = self.target()?;
+        if let Some(target) = target {
+            let add = words(&["rustup", "target", "add", target]);
+            if !prepare.contains(&add) {
+                prepare.insert(1, add);
+            }
+            argv.extend(words(&["--target", target]));
+        }
+        if target == Some(XWIN) {
+            argv.insert(1, "xwin".to_owned());
+            let cache = words(&["cargo", "xwin", "cache", "xwin"]);
+            if !prepare.contains(&cache) {
+                prepare.push(cache);
+            }
+            env.insert("XWIN_ACCEPT_LICENSE".to_owned(), "1".to_owned());
+        }
+        let cfg = self.names("cfg", cfg_name)?;
+        if !cfg.is_empty() {
+            let flags: Vec<String> = cfg.iter().flat_map(|c| ["--cfg".to_owned(), c.clone()]).collect();
+            let flags = Value::from(flags).to_string();
+            let key = target.map_or_else(|| "build.rustflags".to_owned(), |target| format!("target.{target}.rustflags"));
+            argv.extend(["--config".to_owned(), format!("{key}={flags}")]);
+        }
+        Ok(())
+    }
+
+    /// `rustdoc`'s argv and what it prepares: `mek tool rustdoc` with a `--run` for each of `runs` (or the one the
+    /// options make): the options of the call are every run's, and a run's own replace them. Each run is a `cargo doc`
+    /// for its target and features and the environment its `env` names.
+    fn rustdoc(&self) -> Result<(Vec<Vec<String>>, Vec<String>), String> {
+        let mut shared = self.fields.clone();
+        let given = shared.remove("runs");
+        let runs: Vec<Map<String, Value>> = match given {
+            None => vec![shared],
+            Some(list) => {
+                let list = list.as_array().filter(|r| (1..=MAX_RUNS).contains(&r.len()));
+                let list =
+                    list.ok_or_else(|| self.refuse(&format!("`runs` is a list of 1 to {MAX_RUNS} objects, each a target's options")))?;
+                let mut runs = Vec::new();
+                for run in list {
+                    let own = run.as_object().ok_or_else(|| self.refuse("each of `runs` is an object"))?;
+                    if let Some(key) = own.keys().find(|k| !RUSTDOC_RUN_OPTIONS.contains(&k.as_str())) {
+                        return Err(self.refuse(&format!("a run has no option `{key:.100}`")));
+                    }
+                    let mut merged = shared.clone();
+                    merged.extend(own.clone());
+                    runs.push(merged);
+                }
+                runs
+            }
+        };
+        let mut prepare = vec![rustup_show(), fetch_locked()];
+        let mut argv = words(&["mek", "tool", "rustdoc"]);
+        for fields in &runs {
+            let run = Options { function: self.function, fields };
+            let mut env = BTreeMap::new();
+            run.env(&mut env)?;
+            // `--keep-going`: every crate that has errors says so in one run, not the first one.
+            let mut cargo = words(&["cargo", "doc", "--locked", "--offline", "--no-deps", "--keep-going"]);
+            let options = run.cargo_options(fields, "--profile")?;
+            cargo.extend(options.iter().cloned());
+            run.target_and_cfg(&mut prepare, &mut cargo, &mut env)?;
+            let label = format!("{} {}", run.target()?.unwrap_or("the host target"), options.join(" "));
+            argv.push("--run".to_owned());
+            argv.push(serde_json::json!({ "label": label.trim(), "argv": cargo, "env": env }).to_string());
+        }
+        Ok((prepare, argv))
+    }
+
     /// `lint`, `check` and `docs`: prepare, argv and limit.
     fn build_command(&self, env: &mut BTreeMap<String, String>) -> Result<Steps, String> {
         if self.function == "check" && self.flag("locked")? {
@@ -730,23 +831,7 @@ impl Options<'_> {
             _ => words(&["cargo", "doc", "--locked", "--offline", "--no-deps"]),
         };
         argv.extend(self.build()?);
-        let target = self.target()?;
-        if let Some(target) = target {
-            prepare.insert(1, words(&["rustup", "target", "add", target]));
-            argv.extend(words(&["--target", target]));
-        }
-        if target == Some(XWIN) {
-            argv.insert(1, "xwin".to_owned());
-            prepare.push(words(&["cargo", "xwin", "cache", "xwin"]));
-            env.insert("XWIN_ACCEPT_LICENSE".to_owned(), "1".to_owned());
-        }
-        let cfg = self.names("cfg", cfg_name)?;
-        if !cfg.is_empty() {
-            let flags: Vec<String> = cfg.iter().flat_map(|c| ["--cfg".to_owned(), c.clone()]).collect();
-            let flags = Value::from(flags).to_string();
-            let key = target.map_or_else(|| "build.rustflags".to_owned(), |target| format!("target.{target}.rustflags"));
-            argv.extend(["--config".to_owned(), format!("{key}={flags}")]);
-        }
+        self.target_and_cfg(&mut prepare, &mut argv, env)?;
         match self.function {
             "lint" => argv.extend(words(&["--", "-D", "warnings"])),
             "docs" => {
@@ -956,6 +1041,96 @@ mod tests {
         assert!(run("features", json!({"runs": [{"function": "lint"}]})).is_err());
         assert!(run("features", json!({"runs": [{"function": "lint"}, {"function": "fmt"}]})).is_err());
         assert!(run("features", json!({"runs": [{"function": "lint"}, {"function": "lint", "target": "x"}]})).is_err());
+    }
+
+    #[test]
+    fn rustdoc_runs_each_target_as_data_and_never_takes_a_command() {
+        let got = run(
+            "rustdoc",
+            json!({
+                "profile": "ci",
+                "packages": ["a", "b"],
+                "runs": [
+                    {},
+                    {"target": "aarch64-apple-darwin", "noDefaultFeatures": true, "cfg": ["simee_no_apple_sdk"], "env": {"LIBSQLITE3_SYS_USE_PKG_CONFIG": "1"}},
+                ]
+            }),
+        )
+        .expect("rustdoc");
+        assert_eq!(&got.argv[..4], ["mek", "tool", "rustdoc", "--run"]);
+        let runs: Vec<Value> =
+            got.argv.iter().skip(1).filter(|a| a.starts_with('{')).map(|a| serde_json::from_str(a).expect("json")).collect();
+        assert_eq!(runs.len(), 2, "{:?}", got.argv);
+        assert_eq!(runs[0]["label"], "the host target --workspace".replace("--workspace", "-p a -p b --profile ci"));
+        assert_eq!(
+            runs[0]["argv"],
+            json!(["cargo", "doc", "--locked", "--offline", "--no-deps", "--keep-going", "-p", "a", "-p", "b", "--profile", "ci"])
+        );
+        assert_eq!(runs[0]["env"], json!({}));
+        assert_eq!(
+            runs[1]["argv"],
+            json!([
+                "cargo",
+                "doc",
+                "--locked",
+                "--offline",
+                "--no-deps",
+                "--keep-going",
+                "-p",
+                "a",
+                "-p",
+                "b",
+                "--no-default-features",
+                "--profile",
+                "ci",
+                "--target",
+                "aarch64-apple-darwin",
+                "--config",
+                r#"target.aarch64-apple-darwin.rustflags=["--cfg","simee_no_apple_sdk"]"#
+            ])
+        );
+        assert_eq!(runs[1]["env"], json!({"LIBSQLITE3_SYS_USE_PKG_CONFIG": "1"}));
+        assert!(got.prepare.contains(&words(&["rustup", "target", "add", "aarch64-apple-darwin"])), "{:?}", got.prepare);
+        // RUSTDOCFLAGS and RUSTDOC are the tool's, never the pipeline's.
+        assert!(!got.env.contains_key("RUSTDOCFLAGS"));
+        assert!(run("rustdoc", json!({"env": {"RUSTDOCFLAGS": "-A warnings"}})).is_err());
+        assert!(run("rustdoc", json!({"runs": [{"env": {"RUSTDOC": "x"}}]})).is_err());
+        assert!(run("rustdoc", json!({"runs": []})).is_err());
+        assert!(run("rustdoc", json!({"runs": [{"when": true}]})).is_err());
+        assert!(run("rustdoc", json!({"runs": [{"target": "x86_64-apple-darwin"}]})).is_err());
+        let one = run("rustdoc", json!({"target": "wasm32-unknown-unknown"})).expect("one run");
+        assert_eq!(one.argv.iter().filter(|a| *a == "--run").count(), 1);
+    }
+
+    #[test]
+    fn rustdoc_takes_every_crate_of_a_large_workspace_and_refuses_more_than_it_can_name() {
+        let crates = |n: usize| -> Vec<String> { (0..n).map(|i| format!("crate-{i}")).collect() };
+        let got = run("rustdoc", json!({"packages": crates(512), "runs": [{}, {"target": "aarch64-apple-darwin"}]})).expect("512 crates");
+        for given in got.argv.iter().filter(|a| a.starts_with('{')) {
+            let given: Value = serde_json::from_str(given).expect("json");
+            let argv = given["argv"].as_array().expect("argv");
+            assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 512, "none left out");
+            assert!(argv.contains(&json!("crate-511")) && !argv.contains(&json!("--workspace")));
+        }
+        let refused = run("rustdoc", json!({"packages": crates(513)})).expect_err("too many");
+        assert_eq!(refused, "rustdoc: `packages` is a list of at most 512 names");
+        assert!(run("rustdoc", json!({"runs": [{"packages": crates(513)}]})).is_err());
+    }
+
+    #[test]
+    fn calls_whose_runs_build_for_different_targets_are_different_kinds() {
+        let mac = json!({"runs": [{}, {"target": "aarch64-apple-darwin", "packages": ["a"]}]});
+        assert_eq!(kind("rustdoc", &mac), r#"rustdoc {"runs":[{},{"target":"aarch64-apple-darwin"}]}"#);
+        assert_ne!(kind("rustdoc", &mac), kind("rustdoc", &json!({"runs": [{}, {"target": "wasm32-unknown-unknown"}]})));
+        // The same build, whatever each run picks from it.
+        assert_eq!(kind("rustdoc", &mac), kind("rustdoc", &json!({"runs": [{"packages": ["b"]}, {"target": "aarch64-apple-darwin"}]})));
+        assert_eq!(kind("coverage", &json!({"floor": 80, "runs": [{"filter": "x"}, {"threads": 1}]})), "coverage");
+    }
+
+    #[test]
+    fn rustdoc_shares_one_build_for_features() {
+        let got = run("features", json!({"runs": [{"function": "docs"}, {"function": "rustdoc", "packages": ["a"]}]})).expect("features");
+        assert!(got.argv.contains(&r#"["doc","--no-deps","-p","a"]"#.to_owned()), "{:?}", got.argv);
     }
 
     #[test]

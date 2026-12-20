@@ -1,0 +1,119 @@
+# rustdoc()
+
+The doc lints of a Rust workspace, for the crates a change reaches, with nothing rendered. It replaces two
+`cargo doc --workspace --no-deps` passes with `RUSTDOCFLAGS="-D warnings"`, one with and one without
+`--document-private-items` (auto-mobile-oss/simee's `scripts/check.sh`). The call is in
+[design.md](design.md#what-a-pipeline-can-call); `mek tool rustdoc` is what the machine runs. For a laptop and pre-push, the same runner is `one-unit rustdoc <base>`
+([tinkworks/one-unit#65](https://github.com/tinkworks/one-unit/pull/65)), which also finds the crates a change reaches.
+
+```js
+rustdoc({
+  packages: p.reach.crates,   // plan({ reach: true }): the changed crates and the ones that use them
+  profile: "ci",
+  runs: [
+    {},                       // the host
+    { target: "aarch64-apple-darwin", noDefaultFeatures: true, cfg: ["simee_no_apple_sdk"], env: { LIBSQLITE3_SYS_USE_PKG_CONFIG: "1" } },
+  ],
+})
+```
+
+The options of the call are every run's, and a run's own replace them. Each run is one `cargo doc --no-deps
+--keep-going` for its target, so the host and the cross targets are one job, and one log that names each run.
+
+## Why the old check is slow
+
+`cargo doc` renders HTML. Every crate's rustdoc writes into one directory, `target/doc`, and takes an exclusive
+lock on `target/doc/.lock` to merge its part of the shared search index and crate list. On simee's owner's Mac
+the processes sat at 0 % CPU in `flock`, 1632 to 2056 s a pass (tinkworks/mek#340). The two passes also write the
+same directory with other flags, and cargo keeps one fingerprint for a crate's docs, so each pass makes the other
+stale: a warm run documents every crate twice.
+
+Nobody reads the HTML. The check needs the lints.
+
+## What it does
+
+- **Nothing is rendered, so there is no lock.** cargo runs with `RUSTDOC` naming mek, which for each crate runs
+  rustdoc with `--output-format json --emit=dep-info=<file>`: rustdoc resolves every link and checks every doc
+  comment, so every lint runs, and it writes nothing but the dep-info. Both flags are unstable; the wrapper sets
+  `RUSTC_BOOTSTRAP=1` on rustdoc alone, so cargo's own builds of the dependencies are the ones `cargo check` made.
+- **Both lint sets, once.** Each crate is linted as cargo asked and again with `--document-private-items`, at the
+  same time, and a diagnostic both report is printed once (the same lint at the same place, whichever pass worded
+  it; the first pass's words stay). The log is rustc's own format, as `cargo doc` prints it, with cargo's `could not
+  document `crate``, and the run's label, `the host target` or the target's name, above it.
+- **Only the crates named.** `packages` is `-p` for each; none is the workspace. With `plan({ reach: true })` that is
+  the crates a change reaches. It takes up to 512, and refuses more rather than check some of them.
+- **Reuse.** A crate that passed is recorded in `<target dir>/mek-rustdoc/` under a key of the toolchain, mek's
+  version, rustdoc's arguments (the target, features, `--cfg`s and lints, but not where cargo writes or looks) and
+  the bytes of each dependency's metadata, with every file and environment variable rustdoc read (its dep-info).
+  The next run answers at once while all of them are as they were. cargo looks at mtimes, so a fresh checkout makes
+  it document every crate again; this looks at what the files hold. A crate with an error is never recorded, nor is
+  one with a file that was written while rustdoc ran.
+- **Only a record answers for a crate, never cargo's freshness.** cargo calls a crate fresh when the mtimes in its
+  directory and `RUSTDOCFLAGS` are those of the last `cargo doc` in that target directory. It doesn't look at which
+  program `RUSTDOC` named, so after `docs()` it would start no rustdoc and the private items would go unread; and it
+  doesn't see a change to a file outside the crate that its docs include. So each run passes a flag with an id of its
+  own, which the wrapper takes out: every crate reaches the wrapper, whatever ran there before, and is linted or
+  answered from its record. cargo keeps one fingerprint per crate and overwrites it, so nothing piles up, and the
+  dependencies' metadata isn't built again. A `docs()` after it renders its pages as always, since its flags differ.
+
+## Which pass reports what
+
+Measured 2026-12-19 on rustc 1.100.1, `rustdoc` on one crate for each lint with one defect in it (`RUSTDOC_DEFECTS`
+in `apps/mek/tests/e2e.rs`; `rustdoc -W help` lists the lints), once plain and once with `--document-private-items`:
+
+| lint | plain | with private items |
+| --- | --- | --- |
+| `rustdoc::bare_urls`, `broken_footnote`, `broken_intra_doc_links`, `invalid_codeblock_attributes`, `invalid_html_tags`, `invalid_markdown_table`, `invalid_rust_codeblocks`, `redundant_explicit_links`, `unused_footnote_definition` | reported | reported |
+| `rustdoc::missing_crate_level_docs`, `private_doc_tests`, `unescaped_backticks` (off unless the crate warns for them) | reported | reported |
+| `rustdoc::private_intra_doc_links` | reported | reported (its note differs) |
+| any of the above in the docs of a private item | not reported | reported |
+| `rustdoc::missing_doc_code_examples` | unstable: stable rustdoc says `unknown lint` | same |
+
+So the issue's premise that `private_intra_doc_links` fires only without `--document-private-items` does not hold on
+this toolchain: it fires in both, and the second pass is the first plus the private items. One pass with private
+items would give the same set here. It is not enough to rely on: whether the first is a subset of the second is
+rustdoc's, and it changes between releases. Both are run, and the cost is small (below), so the answer is exactly
+the union of the two passes the repository runs today on any toolchain.
+
+## Measured
+
+Where: a 4-CPU, 3.8 GB cloud VM with no swap, `-j 4`, `CARGO_INCREMENTAL=0`, Linux x86-64, rustc 1.99.1 (simee's
+`rust-toolchain.toml`). What: auto-mobile-oss/simee at 4e5dbd7, 53 workspace packages, `cargo doc --locked
+--offline --workspace --no-deps` with `RUSTDOCFLAGS="-D warnings"`, then the same with `--document-private-items`
+("old", the two passes together), against `mek tool rustdoc` of one run over the same packages ("new"). Cold is
+`rm -rf target` first and includes the build of the dependencies' metadata, which both have to do. Warm is the same
+command again with nothing changed. The old and the new each have a target directory of their own. Seconds, wall clock.
+
+| scenario | old: the two `cargo doc` passes (3 runs, seconds) | new: `mek tool rustdoc` (3 runs, seconds) |
+| --- | --- | --- |
+| cold, host | 199.7, 206.0, 205.5 (each pass 85 to 88, and 112 to 121) | 80.2, 77.2, 79.8 |
+| warm, nothing changed | 405.6, 621.2, 861.3 | 2.6, 1.9, 1.8 |
+| one crate changed (`simee-aap`, which nothing uses): old documents the workspace again, new `-p simee-aap` | 1054.1, 1290.5, 1866.3 | 5.6, 0.8, 0.8 |
+| one crate and the 5 that use it (`simee-rtc`): new `-p` those 6 | the workspace again, as above | 17.5, 17.9, 17.8 |
+| cold, `aarch64-apple-darwin --no-default-features` with the `--cfg` (1 run) | 218.6 (87.5 and 131.1) | 77.9 (warm, 1.9) |
+
+The new check's cold time is the build of the dependencies' metadata that the old check also does, so most of the
+difference cold is rustdoc rendering the HTML twice. Warm, the old check renders every crate twice again, because each
+pass makes the other's output stale; the new one reads its records. The old check got slower from run to run (warm
+406, 621, 861 s), and so did the VM: the same cold new run took 79.8 s before the old runs and 105.9 s after them, so
+how much of that growth is the old command's I can't say. On the owner's Mac the same pass took 1632 to 2056 s, mostly
+in `flock`: this VM has 4 CPUs and the lock matters less with fewer crates running at once, so the gain on a larger
+machine is likely higher than here. That is not measured, and nor is CI's runner.
+
+Same diagnostics: on one simee crate given a broken link, a bare URL and a broken link and an unclosed tag in a
+private item, the old passes' errors and the new check's are the same 4 diagnostics at the same places (2026-12-19).
+
+Commands, in `/tmp/simee` with simee at 4e5dbd7 and `CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4`: old,
+`RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --workspace --no-deps`, then the same with
+`--document-private-items`; new, `mek tool rustdoc --run '{"label":"host","argv":["cargo","doc","--locked","--offline","--no-deps","--keep-going","--workspace"],"env":{}}'`
+(what the `rustdoc()` call makes of `rustdoc({})`).
+
+## What it does not do
+
+- It checks no doc test and no HTML: nothing is rendered, and doc tests are `cargo test --doc`, which no function of
+  mek runs.
+- Both flags it relies on are rustdoc's unstable ones. A toolchain that drops `--output-format json` or
+  `--emit=dep-info` fails with rustdoc's own message, and the `rustdoc()` call fails; `docs()` still works.
+- `[lints.rustdoc]` in a manifest apply as they always did: cargo passes them to rustdoc. rustdoc's flags are `-D
+  warnings` and nothing else, as `docs()` has them, so a `build.rustdocflags` in the repository's cargo config is not
+  read.
