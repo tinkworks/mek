@@ -175,6 +175,31 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   lower of it and the person's level: changing a level or undoing one needs `maintain` or `admin`, as
   settings do; vouching, reporting, retracting and hiding need `triage` or more; a `read` token writes
   nothing on these routes. Vouching and reporting, queued reports and an agent's report: [vouching.md](vouching.md).
+- **A report by someone vetted or above limits the reported person** (owner, 2026-12-20, mek#482, answer 6;
+  built: [vouching.md](vouching.md#the-limit)). It goes straight to the maintainers and puts a rate limit on the
+  reported person for a fixed 24 hours, which always ends after a day; a maintainer can lift it sooner or take
+  a stronger step (a change of level). How strict the limit is, an organization sets (the `limit` setting,
+  [settings.md](settings.md)). Anyone else's report only goes into the queue and has no effect by itself, and
+  an agent only reports, always into the queue, never with this effect. **Our own choices, not the owner's:**
+  the default strictness is the limits a stranger has, the limit never applies to a maintainer or the owner,
+  and no new limit starts within a day of the last one's end or lift on the same person. **What a limited
+  person gets, found 2026-12-20 by reading the code:** mek has few limits keyed to a person, so a limit gets
+  only these, and invents none.
+  - *Stranger's limits that are keyed to a person and so apply* (`stranger`, the default): no vouching
+    (`may_vouch` needs vetted), and what they report is queued and has no effect (`counts_as_vouched`),
+    whatever their level. Their agents are limited with them. A stricter setting, `quiet`, stops every
+    statement they would make (a vouch or a report) with a refusal that says until when; retracting their own
+    stays. Nothing else of theirs changes: their level, their token and what a level above stranger allows
+    elsewhere stay as they were, since no other part of mek reads a person's level yet (only `Moderate` is used).
+  - *Stranger's limits that are not keyed to a person, so a limit can't reach them:* the rate limits and caps
+    on `POST /api/repos/*/requests` are per client address, network and repository, for someone with no token
+    ([requests.md](requests.md)); the caps of 50 reports a project and 100 a tenant are every author's, not a
+    stranger's; `mek_core::ratelimit::Bucket` limits routes by address or by one shared bucket, not by person;
+    a fork's pull request gets no machine, decided by where its code comes from (`pull.fork`,
+    `mek_machines::decide::Origin`), never by who wrote it; and the $25 limit is mek's own. mek has no rate
+    limit for an authenticated person, no per-person cap on machines or runs, and the dispatch decision doesn't
+    know a person's level: so a limited person's pull requests, machines and API calls are not slowed. Adding
+    one would be a new rule, not a consequence of this one; it is #511.
 - **Strangers send requests, not issues.** Requests live in separate lists and storage that agents never
   read, so they can't be prompt injection. Unlike GitHub's all-or-nothing block, this lets strangers ask
   something of a project.

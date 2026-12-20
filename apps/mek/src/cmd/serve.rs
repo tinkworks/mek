@@ -168,7 +168,11 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             tracing::info!(
                 "the trust ladder and vouches on /api/owners/*/people and /api/repos/*/statements, authorized by MEK_API_TOKENS"
             );
-            Some(mek_server::people::PeopleApi::new(tokens.clone(), trust, vouches, actions).for_repositories(&served))
+            Some(
+                mek_server::people::PeopleApi::new(tokens.clone(), trust, vouches, actions)
+                    .for_repositories(&served)
+                    .with_settings(settings_store.clone()),
+            )
         }
         None => None,
     };

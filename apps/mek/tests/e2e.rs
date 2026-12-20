@@ -3016,6 +3016,105 @@ async fn vouches_on_test_backend() {
     }
 }
 
+/// The limit of a vetted person's report (mek#482), on memory and on Postgres, with requests at once: six
+/// vetted people report one person together and exactly one report starts the limit; a lift against a report
+/// that starts one leaves either a lifted limit or a running one, never a lift that didn't take; a reporter
+/// lowered while reporting leaves no limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limits_at_once_on_test_backend() {
+    use mek_settings::action::{Name, Principal};
+    use mek_settings::trust::Level;
+    use mek_settings::vouch::{Project, RecordError, Refused, Statement, Store, conformance};
+
+    async fn at_once(store: Arc<dyn Store>, trust: Arc<dyn mek_settings::trust::Store>) {
+        let name = |n: &str| Name::new(n).expect("name");
+        let acme = name("acme");
+        let project = Project::parse("acme/limits-race").expect("project");
+        for who in ["lr-a", "lr-b", "lr-c", "lr-d", "lr-e", "lr-f", "lr-low"] {
+            conformance::level(trust.as_ref(), who, Level::Vetted).await;
+        }
+        conformance::level(trust.as_ref(), "lr-max", Level::Maintainer).await;
+        let report = |by: &str, about: &str| {
+            Statement::report(project.clone(), &Principal::person(name(by)), &name(about), "rude").expect("a report")
+        };
+
+        // Six at once about one person: one starts the limit, the others are stored and limit nobody more.
+        let tries: Vec<_> = ["lr-a", "lr-b", "lr-c", "lr-d", "lr-e", "lr-f"]
+            .into_iter()
+            .map(|by| {
+                let (store, statement) = (store.clone(), report(by, "lr-tia"));
+                tokio::spawn(async move { store.record(&statement).await })
+            })
+            .collect();
+        let mut limiting = Vec::new();
+        for t in tries {
+            let entry = t.await.expect("task").expect("recorded");
+            if entry.statement.limit().is_some() {
+                limiting.push(entry);
+            }
+        }
+        assert_eq!(limiting.len(), 1, "exactly one report starts the limit: {limiting:?}");
+        let running = store.limit_of(&acme, &name("lr-tia")).await.expect("limit").expect("limited");
+        assert_eq!((running.report, running.until_ms), (limiting[0].id, limiting[0].at_ms.saturating_add(mek_settings::vouch::LIMIT_MS)));
+
+        // A lift against the report that starts a limit: lifted, or not there yet and then running.
+        for i in 0..6 {
+            let subject = format!("lr-s{i}");
+            let (lifting, reporting) = {
+                let (s1, s2, tenant, who, maintainer) =
+                    (store.clone(), store.clone(), acme.clone(), name(&subject), Principal::person(name("lr-max")));
+                let statement = report("lr-a", &subject);
+                (
+                    tokio::spawn(async move { s1.lift(&tenant, &who, &maintainer).await }),
+                    tokio::spawn(async move { s2.record(&statement).await }),
+                )
+            };
+            let (lifted, entry) = (lifting.await.expect("task"), reporting.await.expect("task").expect("recorded"));
+            assert!(entry.statement.limit().is_some(), "{subject}: nobody limits them yet");
+            let now = store.limit_of(&acme, &name(&subject)).await.expect("limit");
+            match lifted {
+                Ok(limit) => {
+                    assert_eq!(limit.report, entry.id);
+                    assert_eq!(now, None, "{subject}: what was lifted stays lifted");
+                }
+                Err(RecordError::Refused(Refused::NotLimited)) => assert_eq!(now.map(|l| l.report), Some(entry.id), "{subject}"),
+                Err(e) => panic!("{subject}: {e}"),
+            }
+        }
+
+        // A reporter lowered while reporting: whichever came first, nobody is limited after.
+        let lowering = {
+            let trust = trust.clone();
+            tokio::spawn(async move {
+                trust.change(&name("acme"), &Principal::person(name("olive")), &name("lr-low"), Level::Stranger).await.map(|_| ())
+            })
+        };
+        let reporting = {
+            let (store, statement) = (store.clone(), report("lr-low", "lr-ira"));
+            tokio::spawn(async move { store.record(&statement).await })
+        };
+        lowering.await.expect("task").expect("lowered");
+        reporting.await.expect("task").expect("recorded");
+        assert_eq!(store.limit_of(&acme, &name("lr-ira")).await.expect("limit"), None);
+    }
+
+    let clock = mek_core::clock::Fake::default();
+    let actions = Arc::new(mek_settings::action::MemStore::new(Arc::new(clock.clone())));
+    let trust = Arc::new(mek_settings::trust::MemStore::new(actions.clone()));
+    let mem = Arc::new(mek_settings::vouch::MemStore::new(Arc::new(clock.clone()), actions.clone(), trust.clone()));
+    at_once(mem, trust).await;
+    #[cfg(feature = "postgres")]
+    {
+        let Some(db) = test_database().await else { return };
+        test_migrator(Some(&db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
+        let clock = mek_core::clock::Fake::default();
+        let store = Arc::new(mek_settings::vouch::PgStore::new(pool.clone(), Arc::new(clock.clone())));
+        let trust = Arc::new(mek_settings::trust::PgStore::new(pool.clone(), Arc::new(clock.clone())));
+        at_once(store, trust).await;
+    }
+}
+
 /// Changes of level at once, on any store: each is judged on the levels at its turn, so a maintainer
 /// demoted while promoting loses exactly the changes that came after, nobody is made an owner whoever
 /// asks, and nobody changes their own level however many ask together.
@@ -3265,6 +3364,22 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     assert!(queue.contains("mek@nick about lee") && queue.contains("queued") && queue.contains("looked odd"), "{queue}");
     let usual = mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "lee"})).await.expect("list");
     assert_eq!(usual, "", "an agent's report is not among what maintainers read about lee");
+
+    // A vetted person's report limits the reported person for a day (mek#482), and a maintainer lifts it.
+    mek(PEOPLE_MAX, ("vouch", "report"), json!({"about": "nick", "reason": "rude"})).await.expect("reported");
+    let own = mek(PEOPLE_NICK, ("vouch", "limit"), json!({"about": "nick"})).await.expect("their own limit");
+    assert!(own.starts_with("nick is limited until ") && own.contains("(stranger)") && !own.contains("max"), "{own}");
+    let seen = mek(PEOPLE_MAX, ("vouch", "limit"), json!({"about": "nick"})).await.expect("a maintainer reads it");
+    assert!(seen.contains("report 3 in acme/widgets by max"), "{seen}");
+    let stopped = mek(PEOPLE_NICK, ("vouch", "add"), json!({"about": "lee"})).await.expect_err("limited");
+    assert!(stopped.contains("limited until") && !stopped.contains("max"), "{stopped}");
+    assert!(mek(PEOPLE_NICK, ("vouch", "lift"), json!({"about": "nick"})).await.expect_err("not theirs").contains("403"));
+    let lifted = mek(PEOPLE_MAX, ("vouch", "lift"), json!({"about": "nick"})).await.expect("lifted");
+    assert_eq!(lifted, "lifted the limit on nick (report 3)\n");
+    assert_eq!(mek(PEOPLE_NICK, ("vouch", "limit"), json!({"about": "nick"})).await.expect("read"), "nick is not limited\n");
+    mek(PEOPLE_NICK, ("vouch", "add"), json!({"about": "lee"})).await.expect("vouches again");
+    let said = mek(PEOPLE_MAX, ("vouch", "log"), json!({"id": 3})).await.expect("log");
+    assert!(said.contains("vouch.lift") && said.contains("user:max"), "{said}");
     srv.shutdown().await;
 }
 
@@ -3307,7 +3422,7 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let list = ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets"]));
     assert_eq!(
         list,
-        "boxes     off    server\ntrust     local  tenant\nnav       solo   server\ngrotz     -      server\npackages  all    server\n"
+        "boxes     off       server\ntrust     local     tenant\nnav       solo      server\ngrotz     -         server\npackages  all       server\nlimit     stranger  server\n"
     );
     let json: Value =
         serde_json::from_str(&ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets", "--json", "settings"])))

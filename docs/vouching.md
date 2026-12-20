@@ -6,8 +6,8 @@ recorded now and how scoring is meant to work once it comes with tot.
 
 ## What is recorded
 
-`mek_settings::vouch`, in memory or in Postgres (`mek_vouch`, migrations `000024_vouches` and
-`000028_vouch_hidden`). The owner decided its rules on 2026-12-20 (issues #76 and #476) and on mek#482:
+`mek_settings::vouch`, in memory or in Postgres (`mek_vouch`, migrations `000024_vouches`,
+`000028_vouch_hidden` and `000030_report_limit`). The owner decided its rules on 2026-12-20 (issues #76 and #476) and on mek#482:
 
 - **A statement** is a vouch or a report: who made it, about whom, in which project, when (the
   store's clock) and why, in the author's own words. A report must say why; a vouch may.
@@ -101,6 +101,80 @@ token's grant decide, the lower of the two: a `read` token writes nothing here):
   they asked about.
 
 
+## The limit
+
+Decided by the owner on 2026-12-20 (mek#482, answer 6): a report by a person who stands at vetted or above
+goes straight to the maintainers and puts a **rate limit on the reported person for a fixed 24 hours**. It
+always ends after a day; a maintainer can lift it sooner or take a stronger step (lower their level). How
+strict it is can be configured by organization (the `limit` setting, [settings.md](settings.md)). Anyone
+else's report only goes into the queue and has no effect by itself. An agent only reports, always into the
+queue, never with this effect.
+
+**Our own choices, not the owner's** (a default, the owner may override), marked as such:
+
+- the default strictness is the limits a stranger has;
+- the limit never applies to a maintainer or the owner;
+- no new limit starts within 24 hours of the end or the lift of the last one on the same person;
+- the rest of this section: how several reports, a lift, a lowered reporter and a retracted or hidden report
+  behave, and where the limit applies (the tenant).
+
+What a limited person gets, in what mek has today, is in [platform.md](platform.md) ("A report by someone
+vetted or above limits the reported person"): a stranger's limits that are keyed to a person, and a plain
+statement of those that aren't, which a limit can't reach (#511).
+
+**What it is.** A report that counts as vouched (`counts_as_vouched`, read by the store as the report is
+recorded) and is about someone who is not then a maintainer or the owner carries the limit, if none runs or has
+just ended on that person. It is stored with the report (`limit_kind` of `mek_vouch`, migration
+`000030_report_limit`) and nothing else is: **the end is the report's own time and 24 hours, read against the
+store's clock whenever the limit is used** (`vouch::Store::limit_of`), so nothing runs on a timer and nothing asks
+the database while mek is idle. It is the tenant's, not a project's: levels are kept per tenant, so a report in
+any repository of the organization limits the person in all of them.
+
+**What the limited person gets** (`stranger`, the default; `quiet` is the stricter setting): they may not
+vouch, and the refusal says that they are limited and until when (a 403 `limited`, in the same words
+everywhere, never who reported them); what they report is received and queued, whatever their level, so it
+limits nobody and counts for nothing until the limit ends. Their agents are limited with them. At `quiet` they
+may make no statement at all, vouch or report, until it ends (the same refusal; nothing is stored). Retracting
+their own statements stays. Strictness is read from the organization's setting **when the report is made** and
+stored with it: changing the setting later moves no limit that runs.
+
+**Who is told.** The limited person reads their own limit (`GET /api/owners/{owner}/people/{who}/limit`,
+`mek vouch limit WHO`): limited or not, until when, how strict. **Never who reported them**, nor which
+report. A maintainer or the owner reading it also gets the report's id, project and author. Anyone else, an
+agent, another tenant's token, asking about anyone, gets the one 403 that says nothing, whether the person
+exists or not.
+
+**Several reports.** At most one limit runs on a person in a tenant, and a second report **never extends it**:
+a report made while a limit runs, by anyone, in any project of the tenant, is stored and read by maintainers as
+any other and carries none. Nor does one start until 24 hours after the last one ended (by the clock, by a lift,
+or by one of the endings below). So nobody, however many vetted people report, keeps someone limited for ever:
+at most 24 hours of every 48, and starting another needs a vetted person who is allowed to start one then. The
+decision is made under the tenant's trust lock, so six reports at once start exactly one.
+
+**Lifting.** A maintainer or the owner (a person, never an agent, never about themselves) lifts the limit that
+runs on someone: `DELETE /api/owners/{owner}/people/{who}/limit`, `mek vouch lift WHO`, the app's "Lift a
+limit". That the one lifting is a maintainer is decided by the store, in the same transaction, on the level it
+reads then. The report stays, whole, stamped with who lifted it and when, and the action log has an entry
+(`vouch.lift`, target `vouch/OWNER/NAME/ID` of the report, so `mek vouch log ID` shows it). A lift has no undo of
+its own: it only ends what ends within a day, and a stronger step is a change of level. Once lifted, **the
+reports that stand don't restart it** and no report does for 24 hours; after that a new one by a vetted person
+may start another. With nothing to lift, the answer is a 409.
+
+**Other endings, and what comes back** (all derived when the limit is read, so a change of the facts moves it
+at once and nothing is stored again):
+
+- *the report is retracted* by its author, or *hidden* by a maintainer: the limit ends then. Shown again
+  within the day, it runs for the rest of its 24 hours;
+- *its author is lowered below vetted* (or is no longer the person they were: any reason `counts_as_vouched`
+  says no): the limit ends. If they are vetted again within the day, it runs again for the rest of it. A
+  report is a vetted person's word, and the limit is that word's effect: it is not kept when they lose it;
+- *the reported person is promoted to maintainer or the owner*: it ends. They are never limited;
+
+Tests: `vouch::conformance::limits` (memory and Postgres, with the fake clock for the 24 hours, the second
+reporter, the lift, the lowered reporter, the retracted and hidden report and the maintainer), the routes in
+`mek-server`'s `people` tests, `vouch limit` and `vouch lift` in the e2e suite and, on both stores, a report
+against a lift and six reports at once (`limits_at_once_on_test_backend`).
+
 ## The version before
 
 A queued report is stored under the kind `queued-report`, which the version before this one doesn't know:
@@ -114,6 +188,11 @@ migrate` and `mek serve` (which exits) then say "dirty at version 29" until it i
 (`SELECT tenant FROM mek_trust WHERE level = 'owner' GROUP BY tenant HAVING count(*) > 1`); decide which
 is the owner and fix the other's row by hand; `mek migrate force 28`; run the migrations again. The
 migration's own comment says the same.
+
+`000030_report_limit` adds three nullable columns (`limit_kind`, `lifted_by`, `lifted_at_ms`) and an index to
+`mek_vouch`. The version before reads rows by name and ignores them, so a rollback leaves reports that limit
+nobody (a limit running at the time just stops), and a lift is still in the action log. Its down drops the
+columns and the index, not the reports.
 
 ## Scoring (design, not built)
 

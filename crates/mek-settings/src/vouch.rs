@@ -44,6 +44,16 @@
 //! retraction), which both stores run inside the record's lock or transaction, so the memory store and
 //! Postgres refuse the same things. [`MemStore`] is for tests and a server without a database;
 //! [`PgStore`] (feature `postgres`) is the same contract on Postgres, checked by [`conformance`].
+//!
+//! **The limit** (the owner's decision of 2026-12-20, mek#482, answer 6; docs/vouching.md, "The limit"): a report
+//! by someone who counts as vouched puts a rate limit on the reported person for [`LIMIT_MS`], 24 hours, not a
+//! moment more. It is stored with the report ([`Statement::limit`], decided by the store when it records, on
+//! the levels it reads then) and nothing else is stored: the end is the report's own time and the store's
+//! clock, read when the limit is used ([`Store::limit_of`]), so no timer runs. At most one limit runs for a
+//! person in a tenant, and none starts within [`COOLDOWN_MS`] of the last one's end or lift, so a second
+//! report never extends it and nobody is kept limited for ever. A maintainer lifts it ([`Store::lift`]). It
+//! ends at once when the report is retracted or hidden, or when its author stops counting as vouched, and
+//! it never applies to a maintainer or the owner.
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::action::{self, Action, Name, Principal};
@@ -65,6 +75,120 @@ pub const MAX_LIST: usize = 100;
 /// The action log's `what` for hiding a report, and for showing it again.
 pub const HIDE: &str = "vouch.hide";
 pub const UNHIDE: &str = "vouch.unhide";
+
+/// The action log's `what` for lifting a limit, on the report that put it there.
+pub const LIFT: &str = "vouch.lift";
+
+/// How long a report's limit lasts: 24 hours, always (the owner, mek#482).
+pub const LIMIT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long after a limit ended, or was lifted, no report starts another on the same person. Our own choice
+/// (not the owner's), so that a second reporter, or a first one after a maintainer's lift, can't keep someone
+/// limited for ever: at most half of any time.
+pub const COOLDOWN_MS: u64 = LIMIT_MS;
+
+/// How strict a limit is: an organization's setting (`limit`, [`crate::Key::Limit`]), read when the report
+/// is made and stored with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Strictness {
+    /// What a stranger has (our own default): no vouching, and what the limited person reports is queued.
+    #[default]
+    Stranger,
+    /// A stranger's, and they make no statement at all, vouch or report, until it ends.
+    Quiet,
+}
+
+impl Strictness {
+    pub const ALL: &'static [Strictness] = &[Strictness::Stranger, Strictness::Quiet];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Strictness::Stranger => "stranger",
+            Strictness::Quiet => "quiet",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Strictness> {
+        Strictness::ALL.iter().copied().find(|s| s.name() == name)
+    }
+
+    /// A strictness as stored; one this build doesn't know (a newer mek wrote it) is the default.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn stored(name: &str) -> Strictness {
+        Strictness::named(name).unwrap_or_default()
+    }
+}
+
+impl fmt::Display for Strictness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A limit that runs on a person: which report put it there, how strict it is and when it ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limit {
+    /// The report that put it there, and where.
+    pub report: u64,
+    pub project: Project,
+    /// Who reported. Told to maintainers only, never to the limited person.
+    pub reporter: Name,
+    pub strictness: Strictness,
+    /// When it ends on its own, ms since 1970: the report's time and [`LIMIT_MS`].
+    pub until_ms: u64,
+}
+
+/// What the store knows, when it records a statement, besides the author's level: whether the author is
+/// limited, and what a report would start.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Around {
+    /// The author's own limit, as it is now: how strict and until when.
+    pub limited: Option<(Strictness, u64)>,
+    /// The level of the person a report is about.
+    pub subject_level: Level,
+    /// Whether a limit runs on that person, or one ended or was lifted within [`COOLDOWN_MS`].
+    pub cooling: bool,
+}
+
+/// When the limit of a report ended or ends: its own 24 hours, or the moment it was lifted, retracted or hidden if
+/// that was earlier.
+fn limit_end(at_ms: u64, stops: [Option<u64>; 3]) -> u64 {
+    stops.into_iter().flatten().fold(at_ms.saturating_add(LIMIT_MS), u64::min)
+}
+
+/// The limit that runs now among `effects` (the reports about one person that carry one), if any: the one whose
+/// report still stands, isn't lifted or hidden, is within its 24 hours and whose author still counts as
+/// vouched on `reporter_level`; and never on someone who is now a maintainer or the owner.
+fn running(effects: &[&Entry], now: u64, subject_level: Level, reporter_level: impl Fn(&Name) -> Level) -> Option<Limit> {
+    if subject_level >= Level::Maintainer {
+        return None;
+    }
+    effects.iter().find_map(|e| {
+        let strictness = e.statement.limit?;
+        let until_ms = e.limit_end_ms()?;
+        let runs = until_ms > now && counts_as_vouched(reporter_level(&e.statement.author));
+        runs.then(|| Limit {
+            report: e.id,
+            project: e.statement.project.clone(),
+            reporter: e.statement.author.clone(),
+            strictness,
+            until_ms,
+        })
+    })
+}
+
+/// Whether a limit on someone ran or ended within [`COOLDOWN_MS`] of `now`, as `effects` tell.
+fn cooling(effects: &[&Entry], now: u64) -> bool {
+    effects.iter().filter_map(|e| e.limit_end_ms()).any(|end| end.saturating_add(COOLDOWN_MS) > now)
+}
+
+/// The person a statement's author stands for: themselves, or the person of an agent (`agent@person`).
+fn person_of(author: &Name) -> Name {
+    match agent_of(author) {
+        Some(person) => Name::new(person).unwrap_or_else(|_| author.clone()),
+        None => author.clone(),
+    }
+}
 
 /// The action log's target for statement `id` of `project`.
 pub fn target(project: &Project, id: u64) -> String {
@@ -207,6 +331,13 @@ pub enum Refused {
     TooManyReports,
     #[error("only a maintainer or the owner hides or shows a report")]
     NotMaintainer,
+    /// The author is limited until this time, ms since 1970 (the store's clock).
+    #[error("you are limited until {0} (ms since 1970): this is not recorded")]
+    Limited(u64),
+    #[error("no limit runs on that person")]
+    NotLimited,
+    #[error("nobody lifts a limit on themselves")]
+    OwnLimit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -281,6 +412,12 @@ pub struct Statement {
     reason: Option<String>,
     /// A report that goes to the queue (see the module's docs). Never a vouch.
     queued: bool,
+    /// How strict a limit this report puts on its subject, if the store judged that it does (see the
+    /// module's docs). Only a report that isn't queued, and only [`Statement::judged`] sets it.
+    limit: Option<Strictness>,
+    /// How strict a limit the report would put, if it does: the organization's setting, read by the caller.
+    /// Not stored; what was judged is [`Statement::limit`].
+    asks: Strictness,
 }
 
 impl Statement {
@@ -301,16 +438,42 @@ impl Statement {
         Statement::checked(project, Kind::Report, by, subject, reason(why)?, queued)
     }
 
+    /// Puts the limit a report would carry at `strictness`, the organization's setting. A vouch carries none.
+    #[must_use]
+    pub fn limited_as(mut self, strictness: Strictness) -> Statement {
+        self.asks = strictness;
+        self
+    }
+
+    /// The person whose limit applies to this statement: its author, or for an agent, the person it acts for.
+    pub fn person(&self) -> Name {
+        person_of(&self.author)
+    }
+
     /// This statement as its author's `level`, read by the store when it records, makes it: a vouch needs
     /// a vetted author ([`may_vouch`]); a report is queued unless its author counts as vouched
     /// ([`counts_as_vouched`]), an agent's always is. Whatever `queued` said before, it can only be lowered.
-    pub(crate) fn judged(&self, level: Level) -> Result<Statement, Invalid> {
+    ///
+    /// `around` is what else the store read in the same step. A limited author is a stranger to the rules
+    /// above and may not vouch ([`Refused::Limited`]; at [`Strictness::Quiet`] they may not report either). A
+    /// report that isn't queued carries a limit unless its subject is a maintainer or the owner, or one
+    /// runs on them or has just ended.
+    pub(crate) fn judged(&self, level: Level, around: &Around) -> Result<Statement, Refused> {
         let mut judged = self.clone();
+        let mut level = level;
+        if let Some((strictness, until)) = around.limited {
+            if strictness == Strictness::Quiet || self.kind == Kind::Vouch {
+                return Err(Refused::Limited(until));
+            }
+            level = Level::Stranger;
+        }
         match self.kind {
-            Kind::Vouch if !may_vouch(level) => return Err(Invalid::NotVetted),
+            Kind::Vouch if !may_vouch(level) => return Err(Invalid::NotVetted.into()),
             Kind::Vouch => judged.queued = false,
             Kind::Report => judged.queued = self.by_agent() || !counts_as_vouched(level),
         }
+        judged.limit = (self.kind == Kind::Report && !judged.queued && around.subject_level < Level::Maintainer && !around.cooling)
+            .then_some(self.asks);
         judged.check()?;
         Ok(judged)
     }
@@ -324,7 +487,8 @@ impl Statement {
         queued: bool,
     ) -> Result<Statement, Invalid> {
         let author = if kind == Kind::Report { reporter(by)? } else { author(by)? };
-        let statement = Statement { project, kind, author, subject: person(subject)?, reason, queued };
+        let statement =
+            Statement { project, kind, author, subject: person(subject)?, reason, queued, limit: None, asks: Strictness::default() };
         statement.check()?;
         Ok(statement)
     }
@@ -383,6 +547,11 @@ impl Statement {
         self.reason.as_deref()
     }
 
+    /// How strict a limit this report puts on its subject, if the store judged that it puts one.
+    pub fn limit(&self) -> Option<Strictness> {
+        self.limit
+    }
+
     /// Whether it is in the queue, not in what maintainers read about the person.
     pub fn queued(&self) -> bool {
         self.queued
@@ -425,9 +594,20 @@ pub struct Entry {
     pub retracted_at_ms: Option<u64>,
     /// Who hid it and when, for a report a maintainer hid; `None` while it is shown.
     pub hidden: Option<Hidden>,
+    /// Who lifted the limit it put on its subject and when; `None` while nobody did, and for a report that
+    /// put none.
+    pub lifted: Option<Hidden>,
 }
 
 impl Entry {
+    /// When the limit this report put on its subject ends, or ended: after [`LIMIT_MS`], or sooner if it was
+    /// lifted, retracted or hidden. `None` for a report that put none. It is a time: nothing wakes at it.
+    pub fn limit_end_ms(&self) -> Option<u64> {
+        self.statement.limit?;
+        let stops = [self.lifted.as_ref().map(|l| l.at_ms), self.retracted_at_ms, self.hidden.as_ref().map(|h| h.at_ms)];
+        Some(limit_end(self.at_ms, stops))
+    }
+
     pub fn stands(&self) -> bool {
         self.retracted_at_ms.is_none()
     }
@@ -476,6 +656,13 @@ impl Entry {
         Ok(())
     }
 
+    /// The action log's entry for lifting the limit it put on its subject. Not undone by a step of its own:
+    /// the limit would have ended within the day, and a stronger step is a change of level.
+    pub(crate) fn lifting(&self, by: &Principal) -> Result<Action, RecordError> {
+        let undo = "a lift is not undone: it only ends what ends within a day; a stronger step is a change of level";
+        Action::done(by.clone(), LIFT, &target(&self.statement.project, self.id), undo).map_err(|e| RecordError::Store(e.to_string()))
+    }
+
     /// The action log's entry for hiding or showing it: by `by`, with how to reverse it.
     fn moderation(&self, by: &Principal, hide: bool) -> Result<Action, RecordError> {
         let (what, undo) = if hide { (HIDE, "unhide") } else { (UNHIDE, "hide") };
@@ -521,6 +708,15 @@ pub trait Store: Send + Sync {
     /// a maintainer or the owner opens. Nothing else reads them, and [`Store::about`] never returns one.
     /// That the reader is one of them is decided before the store is asked.
     fn queue<'a>(&'a self, project: &'a Project, limit: usize, before: Option<u64>) -> BoxFut<'a, Result<Vec<Entry>, StoreError>>;
+
+    /// The limit that runs on `person` in `tenant` now, by the store's clock, if one does: put there by a
+    /// report of any project of the tenant (see the module's docs). Nothing is stored for it but the report.
+    fn limit_of<'a>(&'a self, tenant: &'a Name, person: &'a Name) -> BoxFut<'a, Result<Option<Limit>, StoreError>>;
+
+    /// Lifts the limit that runs on `subject` in `tenant`, as `by`, a maintainer or the owner the store reads
+    /// as one in the same step: the report stays, stamped with who lifted it and when, and the action log's
+    /// entry [`LIFT`] is written with it. Answers the limit as it was. [`Refused::NotLimited`] if none runs.
+    fn lift<'a>(&'a self, tenant: &'a Name, subject: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Limit, RecordError>>;
 }
 
 /// How many entries a read returns for `limit`: that many, at most [`MAX_LIST`] plus one, so that a caller
@@ -550,9 +746,29 @@ impl MemStore {
 
     /// `who`'s level in `project`'s tenant, as it is now.
     fn level_of(&self, project: &Project, who: &Name) -> Result<Level, RecordError> {
-        let tenant = Name::new(project.owner()).map_err(|e| RecordError::Store(e.to_string()))?;
+        self.level_in(project.owner(), who)
+    }
+
+    /// `who`'s level in `tenant`, as it is now.
+    fn level_in(&self, tenant: &str, who: &Name) -> Result<Level, RecordError> {
+        let tenant = Name::new(tenant).map_err(|e| RecordError::Store(e.to_string()))?;
         Ok(self.trust.level_now(&tenant, who))
     }
+
+    /// As [`MemStore::level_in`], for a name known to be good: a tenant that isn't one is a stranger's level.
+    fn level_now(&self, tenant: &str, who: &Name) -> Level {
+        self.level_in(tenant, who).unwrap_or(Level::Stranger)
+    }
+}
+
+/// The reports about `subject` in `tenant` that put a limit on them, in the order they were made.
+fn effects<'e>(entries: &'e [Entry], tenant: &str, subject: &Name) -> Vec<&'e Entry> {
+    let mut found: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| e.statement.limit.is_some() && e.statement.project.owner() == tenant && e.statement.subject == *subject)
+        .collect();
+    found.reverse();
+    found
 }
 
 impl Store for MemStore {
@@ -560,13 +776,20 @@ impl Store for MemStore {
         Box::pin(async move {
             statement.check()?;
             let mut entries = mek_core::clock::lock(&self.entries);
+            let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
             // Judged on the author's level as it is now, with the entries locked: a level that moved while
-            // the caller waited for the body of a request is the one that counts.
-            let statement = &statement.judged(if statement.by_agent() {
-                Level::Stranger
-            } else {
-                self.level_of(&statement.project, &statement.author)?
-            })?;
+            // the caller waited for the body of a request is the one that counts. So are the limit on the author
+            // and the one that may start on the subject.
+            let tenant = statement.project.owner();
+            let (person, level) = (statement.person(), self.level_in(tenant, &statement.author)?);
+            let own = running(&effects(&entries, tenant, &person), at_ms, self.level_in(tenant, &person)?, |n| self.level_now(tenant, n));
+            let about = effects(&entries, tenant, &statement.subject);
+            let around = Around {
+                limited: own.map(|l| (l.strictness, l.until_ms)),
+                subject_level: self.level_in(tenant, &statement.subject)?,
+                cooling: cooling(&about, at_ms),
+            };
+            let statement = &statement.judged(if statement.by_agent() { Level::Stranger } else { level }, &around)?;
             let standing = entries.iter().find(|e| {
                 e.stands()
                     && e.statement.project == statement.project
@@ -587,13 +810,7 @@ impl Store for MemStore {
                 return Err(Refused::TooManyReports.into());
             }
             let id = u64::try_from(entries.len()).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| RecordError::Store("full".into()))?;
-            let entry = Entry {
-                id,
-                at_ms: now_ms(self.clock.as_ref()).map_err(RecordError::Store)?,
-                statement: statement.clone(),
-                retracted_at_ms: None,
-                hidden: None,
-            };
+            let entry = Entry { id, at_ms, statement: statement.clone(), retracted_at_ms: None, hidden: None, lifted: None };
             entries.push(entry.clone());
             Ok(entry)
         })
@@ -664,6 +881,38 @@ impl Store for MemStore {
             Ok(entries.iter().rev().filter(queued).take(page(limit)).cloned().collect())
         })
     }
+
+    fn limit_of<'a>(&'a self, tenant: &'a Name, person: &'a Name) -> BoxFut<'a, Result<Option<Limit>, StoreError>> {
+        Box::pin(async move {
+            let at_ms = now_ms(self.clock.as_ref()).map_err(StoreError::Store)?;
+            let entries = mek_core::clock::lock(&self.entries);
+            let subject = self.trust.level_now(tenant, person);
+            Ok(running(&effects(&entries, tenant.as_str(), person), at_ms, subject, |n| self.level_now(tenant.as_str(), n)))
+        })
+    }
+
+    fn lift<'a>(&'a self, tenant: &'a Name, subject: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Limit, RecordError>> {
+        Box::pin(async move {
+            let who = author(by)?;
+            let mut entries = mek_core::clock::lock(&self.entries);
+            if self.level_in(tenant.as_str(), &who)? < Level::Maintainer {
+                return Err(Refused::NotMaintainer.into());
+            }
+            if who == *subject {
+                return Err(Refused::OwnLimit.into());
+            }
+            let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
+            let subject_level = self.level_in(tenant.as_str(), subject)?;
+            let limit = running(&effects(&entries, tenant.as_str(), subject), at_ms, subject_level, |n| self.level_now(tenant.as_str(), n))
+                .ok_or(Refused::NotLimited)?;
+            let entry = usize::try_from(limit.report).ok().and_then(|i| i.checked_sub(1)).and_then(|i| entries.get_mut(i));
+            let Some(entry) = entry else { return Err(Refused::Unknown(limit.report).into()) };
+            // The entry first: if the log refuses, nothing is lifted.
+            self.actions.append_now(&entry.lifting(by)?).map_err(|e| RecordError::Store(e.to_string()))?;
+            entry.lifted = Some(Hidden { by: who, at_ms });
+            Ok(limit)
+        })
+    }
 }
 
 /// The [`Store`] contract, for the e2e suite to run on memory and on Postgres. It expects an empty
@@ -671,8 +920,8 @@ impl Store for MemStore {
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
     use super::{
-        Entry, HIDE, Invalid, Kind, Level, MAX_LIST, MAX_REPORTS, MAX_REPORTS_IN_TENANT, Name, Principal, Project, RecordError, Refused,
-        Statement, Store, UNHIDE, target,
+        COOLDOWN_MS, Entry, HIDE, Invalid, Kind, LIFT, LIMIT_MS, Level, MAX_LIST, MAX_REPORTS, MAX_REPORTS_IN_TENANT, Name, Principal,
+        Project, RecordError, Refused, Statement, Store, Strictness, UNHIDE, target,
     };
     use crate::action;
     use crate::trust;
@@ -805,6 +1054,7 @@ pub mod conformance {
         queued_reports(store, trust).await;
         judged_when_recorded(store, trust).await;
         reports_are_bounded(store, trust).await;
+        limits(store, clock, actions, trust).await;
     }
 
     /// Decided on mek#482: a report by someone who counts as vouched is in what maintainers read about the
@@ -1007,6 +1257,172 @@ pub mod conformance {
         let log = actions.log(&target(&p, report.id), action::MAX_LOG).await.expect("log");
         assert_eq!(log.iter().map(|e| e.action.what.as_str()).collect::<Vec<_>>(), vec![UNHIDE, HIDE]);
         assert_eq!(ids(&store.about(&p, &bob_name, MAX_LIST, false, None).await.expect("about")), vec![report.id]);
+    }
+
+    /// Decided on mek#482 (answer 6): a report by someone who counts as vouched limits the reported person
+    /// for 24 hours by the store's clock, always; a second report doesn't extend it; a maintainer lifts it;
+    /// it ends when its report is retracted or hidden or its author is lowered; it never applies to a
+    /// maintainer. And our own choices: no new limit within a day of the last one's end or lift, and the
+    /// default strictness is a stranger's.
+    #[expect(clippy::too_many_lines, reason = "one story, told in order")]
+    pub async fn limits(store: &dyn Store, clock: &Fake, actions: &dyn action::Store, trust: &dyn trust::Store) {
+        let p = project("acme/limits");
+        let (acme, hour) = (name("acme"), Duration::from_secs(3600));
+        let ends = |at_ms: u64| at_ms.saturating_add(LIMIT_MS);
+        for (person, to) in
+            [("lia", Level::Vetted), ("lou", Level::Vetted), ("lyn", Level::Vetted), ("lex", Level::Vetted), ("tia", Level::Vetted)]
+        {
+            level(trust, person, to).await;
+        }
+        level(trust, "ned", Level::Maintainer).await;
+        let (lia, lou, lyn, lex, tia, ned) = (who("lia"), who("lou"), who("lyn"), who("lex"), who("tia"), who("ned"));
+        let tia_name = name("tia");
+        let limit_of = async |person: &Name| store.limit_of(&acme, person).await.expect("limit");
+        let report =
+            async |by: &Principal, about: &str| store.record(&Statement::report(p.clone(), by, &name(about), "rude").expect("ok")).await;
+        assert_eq!(limit_of(&tia_name).await, None);
+
+        // A report by a vetted person limits for 24 hours from the report; one by a stranger doesn't (it is queued).
+        let first = report(&lia, "tia").await.expect("recorded");
+        assert_eq!(first.statement.limit, Some(Strictness::Stranger), "the default strictness is a stranger's");
+        let until = ends(first.at_ms);
+        let running = limit_of(&tia_name).await.expect("limited");
+        assert_eq!((running.report, running.until_ms, running.strictness), (first.id, until, Strictness::Stranger));
+        assert_eq!(running.reporter.as_str(), "lia");
+        assert_eq!(limit_of(&name("zed")).await, None, "nobody else");
+        let stranger = report(&who("uma"), "zed").await.expect("recorded");
+        assert!(stranger.statement.queued() && stranger.statement.limit.is_none());
+        assert_eq!(limit_of(&name("zed")).await, None, "a queued report has no effect by itself");
+        // An agent's report never does either.
+        let agent = Principal::agent(name("waaagh"), name("lia"), name("g1"));
+        assert_eq!(report(&agent, "zed").await.expect("recorded").statement.limit, None);
+
+        // What a stranger has, for the limited person: no vouching, and their report is queued, whatever
+        // their level, and puts no limit on anyone.
+        assert_eq!(
+            refused(store.record(&Statement::vouch(p.clone(), &tia, &name("zed"), None).expect("ok")).await),
+            Refused::Limited(until)
+        );
+        let theirs = report(&tia, "zed").await.expect("recorded");
+        assert!(theirs.statement.queued() && theirs.statement.limit.is_none());
+        assert_eq!(limit_of(&name("zed")).await, None);
+        // Their agent is limited with them.
+        let tias_agent = Principal::agent(name("waaagh"), name("tia"), name("g1"));
+        assert_eq!(report(&tias_agent, "zed2").await.expect("recorded").statement.limit, None);
+        // Still a retraction is theirs.
+        store.retract(&p, theirs.id, &tia).await.expect("a limited person retracts");
+
+        // A second report, by someone else or in another project of the tenant, extends nothing.
+        clock.advance(hour);
+        let second = report(&lou, "tia").await.expect("recorded");
+        assert_eq!(second.statement.limit, None);
+        let elsewhere =
+            store.record(&Statement::report(project("acme/gadgets"), &lyn, &tia_name, "rude").expect("ok")).await.expect("recorded");
+        assert_eq!(elsewhere.statement.limit, None);
+        assert_eq!(limit_of(&tia_name).await.map(|l| (l.report, l.until_ms)), Some((first.id, until)));
+        // Another tenant's people are strangers there: no limit.
+        let other =
+            store.record(&Statement::report(project("other/limits"), &lia, &tia_name, "rude").expect("ok")).await.expect("recorded");
+        assert_eq!(other.statement.limit, None);
+        assert_eq!(store.limit_of(&name("other"), &tia_name).await.expect("limit"), None);
+
+        // It ends by the clock, at the millisecond, with nothing stored changing.
+        let to_end = Duration::from_millis(until.saturating_sub(ms(clock)));
+        clock.advance(to_end.saturating_sub(Duration::from_millis(1)));
+        assert!(limit_of(&tia_name).await.is_some(), "a millisecond before the end");
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(limit_of(&tia_name).await, None, "after 24 hours");
+        assert!(store.record(&Statement::vouch(p.clone(), &tia, &name("zed"), None).expect("ok")).await.is_ok(), "no longer limited");
+        store.retract(&p, second.id, &lou).await.expect("retracted");
+
+        // No new limit within a day of the end, by anyone; then one again.
+        assert_eq!(report(&lex, "tia").await.expect("recorded").statement.limit, None, "cooling down");
+        store.retract(&p, store.about(&p, &tia_name, MAX_LIST, false, None).await.expect("about")[0].id, &lex).await.expect("retracted");
+        clock.advance(Duration::from_millis(COOLDOWN_MS));
+        let again = report(&lex, "tia").await.expect("recorded");
+        assert_eq!(again.statement.limit, Some(Strictness::Stranger));
+        assert_eq!(limit_of(&tia_name).await.map(|l| l.until_ms), Some(ends(again.at_ms)));
+
+        // A maintainer lifts it: only a maintainer, never for themselves, never an agent; logged; the report stays.
+        assert_eq!(refused_lift(store.lift(&acme, &tia_name, &lia).await), Refused::NotMaintainer);
+        assert_eq!(refused_lift(store.lift(&acme, &name("ned"), &ned).await), Refused::OwnLimit);
+        let bot = Principal::agent(name("waaagh"), name("ned"), name("g1"));
+        assert_eq!(refused_lift(store.lift(&acme, &tia_name, &bot).await), Refused::Invalid(Invalid::Agent));
+        assert_eq!(refused_lift(store.lift(&acme, &name("zed"), &ned).await), Refused::NotLimited);
+        clock.advance(hour);
+        let lifted = store.lift(&acme, &tia_name, &who("Ned")).await.expect("lifted");
+        assert_eq!(lifted.report, again.id);
+        assert_eq!(limit_of(&tia_name).await, None);
+        let stored = store.about(&p, &tia_name, MAX_LIST, false, None).await.expect("about");
+        let stored = stored.iter().find(|e| e.id == again.id).expect("the report stays");
+        assert_eq!(stored.lifted.as_ref().map(|l| (l.by.as_str(), l.at_ms)), Some(("ned", ms(clock))));
+        assert_eq!(stored.statement, again.statement, "the report is whole");
+        let log = actions.log(&target(&p, again.id), action::MAX_LOG).await.expect("log");
+        assert_eq!((log.len(), log[0].action.what.as_str(), &log[0].action.principal), (1, LIFT, &ned));
+        assert_eq!(refused_lift(store.lift(&acme, &tia_name, &ned).await), Refused::NotLimited, "once");
+        // Lifted, no report restarts it within a day of the lift; after that one may.
+        assert_eq!(report(&lyn, "tia").await.expect("recorded").statement.limit, None);
+        clock.advance(Duration::from_millis(COOLDOWN_MS));
+        let later = report(&who("lev"), "tia").await.expect("recorded");
+        assert_eq!(later.statement.limit, None, "lev is a stranger");
+        level(trust, "lev", Level::Vetted).await;
+        store.retract(&p, later.id, &who("lev")).await.expect("retracted");
+        let later = report(&who("lev"), "tia").await.expect("recorded");
+        assert_eq!(later.statement.limit, Some(Strictness::Stranger));
+
+        // A retracted report ends its limit at once.
+        assert!(limit_of(&tia_name).await.is_some());
+        clock.advance(hour);
+        store.retract(&p, later.id, &who("lev")).await.expect("retracted");
+        assert_eq!(limit_of(&tia_name).await, None);
+
+        // A reporter lowered below vetted during the day: it ends; vetted again within the day, it runs again.
+        level(trust, "mo", Level::Vetted).await;
+        let ira = name("ira");
+        let by_mo = report(&who("mo"), "ira").await.expect("recorded");
+        assert_eq!(limit_of(&ira).await.map(|l| l.report), Some(by_mo.id));
+        level(trust, "mo", Level::Stranger).await;
+        assert_eq!(limit_of(&ira).await, None, "its author no longer counts as vouched");
+        level(trust, "mo", Level::Vetted).await;
+        assert_eq!(limit_of(&ira).await.map(|l| l.until_ms), Some(ends(by_mo.at_ms)));
+
+        // A report hidden during the day ends its limit; shown again within the day, it runs again.
+        let mia = who("ned");
+        store.hide(&p, by_mo.id, &mia, true).await.expect("hidden");
+        assert_eq!(limit_of(&ira).await, None);
+        store.hide(&p, by_mo.id, &mia, false).await.expect("shown");
+        assert!(limit_of(&ira).await.is_some());
+
+        // Never a maintainer or the owner: a report about one carries none, and one promoted meanwhile is none.
+        for subject in ["ned", "olive"] {
+            assert_eq!(report(&lia, subject).await.expect("recorded").statement.limit, None, "{subject}");
+        }
+        level(trust, "pia", Level::Vetted).await;
+        let pia = report(&who("lou"), "pia").await.expect("recorded");
+        assert_eq!(pia.statement.limit, Some(Strictness::Stranger));
+        level(trust, "pia", Level::Maintainer).await;
+        assert_eq!(limit_of(&name("pia")).await, None);
+
+        // A stricter organization: the limited person says nothing at all until it ends, and still retracts.
+        level(trust, "quin", Level::Vetted).await;
+        let quin = who("quin");
+        let strict = Statement::report(p.clone(), &who("lyn"), &name("quin"), "rude").expect("ok").limited_as(Strictness::Quiet);
+        let strict = store.record(&strict).await.expect("recorded");
+        assert_eq!(strict.statement.limit, Some(Strictness::Quiet));
+        let quiet = Refused::Limited(ends(strict.at_ms));
+        assert_eq!(refused(store.record(&Statement::report(p.clone(), &quin, &name("zed"), "why").expect("ok")).await), quiet);
+        assert_eq!(refused(store.record(&Statement::vouch(p.clone(), &quin, &name("zed"), None).expect("ok")).await), quiet);
+        let quins_agent = Principal::agent(name("waaagh"), name("quin"), name("g1"));
+        assert_eq!(refused(store.record(&Statement::report(p.clone(), &quins_agent, &name("zed"), "why").expect("ok")).await), quiet);
+        clock.advance(Duration::from_millis(LIMIT_MS));
+        store.record(&Statement::report(p.clone(), &quin, &name("zed"), "why").expect("ok")).await.expect("limited no longer");
+    }
+
+    fn refused_lift(r: Result<super::Limit, RecordError>) -> Refused {
+        match r {
+            Err(RecordError::Refused(r)) => r,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     /// A statement built by hand, past the constructors, gets the same refusals from the store.

@@ -32,10 +32,13 @@ const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
 /// The trust ladder and vouches (`people`), only with `MEK_API_TOKENS`.
 fn people_routes(app: Router<AppState>) -> Router<AppState> {
-    use people::{hide, list, log, queue, report_on, retract, set, set_agent, show, statement_log, statements, undo, view, vouch_for};
+    use people::{
+        hide, lift, limit, list, log, queue, report_on, retract, set, set_agent, show, statement_log, statements, undo, view, vouch_for,
+    };
     app.route("/api/owners/{owner}/people", get(list))
         .route("/api/owners/{owner}/people/{who}", get(view).put(set))
         .route("/api/owners/{owner}/people/{who}/agents/{agent}", put(set_agent))
+        .route("/api/owners/{owner}/people/{who}/limit", get(limit).delete(lift))
         .route("/api/owners/{owner}/people/{who}/log", get(log))
         .route("/api/owners/{owner}/actions/{id}/undo", post(undo))
         .route("/api/repos/{owner}/{repo}/vouches", post(vouch_for))
