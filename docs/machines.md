@@ -75,10 +75,16 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   come: a second over the 90th percentile of the repository's last 100 acquisitions (a free slot counts as zero;
   `Slots::patience`, the owner's rule of 2026-12-19), and never past 90 s (`commands::WARM_PATIENCE`, before any is
   seen): on simee a warm slot's clippy answers in 1.4 s and a clean machine's in about 2 minutes. So a clean machine
-  starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, it gets a clean machine. A `bazel` job,
-  which a clean machine's disk can't hold, waits for as long as it takes (`commands::needs_room`); a repository with
-  no slots gives every job a clean machine at once. A start that got no answer may be running the job, so it gets
-  no second machine.
+  starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, or its
+  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it gets a spare or a clean machine.
+  A `bazel` job or a box, which a clean machine's disk can't hold (`commands::needs_room`, `Wait::Always`), never does:
+  it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 60 s, an
+  update or a start Fly refuses) it takes one again, this slot or another, after 5 s. All its tries together wait at
+  most 5 minutes (`fly::SLOT_LIMIT`, a choice: simee's own check waits 900 s). Past it the job has no machine and its
+  check says "no slot came in 5 minutes: mek's own limit", not a failure of the repository. A repository with no slots
+  gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
+  machine and no second try, whatever its `Wait`. The log's `the slot's machine was still running` line has the
+  machine's state and how long it waited.
 - **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
   (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
   kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state
