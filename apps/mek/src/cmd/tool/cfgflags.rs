@@ -8,8 +8,9 @@
 //!    an empty list, or none, counts as not set;
 //! 3. `build.rustflags` (`CARGO_BUILD_RUSTFLAGS` in the environment).
 //!
-//! The triples are `--target`, else `CARGO_BUILD_TARGET`, else `build.target` (one, or a list: a unit is built for
-//! each), else the machine's; `host-tuple` in any of them is the machine's. A rustflags value is a list, or a string
+//! The triples are `--target`, else `build.target` (one, or a list: a unit is built for each) with
+//! `CARGO_BUILD_TARGET` in it (a list joins the variable's names, a string is replaced by it), else the machine's;
+//! `host-tuple` in any of them is the machine's. A rustflags value is a list, or a string
 //! cargo splits at white space; a `--config` list joins the files' list (the file's flags first), and can't join a
 //! string, which it replaces.
 //!
@@ -21,11 +22,13 @@
 //! marked "read" are what the rule above carries; the rest can make cargo ignore the names, or this tool unable to
 //! tell, and are an error (exit 2) that lints nothing. A way that is not on this list, and not under "Not seen", is a gap in the list, not a pass:
 //!
-//! - read: `build.target` (string or list), `CARGO_BUILD_TARGET`, the command's `--target` (which must be the one
+//! - read: `build.target` (string or list) with `CARGO_BUILD_TARGET`, the command's `--target` (which must be the one
 //!   given to `--target` of this tool), `build.rustflags`, `target.<triple>.rustflags`, and
 //!   `target.'cfg(..)'.rustflags` as far as "the shapes that may be refused" below says;
-//! - error, environment: `CARGO_ENCODED_RUSTFLAGS` and `RUSTFLAGS` when present at all, `CARGO_BUILD_RUSTFLAGS` and
-//!   `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` when not empty (which `cargo config get` doesn't show);
+//! - error, environment: `CARGO_ENCODED_RUSTFLAGS` and `RUSTFLAGS` when present at all; when not empty, the
+//!   variables of the settings below (`CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`,
+//!   `CARGO_PROFILE_<NAME>_RUSTFLAGS`, `CARGO_HOST_*`, `CARGO_TARGET_APPLIES_TO_HOST`, `CARGO_UNSTABLE_*` of them),
+//!   which `cargo config get` shows only for a key it is asked for by name;
 //! - error, configuration: a rustflags that is neither a list of strings nor a string; `host`,
 //!   `target-applies-to-host`, `profile.<name>.rustflags` and `[unstable]` `host-config`, `target-applies-to-host`
 //!   and `profile-rustflags` (other places rustflags come from); a target that is a path (its key isn't its name);
@@ -37,7 +40,7 @@
 //!
 //! Not seen: what a program in `argv` does to its own environment (`cargo xwin` sets rustflags for the Windows target).
 //!
-//! Exit codes are `mek tool`'s.
+//! Exit codes are `mek tool`'s: a refusal is 2, couldn't check, and never 1, which is a lint that failed.
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::BTreeMap;
@@ -81,6 +84,21 @@ fn host(dir: &Path, env: &BTreeMap<String, String>) -> anyhow::Result<String> {
     said.lines().find_map(|l| l.strip_prefix("host: ")).map(str::to_owned).context("rustc -vV names no host")
 }
 
+/// `cargo config get` for `key` (the whole configuration without one), as JSON; `None` for a key that isn't set.
+fn config_get(program: &str, dir: &Path, env: &BTreeMap<String, String>, key: Option<&str>) -> anyhow::Result<Option<Value>> {
+    // `config get` is unstable; RUSTC_BOOTSTRAP lets the pinned stable toolchain take it.
+    let mut get = process(program);
+    get.args(["config", "get", "-Zunstable-options", "--format", "json-value"]).args(key);
+    let out =
+        get.env("RUSTC_BOOTSTRAP", "1").envs(env).current_dir(dir).stdin(Stdio::null()).output().context("running cargo config get")?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && key.is_some() && said.contains("is not set") {
+        return Ok(None);
+    }
+    ensure!(out.status.success(), "cargo couldn't say what it is configured with: {said}");
+    Ok(Some(serde_json::from_slice(&out.stdout).context("cargo's configuration")?))
+}
+
 /// The `--config` values (`key=value`) that put `cfg` on the rustflags of the cargo command `program` would run in
 /// `dir` for `target`, by the rule in the module's comment. `env` is what the command adds to mek's environment.
 pub(super) fn config(
@@ -107,22 +125,18 @@ fn carry(program: &str, dir: &Path, env: &BTreeMap<String, String>, target: Opti
     names.sort();
     names.dedup();
     for name in &names {
-        let rustflags = name == "CARGO_BUILD_RUSTFLAGS" || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"));
+        // The environment forms of the settings below, which the whole `config get` doesn't show.
+        let rustflags = ["CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_APPLIES_TO_HOST"].contains(&name.as_str())
+            || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+            || (name.starts_with("CARGO_PROFILE_") && name.ends_with("_RUSTFLAGS"))
+            || name.starts_with("CARGO_HOST_")
+            || ["CARGO_UNSTABLE_HOST_CONFIG", "CARGO_UNSTABLE_TARGET_APPLIES_TO_HOST", "CARGO_UNSTABLE_PROFILE_RUSTFLAGS"]
+                .contains(&name.as_str());
         if rustflags && var(env, name).is_some_and(|v| !v.is_empty()) {
             bail!("{name} is set, and this tool can't see what it adds to the rustflags: nothing was linted");
         }
     }
-    // `config get` is unstable; RUSTC_BOOTSTRAP lets the pinned stable toolchain take it.
-    let out = process(program)
-        .args(["config", "get", "-Zunstable-options", "--format", "json-value"])
-        .env("RUSTC_BOOTSTRAP", "1")
-        .envs(env)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .context("running cargo config get")?;
-    ensure!(out.status.success(), "cargo couldn't say what it is configured with: {}", String::from_utf8_lossy(&out.stderr));
-    let config: Value = serde_json::from_slice(&out.stdout).context("cargo's configuration")?;
+    let config = config_get(program, dir, env, None)?.context("cargo's configuration is empty")?;
     for key in
         ["/host", "/target-applies-to-host", "/unstable/host-config", "/unstable/target-applies-to-host", "/unstable/profile-rustflags"]
     {
@@ -141,10 +155,11 @@ fn carry(program: &str, dir: &Path, env: &BTreeMap<String, String>, target: Opti
     let named = |t: &str| -> anyhow::Result<String> { if t == "host-tuple" { host(dir, env) } else { Ok(t.to_owned()) } };
     let triples: Vec<String> = if let Some(target) = target {
         vec![named(target)?]
-    } else if let Some(target) = var(env, "CARGO_BUILD_TARGET").filter(|t| !t.is_empty()) {
-        vec![named(&target)?]
     } else {
-        match config.pointer("/build/target") {
+        // Asked for by name, `config get` has `CARGO_BUILD_TARGET` in it (the whole configuration has none of the
+        // variables): a list joins the variable's names, a string is replaced by it.
+        let named_target = config_get(program, dir, env, Some("build.target"))?;
+        match named_target.as_ref() {
             Some(Value::String(t)) if !t.is_empty() => vec![named(t)?],
             Some(Value::Array(list)) if !list.is_empty() => {
                 list.iter().map(|t| named(t.as_str().context("build.target holds something but a name")?)).collect::<Result<_, _>>()?
@@ -207,9 +222,12 @@ pub(super) fn check_command(args: &[String], target: Option<&str>) -> anyhow::Re
 pub(super) fn run(cfg: &[String], target: Option<&str>, argv: &[String]) -> anyhow::Result<i32> {
     let (program, rest) = argv.split_first().context("with-cfg needs a command")?;
     let at = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
-    check_command(rest.get(..at).unwrap_or_default(), target)?;
-    let given = config(program, Path::new("."), &BTreeMap::new(), target, cfg)?;
     let (before, after) = rest.split_at(at);
+    let given = check_command(before, target).and_then(|()| config(program, Path::new("."), &BTreeMap::new(), target, cfg));
+    let given = match given {
+        Ok(given) => given,
+        Err(error) => return Ok(refused(&error)),
+    };
     let mut args: Vec<String> = before.to_vec();
     for value in given {
         args.extend(["--config".to_owned(), value]);
@@ -217,6 +235,12 @@ pub(super) fn run(cfg: &[String], target: Option<&str>, argv: &[String]) -> anyh
     args.extend(after.iter().cloned());
     let status = process(program).args(&args).stdin(Stdio::null()).status().with_context(|| format!("running {program}"))?;
     Ok(exit_of(status))
+}
+
+/// What a refusal says, and its exit code: 2, couldn't check; 1 is for a lint that failed.
+pub(super) fn refused(error: &anyhow::Error) -> i32 {
+    println!("mek tool: {error:#}");
+    2
 }
 
 #[cfg(test)]

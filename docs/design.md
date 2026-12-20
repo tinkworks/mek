@@ -562,10 +562,10 @@ What it does, in `mek tool clippy` on one machine and one target directory:
 - **A set's `cfg` always reaches cargo.** cargo takes a unit's rustflags from the first of `CARGO_ENCODED_RUSTFLAGS`,
   `RUSTFLAGS`, the joined `target.<triple>.rustflags` and `target.'cfg(..)'.rustflags` that match (when the join isn't
   empty: `[]` counts as not set) and `build.rustflags`, never two. So the names go in `target.<triple>.rustflags` for
-  each triple cargo will build for (`--target`, else `CARGO_BUILD_TARGET`, else `build.target`, one or a list, else the
+  each triple cargo will build for (`--target`, else `build.target`, one name or a list, which `CARGO_BUILD_TARGET` joins when it is a list and replaces when it is a string, else the
   host's), and `build.rustflags` goes in with them when the triple has no flags of its own, as the entry now shadows it.
   The tool works from an allow-list (the module comment of `cfgflags.rs`): every way cargo lets a call set rustflags or
-  choose a target is either read (`build.target` as a string or list, `CARGO_BUILD_TARGET`, `host-tuple` for the machine's
+  choose a target is either read (`build.target` as a string or list with `CARGO_BUILD_TARGET`, `host-tuple` for the machine's
   own, `build.rustflags`, `target.<triple>.rustflags`, `target.'cfg(..)'.rustflags`) or exits 2 and lints nothing:
   `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` present at all, even empty; `CARGO_BUILD_RUSTFLAGS` or
   `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` not empty; `host`, `target-applies-to-host`, `profile.<name>.rustflags` and the

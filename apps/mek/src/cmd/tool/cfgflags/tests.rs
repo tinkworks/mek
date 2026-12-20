@@ -1,6 +1,7 @@
 //! `config` against cargo: for each way of configuring rustflags, code behind the set's cfg fails its lint, and what
 //! the repository's own flags made fail still does.
 use super::*;
+use std::path::PathBuf;
 use std::process::Output;
 
 /// Fails `needless_return`, behind the set's cfg.
@@ -23,12 +24,23 @@ struct Fixture {
 impl Fixture {
     /// Writes `config` as the repository's: cargo reads it at each run, and the crate is built again for the flags.
     fn configure(&self, config: &str) {
+        std::fs::write(self.dir().join(".cargo/config.toml"), config).expect("config");
+    }
+
+    /// The package's directory, below the scratch one: its parent's `.cargo/config.toml` is cargo's too.
+    fn dir(&self) -> PathBuf {
+        self.scratch.path().join("pkg")
+    }
+
+    /// Writes `config` as the file in the package's parent directory.
+    fn configure_parent(&self, config: &str) {
+        std::fs::create_dir_all(self.scratch.path().join(".cargo")).expect(".cargo");
         std::fs::write(self.scratch.path().join(".cargo/config.toml"), config).expect("config");
     }
 
     fn new(config: &str, env: &[(&str, &str)]) -> Fixture {
         let scratch = mek_testkit::Scratch::new("cfgflags");
-        let root = scratch.path();
+        let root = &scratch.path().join("pkg");
         let lints = "[lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(set_cfg)', 'cfg(repo_cfg)'] }\n";
         std::fs::create_dir_all(root.join("src")).expect("src");
         std::fs::create_dir_all(root.join(".cargo")).expect(".cargo");
@@ -39,15 +51,15 @@ impl Fixture {
         std::fs::write(root.join(".cargo/config.toml"), config).expect("config");
         let mut env: BTreeMap<String, String> = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         // Nothing of the host's configuration, and one target directory for every run: the crate is one file.
-        env.insert("CARGO_HOME".to_owned(), root.join("home").to_string_lossy().into_owned());
-        env.insert("CARGO_TARGET_DIR".to_owned(), root.join("target").to_string_lossy().into_owned());
+        env.insert("CARGO_HOME".to_owned(), scratch.path().join("home").to_string_lossy().into_owned());
+        env.insert("CARGO_TARGET_DIR".to_owned(), scratch.path().join("target").to_string_lossy().into_owned());
         Fixture { scratch, env }
     }
 
     /// Clippy with `-D warnings`, with `config`'s `--config`s, and what it said.
     fn clippy(&self, given: &[String]) -> Output {
         let mut cargo = process("cargo");
-        cargo.args(["clippy", "--locked", "--offline", "--all-targets"]).current_dir(self.scratch.path()).envs(&self.env);
+        cargo.args(["clippy", "--locked", "--offline", "--all-targets"]).current_dir(self.dir()).envs(&self.env);
         for value in given {
             cargo.args(["--config", value]);
         }
@@ -65,7 +77,7 @@ fn said(out: &Output) -> String {
 /// a change to that comment, this list and the design doc.
 fn check(fixture: &Fixture, target: Option<&str>, why: &str, refusable: bool) {
     let baseline = said(&fixture.clippy(&[]));
-    match config("cargo", fixture.scratch.path(), &fixture.env, target, &["set_cfg".to_owned()]) {
+    match config("cargo", &fixture.dir(), &fixture.env, target, &["set_cfg".to_owned()]) {
         Err(error) => assert!(refusable, "refused where cargo's rule carries the cfg: {why}: {error:#}"),
         Ok(given) => {
             let mut given = given;
@@ -151,7 +163,12 @@ fn the_triples_are_what_cargo_builds_for_and_the_host_only_when_nothing_else_is_
     assert_eq!(
         given("[build]\ntarget = \"a-b\"\n", &[("CARGO_BUILD_TARGET", "c-d")], None).expect("ok"),
         vec![format!("target.c-d.rustflags={cfg}")],
-        "the variable beats the file"
+        "a string is replaced by the variable"
+    );
+    assert_eq!(
+        given("[build]\ntarget = [\"a-b\"]\n", &[("CARGO_BUILD_TARGET", "c-d")], None).expect("ok"),
+        vec![format!("target.a-b.rustflags={cfg}"), format!("target.c-d.rustflags={cfg}")],
+        "a list is joined by it: cargo builds for both"
     );
     assert_eq!(
         given("[build]\ntarget = \"a-b\"\n", &[], Some("e-f")).expect("ok"),
@@ -228,6 +245,85 @@ fn what_cannot_be_carried_is_an_error_and_what_can_is_not() {
     assert!(config_of(&Fixture::new("", &[]), None).is_ok());
 }
 
+/// The platforms of the units cargo plans for `fixture`, the machine's own where a unit has none.
+fn planned(fixture: &Fixture) -> std::collections::BTreeSet<String> {
+    let mut cargo = process("cargo");
+    cargo.args(["check", "--offline", "--unit-graph", "-Zunstable-options"]).env("RUSTC_BOOTSTRAP", "1");
+    let out = cargo.current_dir(fixture.dir()).envs(&fixture.env).output().expect("cargo ran");
+    let graph: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("a graph: {}", said(&out)));
+    let host = host_of(&fixture.dir());
+    graph["units"].as_array().expect("units").iter().map(|u| u["platform"].as_str().map_or_else(|| host.clone(), str::to_owned)).collect()
+}
+
+#[test]
+fn with_cargo_the_cfg_goes_to_every_triple_cargo_plans_for() {
+    let host = host_of(Path::new("."));
+    for (config, env, why) in [
+        ("", vec![], "nothing named"),
+        ("[build]\ntarget = \"host-tuple\"\n", vec![], "host-tuple"),
+        ("[build]\ntarget = [\"aarch64-apple-darwin\"]\n", vec![], "a list"),
+        (
+            "[build]\ntarget = [\"aarch64-apple-darwin\"]\n",
+            vec![("CARGO_BUILD_TARGET", "wasm32-unknown-unknown")],
+            "a list and the variable",
+        ),
+        ("[build]\ntarget = [\"aarch64-apple-darwin\"]\n", vec![("CARGO_BUILD_TARGET", "host-tuple")], "a list and host-tuple"),
+        (
+            "[build]\ntarget = \"aarch64-apple-darwin\"\n",
+            vec![("CARGO_BUILD_TARGET", "wasm32-unknown-unknown")],
+            "a string and the variable",
+        ),
+        ("", vec![("CARGO_BUILD_TARGET", "wasm32-unknown-unknown")], "the variable"),
+    ] {
+        let fixture = Fixture::new(config, &env);
+        let given = config_of(&fixture, None).expect("carried");
+        let keys: std::collections::BTreeSet<String> = given
+            .iter()
+            .filter_map(|g| {
+                g.strip_prefix("target.")?.split_once(".rustflags").map(|(t, _)| if t == host { host.clone() } else { t.to_owned() })
+            })
+            .collect();
+        let expected = if why == "nothing named" { std::iter::once(host.clone()).collect() } else { planned(&fixture) };
+        assert_eq!(keys, expected, "{why}: {given:?}");
+    }
+}
+
+#[test]
+fn a_refusal_exits_2_and_never_1() {
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    // The command's own `--config` is refused before anything runs.
+    let code = run(&words(&["set_cfg"]), None, &words(&["cargo", "clippy", "--config", "x"])).expect("ran");
+    assert_eq!(code, 2);
+    assert_eq!(refused(&anyhow::anyhow!("x")), 2);
+}
+
+#[test]
+fn an_included_file_and_a_parents_string_are_cargos_configuration_too() {
+    let host = host_of(Path::new("."));
+    let repo = r#"["--cfg", "repo_cfg"]"#;
+    // `include` brings rustflags in: the target's own stay, and build's are carried when it has none.
+    let f = Fixture::new("include = [\"extra.toml\"]\n", &[]);
+    std::fs::write(f.dir().join(".cargo/extra.toml"), format!("[target.{host}]\nrustflags = {repo}\n")).expect("extra");
+    check(&f, None, "include of target rustflags", false);
+    std::fs::write(f.dir().join(".cargo/extra.toml"), format!("[build]\nrustflags = {repo}\n")).expect("extra");
+    f.configure("include = [\"extra.toml\"]\n");
+    check(&f, None, "include of build.rustflags", false);
+    // A string in the parent's file, and a list in the package's own (cargo can't join the two for a key).
+    let p = Fixture::new("", &[]);
+    p.configure_parent(&format!("[target.{host}]\nrustflags = \"--cfg repo_cfg\"\n"));
+    check(&p, None, "a string in the parent's file", false);
+    p.configure_parent(&format!("[build]\nrustflags = \"--cfg repo_cfg\"\n"));
+    check(&p, None, "build.rustflags as a string in the parent's file", false);
+    p.configure(&format!("[target.{host}]\nrustflags = {repo}\n"));
+    p.configure_parent(&format!("[target.{host}]\nrustflags = \"--cfg repo_cfg\"\n"));
+    assert!(
+        config_of(&p, None).is_err() || {
+            check(&p, None, "a list over a string", false);
+            true
+        }
+    );
+}
+
 #[test]
 fn a_command_that_sets_flags_or_a_target_itself_is_refused() {
     let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
@@ -253,5 +349,5 @@ fn host_tuple_is_the_machines_triple_wherever_a_target_is_named() {
 
 /// `config` for `set_cfg` as the fixture's directory and environment have it.
 fn config_of(f: &Fixture, target: Option<&str>) -> anyhow::Result<Vec<String>> {
-    config("cargo", f.scratch.path(), &f.env, target, &["set_cfg".to_owned()])
+    config("cargo", &f.dir(), &f.env, target, &["set_cfg".to_owned()])
 }

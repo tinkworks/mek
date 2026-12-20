@@ -634,10 +634,22 @@ fn platform_input(path: &str) -> bool {
 /// The paths a root manifest's `[workspace]` excludes and lists as members, read once and kept as sets of normalized
 /// paths: a fork's manifest can be megabytes, and there is a package for each of up to [`MAX_MANIFESTS`] directories
 /// to ask about. Asking costs the depth of the directory, whatever the lists hold.
+///
+/// **cargo's rule for an entry** (`Workspace::is_excluded`, each form checked against `cargo metadata` by the e2e test
+/// `cargo_metadata_agrees_with_reach_on_which_packages_a_workspace_excludes`): a package is excluded when its directory
+/// is at or below `root.join(entry)` of an `exclude`, and not at or below one of `members`, compared by path
+/// components. So `x`, `./x`, `x/`, `x//y` and `x/./y` are one path each; `""` and `.` are the root, and everything is
+/// below it; an entry with `..`, or a glob (`*`, a literal there), is compared as written and is no directory's
+/// ancestor, so it matches nothing; and an absolute entry replaces the root in `join`, so it matches nothing in the
+/// repository either, though cargo on another machine could name a path that is. Where the tool can't be sure, the
+/// crate stays in: an absolute or drive-lettered `exclude` is ignored, and one in `members`, which might protect any
+/// package, ends all exclusion.
 #[derive(Default)]
 struct Excluded {
     exclude: BTreeSet<String>,
     members: BTreeSet<String>,
+    /// A `members` entry that could name any path: nothing is excluded.
+    unsure: bool,
 }
 
 /// `path` as cargo compares it, by components: no `./`, empty component or trailing slash.
@@ -645,15 +657,26 @@ fn normalized(path: &str) -> String {
     path.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/")
 }
 
+/// Whether `path` is rooted somewhere else than the workspace: absolute, or with a drive or a backslash, which
+/// are the other systems' ways.
+fn elsewhere(path: &str) -> bool {
+    path.starts_with('/') || path.contains('\\') || path.as_bytes().get(1) == Some(&b':')
+}
+
 impl Excluded {
     /// From the text of the root manifest; one that isn't TOML excludes nothing.
     fn of(root: &str) -> Excluded {
         let Ok(table) = root.parse::<toml::Table>() else { return Excluded::default() };
-        let paths = |key: &str| -> BTreeSet<String> {
+        let paths = |key: &str| -> Vec<&str> {
             let list = table.get("workspace").and_then(|w| w.get(key)).and_then(toml::Value::as_array);
-            list.into_iter().flatten().filter_map(toml::Value::as_str).map(normalized).collect()
+            list.into_iter().flatten().filter_map(toml::Value::as_str).collect()
         };
-        Excluded { exclude: paths("exclude"), members: paths("members") }
+        let (exclude, members) = (paths("exclude"), paths("members"));
+        Excluded {
+            exclude: exclude.iter().filter(|e| !elsewhere(e)).map(|e| normalized(e)).collect(),
+            members: members.iter().filter(|m| !elsewhere(m)).map(|m| normalized(m)).collect(),
+            unsure: members.iter().any(|m| elsewhere(m)),
+        }
     }
 
     /// Whether cargo leaves the package in `dir` out of the workspace, as cargo's own `is_excluded` does: `dir` is at
@@ -666,6 +689,9 @@ impl Excluded {
 
     /// [`Excluded::contains`], adding to `steps` each lookup it makes: two for each ancestor of `dir` and `dir`.
     fn contains_counting(&self, dir: &str, steps: &mut usize) -> bool {
+        if self.unsure {
+            return false;
+        }
         let dir = normalized(dir);
         let (mut excluded, mut member) = (false, false);
         let ends = dir.match_indices('/').map(|(at, _)| at).chain([dir.len()]);
@@ -681,6 +707,13 @@ impl Excluded {
         member |= self.members.contains("");
         excluded && !member
     }
+}
+
+/// Whether cargo leaves the package in `dir` out of the workspace whose root manifest is `root`
+/// ([`Excluded::contains`]), for a test that asks cargo.
+#[doc(hidden)]
+pub fn excluded_from_workspace(root: &str, dir: &str) -> bool {
+    Excluded::of(root).contains(dir)
 }
 
 /// A manifest's `[package] name`, or `None` for a virtual manifest or one that isn't TOML.
@@ -2538,6 +2571,26 @@ mod tests {
         assert!(!excluded("[workspace]\nmembers = [\"a\"]\n", "a"));
         assert!(!excluded("[package]\nname = \"a\"\n", "a"));
         assert!(!excluded("not toml [", "a"), "an unreadable manifest excludes nothing");
+        // Every form of an entry, as cargo reads it (the e2e test asks `cargo metadata` for each).
+        let on = |exclude: &str, members: &str| excluded(&root(exclude, members), "crates/a");
+        for same in ["crates/a", "./crates/a", "crates/a/", "crates//a", "crates/./a", "\"\"", "."] {
+            let entry = if same.starts_with('"') { same.to_owned() } else { format!("\"{same}\"") };
+            assert!(on(&entry, "\"m\""), "{entry} excludes it");
+        }
+        for other in
+            ["/crates/a", "crates/../crates/a", "crates/*", "crates/a*", "C:/crates/a", "crates\\\\a", "crates/a/src", "../x", "crates/ab"]
+        {
+            assert!(!on(&format!("\"{other}\""), "\"m\""), "{other} excludes nothing");
+        }
+        for names in ["crates/a", "./crates/a", "crates/a/", "crates//a", "", "."] {
+            assert!(!on("\"crates\"", &format!("\"m\", \"{names}\"")), "member {names:?} stays");
+        }
+        for names in ["crates/*", "crates/../crates/a"] {
+            assert!(on("\"crates\"", &format!("\"m\", \"{names}\"")), "member {names:?} names nothing");
+        }
+        for names in ["/crates/a", "C:/crates/a", "crates\\\\a"] {
+            assert!(!on("\"crates\"", &format!("\"m\", \"{names}\"")), "member {names:?} might name any path: nothing is excluded");
+        }
     }
 
     #[test]

@@ -695,7 +695,9 @@ pub(super) fn clippy(root: &Path, sets: &[String], packages: &[String], stamps: 
         bail!("clippy needs a --set");
     }
     for set in &mut sets {
-        set.resolve(root)?;
+        if let Err(error) = set.resolve(root) {
+            return Ok(super::cfgflags::refused(&error));
+        }
     }
     let mut graphs = Vec::new();
     for graph in unit_graphs(root, &sets, &vec![Some(&[][..]); sets.len()]) {
