@@ -144,11 +144,8 @@ pub(crate) fn people_stores(a: &DbArgs, clock: SharedClock) -> anyhow::Result<Pe
         ));
     }
     let actions = Arc::new(mek_settings::action::MemStore::new(clock.clone()));
-    Ok((
-        Arc::new(mek_settings::trust::MemStore::new(actions.clone())),
-        Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone())),
-        actions,
-    ))
+    let trust = Arc::new(mek_settings::trust::MemStore::new(actions.clone()));
+    Ok((trust.clone(), Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust)), actions))
 }
 
 /// Where the app's sessions are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on

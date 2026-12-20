@@ -155,7 +155,8 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
      the decision, that an owner may make someone else an owner). The org's owner is the owner of its
      repositories: levels are kept per tenant, none per repository, so there is nothing to override.
      All other roles and permissions are for the other tiers. No route, command, app action, agent or
-     undo sets anyone to owner or changes the owner's level, and so rule 1 has no exception.
+     undo sets anyone to owner or changes the owner's level, and so the one exception to rule 1, a
+     person's own agent, never reaches the owner's level: the owner's agent stops at maintainer.
      Ownership moves by a transfer (an org or a repository to another owner), which is not built (#492).
   5. Each agent has its own level, never above its person's. It is kept under `agent@person` and
      changed by the rules above. When a person is lowered, the stored level of each of their agents goes

@@ -32,6 +32,12 @@ const ACTION: Param = Param { name: "action", kind: Kind::Number, need: Need::Al
 const ID: Param = Param { name: "id", kind: Kind::Number, need: Need::Always, help: "The statement's id, from `vouch list`." };
 const OWNER: Param =
     Param { name: "owner", kind: Kind::Text, need: Need::Never, help: "The tenant: a GitHub owner. Default: the repository's." };
+const CURSOR: Param = Param {
+    name: "cursor",
+    kind: Kind::Text,
+    need: Need::Never,
+    help: "The next page: the `next` of the page before. Without it, the newest.",
+};
 const LIMIT: Param = Param { name: "limit", kind: Kind::Number, need: Need::Never, help: "How many entries, at most 100. Default: 30." };
 const REASON: Param =
     Param { name: "reason", kind: Kind::Text, need: Need::Never, help: "Why, in your own words, up to 2,048 bytes of plain text." };
@@ -92,7 +98,7 @@ pub(super) const VOUCH_ADD: Operation = Operation {
 };
 pub(super) const VOUCH_REPORT: Operation = Operation {
     command: ("vouch", "report"),
-    help: "Report a person in this repository, saying why: anyone who can sign in may. You are told it was received, not where it goes: a vouched reporter's is read by maintainers, any other, an agent's always, waits in a queue. One standing statement per person you speak about; at most 50 reports by you in a repository. An agent never reports its own person.",
+    help: "Report a person in this repository, saying why: anyone who can sign in may. You are told it was received, not where it goes: a vouched reporter's is read by maintainers, any other, an agent's always, waits in a queue. One standing statement per person you speak about; at most 50 reports by you in a repository and 100 in a tenant. An agent never reports its own person.",
     safety: Safety::Limited { idempotent: false },
     params: &[ABOUT, REPORT_REASON, SERVER],
     fields: &["received", "statement"],
@@ -102,8 +108,8 @@ pub(super) const VOUCH_QUEUE: Operation = Operation {
     command: ("vouch", "queue"),
     help: "The reports that wait in the queue of this repository, newest first, for a maintainer or the owner. Nothing surfaces them by itself. The reasons are other people's text, so an agent never reads them.",
     safety: Safety::Person { instead: None },
-    params: &[LIMIT, SERVER],
-    fields: &["note", "project", "queue"],
+    params: &[LIMIT, CURSOR, SERVER],
+    fields: &["next", "note", "project", "queue"],
     handler: vouch_queue,
 };
 pub(super) const VOUCH_RETRACT: Operation = Operation {
@@ -122,9 +128,10 @@ pub(super) const VOUCH_LIST: Operation = Operation {
         ABOUT,
         Param { name: "hidden", kind: Kind::Switch, need: Need::Never, help: "Include the reports a maintainer hid." },
         LIMIT,
+        CURSOR,
         SERVER,
     ],
-    fields: &["about", "note", "project", "statements"],
+    fields: &["about", "next", "note", "project", "statements"],
     handler: vouch_list,
 };
 pub(super) const VOUCH_HIDE: Operation = Operation {
@@ -204,6 +211,13 @@ fn tenant(ctx: &Context, p: &Params) -> Result<String, Error> {
         None => p.repo(ctx)?.to_string().split_once('/').map_or_default(|(owner, _)| owner.to_owned()),
     };
     name(Some(owner), "a GitHub owner, such as tinkworks")
+}
+
+/// `&cursor=...` for the page asked for, which is what the server gave as `next`: base64url, nothing else.
+fn cursor(p: &Params) -> Result<String, Error> {
+    let Some(cursor) = p.text(CURSOR.name) else { return Ok(String::new()) };
+    let ok = !cursor.is_empty() && cursor.len() <= 128 && cursor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if ok { Ok(format!("&cursor={cursor}")) } else { Err(Error::Usage("--cursor is the `next` of a page".into())) }
 }
 
 fn limit(p: &Params) -> Result<u64, Error> {
@@ -328,14 +342,14 @@ fn vouch_list(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let about = name(p.text(ABOUT.name), "a person's login")?;
         let hidden = if p.0.get("hidden").and_then(Value::as_bool).unwrap_or(false) { "&hidden=true" } else { "" };
-        let path = format!("/api/repos/{}/people/{about}/statements?limit={}{hidden}", p.repo(ctx)?, limit(&p)?);
+        let path = format!("/api/repos/{}/people/{about}/statements?limit={}{hidden}{}", p.repo(ctx)?, limit(&p)?, cursor(&p)?);
         ask(ctx, &p, Method::GET, path, None, Shape::Statements).await
     })
 }
 
 fn vouch_queue(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
-        let path = format!("/api/repos/{}/queue?limit={}", p.repo(ctx)?, limit(&p)?);
+        let path = format!("/api/repos/{}/queue?limit={}{}", p.repo(ctx)?, limit(&p)?, cursor(&p)?);
         ask(ctx, &p, Method::GET, path, None, Shape::Queue).await
     })
 }
@@ -414,12 +428,21 @@ fn statement(s: &Value) -> String {
     out
 }
 
+/// A page's lines, and where the next one is if there is one.
+fn paged(list: &Value, answer: &Value) -> String {
+    let mut out: String = list.as_array().into_iter().flatten().map(statement).collect();
+    if let Some(next) = answer["next"].as_str() {
+        out.push_str(&format!("more: --cursor {next}\n"));
+    }
+    out
+}
+
 fn queue(answer: &Value) -> String {
-    answer["queue"].as_array().into_iter().flatten().map(statement).collect()
+    paged(&answer["queue"], answer)
 }
 
 fn statements(answer: &Value) -> String {
-    answer["statements"].as_array().into_iter().flatten().map(statement).collect()
+    paged(&answer["statements"], answer)
 }
 
 #[cfg(test)]

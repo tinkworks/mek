@@ -185,6 +185,10 @@ async fn ask(ctx: &Context, p: &Params, method: Method, rest: String, body: Opti
 
 /// Asks mek's server `method path` with `MEK_TOKEN`, and answers its JSON object; `what` names the API
 /// in errors.
+/// The header that says an agent asks, with the token of whoever it acts for (`mek_server::people::ACTING_AS`,
+/// which the e2e suite holds to this).
+pub(crate) const ACTING_AS: &str = "x-mek-acting-as";
+
 pub(super) async fn call(
     ctx: &Context,
     given: Option<String>,
@@ -198,6 +202,11 @@ pub(super) async fn call(
     let mut auth = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Usage("MEK_TOKEN isn't a header value".into()))?;
     auth.set_sensitive(true);
     let mut headers: Vec<(HeaderName, HeaderValue)> = vec![(AUTHORIZATION, auth)];
+    // An agent, or a program without a terminal, says so: the server then reads the token as its person's
+    // agent's. It lowers what the token may do and never raises it (`mek_server::people::ACTING_AS`).
+    if ctx.writes.is_some() {
+        headers.push((HeaderName::from_static(ACTING_AS), HeaderValue::from_static("agent")));
+    }
     if body.is_some() {
         headers.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
     }

@@ -8,22 +8,38 @@
 //!
 //! A queued report is stored under the kind `queued-report`, which the version before doesn't know: it
 //! skips the row, so it never shows one as a normal report. [`Store::about`] asks for the kinds it knows,
-//! which leaves queued ones out; [`Store::queue`] asks for that one. One author's reports in a project are
-//! counted under an advisory lock of the author, so two at once can't both pass the limit.
+//! which leaves queued ones out; [`Store::queue`] asks for that one. One author's reports are counted under
+//! an advisory lock of the author, so two at once can't both pass a limit. A statement is judged, and a
+//! report hidden, on the level read from `mek_trust` in the same transaction, under the tenant's trust lock
+//! that every change of level takes: the level that counts is the one at the moment it is recorded.
 //!
 //! A row of a kind this build doesn't know (a newer mek wrote it) is skipped by [`Store::about`] and
 //! is unknown to [`Store::retract`]. While it stands it still holds its author's place.
 
 use super::{
-    Entry, Hidden, Kind, MAX_LIST, MAX_REPORTS, Name, Principal, Project, QUEUED, RecordError, Refused, Statement, Store, StoreError,
-    author, now_ms, person,
+    Entry, Hidden, Kind, Level, MAX_REPORTS, MAX_REPORTS_IN_TENANT, Name, Principal, Project, QUEUED, RecordError, Refused, Statement,
+    Store, StoreError, author, now_ms, page, person,
 };
 use crate::action;
 use crate::store::Scope;
 use mek_core::cache::BoxFut;
 use mek_core::clock::SharedClock;
 use mek_db::pg::Pool;
-use mek_db::pg::tokio_postgres::Row;
+use mek_db::pg::tokio_postgres::{GenericClient, Row};
+
+/// The level of `who` in `tenant` as this transaction sees it: the trust lock is held, so it is the
+/// last committed and no change of it runs meanwhile.
+async fn level_in(tx: &impl GenericClient, tenant: &str, who: &Name) -> Result<Level, RecordError> {
+    let row =
+        tx.query_opt("SELECT level FROM mek_trust WHERE tenant = $1 AND subject = $2", &[&tenant, &who.as_str()]).await.map_err(failed)?;
+    Ok(row.map_or(Level::Stranger, |r| Level::stored(r.get::<_, &str>(0))))
+}
+
+/// Takes the tenant's trust lock, the one a change of level takes.
+async fn trust_lock(tx: &impl GenericClient, tenant: &str) -> Result<(), RecordError> {
+    tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&crate::trust::TENANT_LOCK, &tenant]).await.map_err(failed)?;
+    Ok(())
+}
 
 /// The first key of an author's advisory lock in a project; the second is the `hashtext` of their name.
 const LOCK: i32 = 1_505_733_266;
@@ -86,21 +102,41 @@ impl Store for PgStore {
     fn record<'a>(&'a self, statement: &'a Statement) -> BoxFut<'a, Result<Entry, RecordError>> {
         Box::pin(async move {
             statement.check()?;
-            let s = statement;
             let mut client = self.pool.get().await.map_err(failed)?;
             let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
             let tx = client.transaction().await.map_err(failed)?;
+            // The tenant's trust lock first, then the author's: the level is read under the first, so it is
+            // the level at the moment this is recorded, and no change of it runs between.
+            trust_lock(&*tx, statement.project.owner()).await?;
+            let level =
+                if statement.by_agent() { Level::Stranger } else { level_in(&*tx, statement.project.owner(), &statement.author).await? };
+            let s = &statement.judged(level)?;
             let key = format!("{}/{}/{}", s.project.owner(), s.project.name(), s.author);
             tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &key]).await.map_err(failed)?;
+            // A standing statement is answered first, as the memory store does, whatever the limits say.
+            let standing = tx
+                .query_opt(
+                    "SELECT id FROM mek_vouch \
+                     WHERE tenant = $1 AND repository = $2 AND author = $3 AND subject = $4 AND retracted_at_ms IS NULL",
+                    &[&s.project.owner(), &s.project.name(), &s.author.as_str(), &s.subject.as_str()],
+                )
+                .await
+                .map_err(failed)?;
+            if let Some(row) = standing {
+                return Err(Refused::Standing(unsigned(&row, "id").map_err(RecordError::Store)?).into());
+            }
             if s.kind == Kind::Report {
-                let reports = tx
+                let counts = tx
                     .query_one(
-                        "SELECT count(*) FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND author = $3 AND kind IN ('report', $4)",
+                        "SELECT count(*), count(*) FILTER (WHERE repository = $2) FROM mek_vouch \
+                         WHERE tenant = $1 AND author = $3 AND kind IN ('report', $4)",
                         &[&s.project.owner(), &s.project.name(), &s.author.as_str(), &QUEUED],
                     )
                     .await
                     .map_err(failed)?;
-                if usize::try_from(reports.get::<_, i64>(0)).map_err(failed)? >= MAX_REPORTS {
+                let (in_tenant, in_project) = (counts.get::<_, i64>(0), counts.get::<_, i64>(1));
+                let over = |n: i64, most: usize| usize::try_from(n).map_or(true, |n| n >= most);
+                if over(in_project, MAX_REPORTS) || over(in_tenant, MAX_REPORTS_IN_TENANT) {
                     return Err(Refused::TooManyReports.into());
                 }
             }
@@ -121,29 +157,16 @@ impl Store for PgStore {
                 )
                 .await
                 .map_err(failed)?;
-            if let Some(row) = row {
-                tx.commit().await.map_err(failed)?;
-                return Ok(Entry {
-                    id: unsigned(&row, "id").map_err(RecordError::Store)?,
-                    at_ms,
-                    statement: s.clone(),
-                    retracted_at_ms: None,
-                    hidden: None,
-                });
-            }
-            let standing = tx
-                .query_opt(
-                    "SELECT id FROM mek_vouch \
-                     WHERE tenant = $1 AND repository = $2 AND author = $3 AND subject = $4 AND retracted_at_ms IS NULL",
-                    &[&s.project.owner(), &s.project.name(), &s.author.as_str(), &s.subject.as_str()],
-                )
-                .await
-                .map_err(failed)?;
-            match standing {
-                Some(row) => Err(Refused::Standing(unsigned(&row, "id").map_err(RecordError::Store)?).into()),
-                // It was retracted between the insert and this read: the author may try again.
-                None => Err(RecordError::Store("the standing statement changed while recording; try again".into())),
-            }
+            // Under the author's lock nothing else stands in the way: a conflict here would be a bug.
+            let Some(row) = row else { return Err(RecordError::Store("the standing statement changed while recording; try again".into())) };
+            tx.commit().await.map_err(failed)?;
+            Ok(Entry {
+                id: unsigned(&row, "id").map_err(RecordError::Store)?,
+                at_ms,
+                statement: s.clone(),
+                retracted_at_ms: None,
+                hidden: None,
+            })
         })
     }
 
@@ -177,6 +200,7 @@ impl Store for PgStore {
             let Ok(key) = i64::try_from(id) else { return Err(Refused::Unknown(id).into()) };
             let mut client = self.pool.get().await.map_err(failed)?;
             let tx = client.transaction().await.map_err(failed)?;
+            trust_lock(&*tx, project.owner()).await?;
             let row = tx
                 .query_opt(
                     &format!("SELECT {COLUMNS} FROM mek_vouch WHERE id = $1 AND tenant = $2 AND repository = $3 FOR UPDATE"),
@@ -190,6 +214,9 @@ impl Store for PgStore {
                 entry.hideable_by(by)?;
             } else {
                 entry.showable_by(by)?;
+            }
+            if level_in(&*tx, project.owner(), &author(by)?).await? < Level::Maintainer {
+                return Err(Refused::NotMaintainer.into());
             }
             let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
             action::pg::append_in(&*tx, self.clock.as_ref(), &entry.moderation(by, hide)?)
@@ -214,11 +241,13 @@ impl Store for PgStore {
         subject: &'a Name,
         limit: usize,
         hidden: bool,
+        before: Option<u64>,
     ) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
         Box::pin(async move {
             let err = |e: String| StoreError::Store(e);
             let subject = person(subject).map_err(|e| err(e.to_string()))?;
-            let limit = i64::try_from(limit.min(MAX_LIST)).map_err(|e| err(e.to_string()))?;
+            let limit = i64::try_from(page(limit)).map_err(|e| err(e.to_string()))?;
+            let before = before.map_or(Ok(i64::MAX), i64::try_from).map_err(|e| err(e.to_string()))?;
             let client = self.pool.get().await.map_err(|e| err(e.to_string()))?;
             // Rows of a kind this build doesn't know are skipped, so ask for the kinds it does.
             let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
@@ -226,10 +255,10 @@ impl Store for PgStore {
             let rows = client
                 .query(
                     &format!(
-                        "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND subject = $3 AND kind = ANY($4){shown} \
+                        "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND subject = $3 AND kind = ANY($4) AND id < $6{shown} \
                          ORDER BY id DESC LIMIT $5"
                     ),
-                    &[&project.owner(), &project.name(), &subject.as_str(), &kinds, &limit],
+                    &[&project.owner(), &project.name(), &subject.as_str(), &kinds, &limit, &before],
                 )
                 .await
                 .map_err(|e| err(e.to_string()))?;
@@ -241,17 +270,18 @@ impl Store for PgStore {
         })
     }
 
-    fn queue<'a>(&'a self, project: &'a Project, limit: usize) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
+    fn queue<'a>(&'a self, project: &'a Project, limit: usize, before: Option<u64>) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
         Box::pin(async move {
             let err = |e: String| StoreError::Store(e);
-            let limit = i64::try_from(limit.min(MAX_LIST)).map_err(|e| err(e.to_string()))?;
+            let limit = i64::try_from(page(limit)).map_err(|e| err(e.to_string()))?;
+            let before = before.map_or(Ok(i64::MAX), i64::try_from).map_err(|e| err(e.to_string()))?;
             let client = self.pool.get().await.map_err(|e| err(e.to_string()))?;
             let rows = client
                 .query(
                     &format!(
-                        "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND kind = $3 ORDER BY id DESC LIMIT $4"
+                        "SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND repository = $2 AND kind = $3 AND id < $5 ORDER BY id DESC LIMIT $4"
                     ),
-                    &[&project.owner(), &project.name(), &QUEUED, &limit],
+                    &[&project.owner(), &project.name(), &QUEUED, &limit, &before],
                 )
                 .await
                 .map_err(|e| err(e.to_string()))?;

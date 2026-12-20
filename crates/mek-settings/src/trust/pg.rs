@@ -16,7 +16,7 @@ use mek_db::pg::tokio_postgres::{GenericClient, IsolationLevel, Transaction};
 use std::collections::BTreeMap;
 
 /// The first key of the tenant's advisory lock; the second is the tenant's `hashtext`.
-const LOCK: i32 = 1_505_733_265;
+pub(crate) const LOCK: i32 = 1_505_733_265;
 
 pub struct PgStore {
     pool: Pool,

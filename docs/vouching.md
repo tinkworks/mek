@@ -29,11 +29,22 @@ recorded now and how scoring is meant to work once it comes with tot.
   ladder level vetted or above, as built, or having a vouch that stands. It is one function
   (`counts_as_vouched`), so the answer is one line. The result is decided when the report is made and
   stored with it, so a later change of level moves no old report.
+- **Judged when it is recorded.** The store reads the author's level itself, in the transaction that
+  records the statement and under the tenant's trust lock (the one a change of level takes), so someone
+  lowered while their request was being read vouches no more and their report is queued. A report is
+  hidden the same way: by someone who is a maintainer when it is done.
 - **Bounds on what is stored.** One standing statement per author and person; reasons of at most 2,048
-  bytes; and **at most 50 reports by one author in one project**, counting every report they made there,
-  queued or not, retracted or not. The limit is on all of an author's reports, not on the queued ones
-  alone, so that a refusal at it says nothing of the queue. (A retraction frees no place: the report is
-  stored still.) Vouches are not reports; they need a vetted person, who a maintainer promoted.
+  bytes; **at most 50 reports by one author in one project and 100 in all the projects of a tenant**,
+  counting every report they made, queued or not, retracted or not. The limits are on all of an author's
+  reports, not on the queued ones alone, so that a refusal at one says nothing of the queue; and the same
+  refusal answers a report about someone your standing report is already about (a 409 `Standing`, before
+  the limits are looked at). (A retraction frees no place: the report is stored still.) A project is a
+  name anyone may give, so the routes take only the repositories mek serves (`MEK_GITHUB_REPOSITORIES`),
+  and the per-tenant limit bounds a stranger where that list is not set. Vouches are not reports; they
+  need a vetted person, who a maintainer promoted. No limit on vouches in total: #491.
+- **Pages.** What maintainers read about a person and the queue are read a page at a time, newest
+  first: a page has at most 100, and `next` (`mek vouch list|queue --cursor`) is where the following one
+  starts, absent on the last.
 - **One current statement per author and person in a project,** either kind. A second vouch, or a report while
   the author's vouch stands, is refused with the id of the one that stands. Names are compared without
   case, as GitHub's are.
@@ -58,7 +69,14 @@ token's grant decide, the lower of the two: a `read` token writes nothing here):
 - Any person with a token of `triage` or more for the tenant reports (`mek vouch report`), vouches if
   vetted or above (`mek vouch add`), and retracts their own statement. A refusal to retract says only
   that the asker has no such statement, whether it exists or not. An agent with a grant that writes
-  (`settings:write`) may report, not vouch; a `read` token writes nothing.
+  (`settings:write`) may report, not vouch; a `read` token writes nothing; an agent with `checks:read`
+  alone reads nothing here.
+- **An agent with its person's token.** `mek` says that an agent asks when it is one, or a program without
+  a terminal (the header `x-mek-acting-as: agent`, with `mek mcp` always), and the server then reads the
+  request as `mek@person`'s: an agent's, whoever's token it carries. Its report is stored as `mek@person`
+  and queued, whatever the person's level; it vouches, hides, reads and changes nothing. The header can
+  only lower what a token may do. The same goes for settings, which such an agent may change if its
+  person may, recorded as `agent:mek for user:NAME`.
 - A maintainer or an owner reads what was said about someone (`mek vouch list`), hides and shows
   reports (with a token of `triage` or more) and reads who did (`mek vouch hide|unhide|log`), and opens
   the queue (`mek vouch queue`, `GET .../queue`, the app's "Queued reports"). An agent never reads them,
@@ -75,7 +93,13 @@ A queued report is stored under the kind `queued-report`, which the version befo
 that version skips the row (as it does any kind it doesn't know), so a rollback never shows a queued report
 as a normal one, and it can't be retracted there. The row still holds its author's place. There is no
 migration for it. The migrations are only `000028_vouch_hidden` (two nullable columns, ignored by the
-version before) and `000029_trust_one_owner` (an index only).
+version before) and `000029_trust_one_owner` (an index only: `mek_trust (tenant) WHERE level = 'owner'`,
+unique). No row changes and nobody is lowered. On a database that holds two owners in one tenant, which
+neither version can have written, 29 fails, and **the runner leaves the database dirty at 29**: `mek
+migrate` and `mek serve` (which exits) then say "dirty at version 29" until it is forced. Look first
+(`SELECT tenant FROM mek_trust WHERE level = 'owner' GROUP BY tenant HAVING count(*) > 1`); decide which
+is the owner and fix the other's row by hand; `mek migrate force 28`; run the migrations again. The
+migration's own comment says the same.
 
 ## Scoring (design, not built)
 

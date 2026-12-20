@@ -7,11 +7,13 @@
 //!
 //! The rules ([`check`]), the same on every store, as the owner decided them on 2026-12-20 (issue #75)
 //! and on mek#482 (one owner):
-//! - Only a person changes a level, never an agent, not even for its person.
+//! - Only a person changes a level, never an agent, not even for its person (nor its own, nor another
+//!   agent's of the same person).
 //! - Nobody changes their own level, by any path: a change, an undo, or two at once (changes in a
 //!   tenant are serialized, and each reads the levels as they are at its turn).
-//! - A level is changed only by someone above both the level it was and the level it becomes: a
-//!   maintainer promotes up to collaborator and demotes a collaborator or lower.
+//! - A level is changed only by a maintainer or the owner who is above both the level it was and the
+//!   level it becomes: a maintainer promotes up to collaborator and demotes a collaborator or lower.
+//!   The one exception (mek#482): a person sets the level of their own agent, up to their own level.
 //! - A promotion goes up one step: no level is skipped. A demotion may go down any number.
 //! - A tenant has exactly one owner, and the org's owner is the owner of its repositories. No change
 //!   or undo sets anyone to owner, and nobody changes the owner's level: there is no exception to the
@@ -21,7 +23,8 @@
 //!   whoever installs the App. A second `found`, at once or later, is refused ([`Refused::Founded`]).
 //! - Each agent has a level of its own, kept under [`agent_subject`] (`agent@person`) and changed by
 //!   the same rules. It is never above its person's: not when set, and not after the person's level is
-//!   lowered, since [`Store::level`] reads the lower of the two.
+//!   lowered, which lowers the stored level of each of their agents with it, in the same step; it stays
+//!   there until someone raises it, and [`Store::level`] still reads the lower of the two.
 //!
 //! A change is a reversible entry with `what` [`VERB`] on the target [`target`], whose undo says the
 //! level to go back to ([`Reversal`]). [`Store::undo`] reverses it (or an undo of it, which redoes it)
@@ -45,6 +48,10 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "postgres")]
 mod pg;
+/// The first key of the tenant's advisory lock that every change of level takes, which the vouch store
+/// takes too to read a level in the step that uses it.
+#[cfg(feature = "postgres")]
+pub(crate) use pg::LOCK as TENANT_LOCK;
 #[cfg(feature = "postgres")]
 pub use pg::PgStore;
 
@@ -445,6 +452,12 @@ pub struct MemStore {
 impl MemStore {
     pub fn new(actions: Arc<action::MemStore>) -> Self {
         MemStore { actions, levels: Mutex::new(BTreeMap::new()) }
+    }
+
+    /// `who`'s level in `tenant` as it is now, for a store that judges in the same step as it records
+    /// (the vouch store). A person's own, or for an agent's name the lower of it and its person's.
+    pub(crate) fn level_now(&self, tenant: &Name, who: &Name) -> Level {
+        effective_in(&self.levels(), tenant, who)
     }
 
     fn levels(&self) -> std::sync::MutexGuard<'_, BTreeMap<(Name, Name), Level>> {

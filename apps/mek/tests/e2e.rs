@@ -453,6 +453,41 @@ fn test_migrator(db: Option<&TestDb>) -> Box<dyn mek_db::migrate::Migrator> {
     }
 }
 
+/// Two owners in one tenant, which neither version can have written: migration 29 (one owner per tenant)
+/// fails and leaves the database dirty at 29, naming the way out: `force` 28, leave one owner, run it again.
+/// It changes no row and lowers nobody.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_owners_stop_the_one_owner_migration_and_force_is_the_way_out_on_test_backend() {
+    use mek_db::migrate::MigrateError;
+    let Some(db) = test_database().await else { return };
+    let m = test_migrator(Some(&db));
+    while m.status().await.expect("status").current != Some(28) {
+        m.up_one().await.expect("up").expect("a version below 29");
+    }
+    let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+    let c = pool.get().await.expect("conn");
+    for who in ["olive", "oscar"] {
+        c.execute("INSERT INTO mek_trust (tenant, subject, level) VALUES ('acme', $1, 'owner')", &[&who]).await.expect("an owner");
+    }
+    let failed = m.up_one().await;
+    if !matches!(failed, Err(MigrateError::Failed { version: 29, .. })) {
+        // A server that doesn't enforce a partial unique index can't show it: the contract is the real one's.
+        assert!(db.skips_wait_observation("a partial unique index"), "{failed:?}");
+        return;
+    }
+    let st = m.status().await.expect("status");
+    assert_eq!((st.current, st.dirty), (Some(29), true));
+    assert_eq!(m.up_one().await, Err(MigrateError::Dirty(29)), "it stays dirty until forced");
+    let owners = c.query_one("SELECT count(*) FROM mek_trust WHERE level = 'owner'", &[]).await.expect("count").get::<_, i64>(0);
+    assert_eq!(owners, 2, "nobody was lowered");
+    m.force(Some(28)).await.expect("force 28");
+    c.execute("DELETE FROM mek_trust WHERE subject = 'oscar'", &[]).await.expect("decide who the owner is");
+    assert_eq!(m.up_one().await, Ok(Some(29)));
+    let second = c.execute("INSERT INTO mek_trust (tenant, subject, level) VALUES ('acme', 'oscar', 'owner')", &[]).await;
+    assert!(second.is_err(), "the database refuses a second owner now");
+}
+
 /// Migrations up → down → up, from an empty database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn migrations_round_trip_on_test_backend() {
@@ -2614,7 +2649,9 @@ async fn vouches_on_test_backend() {
     use mek_settings::vouch::{MemStore, conformance};
     let clock = mek_core::clock::Fake::default();
     let actions = Arc::new(mek_settings::action::MemStore::new(Arc::new(clock.clone())));
-    conformance::run(&MemStore::new(Arc::new(clock.clone()), actions.clone()), &clock, actions.as_ref()).await;
+    let trust = Arc::new(mek_settings::trust::MemStore::new(actions.clone()));
+    let mem = MemStore::new(Arc::new(clock.clone()), actions.clone(), trust.clone());
+    conformance::run(&mem, &clock, actions.as_ref(), trust.as_ref()).await;
     #[cfg(feature = "postgres")]
     {
         use mek_settings::action::{Name, Principal};
@@ -2626,12 +2663,14 @@ async fn vouches_on_test_backend() {
         let clock = mek_core::clock::Fake::default();
         let store = Arc::new(PgStore::new(pool.clone(), Arc::new(clock.clone())));
         let actions = mek_settings::action::PgStore::new(pool.clone(), Arc::new(clock.clone()));
-        conformance::run(store.as_ref(), &clock, &actions).await;
+        let trust = mek_settings::trust::PgStore::new(pool.clone(), Arc::new(clock.clone()));
+        conformance::run(store.as_ref(), &clock, &actions, &trust).await;
+        conformance::level(&trust, "alice", Level::Vetted).await;
+        conformance::level(&trust, "race-vic", Level::Vetted).await;
 
         let project = Project::parse("acme/race").expect("project");
         let bob = Name::new("bob").expect("name");
-        let vouch = Statement::vouch(project.clone(), &Principal::person(Name::new("alice").expect("name")), &bob, None, Level::Vetted)
-            .expect("ok");
+        let vouch = Statement::vouch(project.clone(), &Principal::person(Name::new("alice").expect("name")), &bob, None).expect("ok");
         let tries: Vec<_> = (0..8)
             .map(|_| {
                 let (store, vouch) = (Arc::clone(&store), vouch.clone());
@@ -2660,7 +2699,7 @@ async fn vouches_on_test_backend() {
             .await
             .expect("a newer kind");
         let newer = u64::try_from(row.get::<_, i64>(0)).expect("id");
-        let about = store.about(&project, &bob, MAX_LIST, true).await.expect("the read skips rows it doesn't know");
+        let about = store.about(&project, &bob, MAX_LIST, true, None).await.expect("the read skips rows it doesn't know");
         assert_eq!(about.iter().map(|e| e.id).collect::<Vec<_>>(), won);
         let carol = Principal::person(Name::new("carol").expect("name"));
         assert_eq!(store.retract(&project, newer, &carol).await, Err(RecordError::Refused(Refused::Unknown(newer))));
@@ -2668,19 +2707,19 @@ async fn vouches_on_test_backend() {
         // A queued report is a row of a kind the version before doesn't know, so that version skips it
         // and never shows it as a normal report; this one reads it in the queue only.
         let stranger = Principal::person(Name::new("sam").expect("name"));
-        let queued = Statement::report(project.clone(), &stranger, &bob, "spam", Level::Stranger).expect("ok");
+        let queued = Statement::report(project.clone(), &stranger, &bob, "spam").expect("ok");
         let queued = store.record(&queued).await.expect("recorded");
         let kind: String =
             c.query_one("SELECT kind FROM mek_vouch WHERE id = $1", &[&i64::try_from(queued.id).expect("id")]).await.expect("row").get(0);
         assert_eq!(kind, "queued-report");
-        assert!(!store.about(&project, &bob, MAX_LIST, true).await.expect("about").iter().any(|e| e.id == queued.id));
-        assert_eq!(store.queue(&project, MAX_LIST).await.expect("queue"), vec![queued.clone()]);
+        assert!(!store.about(&project, &bob, MAX_LIST, true, None).await.expect("about").iter().any(|e| e.id == queued.id));
+        assert_eq!(store.queue(&project, MAX_LIST, None).await.expect("queue"), vec![queued.clone()]);
 
         // At the limit of reports, six at once: one more passes, whoever they are.
-        for (author, level) in [("zoe", Level::Stranger), ("vic", Level::Vetted)] {
+        for author in ["race-zoe", "race-vic"] {
             let by = Principal::person(Name::new(author).expect("name"));
             let report =
-                |i: usize| Statement::report(project.clone(), &by, &Name::new(&format!("t{i}")).expect("name"), "why", level).expect("ok");
+                |i: usize| Statement::report(project.clone(), &by, &Name::new(&format!("t{i}")).expect("name"), "why").expect("ok");
             for i in 0..MAX_REPORTS - 1 {
                 store.record(&report(i)).await.expect("recorded");
             }
@@ -2859,7 +2898,7 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
     let actions = Arc::new(action::MemStore::new(clock.clone()));
     let trust = Arc::new(trust::MemStore::new(actions.clone()));
-    let vouches = Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone()));
+    let vouches = Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust.clone()));
     let (acme, olive) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"));
     trust.found(&acme, &olive).await.expect("the installer is the first owner");
     for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
@@ -2935,6 +2974,23 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     assert!(!agent.status.success());
     assert!(String::from_utf8_lossy(&agent.stderr).contains("a person's credential"), "{agent:?}");
     assert_eq!(trust.level(&acme, &Name::new("nick").expect("name")).await.expect("level"), Level::Vetted);
+
+    // The same program, as an agent with its person's token (nick, vetted, whose reports count): the report is
+    // the agent's, stored as `mek@nick` and queued, and nick's own reports are as they were.
+    assert_eq!(mek_server::people::ACTING_AS, "x-mek-acting-as");
+    let reported = std::process::Command::new(mek_bin())
+        .args(["vouch", "report", "lee", "looked odd", "-R", "acme/widgets", "--server", &server])
+        .env("MEK_TOKEN", PEOPLE_NICK)
+        .env("MEK_URL", &server)
+        .env("CLAUDECODE", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run mek");
+    assert!(reported.status.success(), "{reported:?}");
+    let queue = mek(PEOPLE_MAX, ("vouch", "queue"), json!({})).await.expect("the queue");
+    assert!(queue.contains("mek@nick about lee") && queue.contains("queued") && queue.contains("looked odd"), "{queue}");
+    let usual = mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "lee"})).await.expect("list");
+    assert_eq!(usual, "", "an agent's report is not among what maintainers read about lee");
     srv.shutdown().await;
 }
 
