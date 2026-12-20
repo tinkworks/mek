@@ -119,6 +119,22 @@ Commands, in `/tmp/simee` with simee at 4e5dbd7 and `CARGO_INCREMENTAL=0 CARGO_B
 `--document-private-items`; new, `mek tool rustdoc --run '{"label":"host","argv":["cargo","doc","--locked","--offline","--no-deps","--keep-going","--workspace"],"env":{}}'`
 (what the `rustdoc()` call makes of `rustdoc({})`).
 
+### With `cfg` and the package's files
+
+Where: the same VM, rustc 1.99.1 (simee's `rust-toolchain.toml`), `-j 3`, `CARGO_INCREMENTAL=0`, each run on a target directory of its
+own, 2026-12-20. What: auto-mobile-oss/simee at 185b82a, as `mek/pull-request.js` calls `docs({ when: rust, ...mac })` (the target
+`aarch64-apple-darwin`, no default features, `--cfg simee_no_apple_sdk`, `--profile ci`), with `--keep-going` added so every error would
+show. Seconds, wall clock, one run each (so a difference of a few seconds is noise):
+
+| run | before: `RUSTDOCFLAGS="-D warnings"` | after: `RUSTDOCFLAGS="-D warnings --cfg simee_no_apple_sdk"` |
+| --- | --- | --- |
+| cold `cargo doc` | 107 (cargo's "Finished in 1m 47s") | 103.7 |
+| errors | 0 | 0: no link turns red |
+
+`mek tool rustdoc` with the same run and the `cfg` (as `rustdoc({ ...mac })` would make it, mek's debug build): cold 84.3 s; warm,
+nothing changed, 2.9 and 2.5 s (the package files of 53 packages listed and hashed each time); one untracked file added to one
+crate, 2.6 s. Command: `mek tool rustdoc --run '{"label":"mac","argv":["cargo","doc","--locked","--offline","--no-deps","--keep-going","--workspace","--no-default-features","--profile","ci","--target","aarch64-apple-darwin","--config","target.aarch64-apple-darwin.rustflags=[\"--cfg\",\"simee_no_apple_sdk\"]"],"env":{"LIBSQLITE3_SYS_USE_PKG_CONFIG":"1"},"cfg":["simee_no_apple_sdk"]}'`.
+
 ## What it does not do
 
 - It lints a crate again for a change to any of its package's files, so a change to a README or to test data that the docs never
