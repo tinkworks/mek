@@ -587,7 +587,7 @@ impl<H: Http> Provider for FlyProvider<H> {
         // back to waiting for a slot, until `deadline`. A start that got no answer may be running the job, and is
         // no refusal: that error is returned as it is.
         let must = matches!(job.pool.as_ref().map(|p| p.wait), Some(Wait::Always)) && self.slots.is_some();
-        let deadline = must.then(|| tokio::time::Instant::now() + SLOT_LIMIT);
+        let deadline = must.then(|| tokio::time::Instant::now().checked_add(SLOT_LIMIT)).flatten();
         while let Some(taken) = self.take_slot(job, deadline).await?
             && let Some(slots) = self.slots.as_ref()
         {
@@ -602,11 +602,10 @@ impl<H: Http> Provider for FlyProvider<H> {
                     tracing::warn!(job = %job.id, slot = %taken.name(), error = %e, "the slot's machine didn't start");
                     slots.release(&taken, true);
                     let Some(deadline) = deadline else { break };
-                    let pause = tokio::time::Instant::now() + RETRY_PAUSE;
-                    if pause >= deadline {
-                        return Err(no_slot_came());
+                    match tokio::time::Instant::now().checked_add(RETRY_PAUSE) {
+                        Some(pause) if pause < deadline => tokio::time::sleep_until(pause).await,
+                        _ => return Err(no_slot_came()),
                     }
-                    tokio::time::sleep_until(pause).await;
                 }
                 Err(e) => {
                     slots.release(&taken, true);
