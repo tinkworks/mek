@@ -1298,6 +1298,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         overlay: Vec::new(),
         git: false,
         network: mek_machines::job::Network::None,
+        handoff: None,
     }
 }
 
@@ -1425,6 +1426,251 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
     assert!(log.contains("cache restored from level 0") && log.contains("bin/tool is already there"), "{log}");
     assert!(!log.contains("cache saved"), "a restored cache isn't saved again: {log}");
     server.shutdown().await;
+}
+
+/// A handoff (#407): the job that builds a file puts it after its command passed, and a job that needs it has it in
+/// its home before its command. A command that fails, or passes without writing the file, puts nothing and the report
+/// says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_hands_a_file_to_another_job_of_the_run() {
+    use mek_machines::job::{Ending, Handoff};
+    let scratch = mek_testkit::Scratch::new("mek-job-handoff");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let end = |get: bool, put: bool| Handoff {
+        key: "k".to_owned(),
+        path: "archive/tests.tar.zst".to_owned(),
+        get: get.then(|| server.url("http", "/bucket/handoff")),
+        put: put.then(|| server.url("http", "/bucket/handoff")),
+    };
+    let job = |id: &str, script: &str, handoff: Handoff| mek_machines::job::Spec {
+        handoff: Some(handoff),
+        ..job_spec(&server, id, &["sh", "-c", script], 60)
+    };
+    // One that fails puts nothing.
+    let posted = board.post(job("aaaaaaa6", "mkdir -p ~/archive && echo partial > ~/archive/tests.tar.zst; exit 3", end(false, true)));
+    let out = run_job(&server, &scratch, "aaaaaaa6", &posted.token.clone()).await;
+    if refused_here(&out) {
+        return;
+    }
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Failed, "{report:?}");
+    assert!(mek_core::clock::lock(&objects).is_empty(), "a failed build puts nothing");
+    // One that passes with no file is broken, not green: the others would wait for nothing.
+    let posted = board.post(job("aaaaaaa7", "true", end(false, true)));
+    run_job(&server, &scratch, "aaaaaaa7", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.contains("wrote no archive/tests.tar.zst"), "{report:?}");
+    assert!(report.summary.starts_with(mek_machines::job::HANDOFF_FAILED), "mek builds the call on its own machine then: {report:?}");
+    // A link the command left in its place is not read as root, and nothing is put.
+    let posted = board.post(job("aaaaaab2", "mkdir -p ~/archive && ln -s /etc/hostname ~/archive/tests.tar.zst", end(false, true)));
+    run_job(&server, &scratch, "aaaaaab2", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.contains("without following a link"), "{report:?}");
+    assert!(mek_core::clock::lock(&objects).is_empty(), "a link's target is never put");
+    // A FIFO left in its place doesn't hold the machine: it is opened without waiting and refused as not a file.
+    let posted = board.post(job("aaaaaab4", "mkdir -p ~/archive && mkfifo ~/archive/tests.tar.zst", end(false, true)));
+    run_job(&server, &scratch, "aaaaaab4", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.contains("isn't a regular file"), "{report:?}");
+    assert!(mek_core::clock::lock(&objects).is_empty(), "a FIFO is never put");
+    // One that passes puts the file.
+    let posted = board.post(job("aaaaaaa8", "mkdir -p ~/archive && echo the-archive > ~/archive/tests.tar.zst", end(false, true)));
+    let out = run_job(&server, &scratch, "aaaaaaa8", &posted.token.clone()).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Passed, "{report:?}");
+    assert!(report.phases.publish_ms > 0 || mek_core::clock::lock(&objects).contains_key("handoff"), "{report:?}");
+    assert_eq!(mek_core::clock::lock(&objects).get("handoff").map(|b| b.to_vec()), Some(b"the-archive\n".to_vec()));
+    // Another job gets it before its command, with no `put`.
+    let posted = board.post(job("aaaaaaa9", "cat ~/archive/tests.tar.zst", end(true, false)));
+    let out = run_job(&server, &scratch, "aaaaaaa9", &posted.token.clone()).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    let (log, _) = board.log("aaaaaaa9").expect("log");
+    let log = String::from_utf8_lossy(&log).into_owned();
+    assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
+    assert!(log.contains("the-archive\n"), "{log}");
+    assert!(!log.contains("https://") && !log.contains("X-Amz"), "the signed URL is in no log: {log}");
+    // One whose file isn't there is broken before its command runs.
+    objects_clear(&objects);
+    let posted = board.post(job("aaaaaab1", "echo the command ran", end(true, false)));
+    run_job(&server, &scratch, "aaaaaab1", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.contains("fetching archive/tests.tar.zst"), "{report:?}");
+    assert!(report.summary.starts_with(mek_machines::job::HANDOFF_FAILED), "{report:?}");
+    let (log, _) = board.log("aaaaaab1").unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&log).contains("the command ran"));
+    objects_clear(&objects);
+    // Nor one on the way: a directory that is a link out of the home.
+    let outside = scratch.join("outside");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::write(outside.join("tests.tar.zst"), "not the job's").expect("outside file");
+    let script = format!("rm -rf ~/archive && ln -s {} ~/archive", outside.display());
+    let posted = board.post(job("aaaaaab3", &script, end(false, true)));
+    run_job(&server, &scratch, "aaaaaab3", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.contains("reached through a link"), "{report:?}");
+    assert!(mek_core::clock::lock(&objects).is_empty(), "a file outside the home is never put");
+    server.shutdown().await;
+}
+
+fn objects_clear(objects: &Objects) {
+    mek_core::clock::lock(objects).clear();
+}
+
+/// The command of `cmd` as a process in `dir`, with `~/` as `home`, as `mek job` runs it: not the outer cargo's
+/// environment, and the nextest profile of nobody's.
+#[cfg(unix)]
+fn real(cmd: &[String], dir: &std::path::Path, home: &std::path::Path) -> std::process::Output {
+    let argv: Vec<String> = cmd.iter().map(|a| a.replace("~/", &format!("{}/", home.display()))).collect();
+    #[expect(clippy::disallowed_methods, reason = "runs the cargo nextest that a machine runs, on a fixture")]
+    let mut command = std::process::Command::new(&argv[0]);
+    command.args(&argv[1..]).current_dir(dir).env("CARGO_TERM_COLOR", "never");
+    for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_MAKEFLAGS", "MAKEFLAGS"] {
+        command.env_remove(name);
+    }
+    // Not the outer nextest's profile, run id or archive: the fixture's own run is another.
+    for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
+        command.env_remove(name);
+    }
+    command.output().expect("cargo nextest starts")
+}
+
+/// Three crates of 5, 7 and 1 tests, and in the third three that read what cargo compiles in: a file beside the manifest,
+/// a binary of the package and a build script's output.
+fn write_archive_fixture(built: &std::path::Path) {
+    for (name, tests) in [("a", 5), ("b", 7), ("c", 1)] {
+        let src = built.join(name).join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        let build_rs = if name == "c" { "build = \"build.rs\"\n" } else { "" };
+        std::fs::write(
+            built.join(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{build_rs}"),
+        )
+        .expect("manifest");
+        let body: String = (1..=tests).map(|i| format!("#[test]\nfn t{i}() {{}}\n")).collect();
+        std::fs::write(src.join("lib.rs"), body).expect("lib");
+    }
+    // Crate `c`: tests that read the three paths cargo compiles in, a file beside the manifest, a binary of the
+    // package and a build script's output.
+    let c = built.join("c");
+    std::fs::create_dir_all(c.join("tests")).expect("tests");
+    std::fs::create_dir_all(c.join("fixture")).expect("fixture");
+    std::fs::write(c.join("fixture/data.txt"), "data").expect("fixture");
+    std::fs::write(c.join("src/main.rs"), "fn main() {}\n").expect("main");
+    std::fs::write(
+        c.join("build.rs"),
+        "fn main() { let out = std::env::var(\"OUT_DIR\").expect(\"out\"); std::fs::write(format!(\"{out}/gen.txt\"), \"gen\").expect(\"gen\"); }\n",
+    )
+    .expect("build.rs");
+    std::fs::write(
+        c.join("tests/kinds.rs"),
+        "#[test]\nfn manifest_dir() { assert!(std::path::Path::new(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/fixture/data.txt\")).exists()); }\n\
+         #[test]\nfn bin_exe() { assert!(std::path::Path::new(env!(\"CARGO_BIN_EXE_c\")).exists()); }\n\
+         #[test]\nfn out_dir() { assert!(std::path::Path::new(concat!(env!(\"OUT_DIR\"), \"/gen.txt\")).exists()); }\n",
+    )
+    .expect("kinds");
+    std::fs::write(built.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\"]\n").expect("workspace");
+}
+
+/// No test is lost or run twice (#407), and the paths compiled into tests lead where they did: a workspace built once
+/// into an archive at one path, its build directory then moved away, and each share run in a fresh checkout at the same
+/// path. Its tests read `CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*` and `OUT_DIR` at compile time; together the shares run
+/// exactly the tests `nextest list` names, each once. The commands are the ones a machine runs, apart from `cargo
+/// fetch` (the fixture has no dependency).
+#[cfg(unix)]
+#[test]
+fn the_shares_of_an_archive_run_every_test_once() {
+    let scratch = mek_testkit::Scratch::new("archive-shares");
+    // The build and the shares see the source here, as two identical machines see `/work/src`.
+    let (built, share, moved) = (scratch.join("machine/src"), scratch.join("machine/src"), scratch.join("build-machine-src"));
+    let home = scratch.join("home");
+    for dir in [&built, &home] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    write_archive_fixture(&built);
+    let lock = real(&to_strings(&["cargo", "generate-lockfile", "--offline"]), &built, &home);
+    assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
+    let options = |m: usize| serde_json::json!({"partition": format!("{m}/3"), "archive": true});
+    let shares: Vec<(Vec<String>, Vec<String>)> =
+        (1..=3).map(|m| mek_github::archive_commands(options(m).as_object().expect("an object")).expect("partitioned")).collect();
+    let without = serde_json::json!({"partition": "1/3"});
+    assert!(
+        mek_github::archive_commands(without.as_object().expect("an object")).is_none(),
+        "a repository that didn't ask builds as before"
+    );
+    let build = real(&shares[0].0, &built, &home);
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    assert!(home.join("mek-tests.tar.zst").is_file(), "the archive is where the shares read it");
+    // The share machine: the same path, the sources and no `target/`; the build machine's directory is gone.
+    std::fs::rename(&built, &moved).expect("the build machine's source moves away");
+    std::fs::create_dir_all(&share).expect("share");
+    for entry in ["Cargo.toml", "Cargo.lock", "a", "b", "c"] {
+        let from = moved.join(entry);
+        let to = share.join(entry);
+        let copied = std::process::Command::new("cp").arg("-r").arg(&from).arg(&to).status().expect("cp");
+        assert!(copied.success());
+        let _ = std::fs::remove_dir_all(to.join("target"));
+    }
+    assert!(!share.join("target").exists(), "a share starts with no target/");
+    let ran = |share_dir: &std::path::Path, run: &[String]| -> Vec<String> {
+        let out = real(run, share_dir, &home);
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{text}");
+        assert!(!text.contains("Compiling"), "a share builds nothing: {text}");
+        text.lines()
+            .filter_map(|l| l.trim_start().strip_prefix("PASS ["))
+            .filter_map(|l| l.split_once("] "))
+            .map(|(_, t)| t.trim().split_once(") ").map_or(t.trim(), |(_, name)| name).to_owned())
+            .collect()
+    };
+    let mut union: Vec<String> = shares.iter().flat_map(|(_, run)| ran(&share, run)).collect();
+    union.sort();
+    let listed = real(
+        &to_strings(&[
+            "cargo",
+            "nextest",
+            "list",
+            "--archive-file",
+            &format!("{}/mek-tests.tar.zst", home.display()),
+            "--workspace-remap",
+            ".",
+            "--message-format",
+            "oneline",
+        ]),
+        &share,
+        &home,
+    );
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let mut all: Vec<String> =
+        String::from_utf8_lossy(&listed.stdout).lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+    all.sort();
+    assert_eq!(all.len(), 16, "the fixture's tests: {all:?}");
+    assert!(all.iter().any(|t| t.ends_with("manifest_dir")) && all.iter().any(|t| t.ends_with("out_dir")), "{all:?}");
+    assert_eq!(union, all, "every test of the list ran in exactly one share");
+    let mut names = union.clone();
+    names.dedup();
+    assert_eq!(names.len(), union.len(), "none ran twice");
+    // The same shares without putting `target/` back fail the tests that read a compiled-in path: the check can fail.
+    let mut failed = String::new();
+    for (_, run) in &shares {
+        let _ = std::fs::remove_dir_all(share.join("target"));
+        let mut bare = run.clone();
+        let at = bare.iter().position(|a| a == "--extract-to").expect("the share extracts into the source");
+        bare.drain(at..=at + 1);
+        bare.retain(|a| a != "--extract-overwrite");
+        failed.push_str(&String::from_utf8_lossy(&real(&bare, &share, &home).stderr));
+    }
+    assert!(failed.contains("FAIL") && (failed.contains("bin_exe") || failed.contains("out_dir")), "{failed}");
+}
+
+fn to_strings(w: &[&str]) -> Vec<String> {
+    w.iter().map(|w| (*w).to_owned()).collect()
 }
 
 /// A download whose SHA-256 isn't the pinned one breaks the job before any of its commands run.

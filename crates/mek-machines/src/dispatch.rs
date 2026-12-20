@@ -299,6 +299,7 @@ mod tests {
             overlay: Vec::new(),
             git: false,
             network: crate::job::Network::None,
+            handoff: None,
         };
         Request { tenant: "tinkworks".to_owned(), job: "run1-test".to_owned(), size: Size::PERFORMANCE_2X, spec, pool: None, key: None }
     }

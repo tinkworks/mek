@@ -32,6 +32,7 @@ use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec
 mod checkout;
 mod egress;
 mod fetching;
+mod handoff;
 mod incremental;
 mod overlay;
 mod proxy;
@@ -173,6 +174,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     drop(proxy);
     let (ending, exit, summary) = ended(executed, &spec);
     phases.run_ms = ms(running.elapsed());
+    let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
+    let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases }).await
 }
 
@@ -599,6 +602,11 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         }
     }
     phases.download_ms = ms(downloading.elapsed());
+    if let Some(h) = &spec.handoff {
+        let restoring = Instant::now();
+        handoff::restore(h, t).await?;
+        phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
+    }
     prepare(spec, dir, t.home, t.host, t.mek).await?;
     if let Some(cache) = &fetch.cache {
         let saving = Instant::now();

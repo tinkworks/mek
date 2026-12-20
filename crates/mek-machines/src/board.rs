@@ -184,6 +184,7 @@ mod tests {
             overlay: Vec::new(),
             git: false,
             network: crate::job::Network::None,
+            handoff: None,
         }
     }
 

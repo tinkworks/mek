@@ -190,6 +190,7 @@ fn spec(request: &Request, token: String) -> Spec {
         overlay: request.overlay.clone(),
         git: false,
         network: Network::of(request.tier),
+        handoff: None,
     }
 }
 
