@@ -1155,7 +1155,7 @@ impl Context<'_> {
         // An archive built with other packages isn't this one.
         let group =
             format!("{} packages:{}", archived.group, mek_core::packages::text(&mek_core::packages::seen(self.packages.as_deref())));
-        let key = archive::key(&group, self.merge.as_str(), &workspace);
+        let key = archive::key(&group, self.merge.as_str(), &workspace, self.round);
         // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
         let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
         let (put, get) = fetch::handoff(bucket, &self.repository, self.merge.as_str(), &key, commands::ARCHIVE, self.clock.unix(), life);

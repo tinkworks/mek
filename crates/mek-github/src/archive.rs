@@ -115,12 +115,19 @@ fn with_token(mut spec: Spec, token: String) -> Spec {
     spec
 }
 
-/// What the shares that take one build have in common: the group's build options, the commit and the workspace.
-pub(crate) fn key(group: &str, commit: &str, workspace: &str) -> String {
+/// What the shares that take one build have in common: the group's build options, the commit, the workspace and, after
+/// the first, the round. A round that runs again never takes an earlier round's archive (docs/design.md, "Which answers
+/// a round may take"), so a bad one doesn't outlive the press; the first round's key is as it was before rounds, for a
+/// mek deployed in the middle of a run.
+pub(crate) fn key(group: &str, commit: &str, workspace: &str, round: i32) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     for part in [group, commit, workspace] {
         ctx.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
         ctx.update(part.as_bytes());
+    }
+    if round > 1 {
+        ctx.update(b"round");
+        ctx.update(&round.to_le_bytes());
     }
     ctx.finish().as_ref().iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
@@ -656,13 +663,75 @@ mod tests {
 
     #[test]
     fn shares_with_the_same_build_share_a_key_and_nothing_else_does() {
-        let a = key(r#"{"n":2}"#, "abc", "");
-        assert_eq!(a, key(r#"{"n":2}"#, "abc", ""));
+        let a = key(r#"{"n":2}"#, "abc", "", 1);
+        assert_eq!(a, key(r#"{"n":2}"#, "abc", "", 1));
         assert_eq!(a.len(), 32);
-        assert_ne!(a, key(r#"{"n":3}"#, "abc", ""));
-        assert_ne!(a, key(r#"{"n":2}"#, "abe", ""), "another commit's archive is another object");
-        assert_ne!(a, key(r#"{"n":2}"#, "abc", "sub"));
-        assert_ne!(key("ab", "c", ""), key("a", "bc", ""), "parts are told apart, not only joined");
+        assert_ne!(a, key(r#"{"n":3}"#, "abc", "", 1));
+        assert_ne!(a, key(r#"{"n":2}"#, "abe", "", 1), "another commit's archive is another object");
+        assert_ne!(a, key(r#"{"n":2}"#, "abc", "sub", 1));
+        assert_ne!(key("ab", "c", "", 1), key("a", "bc", "", 1), "parts are told apart, not only joined");
+    }
+
+    #[test]
+    fn a_later_round_has_an_archive_of_its_own_and_the_first_keeps_its_key() {
+        let of = |round| key("g", "abc", "", round);
+        assert_eq!(of(1), of(0), "the first round's key is as before rounds, so a deploy finds the version before's archives");
+        assert_ne!(of(1), of(2), "a re-run never finds the round before's archive");
+        assert_ne!(of(2), of(3));
+        assert_eq!(of(2), of(2));
+    }
+
+    /// What the store holds: the objects whose signed `HEAD` names them.
+    struct Objects(std::sync::Mutex<Vec<String>>);
+
+    impl Presence for Objects {
+        fn present(&self, url: String) -> BoxFuture<'static, Result<bool, String>> {
+            std::future::ready(Ok(self.0.lock().expect("lock").contains(&url))).boxed()
+        }
+    }
+
+    fn plan_in(round: i32, mint: Mint) -> Plan {
+        let key = key("g", "abc", "", round);
+        Plan { key: key.clone(), head: format!("https://x/{key}"), ..plan(mint) }
+    }
+
+    /// A re-run builds its own archive though the round before's is in the store; a restart inside the re-run, with
+    /// its own archive put, builds nothing; and a late share of the round before reads and answers for it only.
+    #[tokio::test]
+    async fn a_rerun_builds_its_own_archive_and_a_restart_inside_it_does_not() {
+        let clock = mek_core::clock::Fake::default();
+        let first = plan_in(1, mint_at(&clock));
+        let store = Arc::new(Objects(std::sync::Mutex::new(vec![first.head.clone()])));
+        let presence: Arc<dyn Presence> = store.clone();
+        let held = Held::new(false);
+        let machines: Arc<dyn Machines> = held.clone();
+        let mut builds = Builds::default();
+        // Round 2: the round before's archive is there, and is not taken: the build runs.
+        let share =
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), "a".to_owned(), Size::PERFORMANCE_8X, plan_in(2, mint_at(&clock)));
+        held.gate.notify_one();
+        share.await.expect("the task ends").expect("the share ran");
+        assert_eq!(*held.runs.lock().expect("lock"), [true, false], "a build, then the share");
+        // A late share of round 1 (the same Builds, as a run's shares are) has its own build: it never answers for round 2.
+        let late = dispatch(
+            &mut builds,
+            &machines,
+            &presence,
+            "t".to_owned(),
+            "late".to_owned(),
+            Size::PERFORMANCE_8X,
+            plan_in(1, mint_at(&clock)),
+        );
+        late.await.expect("the task ends").expect("the share ran");
+        assert_eq!(*held.runs.lock().expect("lock"), [true, false, false], "round 1's archive is there: its share runs, no build");
+        // The restart inside round 2, with its archive put: no build.
+        store.0.lock().expect("lock").push(plan_in(2, mint_at(&clock)).head);
+        let mut again = Builds::default();
+        dispatch(&mut again, &machines, &presence, "t".to_owned(), "b".to_owned(), Size::PERFORMANCE_8X, plan_in(2, mint_at(&clock)))
+            .await
+            .expect("the task ends")
+            .expect("the share ran");
+        assert_eq!(*held.runs.lock().expect("lock"), [true, false, false, false], "only the share");
     }
 
     #[test]
