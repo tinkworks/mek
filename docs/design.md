@@ -376,7 +376,7 @@ What it does, in `mek tool clippy` on one machine and one target directory:
   group, or any when a cargo configuration file includes another. A lint can also read what no key holds: `#[path]`,
   `include!` or a macro that names a file outside the package, or `env!` of a variable of the machine. rustc lists every file
   and variable it read (its dep-info), so after a pass the tool compares that list with what it hashed, for the crate and
-  every path dependency; on any difference there is no stamp, and no other target is answered from that lint. It prints
+  every path dependency; on any difference there is no stamp, and no other set is answered from that lint. It prints
   `linted every time:` and the reason. A scan of the source for such names would miss a path that a macro puts together.
   Not seen: what a downloaded dependency's build script or procedural macro reads from the machine without telling rustc.
 - **One lint per key.** The sets run in order; a crate is linted in the first set that gives it its key and skipped in the
@@ -385,7 +385,8 @@ What it does, in `mek tool clippy` on one machine and one target directory:
   The sets share one target directory, so a unit that two graphs have in common is built once.
 - **Every target is linted.** The key always holds the target, so no crate is answered on one target from its lint on
   another. Source that names no platform can still differ: `PathBuf` is larger on Windows, so `result_large_err` can fail
-  there and pass on macOS.
+  there and pass on macOS. A set without a `target`, as `linux` above, shares no key with one that names the machine's own:
+  cargo plans the two differently.
 - **A cfg or variable only where it can't differ.** Sets with the same target share a crate's key across their `--cfg` names
   and environments when the crate surely can't tell them apart: it and everything below it are packages of the repository
   with no build script, whose files nowhere name a cfg or variable of the set. A crate with a downloaded dependency is linted
