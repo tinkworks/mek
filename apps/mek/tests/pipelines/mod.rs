@@ -17,6 +17,7 @@ const SIMEE: &str = "apps/mek/tests/pipelines/simee.js";
 const ACTIONS: &[(&str, &[&str])] = &[
     ("check", &["when", "features", "incremental", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
     ("checkUnsafe", &["when"]),
+    ("clippy", &["when", "sets", "packages"]),
     ("dependencyPolicy", &["when"]),
     ("docs", &["when", "features", "incremental", "target", "noDefaultFeatures", "cfg", "env", "packages", "profile", "workspace"]),
     ("format", &["when", "files", "workspace"]),
@@ -89,6 +90,20 @@ fn value_of(name: &str, key: &str, value: &Value) -> Result<(), String> {
             (!crates.is_empty() || matches!(name, "check" | "docs" | "lint" | "rustdoc" | "test"))
                 && crates.len() <= 512
                 && crates.iter().all(|c| c.as_str().is_some_and(crate_name))
+        }),
+        // `clippy`: each set is a `lint`'s options with a name of its own, checked as `lint`'s are.
+        "sets" => value.as_array().is_some_and(|sets| {
+            let known = ["name", "exhaustive", "features", "target", "noDefaultFeatures", "cfg", "env", "profile", "workspace"];
+            (1..=8).contains(&sets.len())
+                && sets.iter().all(|set| {
+                    let Some(fields) = set.as_object() else { return false };
+                    fields.get("name").and_then(Value::as_str).is_some_and(crate_name)
+                        && fields.keys().all(|k| known.contains(&k.as_str()))
+                        && fields
+                            .iter()
+                            .filter(|(k, _)| !matches!(k.as_str(), "name" | "exhaustive"))
+                            .all(|(k, v)| value_of(name, k, v).is_ok())
+                })
         }),
         "profile" => value
             .as_str()
@@ -466,6 +481,43 @@ async fn simee_compiles_nothing_when_no_crate_is_reached() {
     assert!(!begun.iter().any(|key| ["lint ", "rustdoc ", "test ", "check "].iter().any(|name| key.starts_with(name))), "{begun:#?}");
     mek.finish(true, |_| true);
     assert!(mek.green(&run.await.expect("the run")));
+}
+
+/// `clippy` takes the crates a change reaches and every target and feature set in one call: one job, however many sets.
+#[tokio::test]
+async fn clippy_takes_the_reached_crates_and_all_its_sets_in_one_job() {
+    let mek = Mek { reached: Arc::new(vec!["simee", "simee-core"]), ..Mek::new(&["linux"]) };
+    let code = r#"
+      const p = await plan({ check: { linux: { paths: ["**"] } }, reach: true });
+      await clippy({
+        when: p.linux,
+        packages: p.reach.crates,
+        sets: [
+          { name: "linux", profile: "ci" },
+          { name: "codecs", profile: "ci", features: ["simee/openh264"] },
+          { name: "mac", target: "aarch64-apple-darwin", noDefaultFeatures: true, cfg: ["simee_no_apple_sdk"] },
+        ],
+      });
+    "#;
+    let run = mek.run(code, &[]);
+    mek.until("the job is known", |jobs| jobs.len() == 1).await;
+    let begun = mek.begun();
+    assert_eq!(begun.len(), 1, "{begun:#?}");
+    assert!(begun[0].starts_with("clippy ") && begun[0].contains(r#""packages":["simee","simee-core"]"#), "{begun:#?}");
+    mek.finish(true, |_| true);
+    assert!(mek.green(&run.await.expect("the run")));
+    for (code, message) in [
+        ("await clippy({ sets: [] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a', version: '1' }] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a', target: 'x86_64-unknown-freebsd' }] })", "`sets` can't be"),
+        ("await clippy({ sets: [{ name: 'a b' }] })", "`sets` can't be"),
+    ] {
+        let mek = Mek::new(&["rust"]);
+        let outcome = mek.run(code, &[]).await.expect("the run");
+        let error = outcome.result.as_ref().expect_err(code);
+        assert!(error.message_lossy().contains(message), "{code}: {error:?}");
+        assert!(mek.begun().is_empty(), "{code}");
+    }
 }
 
 /// The options simee needs take data only: no command, URL, version, path out of the repository or toolchain variable.

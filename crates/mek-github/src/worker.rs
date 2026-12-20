@@ -3148,6 +3148,22 @@ mod tests {
         assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
     }
 
+    /// A standalone crate with no lockfile is in no `Cargo.lock`, so `-p` can't name it.
+    #[tokio::test]
+    async fn plan_reach_of_every_crate_leaves_out_a_crate_outside_the_workspace() {
+        let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                        if (!p.reach.everything || p.reach.crates.join() !== 'api,cli,core,other' \
+                            || p.reach.platforms.macos.crates.join() !== 'api,cli,core,other') \
+                          throw new Error('reached wrong: ' + JSON.stringify(p.reach)); \
+                        await lockRules({when: false});";
+        let app = reach_app(pipeline);
+        app.github.file_at(&sha(9), "docs/bench/Cargo.toml", "[package]\nname = \"bench\"\n");
+        app.github.changed(5, &[("Cargo.toml", None)]);
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
+    }
+
     #[tokio::test]
     async fn a_plan_that_doesnt_parse_is_a_refused_call() {
         for (pipeline, why) in [

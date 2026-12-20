@@ -25,7 +25,7 @@ use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId
 use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramOptions, Runtime};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -564,6 +564,13 @@ fn workspace_manifests(entries: &[TreeEntry]) -> Vec<&TreeEntry> {
         .collect();
     manifests.sort_by(|a, b| a.path.cmp(&b.path));
     manifests
+}
+
+/// The packages by path of the workspace whose `Cargo.lock` is `lock`: a manifest of any other name belongs to no
+/// member, such as a standalone crate with no lockfile. `None` when the lockfile can't be read.
+fn locked_by_path(lock: &str) -> Option<BTreeSet<String>> {
+    let graph = one_unit::deps::graph(lock)?;
+    Some(graph.into_iter().filter(|uses| uses.package.source.is_none()).map(|uses| uses.package.name).collect())
 }
 
 /// Whether `reach.platforms` can depend on the file at `path`: a source one-unit's `platforms` reads or names, or a
@@ -1612,6 +1619,13 @@ impl Context<'_> {
                 }
             }
         }
+        let lock = match self.text_at(self.merge, "Cargo.lock").await? {
+            Text::Read(text) => Some(text),
+            Text::Missing | Text::Unreadable(_) => None,
+        };
+        if let Some(members) = lock.as_deref().and_then(locked_by_path) {
+            packages.retain(|(name, _, _)| members.contains(name));
+        }
         let mut all: Vec<String> = packages.iter().map(|(name, _, _)| name.clone()).collect();
         all.sort();
         all.dedup();
@@ -1625,10 +1639,7 @@ impl Context<'_> {
         if let Some(why) = unread {
             return Ok(everything(why));
         }
-        let lock = match self.text_at(self.merge, "Cargo.lock").await? {
-            Text::Read(text) => text,
-            Text::Missing | Text::Unreadable(_) => return Ok(everything("Cargo.lock can't be read".to_owned())),
-        };
+        let Some(lock) = lock else { return Ok(everything("Cargo.lock can't be read".to_owned())) };
         let old_lock = if reaching.iter().any(|path| path == "Cargo.lock") {
             match self.text_at(self.base, "Cargo.lock").await? {
                 Text::Read(text) => Some(text),

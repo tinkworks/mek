@@ -302,6 +302,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `provenance()` | which changed lines a proven tool call wrote, and which are unaccounted; neutral always ([verification/provenance.md](verification/provenance.md)) | mek's provenance log, no machine |
 | `format({ files, workspace })` | rustfmt: `files` alone, or else every package of the workspace at once (`mek tool fmt`; simee's 44 packages in 4.0 s on 4 cores against `cargo fmt --check`'s 14.5 s, measured 2026-12-19 in a cloud container) | the repository's toolchain |
 | `lint({ features, target, ... })` | clippy, warnings fail; takes the build options below | the toolchain |
+| `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail; takes the build options below | the toolchain |
 | `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests | nextest |
@@ -336,6 +337,75 @@ pass cargo (#163):
   slot, a box) and left to the profile on a clean machine, where the state would be thrown away
   ([machines.md](machines.md#warm-slots)).
 - `workspace`: the directory of another workspace in the repository, such as `desktop`; the root's by default.
+
+### `clippy()`
+
+`lint()` is one command: simee's pull requests ran it six times, each on its own target directory and each over the
+whole workspace, so a change to one crate built every dependency again per target and linted every crate in each.
+`clippy({ sets, packages })` is one job for all of them (#341):
+
+```js
+await clippy({
+  when: p.linux.run && p.reach.crates.length > 0, // an empty `packages` is refused, not taken for a pass
+  packages: p.reach.crates, // the crates the change reaches: `plan({ reach: true })`
+  sets: [
+    { name: "linux", profile: "ci" },
+    { name: "codecs", profile: "ci", features: codecs },
+    { name: "mac", profile: "ci", target: "aarch64-apple-darwin", noDefaultFeatures: true, cfg: ["simee_no_apple_sdk"] },
+    { name: "windows", profile: "ci", target: "x86_64-pc-windows-msvc", noDefaultFeatures: true },
+  ],
+});
+```
+
+A set takes `lint`'s options (`features`, `noDefaultFeatures`, `profile`, `target`, `cfg`, `env`, `workspace`) and a `name`,
+which diagnostics carry (`= mek: in crate `x`, set `mac` (aarch64-apple-darwin, ...)` after clippy's own text). `exhaustive:
+true` lints every crate in that set. `packages` is the crates to lint; without it, the workspace's. An empty list is refused
+unless `when` is false, and a name that is in no set's workspace exits 2: a crate nothing linted is never a pass. A set's
+`env` is the set's own, so two sets can differ in it.
+
+What it does, in `mek tool clippy` on one machine and one target directory:
+
+- **Keys.** For each set, cargo's unit graph (`--unit-graph`, compiles nothing) gives every unit below a crate: each
+  dependency's version, features, profile and target. A crate's key is that graph, every file in the directory of the crate
+  and of each path dependency below it, `Cargo.lock`'s commit or checksum of every other dependency, rustc's and clippy's
+  version, `Cargo.toml`, `rust-toolchain` and `.cargo/config.toml` of the workspace and every directory above it, every
+  `clippy.toml` and `.clippy.toml` from the crate's directory (and `CLIPPY_CONF_DIR`) up, and the variables that configure
+  cargo, rustc and clippy.
+- **What can't be proved unchanged is linted.** A crate above a build script or a procedural macro of the repository has no
+  stamp, as these can read anything; nor has one above a vendored dependency, one whose lints include clippy's `cargo`
+  group, or any when a cargo configuration file includes another. A lint can also read what no key holds: `#[path]`,
+  `include!` or a macro that names a file outside the package, or `env!` of a variable of the machine. rustc lists every file
+  and variable it read (its dep-info), so after a pass the tool compares that list with what it hashed, for the crate and
+  every path dependency; on any difference there is no stamp, and no other set is answered from that lint. It prints
+  `linted every time:` and the reason. A scan of the source for such names would miss a path that a macro puts together.
+  Not seen: what a downloaded dependency's build script or procedural macro reads from the machine without telling rustc.
+- **One lint per key.** The sets run in order; a crate is linted in the first set that gives it its key and skipped in the
+  later sets that give it the same, and not at all when a stamp (a file named by the key, in the warm slot's `CARGO_HOME`)
+  says it passed with this key. A stamp is written only when the set's whole clippy passed, so a failure is never reused.
+  The sets share one target directory, so a unit that two graphs have in common is built once.
+- **Every target is linted.** The key always holds the target, so no crate is answered on one target from its lint on
+  another. Source that names no platform can still differ: `PathBuf` is larger on Windows, so `result_large_err` can fail
+  there and pass on macOS. A set without a `target`, as `linux` above, shares no key with one that names the machine's own:
+  cargo plans the two differently.
+- **A cfg or variable only where it can't differ.** Sets with the same target share a crate's key across their `--cfg` names
+  and environments when the crate surely can't tell them apart: it and everything below it are packages of the repository
+  with no build script, whose files nowhere name a cfg or variable of the set. A crate with a downloaded dependency is linted
+  for each, and so is every crate when cargo's configuration has `rustflags`.
+- **Features.** A crate whose unit graph is the same with and without a feature set is linted once, by the same rule. The
+  default run is not redundant beside the codec run in general: features add code, and a lint can be in the code the
+  default run compiles and not in the codec run's (an import only a feature uses, `cfg(not(feature = ...))`). What is
+  provably redundant is a crate with the same units in both. On simee (4e5dbd7, a 4-core VM, 2026-12-19; the two sets of
+  its `ci.yml`), 43 of 53 crates have the same key: `mek tool clippy` names each `same inputs as in set linux`. The other 10
+  differ, and 4 of them (`simee-api`, `simee-api-stream`, `simee-camera`, `simee-mcp`) have `cfg(not(feature = ...))`
+  code that only the default run compiles: `grep -rnE 'not\((any\(|all\()?feature' <crate>`.
+- **Diagnostics** are clippy's own, as `cargo clippy --message-format=json` renders them, with the crate and the set named.
+
+Exit codes are the other tools': 0 passed, 1 a lint failed, 2 couldn't check (a graph or a toolchain is missing).
+
+`clippy()` is only the call: its `sets` and `packages` options and the stamp keys name targets, features, cfgs and crates,
+not clippy's flags. `mek tool clippy` is the one place that runs real clippy, so a standalone replacement (tinkworks/mek#351,
+#352, #353; its own repository, by the owner's decision of 2026-12-19) can take its place without changing a pipeline. The
+key holds the toolchain's and clippy's version, so a replacement's own version starts the stamps over.
 
 A function that needs more than one command runs `mek tool` on the machine, mek's own code (`apps/mek/src/cmd/tool.rs`),
 never a script of the repository's. Each function's command is built from its options in `crates/mek-github/src/commands.rs`.

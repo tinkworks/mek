@@ -10,6 +10,7 @@ use std::process::{Command as Process, ExitStatus, Stdio};
 
 use anyhow::{Context as _, bail};
 
+mod clippy;
 mod rustdoc;
 
 pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
@@ -48,6 +49,18 @@ pub(crate) enum Command {
         floor: u8,
         #[arg(long = "run", required = true)]
         runs: Vec<String>,
+    },
+    /// Clippy for each `--set` (a JSON object: `name`, `target`, `program`, `args`, `cfg`, `env`, `workspace`),
+    /// in order, on one target directory: a crate is linted in the first set that gives it these inputs, not again
+    /// in a later one that gives it the same, and not when the stamp directory named by the environment variable
+    /// `--stamp` says it passed with them. `--package` names the crates to lint (default: all).
+    Clippy {
+        #[arg(long = "set", required = true)]
+        sets: Vec<String>,
+        #[arg(long = "package")]
+        packages: Vec<String>,
+        #[arg(long)]
+        stamp: Option<String>,
     },
     /// Whether the cargo commands of each `--run` (a JSON list of cargo's arguments) build every registry
     /// dependency with the same features: one that differs is built again, with everything above it, by the
@@ -108,6 +121,10 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
         Command::PythonTest { dirs } => python_test(&dirs)?,
         Command::Coverage { floor, runs } => coverage(floor, &runs)?,
         Command::Features { runs } => features(&runs)?,
+        Command::Clippy { sets, packages, stamp } => {
+            let dir = stamp.and_then(std::env::var_os).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-clippy"));
+            clippy::clippy(Path::new("."), &sets, &packages, dir.as_deref())?
+        }
         Command::Rustdoc { runs } => rustdoc::lint(&runs)?,
         Command::KeepLock { argv } => keep_lock(Path::new("Cargo.lock"), &argv)?,
         Command::Once { keys, stamp, argv } => {
