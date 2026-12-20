@@ -4,22 +4,23 @@
 //!
 //! What can go wrong, and what is left: a refused booking starts nothing; a refused start gives the
 //! booking back; a start whose outcome is unknown (the provider may have made the machine) keeps the
-//! booking open for the sweep, which finds the machine by its label. A machine that never reports is
-//! stopped at its limit and paid for.
+//! booking open for the job's next attempt or the sweep, which find the machine by its label. A machine
+//! that never reports is stopped at its limit and paid for.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mek_core::clock::SharedClock;
+use mek_core::clock::{SharedClock, lock};
 use mek_core::idgen::IdGen;
 
 use crate::board::{Board, Posted};
 use crate::bookings::{Ask, BookingError, Bookings, Over};
 use crate::job::{Report, Spec};
 use crate::money::{Cents, Size};
-use crate::provider::{Job, List, MachineId, Provider, ProviderError, State};
+use crate::provider::{Job, List, MachineId, ProviderError, State, Work};
 use crate::sweep::{RunState, SweepError, Swept};
 
 /// Time a machine gets beyond its command's limit: booting, fetching the source and the `prepare`
@@ -126,12 +127,17 @@ pub struct Dispatcher<P> {
     ids: Arc<dyn IdGen>,
     /// The address machines reach mek at, as `MEK_URL`.
     server: String,
+    /// The last sweep left something to do, or a start since then left its booking open.
+    unsettled: AtomicBool,
+    /// When a sweep first saw each booking of no known run that names no machine ([`crate::sweep()`]).
+    unnamed: std::sync::Mutex<BTreeMap<String, Duration>>,
 }
 
-impl<P: Provider> Dispatcher<P> {
+impl<P: List> Dispatcher<P> {
     /// A dispatcher whose machines call mek back at `server`.
     pub fn new(provider: P, bookings: Arc<dyn Bookings>, board: Arc<Board>, clock: SharedClock, ids: Arc<dyn IdGen>, server: &str) -> Self {
-        Dispatcher { provider, bookings, board, clock, ids, server: server.to_owned() }
+        let server = server.to_owned();
+        Dispatcher { provider, bookings, board, clock, ids, server, unsettled: AtomicBool::default(), unnamed: std::sync::Mutex::default() }
     }
 
     /// The provider, for the sweep.
@@ -142,42 +148,61 @@ impl<P: Provider> Dispatcher<P> {
     /// One sweep ([`crate::sweep()`]) of this dispatcher's machines and every open booking; `runs` as there.
     pub async fn sweep<F, Fut>(&self, runs: F) -> Result<Swept, SweepError>
     where
-        P: List,
         F: FnOnce(Vec<String>) -> Fut,
         Fut: Future<Output = Result<BTreeMap<String, RunState>, String>>,
     {
-        crate::sweep::sweep(&self.provider, &*self.bookings, &self.board, self.clock.unix(), runs).await
+        // Before the sweep: a start that fails while it goes on counts for the next one.
+        self.unsettled.store(false, Ordering::Relaxed);
+        let mut unnamed = std::mem::take(&mut *lock(&self.unnamed));
+        let swept = crate::sweep::sweep(&self.provider, &*self.bookings, &self.board, self.clock.unix(), &mut unnamed, runs).await;
+        *lock(&self.unnamed) = unnamed;
+        if swept.as_ref().map_or(true, |swept| !swept.failed.is_empty()) {
+            self.unsettled.store(true, Ordering::Relaxed);
+        }
+        swept
+    }
+
+    /// Whether a sweep has something to do that the last one left: it failed, or a start since then got no clear answer
+    /// and its booking is open.
+    pub fn unsettled(&self) -> bool {
+        self.unsettled.load(Ordering::Relaxed)
     }
 
     /// Runs `request` on a machine, to its report or its limit. With a [`Request::key`] whose booking is open and
     /// whose machine still runs, an earlier start of mek dispatched it and stopped before its report: this takes
     /// that machine's report (its token is the same) rather than starting another.
+    ///
+    /// An open booking that names no machine is of an attempt that got no answer, or of a mek that died before it wrote
+    /// the name. This attempt goes on with that booking, so one maximum is held for the key, and takes over a machine
+    /// that has its label and runs. The booking then pays for every machine found for it.
     pub async fn run(&self, request: Request) -> Result<Done, DispatchError> {
         let limit = Duration::from_secs(request.spec.time_limit_secs).saturating_add(GRACE);
         if let Some(key) = &request.key {
             let id = stable_id(&request.tenant, key);
             match self.bookings.get(&id).await? {
                 None => return self.start(id, request, limit).await,
+                // Two of this mek's jobs with one key at a time: each has its own booking.
+                Some(_) if self.board.has(&id) => {}
                 Some(booked) if !booked.closed => {
                     if let Some(machine) = booked.machine.map(MachineId) {
                         match self.provider.status(&machine).await {
                             Ok(status) if matches!(status.state, State::Starting | State::Running) => {
-                                let posted = self.board.post(Spec { id: id.clone(), ..request.spec });
-                                // A reused machine that asks again after the restart finds its job.
-                                self.board.seat(&machine.0, &id);
-                                return Ok(self.finish(id, machine, posted, request.size, limit).await);
+                                return Ok(self.adopt(id, machine, request, limit).await);
                             }
                             Ok(status) => {
-                                let _ = self.bookings.settle(&id, status.cost).await;
+                                // What another machine of it cost is unknown if it can't be asked: the most, then.
+                                let others = self.others(&id, &machine).await.unwrap_or(booked.most);
+                                let _ = self.bookings.settle(&id, sum(status.cost, others)).await;
                             }
                             // Gone, and what it cost unknown: the most it could, so the limit holds.
                             Err(_) => {
                                 let _ = self.bookings.settle(&id, booked.most).await;
                             }
                         }
+                    } else if booked.size == request.size.name && request.size.cost(limit).is_some_and(|most| most <= booked.most) {
+                        return self.again(id, request, limit).await;
                     }
-                    // One that names no machine may have started one all the same: it stays open for the sweep, which
-                    // finds the machine by its label.
+                    // Booked for less than this attempt may cost: it stays open for the sweep, and this one books anew.
                 }
                 // This key ran to its end already; its answer never reached the run. A new dispatch.
                 Some(_) => {}
@@ -187,13 +212,13 @@ impl<P: Provider> Dispatcher<P> {
         self.start(id, request, limit).await
     }
 
-    /// Settles what an earlier start of mek left of the job `key` of `tenant`, when its answer is no longer wanted (its
-    /// output, the archive, is in the store) and so no new dispatch will come to adopt it ([`Self::run`]'s arm
-    /// for an open booking). It starts nothing and waits for nothing: no booking, or a closed one, is left as it is;
-    /// an open one whose machine runs is stopped and paid at what it cost; one whose machine ended is paid at its
-    /// cost; one whose machine the provider no longer knows is paid at the most it could cost, so the limit holds;
-    /// one that names no machine is left to the sweep, as one may have started. A failure (the store, the provider) leaves the booking as it was, to be tried
-    /// again by the next call; nothing here retries on its own.
+    /// Settles what an earlier start of mek left of the job `key` of `tenant`, when its answer is no longer wanted
+    /// (its output, the archive, is in the store) and so no new dispatch will come to adopt it ([`Self::run`]'s arm
+    /// for an open booking). It starts nothing and waits for nothing: no booking, or a closed one, is left as it
+    /// is; an open one whose machine runs is stopped and paid at what it cost; one whose machine ended is paid at
+    /// its cost; one whose machine the provider no longer knows is paid at the most it could cost, so the limit
+    /// holds; one that names no machine is left to the sweep, as one may have started. A failure (the store, the
+    /// provider) leaves the booking as it was, to be tried again by the next call; nothing here retries on its own.
     pub async fn settle_earlier(&self, tenant: &str, key: &str) -> Result<Earlier, DispatchError> {
         let id = stable_id(tenant, key);
         let Some(booked) = self.bookings.get(&id).await? else { return Ok(Earlier::NoBooking) };
@@ -212,8 +237,9 @@ impl<P: Provider> Dispatcher<P> {
             Err(error) => return Err(DispatchError::Start(error)),
         };
         if status.state == State::Stopped {
-            self.bookings.settle(&id, status.cost).await?;
-            return Ok(Earlier::Ended(status.cost));
+            let cost = sum(status.cost, self.others(&id, &machine).await.map_err(DispatchError::Start)?);
+            self.bookings.settle(&id, cost).await?;
+            return Ok(Earlier::Ended(cost));
         }
         // Still on: its job is done (the archive is there), and it is not paid for any longer than it takes to stop it.
         self.provider.stop(&machine).await.map_err(DispatchError::Start)?;
@@ -223,19 +249,68 @@ impl<P: Provider> Dispatcher<P> {
             Err(ProviderError::Unknown(_)) => booked.most,
             Err(error) => return Err(DispatchError::Start(error)),
         };
+        let cost = sum(cost, self.others(&id, &machine).await.map_err(DispatchError::Start)?);
         self.bookings.settle(&id, cost).await?;
         Ok(Earlier::Stopped(cost))
     }
 
+    /// Another attempt at job `id`, whose open booking names no machine.
+    async fn again(&self, id: String, request: Request, limit: Duration) -> Result<Done, DispatchError> {
+        // Without this list mek can't tell whether the job runs already, so it starts nothing.
+        for machine in self.provider.made_for(&id).await.map_err(DispatchError::Start)? {
+            match self.provider.status(&machine).await {
+                Ok(status) if matches!(status.state, State::Starting | State::Running) => {
+                    let _ = self.bookings.placed(&id, &machine.0).await;
+                    return Ok(self.adopt(id, machine, request, limit).await);
+                }
+                Ok(_) | Err(ProviderError::Unknown(_)) => {}
+                Err(error) => return Err(DispatchError::Start(error)),
+            }
+        }
+        self.launch(id, request, limit, None, true).await
+    }
+
+    /// Waits for the report of job `id` on `machine`, which an earlier attempt started.
+    async fn adopt(&self, id: String, machine: MachineId, request: Request, limit: Duration) -> Done {
+        let posted = self.board.post(Spec { id: id.clone(), ..request.spec });
+        // A reused machine that asks again after the restart finds its job.
+        self.board.seat(&machine.0, &id);
+        self.finish(id, machine, posted, request.size, limit, true).await
+    }
+
+    /// Ends the machines made for job `id` apart from `but`, and gives what they cost.
+    async fn others(&self, id: &str, but: &MachineId) -> Result<Cents, ProviderError> {
+        let mut cost = Cents::ZERO;
+        for machine in self.provider.made_for(id).await?.into_iter().filter(|m| m != but) {
+            match self.provider.end(&machine, id).await? {
+                Work::Over { cost: its, .. } => cost = sum(cost, its),
+                Work::Going | Work::Another { .. } => return Err(ProviderError::NotStopped(machine)),
+            }
+        }
+        Ok(cost)
+    }
+
     /// Books, posts and starts job `id`, then [`Self::finish`]es it.
     async fn start(&self, id: String, request: Request, limit: Duration) -> Result<Done, DispatchError> {
-        let starting = self.clock.now();
-        let ask =
-            Ask { id: id.clone(), tenant: request.tenant, job: request.job, size: request.size, time_limit: limit, now: self.clock.unix() };
+        let ask = Ask {
+            id: id.clone(),
+            tenant: request.tenant.clone(),
+            job: request.job.clone(),
+            size: request.size,
+            time_limit: limit,
+            now: self.clock.unix(),
+        };
         let over = self.bookings.book(&ask).await?.over;
         if let Some(over) = over {
             tracing::warn!(tenant = ask.tenant, job = ask.job, "{over}; this budget only warns, so the machine starts");
         }
+        self.launch(id, request, limit, over, false).await
+    }
+
+    /// Posts job `id`, whose booking is open, starts it and [`Self::finish`]es it. `again`: an earlier attempt may have
+    /// made a machine for it.
+    async fn launch(&self, id: String, request: Request, limit: Duration, over: Option<Over>, again: bool) -> Result<Done, DispatchError> {
+        let starting = self.clock.now();
         let mut spec = request.spec;
         spec.id.clone_from(&id);
         let posted = self.board.post(spec);
@@ -251,10 +326,12 @@ impl<P: Provider> Dispatcher<P> {
             Ok(machine) => machine,
             Err(error) => {
                 self.board.forget(&id);
-                if matches!(error, ProviderError::Refused(_)) {
+                if matches!(error, ProviderError::Refused(_)) && !again {
                     // Nothing was made: the money goes back. A failed start may have made a machine, so its
                     // booking stays open until the sweep has stopped whatever carries this label.
                     let _ = self.bookings.release(&id).await;
+                } else {
+                    self.unsettled.store(true, Ordering::Relaxed);
                 }
                 return Err(DispatchError::Start(error));
             }
@@ -262,15 +339,16 @@ impl<P: Provider> Dispatcher<P> {
         // The machine is known now; if this write fails, the sweep still finds it by its label.
         let _ = self.bookings.placed(&id, &machine.0).await;
         let start_ms = ms(self.clock.now().saturating_duration_since(starting));
-        let mut done = self.finish(id, machine, posted, request.size, limit).await;
+        let mut done = self.finish(id, machine, posted, request.size, limit, again).await;
         done.over = over;
         done.timing.start_ms = start_ms;
         done.timing.start_steps = crate::provider::steps_text(&steps);
         Ok(done)
     }
 
-    /// Waits for job `id`'s report on `machine`, stops it and settles its booking.
-    async fn finish(&self, id: String, machine: MachineId, posted: Posted, size: Size, limit: Duration) -> Done {
+    /// Waits for job `id`'s report on `machine`, stops it and settles its booking. `again`: earlier attempts may have
+    /// made other machines, which are ended and paid too; if that fails the booking stays open for the sweep.
+    async fn finish(&self, id: String, machine: MachineId, posted: Posted, size: Size, limit: Duration, again: bool) -> Done {
         let started = self.clock.unix();
         let waiting = self.clock.now();
         let report = posted.report(limit).await;
@@ -281,15 +359,29 @@ impl<P: Provider> Dispatcher<P> {
         // `mek job` ends after its report and the machine removes itself; stopping is for one that didn't.
         let _ = self.provider.stop(&machine).await;
         let ran = self.clock.unix().saturating_sub(started);
-        let cost = match self.provider.status(&machine).await {
+        let mut cost = match self.provider.status(&machine).await {
             Ok(status) => status.cost,
             // Gone already: the price for the time mek saw it run, which is no less than it ran.
             Err(_) => size.cost(ran).unwrap_or(Cents(u64::MAX)),
         };
-        let _ = self.bookings.settle(&id, cost).await;
+        let others = if again { self.others(&id, &machine).await } else { Ok(Cents::ZERO) };
+        match others {
+            Ok(others) => {
+                cost = sum(cost, others);
+                let _ = self.bookings.settle(&id, cost).await;
+            }
+            Err(error) => {
+                tracing::warn!(booking = id, %error, "couldn't end the machines of a job's earlier attempts; the sweep does");
+                self.unsettled.store(true, Ordering::Relaxed);
+            }
+        }
         let settle_ms = ms(self.clock.now().saturating_duration_since(settling));
         Done { id, machine, report, log, dropped, cost, over: None, timing: Timing { report_ms, settle_ms, ..Timing::default() } }
     }
+}
+
+fn sum(a: Cents, b: Cents) -> Cents {
+    Cents(a.0.saturating_add(b.0))
 }
 
 fn ms(d: Duration) -> u64 {
@@ -306,6 +398,7 @@ mod tests {
     use crate::fake::FakeProvider;
     use crate::job::{Ending, Phases, Source};
     use crate::ledger::Budget;
+    use crate::provider::Provider as _;
 
     const T0: u64 = 1_766_000_000;
 
@@ -544,28 +637,86 @@ mod tests {
         assert!(w.bookings.get(&id).await.expect("store").expect("booked").closed);
     }
 
-    /// mek died between the machine's start and the write that names it, or before the start: these look alike, so
-    /// neither a new dispatch nor a settlement closes the booking at nothing. The sweep closes it.
+    /// mek died between the machine's start and the write that names it, or before the start: these look alike, so a
+    /// settlement leaves the booking to the sweep.
     #[tokio::test(start_paused = true)]
     async fn an_earlier_start_that_named_no_machine_is_left_to_the_sweep() {
         let w = world(100).await;
-        let id = stable_id("tinkworks", "k");
-        let ask = Ask {
-            id: id.clone(),
-            tenant: "tinkworks".to_owned(),
-            job: "j".to_owned(),
-            size: Size::PERFORMANCE_2X,
-            time_limit: Duration::from_mins(10),
-            now: mek_core::clock::Clock::unix(&*w.clock),
-        };
-        w.bookings.book(&ask).await.expect("booked");
+        w.provider.drop_starts(1);
+        assert!(w.dispatcher.run(keyed()).await.is_err());
         assert_eq!(w.dispatcher.settle_earlier("tinkworks", "k").await.expect("looked"), Earlier::Unnamed);
-        assert!(!w.bookings.get(&id).await.expect("store").expect("booked").closed);
+        assert!(!w.bookings.get(&stable_id("tinkworks", "k")).await.expect("store").expect("booked").closed);
+    }
+
+    fn keyed() -> Request {
+        Request { key: Some("k".to_owned()), ..request(600) }
+    }
+
+    async fn all_open(w: &World) -> Vec<crate::bookings::Booked> {
+        w.bookings.all_open().await.expect("store")
+    }
+
+    /// The provider answers nothing: however often the job is tried, one maximum is held for it. Once a try works, that
+    /// same booking pays.
+    #[tokio::test(start_paused = true)]
+    async fn attempts_of_one_job_hold_one_maximum() {
+        let w = world(100).await;
+        w.provider.drop_starts(3);
+        for _ in 0..3 {
+            assert!(matches!(w.dispatcher.run(keyed()).await, Err(DispatchError::Start(ProviderError::Failed(_)))));
+            assert_eq!(all_open(&w).await.len(), 1);
+        }
         let d = w.dispatcher.clone();
-        let run = tokio::spawn(async move { d.run(Request { key: Some("k".to_owned()), ..request(600) }).await });
-        machine(&w, Duration::from_mins(1), Some(passed())).await;
-        assert_ne!(run.await.expect("joined").expect("dispatched").id, id, "a new booking");
-        assert!(!w.bookings.get(&id).await.expect("store").expect("booked").closed);
+        let run = tokio::spawn(async move { d.run(keyed()).await });
+        machine(&w, Duration::from_mins(30), Some(passed())).await;
+        let done = run.await.expect("joined").expect("dispatched");
+        let booked = w.bookings.get(&stable_id("tinkworks", "k")).await.expect("store").expect("booked");
+        assert_eq!((done.id, booked.cost, all_open(&w).await.len()), (booked.id, Some(Cents(5)), 0));
+    }
+
+    /// The first attempt made a machine whose id never reached mek: the second takes its report and starts none.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_attempt_takes_over_the_machine_the_first_one_lost() {
+        let w = world(100).await;
+        w.provider.lose_starts(1);
+        assert!(w.dispatcher.run(keyed()).await.is_err());
+        let lost = w.provider.running();
+        let d = w.dispatcher.clone();
+        let run = tokio::spawn(async move { d.run(keyed()).await });
+        while !w.board.has(&stable_id("tinkworks", "k")) {
+            tokio::task::yield_now().await;
+        }
+        machine(&w, Duration::from_mins(30), Some(passed())).await;
+        let done = run.await.expect("joined").expect("dispatched");
+        assert_eq!((vec![done.machine], done.cost, all_open(&w).await.len()), (lost, Cents(5), 0));
+        assert_eq!(w.provider.list().await.expect("list").len(), 1);
+    }
+
+    /// The first attempt's machine ran and ended; the second's does the job. The key pays for both.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_pays_for_the_machines_of_all_its_attempts() {
+        let w = world(100).await;
+        w.provider.lose_starts(1);
+        assert!(w.dispatcher.run(keyed()).await.is_err());
+        let first = w.provider.running().remove(0);
+        w.clock.advance(Duration::from_mins(30));
+        w.provider.exit(&first, true);
+        let d = w.dispatcher.clone();
+        let run = tokio::spawn(async move { d.run(keyed()).await });
+        machine(&w, Duration::from_mins(30), Some(passed())).await;
+        assert_eq!(run.await.expect("joined").expect("dispatched").cost, Cents(10));
+        assert_eq!(w.bookings.get(&stable_id("tinkworks", "k")).await.expect("store").expect("booked").cost, Some(Cents(10)));
+    }
+
+    /// A refusal tells of its own attempt only.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_second_attempt_keeps_the_money_of_an_unanswered_first() {
+        let w = world(100).await;
+        w.provider.drop_starts(1);
+        assert!(w.dispatcher.run(keyed()).await.is_err());
+        w.provider.fail_starts(1);
+        assert!(matches!(w.dispatcher.run(keyed()).await, Err(DispatchError::Start(ProviderError::Refused(_)))));
+        assert_eq!(all_open(&w).await.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

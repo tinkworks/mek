@@ -27,6 +27,7 @@ struct Inner {
     next: u64,
     fail_starts: u32,
     lose_starts: u32,
+    drop_starts: u32,
     fail_stops: u32,
     slow_stops: u32,
     fail_lists: u32,
@@ -63,6 +64,11 @@ impl FakeProvider {
     /// provider acted.
     pub fn lose_starts(&self, n: u32) {
         lock(&self.inner).lose_starts = n;
+    }
+
+    /// The next `n` starts get no answer, and no machine is made: what a caller can't tell from a lost one.
+    pub fn drop_starts(&self, n: u32) {
+        lock(&self.inner).drop_starts = n;
     }
 
     /// The next `n` stops fail.
@@ -221,6 +227,10 @@ impl FakeProvider {
         if let Some(left) = inner.fail_starts.checked_sub(1) {
             inner.fail_starts = left;
             return Err(ProviderError::Refused("no capacity".into()));
+        }
+        if let Some(left) = inner.drop_starts.checked_sub(1) {
+            inner.drop_starts = left;
+            return Err(ProviderError::Failed("no answer".into()));
         }
         let id = MachineId(format!("fake-{}", inner.next));
         inner.next = inner.next.checked_add(1).ok_or_else(|| ProviderError::Refused("out of ids".into()))?;

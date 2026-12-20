@@ -56,6 +56,7 @@ impl Outside {
             let budget = Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false };
             self.bookings.set_budget("octo", budget).await.expect("a budget");
             app.worker.runs = self.runs.clone();
+            app.worker.clock = self.clock.clone();
             app.worker.machines = Some(machines);
             tokio::time::timeout(Duration::from_secs(600), app.worker.run(until)).await.expect("it came to its end");
         });
@@ -161,6 +162,10 @@ impl crate::Machines for Older {
     fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> mek_core::cache::BoxFut<'a, Result<mek_machines::Swept, mek_machines::SweepError>> {
         crate::Machines::sweep(&self.0, runs)
     }
+
+    fn unsettled(&self) -> bool {
+        crate::Machines::unsettled(&self.0)
+    }
 }
 
 /// mek is rolled back while a job runs again: the old version starts a machine of its own for the round. When the run
@@ -222,5 +227,48 @@ fn a_sweep_that_fails_holds_up_no_pull_request() {
         let boot = w.runs.boot().now_or_never().expect("at once").expect("a boot");
         let open = w.runs.take_over(boot).now_or_never().expect("at once").expect("found").runs;
         assert_eq!(open.len(), 0, "the closed pull request's run was ended");
+    }
+}
+
+/// Fly gives no answer to any start: the job is tried twice, and one maximum is held for it. An hour later another run
+/// ends, and the booking is closed, in the same start of mek. Of a job whose second try did make a machine, that machine
+/// is stopped as soon as its own run has ended, and paid.
+#[test]
+fn a_start_that_got_no_answer_is_swept_when_a_run_ends() {
+    for made in [false, true] {
+        let (w, app) = (Outside::new(), pipeline_app(r#"await test({ report: "tests" });"#, &lockfile("three")));
+        let (github, later) = (app.github.clone(), app.another());
+        let start = w.start();
+        let receiver = app.receiver;
+        let app = App { receiver: later.another().receiver, ..app };
+        let receive = |event: &[u8], body: &[u8]| {
+            let signature = Signature::parse(sign(body).as_bytes()).expect("a signature");
+            assert_eq!(receiver.receive(&signature, Some(event), body), Answer::Queued);
+        };
+        w.mek(app, Arc::new(start.machines.clone()), async {
+            // The sweep of the start is over.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            w.provider.drop_starts(if made { 1 } else { 2 });
+            w.provider.lose_starts(u32::from(made));
+            receive(b"pull_request", &crate::fake::delivery("opened", 5));
+            while !posted_in(&github, VERDICT).last().is_some_and(|c| c.starts_with("completed ")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(w.provider.running(), vec![]);
+            let open = w.bookings.all_open().await.expect("the store");
+            if made {
+                assert_eq!(open.len(), 0);
+                return;
+            }
+            assert_eq!(open.iter().map(|b| b.most).collect::<Vec<_>>(), vec![Cents(22)], "two tries, one maximum");
+
+            w.clock.advance(Duration::from_hours(1));
+            let at = github.checks().iter().rposition(|c| c["name"] == VERDICT).expect("the check");
+            receive(b"check_run", &rerun_delivery(&sha(2), u64::try_from(at).expect("small").saturating_add(1), VERDICT));
+            let (_, second) = w.running(None).await;
+            assert!(start.board.finish(&second, report(Ending::Passed)));
+            assert_eq!(w.closed(&open[0].id).await, Some(Cents(22)));
+        });
     }
 }

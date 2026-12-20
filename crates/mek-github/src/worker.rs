@@ -598,6 +598,12 @@ impl<S: Sleeper> Worker<S> {
         self.looked(job, number, look, outcome);
     }
 
+    /// Run `run` is over, or this look at it is: there may be a machine or a booking to sweep.
+    fn run_ended(&self, run: RunId) {
+        let unsettled = self.machines.as_ref().is_some_and(|machines| machines.unsettled());
+        self.sweeping.ended(run, self.clock.unix(), unsettled);
+    }
+
     /// Ends the runs an earlier start left open for a pull request that is closed or no longer targets the default
     /// branch: nobody needs their answer, and left open they would be resumed at every start.
     async fn end_resumed(&self, repository: &crate::settings::Repository, number: u64) {
@@ -606,7 +612,7 @@ impl<S: Sleeper> Worker<S> {
             if let Err(error) = self.runs.end(h, mek_runs::Ending::Cancelled, "The pull request was closed.").await {
                 tracing::warn!(%repository, number, %error, "couldn't end a run left open for a closed pull request");
             }
-            self.sweeping.ended(h.run(), self.clock.unix());
+            self.run_ended(h.run());
         }
     }
 
@@ -621,7 +627,7 @@ impl<S: Sleeper> Worker<S> {
                 Ok(_) => tracing::info!(%repository, number, run = %run, "ended a run a newer push replaced"),
                 Err(error) => tracing::warn!(%repository, number, %error, "couldn't end a run a newer push replaced"),
             }
-            self.sweeping.ended(run, self.clock.unix());
+            self.run_ended(run);
         }
     }
 
@@ -1124,7 +1130,7 @@ impl<S: Sleeper> Worker<S> {
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
         stages.answered(&*self.clock);
-        self.sweeping.ended(held.run(), self.clock.unix());
+        self.run_ended(held.run());
         ran.map(|(run, timing)| (run.id, Some(timing)))
     }
 }

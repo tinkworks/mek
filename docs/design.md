@@ -803,27 +803,37 @@ booking whose machine has ended by itself is closed the same way, with nothing t
 | a slot that has gone on to another job | its label names that job: mek reads it again just before the stop, and no job of this mek can start on that machine in between (another mek's can: see the limits below) |
 | one mek didn't make | it has no `mek_job` label |
 
-**When mek can't tell, it leaves the machine, and its booking, and logs why**: a label with no booking (a spare being
-prepared, or a job this database never had), a booking for no known run (a box run, which only the mek that started it
-follows), or a running slot or spare whose label is of a job nobody waits for, while a booking somebody waits for has
-no machine yet (it could be that one's, its label not on yet). A booking left this way is closed by a later start, once its machine has ended.
+**When mek can't tell, it leaves the machine, and its booking, and logs why**: a label with no booking (a spare
+being prepared, or a job this database never had), a booking for no known run (a box run, which only the mek that
+started it follows; one that names no machine is closed like any other, 15 minutes after a sweep of this mek first
+saw it), or a running slot or spare whose label is of a job nobody waits for, while a booking somebody waits for
+has no machine yet (it could be that one's, its label not on yet). A booking left this way is closed by a later
+start, once its machine has ended.
 
 **No timer.** A run that was taken over protects its machines until it ends: a push that came meanwhile ends it at
 once, else its pipeline does. If the sweep left a booking for such a run, mek sweeps again when that run ends, and
-never after the last of them, but for one case: a booking whose machine may still be on its way is looked at again when
-the next run of any kind ends, once the 15 minutes are over. An idle mek asks nothing. The sweep runs beside the first pull requests, so the start
-doesn't wait for it. A call that fails is tried again a few times within seconds; what still fails is logged and left
-for the next start.
+never after the last of them, but for one case: a booking whose machine may still be on its way is looked at again
+when the next run of any kind ends, once the 15 minutes are over. What a failed sweep left, or a start since then
+that got no clear answer, is looked at when the next run ends. An idle mek asks nothing. The sweep runs beside the
+first pull requests, so the start doesn't wait for it. A call that fails is tried again a few times within seconds;
+what still fails is logged and left for the next run's end or the next start.
 
 **A booking closes once.** Whoever closes it first, the sweep or the job's own end, sets the cost, and both take it
 from the provider. When the provider no longer knows the machine, or a slot has run another job since, the cost is
 unknown: the booking closes at the most it could be, as it does for a job that mek takes over, so the limit holds.
 
 **A booking closes at nothing only when no machine ever started for it**, which mek knows only from a start the
-provider refused. A booking that names no machine proves nothing: mek may have died between the start and the write of
-the machine's id. So neither a new dispatch of its job nor the archive's settlement releases it. The sweep closes it at
-the cost of the machine that has its label: at once for one made for that job alone, 15 minutes after its run ended for
-a slot or spare. If there is none by then, it closes at the most it could be, even if no machine was ever made.
+provider refused. A booking that names no machine proves nothing: mek may have died between the start and the write
+of the machine's id. And a start that got no answer is no refusal, on a slot either. The sweep closes such a
+booking at the cost of the machines that have its label: at once for one made for that job alone, 15 minutes after
+its run ended for a slot or spare. If there is none by then, it closes at the most it could be, even if no machine
+was ever made. An empty list is no proof: Fly lists deleted machines on request, and whole (its paging is opt-in),
+but its documentation doesn't say for how long (read on 2026-12-20), and a slot or spare can be missing its label.
+
+**One job holds one maximum at a time.** A job whose attempt got no answer is tried again under the same key. The
+next attempt goes on with the open booking: it asks the provider for the booking's machines first, takes the report
+of one that runs, and starts another only if none does. If it can't get that list, it starts nothing. The booking
+pays for every machine found for it.
 
 **Limits:**
 
@@ -834,7 +844,12 @@ a slot or spare. If there is none by then, it closes at the most it could be, ev
 - A run stays open when its repository is no longer in mek's list or the App's installation can't be read. Its booking
   stays open too, at the most it could cost.
 - A booking with no machine, or with a slot that can't be told yet, waits for the next run that ends after the 15
-  minutes, or the next start. Until then it counts at the most it could cost.
+  minutes, or the next start. Until then it counts at the most it could cost, and after it too if no machine is found. So
+  each job tried while Fly answers nothing costs its maximum once: 22 cents for 8 CPUs and 30 minutes.
+- When a sweep first saw a booking of no known run is kept in memory only: a mek that starts again counts the 15 minutes
+  anew.
+- A slot whose start got no answer and whose label didn't go on either isn't found for its job. It ends by itself, and
+  what it ran is not paid for if another attempt does the job.
 
 ## Work that isn't pushed
 

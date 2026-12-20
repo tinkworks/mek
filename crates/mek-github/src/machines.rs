@@ -27,6 +27,11 @@ pub trait Machines: Send + Sync + 'static {
         Box::pin(std::future::ready(Ok(Swept::default())))
     }
 
+    /// Whether a sweep has something to do that the last one left ([`Dispatcher::unsettled`]).
+    fn unsettled(&self) -> bool {
+        false
+    }
+
     /// Settles what an earlier start of mek left of the job `spec` (its booking and machine) when its answer is no
     /// longer wanted, and starts nothing ([`Dispatcher::settle_earlier`]). The error says why, with no secret in it.
     /// A provider with no bookings has nothing to settle.
@@ -61,6 +66,10 @@ impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
 
     fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
         Box::pin(Dispatcher::sweep(self, runs))
+    }
+
+    fn unsettled(&self) -> bool {
+        Dispatcher::unsettled(self)
     }
 
     fn settle_earlier(&self, tenant: String, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {

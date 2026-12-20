@@ -1,7 +1,8 @@
 //! When mek sweeps the machines nobody waits for (docs/design.md, "The sweep"; the sweep itself is
 //! [`mek_machines::sweep()`]): once at its start, after it has taken over the runs an earlier start left open, and again
 //! when one of those runs ends for which a booking was left. A booking that can't be told yet, as its machine may still be
-//! on its way, is looked at again when the next run of any kind ends after that time. Never on a timer.
+//! on its way, is looked at again when the next run of any kind ends after that time; what a failed sweep or a start with no
+//! clear answer left, when the next run ends. Never on a timer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -34,11 +35,12 @@ struct Seen {
 
 impl Sweeping {
     /// Run `run` is over, or this look at it is, at `now` since the Unix epoch: what its bookings kept may be nobody's.
-    pub(crate) fn ended(&self, run: RunId, now: Duration) {
+    /// `unsettled` is [`Machines::unsettled`].
+    pub(crate) fn ended(&self, run: RunId, now: Duration, unsettled: bool) {
         let mut seen = lock(&self.seen);
         if !seen.swept {
             seen.ended.insert(run);
-        } else if seen.waited.remove(&run) || seen.later.is_some_and(|later| later <= now) {
+        } else if seen.waited.remove(&run) || unsettled || seen.later.is_some_and(|later| later <= now) {
             self.due.notify_one();
         }
     }
@@ -55,7 +57,7 @@ impl Sweeping {
             let again = {
                 let mut seen = lock(&self.seen);
                 let ended = std::mem::take(&mut seen.ended);
-                let again = waited.iter().any(|run| ended.contains(run));
+                let again = waited.iter().any(|run| ended.contains(run)) || (machines.unsettled() && !ended.is_empty());
                 (seen.waited, seen.later) = (waited, later);
                 seen.waited.retain(|run| !ended.contains(run));
                 seen.swept = !again;
@@ -157,10 +159,10 @@ mod tests {
         let count = || machines.0.load(std::sync::atomic::Ordering::Relaxed);
         let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry));
         assert!(run.as_mut().now_or_never().is_none());
-        sweeping.ended(1, Duration::from_mins(14));
+        sweeping.ended(1, Duration::from_mins(14), false);
         assert!(run.as_mut().now_or_never().is_none());
         assert_eq!(count(), 1, "too early to tell");
-        sweeping.ended(2, Duration::from_mins(15));
+        sweeping.ended(2, Duration::from_mins(15), false);
         assert!(run.as_mut().now_or_never().is_none());
         assert_eq!(count(), 2);
     }
@@ -169,9 +171,9 @@ mod tests {
     fn without_machines_no_run_is_remembered() {
         let (sweeping, runs) = (Sweeping::default(), mek_runs::MemStore::default());
         let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
-        sweeping.ended(1, Duration::ZERO);
+        sweeping.ended(1, Duration::ZERO, false);
         assert!(sweeping.run(None, &runs, &retry).now_or_never().is_none());
-        sweeping.ended(2, Duration::ZERO);
+        sweeping.ended(2, Duration::ZERO, false);
         assert!(lock(&sweeping.seen).ended.is_empty());
     }
 }
