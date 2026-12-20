@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(a, key(r#"{"n":2}"#, "abc", ""));
         assert_eq!(a.len(), 32);
         assert_ne!(a, key(r#"{"n":3}"#, "abc", ""));
-        assert_ne!(a, key(r#"{"n":2}"#, "abd", ""), "another commit's archive is another object");
+        assert_ne!(a, key(r#"{"n":2}"#, "abe", ""), "another commit's archive is another object");
         assert_ne!(a, key(r#"{"n":2}"#, "abc", "sub"));
         assert_ne!(key("ab", "c", ""), key("a", "bc", ""), "parts are told apart, not only joined");
     }
