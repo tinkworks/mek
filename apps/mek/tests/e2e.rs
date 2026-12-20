@@ -2629,11 +2629,11 @@ async fn installation_founds_the_first_owner(trust: Arc<dyn mek_settings::trust:
     let github = Arc::new(FakeGithub::new(&pem, Arc::new(mek_core::clock::System)));
     let settings = FakeGithub::settings(&pem, "https://api.github.com");
     let (receiver, _worker) = mek_github::start(settings, github, Arc::new(mek_core::clock::System), mek_core::retry::Instant::default());
-    let receiver = receiver.with_founding(trust.clone());
+    let receiver = receiver.with_founding(trust.clone(), mek_core::retry::Instant::default());
     let deliver = async |event: &serde_json::Value| {
         let body = event.to_string().into_bytes();
         let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
-        receiver.deliver(&signature, Some(b"installation"), &body).await
+        receiver.deliver(&signature, Some(b"installation"), None, &body).await
     };
     let level = async |tenant: &str, who: &str| {
         trust.level(&Name::new(tenant).expect("name"), &Name::new(who).expect("name")).await.expect("a level")
@@ -2681,7 +2681,7 @@ async fn installation_founds_the_first_owner(trust: Arc<dyn mek_settings::trust:
     third["installation"]["account"] = sender("late", 6, "User");
     third["sender"] = sender("late", 6, "User");
     let third = third.to_string().into_bytes();
-    assert_eq!(receiver.deliver(&unsigned, Some(b"installation"), &third).await, Answer::Unsigned);
+    assert_eq!(receiver.deliver(&unsigned, Some(b"installation"), None, &third).await, Answer::Unsigned);
     assert_eq!(level("late", "late").await, Level::Stranger);
 }
 

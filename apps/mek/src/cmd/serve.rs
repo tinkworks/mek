@@ -70,7 +70,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             let (receiver, worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
             // Whoever installs the App is the tenant's first owner (docs/platform.md).
             let receiver = match &people_stores {
-                Some((trust, _, _)) => receiver.with_founding(trust.clone()),
+                Some((trust, _, _)) => receiver.with_founding(trust.clone(), mek_client::TokioSleeper),
                 None => receiver,
             };
             (Some(receiver), Some(worker))

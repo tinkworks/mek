@@ -152,6 +152,24 @@ pub(crate) struct Installation {
     id: u64,
 }
 
+/// Logs, when dropped before the store answered, that an installation's first owner may not be recorded: GitHub
+/// hung up first. GitHub delivers again only by hand.
+struct Unanswered<'a> {
+    delivery: &'a str,
+    done: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            tracing::error!(
+                delivery = self.delivery,
+                "an installation's first owner was not recorded before the delivery ended: deliver it again"
+            );
+        }
+    }
+}
+
 /// Takes deliveries. Made by [`start`](crate::start).
 pub struct Receiver {
     pub(crate) secret: hmac::Key,
@@ -163,52 +181,93 @@ pub struct Receiver {
     /// The worker forgets one that it could do nothing with.
     pub(crate) suites: Arc<Remembered>,
     /// Where an installation's first owner is recorded. Without one, installations are ignored.
-    pub(crate) founding: Option<Arc<dyn mek_settings::trust::Store>>,
+    pub(crate) founding: Option<Founding>,
+}
+
+/// How long recording a first owner may take before the delivery is answered [`Answer::Busy`]: GitHub waits ten
+/// seconds for an answer, and gives up on a delivery that has none. The commit may still land afterwards,
+/// which is harmless: a delivery again finds the owner and is kept.
+pub(crate) const FOUNDING_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The trust store that records first owners, and a way to wait that tests can make instant.
+pub(crate) struct Founding {
+    pub(crate) store: Arc<dyn mek_settings::trust::Store>,
+    pub(crate) pause: Box<dyn Fn(std::time::Duration) -> mek_core::cache::BoxFut<'static, ()> + Send + Sync>,
 }
 
 impl Receiver {
-    /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder").
+    /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder"). `sleeper` times
+    /// the limit on the store ([`FOUNDING_LIMIT`]): the tokio timer in production, a fake in tests.
     #[must_use]
-    pub fn with_founding(mut self, store: Arc<dyn mek_settings::trust::Store>) -> Self {
-        self.founding = Some(store);
+    pub fn with_founding(mut self, store: Arc<dyn mek_settings::trust::Store>, sleeper: impl mek_core::retry::Sleeper + 'static) -> Self {
+        let sleeper = Arc::new(sleeper);
+        let pause = move |d| -> mek_core::cache::BoxFut<'static, ()> {
+            let sleeper = sleeper.clone();
+            Box::pin(async move { sleeper.sleep(d).await })
+        };
+        self.founding = Some(Founding { store, pause: Box::new(pause) });
         self
     }
 
     /// [`receive`](Self::receive), and an `installation` delivery too: recording its first owner waits on
-    /// the store, so this is async. A store that fails answers [`Answer::Busy`], and GitHub can deliver again.
-    pub async fn deliver(&self, signature: &Signature, event: Option<&[u8]>, body: &[u8]) -> Answer {
+    /// the store, so this is async. A store that fails or takes over [`FOUNDING_LIMIT`] answers
+    /// [`Answer::Busy`], and GitHub can deliver again. `delivery` is `X-GitHub-Delivery`, for the log only.
+    pub async fn deliver(&self, signature: &Signature, event: Option<&[u8]>, delivery: Option<&[u8]>, body: &[u8]) -> Answer {
         if event != Some(b"installation") {
             return self.receive(signature, event, body);
         }
         if hmac::verify(&self.secret, body, &signature.0).is_err() {
             return Answer::Unsigned;
         }
-        self.receive_installation(body).await
+        self.receive_installation(delivery, body).await
     }
 
-    async fn receive_installation(&self, body: &[u8]) -> Answer {
+    async fn receive_installation(&self, delivery: Option<&[u8]>, body: &[u8]) -> Answer {
         use crate::founding::{Founder, Recorded};
         let Ok(event) = serde_json::from_slice::<crate::founding::InstallationEvent>(body) else { return Answer::Malformed };
-        let Some(store) = &self.founding else { return Answer::Ignored };
+        let Some(founding) = &self.founding else { return Answer::Ignored };
+        // The header isn't signed: it is logged only if it looks like the id GitHub makes.
+        let delivery = delivery
+            .filter(|id| id.len() == 36 && id.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-'))
+            .map_or_else(String::new, |id| String::from_utf8_lossy(id).into_owned());
         let (tenant, owner) = match event.founder(self.app_id) {
             Founder::NotCreated => return Answer::Ignored,
             Founder::Unknown(why) => {
-                tracing::info!(why, "an installation's installer can't be told: no owner is recorded");
+                tracing::info!(why, delivery, "an installation's installer can't be told: no owner is recorded");
                 return Answer::Ignored;
             }
             Founder::Owner { tenant, owner } => (tenant, owner),
         };
         if event.approved_for_another() {
-            tracing::info!("an installation was approved for a requester: its approver is the owner");
+            tracing::info!(delivery, "an installation was approved for a requester: its approver is the owner");
         }
-        match crate::founding::record(store.as_ref(), &tenant, &owner).await {
+        // GitHub hanging up drops this future: the guard writes the line then too.
+        let mut waiting = Unanswered { delivery: &delivery, done: false };
+        let recorded = {
+            use futures_util::future::{Either, select};
+            let record = std::pin::pin!(crate::founding::record(founding.store.as_ref(), &tenant, &owner));
+            let limit = (founding.pause)(FOUNDING_LIMIT);
+            match select(record, limit).await {
+                Either::Left((recorded, _)) => recorded,
+                Either::Right(((), _)) => Recorded::TimedOut,
+            }
+        };
+        waiting.done = true;
+        match recorded {
             Recorded::New => {
-                tracing::info!("an installation made its tenant's first owner");
+                tracing::info!(delivery, "an installation made its tenant's first owner");
                 Answer::Ignored
             }
             Recorded::Kept => Answer::Ignored,
             Recorded::Failed => {
-                tracing::error!("the trust store failed while recording an installation's first owner");
+                tracing::error!(delivery, "the trust store failed while recording an installation's first owner: deliver it again");
+                Answer::Busy
+            }
+            Recorded::TimedOut => {
+                tracing::error!(
+                    delivery,
+                    "the trust store did not answer in time to record an installation's first owner: deliver it again"
+                );
                 Answer::Busy
             }
         }
@@ -342,6 +401,10 @@ impl Receiver {
 mod tests {
     use super::*;
     use crate::fake::{self, REPOSITORY, SECRET, delivery, group_delivery, run_delivery, sha, sign};
+    use mek_core::cache::BoxFut;
+    use mek_settings::action::Entry;
+    use mek_settings::action::{Name, Principal};
+    use mek_settings::trust::{ChangeError, Level, StoreError};
     use serde_json::json;
 
     fn receiver() -> Receiver {
@@ -358,6 +421,108 @@ mod tests {
 
     fn send(receiver: &Receiver, event: &str, body: &[u8]) -> Answer {
         receiver.receive(&Signature::parse(sign(body).as_bytes()).expect("a signature"), Some(event.as_bytes()), body)
+    }
+
+    /// A trust store whose `found` fails, or never answers.
+    struct Stuck {
+        fails: bool,
+    }
+
+    impl mek_settings::trust::Store for Stuck {
+        fn level<'a>(&'a self, _: &'a Name, _: &'a Name) -> BoxFut<'a, Result<Level, StoreError>> {
+            unimplemented!("not used")
+        }
+        fn members<'a>(&'a self, _: &'a Name) -> BoxFut<'a, Result<Vec<(Name, Level)>, StoreError>> {
+            unimplemented!("not used")
+        }
+        fn found<'a>(&'a self, _: &'a Name, _: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>> {
+            if self.fails { Box::pin(async { Err(ChangeError::Store("down".to_owned())) }) } else { Box::pin(std::future::pending()) }
+        }
+        fn change<'a>(&'a self, _: &'a Name, _: &'a Principal, _: &'a Name, _: Level) -> BoxFut<'a, Result<Entry, ChangeError>> {
+            unimplemented!("not used")
+        }
+        fn undo<'a>(&'a self, _: &'a Name, _: &'a Principal, _: u64) -> BoxFut<'a, Result<Entry, ChangeError>> {
+            unimplemented!("not used")
+        }
+    }
+
+    /// A timer that answers at once and keeps what it was asked for.
+    struct Shared(Arc<mek_core::retry::Instant>);
+
+    impl mek_core::retry::Sleeper for Shared {
+        fn sleep(&self, d: std::time::Duration) -> impl std::future::Future<Output = ()> + Send {
+            self.0.sleep(d)
+        }
+    }
+
+    /// A timer that never fires.
+    struct Never;
+
+    impl mek_core::retry::Sleeper for Never {
+        fn sleep(&self, _: std::time::Duration) -> impl std::future::Future<Output = ()> + Send {
+            std::future::pending()
+        }
+    }
+
+    const DELIVERY: &[u8] = b"0b5e6f10-0000-4000-8000-00000000abcd";
+
+    fn installation(receiver: &Receiver) -> impl std::future::Future<Output = Answer> + '_ {
+        let body = fake::installation_event("created").to_string().into_bytes();
+        async move {
+            let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+            receiver.deliver(&signature, Some(b"installation"), Some(DELIVERY), &body).await
+        }
+    }
+
+    fn logged() -> String {
+        String::from_utf8(crate::worker::tests::LOG.take()).expect("text")
+    }
+
+    /// A store that fails answers at once, so GitHub can deliver again; the line names the delivery, not people.
+    #[tokio::test]
+    async fn a_store_that_fails_is_busy_and_logged() {
+        crate::worker::tests::keep_logs();
+        let receiver = receiver().with_founding(Arc::new(Stuck { fails: true }), Never);
+        assert_eq!(installation(&receiver).await, Answer::Busy);
+        let log = logged();
+        assert!(log.contains("the trust store failed") && log.contains("0b5e6f10-0000-4000-8000-00000000abcd"), "{log}");
+        assert!(!log.contains("olive") && !log.contains("acme"), "{log}");
+    }
+
+    /// A store that never answers is given up on when the limit has passed, by the sleeper and not the wall.
+    #[tokio::test]
+    async fn a_store_that_stalls_is_busy_after_the_limit_and_logged() {
+        crate::worker::tests::keep_logs();
+        let sleeper = Arc::new(mek_core::retry::Instant::default());
+        let receiver = receiver().with_founding(Arc::new(Stuck { fails: false }), Shared(sleeper.clone()));
+        assert_eq!(installation(&receiver).await, Answer::Busy);
+        assert_eq!(sleeper.recorded(), [FOUNDING_LIMIT]);
+        assert!(FOUNDING_LIMIT < std::time::Duration::from_secs(10), "GitHub gives up at ten seconds");
+        let log = logged();
+        assert!(log.contains("did not answer in time") && log.contains("0b5e6f10-0000-4000-8000-00000000abcd"), "{log}");
+    }
+
+    /// GitHub hanging up drops the future while the store is still working: the log says so.
+    #[test]
+    fn a_delivery_dropped_while_the_store_works_is_logged() {
+        use futures_util::FutureExt as _;
+        crate::worker::tests::keep_logs();
+        let receiver = receiver().with_founding(Arc::new(Stuck { fails: false }), Never);
+        assert_eq!(installation(&receiver).now_or_never(), None);
+        let log = logged();
+        assert!(log.contains("not recorded before the delivery ended") && log.contains("0b5e6f10-0000-4000-8000-00000000abcd"), "{log}");
+    }
+
+    /// The header isn't signed: what isn't an id GitHub makes is not logged.
+    #[tokio::test]
+    async fn a_delivery_header_that_is_no_id_is_not_logged() {
+        crate::worker::tests::keep_logs();
+        let receiver = receiver().with_founding(Arc::new(Stuck { fails: true }), Never);
+        let body = fake::installation_event("created").to_string().into_bytes();
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        let answer = receiver.deliver(&signature, Some(b"installation"), Some(b"forged\nline"), &body).await;
+        assert_eq!(answer, Answer::Busy);
+        assert!(!logged().contains("forged"));
     }
 
     /// The example in GitHub's documentation ("Validating webhook deliveries").

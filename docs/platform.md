@@ -175,10 +175,13 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   as any ignored delivery. Nobody is recorded, and the log says why without a name, when the action is not
   `created`, the sender is not a `User` (a bot or an App), the account is neither a user nor an
   organization, a personal account's id is not the sender's, `app_id` is another App's, a field is missing,
-  or a login is not one GitHub makes (1 to 39 characters; managed users' `_` logins are not recorded yet). A
+  or a login is not one GitHub makes (1 to 39 letters, digits and hyphens: logins of older
+  accounts with `--` or a last `-` are recorded; managed users' `_` logins are not recorded yet). A
   field of the wrong type is a malformed delivery. When an owner approves a member's request, the `sender` is
-  the owner and the `requester` is not recorded. A store that fails answers 503, which GitHub can deliver
-  again from the App's "Recent deliveries".
+  the owner and the `requester` is not recorded. A store that fails, or takes over 4 seconds (GitHub gives up
+  at 10), answers 503 and logs it with the delivery's id (a late commit is harmless: a delivery again is kept),
+  which GitHub can deliver again from the App's "Recent deliveries"; the line is also written when GitHub
+  hangs up first. Unlike the other events, this one is answered after its work, not before.
 
   **A tenant whose App was installed before this has no owner,** and mek can't learn who installed it:
   GitHub's installation (`GET /app/installations/{id}`) names the account, not the installer, the App's

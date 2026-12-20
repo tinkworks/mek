@@ -383,8 +383,9 @@ fn looks_like_a_delivery(headers: &HeaderMap) -> bool {
 }
 
 /// A delivery from GitHub, or from someone who says so. The body is read only if the headers are a
-/// delivery's, and parsed only if its signature is right. The work is done later: GitHub waits ten seconds
-/// for an answer.
+/// delivery's, and parsed only if its signature is right. The work is done later, as GitHub waits ten seconds
+/// for an answer, except for an `installation`: its first owner is recorded before the answer, within a
+/// limit of a few seconds, and a store that is slower answers 503.
 async fn github_webhook(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     let refuse = |status, code, message: &str| ApiError::new(status, code, message).into_response();
     let unsigned = || refuse(StatusCode::UNAUTHORIZED, "unsigned", "the signature is missing or wrong");
@@ -406,7 +407,7 @@ async fn github_webhook(State(s): State<AppState>, headers: HeaderMap, body: Bod
         Err(Unread::TooSlow) => return refuse(StatusCode::REQUEST_TIMEOUT, "too_slow", "the body took too long"),
         Err(Unread::GaveWay) => return busy(),
     };
-    match receiver.deliver(&signature, header("x-github-event"), &body).await {
+    match receiver.deliver(&signature, header("x-github-event"), header("x-github-delivery"), &body).await {
         Answer::Queued => (StatusCode::ACCEPTED, Json(DeliveryStatus { status: "queued" })).into_response(),
         Answer::Ignored => Json(DeliveryStatus { status: "ignored" }).into_response(),
         Answer::Unsigned => unsigned(),

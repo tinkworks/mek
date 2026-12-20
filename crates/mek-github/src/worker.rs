@@ -1256,7 +1256,7 @@ async fn has_pipeline(github: &InstallationApi<'_>, pull: &Pull, base: &Sha) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::MAX_ANSWER;
     use crate::fake::{
@@ -1593,7 +1593,7 @@ mod tests {
     }
 
     thread_local! {
-        static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        pub(crate) static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     struct ThisThread;
@@ -1611,7 +1611,7 @@ mod tests {
     /// Keeps what each thread logs, for that thread. The subscriber is the whole process's: `cargo test` runs
     /// the tests as threads of one, and with a subscriber for one thread only, tracing lets whichever thread
     /// logs a line first decide whether anyone wants it. Then this test's lines went missing.
-    fn keep_logs() {
+    pub(crate) fn keep_logs() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_writer(|| ThisThread).finish();

@@ -7,7 +7,6 @@
 //! account, for a personal one), but a login that is renamed or given up and taken by someone else
 //! takes the owner's level with it. That is the store's key to change (mek#509), not this module's.
 
-use crate::api::is_login;
 use mek_settings::action::Name;
 use mek_settings::trust::{ChangeError, Store};
 use serde::Deserialize;
@@ -88,10 +87,10 @@ impl InstallationEvent {
         let (Some(tenant), Some(owner)) = (account.login.as_deref(), sender.login.as_deref()) else {
             return Founder::Unknown("no login");
         };
-        if !is_login(tenant) || !is_login(owner) {
+        if !is_account_login(tenant) || !is_account_login(owner) {
             return Founder::Unknown("a login is not one GitHub makes");
         }
-        // `is_login` is stricter than `Name`, so these only fail if the store's rules change.
+        // `is_account_login` is stricter than `Name`, so these only fail if the store's rules change.
         let (Ok(tenant), Ok(owner)) = (Name::new(tenant), Name::new(owner)) else { return Founder::Unknown("a login is not a name") };
         Founder::Owner { tenant, owner }
     }
@@ -105,6 +104,14 @@ impl InstallationEvent {
     }
 }
 
+/// Whether `login` can be a GitHub account's: 1 to 39 letters, digits and hyphens. GitHub's rule is single
+/// hyphens, none at either end, but accounts made under older rules may have `--` or a last `-`, and refusing
+/// one would leave its tenant with no owner, so only the characters and the length are checked
+/// ([`crate::is_login`] is the stricter check for what mek puts in a URL).
+fn is_account_login(login: &str) -> bool {
+    (1..=39).contains(&login.len()) && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// How recording a founder went.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Recorded {
@@ -114,12 +121,14 @@ pub(crate) enum Recorded {
     Kept,
     /// The store failed: GitHub may deliver again.
     Failed,
+    /// The store did not answer within the limit: the same, and a late commit is harmless.
+    TimedOut,
 }
 
 pub(crate) async fn record(store: &dyn Store, tenant: &Name, owner: &Name) -> Recorded {
     match store.found(tenant, owner).await {
         Ok(_) => Recorded::New,
-        // A refusal other than `Founded` can't come from names that passed `is_login`; it is not worth a retry.
+        // A refusal other than `Founded` can't come from names that passed `is_account_login`; it is not worth a retry.
         Err(ChangeError::Refused(_)) => Recorded::Kept,
         Err(ChangeError::Store(_)) => Recorded::Failed,
     }
@@ -221,9 +230,7 @@ mod tests {
             *event.pointer_mut(pointer).expect("a field") = value;
             assert!(matches!(founder(&event), Founder::Unknown(_)), "{pointer}");
         }
-        for login in
-            ["", "-olive", "olive-", "ol--ive", "o@l", "agent@olive", "ol ive", "olive\n", "ölive", &"a".repeat(40), &"a".repeat(1 << 16)]
-        {
+        for login in ["", "o@l", "agent@olive", "ol ive", "olive\n", "ölive", &"a".repeat(40), &"a".repeat(1 << 16)] {
             let mut event = installation_event("created");
             event["sender"]["login"] = json!(login);
             assert!(matches!(founder(&event), Founder::Unknown(_)), "{login:?}");
@@ -234,6 +241,17 @@ mod tests {
         let mut event = installation_event("created");
         event["sender"]["login"] = Value::Null;
         assert_eq!(unknown(&event), "no login");
+    }
+
+    /// Accounts made under older rules may have `--` or a last `-`: they are recorded, lowercased.
+    #[test]
+    fn a_login_with_old_hyphens_is_recorded() {
+        for login in ["ol--ive", "olive-", "-olive"] {
+            let mut event = installation_event("created");
+            event["sender"]["login"] = json!(login);
+            event["installation"]["account"]["login"] = json!("Acme--");
+            assert_eq!(founder(&event), Founder::Owner { tenant: name("acme--"), owner: name(login) }, "{login}");
+        }
     }
 
     #[test]
