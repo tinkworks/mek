@@ -212,7 +212,7 @@ API, or mek's git mirror) would read only those. Not measured.
 One function, `nagz({ allowWarnings })`, beside `lockRules` and `repoRules`: a function that needs no machine
 ([#367](https://github.com/tinkworks/mek/issues/367)). It is named `nagz`, not `lint`, because `lint()` is already clippy on
 a machine, and both stay until nagz matches clippy. mek links the tool as a crate (`crates/mek-github/src/nagz.rs`, nagz
-pinned by git rev until its first release is on crates.io), reads the merge's `.rs` and `Cargo.toml` files from its git
+pinned by git rev until its first release is on crates.io), reads the merge's `.rs`, `Cargo.toml` and `clippy.toml` files from its git
 mirror into nagz's `Memory`, and posts the findings as one check: a `deny` fails, a `warn` fails unless `allowWarnings`.
 Without a mirror it is neutral; it never reads a tree file by file through GitHub's API. Its inputs are those files'
 blobs and mek's version (which pins nagz's), so a job with the same inputs gets its earlier answer
