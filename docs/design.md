@@ -563,7 +563,7 @@ a forged answer still counts in its own pull request: that run of main is what s
 ### Main's own run
 
 A push to the default branch runs the repository's pipeline as a run of `Scope::Main` (built, #475). So does a
-merge group, and the queue moves main to the group's commit, so both can be about the same files: the run says
+merge group, and main's new commit may be the group's own (GitHub's documentation doesn't say, so mek doesn't rely on either), so both can be about the same files: the run says
 which it is (`mek_runs::PUSH_ROUND`), and a push's run is never taken for the group's. A merge group's run still
 gets no machine and writes nothing.
 
