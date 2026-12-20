@@ -76,6 +76,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         resumed: std::sync::Mutex::default(),
         reruns: crate::rerun::Reruns::default(),
         suites,
+        sweeping: crate::sweep::Sweeping::default(),
     };
     (receiver, worker)
 }
@@ -143,6 +144,8 @@ pub struct Worker<S> {
     reruns: crate::rerun::Reruns,
     /// The events for all checks that the receiver ignores when they come again.
     suites: Arc<crate::rerun::Remembered>,
+    /// The sweep of machines nobody waits for (#505).
+    sweeping: crate::sweep::Sweeping,
 }
 
 /// What a look at a pull request came to.
@@ -297,6 +300,8 @@ impl<S: Sleeper> Worker<S> {
         // Each busy job's handle, to stop a pull request's look when a newer delivery for it waits.
         let mut handles: Vec<futures_util::future::AbortHandle> = Vec::new();
         let me = &self;
+        // Beside the looks, so that no pull request waits for it.
+        let mut sweeps = std::pin::pin!(me.sweeping.run(me.machines.as_deref(), &*me.runs, &me.retry));
         loop {
             if busy.len() < MAX_LOOKING
                 && let Some(job) = self.queue.take_except(stopping, &busy)
@@ -320,6 +325,7 @@ impl<S: Sleeper> Worker<S> {
                         handles.swap_remove(at);
                     }
                 }
+                () = &mut sweeps => {}
                 () = self.queue.added() => {
                     // A newer push answers for the pull request: the run on its older head stops rather than make
                     // the new one wait for its machines. Its jobs' machines end on their own limits.
@@ -526,6 +532,7 @@ impl<S: Sleeper> Worker<S> {
             if let Err(error) = self.runs.end(h, mek_runs::Ending::Cancelled, "The pull request was closed.").await {
                 tracing::warn!(%repository, number, %error, "couldn't end a run left open for a closed pull request");
             }
+            self.sweeping.ended(h.run());
         }
     }
 
@@ -540,6 +547,7 @@ impl<S: Sleeper> Worker<S> {
                 Ok(_) => tracing::info!(%repository, number, run = %run, "ended a run a newer push replaced"),
                 Err(error) => tracing::warn!(%repository, number, %error, "couldn't end a run a newer push replaced"),
             }
+            self.sweeping.ended(run);
         }
     }
 
@@ -1024,6 +1032,7 @@ impl<S: Sleeper> Worker<S> {
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
         stages.answered(&*self.clock);
+        self.sweeping.ended(held.run());
         ran.map(|(run, timing)| (run.id, Some(timing)))
     }
 }
@@ -1157,6 +1166,7 @@ mod tests {
     use mek_core::retry::Instant;
 
     mod rerun;
+    mod sweep;
 
     #[test]
     fn git_reads_from_the_host_the_api_belongs_to() {

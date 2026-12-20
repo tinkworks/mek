@@ -9,7 +9,7 @@ use std::time::Duration;
 use mek_core::clock::{SharedClock, lock};
 
 use crate::money::{Cents, Size};
-use crate::provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status};
+use crate::provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status, Work};
 
 #[derive(Debug)]
 struct Machine {
@@ -28,6 +28,9 @@ struct Inner {
     lose_starts: u32,
     fail_stops: u32,
     slow_stops: u32,
+    fail_lists: u32,
+    /// Machines that removed themselves: on no list, and still known by their id.
+    destroyed: BTreeMap<MachineId, Machine>,
 }
 
 /// A provider for tests: a machine runs from `start` to `stop`, and costs its size's price for that
@@ -72,6 +75,31 @@ impl FakeProvider {
         lock(&self.inner).slow_stops = n;
     }
 
+    /// The next `n` listings fail.
+    pub fn fail_lists(&self, n: u32) {
+        lock(&self.inner).fail_lists = n;
+    }
+
+    /// Machine `id` stops now, as one whose job has ended, and, with `destroy`, removes itself.
+    pub fn exit(&self, id: &MachineId, destroy: bool) {
+        let now = self.clock.unix();
+        let mut inner = lock(&self.inner);
+        if let Some(m) = inner.machines.get_mut(id) {
+            m.stopped.get_or_insert(now);
+        }
+        if destroy && let Some(m) = inner.machines.remove(id) {
+            inner.destroyed.insert(id.clone(), m);
+        }
+    }
+
+    /// Machine `id`, a warm slot's, starts again for `job`.
+    pub fn reuse(&self, id: &MachineId, job: &str) {
+        let started = self.clock.unix();
+        if let Some(m) = lock(&self.inner).machines.get_mut(id) {
+            (m.job, m.started, m.stopping, m.stopped) = (job.to_owned(), started, false, None);
+        }
+    }
+
     /// Machine `id` is gone from the provider, as one removed by hand.
     pub fn forget(&self, id: &MachineId) {
         lock(&self.inner).machines.remove(id);
@@ -84,7 +112,7 @@ impl FakeProvider {
 
     fn status_now(&self, id: &MachineId) -> Result<Status, ProviderError> {
         let inner = lock(&self.inner);
-        let m = inner.machines.get(id).ok_or_else(|| ProviderError::Unknown(id.clone()))?;
+        let m = inner.machines.get(id).or_else(|| inner.destroyed.get(id)).ok_or_else(|| ProviderError::Unknown(id.clone()))?;
         let end = m.stopped.unwrap_or_else(|| self.clock.unix());
         let cost = m.size.cost(end.saturating_sub(m.started)).unwrap_or(Cents(u64::MAX));
         let state = match (m.stopped, m.stopping) {
@@ -123,7 +151,40 @@ impl List for FakeProvider {
             };
             Listed { id: id.clone(), job: Some(m.job.clone()), state }
         });
-        std::future::ready(Ok(listed.collect()))
+        let listed = listed.collect();
+        let failed = inner.fail_lists.checked_sub(1);
+        drop(inner);
+        std::future::ready(match failed {
+            Some(left) => {
+                lock(&self.inner).fail_lists = left;
+                Err(ProviderError::Failed("timed out".into()))
+            }
+            None => Ok(listed),
+        })
+    }
+
+    fn made_for(&self, job: &str) -> impl Future<Output = Result<Vec<MachineId>, ProviderError>> + Send {
+        let inner = lock(&self.inner);
+        let all = inner.machines.iter().chain(&inner.destroyed);
+        std::future::ready(Ok(all.filter(|(_, m)| m.job == job).map(|(id, _)| id.clone()).collect()))
+    }
+
+    fn look(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send {
+        std::future::ready(self.look_now(id, job))
+    }
+
+    fn end(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send {
+        let ended = self.look_now(id, job).and_then(|work| match work {
+            Work::Going => {
+                self.stop_now(id)?;
+                match self.look_now(id, job)? {
+                    Work::Over { cost, .. } => Ok(Work::Over { cost, stopped: true }),
+                    _ => Err(ProviderError::NotStopped(id.clone())),
+                }
+            }
+            over => Ok(over),
+        });
+        std::future::ready(ended)
     }
 }
 
@@ -135,6 +196,17 @@ impl FakeProvider {
             Machine { job: String::new(), size: Size::PERFORMANCE_2X, started: self.clock.unix(), stopping: false, stopped: None };
         lock(&self.inner).machines.insert(id.clone(), machine);
         id
+    }
+
+    fn look_now(&self, id: &MachineId, job: &str) -> Result<Work, ProviderError> {
+        let status = self.status_now(id)?;
+        let inner = lock(&self.inner);
+        let over = status.state == State::Stopped;
+        Ok(match inner.machines.get(id).or_else(|| inner.destroyed.get(id)) {
+            Some(m) if m.job != job => Work::Another { running: !over },
+            _ if over => Work::Over { cost: status.cost, stopped: false },
+            _ => Work::Going,
+        })
     }
 
     fn start_now(&self, job: &Job) -> Result<MachineId, ProviderError> {

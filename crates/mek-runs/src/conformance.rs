@@ -68,6 +68,7 @@ pub async fn run_all(s: Arc<dyn Store>) {
             work_that_begins_again_has_new_inputs(&*s),
             timing_round_trips(&*s),
             what_a_job_started_is_kept_per_attempt(&*s),
+            a_job_names_its_run_and_whether_it_goes_on(&*s),
             the_runs_at_a_commit_are_listed(&*s),
             the_newest_runs_are_listed(&*s),
             a_job_knows_where_its_answer_came_from(&*s),
@@ -610,6 +611,30 @@ pub async fn what_a_job_started_is_kept_per_attempt(s: &dyn Store) {
     assert!(s.note_started(held, JobId::MAX, 1, "run 9").await.is_err(), "not this run's job");
     s.end(held, Ending::Done, "").await.expect("end");
     assert_eq!(s.started(job.id, 1).await, Ok(Some("run 7".to_owned())), "kept after the run ends");
+}
+
+/// What the sweep of machines asks: the run of a job is open until it ends, and then says when, if the store keeps time.
+pub async fn a_job_names_its_run_and_whether_it_goes_on(s: &dyn Store) {
+    let (open, ended) = (
+        opened(s, &about("conformance/runs-of", Scope::Pull(5), 1)).await,
+        opened(s, &about("conformance/runs-of", Scope::Pull(5), 2)).await,
+    );
+    let test = s.call(open, &call("test", true, None)).await.expect("call").id;
+    let lint = s.call(open, &call("lint", true, None)).await.expect("call").id;
+    let gone = s.call(ended, &call("test", true, None)).await.expect("call").id;
+    // A job's own answer doesn't end its run.
+    s.finish(open, lint, 1, &answer(Outcome::Passed)).await.expect("finish");
+    s.end(ended, Ending::Cancelled, "").await.expect("end");
+    let found = s.runs_of(&[test, lint, gone, JobId::MAX]).await.expect("runs");
+    let goes_on = crate::RunOf { run: open.run(), open: true, ended_ms: None };
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert_eq!((found[&test], found[&lint]), (goes_on, goes_on));
+    assert_eq!((found[&gone].run, found[&gone].open), (ended.run(), false));
+    let listed = s.at_head("conformance/runs-of", &commit(0xee)).await.expect("listed");
+    let times = listed.iter().find(|l| l.run.id == ended.run()).expect("the run").times;
+    assert_eq!(found[&gone].ended_ms, times.ended_ms);
+    assert!(s.runs_of(&[]).await.expect("runs").is_empty());
+    s.end(open, Ending::Done, "").await.expect("end");
 }
 
 /// The runs whose checks go on a commit: of the repository by its name in any case, newest first, each

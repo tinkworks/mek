@@ -7,6 +7,8 @@
 //! booking open for the sweep, which finds the machine by its label. A machine that never reports is
 //! stopped at its limit and paid for.
 
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +19,8 @@ use crate::board::{Board, Posted};
 use crate::bookings::{Ask, BookingError, Bookings, Over};
 use crate::job::{Report, Spec};
 use crate::money::{Cents, Size};
-use crate::provider::{Job, MachineId, Provider, ProviderError, State};
+use crate::provider::{Job, List, MachineId, Provider, ProviderError, State};
+use crate::sweep::{RunState, SweepError, Swept};
 
 /// Time a machine gets beyond its command's limit: booting, fetching the source and the `prepare`
 /// commands. Paid for, so kept short.
@@ -117,6 +120,16 @@ impl<P: Provider> Dispatcher<P> {
     /// The provider, for the sweep.
     pub fn provider(&self) -> &P {
         &self.provider
+    }
+
+    /// One sweep ([`crate::sweep()`]) of this dispatcher's machines and every open booking; `runs` as there.
+    pub async fn sweep<F, Fut>(&self, runs: F) -> Result<Swept, SweepError>
+    where
+        P: List,
+        F: FnOnce(Vec<String>) -> Fut,
+        Fut: Future<Output = Result<BTreeMap<String, RunState>, String>>,
+    {
+        crate::sweep::sweep(&self.provider, &*self.bookings, &self.board, self.clock.unix(), runs).await
     }
 
     /// Runs `request` on a machine, to its report or its limit. With a [`Request::key`] whose booking is open and
@@ -229,9 +242,6 @@ fn ms(d: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::future::Future;
-
     use mek_core::clock::Fake;
     use mek_core::idgen::Sequence;
 
@@ -240,7 +250,6 @@ mod tests {
     use crate::fake::FakeProvider;
     use crate::job::{Ending, Phases, Source};
     use crate::ledger::Budget;
-    use crate::provider::List;
 
     const T0: u64 = 1_766_000_000;
 
@@ -250,18 +259,6 @@ mod tests {
         board: Arc<Board>,
         dispatcher: Arc<Dispatcher<Arc<FakeProvider>>>,
         provider: Arc<FakeProvider>,
-    }
-
-    impl<P: Provider> Provider for Arc<P> {
-        fn start(&self, job: &Job) -> impl Future<Output = Result<MachineId, ProviderError>> + Send {
-            (**self).start(job)
-        }
-        fn stop(&self, id: &MachineId) -> impl Future<Output = Result<(), ProviderError>> + Send {
-            (**self).stop(id)
-        }
-        fn status(&self, id: &MachineId) -> impl Future<Output = Result<crate::provider::Status, ProviderError>> + Send {
-            (**self).status(id)
-        }
     }
 
     async fn world(budget_cents: u64) -> World {

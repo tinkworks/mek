@@ -716,6 +716,50 @@ After a restart, and before it tries again, mek asks Fly for machines with that 
 request that timed out can still make a machine later. So trying again is a new intention, the old one owns
 nothing from then on, and the sweep removes what it made. A model test stops mek at every point.
 
+### The sweep
+
+A machine can be left working for nobody: a push replaced its commit while mek restarted, or a rolled-back mek
+doesn't know the id a newer one gave its booking. It ends at its time limit, but until then it costs, and its
+booking stays open at the most it could cost. So `mek serve` sweeps at its start, once it has taken over the runs
+that were open (`mek_machines::sweep`, #505). It asks the provider for its machines, then the database for the open
+bookings and the runs they are for, in that order: a machine on the list was booked before the list was made.
+
+**A machine may be stopped only when mek knows that nobody waits for it**, in one of two ways:
+
+- Its booking is open, and the run its job belongs to has ended. A run that has ended never opens again.
+- Its booking is closed: its job was settled, but the stop failed.
+
+Then mek stops it, waits until the provider says it has stopped, and closes the booking at what that job cost. A
+booking whose machine has ended by itself is closed the same way, with nothing to stop.
+
+**Protected**, and left as they are:
+
+| Machine | How mek knows |
+| --- | --- |
+| of a run this mek took over | the run is open in the database |
+| that another mek waits for, while two run side by side | the same: its run is open, whichever mek has it |
+| that this mek waits for | its job is on this mek's board |
+| booked, but on no list yet | its run is open; or it ended less than 15 minutes ago, so the start may still be on its way |
+| an idle warm slot or spare | it is stopped, and the sweep only stops what runs |
+| a slot that has gone on to another job | its label names that job: mek reads it again just before the stop, while no job can start on that machine |
+| one mek didn't make | it has no `mek_job` label |
+
+**When mek can't tell, it leaves the machine, and its booking, and logs why**: a label with no booking (a spare being
+prepared, or a mek with another database), a booking for no known run (a box run, which only the mek that started it
+follows), or a running machine with a closed booking's label while an open booking has no machine yet (it could be that
+one's, its label not on yet). A booking left this way is closed by a later start, once its machine has ended.
+
+**No timer.** A run that was taken over protects its machines until it ends: a push that came meanwhile ends it at
+once, else its pipeline does. If the sweep left a booking for such a run, mek sweeps again when that run ends, and
+never after the last of them. An idle mek asks nothing. The sweep runs beside the first pull requests, so the start
+doesn't wait for it. A call that fails is tried again a few times within seconds; what still fails is logged and left
+for the next start.
+
+**A booking closes once.** Whoever closes it first, the sweep or the job's own end, sets the cost, and both take it
+from the provider. When the provider no longer knows the machine, or a slot has run another job since, the cost is
+unknown: the booking closes at the most it could be, as it does for a job that mek takes over, so the limit holds. A
+booking with no machine at all, 15 minutes after its run ended, closes at nothing.
+
 ## Work that isn't pushed
 
 No machine judges changed Rust code in a second: rust-build's tests alone take about 4 on one that is always

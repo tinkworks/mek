@@ -387,3 +387,8 @@ takes a free spare (an update of its config, then a start, as a slot's), and onl
 a new machine. A spare's root filesystem is the image's again at each start: nothing of one job is left for the
 next. A stopped spare costs only its root filesystem.
 
+## Machines nobody waits for
+
+At its start mek stops the machines that no run waits for any more and closes their bookings at what they cost. Which
+ones it may stop, and what protects the others: [design.md](design.md#the-sweep).
+

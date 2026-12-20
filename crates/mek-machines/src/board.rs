@@ -150,6 +150,16 @@ impl Board {
         lock(&self.seats).insert(machine.to_owned(), job.to_owned());
     }
 
+    /// The job machine `machine` was last started for here, while that job is.
+    pub(crate) fn seat_of(&self, machine: &str) -> Option<String> {
+        lock(&self.seats).get(machine).cloned()
+    }
+
+    /// Whether job `id` is here: this mek waits for its report.
+    pub fn has(&self, id: &str) -> bool {
+        lock(&self.jobs).contains_key(id)
+    }
+
     /// The job machine `machine` was started for, when `presented` is its token and that job is here. The
     /// token is checked first, in constant time; a wrong token, a machine with no seat and a seat whose job
     /// is gone all answer `None`.
