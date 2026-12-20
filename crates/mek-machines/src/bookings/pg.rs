@@ -167,6 +167,14 @@ impl Bookings for PgBookings {
         })
     }
 
+    fn all_open(&self) -> BoxFut<'_, Result<Vec<Booked>, BookingError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let rows = client.query(&format!("{BOOKING} WHERE NOT closed ORDER BY id"), &[]).await.map_err(store)?;
+            rows.iter().map(booked).collect()
+        })
+    }
+
     fn get<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<Booked>, BookingError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;

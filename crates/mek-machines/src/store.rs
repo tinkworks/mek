@@ -61,7 +61,7 @@ impl Bucket {
         Ok(Bucket { endpoint, bucket, region, key_id, secret })
     }
 
-    /// A URL that lets its holder `method` (`GET` or `PUT`) the object `key` until `expires` after
+    /// A URL that lets its holder `method` (`GET`, `PUT` or `HEAD`) the object `key` until `expires` after
     /// `now` (seconds since the Unix epoch). Nothing else: the URL signs the host header only, so any
     /// body may be sent with a `PUT`.
     pub fn presign(&self, method: &str, key: &str, now: Duration, expires: Duration) -> String {

@@ -3,8 +3,8 @@
 
 use crate::{
     Answer, Below, Boot, Call, Commit, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
-    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, Scope, Seen, Store, Times, Timing, check_note,
-    no_such_job, nothing_to_take_back, shown, verdict,
+    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing,
+    check_note, no_such_job, nothing_to_take_back, shown, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -477,6 +477,19 @@ impl Store for PgStore {
             let jobs = format!("SELECT {JOB} FROM mek_run_job j WHERE j.run_id = $1 ORDER BY j.id");
             let jobs = tx.query(&jobs, &[&id]).await.map_err(err)?;
             Ok(Some((run(&row)?, jobs.iter().map(job).collect::<Result<_, _>>()?)))
+        })
+    }
+
+    fn runs_of<'a>(&'a self, jobs: &'a [JobId]) -> BoxFut<'a, Result<std::collections::BTreeMap<JobId, RunOf>, Error>> {
+        Box::pin(async move {
+            let of = format!(
+                "SELECT j.id, j.run_id, r.ended_at IS NULL AS open, {} FROM mek_run_job j JOIN mek_run r ON r.id = j.run_id
+                 WHERE j.id = ANY($1)",
+                times_of("r")
+            );
+            let rows = self.client().await?.query(&of, &[&jobs]).await.map_err(err)?;
+            let run = |row: &Row| RunOf { run: row.get("run_id"), open: row.get("open"), ended_ms: times(row).ended_ms };
+            Ok(rows.iter().map(|row| (row.get("id"), run(row))).collect())
         })
     }
 

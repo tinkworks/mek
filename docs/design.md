@@ -71,6 +71,10 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   SHA-256 and restores a cache kept by the hash of the files that declare it; then the job's `prepare` commands
   (`bazel fetch`) run; then the command runs with no network. Only main writes main's level of that cache
   ([machines.md](machines.md#the-fetch-phase)). First user: simee's `ondevice-android`, a Bazel build.
+- Each push to the default branch runs only the jobs that write something a pull request reads (owner, 2026-12-20,
+  [#475](https://github.com/tinkworks/mek/issues/475)): the fetch cache, `bazel()` results, later `main/`. One run at a
+  time per repository, always at the newest commit, counted toward the monthly limit
+  ([Main's own run](#mains-own-run)). Until then `ci.yml` alone judges main, and it still does.
 - mek keeps the list of system packages (owner, 2026-12-20, [#164](https://github.com/tinkworks/mek/issues/164)): a
   repository's settings name packages from a short list that mek pins and ships in its image, starting with `nasm`,
   `mold` and `ffmpeg` ([settings.md](settings.md#packages)). Adding one is a mek release. A tenant can't bring its own
@@ -437,7 +441,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail, with the `cfg` the call names (rustdoc gets them in `RUSTDOCFLAGS`, not only the compiler); takes the build options below | the toolchain |
-| `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)) | nextest |
+| `test({ codegen, features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)); `codegen: "cranelift"` builds with upstream's Cranelift backend through [brrrlift](https://github.com/tinkworks/brrrlift) instead of LLVM ([cold builds about 27% faster on simee](brrrlift.md)), one published build per toolchain of the image ([pinned by tag and SHA-256](machines.md#move-to-a-new-cranelift-backend)), never sharing a build with it and refused with `on: "mac"` ([why](machines.md#the-image)). **mek doesn't keep a required check on LLVM:** a Cranelift job counts in `mek` like any other, so a repository should keep an LLVM `test()` beside it; the check's title and the job's say which jobs were built with Cranelift | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
@@ -499,8 +503,8 @@ pass cargo (#163):
   `prepare` and kept by a warm slot, and choosing the target accepts its license) or `wasm32-unknown-unknown`. A target other than the machine's is linted, documented and
   checked, never linked or run.
 - `cfg`: names for `--cfg`, on that target's rustflags, such as `simee_no_apple_sdk`.
-- `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `CARGO*`, `RUSTC*`, `RUSTFLAGS`,
-  `PATH`, `HOME` or `LD_PRELOAD`, and no value with `://`.
+- `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `BRRRLIFT*`, `CARGO*`, `RUSTC*`,
+  `RUSTFLAGS`, `PATH`, `HOME` or `LD_PRELOAD`, and no value with `://`.
 - `incremental`: true or false sets `CARGO_INCREMENTAL` to 1 or 0, which wins over the profile's own; also `test`'s,
   `coverage`'s and `features`'. By default it is on where the job's target directory is kept (a warm slot, a runner's
   slot, a box) and left to the profile on a clean machine, where the state would be thrown away
@@ -697,6 +701,62 @@ It costs one run of main for each merge, or for each stack that `mek pr land` la
 Fly's price until it is measured. Other pull requests get main's answers once that run is done, not before. And
 a forged answer still counts in its own pull request: that run of main is what shows it.
 
+### Main's own run
+
+A push to the default branch runs the repository's pipeline as a run of `Scope::Main` (built, #475). A merge group's
+run is not main's: it has `Scope::Group`, so what its machine made is not main's, though main's new commit may be the
+group's own (GitHub's documentation doesn't say, so mek doesn't rely on either) and both can be about the same files.
+The push's run says which it is (`mek_runs::PUSH_ROUND`) and is never taken for the group's. A merge group has a machine
+only as the rule above says, and writes nothing to main's level.
+
+- **Which commit.** The webhook is a hint, and only for a push to the branch the event names as the default. mek
+  asks GitHub for the default branch and its newest commit, and runs the pipeline file at that commit. A push to
+  another branch only brings the git mirror up to date.
+- **One at a time.** A repository has one run of main at a time. A push that arrives while one waits is the same
+  waiting run, which reads the branch when it starts; pushes that arrive during a run are one more run after it,
+  not one each. A run in progress isn't cancelled. A start of mek that finds one open continues it if the branch
+  is still at its commit, and ends it if the branch has moved on, in which case the newest commit is run.
+  Nothing asks the database on a timer for this.
+- **What runs.** Only the calls that write something a pull request reads: today `bazel()`, whose fetch cache
+  goes to main's level, and a function whose command keeps files in the fetch cache (cargo-xwin's SDK in `lint` for
+  Windows, which is the `shared` level). The action results `bazel()` would upload to grotz (#269) and a copy of
+  main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
+  is where each is added, and `bazel()`'s remote cache is where #269 turns on uploads for a run of main.
+- **What every other call returns there.** The answer of a call whose `when` is false: `{ skipped: true, conclusion:
+  "neutral", title: "Skipped" }`, outcome `skipped`, and no machine, no workflow and no read. A pipeline written for
+  pull requests so goes on to its end. `plan` is the one call that isn't left out, as it gates the others: it
+  answers as if every file had changed, so each `when` that depends on it opens. A program that reads more of a
+  skipped call's value than that sees it missing; such a pipeline guards with `when`, as it does for a call
+  skipped on a pull request. (A choice, 2026-12-20: skipping with this shape, over a failed call that makes the run
+  red, which a pull request's pipeline would turn into noise, and over running everything, which is what `ci.yml`
+  does on GitHub's runners; the owner may override.)
+- **No check.** The run is no verdict on the commit: `ci.yml` is, and nothing about it changes. mek posts no `mek` check, nor
+  any job's `report` check, on main's commit, so nothing is red for a job that was left out on purpose. The run
+  and its jobs are in the store and the app.
+- **A warm slot is not trusted.** `bazel()` runs on a slot that pull requests' jobs use too, and the slot's volume is
+  writable by the `job` user and outlives its job. What one leaves there must not reach main's level, which every pull
+  request restores. So a job that writes main's level (`Cache::clean`) is given a list of what it may use, not of what
+  to drop: the image's `PATH`, `CARGO_HOME` (in its home) and `RUSTUP_HOME`; a source unpacked into a new empty `src`
+  (never the slot's kept checkout, where git looks only at a file's size and time, not its contents, so a changed file with both put back survives); a new `home`, with
+  `TMPDIR` in it; and of the volume only `~/.cache`, emptied first for its room (and a failure to empty it fails the
+  job). It ends the `job` user's processes first and empties the fetch phase's scratch. Then it restores main's level,
+  or fetches anew, and saves when no level had the key. `drop_kept` in `apps/mek/src/cmd/job.rs` lists each path and
+  variable such a job reads before it saves and who can write it. A Fly machine's own disk is reset at each start, so
+  the volume is the only state that outlives a job there.
+  The cost: the slot's warm Bazel output base goes with each push of main, so the next pull request on that slot
+  restores main's cache and analyses again, and the slot's cargo and checkout stay for the jobs that may use them. A
+  slot only main uses would keep it and cost a volume, a machine's start-up and a place in the pool more; not
+  chosen. `lint`'s `shared` level is written by pull requests too (by design) and is not made clean. A job doesn't
+  yet skip when main's level has the key: it restores it and builds (#493).
+- **The checks API.** `/commits/{sha}/check-runs` and `/status` leave out a run of main's push, so they never say
+  `mek: success` for a commit from a run that skipped the tests, nor hide a merge group's verdict on the same
+  commit. `/runs/` labels it "main, cache only".
+- **The limit.** Booked like any other job. When the booking is refused at the limit the run ends without an
+  answer, and nothing is started on GitHub's runners for it: a call to `actions()` is among those left out. A limit
+  that only warns (`owner=cents:warn`, above) books on, as it does for every job.
+- **Not built:** reuse is checked daily by a run of main from an empty cache (#48), the map of tests (#406), and
+  taking back a local answer (#431).
+
 ## Machines prepared ahead
 
 A disk does at most [64 MiB/s](https://docs.fly.io/volumes/overview.md) with 2 or 4 CPUs and 128 with 8, so
@@ -724,6 +784,85 @@ After a restart, and before it tries again, mek asks Fly for machines with that 
 [API file](https://docs.fly.io/api/machines/openapi.json) says it needn't be, and mek relies on neither. A
 request that timed out can still make a machine later. So trying again is a new intention, the old one owns
 nothing from then on, and the sweep removes what it made. A model test stops mek at every point.
+
+### The sweep
+
+A machine can be left working for nobody: a push replaced its commit while mek restarted, or a rolled-back mek
+doesn't know the id a newer one gave its booking. It ends at its time limit, but until then it costs, and its
+booking stays open at the most it could cost. So `mek serve` sweeps at its start, once it has taken over the runs
+that were open (`mek_machines::sweep`, #505). It asks the provider for its machines, then the database for the open
+bookings and the runs they are for, in that order: a machine on the list was booked before the list was made.
+
+**A machine may be stopped only when mek knows that nobody waits for it**, in one of two ways:
+
+- Its booking is open, and the run its job belongs to has ended. A run that has ended never opens again.
+- Its booking is closed: its job was settled, but the stop failed.
+
+Then mek stops it, waits until the provider says it has stopped, and closes the booking at what that job cost. A
+booking whose machine has ended by itself is closed the same way, with nothing to stop.
+
+**Protected**, and left as they are:
+
+| Machine | How mek knows |
+| --- | --- |
+| of a run this mek took over | the run is open in the database |
+| that another mek waits for, while two run side by side | the same: its run is open, whichever mek has it |
+| that this mek waits for | its job is on this mek's board |
+| booked, but on no list yet | its run is open; or it ended less than 15 minutes ago, so the start may still be on its way |
+| an idle warm slot or spare | it is stopped, and the sweep only stops what runs |
+| a slot that has gone on to another job | its label names that job: mek reads it again just before the stop, and no job of this mek can start on that machine in between (another mek's can: see the limits below) |
+| one mek didn't make | it has no `mek_job` label |
+
+**When mek can't tell, it leaves the machine, and its booking, and logs why**: a label with no booking (a spare
+being prepared, or a job this database never had), a booking for no known run (a box run, which only the mek that
+started it follows; one that names no machine is closed like any other, 15 minutes after a sweep of this mek first
+saw it), or a running slot or spare whose label is of a job nobody waits for, while a booking somebody waits for
+has no machine yet (it could be that one's, its label not on yet). A booking left this way is closed by a later
+start, once its machine has ended.
+
+**No timer.** A run that was taken over protects its machines until it ends: a push that came meanwhile ends it at
+once, else its pipeline does. If the sweep left a booking for such a run, mek sweeps again when that run ends, and
+never after the last of them, but for one case: a booking whose machine may still be on its way is looked at again
+when the next run of any kind ends, once the 15 minutes are over. What a failed sweep left, or a start since then
+that got no clear answer, is looked at when the next run ends. An idle mek asks nothing. The sweep runs beside the
+first pull requests, so the start doesn't wait for it. A call that fails is tried again a few times within seconds;
+what still fails is logged and left for the next run's end or the next start.
+
+**A booking closes once.** Whoever closes it first, the sweep or the job's own end, sets the cost, and both take it
+from the provider. When the provider no longer knows the machine, or a slot has run another job since, the cost is
+unknown: the booking closes at the most it could be, as it does for a job that mek takes over, so the limit holds.
+
+**A booking closes at nothing only when no machine ever started for it**, which mek knows only from a start the
+provider refused. A booking that names no machine proves nothing: mek may have died between the start and the write
+of the machine's id. And a start that got no answer is no refusal, on a slot either. The sweep closes such a
+booking at the cost of the machines that have its label: at once for one made for that job alone, 15 minutes after
+its run ended for a slot or spare. If there is none by then, it closes at the most it could be, even if no machine
+was ever made. An empty list is no proof: Fly lists deleted machines on request, and whole (its paging is opt-in),
+but its documentation doesn't say for how long (read on 2026-12-20), and a slot or spare can be missing its label.
+
+**One job holds one maximum at a time.** A job whose attempt got no answer is tried again under the same key. The
+next attempt goes on with the open booking: it asks the provider for the booking's machines first, takes the report
+of one that works for this job, and starts another only if none does. A slot can go on to another job between two
+calls, so mek reads the machine's label and seat again before it takes it over, and before it stops a machine it took
+over: one that works for another job by then is left alone, and one that is stopping isn't taken over. If mek can't
+get the list, it starts nothing. The booking pays for every machine found for it. An attempt books anew in three cases: this mek runs a job
+with that key already, the open booking is too small for the attempt, or the key's booking is closed.
+
+**Limits:**
+
+- Two meks side by side: the lock on a machine is within one process. Between this mek's last look at a slot and its
+  stop, the other mek can start a job there, and that job is stopped. The look is the call right before the stop, so the
+  gap is one call to Fly. Fly's lease on a machine might close it, at two more calls for each stop and with a start that
+  has to handle a refusal; that was not built or tried. Production replaces its one Fly machine in place.
+- A run stays open when its repository is no longer in mek's list or the App's installation can't be read. Its booking
+  stays open too, at the most it could cost.
+- A booking with no machine, or with a slot that can't be told yet, waits for the next run that ends after the 15
+  minutes, or the next start. Until then it counts at the most it could cost, and after it too if no machine is found. So
+  each job tried while Fly answers nothing costs its maximum once: 22 cents for 8 CPUs and 30 minutes.
+- When a sweep first saw a booking of no known run is kept in memory only: a mek that starts again counts the 15 minutes
+  anew.
+- A slot whose start got no answer and whose label didn't go on either isn't found for its job. It ends by itself, and
+  what it ran is not paid for if another attempt does the job.
 
 ## Work that isn't pushed
 

@@ -42,6 +42,10 @@ pub(crate) enum Kind {
     /// Something was pushed: bring the repository's git mirror up to date (#51). One waiting is enough,
     /// since the fetch takes every ref as it is then.
     Mirror,
+    /// A push to the default branch: run the pipeline's jobs that write what pull requests read, at the branch's
+    /// newest commit as GitHub says then. Which commit the delivery named doesn't matter, so two waiting for one
+    /// repository are one, and one that runs doesn't hold a newer one back from waiting.
+    Push,
     /// Someone pressed "Re-run" on a check of mek's.
     Rerun(RerunJob),
 }
@@ -74,7 +78,7 @@ impl PartialEq for Kind {
             (Kind::Pull(a), Kind::Pull(b)) => a.number == b.number,
             (Kind::Run(a), Kind::Run(b)) => a == b,
             (Kind::Group(a), Kind::Group(b)) => (&a.head, &a.base, &a.base_ref) == (&b.head, &b.base, &b.base_ref),
-            (Kind::Mirror, Kind::Mirror) => true,
+            (Kind::Mirror, Kind::Mirror) | (Kind::Push, Kind::Push) => true,
             (Kind::Rerun(a), Kind::Rerun(b)) => a == b,
             _ => false,
         }
@@ -160,6 +164,24 @@ impl Queue {
 mod tests {
     use super::*;
 
+    /// A push to the default branch waits once: a newer one is answered by the same run, which reads the branch as it
+    /// is then. One that arrives while a run goes waits for one more run, and a third waits with it.
+    #[test]
+    fn pushes_during_a_run_wait_for_one_more_run() {
+        let repository = crate::fake::repository();
+        let push = |repository: &Repository| Job { repository: repository.clone(), kind: Kind::Push, installation: 1 };
+        let queue = Queue::default();
+        assert!(queue.push(push(&repository)));
+        assert!(queue.push(push(&repository)), "a newer push replaces the waiting one");
+        assert_eq!(queue.len(), 1);
+        let running = queue.take_except(false, &[]).expect("the push");
+        assert!(queue.push(push(&repository)));
+        assert!(queue.push(push(&repository)));
+        assert_eq!(queue.len(), 1, "pushes during the run are one more run");
+        assert!(queue.take_except(false, std::slice::from_ref(&running)).is_none(), "one run at a time for a repository");
+        assert!(queue.take_except(false, &[]).is_some(), "once it has ended, the next");
+    }
+
     /// Model (tear-pbt): whatever the order of events and work, each accepted event is followed by a
     /// look at its pull request or run, none waits twice, and the queue stays within its limit.
     mod model {
@@ -201,6 +223,7 @@ mod tests {
                 Kind::Run(run) => (1, run.run),
                 Kind::Group(group) => (2, u64::from_str_radix(group.head.as_str(), 16).expect("made from a number")),
                 Kind::Mirror => (3, 0),
+                Kind::Push => (4, 0),
                 Kind::Rerun(_) => (5, 0),
             }
         }

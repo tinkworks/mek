@@ -13,8 +13,8 @@
 //! - [`Machines`]: the three together, for one job.
 //! - [`Runners`] and [`RunnerProvider`]: machines someone keeps themselves, such as the owner's Mac,
 //!   that ask mek for work over an outgoing connection and cost nothing (#231).
-//! - [`sweep()`]: stops each machine mek started that no open intention owns, and never one it
-//!   didn't start.
+//! - [`sweep()`]: stops each of mek's machines that nobody waits for and closes its booking, and
+//!   leaves alone what it can't tell.
 //! - [`fetch`]: a job's fetch phase (#230): pinned downloads and a cache, before an offline command;
 //!   [`store`] signs the cache's URLs for an S3-compatible bucket.
 //!
@@ -48,6 +48,6 @@ pub use fake::FakeProvider;
 pub use fly::{FlyProvider, Template};
 pub use ledger::{Booking, Budget, Ledger, Refusal, Spending};
 pub use money::{Cents, Month, Size};
-pub use provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status};
+pub use provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status, Work};
 pub use runner::{RunnerDispatcher, RunnerProvider, Runners};
-pub use sweep::{SweepError, Swept, sweep};
+pub use sweep::{RunState, SweepError, Swept, sweep};
