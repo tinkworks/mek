@@ -3,6 +3,7 @@ use crate::bodies::Bodies;
 use crate::checks::ChecksApi;
 use crate::daemon::Daemon;
 use crate::health::{Probe, ProbeResult, run_all};
+use crate::people::PeopleApi;
 use crate::provenance::Provenance;
 use crate::requests::RequestsApi;
 use crate::sessions::SessionsApi;
@@ -40,6 +41,8 @@ pub struct Config {
     pub local: Option<crate::local::LocalIntake>,
     /// The settings API (`MEK_API_TOKENS` and the store). `None`: its routes are a 404.
     pub settings: Option<SettingsApi>,
+    /// The trust ladder and vouches (`MEK_API_TOKENS` and the stores). `None`: their routes are a 404.
+    pub people: Option<PeopleApi>,
     /// Strangers' requests (`MEK_API_TOKENS` names the tenants that take them, and their maintainers).
     /// `None`: their routes are a 404.
     pub requests: Option<RequestsApi>,
@@ -79,6 +82,7 @@ impl Default for Config {
             provenance: None,
             local: None,
             settings: None,
+            people: None,
             requests: None,
             sessions: None,
             checks: None,
@@ -109,6 +113,7 @@ pub(crate) struct Inner {
     pub provenance: Option<Arc<Provenance>>,
     pub local: Option<crate::local::LocalIntake>,
     pub settings: Option<SettingsApi>,
+    pub people: Option<PeopleApi>,
     pub requests: Option<RequestsApi>,
     pub sessions: Option<SessionsApi>,
     pub checks: Option<ChecksApi>,
@@ -138,6 +143,7 @@ impl AppState {
             provenance: cfg.provenance,
             local: cfg.local,
             settings: cfg.settings,
+            people: cfg.people,
             requests: cfg.requests,
             sessions: cfg.sessions,
             checks: cfg.checks,

@@ -23,6 +23,7 @@ pub enum Answer {
     Checks(ChecksView),
     Changed(ChangeView),
     Settings(crate::table::SettingsView),
+    People(crate::table::PeopleView),
     Session(crate::table::SessionView),
     Stack(crate::table::StackView),
 }
@@ -140,6 +141,7 @@ impl Answer {
             | Answer::Log(_)
             | Answer::Changed(_)
             | Answer::Settings(_)
+            | Answer::People(_)
             | Answer::Session(_) => Verdict::Green,
         };
         match verdict {
@@ -173,6 +175,7 @@ impl Answer {
             Answer::Checks(view) => view.text(),
             Answer::Changed(view) => view.text(),
             Answer::Settings(view) => view.text(),
+            Answer::People(view) => view.text(),
             Answer::Session(view) => view.text(),
             Answer::Stack(view) => view.text(),
         }
