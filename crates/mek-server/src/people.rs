@@ -595,13 +595,13 @@ mod tests {
     const OLIVE: &str = "olive-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const MAX: &str = "max-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const DANA: &str = "dana-token-cccccccccccccccccccccccccccccccc";
-    const NED: &str = "ned-token-dddddddddddddddddddddddddddddddddd";
+    const NICK: &str = "nick-token-dddddddddddddddddddddddddddddddddd";
     const ZED: &str = "zed-token-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     const BOT: &str = "bot-token-ffffffffffffffffffffffffffffffffffff";
 
     fn tokens() -> ApiTokens {
         ApiTokens::parse(&format!(
-            "user:olive acme read {OLIVE}\nuser:max acme read {MAX}\nuser:dana acme read {DANA}\nuser:ned acme read {NED}\n\
+            "user:olive acme read {OLIVE}\nuser:max acme read {MAX}\nuser:dana acme read {DANA}\nuser:nick acme read {NICK}\n\
              user:zed other admin {ZED}\nagent:waaagh@olive acme settings:write {BOT}"
         ))
         .expect("tokens")
@@ -613,7 +613,7 @@ mod tests {
         actions: Arc<action::MemStore>,
     }
 
-    /// acme: olive an owner, max a maintainer, dana a contributor; ned has a token and no level.
+    /// acme: olive an owner, max a maintainer, dana a contributor; nick has a token and no level.
     async fn app() -> (Router, Stores) {
         let clock = Arc::new(Fake::at_unix(1_000));
         let actions = Arc::new(action::MemStore::new(clock.clone()));
@@ -722,7 +722,7 @@ mod tests {
             ("GET", "/api/repos/nowhere/widgets/statements/1/log", ""),
         ];
         // No level, too low a level, an agent for an owner, and a token of another tenant.
-        for token in [NED, DANA, BOT, ZED] {
+        for token in [NICK, DANA, BOT, ZED] {
             let mut answers = Vec::new();
             for (method, path, body) in asks {
                 let (status, body) = call(&app, method, path, Some(token), body).await;
@@ -736,31 +736,36 @@ mod tests {
                 assert_eq!(answer, first, "{method} {path} for {token}");
             }
         }
-        assert_eq!(stores.trust.level(&Name::new("acme").expect("n"), &Name::new("ned").expect("n")).await.expect("l"), Level::Stranger);
+        assert_eq!(stores.trust.level(&Name::new("acme").expect("n"), &Name::new("nick").expect("n")).await.expect("l"), Level::Stranger);
     }
 
     #[tokio::test]
     async fn a_maintainer_changes_a_level_and_it_is_in_the_log() {
         let (app, stores) = app().await;
-        let (status, body) = call(&app, "PUT", "/api/owners/acme/people/ned", Some(MAX), &level("vetted")).await;
+        let (status, body) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(MAX), &level("vetted")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["person"]["level"], "vetted");
         assert_eq!(body["entry"]["actor"], "user:max");
-        assert_eq!(body["entry"]["target"], "trust/acme/ned");
-        let (_, log) = call(&app, "GET", "/api/owners/acme/people/ned/log", Some(MAX), "").await;
+        assert_eq!(body["entry"]["target"], "trust/acme/nick");
+        let (_, log) = call(&app, "GET", "/api/owners/acme/people/nick/log", Some(MAX), "").await;
         assert_eq!(log["entries"][0]["id"], body["entry"]["id"]);
-        // Ned reads their own level, nobody else's.
-        let (status, own) = call(&app, "GET", "/api/owners/acme/people/ned", Some(NED), "").await;
+        // Nick reads their own level, nobody else's.
+        let (status, own) = call(&app, "GET", "/api/owners/acme/people/nick", Some(NICK), "").await;
         assert_eq!((status, own["person"]["level"].as_str()), (StatusCode::OK, Some("vetted")));
-        assert_eq!(call(&app, "GET", "/api/owners/acme/people/max", Some(NED), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "GET", "/api/owners/acme/people/max", Some(NICK), "").await.0, StatusCode::FORBIDDEN);
         // Undone by a person above both, and in the log twice.
         let id = body["entry"]["id"].as_u64().expect("id");
         let (status, undone) = call(&app, "POST", &format!("/api/owners/acme/actions/{id}/undo"), Some(MAX), "").await;
         assert_eq!(status, StatusCode::OK, "{undone}");
-        let (_, own) = call(&app, "GET", "/api/owners/acme/people/ned", Some(MAX), "").await;
+        let (_, own) = call(&app, "GET", "/api/owners/acme/people/nick", Some(MAX), "").await;
         assert_eq!(own["person"]["level"], "stranger");
         assert_eq!(
-            stores.actions.log(&trust::target(&Name::new("acme").expect("n"), &Name::new("ned").expect("n")), 10).await.expect("log").len(),
+            stores
+                .actions
+                .log(&trust::target(&Name::new("acme").expect("n"), &Name::new("nick").expect("n")), 10)
+                .await
+                .expect("log")
+                .len(),
             2
         );
         // The list names everyone with a level.
@@ -788,7 +793,7 @@ mod tests {
         assert!(why.contains("skips"), "{why}");
         assert_eq!(put(&app, "olive", MAX, "maintainer").await.0, StatusCode::FORBIDDEN);
         // An agent for an owner changes nothing.
-        let (status, _) = call(&app, "PUT", "/api/owners/acme/people/ned", Some(BOT), &level("vetted")).await;
+        let (status, _) = call(&app, "PUT", "/api/owners/acme/people/nick", Some(BOT), &level("vetted")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         // The owner makes max an owner: the exception. Then nobody lowers either, not even each other.
         assert_eq!(put(&app, "max", OLIVE, "owner").await.0, StatusCode::OK);
@@ -828,9 +833,9 @@ mod tests {
         let sam = Name::new("sam").expect("name");
         let said = |about: &str, reason: &str| json!({ "about": about, "reason": reason }).to_string();
         // Anyone with a token speaks; one standing statement per person; an agent never does.
-        let (status, vouch) = call(&app, "POST", "/api/repos/acme/widgets/vouches", Some(NED), &said("sam", "fixed my build")).await;
+        let (status, vouch) = call(&app, "POST", "/api/repos/acme/widgets/vouches", Some(NICK), &said("sam", "fixed my build")).await;
         assert_eq!(status, StatusCode::OK, "{vouch}");
-        let (status, why) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(NED), &said("sam", "no")).await;
+        let (status, why) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(NICK), &said("sam", "no")).await;
         assert_eq!(status, StatusCode::CONFLICT, "{why}");
         let (status, why) = call(&app, "POST", "/api/repos/acme/widgets/vouches", Some(BOT), &said("olive", "")).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "an agent never vouches for its own person: {why}");
@@ -850,8 +855,8 @@ mod tests {
         assert_eq!(call(&app, "GET", read, Some(DANA), "").await.0, StatusCode::FORBIDDEN);
 
         // Another's statement can't be retracted, and says no more than an unknown one.
-        let (s1, b1) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/retract"), Some(NED), "").await;
-        let (s2, b2) = call(&app, "POST", "/api/repos/acme/widgets/statements/999/retract", Some(NED), "").await;
+        let (s1, b1) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{id}/retract"), Some(NICK), "").await;
+        let (s2, b2) = call(&app, "POST", "/api/repos/acme/widgets/statements/999/retract", Some(NICK), "").await;
         assert_eq!((s1, &b1), (s2, &b2));
         assert_eq!(s1, StatusCode::NOT_FOUND);
 
@@ -871,8 +876,8 @@ mod tests {
         assert_eq!(stores.vouches.about(&project, &sam, 10, true).await.expect("about").len(), 2, "stored whole");
         let (_, log) = call(&app, "GET", &format!("/api/repos/acme/widgets/statements/{id}/log"), Some(MAX), "").await;
         assert_eq!((log["entries"][0]["what"].as_str(), log["entries"][0]["actor"].as_str()), (Some("vouch.hide"), Some("user:max")));
-        // Never a report about oneself: ned reports max, and max can't hide it.
-        let (_, about_max) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(NED), &said("max", "rude")).await;
+        // Never a report about oneself: nick reports max, and max can't hide it.
+        let (_, about_max) = call(&app, "POST", "/api/repos/acme/widgets/reports", Some(NICK), &said("max", "rude")).await;
         let about_max = about_max["statement"]["id"].as_u64().expect("id");
         let (status, why) = call(&app, "POST", &format!("/api/repos/acme/widgets/statements/{about_max}/hide"), Some(MAX), "").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{why}");

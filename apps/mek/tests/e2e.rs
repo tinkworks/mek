@@ -2754,7 +2754,7 @@ async fn trust_changes_at_once_on_test_backend() {
 
 const PEOPLE_OLIVE: &str = "e2e-olive-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PEOPLE_MAX: &str = "e2e-max-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const PEOPLE_NED: &str = "e2e-ned-token-cccccccccccccccccccccccccccccccc";
+const PEOPLE_NICK: &str = "e2e-nick-token-cccccccccccccccccccccccccccccccc";
 
 /// A maintainer changes a level and hides a report, through the API and through `mek` as a person at a
 /// terminal, and both are in the action log; an agent's `mek` refuses before any request.
@@ -2773,7 +2773,7 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
         trust.change(&acme, &Principal::person(olive.clone()), &Name::new("max").expect("name"), to).await.expect("one step");
     }
     let tokens = mek_server::settings::ApiTokens::parse(&format!(
-        "user:olive acme read {PEOPLE_OLIVE}\nuser:max acme read {PEOPLE_MAX}\nuser:ned acme read {PEOPLE_NED}"
+        "user:olive acme read {PEOPLE_OLIVE}\nuser:max acme read {PEOPLE_MAX}\nuser:nick acme read {PEOPLE_NICK}"
     ))
     .expect("tokens");
     let api = mek_server::people::PeopleApi::new(tokens, trust.clone(), vouches, actions.clone());
@@ -2791,32 +2791,32 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     };
 
     // A maintainer promotes a stranger to vetted, who is listed with it.
-    let set = mek(PEOPLE_MAX, ("trust", "set"), json!({"who": "ned", "level": "vetted"})).await.expect("promoted");
-    assert!(set.contains("user:max trust.set trust/acme/ned") && set.contains("ned  vetted"), "{set}");
+    let set = mek(PEOPLE_MAX, ("trust", "set"), json!({"who": "nick", "level": "vetted"})).await.expect("promoted");
+    assert!(set.contains("user:max trust.set trust/acme/nick") && set.contains("nick  vetted"), "{set}");
     let list = mek(PEOPLE_MAX, ("trust", "list"), json!({})).await.expect("listed");
-    assert_eq!(list, "max  maintainer\nned  vetted\nolive  owner\n");
-    // Never their own level; ned, vetted, is no maintainer; the refusal says nothing about anyone else.
+    assert_eq!(list, "max  maintainer\nnick  vetted\nolive  owner\n");
+    // Never their own level; nick, vetted, is no maintainer; the refusal says nothing about anyone else.
     let own = mek(PEOPLE_MAX, ("trust", "set"), json!({"who": "max", "level": "owner"})).await.expect_err("their own");
     assert!(own.contains("nobody changes their own level"), "{own}");
-    let low = mek(PEOPLE_NED, ("trust", "set"), json!({"who": "olive", "level": "stranger"})).await.expect_err("too low");
-    let none = mek(PEOPLE_NED, ("trust", "set"), json!({"who": "nobody-here", "level": "vetted"})).await.expect_err("too low");
+    let low = mek(PEOPLE_NICK, ("trust", "set"), json!({"who": "olive", "level": "stranger"})).await.expect_err("too low");
+    let none = mek(PEOPLE_NICK, ("trust", "set"), json!({"who": "nobody-here", "level": "vetted"})).await.expect_err("too low");
     assert!(low.contains("403") && low.contains("this token may not do that here"), "{low}");
     assert_eq!(low, none);
 
     // A report, hidden by a maintainer: it stays, and the log says who.
-    let report = mek(PEOPLE_NED, ("vouch", "report"), json!({"about": "sam", "reason": "spam"})).await.expect("reported");
-    assert!(report.contains("report  ned about sam") && report.contains("spam"), "{report}");
+    let report = mek(PEOPLE_NICK, ("vouch", "report"), json!({"about": "sam", "reason": "spam"})).await.expect("reported");
+    assert!(report.contains("report  nick about sam") && report.contains("spam"), "{report}");
     let id = 1;
     let hidden = mek(PEOPLE_MAX, ("vouch", "hide"), json!({"id": id})).await.expect("hidden");
     assert!(hidden.contains("hidden by max"), "{hidden}");
     assert_eq!(mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "sam"})).await.expect("list"), "");
     let all = mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "sam", "hidden": true})).await.expect("list");
     assert!(all.contains("hidden by max") && all.contains("spam"), "{all}");
-    let nobody = mek(PEOPLE_NED, ("vouch", "hide"), json!({"id": id})).await.expect_err("a vetted person");
+    let nobody = mek(PEOPLE_NICK, ("vouch", "hide"), json!({"id": id})).await.expect_err("a vetted person");
     assert!(nobody.contains("403"), "{nobody}");
 
     // Both are in the action log, each by the maintainer.
-    let level_log = actions.log(&trust::target(&acme, &Name::new("ned").expect("name")), 10).await.expect("log");
+    let level_log = actions.log(&trust::target(&acme, &Name::new("nick").expect("name")), 10).await.expect("log");
     assert_eq!((level_log[0].action.what.as_str(), level_log[0].action.principal.to_string().as_str()), ("trust.set", "user:max"));
     let hide_log = actions
         .log(&mek_settings::vouch::target(&mek_settings::vouch::Project::parse("acme/widgets").expect("project"), 1), 10)
@@ -2825,12 +2825,12 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     assert_eq!((hide_log[0].action.what.as_str(), hide_log[0].action.principal.to_string().as_str()), ("vouch.hide", "user:max"));
     let said = mek(PEOPLE_MAX, ("vouch", "log"), json!({"id": id})).await.expect("log");
     assert!(said.contains("vouch.hide") && said.contains("user:max"), "{said}");
-    let changed = mek(PEOPLE_MAX, ("trust", "log"), json!({"who": "ned"})).await.expect("log");
+    let changed = mek(PEOPLE_MAX, ("trust", "log"), json!({"who": "nick"})).await.expect("log");
     assert!(changed.contains("trust.set") && changed.contains("user:max"), "{changed}");
 
     // The program without a terminal is an agent's: refused before any request is made.
     let agent = std::process::Command::new(mek_bin())
-        .args(["trust", "set", "ned", "owner", "--owner", "acme", "--server", &server])
+        .args(["trust", "set", "nick", "owner", "--owner", "acme", "--server", &server])
         .env("MEK_TOKEN", PEOPLE_OLIVE)
         .env("MEK_URL", &server)
         .stdin(std::process::Stdio::null())
@@ -2838,7 +2838,7 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
         .expect("run mek");
     assert!(!agent.status.success());
     assert!(String::from_utf8_lossy(&agent.stderr).contains("a person's credential"), "{agent:?}");
-    assert_eq!(trust.level(&acme, &Name::new("ned").expect("name")).await.expect("level"), Level::Vetted);
+    assert_eq!(trust.level(&acme, &Name::new("nick").expect("name")).await.expect("level"), Level::Vetted);
     srv.shutdown().await;
 }
 
