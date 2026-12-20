@@ -53,8 +53,8 @@ pub(super) struct Set {
     pub workspace: String,
     /// Lint every crate in this set, whether or not an earlier one gave it the same key.
     pub exhaustive: bool,
-    /// The `--config` that carries `cfg`, once [`Set::resolve`] has read what cargo would use without it.
-    rustflags: Option<String>,
+    /// The `--config` arguments that carry `cfg`, once [`Set::resolve`] has read what cargo would use without it.
+    rustflags: Vec<String>,
 }
 
 impl Set {
@@ -82,61 +82,21 @@ impl Set {
             env,
             workspace: text_of("workspace").unwrap_or_default(),
             exhaustive: v.get("exhaustive").and_then(Value::as_bool).unwrap_or(false),
-            rustflags: None,
+            rustflags: Vec::new(),
         })
     }
 
-    /// Works out how `cfg` reaches every unit the set builds. cargo reads rustflags from one place only, the first
-    /// of `RUSTFLAGS`, the `target.<triple>.rustflags` that match (the host's when there is no `--target`) and
-    /// `build.rustflags`, so a `--config build.rustflags` is dropped as soon as the repository's own configuration
-    /// has a `target.<host>.rustflags`, and the code behind the cfg is never linted. So the names go in
-    /// `target.<triple>.rustflags`, which joins the repository's own entry of that name; and when it has none, what
-    /// `build.rustflags` holds goes in with them, as that entry now shadows it. A `RUSTFLAGS` in the environment
-    /// beats all of these: the cfg couldn't be passed, so nothing is linted.
+    /// Works out how `cfg` reaches every unit the set builds, by the rule in `cfgflags`'s comment: in the
+    /// `target.<triple>.rustflags` of each triple cargo will build for, with `build.rustflags` where that entry
+    /// shadows it; what can't be carried is an error.
     fn resolve(&mut self, root: &Path) -> anyhow::Result<()> {
         if self.cfg.is_empty() {
             return Ok(());
         }
-        for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
-            ensure!(
-                !self.env.contains_key(name) && std::env::var_os(name).is_none(),
-                "{name} is set, and cargo then ignores the rustflags the cfg of set `{}` travels in: nothing was linted",
-                self.name
-            );
-        }
-        let dir = root.join(&self.workspace);
         let program = self.program.first().map_or("cargo", String::as_str);
-        let triple = if let Some(target) = &self.target {
-            target.clone()
-        } else {
-            let out =
-                process("rustc").arg("-vV").envs(&self.env).current_dir(&dir).stdin(Stdio::null()).output().context("running rustc")?;
-            ensure!(out.status.success(), "rustc -vV failed: {}", String::from_utf8_lossy(&out.stderr));
-            let said = String::from_utf8_lossy(&out.stdout).into_owned();
-            said.lines().find_map(|l| l.strip_prefix("host: ")).map(str::to_owned).context("rustc -vV names no host")?
-        };
-        // `config get` is unstable; RUSTC_BOOTSTRAP lets the pinned stable toolchain take it.
-        let out = process(program)
-            .args(["config", "get", "-Zunstable-options", "--format", "json-value"])
-            .env("RUSTC_BOOTSTRAP", "1")
-            .envs(&self.env)
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .output()
-            .context("running cargo config get")?;
-        ensure!(out.status.success(), "cargo couldn't say what it is configured with: {}", String::from_utf8_lossy(&out.stderr));
-        let config: Value = serde_json::from_slice(&out.stdout).context("cargo's configuration")?;
-        let flags = |value: Option<&Value>| -> Vec<String> {
-            match value {
-                Some(Value::Array(items)) => items.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect(),
-                Some(Value::String(text)) => text.split_whitespace().map(str::to_owned).collect(),
-                _ => Vec::new(),
-            }
-        };
-        let own = config.pointer(&format!("/target/{}/rustflags", triple.replace('~', "~0").replace('/', "~1")));
-        let mut all = if own.is_some() { Vec::new() } else { flags(config.pointer("/build/rustflags")) };
-        all.extend(self.cfg.iter().flat_map(|c| ["--cfg".to_owned(), c.clone()]));
-        self.rustflags = Some(format!("target.{triple}.rustflags={}", Value::from(all)));
+        let given = super::cfgflags::config(program, &root.join(&self.workspace), &self.env, self.target.as_deref(), &self.cfg)
+            .with_context(|| format!("set `{}`", self.name))?;
+        self.rustflags = given.into_iter().flat_map(|c| ["--config".to_owned(), c]).collect();
         Ok(())
     }
 
@@ -156,8 +116,8 @@ impl Set {
             argv.extend(["--target".to_owned(), target.clone()]);
         }
         if !self.cfg.is_empty() {
-            let config = self.rustflags.clone().with_context(|| format!("the cfg of set `{}` has nowhere to go yet", self.name))?;
-            argv.extend(["--config".to_owned(), config]);
+            ensure!(!self.rustflags.is_empty(), "the cfg of set `{}` has nowhere to go yet", self.name);
+            argv.extend(self.rustflags.iter().cloned());
         }
         Ok(argv)
     }
@@ -504,6 +464,7 @@ fn stamp(
     stamps: Option<&Path>,
 ) -> Vec<String> {
     let mut unproven = Vec::new();
+    let mut wrote = false;
     for (name, key) in &plan.lint {
         let Some(of) = linted.get(name).filter(|k| k.digest == *key) else {
             unproven.push(key.clone());
@@ -524,9 +485,12 @@ fn stamp(
         } else if let Some(dir) = stamps {
             // Best effort: a stamp that can't be written only means the crate is linted again.
             let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join(key), b"");
-            prune(dir, MAX_STAMPS);
+            wrote |= std::fs::write(dir.join(key), b"").is_ok();
         }
+    }
+    // Once, not for each stamp: it reads the whole directory.
+    if let Some(dir) = stamps.filter(|_| wrote) {
+        prune(dir, MAX_STAMPS);
     }
     unproven
 }

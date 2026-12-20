@@ -39,6 +39,7 @@ rust_test(
     # doesn't have. `cargo t` runs them.
     args = [
         "--skip=cmd::job::tests::a_tarball_streams_from_curl_into_tar",
+        "--skip=cmd::tool::cfgflags::tests::",
         "--skip=cmd::tool::clippy::tests::leftovers::with_cargo_",
         "--skip=cmd::tool::clippy::tests::reuse::with_cargo_",
         "--skip=cmd::tool::clippy::tests::with_cargo_",

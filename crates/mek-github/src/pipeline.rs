@@ -615,18 +615,33 @@ fn platform_input(path: &str) -> bool {
         || name.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext, "rs" | "c" | "h" | "cc" | "cpp" | "hpp" | "m" | "mm" | "swift"))
 }
 
-/// Whether cargo leaves the package in `dir` out of the workspace whose root manifest is `root`, as cargo's own
-/// `is_excluded` does: `dir` is at or below a path of `[workspace] exclude`, and not at or below one that
-/// `members` names itself (a glob in `members` names nothing). Such a package can be in `Cargo.lock`, as a path
-/// dependency of a member, and no `-p` can select it.
-fn excluded_from_workspace(root: &str, dir: &str) -> bool {
-    let Ok(table) = root.parse::<toml::Table>() else { return false };
-    let paths = |key: &str| -> Vec<String> {
-        let list = table.get("workspace").and_then(|w| w.get(key)).and_then(toml::Value::as_array);
-        list.into_iter().flatten().filter_map(toml::Value::as_str).map(|p| p.trim_start_matches("./").to_owned()).collect()
-    };
-    let under = |path: &String| std::path::Path::new(dir).starts_with(path);
-    paths("exclude").iter().any(under) && !paths("members").iter().any(under)
+/// The paths a root manifest's `[workspace]` excludes and lists as members, read once: a fork's manifest can be
+/// megabytes, and there is a package for each of up to [`MAX_MANIFESTS`] directories to ask about.
+#[derive(Default)]
+struct Excluded {
+    exclude: Vec<String>,
+    members: Vec<String>,
+}
+
+impl Excluded {
+    /// From the text of the root manifest; one that isn't TOML excludes nothing.
+    fn of(root: &str) -> Excluded {
+        let Ok(table) = root.parse::<toml::Table>() else { return Excluded::default() };
+        let paths = |key: &str| -> Vec<String> {
+            let list = table.get("workspace").and_then(|w| w.get(key)).and_then(toml::Value::as_array);
+            list.into_iter().flatten().filter_map(toml::Value::as_str).map(|p| p.trim_start_matches("./").to_owned()).collect()
+        };
+        Excluded { exclude: paths("exclude"), members: paths("members") }
+    }
+
+    /// Whether cargo leaves the package in `dir` out of the workspace, as cargo's own `is_excluded` does: `dir` is at
+    /// or below a path of `[workspace] exclude`, and not at or below one that `members` names itself (a glob in
+    /// `members` names nothing). Such a package can be in `Cargo.lock`, as a path dependency of a member, and no
+    /// `-p` can select it.
+    fn contains(&self, dir: &str) -> bool {
+        let under = |path: &String| std::path::Path::new(dir).starts_with(path);
+        self.exclude.iter().any(under) && !self.members.iter().any(under)
+    }
 }
 
 /// A manifest's `[package] name`, or `None` for a virtual manifest or one that isn't TOML.
@@ -673,6 +688,8 @@ fn platforms_value(platforms: &one_unit::platforms::Platforms, tests: &BTreeMap<
     match platforms {
         one_unit::platforms::Platforms::Crates(found) => {
             let crates: Vec<&String> = found.keys().filter(|name| all.binary_search(name).is_ok()).collect();
+            // The same crates `-p` can select: a test filter of a crate the workspace excludes names nothing to run.
+            let tests: BTreeMap<&String, &String> = tests.iter().filter(|(name, _)| all.binary_search(name).is_ok()).collect();
             let why: Map<String, Value> = found
                 .iter()
                 .filter(|(name, _)| crates.contains(name))
@@ -1895,11 +1912,8 @@ impl Context<'_> {
         {
             packages.retain(|(name, _, _)| members.contains(name));
         }
-        let mut all: Vec<String> = packages
-            .iter()
-            .filter(|(_, dir, _)| !root_manifest.as_deref().is_some_and(|root| excluded_from_workspace(root, dir)))
-            .map(|(name, _, _)| name.clone())
-            .collect();
+        let excluded = root_manifest.as_deref().map_or_else(Excluded::default, Excluded::of);
+        let mut all: Vec<String> = packages.iter().filter(|(_, dir, _)| !excluded.contains(dir)).map(|(name, _, _)| name.clone()).collect();
         all.sort();
         all.dedup();
         let everything = |why: String| {
@@ -2420,19 +2434,15 @@ mod tests {
     #[test]
     fn a_package_is_excluded_as_cargo_has_it() {
         let root = |exclude: &str, members: &str| format!("[workspace]\nmembers = [{members}]\nexclude = [{exclude}]\n");
+        let excluded = |text: &str, dir: &str| Excluded::of(text).contains(dir);
         let one = root("\"crates/x\"", "\"crates/*\"");
-        assert!(excluded_from_workspace(&one, "crates/x") && excluded_from_workspace(&one, "crates/x/inner"), "at or below");
-        assert!(
-            !excluded_from_workspace(&one, "crates/xy")
-                && !excluded_from_workspace(&one, "crates")
-                && !excluded_from_workspace(&one, "crates/y"),
-            "by components, not text"
-        );
-        assert!(excluded_from_workspace(&root("\"./crates/x/\"", ""), "crates/x"), "as written with a `./` and a slash");
-        assert!(!excluded_from_workspace(&root("\"crates/x\"", "\"crates/x\""), "crates/x"), "a member named itself stays");
-        assert!(!excluded_from_workspace("[workspace]\nmembers = [\"a\"]\n", "a"));
-        assert!(!excluded_from_workspace("[package]\nname = \"a\"\n", "a"));
-        assert!(!excluded_from_workspace("not toml [", "a"), "an unreadable manifest excludes nothing");
+        assert!(excluded(&one, "crates/x") && excluded(&one, "crates/x/inner"), "at or below");
+        assert!(!excluded(&one, "crates/xy") && !excluded(&one, "crates") && !excluded(&one, "crates/y"), "by components, not text");
+        assert!(excluded(&root("\"./crates/x/\"", ""), "crates/x"), "as written with a `./` and a slash");
+        assert!(!excluded(&root("\"crates/x\"", "\"crates/x\""), "crates/x"), "a member named itself stays");
+        assert!(!excluded("[workspace]\nmembers = [\"a\"]\n", "a"));
+        assert!(!excluded("[package]\nname = \"a\"\n", "a"));
+        assert!(!excluded("not toml [", "a"), "an unreadable manifest excludes nothing");
     }
 
     #[test]
@@ -2673,6 +2683,17 @@ mod tests {
         assert_eq!(value["macos"]["crates"], json!(["a", "b"]));
         assert_eq!(value["macos"]["tests"], json!({}), "no narrower tests: each crate whole");
         assert_eq!(line, "platforms: every crate (why)");
+    }
+
+    #[test]
+    fn platforms_name_the_tests_of_the_workspaces_crates_only() {
+        let all = ["a".to_owned(), "b".to_owned()];
+        let found = ["a", "b", "out"].iter().map(|n| ((*n).to_owned(), vec!["why".to_owned()])).collect();
+        let tests: BTreeMap<String, String> = ["a", "out"].iter().map(|n| ((*n).to_owned(), format!("package(={n})"))).collect();
+        let (value, _) = platforms_value(&one_unit::platforms::Platforms::Crates(found), &tests, &all);
+        assert_eq!(value["macos"]["crates"], json!(["a", "b"]));
+        assert_eq!(value["macos"]["why"], json!({"a": "why", "b": "why"}));
+        assert_eq!(value["macos"]["tests"], json!({"a": "package(=a)"}), "a crate the workspace excludes has no filter");
     }
 
     #[test]

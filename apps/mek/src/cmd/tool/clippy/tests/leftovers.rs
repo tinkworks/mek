@@ -57,7 +57,7 @@ fn with_cargo_a_cfg_that_cargo_would_ignore_is_an_error_and_lints_nothing() {
     for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
         let one = set(root, json!({"name": "mac", "cfg": ["set_cfg"], "env": {name: "-C debuginfo=0"}}));
         let error = clippy(root, &[one], &[], None).expect_err("refused");
-        assert!(error.to_string().contains(name), "{error}");
+        assert!(format!("{error:#}").contains(name), "{error:#}");
     }
     // Without a cfg the variable changes nothing about what is passed.
     let one = set(root, json!({"name": "plain"}));

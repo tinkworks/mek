@@ -1,0 +1,205 @@
+//! `config` against cargo: for each way of configuring rustflags, code behind the set's cfg fails its lint, and what
+//! the repository's own flags made fail still does.
+use super::*;
+use std::process::Output;
+
+/// Fails `needless_return`, behind the set's cfg.
+const SET_ITEM: &str = "#[cfg(set_cfg)]\npub fn set_item() -> i32 {\n    return 1;\n}\n";
+/// Fails `bool_comparison`, behind the repository's cfg.
+const REPO_ITEM: &str = "#[cfg(repo_cfg)]\npub fn repo_item(x: bool) -> bool {\n    x == true\n}\n";
+const SET_LINT: &str = "unneeded `return`";
+const REPO_LINT: &str = "equality checks against true";
+
+fn host_of(dir: &Path) -> String {
+    host(dir, &BTreeMap::new()).expect("a host")
+}
+
+/// A package with both items, whose `.cargo/config.toml` is `config`, and an environment of its own cargo home.
+struct Fixture {
+    scratch: mek_testkit::Scratch,
+    env: BTreeMap<String, String>,
+}
+
+impl Fixture {
+    /// Writes `config` as the repository's: cargo reads it at each run, and the crate is built again for the flags.
+    fn configure(&self, config: &str) {
+        std::fs::write(self.scratch.path().join(".cargo/config.toml"), config).expect("config");
+    }
+
+    fn new(config: &str, env: &[(&str, &str)]) -> Fixture {
+        let scratch = mek_testkit::Scratch::new("cfgflags");
+        let root = scratch.path();
+        let lints = "[lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(set_cfg)', 'cfg(repo_cfg)'] }\n";
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::create_dir_all(root.join(".cargo")).expect(".cargo");
+        std::fs::write(root.join("Cargo.toml"), format!("[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{lints}"))
+            .expect("manifest");
+        std::fs::write(root.join("src/lib.rs"), format!("{SET_ITEM}{REPO_ITEM}")).expect("lib");
+        std::fs::write(root.join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"fx\"\nversion = \"0.1.0\"\n").expect("lock");
+        std::fs::write(root.join(".cargo/config.toml"), config).expect("config");
+        let mut env: BTreeMap<String, String> = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        // Nothing of the host's configuration, and one target directory for every run: the crate is one file.
+        env.insert("CARGO_HOME".to_owned(), root.join("home").to_string_lossy().into_owned());
+        env.insert("CARGO_TARGET_DIR".to_owned(), root.join("target").to_string_lossy().into_owned());
+        Fixture { scratch, env }
+    }
+
+    /// Clippy with `-D warnings`, with `config`'s `--config`s, and what it said.
+    fn clippy(&self, given: &[String]) -> Output {
+        let mut cargo = process("cargo");
+        cargo.args(["clippy", "--locked", "--offline", "--all-targets"]).current_dir(self.scratch.path()).envs(&self.env);
+        for value in given {
+            cargo.args(["--config", value]);
+        }
+        cargo.args(["--", "-D", "warnings"]).stdin(Stdio::null()).output().expect("cargo ran")
+    }
+}
+
+fn said(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// What `cfg = [set_cfg]` must do in `fixture`: an error, or lints the code behind it, and still what the
+/// repository's flags make fail without it.
+fn check(fixture: &Fixture, target: Option<&str>, why: &str) {
+    let baseline = said(&fixture.clippy(&[]));
+    match config("cargo", fixture.scratch.path(), &fixture.env, target, &["set_cfg".to_owned()]) {
+        Err(_) => {}
+        Ok(given) => {
+            let mut given = given;
+            if let Some(target) = target {
+                // Cargo is told the target as the tool's caller does.
+                given.push(format!("build.target=\"{target}\""));
+            }
+            let ours = said(&fixture.clippy(&given));
+            assert!(ours.contains(SET_LINT), "the set's cfg was not linted: {why}\n{given:?}\n{ours}");
+            assert_eq!(
+                ours.contains(REPO_LINT),
+                baseline.contains(REPO_LINT),
+                "the repository's own flags changed ({}): {why}\n{given:?}\n{ours}",
+                baseline.contains(REPO_LINT)
+            );
+        }
+    }
+}
+
+#[test]
+fn with_cargo_the_cfg_is_linted_for_each_way_the_flags_are_configured() {
+    let host = host_of(Path::new("."));
+    let repo = r#"["--cfg", "repo_cfg"]"#;
+    let build_targets = [
+        (String::new(), "no build.target"),
+        (format!("target = \"{host}\"\n"), "build.target"),
+        (format!("target = [\"{host}\"]\n"), "build.target as a list"),
+    ];
+    let build_flags = [(String::new(), "no build.rustflags"), (format!("rustflags = {repo}\n"), "build.rustflags")];
+    let own = [
+        (String::new(), "no target rustflags"),
+        (format!("[target.{host}]\nrustflags = []\n"), "empty target rustflags"),
+        (format!("[target.{host}]\nrustflags = {repo}\n"), "target rustflags"),
+        (format!("[target.{host}]\nrustflags = \"--cfg repo_cfg\"\n"), "target rustflags as a string"),
+        (format!("[target.{host}]\nlinker = \"cc\"\n"), "a target without rustflags"),
+    ];
+    let by_cfg = [(String::new(), "no cfg table"), (format!("[target.'cfg(all())']\nrustflags = {repo}\n"), "a cfg table")];
+    // One directory for all: the crate is one file, and a changed configuration builds it again.
+    let fixture = Fixture::new("", &[]);
+    for (n, (target, t)) in build_targets.iter().enumerate() {
+        for (flags, f) in &build_flags {
+            // build.target as a string or a list is the same to cargo, and meets only the common shapes.
+            for (own, o) in own.iter().take(if n == 0 { own.len() } else { 3 }) {
+                for (table, c) in by_cfg.iter().take(if n == 0 { by_cfg.len() } else { 1 }) {
+                    let config = format!("[build]\n{target}{flags}\n{own}\n{table}");
+                    fixture.configure(&config);
+                    check(&fixture, None, &format!("{t}, {f}, {o}, {c}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn with_cargo_the_target_the_environment_or_the_set_names_is_the_one_whose_flags_are_joined() {
+    let host = host_of(Path::new("."));
+    let repo = r#"["--cfg", "repo_cfg"]"#;
+    let config = format!("[build]\nrustflags = {repo}\n[target.{host}]\nrustflags = []\n");
+    check(&Fixture::new(&config, &[("CARGO_BUILD_TARGET", &host)]), None, "CARGO_BUILD_TARGET");
+    check(&Fixture::new(&config, &[]), Some(&host), "the set's target");
+}
+
+#[test]
+fn the_triples_are_what_cargo_builds_for_and_the_host_only_when_nothing_else_is_set() {
+    let given = |config: &str, env: &[(&str, &str)], target: Option<&str>| {
+        let f = Fixture::new(config, env);
+        config_of(&f, target)
+    };
+    let cfg = r#"["--cfg","set_cfg"]"#;
+    assert_eq!(
+        given("[build]\ntarget = \"wasm32-unknown-unknown\"\n", &[], None).expect("ok"),
+        vec![format!("target.wasm32-unknown-unknown.rustflags={cfg}")]
+    );
+    assert_eq!(
+        given("[build]\ntarget = [\"a-b\", \"c-d\"]\n", &[], None).expect("ok"),
+        vec![format!("target.a-b.rustflags={cfg}"), format!("target.c-d.rustflags={cfg}")]
+    );
+    assert_eq!(
+        given("[build]\ntarget = \"a-b\"\n", &[("CARGO_BUILD_TARGET", "c-d")], None).expect("ok"),
+        vec![format!("target.c-d.rustflags={cfg}")],
+        "the variable beats the file"
+    );
+    assert_eq!(
+        given("[build]\ntarget = \"a-b\"\n", &[], Some("e-f")).expect("ok"),
+        vec![format!("target.e-f.rustflags={cfg}")],
+        "--target beats both"
+    );
+    let host = host_of(Path::new("."));
+    assert_eq!(given("", &[], None).expect("ok"), vec![format!("target.{host}.rustflags={cfg}")]);
+}
+
+#[test]
+fn build_rustflags_go_with_the_names_unless_the_target_has_flags_of_its_own() {
+    let cfg = |flags: &str| format!(r#"["{flags}--cfg","set_cfg"]"#);
+    let given = |config: &str| config_of(&Fixture::new(config, &[]), Some("a-b"));
+    let out = |flags: &str| vec![format!("target.a-b.rustflags={}", cfg(flags))];
+    assert_eq!(given("[build]\nrustflags = [\"-Cx\"]\n").expect("ok"), out("-Cx\",\""));
+    assert_eq!(given("[build]\nrustflags = \"-Cx -Cy\"\n").expect("ok"), out("-Cx\",\"-Cy\",\""));
+    assert_eq!(
+        given("[build]\nrustflags = [\"-Cx\"]\n[target.a-b]\nrustflags = []\n").expect("ok"),
+        out("-Cx\",\""),
+        "an empty list is not set"
+    );
+    assert_eq!(
+        given("[build]\nrustflags = [\"-Cx\"]\n[target.a-b]\nrustflags = [\"-Cy\"]\n").expect("ok"),
+        out(""),
+        "the target's own stay, and build's are shadowed"
+    );
+    assert_eq!(
+        given("[target.'cfg(unix)']\nrustflags = [\"-Cy\"]\n").expect("ok"),
+        out(""),
+        "a cfg table without build.rustflags is nothing to carry"
+    );
+}
+
+#[test]
+fn what_cannot_be_carried_is_an_error() {
+    let f = |config: &str, env: &[(&str, &str)]| config_of(&Fixture::new(config, env), Some("a-b"));
+    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_A_B_RUSTFLAGS"] {
+        let error = f("", &[(name, "-Cx")]).expect_err(name);
+        assert!(error.to_string().contains(name), "{error}");
+    }
+    assert!(
+        f("[build]\nrustflags = [\"-Cx\"]\n[target.'cfg(unix)']\nrustflags = [\"-Cy\"]\n", &[]).is_err(),
+        "whether build's apply depends on the cfg"
+    );
+    assert!(f("[target.'cfg(unix)']\nrustflags = [\"-Cy\"]\n", &[]).is_ok());
+    assert!(
+        f("[build]\nrustflags = [\"-Cx\"]\n[target.a-b]\nrustflags = [\"-Cy\"]\n[target.'cfg(unix)']\nrustflags = [\"-Cz\"]\n", &[])
+            .is_ok()
+    );
+    assert!(config_of(&Fixture::new("", &[]), Some("custom/spec.json")).is_err(), "a path is not a triple");
+    assert!(config_of(&Fixture::new("", &[]), None).is_ok());
+}
+
+/// `config` for `set_cfg` as the fixture's directory and environment have it.
+fn config_of(f: &Fixture, target: Option<&str>) -> anyhow::Result<Vec<String>> {
+    config("cargo", f.scratch.path(), &f.env, target, &["set_cfg".to_owned()])
+}
