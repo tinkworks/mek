@@ -674,7 +674,8 @@ impl Options<'_> {
     /// `features`' argv: for each run, the cargo command whose unit graph says what that function would build.
     fn features(&self) -> Result<Vec<String>, String> {
         let runs = self.fields.get("runs").and_then(Value::as_array).filter(|r| (2..=8).contains(&r.len()));
-        let runs = runs.ok_or_else(|| self.refuse("`runs` is a list of 2 to 8 objects, each a call of lint, check, docs or test"))?;
+        let runs =
+            runs.ok_or_else(|| self.refuse("`runs` is a list of 2 to 8 objects, each a call of lint, check, docs, rustdoc or test"))?;
         let mut argv = words(&["mek", "tool", "features"]);
         for run in runs {
             let fields = run.as_object().ok_or_else(|| self.refuse("each of `runs` is an object"))?;
@@ -682,7 +683,8 @@ impl Options<'_> {
                 return Err(self.refuse(&format!("a run has no option `{key:.100}`")));
             }
             let function = fields.get("function").and_then(Value::as_str).filter(|f| FEATURE_FUNCTIONS.contains(f));
-            let function = function.ok_or_else(|| self.refuse("each run's `function` is \"lint\", \"check\", \"docs\" or \"test\""))?;
+            let function =
+                function.ok_or_else(|| self.refuse("each run's `function` is \"lint\", \"check\", \"docs\", \"rustdoc\" or \"test\""))?;
             // What each function builds: clippy builds as `check --all-targets` does, nextest as `test --no-run`.
             let mut cargo = match function {
                 "lint" => words(&["check", "--all-targets"]),
@@ -862,7 +864,9 @@ impl Options<'_> {
             run.target_and_cfg(&mut prepare, &mut cargo, &mut env)?;
             let label = format!("{} {}", run.target()?.unwrap_or("the host target"), options.join(" "));
             argv.push("--run".to_owned());
-            argv.push(serde_json::json!({ "label": label.trim(), "argv": cargo, "env": env }).to_string());
+            // rustdoc gets them from the tool: cargo passes `rustflags` to the compiler only.
+            let cfg = run.names("cfg", cfg_name)?;
+            argv.push(serde_json::json!({ "label": label.trim(), "argv": cargo, "env": env, "cfg": cfg }).to_string());
         }
         Ok((prepare, argv))
     }
@@ -889,7 +893,9 @@ impl Options<'_> {
         match self.function {
             "lint" => argv.extend(words(&["--", "-D", "warnings"])),
             "docs" => {
-                env.insert("RUSTDOCFLAGS".to_owned(), "-D warnings".to_owned());
+                // The `--cfg`s too, which are rustflags for the compiler and never reach rustdoc (a name has no space).
+                let cfg: Vec<String> = self.names("cfg", cfg_name)?.iter().map(|c| format!(" --cfg {c}")).collect();
+                env.insert("RUSTDOCFLAGS".to_owned(), format!("-D warnings{}", cfg.concat()));
             }
             _ => {}
         }
@@ -1198,6 +1204,9 @@ mod tests {
             json!(["cargo", "doc", "--locked", "--offline", "--no-deps", "--keep-going", "-p", "a", "-p", "b", "--profile", "ci"])
         );
         assert_eq!(runs[0]["env"], json!({}));
+        assert_eq!(runs[0]["cfg"], json!([]));
+        // The tool gives rustdoc the cfgs, as the compiler's rustflags never reach it.
+        assert_eq!(runs[1]["cfg"], json!(["simee_no_apple_sdk"]));
         assert_eq!(
             runs[1]["argv"],
             json!([
@@ -1269,6 +1278,18 @@ mod tests {
         let cmd = run("docs", json!({"features": "all"})).expect("docs");
         assert_eq!(cmd.argv.join(" "), "cargo doc --locked --offline --no-deps --workspace --all-features");
         assert_eq!(cmd.env.get("RUSTDOCFLAGS").map(String::as_str), Some("-D warnings"));
+    }
+
+    #[test]
+    fn docs_gives_rustdoc_the_cfgs_and_not_only_the_compiler() {
+        let cmd = run("docs", json!({"cfg": ["a", "b_c"]})).expect("docs");
+        assert_eq!(cmd.env.get("RUSTDOCFLAGS").map(String::as_str), Some("-D warnings --cfg a --cfg b_c"));
+        assert!(
+            cmd.argv.iter().any(|a| a == r#"build.rustflags=["--cfg","a","--cfg","b_c"]"#),
+            "the compiler has them too: {:?}",
+            cmd.argv
+        );
+        assert!(run("docs", json!({"cfg": ["a b"]})).is_err());
     }
 
     #[test]
