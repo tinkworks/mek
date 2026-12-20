@@ -3792,3 +3792,167 @@ fn mek_tool_rustdoc_walks_a_package_that_the_repository_around_it_ignores() {
     assert!(mek_rustdoc(&root, &["clean"], Some(&path)).status.success());
     assert_eq!(rustdoc_calls(&log, "clean"), 4, "a file of a package that git lists nothing of");
 }
+
+/// A workspace whose package `user` calls a proc macro that reads `data/words.txt`, a file nothing declares: the
+/// macro makes an error of the words `bad`. `user` has no `data` yet.
+#[cfg(unix)]
+fn macro_fixture(scratch: &mek_testkit::Scratch) -> std::path::PathBuf {
+    let root = scratch.join("fixture");
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, text).expect("write");
+    };
+    write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n");
+    write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"user\"\nversion = \"0.1.0\"\ndependencies = [\"macros\"]\n",
+    );
+    write(
+        "crates/macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        "crates/macros/src/lib.rs",
+        "//! Macros.\n\n/// An item, or an error when `data/words.txt` says so: a file rustdoc is never told about.\n#[proc_macro]\npub fn words(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \
+         let dir = std::env::var(\"CARGO_MANIFEST_DIR\").expect(\"cargo sets it\");\n    \
+         let text = std::fs::read_to_string(format!(\"{dir}/data/words.txt\")).expect(\"words\");\n    \
+         let code = if text.trim() == \"bad\" { \"compile_error!(\\\"bad words\\\");\" } else { \"/// Fine.\\npub fn f() {}\" };\n    \
+         code.parse().expect(\"tokens\")\n}\n",
+    );
+    write(
+        "crates/user/Cargo.toml",
+        "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+    );
+    write("crates/user/src/lib.rs", "//! Crate.\n\nmacros::words!();\n");
+    root
+}
+
+/// Writes `text` to `name` below `root`, with its directories.
+#[cfg(unix)]
+fn put(root: &std::path::Path, name: &str, text: &str) {
+    let path = root.join(name);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+    std::fs::write(path, text).expect("write");
+}
+
+/// `git init` in `root`, with `ignore` as its `.gitignore`.
+#[cfg(unix)]
+fn git_init(root: &std::path::Path, ignore: &str) {
+    std::fs::write(root.join(".gitignore"), ignore).expect("ignore");
+    #[expect(clippy::disallowed_methods, reason = "makes the repository the fixture is in")]
+    let mut git = std::process::Command::new("git");
+    let init = in_fixture(git.arg("init").arg("--quiet"), root).output().expect("git init");
+    assert!(init.status.success(), "{}", text_of(&init));
+}
+
+/// The directory a link leads to has files that nothing lists for the package: a nested package's, an ignored
+/// directory's. A change there is not seen, so no record is kept and the crate is run again.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_runs_again_for_a_link_to_files_the_package_does_not_list() {
+    for case in ["nested package", "ignored directory", "out of the package and back"] {
+        let scratch = mek_testkit::Scratch::new("rustdoc-link-unlisted");
+        let root = macro_fixture(&scratch);
+        let target = match case {
+            "nested package" => {
+                put(&root, "crates/user/inner/Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+                "inner/data"
+            }
+            "ignored directory" => {
+                git_init(&root, "target\nstore/\n");
+                "store"
+            }
+            _ => {
+                put(&root, "crates/user/inner/Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+                "../../crates/user/inner/data"
+            }
+        };
+        let words = |text: &str| {
+            let real = root.join("crates/user").join(target.trim_start_matches("../../crates/user/"));
+            put(&real, "words.txt", text);
+        };
+        words("Words.");
+        std::os::unix::fs::symlink(target, root.join("crates/user/data")).expect("symlink");
+        let (path, _) = rustdoc_shim(&scratch, &root);
+
+        let out = mek_rustdoc(&root, &["user"], Some(&path));
+        assert!(out.status.success(), "{case}: {}", text_of(&out));
+        words("bad");
+        let out = mek_rustdoc(&root, &["user"], Some(&path));
+        assert_eq!(out.status.code(), Some(1), "{case}: the macro reads other words: {}", text_of(&out));
+    }
+}
+
+/// A target directory that existed has no `CACHEDIR.TAG`, so a tag above it, at the workspace root, is not the
+/// target directory's: the package's files are still its own.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_lints_a_crate_again_when_a_cache_tag_is_above_the_workspace() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-tag-above");
+    let root = macro_fixture(&scratch);
+    put(&root, "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
+    std::fs::create_dir_all(root.join("target")).expect("target");
+    put(&root, "crates/user/data/words.txt", "Words.");
+    let (path, _) = rustdoc_shim(&scratch, &root);
+
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert!(out.status.success(), "{}", text_of(&out));
+    put(&root, "crates/user/data/words.txt", "bad");
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert_eq!(out.status.code(), Some(1), "a plain changed file: {}", text_of(&out));
+}
+
+/// A FIFO and a link to a device are not files to hash, and reading them would hang or never end: the crate is
+/// linted again each time and nothing is read from them.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_does_not_read_a_pipe_or_a_device_in_a_package() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-special");
+    let root = macro_fixture(&scratch);
+    put(&root, "crates/user/data/words.txt", "Words.");
+    #[expect(clippy::disallowed_methods, reason = "makes a FIFO in the fixture")]
+    let made = std::process::Command::new("mkfifo").arg(root.join("crates/user/pipe")).status().expect("mkfifo");
+    assert!(made.success());
+    std::os::unix::fs::symlink("/dev/zero", root.join("crates/user/zero")).expect("symlink");
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let first = rustdoc_calls(&log, "user");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert!(rustdoc_calls(&log, "user") > first, "what can't be hashed keeps no record");
+}
+
+/// A submodule is a directory git lists as one entry: its files are the package's, and a change in it is seen.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_walks_the_files_of_a_submodule() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-submodule");
+    let root = macro_fixture(&scratch);
+    put(&root, "crates/user/data/words.txt", "Words.");
+    git_init(&root, "target\n");
+    // The submodule has a repository of its own, as a checkout of one does: git lists nothing in it.
+    #[expect(clippy::disallowed_methods, reason = "makes the submodule's repository")]
+    let mut inner = std::process::Command::new("git");
+    let init = in_fixture(inner.arg("init").arg("--quiet"), &root.join("crates/user/data")).output().expect("git init");
+    assert!(init.status.success(), "{}", text_of(&init));
+    // Registers `crates/user/data` as a submodule's entry, as `git submodule add` leaves it.
+    #[expect(clippy::disallowed_methods, reason = "registers the submodule entry")]
+    let mut git = std::process::Command::new("git");
+    let added = in_fixture(
+        git.args(["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,crates/user/data"]),
+        &root,
+    )
+    .output()
+    .expect("git update-index");
+    assert!(added.status.success(), "{}", text_of(&added));
+    let (path, log) = rustdoc_shim(&scratch, &root);
+
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    let first = rustdoc_calls(&log, "user");
+    assert!(mek_rustdoc(&root, &["user"], Some(&path)).status.success());
+    assert_eq!(rustdoc_calls(&log, "user"), first, "its files are listed, so a record is kept");
+    put(&root, "crates/user/data/words.txt", "bad");
+    let out = mek_rustdoc(&root, &["user"], Some(&path));
+    assert_eq!(out.status.code(), Some(1), "a file in the submodule: {}", text_of(&out));
+}

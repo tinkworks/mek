@@ -23,7 +23,7 @@
 //!
 //! cargo runs the crates in parallel, as its jobs allow, and runs only the crates `-p` names.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -331,8 +331,11 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The SHA-256 of a file's bytes, or `None` when it can't be read.
+/// The SHA-256 of a regular file's bytes, or `None` when it isn't one or can't be read.
 fn hash_file(path: &Path) -> Option<String> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     Some(hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()))
 }
@@ -386,7 +389,7 @@ fn state(fingerprint: &str, package: &Package) -> String {
 
 /// The files of a package, and what they hold.
 struct Package {
-    /// Each file that is there, as a path.
+    /// Each entry that is there, as a path (a link too).
     files: Vec<PathBuf>,
     /// The SHA-256 over every file's path and bytes.
     digest: String,
@@ -395,11 +398,14 @@ struct Package {
 /// The files of the package in `dir`, the ones cargo and git say it has: those git tracks and those it doesn't but
 /// would not ignore (`git ls-files --cached --others --exclude-standard`), or, with no repository to ask, every file but
 /// `.git` and the package's own `target/`. Never the cargo target directory (`target`'s root: where `CACHEDIR.TAG` is,
-/// above `out`) nor a nested package's, as cargo says: a directory below `dir` with a `Cargo.toml` of its own.
-/// `None` when it can't be told.
+/// above `out`, unless it holds the package) nor a nested package's, as cargo says: a directory below `dir` with a
+/// `Cargo.toml` of its own. `None`, so no record and a run again, when anything can't be listed and hashed file by file
+/// (see `digest_entry`), or the list lacks the package's `Cargo.toml`.
 fn package_files(dir: &Path, out: Option<&Path>) -> Option<Package> {
     let dir = std::fs::canonicalize(dir).ok()?;
     let target = out.and_then(|out| out.ancestors().find(|a| a.join("CACHEDIR.TAG").is_file())).and_then(|t| std::fs::canonicalize(t).ok());
+    // A tag above the package is not the target directory's: cargo adds none to a directory that existed.
+    let target = target.filter(|t| !dir.starts_with(t));
     let walked = || {
         let mut found = Vec::new();
         walk(&dir, Path::new(""), &mut found).ok()?;
@@ -422,7 +428,7 @@ fn package_files(dir: &Path, out: Option<&Path>) -> Option<Package> {
         _ => walked()?,
     };
     let mut nested: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    let mut files = std::collections::BTreeSet::new();
+    let mut files = BTreeSet::new();
     for relative in listed {
         let owned = relative.parent().is_some_and(|parent| {
             parent
@@ -435,44 +441,74 @@ fn package_files(dir: &Path, out: Option<&Path>) -> Option<Package> {
             files.insert(relative);
         }
     }
+    // Whatever can't be listed and hashed file by file, here and in `digest_entry`, is `None`: no record, run again.
+    if !files.contains(Path::new("Cargo.toml")) {
+        return None;
+    }
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     for relative in &files {
         ctx.update(relative.to_string_lossy().as_bytes());
         ctx.update(b"\0");
-        digest_entry(&mut ctx, &dir, &dir.join(relative))?;
+        digest_entry(&mut ctx, &dir, &files, &dir.join(relative))?;
         ctx.update(b"\0");
     }
-    let files = files.into_iter().map(|f| dir.join(f)).filter(|f| f.is_file()).collect();
+    let files = files.into_iter().map(|f| dir.join(f)).collect();
     Some(Package { files, digest: hex(ctx.finish().as_ref()) })
 }
 
-/// Adds what a file of the package holds to `ctx`. A symlink counts as its own text and as what it leads to: a file's
-/// bytes; a directory inside the package is its files, which are listed on their own; a link that is dangling or loops
-/// is its text alone. `None` for what can't be told: a read that failed, or a link to a directory outside the package,
-/// whose files nothing lists.
-fn digest_entry(ctx: &mut ring::digest::Context, dir: &Path, path: &Path) -> Option<()> {
+/// Adds what an entry of the package holds to `ctx`: a regular file's bytes. A symlink is its own text, where it leads
+/// to (inside the package, as a path) and what it leads to: a file's bytes, or a directory's files, every one of them
+/// in `files`, so that a directory with a nested package's, an ignored or a target's files is `None`, as is one outside
+/// the package. A link that is dangling or loops is its text alone. A pipe, a device or a socket, a read that fails:
+/// `None`, since they can't be hashed (and reading some would never end).
+fn digest_entry(ctx: &mut ring::digest::Context, dir: &Path, files: &BTreeSet<PathBuf>, path: &Path) -> Option<()> {
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() {
-        ctx.update(b"link:");
-        ctx.update(std::fs::read_link(path).ok()?.to_string_lossy().as_bytes());
-        ctx.update(b"\0");
-        return match std::fs::canonicalize(path) {
-            Ok(real) if real.is_dir() => real.starts_with(dir).then(|| ctx.update(b"dir")),
-            Ok(real) => digest_bytes(ctx, &real),
-            Err(_) => {
-                ctx.update(b"unresolved");
-                Some(())
-            }
-        };
-    }
     if meta.is_file() {
         return digest_bytes(ctx, path);
     }
-    ctx.update(b"-");
-    Some(())
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    ctx.update(b"link:");
+    ctx.update(std::fs::read_link(path).ok()?.to_string_lossy().as_bytes());
+    ctx.update(b"\0");
+    let Ok(real) = std::fs::canonicalize(path) else {
+        ctx.update(b"unresolved");
+        return Some(());
+    };
+    let metadata = std::fs::metadata(&real).ok()?;
+    if metadata.is_dir() {
+        let inside = real.strip_prefix(dir).ok()?;
+        ctx.update(inside.to_string_lossy().as_bytes());
+        ctx.update(b"\0");
+        return listed(dir, files, &real).then_some(());
+    }
+    if let Ok(inside) = real.strip_prefix(dir) {
+        ctx.update(inside.to_string_lossy().as_bytes());
+        ctx.update(b"\0");
+    }
+    digest_bytes(ctx, &real)
 }
 
+/// Whether every entry below `directory` (links are entries, not followed) is one of the package's `files`.
+fn listed(dir: &Path, files: &BTreeSet<PathBuf>, directory: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else { return false };
+    entries.into_iter().all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => listed(dir, files, &path),
+            Ok(_) => path.strip_prefix(dir).is_ok_and(|relative| files.contains(relative)),
+            Err(_) => false,
+        }
+    })
+}
+
+/// A regular file's bytes into `ctx`; `None` for anything else, which `open` could wait on for ever.
 fn digest_bytes(ctx: &mut ring::digest::Context, path: &Path) -> Option<()> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut buffer = vec![0u8; 64 << 10];
     loop {
@@ -534,8 +570,13 @@ fn record(path: &Path, depfile: &Path, started: SystemTime, state: &str, package
         hashes.insert(file, Value::from(hash));
     }
     for file in package {
-        let written = std::fs::metadata(file).and_then(|m| m.modified()).with_context(|| format!("reading {}", file.display()))?;
-        ensure!(written < started, "{} was written while rustdoc ran", file.display());
+        // A link's own time, and its target's when that is a file: both are read.
+        let own = std::fs::symlink_metadata(file).with_context(|| format!("reading {}", file.display()))?;
+        let mut times = vec![own.modified().with_context(|| format!("reading {}", file.display()))?];
+        if own.file_type().is_symlink() {
+            times.extend(std::fs::metadata(file).ok().filter(std::fs::Metadata::is_file).and_then(|m| m.modified().ok()));
+        }
+        ensure!(times.iter().all(|t| *t < started), "{} was written while rustdoc ran", file.display());
     }
     let record = serde_json::json!({ "state": state, "files": hashes, "env": env });
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -721,6 +762,18 @@ mod tests {
         assert!(
             record(&at, &depfile, other_written, "s", std::slice::from_ref(&other)).is_err(),
             "a file of the package written as it ran"
+        );
+        // A link's own time counts, not only its target's.
+        let old = scratch.join("old");
+        std::fs::write(&old, "x").expect("write");
+        let long_ago = written - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&old).and_then(|f| f.set_modified(long_ago)).expect("set mtime");
+        let link = scratch.join("link");
+        std::os::unix::fs::symlink(&old, &link).expect("symlink");
+        let link_written = std::fs::symlink_metadata(&link).and_then(|m| m.modified()).expect("mtime");
+        assert!(
+            record(&at, &depfile, link_written, "s", std::slice::from_ref(&link)).is_err(),
+            "a link written as it ran, its target long before"
         );
         record(&at, &depfile, after, "s", &[other]).expect("record");
         assert!(fresh(&at, "s"));

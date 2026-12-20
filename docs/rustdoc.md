@@ -57,11 +57,18 @@ Nobody reads the HTML. The check needs the lints.
   directory of its `Cargo.toml` (`CARGO_MANIFEST_DIR`), those git tracks and those it doesn't track and wouldn't ignore (`git
   ls-files --cached --others --exclude-standard`), the ones deleted from the tree not included; with no git repository to ask, every file but
   `.git` and the package's own `target/`, so more than git would count. Never the cargo target directory, nor the files of a nested package,
-  a directory below it with a `Cargo.toml` of its own, as cargo has it: those are that package's. A symlink counts as its own text and what it
-  leads to (a file's bytes; a directory inside the package is its files); a dangling or looping one, as its text. A link to a
-  directory outside the package leaves the files unlisted, so that package is linted every time and never recorded, as is one
-  whose files can't be listed. git's list is used when it names the package's `Cargo.toml` (an empty one is a directory an outer
-  repository ignores: the walk is used); a submodule's files are walked.
+  a directory below it with a `Cargo.toml` of its own, as cargo has it: those are that package's. A `CACHEDIR.TAG` above the package
+  is not the target directory's (cargo adds none to a directory that existed), so a tag at the workspace root excludes nothing.
+  git's list is used when it names the package's `Cargo.toml` (an empty one is a directory an outer repository ignores: the walk
+  is used); a submodule's files are walked.
+- **One rule for what can't be listed.** Every entry of the package is listed and hashed file by file, or no record is kept
+  and the crate is linted again each time. A regular file is its bytes. A symlink is its own text, the path it resolves to
+  and what it leads to: a file's bytes (a file outside the package too), or, for a directory, a path inside the package whose every
+  file is in the list above, so a link to a nested package's directory, an ignored one, the target's, or out of the package, is
+  not recorded. A dangling link or a loop is its text and nothing else: it holds nothing to read. A pipe, a device, a socket, a link
+  to one (`/dev/zero`), a file that can't be read, or a list without the package's own `Cargo.toml`: not recorded; none is
+  opened, so none can hang the job. A record is also refused when a file of the package, or a link's own time, is newer than the start
+  of the run.
 - **Only a record answers for a crate, never cargo's freshness.** cargo calls a crate fresh when the mtimes in its
   directory and `RUSTDOCFLAGS` are those of the last `cargo doc` in that target directory. It doesn't look at which
   program `RUSTDOC` named, so after `docs()` it would start no rustdoc and the private items would go unread; and it
@@ -141,7 +148,8 @@ crate, 2.6 s. Command: `mek tool rustdoc --run '{"label":"mac","argv":["cargo","
 ## What it does not do
 
 - A file outside the package, a nested package's file or an ignored file that a proc macro reads without declaring it still
-  keeps the old pass: only the package's own files (above) are looked at.
+  keeps the old pass when it is reached by its path (`../x`, `inner/x`): only the package's own files (above) are looked at. A
+  symlink to one is the exception, which is not recorded.
 - It lints a crate again for a change to any of its package's files, so a change to a README or to test data that the docs never
   read runs rustdoc for that crate too: that is the price of not trusting dep-info alone.
 - It checks no doc test and no HTML: nothing is rendered, and doc tests are `cargo test --doc`, which no function of
