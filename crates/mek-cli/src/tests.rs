@@ -144,3 +144,33 @@ async fn each_host_gets_its_own_token_and_no_other() {
     let refused = get.call(&ctx, key()).await.expect_err("GitHub's");
     assert!(refused.to_string().contains("mek's token never goes to GitHub"), "{refused}");
 }
+
+/// An agent, or a program without a terminal, says so when it asks mek's server with a token: the server
+/// reads the request as its person's agent's (a report of it is queued) and never as the person's. A
+/// person at a terminal says nothing of the kind. The same holds through `mek mcp`, whose context is an
+/// agent's.
+#[tokio::test]
+async fn an_agent_says_so_when_it_asks_mek_with_its_persons_token() {
+    use crate::fake::{FakeServer, Reply};
+    use serde_json::json;
+    let mek = FakeServer::start(|_, _| {
+        Reply::json(&json!({"received": true, "statement": {"id": 1, "kind": "report", "author": "nick", "about": "lee", "at_ms": 0}}))
+    })
+    .await;
+    let around = Around::default().var("MEK_URL", &format!("http://{}", mek.address)).var("MEK_TOKEN", "nicks-token");
+    let asked = Asked { host: Some("mek".to_owned()), repo: Some("acme/widgets".to_owned()) };
+    let person = connect(&asked, &around, Limits::TERMINAL, None, |_| ()).expect("a context");
+    let report = OPERATIONS.iter().find(|o| o.command == ("vouch", "report")).expect("vouch report");
+    let args = || json!({"about": "lee", "reason": "spam"}).as_object().cloned().expect("an object");
+    report.call(&person, args()).await.expect("a person at a terminal reports");
+    let agent = Context { writes: Some(Arc::new(crate::change::Writes::of_user(&around))), ..person.clone() };
+    report.call(&agent, args()).await.expect("an agent reports");
+    let said: Vec<Option<String>> = mek.requests().iter().map(|r| r.header("x-mek-acting-as").map(str::to_owned)).collect();
+    assert_eq!(said, [None, Some("agent".to_owned())]);
+    // Settings are asked the same way, and the token is still the only credential sent.
+    let list = OPERATIONS.iter().find(|o| o.command == ("settings", "get")).expect("settings get");
+    let key = json!({"key": "trust"}).as_object().cloned().expect("an object");
+    let _ = list.call(&agent, key).await;
+    assert_eq!(mek.requests().last().and_then(|r| r.header("x-mek-acting-as")), Some("agent"));
+    assert_eq!(sent(&mek).last(), Some(&Some("Bearer nicks-token".to_owned())));
+}

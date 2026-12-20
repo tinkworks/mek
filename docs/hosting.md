@@ -23,7 +23,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/daemon/*` | takes a local `mek daemon`'s blobs and change manifests; a 404 before `MEK_DAEMON_TOKEN` is set | whoever has the daemon token. Others get a 401 |
 | `https://mek.fly.dev/machine/jobs/*` | a machine's `mek job` reads its spec and sends its log and report; a 404 before `MEK_MACHINE_SECRET` is set | the job's own token, an HMAC of its id; anything else gets the same 404 as an unknown job |
 | `https://mek.fly.dev/machine/seats/*` | a reused machine's `mek job` asks which job it was started for; a 404 before `MEK_MACHINE_SECRET` is set | the machine's own token, an HMAC of its id; anything else gets the same 404 |
-| `https://mek.fly.dev/api/owners/*`, `/api/repos/*` | the settings stored for a tenant or a repository, and their audit log ([settings.md](settings.md)); a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant; changing needs `maintain`, `admin` or an agent's `settings:write`. Others get a 401 or a 403 |
+| `https://mek.fly.dev/api/owners/*`, `/api/repos/*` | the settings stored for a tenant or a repository, and their audit log ([settings.md](settings.md)); a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant; changing needs `maintain`, `admin` or an agent's `settings:write`. Others get a 401 or a 403. The trust ladder and vouches ([platform.md](platform.md), [vouching.md](vouching.md)) are on these paths too, with the lower of the token's role and the person's level: a level changes with `maintain` or `admin`, a statement with `triage` or more |
 | `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for 30 days, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers only `received`. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
 | port 9091: `/metrics`, `/readyz` | request counts and latency, push-to-verdict timing; database probe | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
 | port 9091: `POST /jobs/ping` | adds a `ping` job, deduped per message per minute; only with `MEK_JOBS` | the same |
@@ -46,7 +46,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_DAEMON_TOKEN` | the bearer token the `/daemon/*` routes ask for; no default | the daemon routes are off, and the boot log names `MEK_DAEMON_TOKEN` |
 | `MEK_MACHINE_SECRET` | the key that signs each machine job's token (32 characters or more); no default | the machine job routes are off, and the boot log names `MEK_MACHINE_SECRET` |
 | `MEK_MACHINE_IMAGE` | the image machines start from; deploy.yml sets it to the one it just pushed; not a secret | no machines start |
-| `MEK_APP_KEY` | mek reads nothing from it: deploy.yml sets it to a hash of the web app's inputs (app/, the Rune and wasm-bindgen versions), and the next deploy with the same key reuses the live image's `/app` instead of building it (`--build-arg APP_FROM`) | the next deploy builds the web app |
+| `MEK_APP_KEY` | mek reads nothing from it: deploy.yml sets it to a hash of the web app's inputs (scripts/ci/web-key.sh: every file the `first` and `web` stages copy, less `scripts/ci/web-key.ignore`, and those stages' recipe), and the next deploy with the same key reuses the live image's `/app` instead of building it (`--build-arg APP_FROM`) | the next deploy builds the web app |
 | `MEK_GROTZ_ROOT` | the one secret every tenant's grotz key comes from (32 printable characters or more; no default). A tenant's grotz is its `grotz` setting, the name of a `grotz-*` app in mek's own Fly organization, and its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex, derived when needed and never stored, logged or returned ([machines.md](machines.md#the-remote-cache), [settings.md](settings.md)). Changing it changes every tenant's key: set the new value on each tenant's app too (`GROTZ_KEY` there), so rotate by bumping `v1` or by a planned reset, never by accident | tenants' grotz is off (a tenant that has one gets no remote cache, never the shared one); `mek serve` starts and the boot log names `MEK_GROTZ_ROOT` |
 | `GROTZ_APP`, `GROTZ_KEY` | the fallback grotz, for repositories whose tenant has none: `bazel()`'s remote cache at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | those repositories' `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
 | `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)); the key's secret is a secret, no default | every `bazel()` job downloads everything; the boot log names the first missing variable |
@@ -61,7 +61,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_PROVENANCE_KEY` | the provenance log's signing key, base64 PKCS#8 Ed25519 (`mek hook keygen --key <file>` writes one); a secret, no default | the provenance routes are off, and the boot log names `MEK_PROVENANCE_KEY` |
 | `MEK_LOCAL_SIGNERS` | `name=key` entries separated by commas: the Ed25519 public keys (64 hex digits) of the owner and of each of their agents, whose reseetz check receipts count; a bare key is named `owner`, and the name (`a-z`, `0-9`, `-`) is shown in the job's row of the `mek` check as a job's answer from the owner's machine ([design.md](design.md#answers-from-the-owners-machine)); not a secret. Needs `MEK_DAEMON_TOKEN` and `DATABASE_URL` | `/daemon/local/*` is off; a malformed list, or one without the other two, is named in the boot log |
 | `MEK_PROVENANCE_NOTARIES` | comma-separated hex public keys of the notaries whose provider proofs count | none: every record is logged as unproven |
-| `MEK_API_TOKENS` | the settings API's bearer tokens: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | the settings routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
+| `MEK_API_TOKENS` | the bearer tokens of the settings, trust ladder and vouches, requests, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
 | `MEK_ACCOUNTS` | `on` serves sign-up and sign-in ([accounts.md](accounts.md)); not a secret. Leave it unset until the `MEK_MAIL_*` variables below are set | the `/api/account*` routes are off, and the boot log names `MEK_ACCOUNTS` |
 | `MEK_APP_DIR` | the app's web build, served under `/app/`; ci/Dockerfile builds it into the image and sets `/app` | `/app/` is a 404 |
 | `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD`, `MEK_ADMIN_EMAILS` | Cloudflare Access in front of the pages ([access.md](access.md)) | the pages are public, `/admin/` is off, and the boot log says so |
@@ -428,6 +428,9 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
   in the machine's region the first time. If a deploy says the machine has no volume, create it once by
   hand: `fly volumes create mek_git --size 10 --region iad --app mek`. GitHub has every ref too, so a lost
   volume is fetched again on the next push.
+- **Main's run.** The same `push` delivery, when it is for the default branch, also queues a run of the pipeline's jobs that
+  write the fetch cache ([design.md](design.md#mains-own-run)). It is in memory like the rest of the queue, so a push lost in a
+  restart is made up by the next one; a run left open is continued or ended at start. Nothing asks the database while idle.
 - **The App.** It must be subscribed to `push` events (`EVENTS` in `crates/mek-github`); its
   `contents: read` permission is all a fetch needs.
 - **Where the time goes.** Each fetch logs `mirrored` with `token_ms` (asking GitHub for the token),
@@ -451,6 +454,107 @@ know the `grotz` setting, so after a rollback to it a tenant with a grotz builds
 (`GROTZ_APP`, `GROTZ_KEY`), or with no remote cache where those aren't set. Deploying forward again restores its own.
 The same for `packages`: a version that doesn't know the setting, or a package it names, lets that repository's jobs see
 every package its image has.
+
+### The web app's build
+
+`ci/Dockerfile`'s `first` and `web` stages build the app (app/README.md, "Build"); deploy.yml skips both
+when the live machine has the same `MEK_APP_KEY`. `scripts/ci/web-key.sh` computes that key from what the
+stages copy (`COPY . .`: every tracked file) less the files `scripts/ci/web-key.ignore` names, each with its
+reason (prose, Bazel's files, lint settings, scripts, the crates only the server uses), and the Dockerfile's text
+from its first line to the end of the `app` stage, without the `build` stage. So `rust-toolchain.toml`,
+`.cargo/config.toml`, `.dockerignore`, `fly.toml` (its `[build.args]` override the stages' ARGs) and the whole root
+`Cargo.toml` are inputs, and so is a new file, a new server crate included, until the list names it: some
+server-only changes rebuild the app. The script refuses a pattern that covers a family of files in a crate the app
+compiles, a `COPY` of a source a pattern covers, and `ADD`, a bind `--mount` or a `COPY --from` of another image
+in those stages. If git or the script fails it prints nothing and exits 1, and deploy.yml then builds the web app
+and sets no key. Before 2026-12-20 the key was
+`git rev-parse HEAD:app` and the Dockerfile's versions: a change to `crates/mek-ux` rebuilt nothing, and the
+live app kept the old surfaces.
+
+Where the time goes, measured on 2026-12-20 on a 4-vCPU cloud VM (Intel Xeon 2.2 GHz, 8 GB, shared, so
+each time is rough: the same phase varied by 5 to 25% between runs). Each stage's commands run one after the
+other as the Dockerfile has them, Cargo's registry and git caches and every target directory empty;
+`cargo`, `rune` and `wasm-bindgen` were run through a wrapper that logs each call's start and end, and
+`bash -x` with `EPOCHREALTIME` timed the rest of Rune's `scripts/web-build.sh`. Seconds:
+
+| Phase | Before | After |
+| --- | --- | --- |
+| Fetch the app's and Rune's dependencies | 52 | 55 (+ 18 to check Rune out) |
+| `cargo install wasm-bindgen-cli` (a cached layer) | 101 | 116 |
+| Build the `rune` CLI (a cached layer) | 65 | 81 |
+| `web-build.sh`, WebGPU variant: compile, LTO and link | 241 | 282 |
+| `web-build.sh`, WebGL variant: compile, LTO and link | 242 | 93 |
+| The variants' `rune split`, then `wasm-bindgen` (two each) | 46 + 4 + 47 + 5 | 54 + 5 + 65 + 7 |
+| Brotli sizes of every chunk for the manifest, and the other assets (inside `web-build.sh`) | about 120 | about 143 |
+| The `spell` wasm (`cargo`, inside `web-build.sh`) | 6 | 8 |
+| `web-build.sh` in all | 712 | 659 |
+| `first`: the first frame, light and dark, from a desktop debug build | 500 | 185 |
+| `web/finish.py`: Brotli 11 and gzip 9 of 31 MB | 118 | 67 |
+| **Cold, all of it** | **1,548** | **1,181** |
+| A one-line change in app/ (target directories warm): `web-build.sh` | 258 | 301 |
+| the same, `web/finish.py` | 129 | 61 |
+| No change at all (a rebuild without the key): `web-build.sh` | 248 | not measured |
+
+What each number says:
+
+- **Rune compiles for the wasm twice because the app has two variants** (`--dual-gpu`: WebGPU in
+  `app_bg.wasm`, the fallback in `app-webgl_bg.wasm`), and it needs both: the loader picks one in the
+  browser. The variants differ by the `rune/webgl` feature, which only `rune` and the app compile again. But
+  Rune's script gives the fallback thin LTO and the first one fat, a different profile, so Cargo built all 101
+  units twice (about 620 CPU seconds each, in `cargo --timings`). `--webgl-lto fat` makes the profiles equal:
+  the second build compiles 2 units. Two cold pairs of the two builds, one after the other
+  (`cargo build -p mek-app --target wasm32-unknown-unknown --release --lib`, then with
+  `--features rune/webgl`, in a fresh target directory), took 335 + 340 s and 359 + 335 s as they were, and
+  367 + 114 s and 329 + 111 s with `--webgl-lto fat`; the CPU time of the second build fell from 807 to 111 s.
+  The deployed files stay the same size: `main` is 13,652,907 B for WebGPU in both,
+  13,664,582 B for the fallback against 13,665,645 B, and the whole `/app` folder, with its compressed
+  copies, is 52,572,338 B against 52,575,045 B (-0.005%).
+- **`first` built Rune at opt-level 2**, which `app/Cargo.toml` gives a debug window you use. The page's first
+  frame is a layout export: with opt-level 0 for the dependencies the build takes 214 s (cold, measured
+  alone) where it took 500 s, and both HTML files are byte for byte the same as before.
+- **`web/finish.py` compresses on every core** now (the Brotli and gzip bindings release the GIL):
+  129 s to 61 s on 4 vCPUs, and `diff -r` shows every file of the folder the same as before.
+- **wasm-opt is not part of this build, and never was**: the `web` stage installs no binaryen, so
+  `web-build.sh` prints "skipping -Oz" (app/README.md, "Tried and not taken": it made `main` larger in Brotli).
+- **A one-line change costs about as much as before**: Cargo needs 17 to 22 s per variant, but
+  `rune split` (47 to 61 s per variant) and the Brotli sizes written into each split manifest (about 60 s per
+  variant, in `publish_split_artifacts_to_stage`) run in full for any change, and both are inside Rune's
+  script. A rebuild with no change at all still took 248 s, of which Cargo took 0.5 s: the wasm is the same
+  bytes (a comment-only edit gave the same SHA-256), so a cache keyed by the wasm's hash would skip all of it.
+  What mek can do without changing Rune is the key above, which skips the stages when nothing the wasm or the
+  page reads changed.
+
+Tried and not taken, each on its own, cold, WebGPU variant then the fallback:
+
+| Change | Result |
+| --- | --- |
+| Thin LTO for both variants | 337 + 140 s against 241 + 242 s as it was (the dependencies are shared, as with `--webgl-lto fat`, but thin takes longer for the first build); `main` 13,653,988 B, +0.008% |
+| `codegen-units=16` with fat LTO | 380 + 336 s; `main` 15,630,461 B, +14.5% |
+| `codegen-units=16` with thin LTO | 305 + 114 s; `main` 15,625,833 B, +14.4% |
+| Both variants' `cargo build` at once, each in its own target directory | 479 s of wall time against 241 + 242: the 4 vCPUs are full; a runner with 8 or more may gain |
+| "Fast" release profile (opt-level 1, thin LTO, 16 units) for pull requests and local work | cold 346 + 90 s; a one-line change 10 s in Cargo, 342 s for the whole `web-build.sh`: Rune's own steps dominate. No CI job builds the web app for a pull request, so nothing is switched |
+| No LTO, opt-level 1, 16 units, WebGPU variant only | cold 240 s; a one-line change 3.8 s in Cargo; `mek_app.wasm` is 56 MB before the split |
+
+simee's website (`website/scripts/build.sh` at auto-mobile-oss/simee c9192f6, one wasm and no split, fat LTO and
+opt-level z; the same VM and method, Rust 1.100.1 where its toolchain file says 1.99.1): cold, `cargo
+fetch` 12 s, `cargo install wasm-bindgen-cli` 128 s, the wasm 415 s (Cargo 409), the native exporter
+(`cargo build --bin simee-website`, dependencies at opt-level 2) 947 s, the 32 pages 20 s. With a one-line
+change and warm targets, the script takes 56 s (Cargo 9 + 16 s). So the 203 s its CI step takes (median,
+2026-12-20, from the issue) is neither a cold build nor a warm one. What would help there, with
+nothing changed in simee:
+
+- The exporter is the largest phase, as `first` was here. With the dependencies at opt-level 0 (a
+  `.cargo/config.toml` with `[profile.dev.package."*"] opt-level = 0`) the script took 414 s, the wasm
+  warm, instead of 947 s for the exporter alone cold. Unlike mek's first frame, its pages are not the
+  same: all 33 HTML files differ in the second decimal of the SVG coordinates (the logo's `11.47` is
+  `11.44`), so that is simee's call, not a free win.
+- Thin LTO took 379 s cold against 355 s for fat, and `main` grew by 0.04% (15,443,056 B against 15,437,174 B
+  raw): on 4 vCPUs it is no faster, which is also what it did here.
+- The script skips wasm-opt when it isn't installed, as it did here; there is no second variant to share
+  a profile with, and no `rune split` or Brotli step in it.
+- Not measured: the 444 s `cargo test` and 168 s `clippy`. `website/Cargo.toml` has no
+  `[profile.test.package."*"]`, which keeps a headless test run from optimizing Rune's GPU stack here
+  (app/Cargo.toml) and may be most of the test step.
 
 ## Push to verdict, in parts
 

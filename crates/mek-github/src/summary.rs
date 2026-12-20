@@ -16,6 +16,8 @@ const NOTE: &str = "\n\n…cut here: GitHub takes at most 65,535 bytes. Every jo
 /// What stands in a job's part when its text didn't fit, and in a log where its start was cut.
 const CUT: &str = "…cut: this job's answer is in mek's app.\n";
 const EARLIER: &str = "…earlier lines cut: the whole log is in mek's app.\n";
+/// The heading that ends the run's text, where the table starts: mek's own, never cut.
+pub(crate) const JOBS: &str = "## Jobs\n\n";
 const HEADER: &str = "| Job | Result | | Time |\n| --- | --- | --- | --- |\n";
 /// The longest name or title in the table when it must be made small.
 const SMALL: usize = 80;
@@ -40,13 +42,15 @@ pub(crate) fn assemble(prefix: &str, rows: &[Row], sections: Vec<Section>) -> St
     let mut cut = false;
     let mut head = String::new();
     let all = |rows: &mut dyn Iterator<Item = &Row>| rows.map(|r| r.line.as_str()).collect::<String>();
-    let prefix = if prefix.len() > room / 4 {
+    let (said, heading) = prefix.strip_suffix(JOBS).map_or((prefix, ""), |said| (said, JOBS));
+    let allowed = (room / 4).saturating_sub(heading.len());
+    let said = if said.len() > allowed {
         cut = true;
-        head_cut(prefix, room / 4)
+        head_cut(said, allowed)
     } else {
-        prefix.to_owned()
+        said.to_owned()
     };
-    let table = |lines: String| format!("{prefix}{HEADER}{lines}");
+    let table = |lines: String| format!("{said}{heading}{HEADER}{lines}");
     head.push_str(&table(all(&mut rows.iter())));
     if head.len() > room {
         // Only the failed jobs, whole; the others as a count.
@@ -450,7 +454,7 @@ mod tests {
     #[test]
     fn a_long_prefix_leaves_the_table_and_headings_alone() {
         for tail in ["", "\n```\n@code-open", "\n~~~~\n@code-open\n```"] {
-            let prefix = format!("Why.\n\n{}{tail}", "- refused call\n".repeat(2000));
+            let prefix = format!("Why.\n\n{}{tail}\n\n{JOBS}", "- refused call\n".repeat(2000));
             let rows = [row(true, "a"), row(true, "b")];
             let sections = vec![section(true, "a", &log(5)), section(true, "b", &format!("x\n\n{}", log(5)))];
             let out = assemble(&prefix, &rows, sections);
@@ -462,6 +466,7 @@ mod tests {
                 assert!(lines.iter().any(|(l, inside)| !inside && l.starts_with(&format!("| `{name}` |"))), "row {name}");
             }
             assert!(lines.iter().any(|(l, inside)| !inside && l == "| Job | Result | | Time |"));
+            assert!(lines.iter().any(|(l, inside)| !inside && l == "## Jobs"), "the heading of the jobs: {tail:?}");
         }
     }
 

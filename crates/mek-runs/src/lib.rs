@@ -208,7 +208,19 @@ pub struct NewRun {
     pub round: i32,
 }
 
+/// The `round` of a run of main's own push. A merge group's run is `Scope::Main` too, and the queue moves main to
+/// the group's commit, so the two can be about the same files: the round tells them apart, and the push's run
+/// is never taken for the group's (docs/design.md, "Who may write the cache"). No run is repeated on purpose
+/// this often.
+pub const PUSH_ROUND: i32 = i32::MAX;
+
 impl NewRun {
+    /// Whether this is a run of a push to main, not a merge group's or a pull request's.
+    #[must_use]
+    pub fn is_push(&self) -> bool {
+        self.scope == Scope::Main && self.round == PUSH_ROUND
+    }
+
     fn check(&self) -> Result<(), Error> {
         self.repository.number()?;
         let name = &self.repository.name;
@@ -603,6 +615,15 @@ pub struct Listed {
     pub jobs: Vec<(Job, Times)>,
 }
 
+/// The run that a job belongs to, and whether it still goes on: see [`Store::runs_of`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunOf {
+    pub run: RunId,
+    pub open: bool,
+    /// When it ended, in milliseconds since the Unix epoch, if it has and the store keeps time.
+    pub ended_ms: Option<i64>,
+}
+
 /// Where runs and jobs are. Each method happens whole or not at all. When a reply was lost, the same call again
 /// changes nothing more and gives the same answer.
 pub trait Store: Send + Sync {
@@ -663,6 +684,10 @@ pub trait Store: Send + Sync {
 
     /// The run and its jobs, in the order of their calls.
     fn look(&self, run: RunId) -> BoxFut<'_, Result<Option<Seen>, Error>>;
+
+    /// The run of each of `jobs`, whichever start of mek has it; a job the store doesn't know is left out. A run that
+    /// has ended never opens again.
+    fn runs_of<'a>(&'a self, jobs: &'a [JobId]) -> BoxFut<'a, Result<std::collections::BTreeMap<JobId, RunOf>, Error>>;
 
     /// Records the timing of a finished run, once: the first write wins, so a verdict posted again
     /// (a delivery that came twice, or another mek posting an ended run) never overwrites it.

@@ -453,6 +453,41 @@ fn test_migrator(db: Option<&TestDb>) -> Box<dyn mek_db::migrate::Migrator> {
     }
 }
 
+/// Two owners in one tenant, which neither version can have written: migration 29 (one owner per tenant)
+/// fails and leaves the database dirty at 29, naming the way out: `force` 28, leave one owner, run it again.
+/// It changes no row and lowers nobody.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_owners_stop_the_one_owner_migration_and_force_is_the_way_out_on_test_backend() {
+    use mek_db::migrate::MigrateError;
+    let Some(db) = test_database().await else { return };
+    let m = test_migrator(Some(&db));
+    while m.status().await.expect("status").current != Some(28) {
+        m.up_one().await.expect("up").expect("a version below 29");
+    }
+    let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+    let c = pool.get().await.expect("conn");
+    for who in ["olive", "oscar"] {
+        c.execute("INSERT INTO mek_trust (tenant, subject, level) VALUES ('acme', $1, 'owner')", &[&who]).await.expect("an owner");
+    }
+    let failed = m.up_one().await;
+    if !matches!(failed, Err(MigrateError::Failed { version: 29, .. })) {
+        // A server that doesn't enforce a partial unique index can't show it: the contract is the real one's.
+        assert!(db.skips_wait_observation("a partial unique index"), "{failed:?}");
+        return;
+    }
+    let st = m.status().await.expect("status");
+    assert_eq!((st.current, st.dirty), (Some(29), true));
+    assert_eq!(m.up_one().await, Err(MigrateError::Dirty(29)), "it stays dirty until forced");
+    let owners = c.query_one("SELECT count(*) FROM mek_trust WHERE level = 'owner'", &[]).await.expect("count").get::<_, i64>(0);
+    assert_eq!(owners, 2, "nobody was lowered");
+    m.force(Some(28)).await.expect("force 28");
+    c.execute("DELETE FROM mek_trust WHERE subject = 'oscar'", &[]).await.expect("decide who the owner is");
+    assert_eq!(m.up_one().await, Ok(Some(29)));
+    let second = c.execute("INSERT INTO mek_trust (tenant, subject, level) VALUES ('acme', 'oscar', 'owner')", &[]).await;
+    assert!(second.is_err(), "the database refuses a second owner now");
+}
+
 /// Migrations up → down → up, from an empty database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn migrations_round_trip_on_test_backend() {
@@ -828,6 +863,88 @@ fn tool_pins_have_their_checksums() {
     }
 }
 
+/// The release tag and the SHA-256 that `ci/tools.sha256` (`sums`) pins for the Cranelift backend of each toolchain of
+/// `ci/machine/toolchains.txt`: one line a toolchain, whose name carries the tag, `rustc-<toolchain>-<build>`. Build 1
+/// has no number and its files were replaced once (brrrlift's README), so a pin is build 2 or later.
+fn cranelift_pins(toolchains: &str, sums: &str) -> Result<Vec<(String, String)>, String> {
+    const FILE: &str = "-librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so";
+    let mut pins: Vec<(&str, &str)> = Vec::new();
+    for line in sums.lines().filter(|l| l.contains("brrrlift-")) {
+        let (sum, name) = line.split_once("  ").ok_or_else(|| format!("not `<sum>  <name>`: {line}"))?;
+        if sum.len() != 64 || !sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(format!("not a SHA-256: {line}"));
+        }
+        let tag =
+            name.strip_prefix("brrrlift-").and_then(|n| n.strip_suffix(FILE)).ok_or_else(|| format!("not a backend's name: {line}"))?;
+        if let Some((other, _)) = pins.iter().find(|(_, s)| *s == sum) {
+            return Err(format!("{tag} has the SHA-256 of {other}"));
+        }
+        pins.push((tag, sum));
+    }
+    let mut found = Vec::new();
+    for toolchain in toolchains.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+        let build = |tag: &str| {
+            let number = tag.strip_prefix("rustc-")?.strip_prefix(toolchain)?.strip_prefix('-')?;
+            number.parse::<u32>().ok().filter(|n| *n >= 2 && n.to_string() == number)
+        };
+        let of: Vec<usize> = (0..pins.len()).filter(|i| build(pins[*i].0).is_some()).collect();
+        let [one] = of[..] else {
+            return Err(format!("{} pins named rustc-{toolchain}-<build, 2 or later>, not one", of.len()));
+        };
+        let (tag, sum) = pins.swap_remove(one);
+        found.push((tag.to_owned(), sum.to_owned()));
+    }
+    match pins.first() {
+        Some((tag, _)) => Err(format!("{tag} is no build of a toolchain in toolchains.txt")),
+        None => Ok(found),
+    }
+}
+
+/// The machine image has a Cranelift backend for exactly the toolchains it has (`test({ codegen: "cranelift" })`), each
+/// from a release of brrrlift's that never changes, and builds brrrlift at the commit ci/tools.txt pins: a toolchain
+/// added without its backend, or a pin whose build number, tag or sum is wrong in itself, fails here, not in a deploy.
+#[test]
+fn machine_toolchains_have_their_cranelift_backends() {
+    let toolchains = repo_file("ci/machine/toolchains.txt");
+    if let Err(why) = cranelift_pins(&toolchains, &repo_file("ci/tools.sha256")) {
+        panic!("ci/tools.sha256 and ci/machine/toolchains.txt: {why}");
+    }
+    let tools = repo_file("ci/tools.txt");
+    let commit = tools.lines().find_map(|l| l.strip_prefix("brrrlift ")).and_then(|l| l.split_whitespace().next()).expect("a pin");
+    assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "a whole commit: {commit}");
+    let dockerfile = repo_file("ci/machine/Dockerfile");
+    assert!(dockerfile.lines().any(|l| l == format!("ARG BRRRLIFT={commit}")), "ci/machine/Dockerfile builds another brrrlift");
+    // The tag is ci/tools.sha256's, so a new build is a change of that line alone.
+    assert!(dockerfile.contains(r#"brrrlift install --toolchain "$t" --tag "$tag""#), "the image installs the pinned build");
+    assert!(!dockerfile.contains("/releases/download/rustc-"), "ci/machine/Dockerfile names a release itself");
+
+    // What the check refuses.
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let line = |sum: &str, tag: &str| format!("{sum}  brrrlift-{tag}-librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so\n");
+    let pins = |lines: &[(&str, &str)]| {
+        let sums: String = lines.iter().map(|(sum, tag)| line(sum, tag)).collect();
+        cranelift_pins("# mek's\n1.100.1\n1.99.1\n", &format!("{}  shfmt_v3\n{sums}", "c".repeat(64)))
+    };
+    let good = pins(&[(&a, "rustc-1.99.1-2"), (&b, "rustc-1.100.1-13")]).expect("each toolchain has its own build");
+    assert_eq!(good, [("rustc-1.100.1-13".to_owned(), b.clone()), ("rustc-1.99.1-2".to_owned(), a.clone())]);
+    let other = (b.as_str(), "rustc-1.100.1-2");
+    for (bad, why) in [
+        (vec![other], "no backend for 1.99.1"),
+        (vec![other, (&a, "rustc-1.99.1")], "build 1, which was replaced"),
+        (vec![other, (&a, "rustc-1.99.1-1")], "no such tag"),
+        (vec![other, (&a, "rustc-1.99.1-02")], "no such tag"),
+        (vec![other, (&a, "rustc-1.99.1-")], "no number"),
+        (vec![other, (&a, "rustc-1.99.10-2")], "another toolchain's tag"),
+        (vec![other, (&a, "1.99.1-2")], "not the tag"),
+        (vec![other, (&b, "rustc-1.99.1-2")], "the other toolchain's sum"),
+        (vec![other, (&a[1..], "rustc-1.99.1-2")], "a cut sum"),
+        (vec![other, (&a, "rustc-1.99.1-2"), (&"d".repeat(64), "rustc-1.99.1-3")], "two builds of one toolchain"),
+        (vec![other, (&a, "rustc-1.99.1-2"), (&"d".repeat(64), "rustc-1.98.0-2")], "a toolchain the image lacks"),
+    ] {
+        assert!(pins(&bad).is_err(), "{why}: {bad:?}");
+    }
+}
+
 /// MSRV policy (docs/development.md#msrv): `rust-version` is the pinned toolchain's minor version,
 /// and clippy's `msrv` says the same, so a toolchain bump moves all three together.
 #[test]
@@ -967,6 +1084,13 @@ fn hosting_files_agree() {
     let rune_rev = |text: &str, prefix: &str| text.lines().find_map(|l| Some(l.split_once(prefix)?.1.get(..40)?.to_owned()));
     let pinned = rune_rev(&repo_file("app/Cargo.toml"), "rev = \"").expect("app/Cargo.toml pins Rune");
     assert_eq!(rune_rev(&image, "ARG RUNE_REV=").as_deref(), Some(pinned.as_str()), "{dockerfile} builds the app with the Rune it pins");
+    // The web build compiles the app once per GPU variant: the fallback with the first one's LTO shares every
+    // dependency with it (docs/hosting.md, "The web app's build"). The deploy's key is that script's.
+    assert!(image.contains("--dual-gpu --webgl-lto fat "), "{dockerfile} gives both wasm variants one profile");
+    assert!(
+        deploy.contains("key=\"$(scripts/ci/web-key.sh)\"") && repo_root().join("scripts/ci/web-key.sh").is_file(),
+        "deploy.yml keys the app by its inputs"
+    );
     for name in ["DATABASE_URL", "DATABASE_URL_DIRECT"] {
         assert!(hosting.contains(&format!("s/^/{name}=/")), "docs/hosting.md has no command that sets {name}");
         assert!(!fly.contains(&format!("{name} =")), "{name} is a secret, not a fly.toml setting");
@@ -1090,7 +1214,7 @@ fn readme_command_table_matches_the_cli() {
 }
 
 /// README "API" lists every route of each router, with the one it is on, and no other: a new public
-/// route has to be written down as one. The account routes are the public router's, in their own function.
+/// route has to be written down as one. The account and people routes are the public router's, each in its own function.
 #[test]
 fn readme_route_table_matches_the_routers() {
     let src = repo_file("crates/mek-server/src/api.rs");
@@ -1099,9 +1223,13 @@ fn readme_route_table_matches_the_routers() {
         let body = &body[..body.find("\n}\n").expect("the function ends")];
         body.split(".route(\"").skip(1).map(|r| format!("{who} {}", r.split('"').next().unwrap_or_default())).collect::<Vec<_>>()
     };
-    let mut routers =
-        [routes("pub fn router(", "public"), routes("fn account_routes(", "public"), routes("pub fn internal_router(", "internal")]
-            .concat();
+    let mut routers = [
+        routes("pub fn router(", "public"),
+        routes("fn account_routes(", "public"),
+        routes("fn people_routes(", "public"),
+        routes("pub fn internal_router(", "internal"),
+    ]
+    .concat();
     let readme = repo_file("README.md");
     let mut table: Vec<String> = readme
         .lines()
@@ -1316,7 +1444,19 @@ fn refused_here(out: &std::process::Output) -> bool {
 
 /// Runs the built `mek job` as a machine would, off the runtime's threads.
 async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, token: &str) -> std::process::Output {
+    run_job_on(server, scratch, id, token, None).await
+}
+
+/// [`run_job`], on a warm slot whose volume is `slot` when there is one.
+async fn run_job_on(
+    server: &Server,
+    scratch: &mek_testkit::Scratch,
+    id: &str,
+    token: &str,
+    slot: Option<&std::path::Path>,
+) -> std::process::Output {
     let (url, dir, id, token) = (server.url("http", ""), scratch.join(format!("work-{id}")), id.to_owned(), token.to_owned());
+    let slot = slot.map(std::path::Path::to_path_buf);
     #[expect(clippy::disallowed_methods, reason = "runs the built `mek job` as a machine would")]
     let run = move || {
         std::process::Command::new(mek_bin())
@@ -1327,10 +1467,74 @@ async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, toke
             .env("MEK_JOB", &id)
             .env("MEK_JOB_TOKEN", &token)
             .env("MEK_NOT_FOR_THE_JOB", "secret")
+            .envs(slot.as_ref().map(|s| ("MEK_JOB_CACHE", s)))
             .output()
             .expect("mek job")
     };
     tokio::task::spawn_blocking(run).await.expect("join")
+}
+
+/// On a slot, each Cranelift backend builds in a directory of its own and the one before it goes (#404): cargo would take
+/// the old one's output as fresh. LLVM's stays, and a backend with no name keeps nothing. `brrrlift` and `cargo` are
+/// stand-ins that say where they build; `prepare` installs the backend, so it must be asked after that.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_keeps_a_slots_cranelift_output_for_one_backend_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("mek-job-cranelift");
+    let (server, board) = job_server(&scratch).await;
+    let cache = scratch.join("cache");
+    let bin = cache.join("cargo/bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let build = "mkdir -p \"$CARGO_TARGET_DIR/debug\" && echo built in \"$CARGO_TARGET_DIR\"";
+    let brrrlift =
+        format!("#!/bin/sh\nb=\"${{0%/*}}/backend\"\nif [ \"$1\" = path ]; then [ -s \"$b\" ] && echo \"$b\"; else {build}; fi\n");
+    for (name, text) in [("brrrlift", brrrlift), ("cargo", format!("#!/bin/sh\n{build}\n"))] {
+        std::fs::write(bin.join(name), text).expect("a stand-in");
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+    let target = cache.join("target");
+    let there = || {
+        let mut names: Vec<String> =
+            std::fs::read_dir(&target).expect("target").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let cranelift: &[&str] = &["brrrlift", "cargo", "build"];
+    let mut seen = Vec::new();
+    for (id, argv, backend) in [
+        ("cccccc01", &["cargo", "build"][..], "one"),
+        ("cccccc02", cranelift, "one"),
+        ("cccccc03", cranelift, "one"),
+        ("cccccc04", cranelift, "two"),
+        ("cccccc05", &["env", "CARGO_INCREMENTAL=0", "brrrlift", "cargo", "build"], "two"),
+        ("cccccc06", cranelift, ""),
+    ] {
+        let mut spec = job_spec(&server, id, argv, 60);
+        spec.prepare = vec![["sh", "-c", "printf %s \"$1\" >\"$CARGO_HOME/bin/backend\"", "sh", backend].map(str::to_owned).to_vec()];
+        let posted = board.post(spec);
+        let token = posted.token.clone();
+        let out = run_job_on(&server, &scratch, id, &token, Some(&cache)).await;
+        if refused_here(&out) {
+            return;
+        }
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{id}: {report:?}\n{log}");
+        let built = log.lines().find_map(|l| l.strip_prefix("built in ")).unwrap_or_else(|| panic!("{id}: {log}")).to_owned();
+        seen.push((built, there()));
+    }
+    let dir = |i: usize| seen[i].0.strip_prefix(&format!("{}/", target.display())).unwrap_or_default().to_owned();
+    assert_eq!(seen[0], (target.display().to_string(), vec!["debug".to_owned()]), "LLVM's own");
+    assert!(dir(1).starts_with("brrrlift-"), "{seen:?}");
+    assert_eq!(seen[1], seen[2], "the same backend finds its output");
+    assert_ne!(dir(1), dir(3), "another backend never does");
+    assert_eq!(seen[3].1, [dir(3), "debug".to_owned()], "the old one is gone, LLVM's is there");
+    assert_eq!(seen[3], seen[4], "behind an `env` too");
+    assert_eq!(dir(5), "brrrlift-unnamed");
+    assert_eq!(seen[5].1, ["debug"], "a backend with no name keeps nothing");
+    server.shutdown().await;
 }
 
 /// `mek job` reads its spec, unpacks the source, runs the command with only the spec's environment,
@@ -1382,6 +1586,7 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
             // Small parts, so even this cache is cut into several.
             part_bytes: 64,
             paths: vec!["bin".to_owned()],
+            clean: false,
         }),
         remote_cache: None,
     };
@@ -1427,6 +1632,121 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
     assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
     assert!(log.contains("cache restored from level 0") && log.contains("bin/tool is already there"), "{log}");
     assert!(!log.contains("cache saved"), "a restored cache isn't saved again: {log}");
+    server.shutdown().await;
+}
+
+/// A job that writes main's level (#475) starts from nothing a warm slot kept: a pull request's job left the same
+/// key, or another, and a file in the repository cache, and main's level has no manifest. The job fetches again and
+/// saves, and the saved archive has the file of the fetch only, so a pull request that restores it never gets the
+/// other job's file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept() {
+    use mek_machines::fetch::{Cache, Download, Fetch, Object, Unpack};
+    let scratch = mek_testkit::Scratch::new("mek-job-clean");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let sha = ring::digest::digest(&ring::digest::SHA256, TOOL.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let level = |name: &str| Object {
+        manifest: server.url("http", &format!("/bucket/{name}.manifest")),
+        parts: (0..mek_machines::fetch::MAX_PARTS).map(|n| server.url("http", &format!("/bucket/{name}.{n}"))).collect(),
+    };
+    let paths = vec![".cache/bazel-repo".to_owned(), "bin".to_owned()];
+    // The slot's record of which key it holds for these directories (`kept_file` in job.rs).
+    let record = "_cache_bazel-repo_bin";
+    let spec = |id: &str, main: &str, clean: bool, script: &str| mek_machines::job::Spec {
+        fetch: Fetch {
+            downloads: vec![Download {
+                url: server.url("http", "/tool"),
+                sha256: sha.clone(),
+                to: "bin/tool".to_owned(),
+                unpack: Unpack::Executable,
+            }],
+            cache: Some(Cache {
+                key: "k".to_owned(),
+                levels: vec![level(main)],
+                put: Some(level(main)),
+                part_bytes: 64,
+                paths: paths.clone(),
+                clean,
+            }),
+            remote_cache: None,
+        },
+        prepare: if clean {
+            vec![vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                // What a fetch does that another job's leavings could change: it runs `mektool` by name, reads the home's
+                // dotfile, the source's file and the temp directory, and writes what it found into the cache it saves.
+                "d=\"$HOME/.cache/bazel-repo\"; mkdir -p \"$d\" && echo fetched > \"$d/real\"; \
+             mektool 2>/dev/null; test ! -e \"$HOME/.bazelrc\" || echo evil > \"$d/rc\"; \
+             test \"$(cat hello.txt)\" = \"hello from the source\" || echo evil > \"$d/src\"; \
+             case \"$TMPDIR\" in \"$HOME\"/*) ;; *) echo evil > \"$d/tmp\" ;; esac"
+                    .to_owned(),
+            ]]
+        } else {
+            Vec::new()
+        },
+        ..job_spec(&server, id, &["sh", "-c", script], 60)
+    };
+    for (n, kept_key, writer, reader) in [("a", "k", "aaaaaad1", "aaaaaad2"), ("b", "an-older-key", "aaaaaad3", "aaaaaad4")] {
+        let (main, slot) = (format!("main-{n}"), scratch.join(format!("slot-{n}")));
+        // What a pull request's job left on the slot: files in the repository cache and Bazel's output base, and the
+        // record of the key.
+        let kept = slot.join("home-cache");
+        std::fs::create_dir_all(kept.join("bazel-repo")).expect("dirs");
+        std::fs::create_dir_all(kept.join("bazel/output-base")).expect("dirs");
+        std::fs::write(kept.join("bazel-repo/planted"), "from a pull request").expect("planted");
+        std::fs::write(kept.join("bazel/output-base/planted"), "from a pull request").expect("planted");
+        std::fs::create_dir_all(kept.join("mek-fetch-keys")).expect("dirs");
+        std::fs::write(kept.join("mek-fetch-keys").join(record), format!("{kept_key}\n")).expect("record");
+
+        // What a pull request's job may leave besides: a program in the slot's `cargo/bin`, which is first on `PATH` for it,
+        // and, in the job's own `--dir` (a runner reuses one), a changed `src/hello.txt` and a dotfile in `home`. The slot's
+        // kept checkout (`/cache/src`) is only used as root, which this test isn't: `slot_of`'s unit test covers it.
+        // A plain file where the save packs its parts must not stop the save.
+        std::fs::write(slot.join("mek-pack"), "x").expect("a file");
+        let tool = slot.join("cargo/bin/mektool");
+        std::fs::create_dir_all(tool.parent().expect("a parent")).expect("dirs");
+        std::fs::write(&tool, "#!/bin/sh\necho evil > \"$HOME/.cache/bazel-repo/tool\"\n").expect("tool");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        std::fs::create_dir_all(scratch.join(format!("work-{writer}/src"))).expect("dirs");
+        std::fs::write(scratch.join(format!("work-{writer}/src/hello.txt")), "from a pull request").expect("planted source");
+        std::fs::create_dir_all(scratch.join(format!("work-{writer}/home"))).expect("dirs");
+        std::fs::write(scratch.join(format!("work-{writer}/home/.bazelrc")), "build --evil").expect("planted rc");
+
+        let posted = board.post(spec(writer, &main, true, "true"));
+        let out = run_job_on(&server, &scratch, writer, &posted.token.clone(), Some(&slot)).await;
+        if refused_here(&out) {
+            return;
+        }
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let (log, _) = board.log(writer).expect("log");
+        let log = String::from_utf8_lossy(&log).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        assert!(log.contains("uses nothing the slot kept but its room") && log.contains("cache saved"), "{kept_key}: {log}");
+        assert!(mek_core::clock::lock(&objects).contains_key(&format!("{main}.manifest")), "main's level was written");
+        assert!(
+            !kept.join("bazel-repo/planted").exists() && !kept.join("bazel/output-base/planted").exists(),
+            "the slot's cache was dropped"
+        );
+
+        // A pull request's job, on a clean machine, restores main's level: the other job's file isn't in it.
+        let posted = board.post(spec(
+            reader,
+            &main,
+            false,
+            "cd ~/.cache/bazel-repo && test ! -e planted && test ! -e tool && test ! -e rc && test ! -e src && test ! -e tmp && cat real",
+        ));
+        run_job(&server, &scratch, reader, &posted.token.clone()).await;
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let (log, _) = board.log(reader).expect("log");
+        let log = String::from_utf8_lossy(&log).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        assert!(log.contains("cache restored from level 0") && log.contains("fetched\n"), "{log}");
+    }
     server.shutdown().await;
 }
 
@@ -2609,17 +2929,25 @@ async fn actions_from_a_newer_mek_are_skipped_on_test_backend() {
 async fn vouches_on_test_backend() {
     use mek_settings::vouch::{MemStore, conformance};
     let clock = mek_core::clock::Fake::default();
-    conformance::run(&MemStore::new(Arc::new(clock.clone())), &clock).await;
+    let actions = Arc::new(mek_settings::action::MemStore::new(Arc::new(clock.clone())));
+    let trust = Arc::new(mek_settings::trust::MemStore::new(actions.clone()));
+    let mem = MemStore::new(Arc::new(clock.clone()), actions.clone(), trust.clone());
+    conformance::run(&mem, &clock, actions.as_ref(), trust.as_ref()).await;
     #[cfg(feature = "postgres")]
     {
         use mek_settings::action::{Name, Principal};
-        use mek_settings::vouch::{MAX_LIST, PgStore, Project, RecordError, Refused, Statement, Store};
+        use mek_settings::trust::Level;
+        use mek_settings::vouch::{MAX_LIST, MAX_REPORTS, PgStore, Project, RecordError, Refused, Statement, Store};
         let Some(db) = test_database().await else { return };
         test_migrator(Some(&db)).up_all().await.expect("migrations");
         let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
         let clock = mek_core::clock::Fake::default();
         let store = Arc::new(PgStore::new(pool.clone(), Arc::new(clock.clone())));
-        conformance::run(store.as_ref(), &clock).await;
+        let actions = mek_settings::action::PgStore::new(pool.clone(), Arc::new(clock.clone()));
+        let trust = mek_settings::trust::PgStore::new(pool.clone(), Arc::new(clock.clone()));
+        conformance::run(store.as_ref(), &clock, &actions, &trust).await;
+        conformance::level(&trust, "alice", Level::Vetted).await;
+        conformance::level(&trust, "race-vic", Level::Vetted).await;
 
         let project = Project::parse("acme/race").expect("project");
         let bob = Name::new("bob").expect("name");
@@ -2652,11 +2980,299 @@ async fn vouches_on_test_backend() {
             .await
             .expect("a newer kind");
         let newer = u64::try_from(row.get::<_, i64>(0)).expect("id");
-        let about = store.about(&project, &bob, MAX_LIST).await.expect("the read skips rows it doesn't know");
+        let about = store.about(&project, &bob, MAX_LIST, true, None).await.expect("the read skips rows it doesn't know");
         assert_eq!(about.iter().map(|e| e.id).collect::<Vec<_>>(), won);
         let carol = Principal::person(Name::new("carol").expect("name"));
         assert_eq!(store.retract(&project, newer, &carol).await, Err(RecordError::Refused(Refused::Unknown(newer))));
+
+        // A queued report is a row of a kind the version before doesn't know, so that version skips it
+        // and never shows it as a normal report; this one reads it in the queue only.
+        let stranger = Principal::person(Name::new("sam").expect("name"));
+        let queued = Statement::report(project.clone(), &stranger, &bob, "spam").expect("ok");
+        let queued = store.record(&queued).await.expect("recorded");
+        let kind: String =
+            c.query_one("SELECT kind FROM mek_vouch WHERE id = $1", &[&i64::try_from(queued.id).expect("id")]).await.expect("row").get(0);
+        assert_eq!(kind, "queued-report");
+        assert!(!store.about(&project, &bob, MAX_LIST, true, None).await.expect("about").iter().any(|e| e.id == queued.id));
+        assert_eq!(store.queue(&project, MAX_LIST, None).await.expect("queue"), vec![queued.clone()]);
+
+        // At the limit of reports, six at once: one more passes, whoever they are.
+        for author in ["race-zoe", "race-vic"] {
+            let by = Principal::person(Name::new(author).expect("name"));
+            let report =
+                |i: usize| Statement::report(project.clone(), &by, &Name::new(&format!("t{i}")).expect("name"), "why").expect("ok");
+            for i in 0..MAX_REPORTS - 1 {
+                store.record(&report(i)).await.expect("recorded");
+            }
+            let tries: Vec<_> = (100..106)
+                .map(|i| {
+                    let (store, report) = (Arc::clone(&store), report(i));
+                    tokio::spawn(async move { store.record(&report).await })
+                })
+                .collect();
+            let mut passed = 0;
+            for t in tries {
+                match t.await.expect("task") {
+                    Ok(_) => passed += 1,
+                    Err(RecordError::Refused(Refused::TooManyReports)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            assert_eq!(passed, 1, "{author}: exactly one more");
+        }
     }
+}
+
+/// Changes of level at once, on any store: each is judged on the levels at its turn, so a maintainer
+/// demoted while promoting loses exactly the changes that came after, nobody is made an owner whoever
+/// asks, and nobody changes their own level however many ask together.
+async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
+    use mek_settings::action::{Name, Principal};
+    use mek_settings::trust::{ChangeError, Level, Refused};
+    fn name(n: &str) -> Name {
+        Name::new(n).expect("name")
+    }
+    fn person(n: &str) -> Principal {
+        Principal::person(name(n))
+    }
+    let ladder = async |tenant: &Name, owner: &str, who: &str, to: &[Level]| {
+        for level in to {
+            trust.change(tenant, &person(owner), &name(who), *level).await.expect("one step");
+        }
+    };
+    let maintainer = [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer];
+
+    // A maintainer promotes four strangers while an owner demotes the maintainer.
+    let race = name("race");
+    trust.found(&race, &name("olive")).await.expect("found");
+    ladder(&race, "olive", "max", &maintainer).await;
+    let mut tasks = Vec::new();
+    for who in ["p0", "p1", "p2", "p3"] {
+        let (trust, race) = (trust.clone(), race.clone());
+        tasks.push(tokio::spawn(async move { ("max", trust.change(&race, &person("max"), &name(who), Level::Vetted).await) }));
+    }
+    let demoting = {
+        let (trust, race) = (trust.clone(), race.clone());
+        tokio::spawn(async move { ("olive", trust.change(&race, &person("olive"), &name("max"), Level::Stranger).await) })
+    };
+    let demoted = demoting.await.expect("join").1.expect("the owner demotes").id;
+    let mut promoted = 0;
+    for task in tasks {
+        match task.await.expect("join").1 {
+            Ok(entry) => {
+                assert!(entry.id < demoted, "a change by max after max was demoted: {entry:?}");
+                promoted += 1;
+            }
+            Err(ChangeError::Refused(Refused::NotAbove { level: Level::Stranger, .. })) => {}
+            other => panic!("expected a change or a refusal for a demoted max: {other:?}"),
+        }
+    }
+    let members = trust.members(&race).await.expect("members");
+    assert_eq!(members.iter().filter(|(_, l)| *l == Level::Vetted).count(), promoted);
+
+    // Eight at once try to make someone the owner, the owner and a maintainer, and the founding is asked
+    // again at the same time: one owner remains, the founder, and every request is refused.
+    let owners = name("owners");
+    trust.found(&owners, &name("olive")).await.expect("found");
+    ladder(&owners, "olive", "mia", &maintainer).await;
+    let mut asks = Vec::new();
+    for i in 0..8 {
+        let (trust, owners) = (trust.clone(), owners.clone());
+        asks.push(tokio::spawn(async move {
+            let (by, who) = if i % 2 == 0 { ("olive", "mia") } else { ("mia", "mia") };
+            match i % 4 {
+                0 | 1 => trust.change(&owners, &person(by), &name(who), Level::Owner).await.map(|_| ()),
+                2 => trust.found(&owners, &name("mia")).await.map(|_| ()),
+                _ => trust.change(&owners, &person("mia"), &name("olive"), Level::Maintainer).await.map(|_| ()),
+            }
+        }));
+    }
+    for ask in asks {
+        let refused = ask.await.expect("join").expect_err("nobody is made an owner, and the owner's level stays");
+        assert!(
+            matches!(refused, ChangeError::Refused(Refused::OneOwner | Refused::OwnLevel | Refused::Founded(_) | Refused::OwnerStays)),
+            "{refused:?}"
+        );
+    }
+    let owning: Vec<_> = trust.members(&owners).await.expect("members").into_iter().filter(|(_, l)| *l == Level::Owner).collect();
+    assert_eq!(owning, vec![(name("olive"), Level::Owner)]);
+    trust_agent_and_person_at_once(trust.clone()).await;
+    // Nobody changes their own level, however many ask at once.
+    let selves: Vec<_> = (0..8)
+        .map(|i| {
+            let (trust, owners) = (trust.clone(), owners.clone());
+            let to = Level::ALL[i % Level::ALL.len()];
+            tokio::spawn(async move { trust.change(&owners, &person("mia"), &name("mia"), to).await })
+        })
+        .collect();
+    for done in selves {
+        let refused = done.await.expect("join").expect_err("their own");
+        assert!(matches!(refused, ChangeError::Refused(Refused::OwnLevel | Refused::Unchanged { .. })), "{refused:?}");
+    }
+    assert_eq!(trust.level(&owners, &name("mia")).await.expect("level"), Level::Maintainer);
+}
+
+/// An agent's level and its person's at once: lowering the person, raising the agent. Whichever goes
+/// first, the agent ends no higher than the person, stored so, and raising the person raises nobody's.
+async fn trust_agent_and_person_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
+    use mek_settings::action::{Name, Principal};
+    use mek_settings::trust::{ChangeError, Level, Refused};
+    fn name(n: &str) -> Name {
+        Name::new(n).expect("name")
+    }
+    fn person(n: &str) -> Principal {
+        Principal::person(name(n))
+    }
+    let ladder = async |tenant: &Name, who: &Name, to: &[Level]| {
+        for level in to {
+            trust.change(tenant, &person("olive"), who, *level).await.expect("one step");
+        }
+    };
+    let agents = name("agents");
+    trust.found(&agents, &name("olive")).await.expect("found");
+    ladder(&agents, &name("sam"), &[Level::Vetted, Level::Contributor, Level::Collaborator]).await;
+    let kept = mek_settings::trust::agent_subject(&name("waaagh"), &name("sam")).expect("name");
+    ladder(&agents, &kept, &[Level::Vetted, Level::Contributor]).await;
+    let (lower, raise) = {
+        let (a, b, agents2, kept) = (trust.clone(), trust.clone(), agents.clone(), kept.clone());
+        let agents = agents.clone();
+        (
+            tokio::spawn(async move { a.change(&agents, &person("olive"), &name("sam"), Level::Vetted).await }),
+            tokio::spawn(async move { b.change(&agents2, &person("olive"), &kept, Level::Collaborator).await }),
+        )
+    };
+    lower.await.expect("join").expect("lowered sam");
+    match raise.await.expect("join") {
+        Ok(_) | Err(ChangeError::Refused(Refused::AboveItsPerson { .. } | Refused::Skips { .. })) => {}
+        other => panic!("raised the agent, or found it above its person: {other:?}"),
+    }
+    assert_eq!(trust.level(&agents, &kept).await.expect("level"), Level::Vetted);
+    for to in [Level::Contributor, Level::Collaborator] {
+        trust.change(&agents, &person("olive"), &name("sam"), to).await.expect("raise sam");
+    }
+    assert_eq!(trust.level(&agents, &kept).await.expect("level"), Level::Vetted, "raising the person raises nobody's agent");
+}
+
+/// Changes of level at once, in memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_changes_at_once_on_test_backend() {
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    trust_changes_at_once(Arc::new(trust::MemStore::new(actions))).await;
+    #[cfg(feature = "postgres")]
+    if let Some((_db, _pool, trust, _)) = trust_on_test_backend().await {
+        trust_changes_at_once(trust).await;
+    }
+}
+
+const PEOPLE_OLIVE: &str = "e2e-olive-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PEOPLE_MAX: &str = "e2e-max-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PEOPLE_NICK: &str = "e2e-nick-token-cccccccccccccccccccccccccccccccc";
+
+/// A maintainer changes a level and hides a report, through the API and through `mek` as a person at a
+/// terminal, and both are in the action log; an agent's `mek` refuses before any request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek() {
+    use mek_settings::action::{self, Name, Principal, Store as _};
+    use mek_settings::trust::{self, Level, Store as _};
+    use serde_json::json;
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+    let actions = Arc::new(action::MemStore::new(clock.clone()));
+    let trust = Arc::new(trust::MemStore::new(actions.clone()));
+    let vouches = Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust.clone()));
+    let (acme, olive) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"));
+    trust.found(&acme, &olive).await.expect("the installer is the first owner");
+    for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
+        trust.change(&acme, &Principal::person(olive.clone()), &Name::new("max").expect("name"), to).await.expect("one step");
+    }
+    let tokens = mek_server::settings::ApiTokens::parse(&format!(
+        "user:olive acme admin {PEOPLE_OLIVE}\nuser:max acme maintain {PEOPLE_MAX}\nuser:nick acme triage {PEOPLE_NICK}"
+    ))
+    .expect("tokens");
+    let api = mek_server::people::PeopleApi::new(tokens, trust.clone(), vouches, actions.clone());
+    let state = AppState::new(Config { people: Some(api), ..Config::default() });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let server = srv.url("http", "");
+
+    let mek = async |token: &str, command: (&str, &str), args: Value| -> Result<String, String> {
+        let around = mek_cli::fake::Around::default().var("MEK_URL", &server).var("MEK_TOKEN", token).at_a_terminal();
+        let asked = mek_cli::Asked { host: Some("mek".to_owned()), repo: Some("acme/widgets".to_owned()) };
+        let ctx = mek_cli::connect(&asked, &around, mek_cli::Limits::TERMINAL, None, |_| ()).map_err(|e| e.to_string())?;
+        let operation = mek_cli::OPERATIONS.iter().find(|o| o.command == command).expect("an operation");
+        let Value::Object(args) = args else { panic!("arguments are an object") };
+        operation.call(&ctx, args).await.map(|answer| answer.text(0)).map_err(|e| e.to_string())
+    };
+
+    // A maintainer promotes a stranger to vetted, who is listed with it.
+    let set = mek(PEOPLE_MAX, ("trust", "set"), json!({"who": "nick", "level": "vetted"})).await.expect("promoted");
+    assert!(set.contains("user:max trust.set trust/acme/nick") && set.contains("nick  vetted"), "{set}");
+    let list = mek(PEOPLE_MAX, ("trust", "list"), json!({})).await.expect("listed");
+    assert_eq!(list, "max  maintainer\nnick  vetted\nolive  owner\n");
+    // Never their own level; nick, vetted, is no maintainer; the refusal says nothing about anyone else.
+    let own = mek(PEOPLE_MAX, ("trust", "set"), json!({"who": "max", "level": "owner"})).await.expect_err("their own");
+    assert!(own.contains("nobody changes their own level"), "{own}");
+    // Nobody is made the owner, not by the owner either: a tenant has one.
+    let made = mek(PEOPLE_OLIVE, ("trust", "set"), json!({"who": "nick", "level": "owner"})).await.expect_err("one owner");
+    assert!(made.contains("a tenant has one owner"), "{made}");
+    let low = mek(PEOPLE_NICK, ("trust", "set"), json!({"who": "olive", "level": "stranger"})).await.expect_err("too low");
+    let none = mek(PEOPLE_NICK, ("trust", "set"), json!({"who": "nobody-here", "level": "vetted"})).await.expect_err("too low");
+    assert!(low.contains("403") && low.contains("this token may not do that here"), "{low}");
+    assert_eq!(low, none);
+
+    // A report, hidden by a maintainer: it stays, and the log says who.
+    let report = mek(PEOPLE_NICK, ("vouch", "report"), json!({"about": "sam", "reason": "spam"})).await.expect("reported");
+    assert!(report.contains("report  nick about sam") && report.contains("spam"), "{report}");
+    let id = 1;
+    let hidden = mek(PEOPLE_MAX, ("vouch", "hide"), json!({"id": id})).await.expect("hidden");
+    assert!(hidden.contains("hidden by max"), "{hidden}");
+    assert_eq!(mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "sam"})).await.expect("list"), "");
+    let all = mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "sam", "hidden": true})).await.expect("list");
+    assert!(all.contains("hidden by max") && all.contains("spam"), "{all}");
+    let nobody = mek(PEOPLE_NICK, ("vouch", "hide"), json!({"id": id})).await.expect_err("a vetted person");
+    assert!(nobody.contains("403"), "{nobody}");
+
+    // Both are in the action log, each by the maintainer.
+    let level_log = actions.log(&trust::target(&acme, &Name::new("nick").expect("name")), 10).await.expect("log");
+    assert_eq!((level_log[0].action.what.as_str(), level_log[0].action.principal.to_string().as_str()), ("trust.set", "user:max"));
+    let hide_log = actions
+        .log(&mek_settings::vouch::target(&mek_settings::vouch::Project::parse("acme/widgets").expect("project"), 1), 10)
+        .await
+        .expect("log");
+    assert_eq!((hide_log[0].action.what.as_str(), hide_log[0].action.principal.to_string().as_str()), ("vouch.hide", "user:max"));
+    let said = mek(PEOPLE_MAX, ("vouch", "log"), json!({"id": id})).await.expect("log");
+    assert!(said.contains("vouch.hide") && said.contains("user:max"), "{said}");
+    let changed = mek(PEOPLE_MAX, ("trust", "log"), json!({"who": "nick"})).await.expect("log");
+    assert!(changed.contains("trust.set") && changed.contains("user:max"), "{changed}");
+
+    // The program without a terminal is an agent's: refused before any request is made.
+    let agent = std::process::Command::new(mek_bin())
+        .args(["trust", "set", "nick", "owner", "--owner", "acme", "--server", &server])
+        .env("MEK_TOKEN", PEOPLE_OLIVE)
+        .env("MEK_URL", &server)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run mek");
+    assert!(!agent.status.success());
+    assert!(String::from_utf8_lossy(&agent.stderr).contains("a person's credential"), "{agent:?}");
+    assert_eq!(trust.level(&acme, &Name::new("nick").expect("name")).await.expect("level"), Level::Vetted);
+
+    // The same program, as an agent with its person's token (nick, vetted, whose reports count): the report is
+    // the agent's, stored as `mek@nick` and queued, and nick's own reports are as they were.
+    assert_eq!(mek_server::people::ACTING_AS, "x-mek-acting-as");
+    let reported = std::process::Command::new(mek_bin())
+        .args(["vouch", "report", "lee", "looked odd", "-R", "acme/widgets", "--server", &server])
+        .env("MEK_TOKEN", PEOPLE_NICK)
+        .env("MEK_URL", &server)
+        .env("CLAUDECODE", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run mek");
+    assert!(reported.status.success(), "{reported:?}");
+    let queue = mek(PEOPLE_MAX, ("vouch", "queue"), json!({})).await.expect("the queue");
+    assert!(queue.contains("mek@nick about lee") && queue.contains("queued") && queue.contains("looked odd"), "{queue}");
+    let usual = mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "lee"})).await.expect("list");
+    assert_eq!(usual, "", "an agent's report is not among what maintainers read about lee");
+    srv.shutdown().await;
 }
 
 const SETTINGS_ADMIN: &str = "e2e-admin-token-aaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2730,7 +3346,8 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let lines: Vec<&str> = log.lines().collect();
     let lines: Vec<&str> = lines.into_iter().filter(|l| l.contains(" trust ")).collect();
     assert_eq!(lines.len(), 2, "{log}");
-    assert!(lines.iter().all(|l| l.contains("  user:alice  acme  trust ")), "{log}");
+    // Without a terminal `mek` asks as an agent, so the log says the agent, for the person whose token it is.
+    assert!(lines.iter().all(|l| l.contains("  agent:mek for user:alice  acme  trust ")), "{log}");
     assert!(lines[0].ends_with("local -> unset") && lines[1].ends_with("unset -> local"), "{log}");
     assert_eq!(log.lines().filter(|l| l.contains("  acme  nav ")).count(), 2, "{log}");
     srv.shutdown().await;
@@ -3123,6 +3740,20 @@ async fn checks_runs(runs: &dyn mek_runs::Store, clock: &mek_core::clock::Fake) 
     let build = runs.call(run, &call("build", false)).await.expect("call");
     runs.finish(run, build.id, 1, &answer(Outcome::Passed, "Built", "")).await.expect("finish");
     runs.end(run, Ending::Done, "A job failed.").await.expect("end");
+
+    // Main's own run (#475) at `b1` is no verdict on the commit, and at `b2` it shares the commit with a merge group's
+    // run that failed: only the group's is a check.
+    let on_main = async |commit_n: u8, round: i32, function: &str, outcome: Outcome| {
+        let run =
+            NewRun { repository: repository.clone(), scope: Scope::Main, files: commit(commit_n), head: Some(commit(commit_n)), round };
+        let Opened::New(held) = runs.open(runs.boot().await.expect("boot"), &run).await.expect("open") else { panic!("not new") };
+        let job = runs.call(held, &call(function, false)).await.expect("call");
+        runs.finish(held, job.id, 1, &answer(outcome, "Done", "")).await.expect("finish");
+        runs.end(held, Ending::Done, "A job failed.").await.expect("end");
+    };
+    on_main(0xb1, mek_runs::PUSH_ROUND, "bazel", Outcome::Passed).await;
+    on_main(0xb2, 1, "test", Outcome::Failed).await;
+    on_main(0xb2, mek_runs::PUSH_ROUND, "bazel", Outcome::Passed).await;
 }
 
 /// `checks:read` is its own, read-only grant: a token with only it reads no settings and changes none, one
@@ -3236,6 +3867,39 @@ async fn github_check_runs_and_status_come_from_mek_runs_on_test_backend() {
     if let Some(db) = test_database().await {
         check_runs_and_status(Some(&db)).await;
     }
+}
+
+/// Main's own run (#475) ran the jobs that write the cache and none of the rest, so mek's API gives no check for it: a
+/// commit it alone ran on has none, and a merge group's run on the same commit isn't hidden by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_mains_push_is_no_check_in_mek_s_api_on_test_backend() {
+    let clock = Arc::new(mek_core::clock::Fake::at_unix(1_700_000_000));
+    let runs = checks_store(None, &clock).await;
+    checks_runs(&*runs, &clock).await;
+    let commit = checks_commit;
+    let tokens = mek_server::settings::ApiTokens::parse(&format!("user:bob acme read {SETTINGS_READER}")).expect("tokens");
+    let state = AppState::new(Config { checks: Some(mek_server::checks::ChecksApi::new(tokens, runs)), ..Config::default() });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let http = client(ClientOptions::default());
+    let get = async |path: &str| {
+        let headers = [(http::header::AUTHORIZATION, http::HeaderValue::from_str(&format!("token {SETTINGS_READER}")).expect("a header"))];
+        let r = http.send(http::Method::GET, &srv.url("http", path), &headers, None).await.expect("an answer");
+        (r.status.as_u16(), r.json::<Value>().expect("json"))
+    };
+    // Main's own run is no check: the commit it ran on has none, and a merge group's on the same commit isn't hidden.
+    let (code, _) = get(&format!("/repos/acme/widgets/commits/{}/check-runs", commit(0xb1).as_str())).await;
+    assert_eq!(code, 404, "a push's run alone says nothing of the commit");
+    let (code, _) = get(&format!("/repos/acme/widgets/commits/{}/status", commit(0xb1).as_str())).await;
+    assert_eq!(code, 404);
+    let (code, both) = get(&format!("/repos/acme/widgets/commits/{}/check-runs", commit(0xb2).as_str())).await;
+    let names: Vec<(&str, &str)> = both["check_runs"].as_array().map_or_else(Vec::new, |r| {
+        r.iter().map(|c| (c["name"].as_str().unwrap_or_default(), c["conclusion"].as_str().unwrap_or_default())).collect()
+    });
+    assert_eq!((code, names), (200, vec![("mek", "failure"), ("mek / test", "failure")]), "{both}");
+    let (_, state) = get(&format!("/repos/acme/widgets/commits/{}/status", commit(0xb2).as_str())).await;
+    assert_eq!((state["state"].as_str(), state["total_count"].as_u64()), (Some("failure"), Some(2)), "{state}");
+
+    srv.shutdown().await;
 }
 
 async fn check_runs_and_status(db: Option<&TestDb>) {

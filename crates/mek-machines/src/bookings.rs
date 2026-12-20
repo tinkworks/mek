@@ -138,14 +138,18 @@ pub trait Bookings: Send + Sync {
     /// Records the machine the provider made for booking `id`.
     fn placed<'a>(&'a self, id: &'a str, machine: &'a str) -> BoxFut<'a, Result<(), BookingError>>;
 
-    /// Closes booking `id` at what its machine did cost; closing a closed one changes nothing.
+    /// Closes booking `id` at what its machine did cost; closing a closed one changes nothing, so of two that
+    /// close it at once the first sets the cost.
     fn settle<'a>(&'a self, id: &'a str, cost: Cents) -> BoxFut<'a, Result<(), BookingError>>;
 
     /// Closes booking `id` with no cost: no machine was made. Closing a closed one changes nothing.
     fn release<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), BookingError>>;
 
-    /// The ids of `tenant`'s open bookings: what owns a machine, for the sweep.
+    /// The ids of `tenant`'s open bookings.
     fn open<'a>(&'a self, tenant: &'a str) -> BoxFut<'a, Result<BTreeSet<String>, BookingError>>;
+
+    /// Every tenant's open bookings, by id: what the sweep looks at.
+    fn all_open(&self) -> BoxFut<'_, Result<Vec<Booked>, BookingError>>;
 
     /// Booking `id`.
     fn get<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<Booked>, BookingError>>;
@@ -283,6 +287,11 @@ impl Bookings for MemBookings {
         Box::pin(std::future::ready(Ok(open)))
     }
 
+    fn all_open(&self) -> BoxFut<'_, Result<Vec<Booked>, BookingError>> {
+        let open = lock(&self.inner).bookings.values().filter(|b| !b.closed).cloned().collect();
+        Box::pin(std::future::ready(Ok(open)))
+    }
+
     fn get<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<Booked>, BookingError>> {
         Box::pin(std::future::ready(Ok(lock(&self.inner).bookings.get(id).cloned())))
     }
@@ -323,6 +332,44 @@ pub mod conformance {
         ids_are_checked_and_unique(store).await;
         a_tenant_without_a_budget_gets_no_machine(store).await;
         tenants_are_apart(store).await;
+        every_tenants_open_bookings_are_listed(store).await;
+        of_two_that_close_a_booking_the_first_sets_the_cost(store).await;
+    }
+
+    async fn every_tenants_open_bookings_are_listed(store: &dyn Bookings) {
+        for tenant in ["t8", "t9"] {
+            store.set_budget(tenant, Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        }
+        for (id, tenant) in [("hhhhhhh1", "t8"), ("hhhhhhh2", "t9"), ("hhhhhhh3", "t9"), ("hhhhhhh4", "t9")] {
+            store.book(&ask(id, tenant, 1)).await.expect("book");
+        }
+        store.placed("hhhhhhh2", "m2").await.expect("placed");
+        store.settle("hhhhhhh3", Cents(1)).await.expect("settle");
+        store.release("hhhhhhh4").await.expect("release");
+        // The store may be shared: only this check's own.
+        let open = store.all_open().await.expect("open").into_iter().filter(|b| b.id.starts_with("hhhhhhh"));
+        let open: Vec<_> = open.map(|b| (b.id, b.tenant, b.job, b.machine, b.closed)).collect();
+        let of = |id: &str, tenant: &str, machine: Option<&str>| {
+            (id.to_owned(), tenant.to_owned(), format!("job-{id}"), machine.map(str::to_owned), false)
+        };
+        assert_eq!(open, vec![of("hhhhhhh1", "t8", None), of("hhhhhhh2", "t9", Some("m2"))]);
+    }
+
+    async fn of_two_that_close_a_booking_the_first_sets_the_cost(store: &dyn Bookings) {
+        store.set_budget("t10", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.book(&ask("iiiiiii1", "t10", 1)).await.expect("book");
+        store.settle("iiiiiii1", Cents(4)).await.expect("settle");
+        store.settle("iiiiiii1", Cents(9)).await.expect("settle again");
+        store.release("iiiiiii1").await.expect("release after settle");
+        assert_eq!(store.get("iiiiiii1").await.expect("get").and_then(|b| b.cost), Some(Cents(4)));
+        // At the same time: one of them, and the month counts it once.
+        store.book(&ask("iiiiiii2", "t10", 1)).await.expect("book");
+        let (a, b) = tokio::join!(store.settle("iiiiiii2", Cents(5)), store.settle("iiiiiii2", Cents(6)));
+        assert_eq!((a, b), (Ok(()), Ok(())));
+        let cost = store.get("iiiiiii2").await.expect("get").and_then(|b| b.cost).expect("closed at a cost");
+        assert!([Cents(5), Cents(6)].contains(&cost), "{cost}");
+        let month = store.month("t10", Month::of(NOW)).await.expect("month");
+        assert_eq!((month.booked, month.settled), (Cents::ZERO, Cents(cost.0.saturating_add(4))));
     }
 
     async fn a_booking_counts_its_most_until_settled(store: &dyn Bookings) {

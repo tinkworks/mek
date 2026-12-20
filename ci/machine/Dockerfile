@@ -4,6 +4,12 @@
 
 FROM rust:1.100.1-slim-bookworm AS build
 WORKDIR /src
+# brrrlift at ci/tools.txt's commit, before the source so a change to mek doesn't rebuild it.
+ARG BRRRLIFT=cdb74c39947bf0d7527cb91a1ab37ae8c14c3b97
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install --locked --git https://github.com/tinkworks/brrrlift --rev "${BRRRLIFT}" --root /opt/brrrlift-bin brrrlift \
+    && cp /opt/brrrlift-bin/bin/brrrlift /brrrlift
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -109,6 +115,24 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && curl -fsSL -o "$f" "https://github.com/tinkworks/repo-rules/releases/download/v${REPO_RULES}/$f" \
     && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
     && tar xzf "$f" -C /usr/local/bin repo-rules && rm "$f"
+
+# brrrlift, and upstream's Cranelift backend for each toolchain in toolchains.txt, where `brrrlift cargo` finds it:
+# `test({ codegen: "cranelift" })` runs through it with no network (docs/machines.md). ci/tools.sha256 pins each one: its
+# name there has the release's tag, build number included, so a new build is a change of that line alone. brrrlift
+# downloads it and names its place; it must have the pinned SHA-256 and be the one a job gets. About 16 MB a toolchain.
+# The job owns the directory, so a pin with no backend here installs its own in the network phase.
+COPY --from=build /brrrlift /usr/local/bin/brrrlift
+ENV BRRRLIFT_HOME=/opt/brrrlift
+RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 \
+    --mount=type=bind,source=ci/machine/toolchains.txt,target=/tmp/toolchains.txt \
+    set -e; cd /tmp; f=librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so; \
+    for t in $(grep -v '^#' toolchains.txt); do \
+      pin="$(grep -E "^[0-9a-f]{64}  brrrlift-rustc-$t-[0-9]+-$f\$" tools.sha256)"; \
+      sum="${pin%% *}"; tag="${pin##* brrrlift-}"; tag="${tag%-"$f"}"; \
+      so="$(brrrlift install --toolchain "$t" --tag "$tag")"; echo "$sum  $so" | sha256sum -c -; \
+      [ "$(brrrlift path --toolchain "$t")" = "$so" ]; \
+    done; \
+    chown -R job:job "$BRRRLIFT_HOME"
 
 # mek's list: the packages a repository names in its `packages` setting (docs/settings.md), at the versions the list
 # pins; a version apt doesn't have fails the build. Each one's programs move to /opt/mek/packages/<name>, and /usr/bin
