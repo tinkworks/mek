@@ -20,8 +20,10 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import brotli
@@ -89,21 +91,29 @@ def page(out, light, dark):
     return filled
 
 
+def compress_one(path):
+    raw = path.read_bytes()
+    br = brotli.compress(raw, quality=11)
+    gz = gzip.compress(raw, compresslevel=9, mtime=0)
+    path.with_name(path.name + ".br").write_bytes(br)
+    path.with_name(path.name + ".gz").write_bytes(gz)
+    return path, len(raw), len(gz), len(br)
+
+
 def compress(out):
+    files = [p for p in out.rglob("*") if p.is_file() and p.suffix in COMPRESSED]
+    # Brotli 11 of the two `main` wasms is most of this script's time: biggest first, one thread per
+    # core (the compressors release the GIL), so the largest files overlap instead of queueing.
+    files.sort(key=lambda p: (-p.stat().st_size, p.name))
     total = {"raw": 0, "br": 0, "gzip": 0}
-    for path in sorted(out.rglob("*")):
-        if not path.is_file() or path.suffix not in COMPRESSED:
-            continue
-        raw = path.read_bytes()
-        br = brotli.compress(raw, quality=11)
-        gz = gzip.compress(raw, compresslevel=9, mtime=0)
-        path.with_name(path.name + ".br").write_bytes(br)
-        path.with_name(path.name + ".gz").write_bytes(gz)
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
+        done = list(pool.map(compress_one, files))
+    for path, raw, gz, br in sorted(done, key=lambda d: d[0]):
         if path.suffix == ".wasm" and path.name.startswith("app_bg"):
-            print(f"{path.name}: {len(raw):,} B raw, {len(gz):,} gzip -9, {len(br):,} Brotli 11")
-        total["raw"] += len(raw)
-        total["br"] += len(br)
-        total["gzip"] += len(gz)
+            print(f"{path.name}: {raw:,} B raw, {gz:,} gzip -9, {br:,} Brotli 11")
+        total["raw"] += raw
+        total["br"] += br
+        total["gzip"] += gz
     return total
 
 

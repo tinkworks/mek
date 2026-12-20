@@ -85,11 +85,11 @@ jobs:
         # shared-cpu-8x Fly builder (2026-12-19) it was still compiling after 28 min, with most of the web stage left.
         #
         # The web app (ci/Dockerfile's `web` and `first` stages) is most of that time and changes far less often than
-        # the server. Its inputs are app/ and the Rune and wasm-bindgen versions in ci/Dockerfile: their hash goes on
-        # the machine as MEK_APP_KEY, and when the live machine already has this key, its image's /app is reused
-        # (`APP_FROM`) and those stages are skipped.
+        # the server. Its inputs (scripts/ci/web-key.sh: app/, the crates it compiles, those two stages' text with the
+        # Rune and wasm-bindgen versions) are hashed into MEK_APP_KEY on the machine, and when the live machine already
+        # has this key, its image's /app is reused (`APP_FROM`) and those stages are skipped.
         run: |
-          key="$(git rev-parse HEAD:app)-$(grep -E '^ARG (RUNE_REV|WASM_BINDGEN)=' ci/Dockerfile | sha256sum | cut -c1-16)"
+          key="$(scripts/ci/web-key.sh)"
           live="$(flyctl machines list --app "$FLY_APP" --json \
             | jq -r --arg key "$key" 'map(select(.config.env.MEK_APP_KEY == $key)) | .[0].config.image // empty')" || live=""
           reuse=()
