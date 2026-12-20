@@ -164,8 +164,8 @@ const KIND_OPTIONS: &[&str] = &["cfg", "env", "features", "incremental", "noDefa
 /// What kind of build a call is, so it takes the slot whose target directory is warm for it: the function and the
 /// options that change what cargo compiles. Test shards over different packages are one kind, and so are a call with
 /// `incremental: true` and one that says nothing: on a slot both build incrementally (`apps/mek/src/cmd/job/incremental.rs`).
-pub(crate) fn kind(function: &str, arguments: &Value) -> String {
-    let options: Map<String, Value> = arguments.as_object().map_or_default(|o| {
+pub(crate) fn kind(function: &str, options: Option<&Map<String, Value>>) -> String {
+    let options: Map<String, Value> = options.map_or_default(|o| {
         o.iter()
             .filter(|(k, v)| KIND_OPTIONS.contains(&k.as_str()) && !(*k == "incremental" && **v == Value::Bool(true)))
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -695,6 +695,11 @@ mod tests {
             assert!(run("test", json!({"partition": bad})).is_err(), "{bad}");
         }
         assert_eq!(kind("test", &json!({"partition": "1/2"})), kind("test", &json!({"partition": "2/2"})), "shares are one kind");
+    }
+
+    /// [`super::kind`] of a call with these options.
+    fn kind(function: &str, options: &Value) -> String {
+        super::kind(function, options.as_object())
     }
 
     #[test]

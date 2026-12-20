@@ -19,12 +19,16 @@ use mek_machines::job::Spec;
 
 const VARIABLE: &str = "CARGO_INCREMENTAL";
 
-/// The most a kept target directory's `incremental/` directories hold after a job: a choice, not a measurement, that
-/// leaves most of a 100 GB slot to the build itself.
+/// The most a kept target directory's `incremental/` directories hold when a job's command starts: a choice, not a
+/// measurement, that leaves most of a 100 GB slot to the build itself.
 pub(super) const MAX_STATE: u64 = 10 << 30;
 
 /// How much of the end of a command's stderr is kept for [`stale`]: cargo stops soon after the first failure.
 pub(super) const MAX_STDERR: usize = 256 << 10;
+
+/// Where state is renamed to, beside its `incremental/`, before it is deleted: a machine can stop at any moment, and
+/// rustc crashes on a crate's state that is half there.
+const DROPPED: &str = "incremental.dropped";
 
 /// How deep below the target directory an `incremental/` is: `llvm-cov-target/<triple>/<profile>/incremental`.
 const DEPTH: usize = 4;
@@ -69,7 +73,8 @@ pub(super) fn stale(exit: Option<i32>, stderr: &str) -> Option<Stale> {
         return Some(Stale { why: "a crate's metadata is stale", crates });
     }
     let ice = stderr.lines().any(|l| l.starts_with("error: internal compiler error") || l.starts_with("thread 'rustc'"));
-    let incremental = ["rustc_incremental", "dep graph", "dep-graph", "incremental compilation error"];
+    // The last is a lost `query-cache.bin`: only its backtrace names `rustc_incremental`, and that can be off.
+    let incremental = ["rustc_incremental", "dep graph", "dep-graph", "incremental compilation error", "failed to load disk-cached value"];
     (ice && incremental.iter().any(|s| stderr.contains(s)))
         .then(|| Stale { why: "rustc crashed on its incremental state", crates: BTreeSet::new() })
 }
@@ -77,7 +82,7 @@ pub(super) fn stale(exit: Option<i32>, stderr: &str) -> Option<Stale> {
 /// Drops every `incremental/` under `target`, and the build of each crate `stale` names, so cargo builds it again.
 pub(super) fn drop_state(target: &Path, stale: &Stale) -> std::io::Result<()> {
     for state in states(target) {
-        std::fs::remove_dir_all(&state)?;
+        discard(&state, &state)?;
         let Some(profile) = state.parent().filter(|_| !stale.crates.is_empty()) else { continue };
         // cargo's fingerprints: `.fingerprint/<package>-<hash>`, or `build/<package>/<hash>` in its newer layout.
         for dir in [profile.join(".fingerprint"), profile.join("build")] {
@@ -91,6 +96,23 @@ pub(super) fn drop_state(target: &Path, stale: &Stale) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Deletes `path`, an `incremental/` directory (`state`) or a crate's in it, so that it is there whole or not at all
+/// whenever this is cut off. What an earlier one left goes first.
+fn discard(path: &Path, state: &Path) -> std::io::Result<()> {
+    let dropped = state.with_file_name(DROPPED);
+    clear(&dropped)?;
+    std::fs::rename(path, &dropped)?;
+    std::fs::remove_dir_all(dropped)
+}
+
+/// Deletes `dir` when it is there.
+fn clear(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Whether cargo's directory `name` is of the package that rustc calls `krate`.
 fn is_build_of(name: &str, krate: &str) -> bool {
     let name = name.replace('-', "_");
@@ -101,20 +123,23 @@ fn is_build_of(name: &str, krate: &str) -> bool {
 /// Holds `target`'s `incremental/` directories to `max` bytes together, dropping the crates' state that was written
 /// longest ago first. How many bytes it dropped.
 pub(super) fn prune(target: &Path, max: u64) -> std::io::Result<u64> {
-    let mut crates: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
-    for (path, _) in states(target).iter().flat_map(|state| directories(state)) {
-        let written = std::fs::symlink_metadata(&path)?.modified()?;
-        let size = size(&path);
-        crates.push((written, path, size));
+    let mut crates: Vec<(SystemTime, PathBuf, PathBuf, u64)> = Vec::new();
+    for state in states(target) {
+        clear(&state.with_file_name(DROPPED))?;
+        for (path, _) in directories(&state) {
+            let written = std::fs::symlink_metadata(&path)?.modified()?;
+            let size = size(&path);
+            crates.push((written, path, state.clone(), size));
+        }
     }
     crates.sort();
-    let mut total = crates.iter().fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size));
+    let mut total = crates.iter().fold(0u64, |sum, (.., size)| sum.saturating_add(*size));
     let mut dropped = 0u64;
-    for (_, path, size) in crates {
+    for (_, path, state, size) in crates {
         if total <= max {
             break;
         }
-        std::fs::remove_dir_all(&path)?;
+        discard(&path, &state)?;
         total = total.saturating_sub(size);
         dropped = dropped.saturating_add(size);
     }
@@ -132,7 +157,7 @@ fn states(target: &Path) -> Vec<PathBuf> {
             match name.as_str() {
                 "incremental" => found.push(path),
                 // Large, and never above one.
-                ".fingerprint" | "build" | "deps" | "doc" | "examples" => {}
+                DROPPED | ".fingerprint" | "build" | "deps" | "doc" | "examples" => {}
                 _ => next.push(path),
             }
         }
@@ -223,6 +248,9 @@ mod tests {
         assert!(stale(Some(101), ice).is_some_and(|s| s.crates.is_empty()));
         let fingerprints = "error: internal compiler error: encountered incremental compilation error with type_of(a)\n";
         assert!(stale(Some(1), fingerprints).is_some());
+        // With `RUST_BACKTRACE=0`, the state's file that is missing is all it says.
+        let lost = "thread 'rustc' (9) panicked at compiler/rustc_query_impl/src/incremental.rs:1:2:\nerror: internal compiler error: failed to load disk-cached value for green node\n";
+        assert!(stale(Some(101), lost).is_some());
         assert_eq!(stale(Some(0), ice), None, "it passed");
         assert_eq!(stale(None, ice), None, "killed, or out of time");
 
@@ -268,6 +296,24 @@ mod tests {
         assert!(!debug.join(".fingerprint/mek-core-0123456789abcdef").exists() && !debug.join("build/mek-core").exists());
         assert!(debug.join(".fingerprint/mek-core-extra-0123456789abcdef").exists() && debug.join("deps/libmek_core.rlib").exists());
         drop_state(&scratch.path().join("none"), &of(&[])).expect("nothing to drop");
+    }
+
+    /// A machine that stopped while state was being deleted (#451's review).
+    #[test]
+    fn what_a_cut_off_delete_left_goes_first() {
+        let scratch = Scratch::new("incremental-cut-off");
+        let debug = scratch.path().join("debug");
+        let left = debug.join(DROPPED);
+        file(&debug.join("incremental/a-1/s-x/dep-graph.bin"), 10);
+        file(&left.join("s-x/dep-graph.bin"), 10);
+        assert_eq!(prune(scratch.path(), 10).expect("fits"), 0, "what was left isn't counted");
+        assert!(!left.exists() && debug.join("incremental/a-1").exists());
+        file(&left.join("s-x/dep-graph.bin"), 10);
+        assert_eq!(prune(scratch.path(), 0).expect("pruned"), 10);
+        assert!(!left.exists() && !debug.join("incremental/a-1").exists());
+        file(&left.join("s-x/dep-graph.bin"), 10);
+        drop_state(scratch.path(), &Stale { why: "", crates: BTreeSet::new() }).expect("dropped");
+        assert!(!left.exists() && !debug.join("incremental").exists());
     }
 
     #[cfg(unix)]

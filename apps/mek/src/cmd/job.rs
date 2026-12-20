@@ -161,16 +161,15 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let running = Instant::now();
     let workdir = src.join(&spec.workspace);
     let target = incremental::where_kept(&mut spec, job_cache().as_deref());
+    // Before the command and not after the report, which is when mek stops a slot's machine.
+    if let Some(target) = &target {
+        prune(target, &host);
+    }
     let executed = execute_kept(&spec, target.as_deref(), &workdir, &home, &host, &mek).await;
     drop(proxy);
     let (ending, exit, summary) = ended(executed, &spec);
     phases.run_ms = ms(running.elapsed());
-    let reported = mek.report(&Report { ending, exit, summary, phases }).await;
-    // After the report, so the answer doesn't wait for it: the slot's next job does, until this process ends.
-    if let Some(target) = target {
-        prune(&target, &host);
-    }
-    reported
+    mek.report(&Report { ending, exit, summary, phases }).await
 }
 
 /// Holds the incremental state in `target` under its limit; a failure is only logged.
