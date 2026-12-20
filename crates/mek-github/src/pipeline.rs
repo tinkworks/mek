@@ -225,9 +225,16 @@ const NAME_MAX: usize = 200;
 /// The one check mek posts on a commit for a pipeline run (owner, 2026-12-19): the run's verdict, every job in a
 /// table, then what each job said, open when it failed and folded when it didn't. One check instead of one per job
 /// spends one GitHub write per commit; each job's own check stays in mek's API and app.
-pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
+///
+/// `note` is a line for the top of the summary (whose pull requests a merge group holds). It goes into the text that is
+/// shared out under [`summary::MAX`], so that whatever the jobs said, the check fits.
+pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>) -> Verdict {
     let mut verdict = run_verdict(run);
     if jobs.is_empty() {
+        if let Some(note) = note {
+            let said = std::mem::take(&mut verdict.summary);
+            verdict.summary = if said.is_empty() { note.to_owned() } else { format!("{note}\n\n{said}") };
+        }
         return verdict;
     }
     match jobs.iter().filter(|job| on_cranelift(job)).count() {
@@ -257,7 +264,12 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     }
     // The table says more than the run's short list of jobs, so it takes its place.
     let short = job_list(jobs.iter());
-    let mut prefix = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end().to_owned();
+    let said = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end();
+    let mut prefix = match note {
+        Some(note) if said.is_empty() => note.to_owned(),
+        Some(note) => format!("{note}\n\n{said}"),
+        None => said.to_owned(),
+    };
     if !prefix.is_empty() {
         prefix.push_str("\n\n");
     }
@@ -2610,7 +2622,7 @@ mod tests {
         let timing = json!({ "timing": { "start_ms": 1_000, "report_ms": 10_000, "settle_ms": 1_340 } });
         timed.answer = Some(Answer::new(Outcome::Passed, timing, "Fine.").expect("an answer"));
         let jobs = [timed, job(2, Outcome::Failed, &long), job(3, Outcome::Failed, &long)];
-        let verdict = run_verdict_with_jobs(&run, &jobs);
+        let verdict = run_verdict_with_jobs(&run, &jobs, None);
         assert_eq!(verdict.conclusion, Conclusion::Failure);
         let summary = &verdict.summary;
         assert!(summary.len() <= summary::MAX, "{} bytes", summary.len());
@@ -2629,7 +2641,7 @@ mod tests {
         let on = |id, outcome, codegen: &str| Job { arguments: json!([{ "codegen": codegen }]), ..job(id, outcome, "") };
         let jobs = [on(1, Outcome::Passed, "cranelift"), on(2, Outcome::Skipped, "cranelift"), on(3, Outcome::Passed, "llvm")];
         assert_eq!(jobs.each_ref().map(|j| job_verdict(j).title), ["passed (Cranelift, not LLVM)", "skipped", "passed"]);
-        let verdict = run_verdict_with_jobs(&run, &jobs);
+        let verdict = run_verdict_with_jobs(&run, &jobs, None);
         assert_eq!(verdict.title, "Failed, 1 job on Cranelift, not LLVM");
         assert!(verdict.summary.contains("| passed | passed (Cranelift, not LLVM) |"), "{}", verdict.summary);
     }

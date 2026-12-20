@@ -800,6 +800,11 @@ impl State {
             return ok(&json!({"default_branch": DEFAULT_BRANCH, "id": REPOSITORY_ID}));
         }
         if *method == Method::POST && path == "/check-runs" {
+            // GitHub refuses a check whose summary or text is over 65,535 bytes, as it does a title over 255.
+            let too_long = |field: &str| body["output"][field].as_str().is_some_and(|text| text.len() > crate::summary::MAX);
+            if too_long("summary") || too_long("text") {
+                return refused(StatusCode::UNPROCESSABLE_ENTITY);
+            }
             if matches!(self.trouble.front(), Some(Trouble::Overtaken(_)))
                 && let Some(Trouble::Overtaken(first)) = self.trouble.pop_front()
             {

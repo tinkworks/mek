@@ -991,10 +991,7 @@ impl<S: Sleeper> Worker<S> {
             return Ok(None);
         }
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
-        let mut verdict = pipeline::run_verdict_with_jobs(&run, &jobs);
-        if let Some(note) = &subject.note {
-            verdict.summary = if verdict.summary.is_empty() { note.clone() } else { format!("{note}\n\n{}", verdict.summary) };
-        }
+        let verdict = pipeline::run_verdict_with_jobs(&run, &jobs, subject.note.as_deref());
         let id = crate::rerun::with_round(&id, run.about.round);
         github.post_check(subject.head, VERDICT, &id, &verdict, receipt(job)).await?;
         if let Some(mut timing) = timing {
@@ -2098,6 +2095,8 @@ mod tests {
     struct Scripted {
         ending: fn(&mek_machines::job::Spec) -> Option<mek_machines::job::Ending>,
         specs: std::sync::Mutex<Vec<mek_machines::job::Spec>>,
+        /// Once set, every machine fails with a log of 100,000 bytes.
+        loud: std::sync::atomic::AtomicBool,
     }
 
     impl crate::Machines for Scripted {
@@ -2109,7 +2108,8 @@ mod tests {
             _size: mek_machines::Size,
             spec: mek_machines::job::Spec,
         ) -> crate::Running {
-            let ending = (self.ending)(&spec);
+            let loud = self.loud.load(std::sync::atomic::Ordering::SeqCst);
+            let ending = if loud { Some(mek_machines::job::Ending::Failed) } else { (self.ending)(&spec) };
             mek_core::clock::lock(&self.specs).push(spec);
             let report = ending.map(|ending| mek_machines::job::Report {
                 ending,
@@ -2125,7 +2125,7 @@ mod tests {
                 id: "job00001".to_owned(),
                 machine: mek_machines::MachineId("m1".to_owned()),
                 report,
-                log: b"test a::b ... ok\n".to_vec(),
+                log: if loud { "a line of a long log\n".repeat(5_000).into_bytes() } else { b"test a::b ... ok\n".to_vec() },
                 dropped: 0,
                 cost: mek_machines::Cents(10),
                 over: None,
@@ -2159,7 +2159,7 @@ mod tests {
             };
             app.worker.fetch_cache = Some(Arc::new(mek_machines::store::Bucket::from_env(env).expect("a bucket")));
         }
-        let machines = Arc::new(Scripted { ending, specs: std::sync::Mutex::default() });
+        let machines = Arc::new(Scripted { ending, specs: std::sync::Mutex::default(), loud: false.into() });
         app.worker.machines = Some(machines.clone());
         (app, machines)
     }
@@ -2486,7 +2486,11 @@ mod tests {
         assert!(app.named().contains(&"mek failure".to_owned()), "{:?}", app.named());
         let mut app = group_app(&lockfile("three"));
         app.github.file_at(&sha(3), crate::pipeline::FILE, TWO_SHARES);
-        let machines = Arc::new(Scripted { ending: |_| Some(mek_machines::job::Ending::Passed), specs: std::sync::Mutex::default() });
+        let machines = Arc::new(Scripted {
+            ending: |_| Some(mek_machines::job::Ending::Passed),
+            specs: std::sync::Mutex::default(),
+            loud: false.into(),
+        });
         app.worker.machines = Some(machines.clone());
         app.worker.fetch_cache = Some(Arc::new(
             mek_machines::store::Bucket::from_env(|n| {
@@ -5026,6 +5030,20 @@ mod tests {
         store.end(held, mek_runs::Ending::Broken, "").await.expect("end");
         assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 0);
         assert!(app.group_summary().contains("not known"), "{}", app.group_summary());
+    }
+
+    /// The line that says whose group it is is inside GitHub's limit with the rest: with long logs from two machine jobs
+    /// the check fits (the fake refuses one over 65,535 bytes, as GitHub does), and the verdict is posted.
+    #[tokio::test]
+    async fn a_groups_check_with_long_logs_still_fits_with_the_line_about_its_pull_requests() {
+        let (app, machines) = queued_app(r#"await Promise.all([shellTest({ paths: ["a"] }), shellTest({ paths: ["b"] })]);"#).await;
+        machines.loud.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 2);
+        let summary = app.group_summary();
+        assert!(summary.starts_with("Pull requests in this group: #5."), "{}", &summary[..80]);
+        assert!(summary.len() <= crate::summary::MAX, "{} bytes", summary.len());
+        assert!(summary.len() > crate::summary::MAX / 2, "the logs were long: {} bytes", summary.len());
+        assert!(app.named().contains(&format!("mek failure on {}", sha(0x30))), "posted, red: {:?}", app.named());
     }
 
     /// What names the commit or the base is another job's, and the group runs it again: here a workflow's run.
