@@ -1274,8 +1274,8 @@ pub mod conformance {
         {
             level(trust, person, to).await;
         }
-        level(trust, "ned", Level::Maintainer).await;
-        let (lia, lou, lyn, lex, tia, ned) = (who("lia"), who("lou"), who("lyn"), who("lex"), who("tia"), who("ned"));
+        level(trust, "nat", Level::Maintainer).await;
+        let (lia, lou, lyn, lex, tia, nat) = (who("lia"), who("lou"), who("lyn"), who("lex"), who("tia"), who("nat"));
         let tia_name = name("tia");
         let limit_of = async |person: &Name| store.limit_of(&acme, person).await.expect("limit");
         let report =
@@ -1345,21 +1345,21 @@ pub mod conformance {
 
         // A maintainer lifts it: only a maintainer, never for themselves, never an agent; logged; the report stays.
         assert_eq!(refused_lift(store.lift(&acme, &tia_name, &lia).await), Refused::NotMaintainer);
-        assert_eq!(refused_lift(store.lift(&acme, &name("ned"), &ned).await), Refused::OwnLimit);
-        let bot = Principal::agent(name("waaagh"), name("ned"), name("g1"));
+        assert_eq!(refused_lift(store.lift(&acme, &name("nat"), &nat).await), Refused::OwnLimit);
+        let bot = Principal::agent(name("waaagh"), name("nat"), name("g1"));
         assert_eq!(refused_lift(store.lift(&acme, &tia_name, &bot).await), Refused::Invalid(Invalid::Agent));
-        assert_eq!(refused_lift(store.lift(&acme, &name("zed"), &ned).await), Refused::NotLimited);
+        assert_eq!(refused_lift(store.lift(&acme, &name("zed"), &nat).await), Refused::NotLimited);
         clock.advance(hour);
-        let lifted = store.lift(&acme, &tia_name, &who("Ned")).await.expect("lifted");
+        let lifted = store.lift(&acme, &tia_name, &who("Nat")).await.expect("lifted");
         assert_eq!(lifted.report, again.id);
         assert_eq!(limit_of(&tia_name).await, None);
         let stored = store.about(&p, &tia_name, MAX_LIST, false, None).await.expect("about");
         let stored = stored.iter().find(|e| e.id == again.id).expect("the report stays");
-        assert_eq!(stored.lifted.as_ref().map(|l| (l.by.as_str(), l.at_ms)), Some(("ned", ms(clock))));
+        assert_eq!(stored.lifted.as_ref().map(|l| (l.by.as_str(), l.at_ms)), Some(("nat", ms(clock))));
         assert_eq!(stored.statement, again.statement, "the report is whole");
         let log = actions.log(&target(&p, again.id), action::MAX_LOG).await.expect("log");
-        assert_eq!((log.len(), log[0].action.what.as_str(), &log[0].action.principal), (1, LIFT, &ned));
-        assert_eq!(refused_lift(store.lift(&acme, &tia_name, &ned).await), Refused::NotLimited, "once");
+        assert_eq!((log.len(), log[0].action.what.as_str(), &log[0].action.principal), (1, LIFT, &nat));
+        assert_eq!(refused_lift(store.lift(&acme, &tia_name, &nat).await), Refused::NotLimited, "once");
         // Lifted, no report restarts it within a day of the lift; after that one may.
         assert_eq!(report(&lyn, "tia").await.expect("recorded").statement.limit, None);
         clock.advance(Duration::from_millis(COOLDOWN_MS));
@@ -1387,14 +1387,14 @@ pub mod conformance {
         assert_eq!(limit_of(&ira).await.map(|l| l.until_ms), Some(ends(by_mo.at_ms)));
 
         // A report hidden during the day ends its limit; shown again within the day, it runs again.
-        let mia = who("ned");
+        let mia = who("nat");
         store.hide(&p, by_mo.id, &mia, true).await.expect("hidden");
         assert_eq!(limit_of(&ira).await, None);
         store.hide(&p, by_mo.id, &mia, false).await.expect("shown");
         assert!(limit_of(&ira).await.is_some());
 
         // Never a maintainer or the owner: a report about one carries none, and one promoted meanwhile is none.
-        for subject in ["ned", "olive"] {
+        for subject in ["nat", "olive"] {
             assert_eq!(report(&lia, subject).await.expect("recorded").statement.limit, None, "{subject}");
         }
         level(trust, "pia", Level::Vetted).await;
