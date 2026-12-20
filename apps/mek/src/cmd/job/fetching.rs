@@ -267,7 +267,8 @@ pub(super) async fn save(cache: &Cache, t: &Tools<'_>) {
     reason = "once per saved cache: tar packs it, split cuts it and curl puts it, which no library here does"
 )]
 fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, t: &Tools<'_>) -> anyhow::Result<(u64, usize)> {
-    let _ = std::fs::remove_dir_all(dir);
+    // Whatever is there, a plain file too: a path that isn't a directory would stop every later save.
+    super::remove_any(dir)?;
     super::make_private(dir)?;
     let mut tar = Command::new("tar")
         .args(["-cf", "-", "-C"])

@@ -208,7 +208,19 @@ pub struct NewRun {
     pub round: i32,
 }
 
+/// The `round` of a run of main's own push. A merge group's run is `Scope::Main` too, and the queue moves main to
+/// the group's commit, so the two can be about the same files: the round tells them apart, and the push's run
+/// is never taken for the group's (docs/design.md, "Who may write the cache"). No run is repeated on purpose
+/// this often.
+pub const PUSH_ROUND: i32 = i32::MAX;
+
 impl NewRun {
+    /// Whether this is a run of a push to main, not a merge group's or a pull request's.
+    #[must_use]
+    pub fn is_push(&self) -> bool {
+        self.scope == Scope::Main && self.round == PUSH_ROUND
+    }
+
     fn check(&self) -> Result<(), Error> {
         self.repository.number()?;
         let name = &self.repository.name;

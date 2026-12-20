@@ -151,6 +151,8 @@ pub struct Listed {
     pub job: Option<String>,
     /// Where it is in its life.
     pub state: State,
+    /// Whether it works for one job after another (a warm slot or a spare), so that its label can be an earlier job's.
+    pub reused: bool,
 }
 
 /// What a machine is doing about one job, as [`List::look`] and [`List::end`] find it.

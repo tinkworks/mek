@@ -42,6 +42,8 @@ pub struct Swept {
     pub kept: usize,
     /// The open runs that the kept bookings are for, this mek's own jobs apart: when one ends, a sweep may find more.
     pub runs: BTreeSet<i64>,
+    /// When a sweep can first tell more of a booking whose machine may still be on its way, since the Unix epoch.
+    pub later: Option<Duration>,
     /// Machines without mek's label, left alone.
     pub foreign: usize,
     /// Bookings, and machines by their label, that were left because mek can't tell, each with the reason.
@@ -67,7 +69,7 @@ const ON_WAY: &str = "its run has ended, but its machine may still be on its way
 const RELABELED: &str = "its machine works under another label";
 const SHARED: &str = "another open booking names its machine";
 const NO_BOOKING: &str = "its label has no booking here";
-const UNPLACED: &str = "its booking is closed, but an open one has no machine yet, and this could be it";
+const UNPLACED: &str = "nobody waits for its job, but another open booking has no machine yet, and this could be its";
 
 /// One sweep of `provider`'s machines and the open bookings. `board` has the jobs this mek waits for, `now` is the time
 /// since the Unix epoch, and `runs` tells the run of each of the jobs it is given, leaving out those it doesn't know.
@@ -106,7 +108,7 @@ where
         protected.extend(b.machine.as_deref());
         unplaced |= b.machine.is_none() && !listed.iter().any(|m| m.job.as_ref() == Some(&b.id));
     }
-    let sweep = Sweep { provider, bookings, protected };
+    let sweep = Sweep { provider, bookings, protected, unplaced };
     for b in unknown {
         sweep.unknown(b, &mut swept).await;
     }
@@ -118,7 +120,7 @@ where
         match m.job.as_deref().filter(|j| !j.is_empty()) {
             None => swept.foreign = swept.foreign.saturating_add(1),
             Some(id) if !ids.contains(id) && matches!(m.state, State::Starting | State::Running) => {
-                sweep.closed(&m.id, id, unplaced, &mut swept).await;
+                sweep.closed(m, id, &mut swept).await;
             }
             Some(_) => {}
         }
@@ -130,6 +132,8 @@ struct Sweep<'a, P> {
     provider: &'a P,
     bookings: &'a dyn Bookings,
     protected: BTreeSet<&'a str>,
+    /// A booking that stays open has no machine yet: a reused one could be its, whose label didn't go on.
+    unplaced: bool,
 }
 
 impl<P: List> Sweep<'_, P> {
@@ -140,9 +144,9 @@ impl<P: List> Sweep<'_, P> {
             return;
         };
         match self.provider.look(&machine, &b.id).await {
-            Ok(Work::Over { cost, .. }) => self.close(b, Some(cost), swept).await,
+            Ok(Work::Over { cost, .. }) => self.close(b, cost, swept).await,
             // It has run another job since, or is gone.
-            Ok(Work::Another { running: false }) | Err(ProviderError::Unknown(_)) => self.close(b, Some(b.most), swept).await,
+            Ok(Work::Another { running: false }) | Err(ProviderError::Unknown(_)) => self.close(b, b.most, swept).await,
             Ok(Work::Going | Work::Another { running: true }) => swept.unsure.push((b.id.clone(), NO_RUN)),
             Err(e) => swept.failed.push((b.id.clone(), e.to_string())),
         }
@@ -151,14 +155,19 @@ impl<P: List> Sweep<'_, P> {
     /// An open booking whose run ended `at`: nobody waits for its machine.
     async fn over(&self, b: &Booked, at: Option<Duration>, listed: &[Listed], now: Duration, swept: &mut Swept) {
         let mut machines: BTreeSet<MachineId> = b.machine.clone().map(MachineId).into_iter().collect();
-        machines.extend(listed.iter().filter(|m| m.job.as_ref() == Some(&b.id) && m.state != State::Stopped).map(|m| m.id.clone()));
+        // A stopped one that is reused may have its label for a start that is still on its way, or that was refused.
+        let its = |m: &&Listed| m.job.as_ref() == Some(&b.id) && (m.state != State::Stopped || !m.reused);
+        machines.extend(listed.iter().filter(its).map(|m| m.id.clone()));
         if machines.is_empty() {
-            if at.is_none_or(|at| now.saturating_sub(at) < ON_ITS_WAY) {
+            let tells = at.map(|at| at.saturating_add(ON_ITS_WAY));
+            if tells.is_none_or(|tells| now < tells) {
                 swept.unsure.push((b.id.clone(), ON_WAY));
+                swept.later = swept.later.into_iter().chain(tells).min();
                 return;
             }
             match self.provider.made_for(&b.id).await {
-                Ok(made) if made.is_empty() => return self.close(b, None, swept).await,
+                // No proof that none started: its slot may have gone on to another job, or the provider forgot it.
+                Ok(made) if made.is_empty() => return self.close(b, b.most, swept).await,
                 Ok(made) => machines.extend(made),
                 Err(e) => return swept.failed.push((b.id.clone(), e.to_string())),
             }
@@ -169,6 +178,11 @@ impl<P: List> Sweep<'_, P> {
             let here = match self.provider.look(&machine, &b.id).await {
                 Ok(Work::Going) if self.protected.contains(machine.0.as_str()) => {
                     swept.unsure.push((b.id.clone(), SHARED));
+                    left = true;
+                    continue;
+                }
+                Ok(Work::Going) if self.unplaced && listed.iter().any(|m| m.id == machine && m.reused) => {
+                    swept.unsure.push((b.id.clone(), UNPLACED));
                     left = true;
                     continue;
                 }
@@ -198,16 +212,17 @@ impl<P: List> Sweep<'_, P> {
             cost = Cents(cost.0.saturating_add(here.0));
         }
         if !left {
-            self.close(b, Some(cost), swept).await;
+            self.close(b, cost, swept).await;
         }
     }
 
     /// A running machine whose label `id` is of no open booking.
-    async fn closed(&self, machine: &MachineId, id: &str, unplaced: bool, swept: &mut Swept) {
+    async fn closed(&self, m: &Listed, id: &str, swept: &mut Swept) {
+        let machine = &m.id;
         let why = match self.bookings.get(id).await {
             Ok(Some(b)) if !b.closed => return,
             Ok(Some(_)) if self.protected.contains(machine.0.as_str()) => SHARED,
-            Ok(Some(_)) if unplaced => UNPLACED,
+            Ok(Some(_)) if self.unplaced && m.reused => UNPLACED,
             Ok(Some(_)) => {
                 match self.provider.end(machine, id).await {
                     Ok(Work::Over { stopped: true, .. }) => swept.stopped.push((machine.clone(), id.to_owned())),
@@ -222,14 +237,10 @@ impl<P: List> Sweep<'_, P> {
         swept.unsure.push((id.to_owned(), why));
     }
 
-    /// Closes `b`, at no cost when no machine was made for it. One that its own job closed meanwhile keeps its cost.
-    async fn close(&self, b: &Booked, cost: Option<Cents>, swept: &mut Swept) {
-        let closed = match cost {
-            Some(cost) => self.bookings.settle(&b.id, cost).await,
-            None => self.bookings.release(&b.id).await,
-        };
-        match closed {
-            Ok(()) => swept.closed.push((b.id.clone(), cost.unwrap_or(Cents::ZERO))),
+    /// Closes `b` at `cost`. One that its own job closed meanwhile keeps its cost.
+    async fn close(&self, b: &Booked, cost: Cents, swept: &mut Swept) {
+        match self.bookings.settle(&b.id, cost).await {
+            Ok(()) => swept.closed.push((b.id.clone(), cost)),
             Err(e) => swept.failed.push((b.id.clone(), e.to_string())),
         }
     }
@@ -365,25 +376,90 @@ mod tests {
         w.book("notime01", RunState::Ended(None)).await;
         let swept = w.sweep().await;
         let unsure = vec![("justnow1".to_owned(), ON_WAY), ("notime01".to_owned(), ON_WAY)];
-        assert_eq!(swept, Swept { kept: 1, runs: BTreeSet::from([7]), unsure, ..Swept::default() });
+        let later = Some(w.clock.unix().saturating_add(ON_ITS_WAY));
+        assert_eq!(swept, Swept { kept: 1, runs: BTreeSet::from([7]), unsure, later, ..Swept::default() });
         for id in ["starting", "justnow1", "notime01"] {
             assert_eq!(w.booked(id).await, OPEN, "{id}");
         }
     }
 
-    /// Long after the run ended: no machine was made, or one was whose start got no answer and that has ended since.
+    /// mek died between a machine's start and the write that names it, and the machine ended by itself. While its start may
+    /// still be on its way nothing is closed; then it closes at the machine's cost.
     #[tokio::test]
-    async fn a_booking_without_a_machine_is_closed_once_none_can_come() {
+    async fn a_machine_that_ended_before_its_booking_named_it_is_paid() {
         let mut w = World::new().await;
-        w.book("nevermad", w.ended()).await;
+        w.book("cutoff01", w.ended()).await;
+        let slot = w.start("cutoff01").await;
+        w.provider.reuse(&slot, "cutoff01");
+        w.clock.advance(Duration::from_mins(10));
+        w.provider.exit(&slot, false);
+        let swept = w.sweep().await;
+        assert_eq!((&swept.unsure, &swept.closed), (&vec![("cutoff01".to_owned(), ON_WAY)], &vec![]));
+        assert_eq!(swept.later, Some(w.clock.unix().saturating_add(Duration::from_mins(5))), "when it can be told");
+        w.clock.advance(Duration::from_mins(5));
+        assert_eq!(w.sweep().await.closed, vec![("cutoff01".to_owned(), Cents(2))]);
+    }
+
+    /// The same, but by then the slot has worked for another job, or the provider forgot the machine, or none was ever
+    /// made: these look alike, so none of them is free.
+    #[tokio::test]
+    async fn a_booking_is_never_closed_at_nothing_without_proof() {
+        let mut w = World::new().await;
+        for id in ["cutoff01", "cutoff02", "nevermad"] {
+            w.book(id, w.ended()).await;
+        }
+        let (slot, gone) = (w.start("cutoff01").await, w.start("cutoff02").await);
+        w.provider.reuse(&slot, "cutoff01");
+        w.provider.exit(&slot, false);
+        w.provider.forget(&gone);
+        assert_eq!(w.sweep().await.unsure.len(), 3);
+        w.provider.reuse(&slot, "another1");
+        w.provider.exit(&slot, false);
+        w.clock.advance(Duration::from_mins(30));
+        let swept = w.sweep().await;
+        assert_eq!((swept.unsure, swept.failed, swept.stopped), (vec![], vec![], vec![]));
+        for id in ["cutoff01", "cutoff02", "nevermad"] {
+            assert_eq!(w.booked(id).await, (true, Some(Cents(9))), "{id}: the most it could cost");
+        }
+    }
+
+    /// One made for this job alone is nobody else's: as soon as it has stopped, its cost is known.
+    #[tokio::test]
+    async fn a_stopped_machine_made_for_one_job_is_paid_at_once() {
+        let mut w = World::new().await;
+        w.book("cutoff01", w.ended()).await;
+        let machine = w.start("cutoff01").await;
+        w.clock.advance(Duration::from_mins(10));
+        w.provider.exit(&machine, false);
+        assert_eq!(w.sweep().await.closed, vec![("cutoff01".to_owned(), Cents(2))]);
+    }
+
+    /// One that removed itself is still known by its job.
+    #[tokio::test]
+    async fn a_booking_whose_lost_machine_is_still_known_closes_at_its_cost() {
+        let mut w = World::new().await;
         w.book("lostmade", w.ended()).await;
         let lost = w.start("lostmade").await;
         w.clock.advance(Duration::from_mins(30));
         w.provider.exit(&lost, true);
-        let swept = w.sweep().await;
-        assert_eq!((swept.unsure, swept.failed, swept.stopped), (vec![], vec![], vec![]));
-        assert_eq!(w.booked("nevermad").await, (true, None), "no machine, no cost");
+        w.sweep().await;
         assert_eq!(w.booked("lostmade").await, (true, Some(Cents(5))));
+    }
+
+    /// A slot runs on under an ended job's label, while a job of an open run has no machine yet: it could be that job's,
+    /// whose label didn't go on. A machine made for one job can't be.
+    #[tokio::test]
+    async fn a_reused_machine_is_kept_while_an_open_run_waits_for_one() {
+        let mut w = World::new().await;
+        let slot = w.run("first001", w.ended()).await;
+        w.provider.reuse(&slot, "first001");
+        let single = w.run("single01", w.ended()).await;
+        w.book("second01", RunState::Open(7)).await;
+        let swept = w.sweep().await;
+        assert_eq!(swept.unsure, vec![("first001".to_owned(), UNPLACED)]);
+        assert_eq!((swept.stopped, swept.runs), (vec![(single, "single01".to_owned())], BTreeSet::from([7])));
+        w.runs.insert("job-second01".to_owned(), w.ended());
+        assert_eq!(w.sweep().await.stopped, vec![(slot, "first001".to_owned())]);
     }
 
     #[tokio::test]
@@ -467,6 +543,7 @@ mod tests {
     async fn a_machine_that_runs_on_after_its_booking_closed_is_stopped() {
         let mut w = World::new().await;
         let machine = w.run("settled1", w.ended()).await;
+        w.provider.reuse(&machine, "settled1");
         w.bookings.settle("settled1", Cents(3)).await.expect("settled");
         // Another mek may be starting a job on it whose label isn't on yet.
         w.book("starting", RunState::Open(7)).await;

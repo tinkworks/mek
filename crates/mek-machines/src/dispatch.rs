@@ -100,6 +100,23 @@ pub enum DispatchError {
     Start(ProviderError),
 }
 
+/// What [`Dispatcher::settle_earlier`] found, and what it paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Earlier {
+    /// No booking: no earlier start dispatched it.
+    NoBooking,
+    /// Already closed.
+    Closed,
+    /// Open, and it names no machine: one may have started all the same, so it is left to the sweep.
+    Unnamed,
+    /// Its machine ended; paid what it cost.
+    Ended(Cents),
+    /// Its machine was running and is stopped; paid what it cost.
+    Stopped(Cents),
+    /// The provider has no such machine; paid the most it could cost.
+    Gone(Cents),
+}
+
 /// Starts machines for jobs, within each tenant's budget.
 pub struct Dispatcher<P> {
     provider: P,
@@ -158,10 +175,9 @@ impl<P: Provider> Dispatcher<P> {
                                 let _ = self.bookings.settle(&id, booked.most).await;
                             }
                         }
-                    } else {
-                        // Booked, never placed: nothing of it runs that the sweep won't stop by its label.
-                        let _ = self.bookings.release(&id).await;
                     }
+                    // One that names no machine may have started one all the same: it stays open for the sweep, which
+                    // finds the machine by its label.
                 }
                 // This key ran to its end already; its answer never reached the run. A new dispatch.
                 Some(_) => {}
@@ -169,6 +185,46 @@ impl<P: Provider> Dispatcher<P> {
         }
         let id = self.ids.next_id();
         self.start(id, request, limit).await
+    }
+
+    /// Settles what an earlier start of mek left of the job `key` of `tenant`, when its answer is no longer wanted (its
+    /// output, the archive, is in the store) and so no new dispatch will come to adopt it ([`Self::run`]'s arm
+    /// for an open booking). It starts nothing and waits for nothing: no booking, or a closed one, is left as it is;
+    /// an open one whose machine runs is stopped and paid at what it cost; one whose machine ended is paid at its
+    /// cost; one whose machine the provider no longer knows is paid at the most it could cost, so the limit holds;
+    /// one that names no machine is left to the sweep, as one may have started. A failure (the store, the provider) leaves the booking as it was, to be tried
+    /// again by the next call; nothing here retries on its own.
+    pub async fn settle_earlier(&self, tenant: &str, key: &str) -> Result<Earlier, DispatchError> {
+        let id = stable_id(tenant, key);
+        let Some(booked) = self.bookings.get(&id).await? else { return Ok(Earlier::NoBooking) };
+        if booked.closed {
+            return Ok(Earlier::Closed);
+        }
+        let Some(machine) = booked.machine.map(MachineId) else {
+            return Ok(Earlier::Unnamed);
+        };
+        let status = match self.provider.status(&machine).await {
+            Ok(status) => status,
+            Err(ProviderError::Unknown(_)) => {
+                self.bookings.settle(&id, booked.most).await?;
+                return Ok(Earlier::Gone(booked.most));
+            }
+            Err(error) => return Err(DispatchError::Start(error)),
+        };
+        if status.state == State::Stopped {
+            self.bookings.settle(&id, status.cost).await?;
+            return Ok(Earlier::Ended(status.cost));
+        }
+        // Still on: its job is done (the archive is there), and it is not paid for any longer than it takes to stop it.
+        self.provider.stop(&machine).await.map_err(DispatchError::Start)?;
+        let cost = match self.provider.status(&machine).await {
+            Ok(status) if status.state == State::Stopped => status.cost,
+            Ok(_) => return Err(DispatchError::Start(ProviderError::NotStopped(machine))),
+            Err(ProviderError::Unknown(_)) => booked.most,
+            Err(error) => return Err(DispatchError::Start(error)),
+        };
+        self.bookings.settle(&id, cost).await?;
+        Ok(Earlier::Stopped(cost))
     }
 
     /// Books, posts and starts job `id`, then [`Self::finish`]es it.
@@ -426,5 +482,100 @@ mod tests {
         let next = tokio::spawn(async move { d.run(keyed()).await });
         machine(&w, Duration::from_mins(1), Some(passed())).await;
         assert_ne!(next.await.expect("joined").expect("dispatched").id, job);
+    }
+
+    /// Starts the keyed job and stops mek in the middle of it: its booking is open and its machine runs.
+    async fn left_running(w: &World, key: &str) -> String {
+        let keyed = Request { key: Some(key.to_owned()), ..request(600) };
+        let d = w.dispatcher.clone();
+        let first = tokio::spawn(async move { d.run(keyed).await });
+        let id = stable_id("tinkworks", key);
+        while w.bookings.get(&id).await.expect("store").is_none_or(|b| b.machine.is_none()) {
+            tokio::task::yield_now().await;
+        }
+        first.abort();
+        id
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_start_that_booked_nothing_or_was_closed_is_left_alone() {
+        let w = world(100).await;
+        assert_eq!(w.dispatcher.settle_earlier("tinkworks", "none").await.expect("settled"), Earlier::NoBooking);
+        let id = left_running(&w, "closed").await;
+        w.bookings.settle(&id, Cents(1)).await.expect("closed");
+        assert_eq!(w.dispatcher.settle_earlier("tinkworks", "closed").await.expect("settled"), Earlier::Closed);
+        assert_eq!(w.bookings.get(&id).await.expect("store").expect("booked").cost, Some(Cents(1)), "its cost stays");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_start_whose_machine_runs_is_stopped_and_paid() {
+        let w = world(100).await;
+        let id = left_running(&w, "k").await;
+        let open = w.bookings.get(&id).await.expect("store").expect("booked");
+        assert!(!open.closed);
+        w.clock.advance(Duration::from_hours(1));
+        assert_eq!(w.dispatcher.settle_earlier("tinkworks", "k").await.expect("settled"), Earlier::Stopped(Cents(9)));
+        assert!(w.provider.running().is_empty(), "the machine is stopped");
+        let booked = w.bookings.get(&id).await.expect("store").expect("booked");
+        assert_eq!((booked.closed, booked.cost), (true, Some(Cents(9))), "not the {} at its maximum", open.most.0);
+        assert_eq!(w.dispatcher.settle_earlier("tinkworks", "k").await.expect("again"), Earlier::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_start_whose_machine_ended_is_paid_what_it_cost() {
+        let w = world(100).await;
+        let id = left_running(&w, "k").await;
+        w.clock.advance(Duration::from_mins(30));
+        let machine = MachineId(w.bookings.get(&id).await.expect("store").expect("booked").machine.expect("placed"));
+        w.provider.stop(&machine).await.expect("stopped");
+        w.clock.advance(Duration::from_hours(5));
+        let cost = w.provider.status(&machine).await.expect("status").cost;
+        assert_eq!(w.dispatcher.settle_earlier("tinkworks", "k").await.expect("settled"), Earlier::Ended(cost));
+        assert_eq!(w.bookings.get(&id).await.expect("store").expect("booked").cost, Some(cost));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_start_whose_machine_is_gone_is_paid_the_most_it_could_cost() {
+        let w = world(100).await;
+        let id = left_running(&w, "k").await;
+        let booked = w.bookings.get(&id).await.expect("store").expect("booked");
+        w.provider.forget(&MachineId(booked.machine.clone().expect("placed")));
+        assert_eq!(w.dispatcher.settle_earlier("tinkworks", "k").await.expect("settled"), Earlier::Gone(booked.most));
+        assert!(w.bookings.get(&id).await.expect("store").expect("booked").closed);
+    }
+
+    /// mek died between the machine's start and the write that names it, or before the start: these look alike, so
+    /// neither a new dispatch nor a settlement closes the booking at nothing. The sweep closes it.
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_start_that_named_no_machine_is_left_to_the_sweep() {
+        let w = world(100).await;
+        let id = stable_id("tinkworks", "k");
+        let ask = Ask {
+            id: id.clone(),
+            tenant: "tinkworks".to_owned(),
+            job: "j".to_owned(),
+            size: Size::PERFORMANCE_2X,
+            time_limit: Duration::from_mins(10),
+            now: mek_core::clock::Clock::unix(&*w.clock),
+        };
+        w.bookings.book(&ask).await.expect("booked");
+        assert_eq!(w.dispatcher.settle_earlier("tinkworks", "k").await.expect("looked"), Earlier::Unnamed);
+        assert!(!w.bookings.get(&id).await.expect("store").expect("booked").closed);
+        let d = w.dispatcher.clone();
+        let run = tokio::spawn(async move { d.run(Request { key: Some("k".to_owned()), ..request(600) }).await });
+        machine(&w, Duration::from_mins(1), Some(passed())).await;
+        assert_ne!(run.await.expect("joined").expect("dispatched").id, id, "a new booking");
+        assert!(!w.bookings.get(&id).await.expect("store").expect("booked").closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_to_settle_leaves_the_booking_open_for_the_next_call() {
+        let w = world(100).await;
+        let id = left_running(&w, "k").await;
+        w.provider.fail_stops(1);
+        assert!(w.dispatcher.settle_earlier("tinkworks", "k").await.is_err());
+        assert!(!w.bookings.get(&id).await.expect("store").expect("booked").closed, "still open");
+        assert!(matches!(w.dispatcher.settle_earlier("tinkworks", "k").await, Ok(Earlier::Stopped(_))));
+        assert!(w.bookings.get(&id).await.expect("store").expect("booked").closed);
     }
 }

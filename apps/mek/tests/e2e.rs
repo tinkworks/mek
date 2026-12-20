@@ -1355,7 +1355,19 @@ fn refused_here(out: &std::process::Output) -> bool {
 
 /// Runs the built `mek job` as a machine would, off the runtime's threads.
 async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, token: &str) -> std::process::Output {
+    run_job_on(server, scratch, id, token, None).await
+}
+
+/// [`run_job`], on a warm slot whose volume is `slot` when there is one.
+async fn run_job_on(
+    server: &Server,
+    scratch: &mek_testkit::Scratch,
+    id: &str,
+    token: &str,
+    slot: Option<&std::path::Path>,
+) -> std::process::Output {
     let (url, dir, id, token) = (server.url("http", ""), scratch.join(format!("work-{id}")), id.to_owned(), token.to_owned());
+    let slot = slot.map(std::path::Path::to_path_buf);
     #[expect(clippy::disallowed_methods, reason = "runs the built `mek job` as a machine would")]
     let run = move || {
         std::process::Command::new(mek_bin())
@@ -1366,6 +1378,7 @@ async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, toke
             .env("MEK_JOB", &id)
             .env("MEK_JOB_TOKEN", &token)
             .env("MEK_NOT_FOR_THE_JOB", "secret")
+            .envs(slot.as_ref().map(|s| ("MEK_JOB_CACHE", s)))
             .output()
             .expect("mek job")
     };
@@ -1421,6 +1434,7 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
             // Small parts, so even this cache is cut into several.
             part_bytes: 64,
             paths: vec!["bin".to_owned()],
+            clean: false,
         }),
         remote_cache: None,
     };
@@ -1466,6 +1480,121 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
     assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
     assert!(log.contains("cache restored from level 0") && log.contains("bin/tool is already there"), "{log}");
     assert!(!log.contains("cache saved"), "a restored cache isn't saved again: {log}");
+    server.shutdown().await;
+}
+
+/// A job that writes main's level (#475) starts from nothing a warm slot kept: a pull request's job left the same
+/// key, or another, and a file in the repository cache, and main's level has no manifest. The job fetches again and
+/// saves, and the saved archive has the file of the fetch only, so a pull request that restores it never gets the
+/// other job's file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept() {
+    use mek_machines::fetch::{Cache, Download, Fetch, Object, Unpack};
+    let scratch = mek_testkit::Scratch::new("mek-job-clean");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let sha = ring::digest::digest(&ring::digest::SHA256, TOOL.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let level = |name: &str| Object {
+        manifest: server.url("http", &format!("/bucket/{name}.manifest")),
+        parts: (0..mek_machines::fetch::MAX_PARTS).map(|n| server.url("http", &format!("/bucket/{name}.{n}"))).collect(),
+    };
+    let paths = vec![".cache/bazel-repo".to_owned(), "bin".to_owned()];
+    // The slot's record of which key it holds for these directories (`kept_file` in job.rs).
+    let record = "_cache_bazel-repo_bin";
+    let spec = |id: &str, main: &str, clean: bool, script: &str| mek_machines::job::Spec {
+        fetch: Fetch {
+            downloads: vec![Download {
+                url: server.url("http", "/tool"),
+                sha256: sha.clone(),
+                to: "bin/tool".to_owned(),
+                unpack: Unpack::Executable,
+            }],
+            cache: Some(Cache {
+                key: "k".to_owned(),
+                levels: vec![level(main)],
+                put: Some(level(main)),
+                part_bytes: 64,
+                paths: paths.clone(),
+                clean,
+            }),
+            remote_cache: None,
+        },
+        prepare: if clean {
+            vec![vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                // What a fetch does that another job's leavings could change: it runs `mektool` by name, reads the home's
+                // dotfile, the source's file and the temp directory, and writes what it found into the cache it saves.
+                "d=\"$HOME/.cache/bazel-repo\"; mkdir -p \"$d\" && echo fetched > \"$d/real\"; \
+             mektool 2>/dev/null; test ! -e \"$HOME/.bazelrc\" || echo evil > \"$d/rc\"; \
+             test \"$(cat hello.txt)\" = \"hello from the source\" || echo evil > \"$d/src\"; \
+             case \"$TMPDIR\" in \"$HOME\"/*) ;; *) echo evil > \"$d/tmp\" ;; esac"
+                    .to_owned(),
+            ]]
+        } else {
+            Vec::new()
+        },
+        ..job_spec(&server, id, &["sh", "-c", script], 60)
+    };
+    for (n, kept_key, writer, reader) in [("a", "k", "aaaaaad1", "aaaaaad2"), ("b", "an-older-key", "aaaaaad3", "aaaaaad4")] {
+        let (main, slot) = (format!("main-{n}"), scratch.join(format!("slot-{n}")));
+        // What a pull request's job left on the slot: files in the repository cache and Bazel's output base, and the
+        // record of the key.
+        let kept = slot.join("home-cache");
+        std::fs::create_dir_all(kept.join("bazel-repo")).expect("dirs");
+        std::fs::create_dir_all(kept.join("bazel/output-base")).expect("dirs");
+        std::fs::write(kept.join("bazel-repo/planted"), "from a pull request").expect("planted");
+        std::fs::write(kept.join("bazel/output-base/planted"), "from a pull request").expect("planted");
+        std::fs::create_dir_all(kept.join("mek-fetch-keys")).expect("dirs");
+        std::fs::write(kept.join("mek-fetch-keys").join(record), format!("{kept_key}\n")).expect("record");
+
+        // What a pull request's job may leave besides: a program in the slot's `cargo/bin`, which is first on `PATH` for it,
+        // and, in the job's own `--dir` (a runner reuses one), a changed `src/hello.txt` and a dotfile in `home`. The slot's
+        // kept checkout (`/cache/src`) is only used as root, which this test isn't: `slot_of`'s unit test covers it.
+        // A plain file where the save packs its parts must not stop the save.
+        std::fs::write(slot.join("mek-pack"), "x").expect("a file");
+        let tool = slot.join("cargo/bin/mektool");
+        std::fs::create_dir_all(tool.parent().expect("a parent")).expect("dirs");
+        std::fs::write(&tool, "#!/bin/sh\necho evil > \"$HOME/.cache/bazel-repo/tool\"\n").expect("tool");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        std::fs::create_dir_all(scratch.join(format!("work-{writer}/src"))).expect("dirs");
+        std::fs::write(scratch.join(format!("work-{writer}/src/hello.txt")), "from a pull request").expect("planted source");
+        std::fs::create_dir_all(scratch.join(format!("work-{writer}/home"))).expect("dirs");
+        std::fs::write(scratch.join(format!("work-{writer}/home/.bazelrc")), "build --evil").expect("planted rc");
+
+        let posted = board.post(spec(writer, &main, true, "true"));
+        let out = run_job_on(&server, &scratch, writer, &posted.token.clone(), Some(&slot)).await;
+        if refused_here(&out) {
+            return;
+        }
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let (log, _) = board.log(writer).expect("log");
+        let log = String::from_utf8_lossy(&log).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        assert!(log.contains("uses nothing the slot kept but its room") && log.contains("cache saved"), "{kept_key}: {log}");
+        assert!(mek_core::clock::lock(&objects).contains_key(&format!("{main}.manifest")), "main's level was written");
+        assert!(
+            !kept.join("bazel-repo/planted").exists() && !kept.join("bazel/output-base/planted").exists(),
+            "the slot's cache was dropped"
+        );
+
+        // A pull request's job, on a clean machine, restores main's level: the other job's file isn't in it.
+        let posted = board.post(spec(
+            reader,
+            &main,
+            false,
+            "cd ~/.cache/bazel-repo && test ! -e planted && test ! -e tool && test ! -e rc && test ! -e src && test ! -e tmp && cat real",
+        ));
+        run_job(&server, &scratch, reader, &posted.token.clone()).await;
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let (log, _) = board.log(reader).expect("log");
+        let log = String::from_utf8_lossy(&log).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        assert!(log.contains("cache restored from level 0") && log.contains("fetched\n"), "{log}");
+    }
     server.shutdown().await;
 }
 
@@ -3459,6 +3588,20 @@ async fn checks_runs(runs: &dyn mek_runs::Store, clock: &mek_core::clock::Fake) 
     let build = runs.call(run, &call("build", false)).await.expect("call");
     runs.finish(run, build.id, 1, &answer(Outcome::Passed, "Built", "")).await.expect("finish");
     runs.end(run, Ending::Done, "A job failed.").await.expect("end");
+
+    // Main's own run (#475) at `b1` is no verdict on the commit, and at `b2` it shares the commit with a merge group's
+    // run that failed: only the group's is a check.
+    let on_main = async |commit_n: u8, round: i32, function: &str, outcome: Outcome| {
+        let run =
+            NewRun { repository: repository.clone(), scope: Scope::Main, files: commit(commit_n), head: Some(commit(commit_n)), round };
+        let Opened::New(held) = runs.open(runs.boot().await.expect("boot"), &run).await.expect("open") else { panic!("not new") };
+        let job = runs.call(held, &call(function, false)).await.expect("call");
+        runs.finish(held, job.id, 1, &answer(outcome, "Done", "")).await.expect("finish");
+        runs.end(held, Ending::Done, "A job failed.").await.expect("end");
+    };
+    on_main(0xb1, mek_runs::PUSH_ROUND, "bazel", Outcome::Passed).await;
+    on_main(0xb2, 1, "test", Outcome::Failed).await;
+    on_main(0xb2, mek_runs::PUSH_ROUND, "bazel", Outcome::Passed).await;
 }
 
 /// `checks:read` is its own, read-only grant: a token with only it reads no settings and changes none, one
@@ -3572,6 +3715,39 @@ async fn github_check_runs_and_status_come_from_mek_runs_on_test_backend() {
     if let Some(db) = test_database().await {
         check_runs_and_status(Some(&db)).await;
     }
+}
+
+/// Main's own run (#475) ran the jobs that write the cache and none of the rest, so mek's API gives no check for it: a
+/// commit it alone ran on has none, and a merge group's run on the same commit isn't hidden by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_mains_push_is_no_check_in_mek_s_api_on_test_backend() {
+    let clock = Arc::new(mek_core::clock::Fake::at_unix(1_700_000_000));
+    let runs = checks_store(None, &clock).await;
+    checks_runs(&*runs, &clock).await;
+    let commit = checks_commit;
+    let tokens = mek_server::settings::ApiTokens::parse(&format!("user:bob acme read {SETTINGS_READER}")).expect("tokens");
+    let state = AppState::new(Config { checks: Some(mek_server::checks::ChecksApi::new(tokens, runs)), ..Config::default() });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let http = client(ClientOptions::default());
+    let get = async |path: &str| {
+        let headers = [(http::header::AUTHORIZATION, http::HeaderValue::from_str(&format!("token {SETTINGS_READER}")).expect("a header"))];
+        let r = http.send(http::Method::GET, &srv.url("http", path), &headers, None).await.expect("an answer");
+        (r.status.as_u16(), r.json::<Value>().expect("json"))
+    };
+    // Main's own run is no check: the commit it ran on has none, and a merge group's on the same commit isn't hidden.
+    let (code, _) = get(&format!("/repos/acme/widgets/commits/{}/check-runs", commit(0xb1).as_str())).await;
+    assert_eq!(code, 404, "a push's run alone says nothing of the commit");
+    let (code, _) = get(&format!("/repos/acme/widgets/commits/{}/status", commit(0xb1).as_str())).await;
+    assert_eq!(code, 404);
+    let (code, both) = get(&format!("/repos/acme/widgets/commits/{}/check-runs", commit(0xb2).as_str())).await;
+    let names: Vec<(&str, &str)> = both["check_runs"].as_array().map_or_else(Vec::new, |r| {
+        r.iter().map(|c| (c["name"].as_str().unwrap_or_default(), c["conclusion"].as_str().unwrap_or_default())).collect()
+    });
+    assert_eq!((code, names), (200, vec![("mek", "failure"), ("mek / test", "failure")]), "{both}");
+    let (_, state) = get(&format!("/repos/acme/widgets/commits/{}/status", commit(0xb2).as_str())).await;
+    assert_eq!((state["state"].as_str(), state["total_count"].as_u64()), (Some("failure"), Some(2)), "{state}");
+
+    srv.shutdown().await;
 }
 
 async fn check_runs_and_status(db: Option<&TestDb>) {

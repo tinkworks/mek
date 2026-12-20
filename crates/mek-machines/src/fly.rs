@@ -529,7 +529,8 @@ impl<H: Http> FlyProvider<H> {
 
     /// Starts reused machine `id`, whose config is already the job's, with no update: the job's label goes on with
     /// Fly's metadata call, which neither updates nor restarts the machine, at the same time as the start. A label
-    /// that didn't go on is only logged: the machine runs its job, and the sweep may stop it early.
+    /// that didn't go on is only logged: the machine runs its job, and this mek's sweep knows its seat. Another mek's
+    /// doesn't, but leaves a reused machine alone while an open booking names it, or has no machine yet.
     ///
     /// Fly can answer 412 to a start just after the last job's stop, while that stop is still settling (seen on a
     /// spare at 12:45 UTC on 2026-12-19): then it waits up to [`UPDATE_WAIT_SECS`] for `instance` to be stopped and
@@ -715,7 +716,7 @@ impl<H: Http> List for FlyProvider<H> {
         let list: Vec<Machine> = parse(&a.body)?;
         let listed = list.into_iter().map(|m| {
             let job = m.metadata(JOB_KEY).map(str::to_owned);
-            Listed { state: m.state(), job, id: MachineId(m.id) }
+            Listed { state: m.state(), reused: m.metadata(slots::SLOT_KEY).is_some(), job, id: MachineId(m.id) }
         });
         Ok(listed.collect())
     }
@@ -1217,8 +1218,13 @@ mod tests {
         assert_eq!(
             listed,
             vec![
-                Listed { id: MachineId("148e21ea7e5089".to_owned()), job: Some("run1-linux".to_owned()), state: State::Running },
-                Listed { id: MachineId("e2865013".to_owned()), job: None, state: State::Running },
+                Listed {
+                    id: MachineId("148e21ea7e5089".to_owned()),
+                    job: Some("run1-linux".to_owned()),
+                    state: State::Running,
+                    reused: false
+                },
+                Listed { id: MachineId("e2865013".to_owned()), job: None, state: State::Running, reused: false },
             ]
         );
         assert_eq!(lock(&fly.sent)[0].1, "https://api.machines.dev/v1/apps/simee-runners/machines");

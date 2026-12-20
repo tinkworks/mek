@@ -1,6 +1,7 @@
 //! When mek sweeps the machines nobody waits for (docs/design.md, "The sweep"; the sweep itself is
 //! [`mek_machines::sweep()`]): once at its start, after it has taken over the runs an earlier start left open, and again
-//! when one of those runs ends for which a booking was left. After the last of them never, and never on a timer.
+//! when one of those runs ends for which a booking was left. A booking that can't be told yet, as its machine may still be
+//! on its way, is looked at again when the next run of any kind ends after that time. Never on a timer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -27,29 +28,35 @@ struct Seen {
     waited: BTreeSet<RunId>,
     /// The runs that ended while it went on: it may have read them as open.
     ended: BTreeSet<RunId>,
+    /// From when on a sweep can tell more ([`Swept::later`]), since the Unix epoch.
+    later: Option<Duration>,
 }
 
 impl Sweeping {
-    /// Run `run` is over, or this look at it is: what its bookings kept may be nobody's now.
-    pub(crate) fn ended(&self, run: RunId) {
+    /// Run `run` is over, or this look at it is, at `now` since the Unix epoch: what its bookings kept may be nobody's.
+    pub(crate) fn ended(&self, run: RunId, now: Duration) {
         let mut seen = lock(&self.seen);
         if !seen.swept {
             seen.ended.insert(run);
-        } else if seen.waited.remove(&run) {
+        } else if seen.waited.remove(&run) || seen.later.is_some_and(|later| later <= now) {
             self.due.notify_one();
         }
     }
 
     /// Sweeps now, and after each [`Sweeping::ended`] that may leave more to do. Never returns.
     pub(crate) async fn run<S: Sleeper>(&self, machines: Option<&dyn Machines>, runs: &dyn Store, retry: &Executor<S>) {
-        let Some(machines) = machines else { return std::future::pending().await };
+        let Some(machines) = machines else {
+            // Nothing will ever be swept, so nothing is remembered either.
+            *lock(&self.seen) = Seen { swept: true, ..Seen::default() };
+            return std::future::pending().await;
+        };
         loop {
-            let waited = sweep(machines, runs, retry).await;
+            let (waited, later) = sweep(machines, runs, retry).await;
             let again = {
                 let mut seen = lock(&self.seen);
                 let ended = std::mem::take(&mut seen.ended);
                 let again = waited.iter().any(|run| ended.contains(run));
-                seen.waited = waited;
+                (seen.waited, seen.later) = (waited, later);
                 seen.waited.retain(|run| !ended.contains(run));
                 seen.swept = !again;
                 again
@@ -62,17 +69,18 @@ impl Sweeping {
     }
 }
 
-/// One sweep, tried again a few times when a call failed. Gives the open runs for which it left a booking.
-async fn sweep<S: Sleeper>(machines: &dyn Machines, runs: &dyn Store, retry: &Executor<S>) -> BTreeSet<RunId> {
+/// One sweep, tried again a few times when a call failed. Gives the open runs for which it left a booking,
+/// and [`Swept::later`].
+async fn sweep<S: Sleeper>(machines: &dyn Machines, runs: &dyn Store, retry: &Executor<S>) -> (BTreeSet<RunId>, Option<Duration>) {
     // Of the last try that got to its end.
-    let waited = std::sync::Mutex::new(BTreeSet::new());
+    let waited = std::sync::Mutex::new((BTreeSet::new(), None));
     let tried = retry
         .run(
             |_| async {
                 let swept = machines.sweep(Box::new(|jobs| Box::pin(states(runs, jobs)))).await.map_err(|e| e.to_string())?;
                 log(&swept);
                 let failed = swept.failed.first().map(|(id, why)| format!("{id}: {why}"));
-                *lock(&waited) = swept.runs;
+                *lock(&waited) = (swept.runs, swept.later);
                 failed.map_or(Ok(()), Err)
             },
             |_: &String| Verdict::Retry,
@@ -111,4 +119,59 @@ fn log(swept: &Swept) {
     }
     let (stopped, closed, left) = (swept.stopped.len(), swept.closed.len(), swept.unsure.len());
     tracing::info!(stopped, closed, kept = swept.kept, left, foreign = swept.foreign, "swept the machines nobody waits for");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machines::{Running, RunsOf};
+    use futures_util::FutureExt as _;
+    use mek_core::cache::BoxFut;
+
+    /// Counts its sweeps; each leaves a booking that can be told from second 900 on.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicU32);
+
+    impl Machines for Counted {
+        fn run(
+            &self,
+            _: String,
+            _: Option<mek_machines::provider::Pool>,
+            _: String,
+            _: mek_machines::Size,
+            _: mek_machines::job::Spec,
+        ) -> Running {
+            Box::pin(async { Err("not asked".to_owned()) })
+        }
+
+        fn sweep<'a>(&'a self, _runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, mek_machines::SweepError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok(Swept { later: Some(Duration::from_mins(15)), ..Swept::default() }) })
+        }
+    }
+
+    #[test]
+    fn a_booking_that_could_not_be_told_is_looked_at_when_a_later_run_ends() {
+        let (sweeping, machines, runs) = (Sweeping::default(), Counted::default(), mek_runs::MemStore::default());
+        let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
+        let count = || machines.0.load(std::sync::atomic::Ordering::Relaxed);
+        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry));
+        assert!(run.as_mut().now_or_never().is_none());
+        sweeping.ended(1, Duration::from_mins(14));
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 1, "too early to tell");
+        sweeping.ended(2, Duration::from_mins(15));
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn without_machines_no_run_is_remembered() {
+        let (sweeping, runs) = (Sweeping::default(), mek_runs::MemStore::default());
+        let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
+        sweeping.ended(1, Duration::ZERO);
+        assert!(sweeping.run(None, &runs, &retry).now_or_never().is_none());
+        sweeping.ended(2, Duration::ZERO);
+        assert!(lock(&sweeping.seen).ended.is_empty());
+    }
 }

@@ -18,6 +18,7 @@ struct Machine {
     started: Duration,
     stopping: bool,
     stopped: Option<Duration>,
+    reused: bool,
 }
 
 #[derive(Debug, Default)]
@@ -96,7 +97,7 @@ impl FakeProvider {
     pub fn reuse(&self, id: &MachineId, job: &str) {
         let started = self.clock.unix();
         if let Some(m) = lock(&self.inner).machines.get_mut(id) {
-            (m.job, m.started, m.stopping, m.stopped) = (job.to_owned(), started, false, None);
+            (m.job, m.started, m.stopping, m.stopped, m.reused) = (job.to_owned(), started, false, None, true);
         }
     }
 
@@ -149,7 +150,7 @@ impl List for FakeProvider {
                 (None, true) => State::Stopping,
                 (None, false) => State::Running,
             };
-            Listed { id: id.clone(), job: Some(m.job.clone()), state }
+            Listed { id: id.clone(), job: Some(m.job.clone()), state, reused: m.reused }
         });
         let listed = listed.collect();
         let failed = inner.fail_lists.checked_sub(1);
@@ -192,8 +193,14 @@ impl FakeProvider {
     /// A machine that mek didn't start, such as another runner in the same app: it has no job.
     pub fn foreign(&self, name: &str) -> MachineId {
         let id = MachineId(name.to_owned());
-        let machine =
-            Machine { job: String::new(), size: Size::PERFORMANCE_2X, started: self.clock.unix(), stopping: false, stopped: None };
+        let machine = Machine {
+            job: String::new(),
+            size: Size::PERFORMANCE_2X,
+            started: self.clock.unix(),
+            stopping: false,
+            stopped: None,
+            reused: false,
+        };
         lock(&self.inner).machines.insert(id.clone(), machine);
         id
     }
@@ -217,7 +224,8 @@ impl FakeProvider {
         }
         let id = MachineId(format!("fake-{}", inner.next));
         inner.next = inner.next.checked_add(1).ok_or_else(|| ProviderError::Refused("out of ids".into()))?;
-        let machine = Machine { job: job.id.clone(), size: job.size, started: self.clock.unix(), stopping: false, stopped: None };
+        let machine =
+            Machine { job: job.id.clone(), size: job.size, started: self.clock.unix(), stopping: false, stopped: None, reused: false };
         inner.machines.insert(id.clone(), machine);
         if let Some(left) = inner.lose_starts.checked_sub(1) {
             inner.lose_starts = left;

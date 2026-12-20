@@ -6,6 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use mek_core::cache::BoxFut;
 use mek_machines::dispatch::{Dispatcher, Done, Request};
 use mek_machines::job::Spec;
@@ -24,6 +25,13 @@ pub trait Machines: Send + Sync + 'static {
     /// of the jobs it is given. Nothing to do where nothing is booked.
     fn sweep<'a>(&'a self, _runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
         Box::pin(std::future::ready(Ok(Swept::default())))
+    }
+
+    /// Settles what an earlier start of mek left of the job `spec` (its booking and machine) when its answer is no
+    /// longer wanted, and starts nothing ([`Dispatcher::settle_earlier`]). The error says why, with no secret in it.
+    /// A provider with no bookings has nothing to settle.
+    fn settle_earlier(&self, _tenant: String, _spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 
@@ -53,6 +61,11 @@ impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
 
     fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
         Box::pin(Dispatcher::sweep(self, runs))
+    }
+
+    fn settle_earlier(&self, tenant: String, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
+        let (dispatcher, key) = (self.clone(), dispatch_key(spec));
+        Box::pin(async move { Dispatcher::settle_earlier(&dispatcher, &tenant, &key).await.map(drop).map_err(|e| e.to_string()) })
     }
 }
 
