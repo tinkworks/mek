@@ -205,7 +205,7 @@ mod tests {
 
     /// Main's own run (#475) says it ran the jobs that write the cache, never just "main": a merge group's run is that.
     #[test]
-    fn a_run_of_mains_push_is_labelled_as_cache_only_and_a_merge_groups_is_not() {
+    fn a_run_of_mains_push_is_labeled_as_cache_only_and_a_merge_groups_is_not() {
         use mek_runs::{Commit, NewRun, Repository};
         let at = |round| Listed {
             run: Run {
