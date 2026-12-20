@@ -1,15 +1,17 @@
 //! What a pipeline's machine functions run on: [`Machines`], which `mek serve` fills with a
 //! [`Dispatcher`] over Fly when it has the settings for one.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use mek_core::cache::BoxFut;
 use mek_machines::dispatch::{Dispatcher, Done, Request};
 use mek_machines::job::Spec;
-use mek_machines::provider::{Pool, Provider};
-use mek_machines::{RunnerDispatcher, Size};
+use mek_machines::provider::{List, Pool};
+use mek_machines::{RunState, RunnerDispatcher, Size, SweepError, Swept};
 
 /// A boxed future that owns what it needs: a machine job outlives the call that started it.
 pub type Running = Pin<Box<dyn Future<Output = Result<Done, String>> + Send + 'static>>;
@@ -19,6 +21,17 @@ pub type Running = Pin<Box<dyn Future<Output = Result<Done, String>> + Send + 's
 pub trait Machines: Send + Sync + 'static {
     fn run(&self, tenant: String, pool: Option<Pool>, job: String, size: Size, spec: Spec) -> Running;
 
+    /// Stops the machines nobody waits for and closes their bookings ([`mek_machines::sweep()`]); `runs` tells the runs
+    /// of the jobs it is given. Nothing to do where nothing is booked.
+    fn sweep<'a>(&'a self, _runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
+        Box::pin(std::future::ready(Ok(Swept::default())))
+    }
+
+    /// Whether a sweep has something to do that the last one left ([`Dispatcher::unsettled`]).
+    fn unsettled(&self) -> bool {
+        false
+    }
+
     /// Settles what an earlier start of mek left of the job `spec` (its booking and machine) when its answer is no
     /// longer wanted, and starts nothing ([`Dispatcher::settle_earlier`]). The error says why, with no secret in it.
     /// A provider with no bookings has nothing to settle.
@@ -26,6 +39,9 @@ pub trait Machines: Send + Sync + 'static {
         Box::pin(std::future::ready(Ok(())))
     }
 }
+
+/// Tells the run of each job, by the job names of the bookings.
+pub type RunsOf<'a> = Box<dyn FnOnce(Vec<String>) -> BoxFut<'a, Result<BTreeMap<String, RunState>, String>> + Send + 'a>;
 
 /// The tenant's own runners (`on: "mac"`): nothing is booked, as a runner costs mek nothing.
 impl Machines for Arc<RunnerDispatcher> {
@@ -39,13 +55,21 @@ impl Machines for Arc<RunnerDispatcher> {
     }
 }
 
-impl<P: Provider + 'static> Machines for Arc<Dispatcher<P>> {
+impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
     fn run(&self, tenant: String, pool: Option<Pool>, job: String, size: Size, spec: Spec) -> Running {
         let dispatcher = self.clone();
         Box::pin(async move {
             let key = Some(dispatch_key(&spec));
             Dispatcher::run(&dispatcher, Request { key, tenant, job, size, spec, pool }).await.map_err(|e| e.to_string())
         })
+    }
+
+    fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
+        Box::pin(Dispatcher::sweep(self, runs))
+    }
+
+    fn unsettled(&self) -> bool {
+        Dispatcher::unsettled(self)
     }
 
     fn settle_earlier(&self, tenant: String, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
@@ -100,8 +124,6 @@ pub fn booking_id(tenant: &str, spec: &Spec) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use mek_machines::fetch::Fetch;
     use mek_machines::job::Source;
 

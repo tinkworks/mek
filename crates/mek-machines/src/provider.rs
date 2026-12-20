@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::money::{Cents, Size};
@@ -150,10 +151,62 @@ pub struct Listed {
     pub job: Option<String>,
     /// Where it is in its life.
     pub state: State,
+    /// Whether it works for one job after another (a warm slot or a spare), so that its label can be an earlier job's.
+    pub reused: bool,
 }
 
-/// A provider that can list its machines, for the sweep (docs/design.md, "The $25 limit").
+/// What a machine is doing about one job, as [`List::look`] and [`List::end`] find it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    /// It works for the job, or is on its way to it or, when `stopping`, from it.
+    Going { stopping: bool },
+    /// Its work for the job is over, and cost this. `stopped`: because this call stopped it.
+    Over { cost: Cents, stopped: bool },
+    /// Its label names another job, or none, and it is `running` or not. What the job cost there is unknown.
+    Another { running: bool },
+}
+
+/// A provider that can list its machines and end one for a given job, for the sweep (docs/design.md, "The sweep").
 pub trait List: Provider {
     /// Every machine that isn't gone, mek's and others'.
     fn list(&self) -> impl Future<Output = Result<Vec<Listed>, ProviderError>> + Send;
+
+    /// Every machine made for job `job`, those that are gone included, as far as the provider still knows them.
+    fn made_for(&self, job: &str) -> impl Future<Output = Result<Vec<MachineId>, ProviderError>> + Send;
+
+    /// What machine `id` is doing about `job`. Changes nothing.
+    fn look(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send;
+
+    /// Stops machine `id` if it still works for `job`, and waits a while until it has stopped, so that the cost is
+    /// final; never [`Work::Going`]. A reused machine that has gone on to another job is left alone: this provider
+    /// starts no job on it between the look at its label and the stop. [`ProviderError::NotStopped`] when it was asked to
+    /// stop and still hasn't.
+    fn end(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send;
+}
+
+impl<P: Provider> Provider for Arc<P> {
+    fn start(&self, job: &Job) -> impl Future<Output = Result<MachineId, ProviderError>> + Send {
+        (**self).start(job)
+    }
+    fn stop(&self, id: &MachineId) -> impl Future<Output = Result<(), ProviderError>> + Send {
+        (**self).stop(id)
+    }
+    fn status(&self, id: &MachineId) -> impl Future<Output = Result<Status, ProviderError>> + Send {
+        (**self).status(id)
+    }
+}
+
+impl<P: List> List for Arc<P> {
+    fn list(&self) -> impl Future<Output = Result<Vec<Listed>, ProviderError>> + Send {
+        (**self).list()
+    }
+    fn made_for(&self, job: &str) -> impl Future<Output = Result<Vec<MachineId>, ProviderError>> + Send {
+        (**self).made_for(job)
+    }
+    fn look(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send {
+        (**self).look(id, job)
+    }
+    fn end(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send {
+        (**self).end(id, job)
+    }
 }

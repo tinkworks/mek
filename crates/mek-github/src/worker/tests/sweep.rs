@@ -1,0 +1,274 @@
+//! The two ways a machine was left working for nobody (#505), from the webhook to its closed booking, with the fake
+//! GitHub and the fake provider. Each start of mek has a runtime of its own: dropped, it takes the jobs it waited for
+//! with it, as a process does.
+
+use super::{App, lockfile, pipeline_app, posted_in};
+use crate::fake::{rerun_delivery, sha, sign};
+use crate::machines::RunsOf;
+use crate::pipeline::{FILE, VERDICT};
+use crate::webhook::{Answer, Signature};
+use futures_util::FutureExt as _;
+use mek_core::clock::Fake;
+use mek_core::idgen::Random;
+use mek_machines::board::Board;
+use mek_machines::dispatch::Dispatcher;
+use mek_machines::job::{Ending, Phases, Report, Spec};
+use mek_machines::{Bookings as _, Budget, Cents, FakeProvider, List as _, MachineId, MemBookings, State};
+use mek_runs::{MemStore, Store as _};
+use std::sync::Arc;
+use std::time::Duration;
+
+type Machines = Arc<Dispatcher<Arc<FakeProvider>>>;
+
+/// What outlives a start of mek: Fly, the database and the clock.
+struct Outside {
+    clock: Arc<Fake>,
+    provider: Arc<FakeProvider>,
+    bookings: Arc<MemBookings>,
+    runs: Arc<MemStore>,
+}
+
+/// One start's machines, and the jobs it waits for.
+struct Start {
+    machines: Machines,
+    board: Arc<Board>,
+}
+
+impl Outside {
+    fn new() -> Outside {
+        let clock = Arc::new(Fake::at_unix(1_766_000_000));
+        let (provider, runs) = (Arc::new(FakeProvider::new(clock.clone())), Arc::new(MemStore::with_clock(clock.clone())));
+        Outside { provider, runs, clock, bookings: Arc::new(MemBookings::new()) }
+    }
+
+    fn start(&self) -> Start {
+        let board = Arc::new(Board::new(b"a secret of thirty-two characters".to_vec()));
+        let ids = Arc::new(Random::default());
+        let (provider, bookings) = (self.provider.clone(), self.bookings.clone());
+        let dispatcher = Dispatcher::new(provider, bookings, board.clone(), self.clock.clone(), ids, "https://mek.example");
+        Start { machines: Arc::new(dispatcher), board }
+    }
+
+    /// Runs `app`'s worker on `machines` until `until` is done, then ends that mek.
+    fn mek(&self, mut app: App, machines: Arc<dyn crate::Machines>, until: impl Future<Output = ()>) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().expect("a runtime");
+        runtime.block_on(async {
+            let budget = Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false };
+            self.bookings.set_budget("octo", budget).await.expect("a budget");
+            app.worker.runs = self.runs.clone();
+            app.worker.clock = self.clock.clone();
+            app.worker.machines = Some(machines);
+            tokio::time::timeout(Duration::from_secs(600), app.worker.run(until)).await.expect("it came to its end");
+        });
+    }
+
+    /// The machine that runs and isn't `not`, with its booking, once there is one.
+    async fn running(&self, not: Option<&MachineId>) -> (MachineId, String) {
+        loop {
+            let listed = self.provider.list().await.expect("a list");
+            if let Some(m) = listed.into_iter().find(|m| m.state == State::Running && Some(&m.id) != not) {
+                return (m.id, m.job.expect("a label"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Booking `id`'s cost, once it is closed.
+    async fn closed(&self, id: &str) -> Option<Cents> {
+        loop {
+            let booked = self.bookings.get(id).await.expect("the store").expect("a booking");
+            if booked.closed {
+                return booked.cost;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+fn report(ending: Ending) -> Report {
+    Report { ending, exit: Some(0), summary: "it ran".to_owned(), phases: Phases::default() }
+}
+
+/// What 10 minutes of the pipeline's machine cost: less than the booking, which is for its whole limit.
+fn ten_minutes() -> Cents {
+    mek_machines::Size::PERFORMANCE_8X.cost(Duration::from_mins(10)).expect("a price")
+}
+
+/// A push arrives while mek restarts: the next start takes over the old commit's run, sees the new commit and ends that
+/// run. Its machine is stopped, its booking closed at what it cost, and the new commit's machine goes on.
+#[test]
+fn a_push_while_mek_restarts_leaves_no_machine_for_the_old_commit() {
+    let (w, app) = (Outside::new(), pipeline_app("await test();", &lockfile("three")));
+    let (github, later) = (app.github.clone(), app.another());
+    app.deliver("opened");
+    let old = std::cell::OnceCell::new();
+    w.mek(app, Arc::new(w.start().machines), async {
+        let _ = old.set(w.running(None).await);
+    });
+    let (machine, booking) = old.into_inner().expect("the old commit's machine");
+
+    w.clock.advance(Duration::from_mins(10));
+    github.pull(5, &sha(0x40), &sha(3), &sha(1));
+    github.file_at(&sha(0x50), FILE, "await test();");
+    github.lock_at(&sha(0x50), &lockfile("three"));
+    github.merge(5, &sha(0x50));
+    w.mek(later, Arc::new(w.start().machines), async {
+        assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+        let (new, its) = w.running(None).await;
+        assert_ne!(new, machine);
+        // It has had its time to stop the wrong one.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(w.provider.running(), vec![new]);
+        assert!(!w.bookings.get(&its).await.expect("the store").expect("a booking").closed);
+    });
+}
+
+/// mek restarts and nothing was pushed: the resumed run takes its machine's report, and the sweep leaves it alone.
+#[test]
+fn a_resumed_run_keeps_its_machine() {
+    let (w, app) = (Outside::new(), pipeline_app("await test();", &lockfile("three")));
+    let (github, later) = (app.github.clone(), app.another());
+    app.deliver("opened");
+    w.mek(app, Arc::new(w.start().machines), async {
+        w.running(None).await;
+    });
+    w.clock.advance(Duration::from_mins(10));
+    let start = w.start();
+    w.mek(later, Arc::new(start.machines.clone()), async {
+        let (_, booking) = w.running(None).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(w.provider.running().len(), 1);
+        assert!(start.board.finish(&booking, report(Ending::Passed)), "it waits for this machine");
+        assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+    });
+    assert!(posted_in(&github, VERDICT).last().expect("a verdict").starts_with("completed success "));
+}
+
+/// An older mek, which knows no rounds: it gives a later round's job the first round's key.
+struct Older(Machines);
+
+impl crate::Machines for Older {
+    fn run(
+        &self,
+        tenant: String,
+        pool: Option<mek_machines::provider::Pool>,
+        job: String,
+        size: mek_machines::Size,
+        spec: Spec,
+    ) -> crate::Running {
+        crate::Machines::run(&self.0, tenant, pool, job, size, Spec { round: 0, ..spec })
+    }
+
+    fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> mek_core::cache::BoxFut<'a, Result<mek_machines::Swept, mek_machines::SweepError>> {
+        crate::Machines::sweep(&self.0, runs)
+    }
+
+    fn unsettled(&self) -> bool {
+        crate::Machines::unsettled(&self.0)
+    }
+}
+
+/// mek is rolled back while a job runs again: the old version starts a machine of its own for the round. When the run
+/// ends, the newer version's machine is stopped and its booking closed, in the same start.
+#[test]
+fn a_rollback_during_a_rerun_round_leaves_no_machine() {
+    let (w, app) = (Outside::new(), pipeline_app(r#"await test({ report: "tests" });"#, &lockfile("three")));
+    let (github, later) = (app.github.clone(), app.another());
+    app.deliver("opened");
+    let second = std::cell::OnceCell::new();
+    let start = w.start();
+    // The worker is at work while someone presses: the receiver stays here.
+    let receiver = app.receiver;
+    let app = App { receiver: later.another().receiver, ..app };
+    w.mek(app, Arc::new(start.machines.clone()), async {
+        let (_, first) = w.running(None).await;
+        assert!(start.board.finish(&first, report(Ending::Failed)));
+        while !posted_in(&github, VERDICT).last().is_some_and(|c| c.starts_with("completed failure ")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let at = github.checks().iter().rposition(|c| c["name"] == VERDICT).expect("the check");
+        let body = rerun_delivery(&sha(2), u64::try_from(at).expect("small").saturating_add(1), VERDICT);
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(receiver.receive(&signature, Some(b"check_run"), &body), Answer::Queued);
+        let _ = second.set(w.running(None).await);
+    });
+    let (newer, booking) = second.into_inner().expect("the round's machine");
+
+    w.clock.advance(Duration::from_mins(10));
+    let start = w.start();
+    w.mek(later, Arc::new(Older(start.machines.clone())), async {
+        let (_, own) = w.running(Some(&newer)).await;
+        assert!(!start.board.has(&booking), "this mek doesn't know the id, and refuses its report");
+        assert!(w.provider.running().contains(&newer), "its run is open, so mek can't know yet");
+        assert!(start.board.finish(&own, report(Ending::Passed)));
+        assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+    });
+    assert_eq!(w.provider.running(), Vec::<MachineId>::new());
+}
+
+/// The provider fails at the start: pull requests are looked at all the same, and the sweep is tried again.
+#[test]
+fn a_sweep_that_fails_holds_up_no_pull_request() {
+    for lists in [1, u32::MAX] {
+        let (w, app) = (Outside::new(), pipeline_app("await test();", &lockfile("three")));
+        let (github, later) = (app.github.clone(), app.another());
+        app.deliver("opened");
+        let old = std::cell::OnceCell::new();
+        w.mek(app, Arc::new(w.start().machines), async {
+            let _ = old.set(w.running(None).await);
+        });
+        let (machine, booking) = old.into_inner().expect("a machine");
+        github.close(5);
+        w.provider.fail_lists(lists);
+        w.provider.fail_stops(1);
+        w.mek(later, Arc::new(w.start().machines), async { tokio::time::sleep(Duration::from_secs(120)).await });
+        let booked = w.bookings.get(&booking).now_or_never().expect("at once").expect("the store").expect("a booking");
+        assert_eq!((booked.closed, w.provider.running().contains(&machine)), (lists == 1, lists != 1), "{lists}");
+        let boot = w.runs.boot().now_or_never().expect("at once").expect("a boot");
+        let open = w.runs.take_over(boot).now_or_never().expect("at once").expect("found").runs;
+        assert_eq!(open.len(), 0, "the closed pull request's run was ended");
+    }
+}
+
+/// Fly gives no answer to any start: the job is tried twice, and one maximum is held for it. An hour later another run
+/// ends, and the booking is closed, in the same start of mek. Of a job whose second try did make a machine, that machine
+/// is stopped as soon as its own run has ended, and paid.
+#[test]
+fn a_start_that_got_no_answer_is_swept_when_a_run_ends() {
+    for made in [false, true] {
+        let (w, app) = (Outside::new(), pipeline_app(r#"await test({ report: "tests" });"#, &lockfile("three")));
+        let (github, later) = (app.github.clone(), app.another());
+        let start = w.start();
+        let receiver = app.receiver;
+        let app = App { receiver: later.another().receiver, ..app };
+        let receive = |event: &[u8], body: &[u8]| {
+            let signature = Signature::parse(sign(body).as_bytes()).expect("a signature");
+            assert_eq!(receiver.receive(&signature, Some(event), body), Answer::Queued);
+        };
+        w.mek(app, Arc::new(start.machines.clone()), async {
+            // The sweep of the start is over.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            w.provider.drop_starts(if made { 1 } else { 2 });
+            w.provider.lose_starts(u32::from(made));
+            receive(b"pull_request", &crate::fake::delivery("opened", 5));
+            while !posted_in(&github, VERDICT).last().is_some_and(|c| c.starts_with("completed ")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(w.provider.running(), vec![]);
+            let open = w.bookings.all_open().await.expect("the store");
+            if made {
+                assert_eq!(open.len(), 0);
+                return;
+            }
+            assert_eq!(open.iter().map(|b| b.most).collect::<Vec<_>>(), vec![Cents(22)], "two tries, one maximum");
+
+            w.clock.advance(Duration::from_hours(1));
+            let at = github.checks().iter().rposition(|c| c["name"] == VERDICT).expect("the check");
+            receive(b"check_run", &rerun_delivery(&sha(2), u64::try_from(at).expect("small").saturating_add(1), VERDICT));
+            let (_, second) = w.running(None).await;
+            assert!(start.board.finish(&second, report(Ending::Passed)));
+            assert_eq!(w.closed(&open[0].id).await, Some(Cents(22)));
+        });
+    }
+}

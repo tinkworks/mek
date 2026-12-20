@@ -77,6 +77,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         resumed: std::sync::Mutex::default(),
         reruns: crate::rerun::Reruns::default(),
         suites,
+        sweeping: crate::sweep::Sweeping::default(),
     };
     (receiver, worker)
 }
@@ -146,6 +147,8 @@ pub struct Worker<S> {
     reruns: crate::rerun::Reruns,
     /// The events for all checks that the receiver ignores when they come again.
     suites: Arc<crate::rerun::Remembered>,
+    /// The sweep of machines nobody waits for (#505).
+    sweeping: crate::sweep::Sweeping,
 }
 
 /// What a look at a pull request came to.
@@ -307,6 +310,8 @@ impl<S: Sleeper> Worker<S> {
         // Each busy job's handle, to stop a pull request's look when a newer delivery for it waits.
         let mut handles: Vec<futures_util::future::AbortHandle> = Vec::new();
         let me = &self;
+        // Beside the looks, so that no pull request waits for it.
+        let mut sweeps = std::pin::pin!(me.sweeping.run(me.machines.as_deref(), &*me.runs, &me.retry));
         loop {
             if busy.len() < MAX_LOOKING
                 && let Some(job) = self.queue.take_except(stopping, &busy)
@@ -330,6 +335,7 @@ impl<S: Sleeper> Worker<S> {
                         handles.swap_remove(at);
                     }
                 }
+                () = &mut sweeps => {}
                 () = self.queue.added() => {
                     // A newer push answers for the pull request: the run on its older head stops rather than make
                     // the new one wait for its machines. Its jobs' machines end on their own limits.
@@ -592,6 +598,12 @@ impl<S: Sleeper> Worker<S> {
         self.looked(job, number, look, outcome);
     }
 
+    /// Run `run` is over, or this look at it is: there may be a machine or a booking to sweep.
+    fn run_ended(&self, run: RunId) {
+        let unsettled = self.machines.as_ref().is_some_and(|machines| machines.unsettled());
+        self.sweeping.ended(run, self.clock.unix(), unsettled);
+    }
+
     /// Ends the runs an earlier start left open for a pull request that is closed or no longer targets the default
     /// branch: nobody needs their answer, and left open they would be resumed at every start.
     async fn end_resumed(&self, repository: &crate::settings::Repository, number: u64) {
@@ -600,6 +612,7 @@ impl<S: Sleeper> Worker<S> {
             if let Err(error) = self.runs.end(h, mek_runs::Ending::Cancelled, "The pull request was closed.").await {
                 tracing::warn!(%repository, number, %error, "couldn't end a run left open for a closed pull request");
             }
+            self.run_ended(h.run());
         }
     }
 
@@ -614,6 +627,7 @@ impl<S: Sleeper> Worker<S> {
                 Ok(_) => tracing::info!(%repository, number, run = %run, "ended a run a newer push replaced"),
                 Err(error) => tracing::warn!(%repository, number, %error, "couldn't end a run a newer push replaced"),
             }
+            self.run_ended(run);
         }
     }
 
@@ -1116,6 +1130,7 @@ impl<S: Sleeper> Worker<S> {
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
         stages.answered(&*self.clock);
+        self.run_ended(held.run());
         ran.map(|(run, timing)| (run.id, Some(timing)))
     }
 }
@@ -1252,6 +1267,7 @@ mod tests {
     use mek_core::retry::Instant;
 
     mod rerun;
+    mod sweep;
 
     #[test]
     fn git_reads_from_the_host_the_api_belongs_to() {
@@ -2161,32 +2177,10 @@ mod tests {
         }
     }
 
-    /// A provider two dispatchers (two starts of mek) share.
-    #[derive(Clone)]
-    struct Shared(Arc<mek_machines::FakeProvider>);
-
-    impl mek_machines::Provider for Shared {
-        fn start(
-            &self,
-            job: &mek_machines::Job,
-        ) -> impl Future<Output = Result<mek_machines::MachineId, mek_machines::ProviderError>> + Send {
-            self.0.start(job)
-        }
-        fn stop(&self, id: &mek_machines::MachineId) -> impl Future<Output = Result<(), mek_machines::ProviderError>> + Send {
-            self.0.stop(id)
-        }
-        fn status(
-            &self,
-            id: &mek_machines::MachineId,
-        ) -> impl Future<Output = Result<mek_machines::Status, mek_machines::ProviderError>> + Send {
-            self.0.status(id)
-        }
-    }
-
     /// Machines over a real [`mek_machines::dispatch::Dispatcher`], bookings and provider for the archive's build, and
     /// scripted ones for the shares, which a restart test has no use to run for real.
     struct Real {
-        dispatcher: Arc<mek_machines::dispatch::Dispatcher<Shared>>,
+        dispatcher: Arc<mek_machines::dispatch::Dispatcher<Arc<mek_machines::FakeProvider>>>,
         shares: Arc<Scripted>,
     }
 
@@ -2230,7 +2224,7 @@ mod tests {
             let ids: Arc<dyn mek_core::idgen::IdGen> = Arc::new(mek_core::idgen::Sequence::new("job"));
             let board = Arc::new(mek_machines::board::Board::new(b"a secret of thirty-two characters".to_vec()));
             Arc::new(mek_machines::dispatch::Dispatcher::new(
-                Shared(provider.clone()),
+                provider.clone(),
                 bookings.clone(),
                 board,
                 clock.clone(),
