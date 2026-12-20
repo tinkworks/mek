@@ -444,7 +444,7 @@ impl Entry {
     }
 
     /// Whether `by` may hide it now: a person, who isn't who it is about, and it is a report, shown.
-    /// That `by` is a maintainer is decided before the store is asked.
+    /// That `by` is a maintainer the store decides, on the level it reads when it hides.
     pub fn hideable_by(&self, by: &Principal) -> Result<(), Refused> {
         self.moderated_by(by)?;
         if self.hidden.is_some() {
@@ -791,6 +791,10 @@ pub mod conformance {
         let capped = store.about(&many, &bob_name, usize::MAX, false, None).await.expect("about");
         assert_eq!(capped.len(), MAX_LIST + 1, "a page and one more, to tell that there is another");
         assert_eq!(capped[0].statement.author().as_str(), format!("u{MAX_LIST}"));
+        // A cursor past every id, even past what a database holds, is every id there is.
+        let all = store.about(&many, &bob_name, MAX_LIST, false, None).await.expect("about");
+        assert_eq!(store.about(&many, &bob_name, MAX_LIST, false, Some(u64::MAX)).await.expect("about"), all);
+        assert_eq!(store.queue(&many, MAX_LIST, Some(u64::MAX)).await.expect("queue"), Vec::<Entry>::new());
         // A page is the ids below the last one before it.
         let first_page = store.about(&many, &bob_name, MAX_LIST, false, None).await.expect("about");
         let next = store.about(&many, &bob_name, MAX_LIST, false, first_page.last().map(|e| e.id)).await.expect("about");
@@ -947,7 +951,7 @@ pub mod conformance {
     /// Decided 2026-12-20 (issue #76): a maintainer may hide a report, which is logged, and a report is
     /// never deleted. The report stays whole, with who hid it; only a person hides it, never one about
     /// themselves, never a vouch; and it is shown again the same way. (That the one hiding is a
-    /// maintainer is decided before the store is asked.)
+    /// maintainer the store decides, on the level it reads then: `judged_when_recorded`.)
     pub async fn hiding_a_report(store: &dyn Store, clock: &Fake, actions: &dyn action::Store, trust: &dyn trust::Store) {
         let p = project("acme/hide");
         for (person, to) in [("alice", Level::Vetted), ("max", Level::Maintainer), ("mia", Level::Maintainer)] {

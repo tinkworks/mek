@@ -247,7 +247,8 @@ impl Store for PgStore {
             let err = |e: String| StoreError::Store(e);
             let subject = person(subject).map_err(|e| err(e.to_string()))?;
             let limit = i64::try_from(page(limit)).map_err(|e| err(e.to_string()))?;
-            let before = before.map_or(Ok(i64::MAX), i64::try_from).map_err(|e| err(e.to_string()))?;
+            // A cursor past what Postgres holds is every id there is, as it is in memory.
+            let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
             let client = self.pool.get().await.map_err(|e| err(e.to_string()))?;
             // Rows of a kind this build doesn't know are skipped, so ask for the kinds it does.
             let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
@@ -274,7 +275,8 @@ impl Store for PgStore {
         Box::pin(async move {
             let err = |e: String| StoreError::Store(e);
             let limit = i64::try_from(page(limit)).map_err(|e| err(e.to_string()))?;
-            let before = before.map_or(Ok(i64::MAX), i64::try_from).map_err(|e| err(e.to_string()))?;
+            // A cursor past what Postgres holds is every id there is, as it is in memory.
+            let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
             let client = self.pool.get().await.map_err(|e| err(e.to_string()))?;
             let rows = client
                 .query(

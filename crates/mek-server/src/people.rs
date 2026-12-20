@@ -13,7 +13,8 @@
 //! A refusal tells a stranger nothing: a token that isn't one is a 401, and a valid one that is for
 //! another tenant, or whose holder's level is too low, or about a repository mek doesn't serve, is the
 //! same 403 whatever the person, tenant, repository or statement asked about, which exist or not. Only
-//! after that gate does a refusal say why, and by then the asker is a maintainer.
+//! after that gate does a refusal say why, and by then the asker is a maintainer, or a person asking about
+//! their own agent or making their own statement, who is told what is theirs to know.
 //!
 //! An agent that asks with its person's token says so ([`ACTING_AS`]): the request is then
 //! `mek@person`'s, an agent's, which can only report, and its report is queued.
@@ -261,9 +262,13 @@ fn query(text: Option<&str>, takes: Takes) -> Result<Query, Response> {
             Some(("hidden", "true")) if hidden => out.hidden = true,
             Some(("agent", name)) if agent => out.agent = Some(person(name)?),
             Some(("cursor", cursor)) if paged => {
-                out.before = Some(
-                    mek_core::paginator::decode::<u64>(cursor).map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_cursor", e.to_string()))?,
-                );
+                let bad = |why: String| refuse(StatusCode::BAD_REQUEST, "bad_cursor", why);
+                let id = mek_core::paginator::decode::<u64>(cursor).map_err(|e| bad(e.to_string()))?;
+                // An id no statement has: no store holds one that high, and a database can't take it.
+                if i64::try_from(id).is_err() {
+                    return Err(bad("the cursor is past every statement".into()));
+                }
+                out.before = Some(id);
             }
             _ => return Err(refuse(StatusCode::BAD_REQUEST, "bad_query", "an unknown or malformed parameter")),
         }
@@ -856,6 +861,7 @@ mod tests {
         ("POST", "/api/repos/acme/widgets/vouches"),
         ("POST", "/api/repos/acme/widgets/reports"),
         ("GET", "/api/repos/acme/widgets/people/sam/statements"),
+        ("GET", "/api/repos/acme/widgets/queue"),
         ("POST", "/api/repos/acme/widgets/statements/1/retract"),
         ("POST", "/api/repos/acme/widgets/statements/1/hide"),
         ("POST", "/api/repos/acme/widgets/statements/1/unhide"),
@@ -1166,6 +1172,71 @@ mod tests {
                 call(&app, "GET", path, Some(BOT), "").await.0 != StatusCode::FORBIDDEN,
                 "an agent with settings:write is as before: {path}"
             );
+        }
+    }
+
+    /// What an agent can reach on these routes, pinned: an agent its person raised to maintainer reads the
+    /// levels and the logs of who changed them, reports, and nothing else. A new route has to be put in
+    /// one of the three lists, or this fails.
+    #[tokio::test]
+    async fn what_an_agent_at_maintainer_can_and_cannot_reach_is_pinned() {
+        const READS: &[(&str, &str)] = &[
+            ("GET", "/api/owners/acme/people"),
+            ("GET", "/api/owners/acme/people/sam"),
+            ("GET", "/api/owners/acme/people/sam/log"),
+            ("GET", "/api/repos/acme/widgets/statements/1/log"),
+        ];
+        const REPORTS: &[(&str, &str)] = &[("POST", "/api/repos/acme/widgets/reports")];
+        const REFUSED: &[(&str, &str)] = &[
+            ("PUT", "/api/owners/acme/people/sam"),
+            ("PUT", "/api/owners/acme/people/sam/agents/waaagh"),
+            ("POST", "/api/owners/acme/actions/1/undo"),
+            ("POST", "/api/repos/acme/widgets/vouches"),
+            ("GET", "/api/repos/acme/widgets/people/sam/statements"),
+            ("GET", "/api/repos/acme/widgets/queue"),
+            ("POST", "/api/repos/acme/widgets/statements/1/retract"),
+            ("POST", "/api/repos/acme/widgets/statements/1/hide"),
+            ("POST", "/api/repos/acme/widgets/statements/1/unhide"),
+        ];
+        let mut listed: Vec<_> = READS.iter().chain(REPORTS).chain(REFUSED).copied().collect();
+        listed.sort_unstable();
+        let mut routes = ROUTES.to_vec();
+        routes.sort_unstable();
+        assert_eq!(listed, routes, "every route is in exactly one list: put a new one in READS, REPORTS or REFUSED");
+
+        let (app, _) = app().await;
+        for to in ["vetted", "contributor", "collaborator", "maintainer"] {
+            assert_eq!(call(&app, "PUT", "/api/owners/acme/people/olive/agents/waaagh", Some(OLIVE), &level(to)).await.0, StatusCode::OK);
+        }
+        let body = |method: &str, path: &str| match (method, path) {
+            (_, p) if p.ends_with("/reports") => r#"{"about":"sam","reason":"odd"}"#.to_owned(),
+            (_, p) if p.ends_with("/vouches") => r#"{"about":"sam"}"#.to_owned(),
+            ("PUT", _) => level("vetted"),
+            _ => String::new(),
+        };
+        for (method, path) in READS.iter().chain(REPORTS) {
+            let (status, answer) = call(&app, method, path, Some(BOT), &body(method, path)).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
+        }
+        for (method, path) in REFUSED {
+            let (status, answer) = call(&app, method, path, Some(BOT), &body(method, path)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+        }
+        // And it changed nothing: no level of sam's, and the one report is queued.
+        let (_, sam) = call(&app, "GET", "/api/owners/acme/people/sam", Some(OLIVE), "").await;
+        assert_eq!(sam["person"]["level"], "stranger");
+        let (_, queue) = call(&app, "GET", "/api/repos/acme/widgets/queue", Some(OLIVE), "").await;
+        assert_eq!(queue["queue"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// A cursor no database can hold is refused as one, the same on every store, not a failure of one.
+    #[tokio::test]
+    async fn a_cursor_past_every_id_is_a_bad_cursor() {
+        let (app, _) = app().await;
+        let past = mek_core::paginator::encode(&u64::MAX);
+        for path in ["/api/repos/acme/widgets/queue", "/api/repos/acme/widgets/people/sam/statements"] {
+            let (status, body) = call(&app, "GET", &format!("{path}?cursor={past}"), Some(MAX), "").await;
+            assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_cursor")), "{path}");
         }
     }
 

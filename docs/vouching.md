@@ -54,8 +54,8 @@ recorded now and how scoring is meant to work once it comes with tot.
   with who hid it and when, and the hiding is an entry in the action log (`vouch.hide`, target
   `vouch/OWNER/NAME/ID`) written in the same step. A hidden report is left out of the usual read and
   read with `--hidden`. Only a person hides one, never a vouch, and never a report about oneself; the
-  same person-and-maintainer rule shows it again (`vouch.unhide`). That the one hiding is a maintainer
-  is decided before the store is asked.
+  same person-and-maintainer rule shows it again (`vouch.unhide`). That the one hiding is a maintainer is
+  decided by the store, on the level it reads in the same transaction.
 - **What maintainers read:** every statement about a person in their project, standing or retracted,
   newest first, at most 100 a read. Who may read it is decided before the store is asked, as for every
   other permission. The reason is plain text, capped at 2,048 bytes: it is shown to people and never
@@ -74,9 +74,23 @@ token's grant decide, the lower of the two: a `read` token writes nothing here):
 - **An agent with its person's token.** `mek` says that an agent asks when it is one, or a program without
   a terminal (the header `x-mek-acting-as: agent`, with `mek mcp` always), and the server then reads the
   request as `mek@person`'s: an agent's, whoever's token it carries. Its report is stored as `mek@person`
-  and queued, whatever the person's level; it vouches, hides, reads and changes nothing. The header can
-  only lower what a token may do. The same goes for settings, which such an agent may change if its
-  person may, recorded as `agent:mek for user:NAME`.
+  and queued, whatever the person's level. It changes no level, never vouches, hides or shows nothing, and
+  reports only about someone but its own person. It reads what its own level may read (`mek@person` is a
+  stranger until someone sets it, and a person sets their own agent's up to their own level), which is, and
+  only is:
+  - **readable by an agent at maintainer:** `GET /api/owners/{owner}/people`, `.../people/{who}` and
+    `.../people/{who}/log` (levels and who changed them), and `GET /api/repos/{owner}/{repo}/statements/{id}/log`
+    (who hid or showed a statement). No reasons are in these.
+  - **refused (403) at any level:** the report queue (`GET .../queue`), what was said about someone
+    (`GET .../people/{who}/statements`), every change of a level (`PUT .../people/{who}`,
+    `PUT .../agents/{agent}`, `POST .../actions/{id}/undo`), vouching, retracting, hiding and showing.
+  - **allowed:** `POST .../reports`, which is queued. A test pins these lists: a new route has to be put
+    in one of them.
+  The header can only lower what a token may do. The same goes for settings, which such an agent may
+  change if its person may, recorded as `agent:mek for user:NAME`. **The header is sent by `mek` itself:**
+  an agent that sends its person's token to the server directly (curl, its own HTTP client) is that person
+  to the server, not an agent. Give an agent its own token (`agent:NAME@PERSON`, in `MEK_API_TOKENS`),
+  never its person's.
 - A maintainer or an owner reads what was said about someone (`mek vouch list`), hides and shows
   reports (with a token of `triage` or more) and reads who did (`mek vouch hide|unhide|log`), and opens
   the queue (`mek vouch queue`, `GET .../queue`, the app's "Queued reports"). An agent never reads them,

@@ -183,12 +183,12 @@ async fn ask(ctx: &Context, p: &Params, method: Method, rest: String, body: Opti
     Ok(Answer::Settings(SettingsView { answer, shape }))
 }
 
-/// Asks mek's server `method path` with `MEK_TOKEN`, and answers its JSON object; `what` names the API
-/// in errors.
 /// The header that says an agent asks, with the token of whoever it acts for (`mek_server::people::ACTING_AS`,
 /// which the e2e suite holds to this).
 pub(crate) const ACTING_AS: &str = "x-mek-acting-as";
 
+/// Asks mek's server `method path` with `MEK_TOKEN`, and answers its JSON object; `what` names the API
+/// in errors.
 pub(super) async fn call(
     ctx: &Context,
     given: Option<String>,
