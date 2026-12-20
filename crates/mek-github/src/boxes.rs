@@ -185,6 +185,7 @@ fn spec(request: &Request, token: String) -> Spec {
         env: BTreeMap::from([("MEK_BOX_RUN".to_owned(), request.run.clone())]),
         time_limit_secs: request.limit_secs,
         overlay: request.overlay.clone(),
+        git: false,
         network: Network::of(request.tier),
     }
 }

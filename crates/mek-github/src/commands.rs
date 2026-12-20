@@ -126,20 +126,19 @@ pub(crate) struct Command {
 /// hold a slot a build could use.
 const WARM: &[&str] = &["bazel", "check", "coverage", "docs", "features", "lint", "test"];
 
-/// The functions whose commands read the repository's git (`git ls-files`, `git archive HEAD`, the history):
-/// shell tests do, as simee's `scripts/test-repo-rules.sh` and `scripts/ci/test-job-scope.sh` do. A clean machine's
-/// source is a tarball with no `.git`, a slot's is a checkout with one, so these wait for a slot. Until mek serves
-/// a checkout to every machine ([#185](https://github.com/tinkworks/mek/issues/185)).
+/// The functions whose commands read the repository's git (`git ls-files`, `git archive HEAD`): shell tests do, as
+/// simee's `scripts/test-repo-rules.sh` and `scripts/ci/test-job-scope.sh` do. Their machine, a slot or not, has a
+/// `.git` at the job's commit (`Spec::git`), so they take no slot: a few seconds of shell is no build.
 const GIT: &[&str] = &["shellTest"];
 
-/// Whether `function` reads the repository's git, and so waits for a slot's checkout.
+/// Whether `function` reads the repository's git, and so needs a `.git` in its source.
 pub(crate) fn needs_git(function: &str) -> bool {
     GIT.contains(&function)
 }
 
-/// Whether `function` may run on a slot: it builds with cargo, or it needs the slot's git checkout.
+/// Whether `function` may run on a slot: it builds with cargo or bazel.
 pub(crate) fn warms(function: &str) -> bool {
-    WARM.contains(&function) || needs_git(function)
+    WARM.contains(&function)
 }
 
 /// The functions that outgrow a clean machine's 8 GB root file system: Bazel's output base for an Android build
@@ -309,13 +308,6 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         }
         _ => return Err(format!("mek has no machine function {function:.100}")),
     };
-    if needs_git(function) {
-        // It takes a slot for the slot's `.git`, not its build: the slot's warm `CARGO_TARGET_DIR` is no business of a
-        // test that may clean a target (simee's `scripts/test-cargo-recover.sh --clean-all` tried to remove the
-        // slot's `/cache/target` on 4547). None at all, as on any other runner (an empty value unsets it in `mek
-        // job`): simee's cargo-recover and low-disk tests expect `./target` and fail with any other.
-        env.insert("CARGO_TARGET_DIR".to_owned(), String::new());
-    }
     Ok(Command { prepare, argv, env, limit_secs })
 }
 
@@ -896,11 +888,11 @@ mod tests {
         }
         assert!(needs_room("bazel") && !needs_room("test"), "cargo fits a clean machine; it doesn't wait");
         for f in GIT {
-            assert!(is_machine(f) && warms(f), "{f} waits for a slot's checkout, so it must be able to take one");
+            assert!(is_machine(f) && !warms(f), "{f} reads git, which every machine has: it holds no slot");
         }
         assert!(needs_git("shellTest") && !needs_git("shellLint"), "shellcheck reads files, not git");
         let target = |f: &str, o: Value| command(f, o.as_object()).expect("a command").env.get("CARGO_TARGET_DIR").cloned();
-        assert_eq!(target("shellTest", json!({})), Some(String::new()), "unset: never the slot's warm target");
+        assert_eq!(target("shellTest", json!({})), None, "no slot, so nothing to unset");
         assert_eq!(target("lint", json!({})), None, "a build keeps the slot's");
     }
 

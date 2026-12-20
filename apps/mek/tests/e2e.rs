@@ -1296,6 +1296,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         env: std::collections::BTreeMap::from([("GREETING".to_owned(), "hi".to_owned())]),
         time_limit_secs: limit,
         overlay: Vec::new(),
+        git: false,
         network: mek_machines::job::Network::None,
     }
 }
