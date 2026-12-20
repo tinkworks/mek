@@ -1447,7 +1447,7 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
 /// saves, and the saved archive has the file of the fetch only, so a pull request that restores it never gets the
 /// other job's file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_job_that_writes_mains_level_trusts_nothing_a_slot_kept() {
+async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept() {
     use mek_machines::fetch::{Cache, Download, Fetch, Object, Unpack};
     let scratch = mek_testkit::Scratch::new("mek-job-clean");
     let (server, board, objects) = job_server_with_bucket(&scratch).await;
