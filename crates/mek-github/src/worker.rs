@@ -34,16 +34,6 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedClock, sleeper: S) -> (Receiver, Worker<S>) {
     let queue = Arc::new(Queue::default());
     let suites = Arc::new(crate::rerun::Remembered::default());
-    let receiver = Receiver {
-        secret: hmac::Key::new(hmac::HMAC_SHA256, settings.webhook_secret.0.as_bytes()),
-        repositories: settings.repositories.clone(),
-        queue: queue.clone(),
-        clock: clock.clone(),
-        app_id: settings.app_id,
-        suites: suites.clone(),
-        founding: None,
-    };
-    let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let github = Arc::new(Github {
         http,
         api: settings.api,
@@ -53,6 +43,17 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         tokens: crate::api::Tokens::default(),
         answers: crate::api::Answers::default(),
     });
+    let receiver = Receiver {
+        secret: hmac::Key::new(hmac::HMAC_SHA256, settings.webhook_secret.0.as_bytes()),
+        repositories: settings.repositories.clone(),
+        queue: queue.clone(),
+        clock: clock.clone(),
+        app_id: settings.app_id,
+        suites: suites.clone(),
+        founding: None,
+        github: github.clone(),
+    };
+    let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let runs: Arc<dyn Store> = Arc::new(MemStore::default());
     let main_runs: Arc<dyn MainRuns> = Arc::new(MemMainRuns::default());
     let worker = Worker {

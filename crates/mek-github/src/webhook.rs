@@ -7,6 +7,7 @@ use crate::settings::Repository;
 use crate::time;
 use mek_core::clock::SharedClock;
 use mek_runs::{Commit, RunConclusion, RunStatus};
+use mek_settings::action::Name;
 use ring::hmac;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -152,6 +153,20 @@ pub(crate) struct Installation {
     id: u64,
 }
 
+/// What an operator can do for a tenant that has no owner: mek#510, not built yet.
+const OPERATOR: &str = "mek#510 adds an operator command to found the owner by hand; it is not built yet";
+
+/// How an installation's first owner came out.
+enum Settled {
+    Recorded(crate::founding::Recorded),
+    /// GitHub says the installer is not an active owner.
+    NotOwner,
+    /// GitHub won't say, or says what can't be read.
+    Unknowable(&'static str),
+    GitHubFailed,
+    TimedOut,
+}
+
 /// Logs, when dropped before the store answered, that an installation's first owner may not be recorded: GitHub
 /// hung up first. GitHub delivers again only by hand.
 struct Unanswered<'a> {
@@ -182,9 +197,12 @@ pub struct Receiver {
     pub(crate) suites: Arc<Remembered>,
     /// Where an installation's first owner is recorded. Without one, installations are ignored.
     pub(crate) founding: Option<Founding>,
+    /// For asking who owns an organization before its first owner is recorded.
+    pub(crate) github: Arc<crate::api::Github>,
 }
 
-/// How long recording a first owner may take before the delivery is answered [`Answer::Busy`]: GitHub waits ten
+/// How long finding out who installed the App and recording them may take, all of it (a token, the membership and
+/// the store), before the delivery is answered [`Answer::Busy`]: GitHub waits ten
 /// seconds for an answer, and gives up on a delivery that has none. The commit may still land afterwards,
 /// which is harmless: a delivery again finds the owner and is kept.
 pub(crate) const FOUNDING_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
@@ -230,47 +248,75 @@ impl Receiver {
         let delivery = delivery
             .filter(|id| id.len() == 36 && id.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-'))
             .map_or_else(String::new, |id| String::from_utf8_lossy(id).into_owned());
-        let (tenant, owner) = match event.founder(self.app_id) {
+        let (tenant, owner, organization) = match event.founder(self.app_id) {
             Founder::NotCreated => return Answer::Ignored,
             Founder::Unknown(why) => {
                 tracing::info!(why, delivery, "an installation's installer can't be told: no owner is recorded");
                 return Answer::Ignored;
             }
-            Founder::Owner { tenant, owner } => (tenant, owner),
+            Founder::Owner { tenant, owner, organization } => (tenant, owner, organization),
         };
         if event.approved_for_another() {
             tracing::info!(delivery, "an installation was approved for a requester: its approver is the owner");
         }
         // GitHub hanging up drops this future: the guard writes the line then too.
         let mut waiting = Unanswered { delivery: &delivery, done: false };
-        let recorded = {
+        // One limit for all of it: GitHub's ten seconds are for the whole delivery.
+        let settled = {
             use futures_util::future::{Either, select};
-            let record = std::pin::pin!(crate::founding::record(founding.store.as_ref(), &tenant, &owner));
+            let work = std::pin::pin!(self.settle(founding, &tenant, &owner, organization));
             let limit = (founding.pause)(FOUNDING_LIMIT);
-            match select(record, limit).await {
-                Either::Left((recorded, _)) => recorded,
-                Either::Right(((), _)) => Recorded::TimedOut,
+            match select(work, limit).await {
+                Either::Left((settled, _)) => settled,
+                Either::Right(((), _)) => Settled::TimedOut,
             }
         };
         waiting.done = true;
-        match recorded {
-            Recorded::New => {
+        match settled {
+            Settled::Recorded(Recorded::New) => {
                 tracing::info!(delivery, "an installation made its tenant's first owner");
                 Answer::Ignored
             }
-            Recorded::Kept => Answer::Ignored,
-            Recorded::Failed => {
+            Settled::Recorded(Recorded::Kept) => Answer::Ignored,
+            Settled::NotOwner => {
+                tracing::info!(delivery, "the installer is not an active owner of the organization: no owner is recorded. {OPERATOR}");
+                Answer::Ignored
+            }
+            Settled::Unknowable(why) => {
+                tracing::warn!(why, delivery, "who installed the App on an organization can't be told: no owner is recorded. {OPERATOR}");
+                Answer::Ignored
+            }
+            Settled::Recorded(Recorded::Failed) => {
                 tracing::error!(delivery, "the trust store failed while recording an installation's first owner: deliver it again");
                 Answer::Busy
             }
-            Recorded::TimedOut => {
+            Settled::GitHubFailed => {
+                tracing::error!(delivery, "GitHub failed while asking who installed the App: deliver it again");
+                Answer::Busy
+            }
+            Settled::TimedOut => {
                 tracing::error!(
                     delivery,
-                    "the trust store did not answer in time to record an installation's first owner: deliver it again"
+                    "GitHub or the trust store did not answer in time to record an installation's first owner: deliver it again"
                 );
                 Answer::Busy
             }
         }
+    }
+
+    /// Asks GitHub, for an organization, and records the owner if GitHub says they are one. Nobody is recorded
+    /// on any other answer.
+    async fn settle(&self, founding: &Founding, tenant: &Name, owner: &Name, organization: Option<u64>) -> Settled {
+        use crate::api::Installer;
+        if let Some(installation) = organization {
+            match self.github.installer(installation, tenant.as_str(), owner.as_str()).await {
+                Ok(Installer::Owner) => {}
+                Ok(Installer::NotOwner) => return Settled::NotOwner,
+                Ok(Installer::Unknowable(why)) => return Settled::Unknowable(why),
+                Err(_) => return Settled::GitHubFailed,
+            }
+        }
+        Settled::Recorded(crate::founding::record(founding.store.as_ref(), tenant, owner).await)
     }
 
     /// Checks the signature over the exact bytes, then reads them. `event` is the `X-GitHub-Event`
@@ -400,7 +446,7 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{self, REPOSITORY, SECRET, delivery, group_delivery, run_delivery, sha, sign};
+    use crate::fake::{self, REPOSITORY, delivery, group_delivery, run_delivery, sha, sign};
     use mek_core::cache::BoxFut;
     use mek_settings::action::Entry;
     use mek_settings::action::{Name, Principal};
@@ -408,15 +454,22 @@ mod tests {
     use serde_json::json;
 
     fn receiver() -> Receiver {
-        Receiver {
-            secret: hmac::Key::new(hmac::HMAC_SHA256, SECRET.as_bytes()),
-            repositories: vec![fake::repository()],
-            queue: Arc::default(),
-            clock: Arc::new(mek_core::clock::Fake::default()),
-            app_id: fake::APP_ID,
-            suites: Arc::default(),
-            founding: None,
-        }
+        app().0
+    }
+
+    /// A receiver whose GitHub is the fake, which says `olive` owns `acme` (the installation event's).
+    fn app() -> (Receiver, Arc<fake::FakeGithub>) {
+        let pem = mek_testkit::rsa_key();
+        let clock: SharedClock = Arc::new(mek_core::clock::Fake::default());
+        let github = Arc::new(fake::FakeGithub::new(&pem, clock.clone()));
+        github.member("acme", "olive", "admin", "active");
+        let (receiver, _worker) = crate::start(
+            fake::FakeGithub::settings(&pem, "https://api.github.com"),
+            github.clone(),
+            clock,
+            mek_core::retry::Instant::default(),
+        );
+        (receiver, github)
     }
 
     fn send(receiver: &Receiver, event: &str, body: &[u8]) -> Answer {

@@ -265,7 +265,8 @@ pub(crate) struct Github {
 /// requests without one for minutes after main moved (2026-12-19, 17:04 and 17:25 UTC), so mek gave up on them.
 fn conditional(path: &str) -> bool {
     let pull = path.rsplit_once("/pulls/").is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    !pull
+    // Who is an owner decides who owns a tenant: it is asked every time.
+    !pull && !path.starts_with("/orgs/")
 }
 
 /// Earlier GET answers by URL and `Accept`, each with the `ETag` GitHub gave it. Asked again with
@@ -484,6 +485,84 @@ impl Github {
         if fits { Ok(format!("{slug}[bot]")) } else { Err(Error::Answer { what }) }
     }
 
+    /// The one permission [`Github::installer`]'s token asks for. Never in [`PERMISSIONS`] or in any other
+    /// token: GitHub refuses a token that asks for more than the installation has accepted, so one that
+    /// asked for it would stop mek for every installation that hasn't.
+    pub(crate) const MEMBERS: &[(&str, &str)] = &[("members", "read")];
+
+    /// Whether `user` is an active owner of the organization `org`, as installation `id` can read it: a token
+    /// of its own for `members: read` and no repository, then `GET /orgs/{org}/memberships/{user}`
+    /// (docs.github.com, "REST API endpoints for organization members": 200 with `role` `admin`, `member` or
+    /// `billing_manager` and `state` `active` or `pending`, 403, 404). Only transient failures are errors:
+    /// what GitHub answers with, and what it can't be read from, is a final [`Installer`].
+    pub(crate) async fn installer(&self, id: u64, org: &str, user: &str) -> Result<Installer, Error> {
+        #[derive(Deserialize)]
+        struct Token {
+            token: String,
+            #[serde(default)]
+            expires_at: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Membership {
+            role: String,
+            state: String,
+            #[serde(default)]
+            user: Option<Who>,
+        }
+        #[derive(Deserialize)]
+        struct Who {
+            #[serde(default)]
+            login: Option<String>,
+        }
+        let what = "asking whether an installer owns the organization";
+        // The names go in a URL: no one but a login that is safe in one.
+        if !org.bytes().chain(user.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-') || org.is_empty() || user.is_empty() {
+            return Ok(Installer::Unknowable("a login is not safe in a URL"));
+        }
+        let permissions: serde_json::Map<_, _> = Self::MEMBERS.iter().map(|(name, level)| ((*name).to_owned(), json!(level))).collect();
+        let key = format!("{id} organization {}", serde_json::Value::Object(permissions.clone()));
+        let now_ms = crate::time::unix_ms(&*self.clock);
+        let token = if let Some(token) = self.tokens.get(&key, now_ms) {
+            token
+        } else {
+            let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
+            let body = json!({"permissions": permissions});
+            let answer = self.call(what, Method::POST, &format!("/app/installations/{id}/access_tokens"), &app, false, Some(body)).await?;
+            // GitHub's page doesn't say which status refuses permissions the installation hasn't accepted:
+            // any answer that is no token and no failure of GitHub's is "can't tell".
+            if refuses(answer.status) {
+                return Ok(Installer::Unknowable("the installation has not accepted the members permission"));
+            }
+            let token: Token = match read(what, &answer) {
+                Ok(token) => token,
+                Err(Error::Answer { .. }) => return Ok(Installer::Unknowable("the token's answer can't be read")),
+                Err(error) => return Err(error),
+            };
+            self.tokens.keep(key, &token.token, token.expires_at.as_deref());
+            Secret(token.token)
+        };
+        let path = format!("/orgs/{org}/memberships/{user}");
+        let answer = self.call(what, Method::GET, &path, &token, false, None).await?;
+        match answer.status {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Ok(Installer::NotOwner),
+            status if refuses(status) => {
+                return Ok(Installer::Unknowable("GitHub refuses to say who is a member"));
+            }
+            status => return Err(Error::Status { what, status }),
+        }
+        let Ok(membership) = serde_json::from_slice::<Membership>(&answer.body) else {
+            return Ok(Installer::Unknowable("the membership's answer can't be read"));
+        };
+        // The answer is about the person asked about: logins are compared without regard to case.
+        if let Some(login) = membership.user.and_then(|who| who.login)
+            && !login.eq_ignore_ascii_case(user)
+        {
+            return Ok(Installer::Unknowable("the membership is another person's"));
+        }
+        Ok(if membership.role == "admin" && membership.state == "active" { Installer::Owner } else { Installer::NotOwner })
+    }
+
     /// [`Github::installation`], with a token that may do exactly `permissions`.
     pub(crate) async fn installation_with<'a>(
         &'a self,
@@ -512,6 +591,23 @@ impl Github {
         // The token's own request is one of the look's.
         Ok(InstallationApi { github: self, repository, token: Secret(token.token), calls: AtomicU64::new(1) })
     }
+}
+
+/// Whether a status is GitHub saying no, for good: a client error, but not for the App's own token (401), too
+/// many requests or a request that took too long, which a later try may get past.
+fn refuses(status: StatusCode) -> bool {
+    status.is_client_error() && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT)
+}
+
+/// What GitHub says about whether a person owns an organization.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Installer {
+    /// An active member with the role `admin`.
+    Owner,
+    /// Another role, still pending, or not a member.
+    NotOwner,
+    /// GitHub won't say, or says what can't be read. The reason has no names in it.
+    Unknowable(&'static str),
 }
 
 /// GitHub, for one repository.

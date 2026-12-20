@@ -1,6 +1,8 @@
 //! The first owner of a tenant: whoever installs the App (owner decision of 2026-12-20, mek#75 and
 //! mek#476; docs/platform.md). An `installation` delivery with the action `created` says who, and the
-//! trust store (`mek_settings::trust`) records the first owner once and refuses a second.
+//! trust store (`mek_settings::trust`) records the first owner once and refuses a second. For an organization the
+//! delivery's sender is only who clicked: an owner, or a member whose request an owner approved, and GitHub is
+//! asked whether they are an active owner ([`crate::api::Github::installer`]) before anyone is recorded.
 //!
 //! **What the store keys on:** a person's lowercased login, as everywhere in `mek_settings::trust`, not
 //! GitHub's numeric id. The ids are used here to check the delivery against itself (the sender is the
@@ -32,6 +34,8 @@ pub(crate) struct InstallationEvent {
 #[derive(Deserialize)]
 struct InstalledApp {
     #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
     app_id: Option<u64>,
     #[serde(default)]
     account: Option<Actor>,
@@ -55,8 +59,10 @@ pub(crate) enum Founder {
     NotCreated,
     /// Created, but who installed it can't be told: nobody is recorded. The reason has no names in it.
     Unknown(&'static str),
-    /// The person, and the tenant they installed it on, both as names the trust store takes.
-    Owner { tenant: Name, owner: Name },
+    /// The person, and the tenant they installed it on, both as names the trust store takes. For an
+    /// organization, GitHub is asked first (`organization`, with the installation's id): see
+    /// [`crate::api::Github::installer`].
+    Owner { tenant: Name, owner: Name, organization: Option<u64> },
 }
 
 impl InstallationEvent {
@@ -79,8 +85,11 @@ impl InstallationEvent {
             // A personal account is installed on by its own person: anything else is a delivery that isn't
             // what GitHub documents, and records nobody.
             Some("User") if account.id.is_none() || account.id != sender.id => return Founder::Unknown("the sender is not the account"),
-            // An organization's App is installed by an owner. With a `requester`, the sender is the owner who
-            // approved it and the requester is not recorded.
+            // An organization's App is installed by whoever GitHub lets: an owner, or a repository admin when the
+            // App asks for no organization permission. mek's asks for "Members: read", so only an owner can, but
+            // the delivery doesn't say who the sender is: GitHub is asked ([`Receiver`](crate::Receiver)).
+            // With a `requester`, the sender approved it and the requester is not recorded.
+            Some("Organization") if installation.id.is_none() => return Founder::Unknown("no installation id"),
             Some("User" | "Organization") => {}
             _ => return Founder::Unknown("the account is not a user or an organization"),
         }
@@ -92,7 +101,8 @@ impl InstallationEvent {
         }
         // `is_account_login` is stricter than `Name`, so these only fail if the store's rules change.
         let (Ok(tenant), Ok(owner)) = (Name::new(tenant), Name::new(owner)) else { return Founder::Unknown("a login is not a name") };
-        Founder::Owner { tenant, owner }
+        let organization = if account.kind.as_deref() == Some("Organization") { installation.id } else { None };
+        Founder::Owner { tenant, owner, organization }
     }
 
     /// Whether the delivery names a requester other than its sender. For the log: no names.
@@ -121,8 +131,6 @@ pub(crate) enum Recorded {
     Kept,
     /// The store failed: GitHub may deliver again.
     Failed,
-    /// The store did not answer within the limit: the same, and a late commit is harmless.
-    TimedOut,
 }
 
 pub(crate) async fn record(store: &dyn Store, tenant: &Name, owner: &Name) -> Recorded {
@@ -159,7 +167,7 @@ mod tests {
 
     #[test]
     fn the_sender_of_a_created_installation_founds_the_account() {
-        let owner = Founder::Owner { tenant: name("acme"), owner: name("olive") };
+        let owner = Founder::Owner { tenant: name("acme"), owner: name("olive"), organization: Some(crate::fake::INSTALLATION) };
         assert_eq!(founder(&installation_event("created")), owner);
         // Logins are case-insensitive: the store's name is lowercase.
         let mut event = installation_event("created");
@@ -194,7 +202,10 @@ mod tests {
     fn an_owner_who_approves_a_request_is_the_installer_not_the_requester() {
         let mut event = installation_event("created");
         event["requester"] = json!({"login": "max", "id": 9, "type": "User"});
-        assert_eq!(founder(&event), Founder::Owner { tenant: name("acme"), owner: name("olive") });
+        assert_eq!(
+            founder(&event),
+            Founder::Owner { tenant: name("acme"), owner: name("olive"), organization: Some(crate::fake::INSTALLATION) }
+        );
         assert!(serde_json::from_value::<InstallationEvent>(event).expect("an event").approved_for_another());
         assert!(!serde_json::from_value::<InstallationEvent>(installation_event("created")).expect("an event").approved_for_another());
     }
@@ -203,7 +214,7 @@ mod tests {
     fn a_personal_account_is_installed_on_by_its_own_person() {
         let mut event = installation_event("created");
         event["installation"]["account"] = json!({"login": "olive", "id": 2, "type": "User"});
-        assert_eq!(founder(&event), Founder::Owner { tenant: name("olive"), owner: name("olive") });
+        assert_eq!(founder(&event), Founder::Owner { tenant: name("olive"), owner: name("olive"), organization: None });
         // Another sender, or an id that disagrees with the login's (a rename in flight), is not told.
         event["sender"] = json!({"login": "max", "id": 9, "type": "User"});
         assert_eq!(unknown(&event), "the sender is not the account");
@@ -250,7 +261,11 @@ mod tests {
             let mut event = installation_event("created");
             event["sender"]["login"] = json!(login);
             event["installation"]["account"]["login"] = json!("Acme--");
-            assert_eq!(founder(&event), Founder::Owner { tenant: name("acme--"), owner: name(login) }, "{login}");
+            assert_eq!(
+                founder(&event),
+                Founder::Owner { tenant: name("acme--"), owner: name(login), organization: Some(crate::fake::INSTALLATION) },
+                "{login}"
+            );
         }
     }
 

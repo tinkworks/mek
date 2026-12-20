@@ -2628,6 +2628,9 @@ async fn installation_founds_the_first_owner(trust: Arc<dyn mek_settings::trust:
     let pem = mek_testkit::rsa_key();
     let github = Arc::new(FakeGithub::new(&pem, Arc::new(mek_core::clock::System)));
     let settings = FakeGithub::settings(&pem, "https://api.github.com");
+    // GitHub says olive owns acme, and oscar is only a member: an organization's first owner is who GitHub confirms.
+    github.member("acme", "olive", "admin", "active");
+    github.member("acme", "oscar", "member", "active");
     let (receiver, _worker) = mek_github::start(settings, github, Arc::new(mek_core::clock::System), mek_core::retry::Instant::default());
     let receiver = receiver.with_founding(trust.clone(), mek_core::retry::Instant::default());
     let deliver = async |event: &serde_json::Value| {

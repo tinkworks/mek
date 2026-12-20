@@ -257,6 +257,20 @@ added at any time:
 | --- | --- | --- |
 | Merge queues | read | the `merge_group` event |
 
+Recording an organization's first owner (#481) needs one more, which the owner adds in the App's settings. It
+can be added at any time, because no other token asks for it: the only request that does asks for a token of
+its own, `members: read` and no repository, and never `PERMISSIONS`'. GitHub refuses a token that asks for more
+than the installation has accepted, so the check must not share a token. GitHub lets only an organization's
+owners install an App that asks for an organization permission (docs.github.com, "Installing a GitHub App from
+a third party"), which is what makes the installer an owner here.
+
+| Permission | Level | For |
+| --- | --- | --- |
+| Members (organization) | read | `GET /orgs/{org}/memberships/{username}`: whether the installer is an active owner |
+
+Until an installation accepts it, only this check has no answer: the token is refused, nobody is recorded and
+the log says why; everything else goes on.
+
 and the event `Merge group`, subscribed in the App's settings. A `checks_requested` group on the default
 branch gets the checks of the base's pipeline (never one that the group brings) on the group's own commit,
 or the check on `Cargo.lock` where the base has no pipeline. Its run is main's, so it reuses a pull
