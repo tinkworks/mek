@@ -912,7 +912,14 @@ pub(crate) struct Context<'a> {
     pub(crate) fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
     /// grotz, `bazel()`'s remote cache (#59); `None`: Bazel jobs build without one.
     pub(crate) grotz: Option<Arc<mek_machines::grotz::Grotz>>,
+    /// Asks the store whether a partitioned `test()`'s archive is there already (#478).
+    pub(crate) presence: Arc<dyn archive::Presence>,
+    /// Makes the installation token a partitioned `test()`'s share fetches its source with, as the share starts (#477).
+    pub(crate) mint: archive::Mint,
 }
+
+/// How long the signed `HEAD` that asks for a partitioned `test()`'s archive is good: it is used at once.
+const HEAD_LIFE: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// `path` below the workspace `dir`, or at the root when `dir` is empty.
 fn join(dir: &str, path: &str) -> String {
@@ -1108,7 +1115,7 @@ impl Context<'_> {
         if place.is_none()
             && let Some(plan) = self.archive_plan(job)
         {
-            return archive::dispatch(builds, &machines, tenant, job.id.to_string(), size, plan);
+            return archive::dispatch(builds, &machines, &self.presence, tenant, job.id.to_string(), size, plan);
         }
         let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
         // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
@@ -1127,11 +1134,12 @@ impl Context<'_> {
         // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
         let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
         let (put, get) = fetch::handoff(bucket, &self.repository, self.merge.as_str(), &key, commands::ARCHIVE, self.clock.unix(), life);
+        let head = fetch::handoff_head(bucket, &self.repository, self.merge.as_str(), &key, self.clock.unix(), HEAD_LIFE);
         let build = Spec { handoff: Some(put), ..self.spec(&job.function, &job.arguments, archived.build) };
         let run = Spec { handoff: Some(get), ..self.spec(&job.function, &job.arguments, archived.run) };
         let fallback = self.spec(&job.function, &job.arguments, commands::command(&job.function, options_of(&job.arguments)).ok()?);
         let fallback_pool = pool_for(&self.repository, &job.function, &job.arguments);
-        Some(archive::Plan { key, build, run, fallback, fallback_pool })
+        Some(archive::Plan { key, build, run, fallback, fallback_pool, head, mint: self.mint.clone() })
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull

@@ -65,6 +65,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         machines: None,
         places: std::collections::BTreeMap::new(),
         fetch_cache: None,
+        presence: None,
         grotz: None,
         trust: None,
         resumed: std::sync::Mutex::default(),
@@ -122,6 +123,8 @@ pub struct Worker<S> {
     places: std::collections::BTreeMap<&'static str, Arc<dyn crate::Machines>>,
     /// The bucket a fetch phase's cache is kept in (`bazel()`), when one is configured.
     fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
+    /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
+    presence: Option<Arc<dyn crate::archive::Presence>>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
@@ -938,6 +941,17 @@ impl<S: Sleeper> Worker<S> {
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
             grotz: self.grotz.clone(),
+            presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
+            mint: {
+                let (github, installation, repository) = (self.github.clone(), job.installation, job.repository.clone());
+                Arc::new(move || {
+                    let (github, repository) = (github.clone(), repository.clone());
+                    Box::pin(async move {
+                        let api = github.installation(installation, &repository).await.map_err(|e| e.to_string())?;
+                        Ok(api.token())
+                    })
+                })
+            },
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
@@ -1968,6 +1982,45 @@ mod tests {
         assert_eq!(named.last().map(String::as_str), Some("mek success"), "{named:?}");
         let all = app.summary("mek");
         assert_eq!(all.matches("built once for every share").count(), 1, "the build's time and cost are on one share: {all}");
+    }
+
+    /// A store with an answer for every question about an archive, counting them.
+    struct Holds(bool, std::sync::Mutex<u32>);
+
+    impl crate::archive::Presence for Holds {
+        fn present(&self, _url: String) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
+            let mut asked = mek_core::clock::lock(&self.1);
+            *asked = asked.saturating_add(1);
+            Box::pin(std::future::ready(Ok(self.0)))
+        }
+    }
+
+    /// #478: a mek that starts again in the middle of a run asks the store, and with the archive there it starts the
+    /// shares only: no build runs, and each share has the object's own signed `GET`.
+    #[tokio::test]
+    async fn a_restart_after_the_archive_was_put_starts_the_shares_only() {
+        use mek_machines::job::Ending;
+        let (mut app, machines) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
+        let store = Arc::new(Holds(true, std::sync::Mutex::default()));
+        app.worker.presence = Some(store.clone());
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&machines.specs).clone();
+        assert_eq!(specs.len(), 2, "the two shares: {:?}", specs.iter().map(|s| s.argv.join(" ")).collect::<Vec<_>>());
+        assert!(specs.iter().all(|s| !is_build(s) && s.handoff.as_ref().is_some_and(|h| h.get.is_some())), "no build");
+        assert_eq!(*mek_core::clock::lock(&store.1), 1, "the store is asked once for the run's archive");
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
+    }
+
+    /// #478: with no archive in the store the build runs, as before.
+    #[tokio::test]
+    async fn without_the_archive_in_the_store_the_build_runs() {
+        use mek_machines::job::Ending;
+        let (mut app, machines) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
+        app.worker.presence = Some(Arc::new(Holds(false, std::sync::Mutex::default())));
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(mek_core::clock::lock(&machines.specs).len(), 3);
     }
 
     /// A build that fails is one failure: the share that started it shows the build's own result, and the other says it

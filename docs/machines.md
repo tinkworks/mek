@@ -218,10 +218,17 @@ adds one machine's start and source, the archive's `PUT` and `GET`, and a clean 
 Which is more is a measurement after a deploy: a build's `command` plus `publish` against `start` + `source` + `fetch phase` of
 the share's check, on the same pull request (the `Time:` line of each check).
 
-**Known limits (each an issue):** the installation token a share fetches its source with is copied when the call is made, and
-a build of up to 30 minutes can outlast it ([#477](https://github.com/tinkworks/mek/issues/477)); after a mek restart in the
-middle of a run the build is started again, and a share that waited longer than `mek job`'s 180 s for mek gives up
-([#478](https://github.com/tinkworks/mek/issues/478)). The split is by count, so a slow test lands where it falls, and the
+**Known limits (each an issue):** a share's source token is made when its machine is dispatched
+([#477](https://github.com/tinkworks/mek/issues/477)), not when the call is made: it has at least the 5 minutes mek's token
+cache keeps in hand, and a machine that waits for a start longer than that, or a retry of the same machine long after, can
+still find it expired. After a mek restart the first share asks the store with a signed `HEAD` (good for 5 minutes, used
+once per key and run) whether the archive's object is there, and builds only when it isn't or the store can't say
+([#478](https://github.com/tinkworks/mek/issues/478)). The object counts as whole when the store answers 200 with a length
+from 1 byte to the 4 GiB `mek job` puts: the build puts it once, after it passed, with one `PUT` that names its length,
+and a store makes an object of a `PUT` only when all of it has arrived. The name holds the repository, the merge commit
+and the key, so it is no other run's. An archive deleted between the question and a share's `GET` makes that share run as
+a call with no `archive` (point 6), never a green check without its tests. Not measured: the live cost of the `HEAD` on R2.
+The split is by count, so a slow test lands where it falls, and the
 archive is one file, not binaries stored by hash: both are what is left of #407. An `archive: true` build runs on a clean
 machine, with its 8 GB root disk for `target/` and the archive and never a slot's volume; a full disk there is a red check
 with no fallback to building per share. `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
