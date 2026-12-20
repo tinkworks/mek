@@ -226,7 +226,11 @@ once per key and run) whether the archive's object is there, and builds only whe
 ([#478](https://github.com/tinkworks/mek/issues/478)). The object counts as whole when the store answers 200 with a length
 from 1 byte to the 4 GiB `mek job` puts: the build puts it once, after it passed, with one `PUT` that names its length,
 and a store makes an object of a `PUT` only when all of it has arrived. The name holds the repository, the merge commit
-and the key, so it is no other run's. An archive deleted between the question and a share's `GET` makes that share run as
+and the key, so it is no other run's. With the archive there, no build is dispatched, but the build an earlier mek started may still hold a booking (an open one counts at its
+maximum, and nothing else closes it): the first share looks it up by its dispatch key, in a task the shares don't wait for. None or closed:
+nothing. Open with its machine running: stopped and paid at what it cost. Ended: paid at its cost. Gone from the provider: paid at the
+most it could cost. Never placed: released. A failure (the store of bookings, the provider) is logged and fails no share; the next share of
+the key tries again, and nothing does on a timer. An archive deleted between the question and a share's `GET` makes that share run as
 a call with no `archive` (point 6), never a green check without its tests. Not measured: the live cost of the `HEAD` on R2.
 The split is by count, so a slow test lands where it falls, and the
 archive is one file, not binaries stored by hash: both are what is left of #407. An `archive: true` build runs on a clean

@@ -79,12 +79,14 @@ fn whole(status: http::StatusCode, length: Option<&str>) -> Result<bool, String>
 /// for a build start no machine: the build, already on its machine, ends as it would.
 pub(crate) struct Builds {
     known: BTreeMap<String, Build>,
+    /// Whether the earlier build's booking was settled, for each build the store's archive made unnecessary.
+    settled: BTreeMap<String, Arc<tokio::sync::Mutex<bool>>>,
     alive: tokio::sync::watch::Sender<()>,
 }
 
 impl Default for Builds {
     fn default() -> Self {
-        Builds { known: BTreeMap::new(), alive: tokio::sync::watch::channel(()).0 }
+        Builds { known: BTreeMap::new(), settled: BTreeMap::new(), alive: tokio::sync::watch::channel(()).0 }
     }
 }
 
@@ -159,8 +161,19 @@ pub(crate) fn dispatch(
     plan: Plan,
 ) -> tokio::task::JoinHandle<Result<Done, String>> {
     let (build, owner) = match builds.known.get(&plan.key) {
-        Some(known) if known.peek().is_none_or(answered) => (known.clone(), false),
+        Some(known) if known.peek().is_none_or(answered) => {
+            // The archive was there and settling the earlier build failed: the next share tries again.
+            if matches!(known.peek(), Some(Ok(None)))
+                && let Some(settled) = builds.settled.get(&plan.key)
+            {
+                settle_earlier(machines, &tenant, &plan.build, settled);
+            }
+            (known.clone(), false)
+        }
         _ => {
+            let settled = Arc::new(tokio::sync::Mutex::new(false));
+            builds.settled.insert(plan.key.clone(), settled.clone());
+            let settle = (machines.clone(), tenant.clone(), plan.build.clone(), settled);
             // On a clean machine, as the shares: both must see the source and `target/` where the build did.
             let (machines, presence, head, tenant, job) = (machines.clone(), presence.clone(), plan.head, tenant.clone(), job.clone());
             let build_spec = plan.build;
@@ -168,6 +181,9 @@ pub(crate) fn dispatch(
                 // A restart in the middle of a run finds the archive its earlier start put. A store that can't say is
                 // no store that has it: the build runs.
                 if presence.present(head).await == Ok(true) {
+                    // The earlier build may still be booked, and nothing else will ever settle it. Not waited for:
+                    // the shares start now, and a failure is tried again by the next share, never on a timer.
+                    settle_earlier(&settle.0, &settle.1, &settle.2, &settle.3);
                     return Ok(None);
                 }
                 machines.run(tenant, None, job, size, build_spec).await.map(Some)
@@ -213,6 +229,22 @@ pub(crate) fn dispatch(
         }
         Ok(done)
     })
+}
+
+/// Settles the booking an earlier mek left of `build`, in a task of its own: a failure is logged (its text holds no URL
+/// or token) and leaves `settled` false, so the next call tries again.
+fn settle_earlier(machines: &Arc<dyn Machines>, tenant: &str, build: &Spec, settled: &Arc<tokio::sync::Mutex<bool>>) {
+    let (machines, tenant, build, settled) = (machines.clone(), tenant.to_owned(), build.clone(), settled.clone());
+    tokio::spawn(async move {
+        let mut done = settled.lock().await;
+        if *done {
+            return;
+        }
+        match machines.settle_earlier(tenant, &build).await {
+            Ok(()) => *done = true,
+            Err(error) => tracing::warn!(%error, "the booking of an earlier build was not settled; the next share tries again"),
+        }
+    });
 }
 
 /// The share that started a build that failed shows it as it ended; the others show why they didn't run.
@@ -275,6 +307,9 @@ mod tests {
         tokens: std::sync::Mutex<Vec<String>>,
         /// Whether a share's run (not the build) ends as an archive that could not be fetched.
         no_archive: bool,
+        /// How many times the earlier build was asked to be settled, and how many of the first asks fail.
+        settles: std::sync::Mutex<u32>,
+        settle_fails: std::sync::Mutex<u32>,
     }
 
     impl Held {
@@ -284,6 +319,8 @@ mod tests {
                 runs: std::sync::Mutex::default(),
                 tokens: std::sync::Mutex::default(),
                 no_archive,
+                settles: std::sync::Mutex::default(),
+                settle_fails: std::sync::Mutex::default(),
             })
         }
     }
@@ -328,6 +365,18 @@ mod tests {
     }
 
     impl Machines for Held {
+        fn settle_earlier(&self, _tenant: String, _spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
+            *self.settles.lock().expect("lock") += 1;
+            let mut fails = self.settle_fails.lock().expect("lock");
+            let answer = if *fails > 0 {
+                *fails -= 1;
+                Err("the store of bookings is down".to_owned())
+            } else {
+                Ok(())
+            };
+            std::future::ready(answer).boxed()
+        }
+
         fn run(&self, _tenant: String, _pool: Option<Pool>, _job: String, _size: Size, spec: Spec) -> crate::Running {
             let build = spec.handoff.as_ref().is_some_and(|h| h.put.is_some());
             self.runs.lock().expect("lock").push(build);
@@ -488,6 +537,52 @@ mod tests {
         let done = share.await.expect("the task ends").expect("the fallback ran");
         assert_eq!(done.report.map(|r| r.ending), Some(Ending::Passed));
         assert_eq!(held.runs.lock().expect("lock").len(), 2, "the share, then the fallback: no build");
+    }
+
+    /// #478: with the archive there, the earlier build's booking is settled, the shares do not wait for it, a failure
+    /// to settle fails no share, and the next share tries again until it works; then nothing asks again.
+    #[tokio::test]
+    async fn an_earlier_build_is_settled_without_the_shares_waiting_and_again_after_a_failure() {
+        let held = Held::new(false);
+        *held.settle_fails.lock().expect("lock") = 1;
+        let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(true));
+        let clock = mek_core::clock::Fake::default();
+        let mut builds = Builds::default();
+        let asked = |n: u32| *held.settles.lock().expect("lock") == n;
+        let mut run = |job: &str| {
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), job.to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)))
+        };
+        let done = run("a").await.expect("the task ends").expect("a failure to settle fails no share");
+        assert_eq!(done.report.map(|r| r.ending), Some(Ending::Passed));
+        while !asked(1) {
+            tokio::task::yield_now().await;
+        }
+        // The first ask failed: the next share asks again, and it works.
+        run("b").await.expect("the task ends").expect("the share ran");
+        while !asked(2) {
+            tokio::task::yield_now().await;
+        }
+        // Settled: no share after that asks.
+        run("c").await.expect("the task ends").expect("the share ran");
+        tokio::task::yield_now().await;
+        assert!(asked(2));
+        assert_eq!(held.runs.lock().expect("lock").iter().filter(|build| **build).count(), 0, "no build ran");
+    }
+
+    /// #478: a build that runs has nothing earlier to settle.
+    #[tokio::test]
+    async fn a_build_that_ran_settles_nothing_earlier() {
+        let held = Held::new(false);
+        let machines: Arc<dyn Machines> = held.clone();
+        let presence: Arc<dyn Presence> = says(Ok(false));
+        let clock = mek_core::clock::Fake::default();
+        let mut builds = Builds::default();
+        let share =
+            dispatch(&mut builds, &machines, &presence, "t".to_owned(), "a".to_owned(), Size::PERFORMANCE_8X, plan(mint_at(&clock)));
+        held.gate.notify_one();
+        share.await.expect("the task ends").expect("the share ran");
+        assert_eq!(*held.settles.lock().expect("lock"), 0);
     }
 
     /// A store that can't say, or says no, is no archive: the build runs.

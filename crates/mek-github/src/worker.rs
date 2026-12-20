@@ -1995,21 +1995,127 @@ mod tests {
         }
     }
 
-    /// #478: a mek that starts again in the middle of a run asks the store, and with the archive there it starts the
-    /// shares only: no build runs, and each share has the object's own signed `GET`.
+    /// A provider two dispatchers (two starts of mek) share.
+    #[derive(Clone)]
+    struct Shared(Arc<mek_machines::FakeProvider>);
+
+    impl mek_machines::Provider for Shared {
+        fn start(
+            &self,
+            job: &mek_machines::Job,
+        ) -> impl Future<Output = Result<mek_machines::MachineId, mek_machines::ProviderError>> + Send {
+            self.0.start(job)
+        }
+        fn stop(&self, id: &mek_machines::MachineId) -> impl Future<Output = Result<(), mek_machines::ProviderError>> + Send {
+            self.0.stop(id)
+        }
+        fn status(
+            &self,
+            id: &mek_machines::MachineId,
+        ) -> impl Future<Output = Result<mek_machines::Status, mek_machines::ProviderError>> + Send {
+            self.0.status(id)
+        }
+    }
+
+    /// Machines over a real [`mek_machines::dispatch::Dispatcher`], bookings and provider for the archive's build, and
+    /// scripted ones for the shares, which a restart test has no use to run for real.
+    struct Real {
+        dispatcher: Arc<mek_machines::dispatch::Dispatcher<Shared>>,
+        shares: Arc<Scripted>,
+    }
+
+    impl crate::Machines for Real {
+        fn run(
+            &self,
+            tenant: String,
+            pool: Option<mek_machines::provider::Pool>,
+            job: String,
+            size: mek_machines::Size,
+            spec: mek_machines::job::Spec,
+        ) -> crate::Running {
+            if spec.handoff.as_ref().is_some_and(|h| h.put.is_some()) {
+                return crate::Machines::run(&self.dispatcher, tenant, pool, job, size, spec);
+            }
+            crate::Machines::run(&*self.shares, tenant, pool, job, size, spec)
+        }
+
+        fn settle_earlier(
+            &self,
+            tenant: String,
+            spec: &mek_machines::job::Spec,
+        ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+            crate::Machines::settle_earlier(&self.dispatcher, tenant, spec)
+        }
+    }
+
+    /// #478: a mek that stops while the build runs, and starts again after the archive was put, asks the store and
+    /// starts the shares only. The earlier build's booking, which nothing else would close, is settled at what its
+    /// machine cost, and the machine is stopped. Both starts run over the same real bookings and provider.
     #[tokio::test]
-    async fn a_restart_after_the_archive_was_put_starts_the_shares_only() {
+    async fn a_restart_after_the_archive_was_put_starts_the_shares_only_and_settles_the_earlier_build() {
         use mek_machines::job::Ending;
-        let (mut app, machines) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
+        use mek_machines::{Bookings as _, Cents, MemBookings, Provider as _};
+        let clock = Arc::new(mek_core::clock::Fake::at_unix(1_766_000_000));
+        let bookings = Arc::new(MemBookings::new());
+        let budget = mek_machines::ledger::Budget { limit: Cents(1000), server: Cents::ZERO, warns: false };
+        bookings.set_budget("octo", budget).await.expect("budget");
+        let provider = Arc::new(mek_machines::FakeProvider::new(clock.clone()));
+        let dispatcher = || {
+            let ids: Arc<dyn mek_core::idgen::IdGen> = Arc::new(mek_core::idgen::Sequence::new("job"));
+            let board = Arc::new(mek_machines::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+            Arc::new(mek_machines::dispatch::Dispatcher::new(
+                Shared(provider.clone()),
+                bookings.clone(),
+                board,
+                clock.clone(),
+                ids,
+                "https://mek.example",
+            ))
+        };
+        let real = |shares: Arc<Scripted>| Arc::new(Real { dispatcher: dispatcher(), shares });
+
+        // The first mek: no archive yet, so it builds, and stops while the build's machine runs.
+        let (mut first, shares) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
+        first.worker.presence = Some(Arc::new(Holds(false, std::sync::Mutex::default())));
+        first.worker.machines = Some(real(shares.clone()));
+        first.deliver("opened");
+        {
+            let work = first.work();
+            let machine_runs = async {
+                while provider.running().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! { () = work => panic!("the build ended"), () = machine_runs => {} }
+        }
+        assert!(mek_core::clock::lock(&shares.specs).is_empty(), "no share ran before the build");
+        let open = bookings.open("octo").await.expect("open");
+        assert_eq!(open.len(), 1, "the build's booking is open");
+        drop(first);
+
+        // The archive's PUT lands while mek is down, and the build's machine runs on for 20 minutes.
+        clock.advance(std::time::Duration::from_mins(20));
+        let (mut second, shares) = archiving_app(TWO_SHARES, true, |_| Some(Ending::Passed));
         let store = Arc::new(Holds(true, std::sync::Mutex::default()));
-        app.worker.presence = Some(store.clone());
-        app.deliver("opened");
-        app.work().await;
-        let specs = mek_core::clock::lock(&machines.specs).clone();
+        second.worker.presence = Some(store.clone());
+        second.worker.machines = Some(real(shares.clone()));
+        second.deliver("opened");
+        second.work().await;
+        let specs = mek_core::clock::lock(&shares.specs).clone();
         assert_eq!(specs.len(), 2, "the two shares: {:?}", specs.iter().map(|s| s.argv.join(" ")).collect::<Vec<_>>());
         assert!(specs.iter().all(|s| !is_build(s) && s.handoff.as_ref().is_some_and(|h| h.get.is_some())), "no build");
         assert_eq!(*mek_core::clock::lock(&store.1), 1, "the store is asked once for the run's archive");
-        assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
+        assert_eq!(second.named().last().map(String::as_str), Some("mek success"), "{:?}", second.named());
+        // The settle runs in a task of its own, not waited for by the shares.
+        while !bookings.open("octo").await.expect("open").is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(provider.running().is_empty(), "the earlier build's machine is stopped");
+        let id = open.into_iter().next().expect("one");
+        let booked = bookings.get(&id).await.expect("store").expect("booked");
+        assert!(booked.closed, "settled");
+        let paid = booked.cost.expect("paid").0;
+        assert!(paid > 0 && paid < booked.most.0, "20 minutes of the machine ({paid} ¢), not its maximum ({} ¢)", booked.most.0);
     }
 
     /// #478: with no archive in the store the build runs, as before.
