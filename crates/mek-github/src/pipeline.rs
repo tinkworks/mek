@@ -172,7 +172,10 @@ pub fn check_name(job: &Job) -> String {
 /// What a job's check says.
 pub fn job_verdict(job: &Job) -> Verdict {
     let Some(answer) = &job.answer else {
-        return Verdict::new(Conclusion::Failure, "No answer", "The run ended without an answer for this job.");
+        // An advisory job nobody waited for has no answer when its `report` check is posted: neutral, as with its failure.
+        let (conclusion, title) =
+            if job.advisory() { (Conclusion::Neutral, "Advisory: No answer") } else { (Conclusion::Failure, "No answer") };
+        return Verdict::new(conclusion, title, "The run ended without an answer for this job.");
     };
     let conclusion = match answer.outcome {
         Outcome::Passed if answer.value["conclusion"] == "neutral" => Conclusion::Neutral,

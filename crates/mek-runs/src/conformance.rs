@@ -1044,7 +1044,15 @@ impl Model<'_> {
     async fn call(&mut self, step: u32, held: Held, again: bool) -> Result<Result<(), Error>, String> {
         let (function, machine) = [("plan", false), ("test", true), ("lint", true)][pick(step, 12, 3)];
         let version = ["1", "2"][pick(step, 16, 2)];
-        let call = call(function, machine, (pick(step, 18, 8) > 0).then_some(version));
+        let inputs = (pick(step, 18, 8) > 0).then_some(version);
+        // Sometimes an advisory `check`, which the run's verdict leaves out (`Model::outcome`), whatever crashes and
+        // takeovers do. Its own function: the model has one job for a function in a run.
+        let call = if pick(step, 20, 5) == 0 {
+            let inputs = inputs.map(|version| Inputs::new("check", &Value::Null, [("mek", version)], []));
+            Call::new("check", json!([{ "advisory": true }]), true, inputs).expect("a call")
+        } else {
+            call(function, machine, inputs)
+        };
         let job = self.s.call(held, &call).await;
         if again {
             expect("asked again", &self.s.call(held, &call).await, &job)?;
@@ -1114,7 +1122,7 @@ impl Model<'_> {
     /// How a run has to end: the rule of docs/design.md in other words than the store's.
     fn outcome(&self, run: RunId, jobs: &[Job], ending: Ending) -> Outcome {
         let called = self.called.get(&run);
-        let jobs: Vec<&Job> = jobs.iter().filter(|job| called.is_some_and(|c| c.contains(&job.id))).collect();
+        let jobs: Vec<&Job> = jobs.iter().filter(|job| called.is_some_and(|c| c.contains(&job.id)) && !job.advisory()).collect();
         let outcome = |job: &Job| job.answer.as_ref().map(|a| a.outcome);
         let good = |job: &&Job| outcome(job).is_some_and(Outcome::is_fine) && !job.taken_back;
         let open = jobs.iter().any(|job| outcome(job).is_none());

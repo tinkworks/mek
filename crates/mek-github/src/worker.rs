@@ -3850,6 +3850,23 @@ pub(crate) mod tests {
         assert!(app.summary("mek").contains("`advisory` must be true or false"), "{}", app.summary("mek"));
     }
 
+    /// An advisory job with a `report` that the program doesn't wait for is posted before it has an answer: its check is
+    /// `neutral` and titled "Advisory: No answer", never `failure`, and `mek` stays green.
+    #[tokio::test]
+    async fn an_advisory_report_nobody_waits_for_is_neutral_without_an_answer() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut app = pipeline_app("test({ advisory: true, report: \"cl\" }); await repoRules();", &lockfile("two"));
+        app.worker = app.worker.with_runs(store);
+        app.worker.machines = Some(Arc::new(Never));
+        app.deliver("opened");
+        app.work().await;
+        let checks = app.github.checks();
+        let own = checks.iter().rev().find(|c| c["name"] == "mek / cl").expect("the job's own check");
+        assert_eq!((own["conclusion"].clone(), own["output"]["title"].clone()), (json!("neutral"), json!("Advisory: No answer")), "{own}");
+        let verdict = checks.iter().rev().find(|c| c["name"] == VERDICT).expect("the verdict");
+        assert_eq!(verdict["conclusion"], "success", "{verdict}");
+    }
+
     /// `advisory` isn't part of the job's inputs: an advisory pass is reused by the same call made required, and is
     /// itself reused when the job is advisory again. Only a pass is: an advisory failure runs again, as any.
     #[tokio::test]
