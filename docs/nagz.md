@@ -215,8 +215,10 @@ a machine, and both stay until nagz matches clippy. mek links the tool as a crat
 pinned by git rev until its first release is on crates.io), reads the merge's `.rs`, `Cargo.toml` and `clippy.toml` files from its git
 mirror into nagz's `Memory`, with its symbolic links, which nagz follows, and posts the findings as one check: a `deny` fails, a `warn` fails unless `allowWarnings`
 (nagz's `-D warnings`, so a crate's own `#![allow(warnings)]` holds as it does for clippy).
-Such files in `target/`, `vendor/`, `node_modules/` and hidden directories are read only when nagz asks for one, as for a
-`mod target;` or a member in `vendor/`: nagz then runs again with them, at most four times in all.
+Such files in `target/`, `vendor/`, `node_modules/` and hidden directories are read before nagz runs when a manifest names
+one as a target (`[lib] path = "vendor/lib.rs"`, a `[[bin]]`, `[[test]]`, `[[example]]`, `[[bench]]` or a build script) or
+a link leads there, and otherwise only when nagz asks for one, as for a `mod target;` or a member in `vendor/`: nagz then
+runs again with them, at most four times in all.
 Without a mirror it is neutral; it never reads a tree file by file through GitHub's API. Its inputs are the blobs of
 those files wherever they are, of the links and of the submodules, the commit of nagz that mek links and the version of the
 rules in mek's `nagz.rs`, so a job with the same inputs gets its earlier answer
@@ -227,8 +229,11 @@ It is green only for what nagz checked:
 | What nagz says | mek's check |
 | --- | --- |
 | Anything in its report's `unchecked()` (the command's exit 4): a `mod` with no file on every target, a `Cargo.toml` or `clippy.toml` that cargo or clippy refuses, a crate's file that isn't UTF-8 text, nests too deep, is outside of the tree or is in its crates in more ways than nagz follows, a submodule that may hold a crate's files | fails, and names each file and why |
+| An `include!("…")` of a symbolic link or of a file in those directories, which nagz doesn't read | fails, and names it |
+| A Rust file over 2 MiB, which mek doesn't parse (in a debug build, a 2 MiB chain of `else if` took 233 MB, measured on a Mac on 2026-12-20 with `/usr/bin/time -l`) | fails, and names it |
 | A `mod` that only some targets lack, such as a `#[cfg(windows)] mod w;` with no file, and what else cargo only warns about | passes, and shows each warning |
-| No Rust file to lint (the command's exit 2) | neutral |
+| No Rust file in the merge at all (the command's exit 2) | neutral |
+| Rust files in those directories that no crate asks for | passes, and says how many |
 | A file it couldn't read that no crate uses, such as a test's data | passes, and names it |
 | Rust files of another workspace, or that the root's `Cargo.toml` excludes | passes, and says how many |
 
