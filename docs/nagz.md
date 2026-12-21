@@ -230,17 +230,31 @@ It is green only for what nagz checked:
 | What nagz says | mek's check |
 | --- | --- |
 | Anything in its report's `unchecked()` (the command's exit 4): a `mod` with no file on every target, a `Cargo.toml` or `clippy.toml` that cargo or clippy refuses, a crate's file that isn't UTF-8 text, nests too deep, is outside of the tree or is in its crates in more ways than nagz follows, a submodule that may hold a crate's files | fails, and names each file and why |
-| An `include!` that nagz doesn't read: of a symbolic link, of a file in those directories or a submodule, of a file that isn't there, or whose path isn't a plain string literal (a `concat!`, a raw string, a macro's argument) | fails, and names it |
-| Any Rust file over 2 MiB, and the files past 12 MiB of Rust in all, which mek doesn't parse | fails, and names each with its size |
+| An `include!` of a file that nagz didn't lint (a link, a file in those directories, a submodule, a directory the root's `Cargo.toml` excludes, another workspace, a file that isn't there), or whose path isn't a plain string literal (a `concat!`, a raw string, a macro's argument); mek finds them with rust-analyzer's lexer | fails, and names it |
+| A Rust file over 4 MiB, and the files past 12 MiB of Rust in all, which mek doesn't parse (the owner's rule, 2026-12-20: only these two size caps warn) | passes, with "Passed with warnings: … MiB of Rust in … files not checked (over the size cap)" as the check's title and at the head of its summary, naming each file with its size |
 | A `mod` that only some targets lack, such as a `#[cfg(windows)] mod w;` with no file, and what else cargo only warns about | passes, and shows each warning |
 | No Rust file in the merge at all (the command's exit 2) | neutral |
 | Rust files in those directories that no crate asks for | passes, and says how many |
 | A file it couldn't read that no crate uses, such as a test's data | passes, and names it |
 | Rust files of another workspace, or that the root's `Cargo.toml` excludes | passes, and says how many |
 
-nagz keeps what it parsed until the run ends, and the server has 1 GB. In a release build, one thread, on a Mac on
-2026-12-20 (`/usr/bin/time -l` on an example of nagz 06c7d635 linting chains of `else if`), one 2 MiB file peaked at
-157 MB, six (12 MiB) at 538 MB and ten at 844 MB; mek's own 5.5 MB of Rust peaked at 43 MB.
+So a crate with `include!(concat!(env!("OUT_DIR"), "/gen.rs"))`, as prost and bindgen write, always fails: the file is a
+build script's output, which mek never has (it runs no build), so neither nagz nor mek can lint it, as clippy would.
+
+nagz keeps what it parsed until the run ends, and the server has 1 GB: the caps keep the worst shape measured under
+650 MB, with room for the server's own use. Release build of nagz 06c7d635, one thread, on a Mac on 2026-12-20,
+`/usr/bin/time -l` on an example that lints the files as modules of one crate:
+
+| Shape | one 4 MiB file | three 4 MiB files (12 MiB) | seven 2 MiB files (14 MiB) |
+| --- | --: | --: | --: |
+| one chain of `else if` | 304 MB | 609 MB | 609 MB |
+| lines of `pub const A: [u8; 32] = [...]` | 227 MB | 280 MB | 319 MB |
+| one-line `fn`s | 241 MB | 388 MB | 241 MB |
+
+Six 2 MiB `else if` files (12 MiB) peaked at 538 MB, and twelve (24 MiB) at 988 MB. mek's own 5.5 MB of Rust peaked
+at 43 MB, and `mek serve` (release, `postgres` feature, idle, no database) at 14 MB (`ps -o rss`, same Mac and day).
+Through mek's `lint` in its release test binary (the review of #513, same day), six 2 MiB `else if` files peaked at
+350 MB. A larger repository gets the warning; linting it whole is a follow-up.
 
 It names at most 20 files of each kind, each cut at 200 characters and each reason at 300. It refuses a merge with over
 10,000 symbolic links or 1,000 submodules: nagz compares each submodule with the `mod`s that have no file.

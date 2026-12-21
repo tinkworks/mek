@@ -39,6 +39,8 @@ one-unit.workspace = true
 mek-tls.workspace = true
 # nagz(): the clippy-parity linter, on the merge's files in memory (#367).
 nagz.workspace = true
+# nagz(): the `include!`s of a crate, by rust-analyzer's lexer.
+ra-ap-rustc_lexer.workspace = true
 # Runs a repository's pipeline (docs/design.md).
 psychoscript.workspace = true
 repo-rules.workspace = true

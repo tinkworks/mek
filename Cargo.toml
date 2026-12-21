@@ -92,6 +92,8 @@ reseetz-receipt = { git = "https://github.com/tinkworks/reseetz", rev = "88ba03d
 # commit of its main: nagz publishes no crate yet. No features. `NAGZ` in crates/mek-github/src/nagz.rs names the
 # commit too, so that an answer of another nagz isn't reused.
 nagz = { git = "https://github.com/tinkworks/nagz", rev = "06c7d635a8eed82c318100ae7100cb0e80cdf980", default-features = false }
+# rust-analyzer's lexer, at the version nagz's parser takes: `nagz()` finds a crate's `include!`s with it.
+ra-ap-rustc_lexer = { version = "=0.180.0", default-features = false }
 # The known-secret store (`mek daemon --erk-state-dir`); keyed hashes only, never a secret in clear.
 erk-store = { version = "=0.1.0", default-features = false }
 # Database backends: only compiled with the `postgres` / `valkey` features.

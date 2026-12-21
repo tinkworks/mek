@@ -20,7 +20,7 @@ pub(crate) const NAGZ: &str = "nagz 0.1.0 06c7d635a8eed82c318100ae7100cb0e80cdf9
 
 /// The rules of this file, one of a job's inputs beside [`NAGZ`]: what mek gives nagz and how it judges the report. Move
 /// it with a change to either, so that an answer by the old rules isn't reused. mek's version rarely moves.
-pub(crate) const RULES: &str = "4";
+pub(crate) const RULES: &str = "6";
 
 /// The most findings an answer lists; the count is always whole.
 const MAX_LISTED: usize = 200;
@@ -36,11 +36,13 @@ const MAX_WHY: usize = 300;
 pub(crate) const MAX_LINKS: usize = 10_000;
 pub(crate) const MAX_SUBMODULES: usize = 1_000;
 
-/// The largest Rust file nagz parses, and the most Rust it parses for one job; what is over either isn't checked. The
-/// server has 1 GB, and nagz keeps what it parsed until the run ends. Release build, one thread, on a Mac, 2026-12-20
-/// (`/usr/bin/time -l` on an example of nagz 06c7d635 linting chains of `else if`): one file of 2 MiB peaked at 157 MB,
-/// six (12 MiB) at 538 MB, ten at 844 MB; mek's own 5.5 MB of Rust at 43 MB.
-pub(crate) const MAX_RUST: usize = 2 << 20;
+/// The largest Rust file nagz parses, and the most Rust it parses for one job; what is over either isn't parsed, and the
+/// check passes with a warning on its title (the owner, 2026-12-20). nagz keeps what it parsed until the run ends, and the
+/// server has 1 GB: the caps keep the worst shape measured under 650 MB, with room for the server's own use. Release build
+/// of nagz 06c7d635, one thread, on a Mac, 2026-12-20, `/usr/bin/time -l` on an example that lints the files as modules
+/// of one crate: three 4 MiB chains of `else if` peaked at 609 MB, six 2 MiB ones at 538 MB, three 4 MiB files of flat
+/// `const` arrays at 280 MB and of one-line `fn`s at 388 MB; mek's own 5.5 MB of Rust at 43 MB.
+pub(crate) const MAX_RUST: usize = 4 << 20;
 pub(crate) const MAX_PARSED: usize = 12 << 20;
 
 /// How many times nagz runs at most: again when it asked for files that mek hadn't read, in `target/`, `vendor/`,
@@ -113,6 +115,8 @@ struct Tree<'a> {
     held: &'a BTreeSet<PathBuf>,
     /// The held files nagz asked for.
     asked: Mutex<BTreeSet<PathBuf>>,
+    /// Every file nagz read, by its path without links: what it lints, it reads.
+    seen: Mutex<BTreeSet<PathBuf>>,
     unlisted: &'a [PathBuf],
     /// The Rust files over [`MAX_RUST`]: there, and never read.
     big: &'a BTreeSet<PathBuf>,
@@ -180,17 +184,14 @@ impl nagz::Files for Tree<'_> {
         self.unlisted
     }
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
-        if let Some(bytes) = self.memory.read(path) {
-            return Some(bytes);
-        }
         let real = self.memory.real(path);
-        if let Some(bytes) = self.read.get(&real) {
-            return Some(bytes.clone());
-        }
-        if self.held.contains(&real) {
+        let bytes = self.memory.read(path).or_else(|| self.read.get(&real).cloned());
+        if bytes.is_some() {
+            self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(real);
+        } else if self.held.contains(&real) {
             self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(real);
         }
-        None
+        bytes
     }
 }
 
@@ -203,8 +204,9 @@ pub(crate) struct Linted {
     listed: usize,
     /// The Rust files in left-out directories that nagz never asked for.
     unasked: usize,
-    /// The Rust files that mek doesn't parse, and why: too large, alone or in all.
-    big: BTreeMap<String, String>,
+    /// The Rust files that mek doesn't parse, their sizes and why: too large, alone or in all. The owner's rule
+    /// (2026-12-20): over a size cap is a warning, shown on the check, not a failure.
+    big: BTreeMap<String, (usize, String)>,
     /// What an `include!` loads that nagz doesn't read, why, and the file that has it.
     included: Vec<(String, String, String)>,
 }
@@ -249,111 +251,53 @@ enum Include {
     Other,
 }
 
-fn is_ident(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// Where the string literal that starts at `at` (its `"`) ends, past its closing `"`.
-fn string_end(text: &[u8], at: usize) -> usize {
-    let mut i = at.saturating_add(1);
-    while let Some(&byte) = text.get(i) {
-        match byte {
-            b'\\' => i = i.saturating_add(2),
-            b'"' => return i.saturating_add(1),
-            _ => i = i.saturating_add(1),
-        }
-    }
-    text.len()
-}
-
-/// Where the raw string literal that starts at `at` (its `r`) ends, if one does start there.
-fn raw_end(text: &[u8], at: usize) -> Option<usize> {
-    let hashes = text.get(at.saturating_add(1)..)?.iter().take_while(|&&b| b == b'#').count();
-    let open = at.saturating_add(1).saturating_add(hashes);
-    if text.get(open) != Some(&b'"') {
-        return None;
-    }
-    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
-    let body = open.saturating_add(1);
-    let found = text.get(body..)?.windows(close.len()).position(|w| w == close.as_slice());
-    Some(found.map_or(text.len(), |n| body.saturating_add(n).saturating_add(close.len())))
-}
-
-/// The argument of the `include!` whose `(`, `{` or `[` is at or after `at`.
-fn include_argument(text: &[u8], at: usize, dir: &Path) -> Include {
-    let skip = |mut i: usize| {
-        while text.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i = i.saturating_add(1);
-        }
-        i
-    };
-    let open = skip(at);
-    let close = match text.get(open) {
-        Some(b'(') => b')',
-        Some(b'{') => b'}',
-        Some(b'[') => b']',
-        _ => return Include::Other,
-    };
-    let quote = skip(open.saturating_add(1));
-    if text.get(quote) != Some(&b'"') {
-        return Include::Other;
-    }
-    let end = string_end(text, quote);
-    let literal = text.get(quote.saturating_add(1)..end.saturating_sub(1)).unwrap_or_default();
-    if literal.contains(&b'\\') || text.get(skip(end)) != Some(&close) {
-        return Include::Other;
-    }
-    match std::str::from_utf8(literal).ok().and_then(|path| normalize(&dir.join(path))) {
-        Some(path) => Include::Path(path),
-        None => Include::Other,
-    }
-}
-
-/// The `include!`s of `text`, the Rust file `file`, outside of its comments and literals.
+/// The `include!`s of `text`, the Rust file `file`, by rust-analyzer's lexer: so none in a comment or a literal counts, and
+/// the whitespace and comments between its tokens don't hide one.
 fn includes(file: &Path, text: &str) -> Vec<Include> {
+    use ra_ap_rustc_lexer::{FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
     let dir = file.parent().unwrap_or(Path::new(""));
-    let text = text.as_bytes();
+    let mut tokens: Vec<(TokenKind, &str)> = Vec::new();
+    let mut at = 0usize;
+    for token in tokenize(text, FrontmatterAllowed::No) {
+        let end = at.saturating_add(usize::try_from(token.len).unwrap_or(usize::MAX)).min(text.len());
+        let piece = text.get(at..end).unwrap_or_default();
+        at = end;
+        if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            tokens.push((token.kind, piece));
+        }
+    }
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while let Some(&byte) = text.get(i) {
-        let next = text.get(i.saturating_add(1)).copied();
-        let after_ident = i.checked_sub(1).and_then(|p| text.get(p)).is_some_and(|&b| is_ident(b));
-        i = match byte {
-            b'/' if next == Some(b'/') => {
-                text.get(i..).and_then(|rest| rest.iter().position(|&b| b == b'\n')).map_or(text.len(), |n| i.saturating_add(n))
-            }
-            b'/' if next == Some(b'*') => {
-                let (mut depth, mut j) = (0usize, i);
-                while j < text.len() {
-                    match (text.get(j), text.get(j.saturating_add(1))) {
-                        (Some(b'/'), Some(b'*')) => (depth, j) = (depth.saturating_add(1), j.saturating_add(2)),
-                        (Some(b'*'), Some(b'/')) => {
-                            (depth, j) = (depth.saturating_sub(1), j.saturating_add(2));
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => j = j.saturating_add(1),
-                    }
-                }
-                j
-            }
-            b'"' => string_end(text, i),
-            b'r' if !after_ident || (i > 0 && text.get(i.saturating_sub(1)) == Some(&b'b')) => {
-                raw_end(text, i).unwrap_or(i.saturating_add(1))
-            }
-            b'\'' if next == Some(b'\\') => text
-                .get(i.saturating_add(2)..)
-                .and_then(|r| r.iter().position(|&b| b == b'\''))
-                .map_or(text.len(), |n| i.saturating_add(3).saturating_add(n)),
-            b'\'' if text.get(i.saturating_add(2)) == Some(&b'\'') => i.saturating_add(3),
-            b'i' if !after_ident && text.get(i..).is_some_and(|rest| rest.starts_with(b"include!")) => {
-                let at = i.saturating_add("include!".len());
-                out.push(include_argument(text, at, dir));
-                at
-            }
-            _ => i.saturating_add(1),
+    for (i, (kind, piece)) in tokens.iter().enumerate() {
+        let named = match kind {
+            TokenKind::Ident => *piece == "include",
+            TokenKind::RawIdent => *piece == "r#include",
+            _ => false,
         };
+        let after = |n: usize| tokens.get(i.saturating_add(n));
+        if !named || !matches!(after(1), Some((TokenKind::Bang, _))) {
+            continue;
+        }
+        let close = match after(2) {
+            Some((TokenKind::OpenParen, _)) => TokenKind::CloseParen,
+            Some((TokenKind::OpenBrace, _)) => TokenKind::CloseBrace,
+            Some((TokenKind::OpenBracket, _)) => TokenKind::CloseBracket,
+            _ => {
+                out.push(Include::Other);
+                continue;
+            }
+        };
+        let literal = match after(3) {
+            Some((TokenKind::Literal { kind: LiteralKind::Str { terminated: true }, suffix_start }, text)) => {
+                text.get(..usize::try_from(*suffix_start).unwrap_or(usize::MAX)).filter(|t| t.len() == text.len())
+            }
+            _ => None,
+        };
+        let path = literal
+            .filter(|_| after(4).is_some_and(|(kind, _)| *kind == close))
+            .and_then(|t| t.strip_prefix('"')?.strip_suffix('"'))
+            .filter(|t| !t.contains('\\'))
+            .and_then(|t| normalize(&dir.join(t)));
+        out.push(path.map_or(Include::Other, Include::Path));
     }
     out
 }
@@ -367,7 +311,7 @@ fn held_below<'h>(held: &'h BTreeSet<PathBuf>, real: &'h Path) -> impl Iterator<
 #[derive(Default)]
 struct Sizes {
     parsed: usize,
-    big: BTreeMap<PathBuf, String>,
+    big: BTreeMap<PathBuf, (usize, String)>,
 }
 
 impl Sizes {
@@ -382,10 +326,10 @@ impl Sizes {
             let mib = bytes.len() as f64 / f64::from(1u32 << 20);
             if bytes.len() > MAX_RUST {
                 let why = format!("it is {mib:.1} MiB, over the {} MiB that mek parses of one Rust file", MAX_RUST >> 20);
-                self.big.insert(path, why);
+                self.big.insert(path, (bytes.len(), why));
             } else if self.parsed.saturating_add(bytes.len()) > MAX_PARSED {
-                let why = format!("the merge's Rust files are over the {} MiB that mek parses for one job", MAX_PARSED >> 20);
-                self.big.insert(path, why);
+                let why = format!("it is {mib:.1} MiB, past the {} MiB of Rust that mek parses for one job", MAX_PARSED >> 20);
+                self.big.insert(path, (bytes.len(), why));
             } else {
                 self.parsed = self.parsed.saturating_add(bytes.len());
                 kept.push((path, bytes));
@@ -439,32 +383,30 @@ fn held_targets(files: &[(PathBuf, Vec<u8>)], links: &BTreeMap<PathBuf, PathBuf>
     found.filter(|(_, real)| held.contains(real)).collect()
 }
 
-/// What the `include!`s of the Rust files `rust` load that nagz doesn't read: from a link, a left-out file, a submodule
-/// or nothing, or by a path that isn't a plain string literal. Each with why, and the file that has it.
+/// What the `include!`s of the Rust files `rust` load that nagz didn't read in its last run, as nagz reads every file it
+/// lints: from a link, a left-out directory, a submodule, a directory that the root's `Cargo.toml` excludes, another
+/// workspace or nothing, or by a path that isn't a plain string literal. Each with why, and the file that has it.
 fn unfollowed_includes(
     rust: &BTreeSet<PathBuf>,
     memory: &nagz::Memory,
     read: &BTreeMap<PathBuf, Vec<u8>>,
     links: &BTreeMap<PathBuf, PathBuf>,
-    unlisted: &[PathBuf],
-    everything: &BTreeSet<PathBuf>,
+    seen: &BTreeSet<PathBuf>,
 ) -> Vec<(String, String, String)> {
     let mut included = Vec::new();
     for file in rust {
         let text = nagz::Files::text(memory, file).or_else(|| read.get(file).and_then(|b| String::from_utf8(b.clone()).ok()));
         let Some(text) = text else { continue };
+        let shown = file.to_string_lossy().into_owned();
         for found in includes(file, &text) {
-            let shown = file.to_string_lossy().into_owned();
             let Include::Path(target) = found else {
                 let why = "it has an `include!` whose path isn't a plain string literal, and nagz doesn't read what that loads";
                 included.push((shown.clone(), why.to_owned(), shown.clone()));
                 continue;
             };
-            let linked = target.ancestors().any(|dir| links.contains_key(dir));
-            let submodule = unlisted.iter().any(|dir| target.starts_with(dir));
-            let left_out = !read_first(&target.to_string_lossy());
-            if linked || submodule || left_out || !everything.contains(&target) {
-                let why = format!("an `include!` in `{}` loads it, and nagz doesn't read it there", cut(&shown, MAX_PATH));
+            let real = resolve(&target, links).unwrap_or_else(|| target.clone());
+            if !seen.contains(&target) && !seen.contains(&real) {
+                let why = format!("an `include!` in `{}` loads it, and nagz didn't lint it", cut(&shown, MAX_PATH));
                 included.push((target.to_string_lossy().into_owned(), why, shown.clone()));
             }
         }
@@ -522,6 +464,7 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
     config.deny_warnings = !allow_warnings;
     let mut cache = nagz::Cache::default();
     let mut pass = 1;
+    let mut seen;
     let report = loop {
         let big: BTreeSet<PathBuf> = sizes.big.keys().cloned().collect();
         let tree = Tree {
@@ -529,12 +472,14 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
             read: &read,
             held: &held,
             asked: Mutex::new(BTreeSet::new()),
+            seen: Mutex::new(BTreeSet::new()),
             unlisted: &unlisted,
             big: &big,
             paths: &paths,
         };
         let report = nagz::lint_files(&tree, &config, &mut cache, threads);
         let asked = tree.asked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen = tree.seen.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         if asked.is_empty() || pass == MAX_PASSES {
             // What the last run still asks for is in its `unreadable` or `skipped`: not checked.
             break report;
@@ -558,8 +503,9 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
         paths.dedup();
         read.extend([loaded, more].concat());
     };
-    let included = unfollowed_includes(&rust_given, &memory, &read, &links, &unlisted, &everything);
-    let big: BTreeMap<String, String> = sizes.big.into_iter().map(|(path, why)| (path.to_string_lossy().into_owned(), why)).collect();
+    let included = unfollowed_includes(&rust_given, &memory, &read, &links, &seen);
+    let big: BTreeMap<String, (usize, String)> =
+        sizes.big.into_iter().map(|(path, big)| (path.to_string_lossy().into_owned(), big)).collect();
     let given = rust_given.len().saturating_add(big.len());
     let listed = paths.iter().filter(|path| is_rust(&path.to_string_lossy())).count();
     let unasked = held.iter().filter(|path| is_rust(&path.to_string_lossy())).count();
@@ -594,11 +540,17 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
     let Linted { report, given, listed, unasked, big, included } = linted;
     let failed = report.findings.iter().filter(|(_, f)| f.level >= nagz::Level::Deny).count();
     let count = report.findings.len();
-    // Every file that mek didn't parse is unchecked, whether or not nagz says that a crate needs it.
+    // A file over a size cap is a warning wherever it is, also where nagz says a crate needs it or an `include!` loads it.
     let mut unchecked: Vec<(String, String)> = report.unchecked().into_iter().filter(|(path, _)| !big.contains_key(path)).collect();
-    unchecked.extend(big.iter().map(|(path, why)| (path.clone(), why.clone())));
     let used = |file: &String| !report.skipped.contains(file) && !report.unreadable.contains(file);
-    unchecked.extend(included.iter().filter(|(_, _, file)| used(file)).map(|(target, why, _)| (target.clone(), why.clone())));
+    let unlinted = included.iter().filter(|(target, _, file)| used(file) && !big.contains_key(target));
+    unchecked.extend(unlinted.map(|(target, why, _)| (target.clone(), why.clone())));
+    let capped = named(big.iter().map(|(path, (_, why))| (path.as_str(), why.as_str())));
+    let capped_bytes = big.values().fold(0usize, |sum, (bytes, _)| sum.saturating_add(*bytes));
+    let over_cap = (!big.is_empty()).then(|| {
+        let mib = capped_bytes as f64 / f64::from(1u32 << 20);
+        format!("{mib:.1} MiB of Rust in {} not checked (over the size cap)", count_of(big.len(), "file"))
+    });
     let skipped_rust = report.skipped.iter().filter(|path| is_rust(path)).count();
     let unread = report.unreadable.len().saturating_add(report.too_deep.len()).saturating_add(skipped_rust);
     let checked = report.files.saturating_sub(unread);
@@ -615,7 +567,8 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
         let files = count_of(*unasked, "Rust file");
         notes.push(format!("{files} in `target/`, `vendor/`, `node_modules/` or hidden directories not read: no crate asks for them."));
     }
-    let skipped = report.skipped.iter().map(|path| (path.as_str(), "wasn't read, and nagz found no crate that uses it"));
+    let skipped: Vec<&String> = report.skipped.iter().filter(|path| !big.contains_key(*path)).collect();
+    let skipped = skipped.into_iter().map(|path| (path.as_str(), "wasn't read, and nagz found no crate that uses it"));
     notes.extend(named(skipped));
     if count > MAX_LISTED {
         notes.push(format!("Only the first {MAX_LISTED} findings are listed."));
@@ -627,7 +580,18 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
         .map(|(path, f)| format!("`{path}:{}:{}` {}: {} (`{}`)", f.line, f.column, f.level.word(), f.message, f.lint.name()))
         .collect();
     // The findings come last: they may take all the room that the others leave.
-    let summary = findings(&[("Not checked", &holes), ("Warnings", &warnings), ("Notes", &notes), ("Findings", &lines)]);
+    let sections = [
+        ("Not checked (over the size cap)", &capped),
+        ("Not checked", &holes),
+        ("Warnings", &warnings),
+        ("Notes", &notes),
+        ("Findings", &lines),
+    ];
+    let mut summary = findings(&sections.map(|(heading, lines)| (heading, lines.as_slice())));
+    if let Some(over) = &over_cap {
+        // First, outside of the blocks: the check's page shows it above all else.
+        summary = format!("**Passed with warnings: {over}.** These files weren't linted.\n\n{summary}");
+    }
 
     let (outcome, conclusion, title) = if failed > 0 && !unchecked.is_empty() {
         (Outcome::Failed, "failure", format!("{}, and not all was checked", count_of(count, "finding")))
@@ -638,19 +602,23 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
     } else if *given == 0 && *unasked == 0 && report.files == 0 {
         // Only when the merge has no Rust file: files that went missing can't look like an empty repository.
         (Outcome::Skipped, "neutral", "No Rust file to lint".to_owned())
+    } else if let Some(over) = &over_cap {
+        (Outcome::Passed, "success", format!("Passed with warnings: {over}"))
     } else if count > 0 {
         (Outcome::Passed, "success", format!("{}, allowed", count_of(count, "warning")))
     } else {
         (Outcome::Passed, "success", "No findings".to_owned())
     };
     let mut value = json!({
-        "ok": failed == 0 && unchecked.is_empty(),
+        "ok": failed == 0 && unchecked.is_empty() && big.is_empty(),
         "conclusion": conclusion,
         "title": title,
         "findings": count,
         "files": checked,
         "unchecked": unchecked.len(),
         "warnings": report.warnings.len(),
+        "capped": big.len(),
+        "cappedBytes": capped_bytes,
     });
     if outcome == Outcome::Skipped {
         value = json!({"skipped": true, "conclusion": conclusion, "title": title});
@@ -1051,41 +1019,58 @@ mod tests {
         assert_eq!(plain.outcome, Outcome::Passed, "an include in the tree: {}", plain.summary);
     }
 
-    /// Review b of #513, p3: a Rust file over [`MAX_RUST`] isn't parsed, as its parse could take more memory than the server
-    /// has, and so isn't checked.
+    /// The owner's rule (2026-12-20): a Rust file over a size cap isn't parsed, and the check passes with a warning on its
+    /// title and at the head of its summary, naming the file and its size, wherever the file is.
     #[test]
-    fn a_rust_file_over_the_limit_is_not_checked() {
-        let big = format!("{CLEAN}// {}\n", "x".repeat(MAX_RUST));
-        let over = of(&format!("mod big;\n{CLEAN}"), &[("src/big.rs", big.as_bytes())]);
-        assert_eq!((over.outcome, title(&over)), (Outcome::Failed, "Not all was checked"), "{}", over.summary);
-        assert!(over.summary.contains("`src/big.rs`: it is 2.0 MiB, over the 2 MiB"), "{}", over.summary);
-    }
-    /// The comment lines of a Rust file of about `mib` MiB, cheap to parse.
-    fn padding(mib: usize) -> String {
-        "// padding padding padding padding padding padding padding padding padding padding padding\n"
-            .repeat(mib.saturating_mul(1 << 20).div_ceil(92))
+    fn a_rust_file_over_the_size_cap_passes_with_the_warning_shown() {
+        let big = format!("{WARNED}// {}\n", "x".repeat(9 << 20));
+        let warned = |answer: &Answer, what: &str| {
+            assert_eq!(answer.outcome, Outcome::Passed, "{what}: {}", answer.summary);
+            assert!(
+                title(answer).starts_with("Passed with warnings: 9.0 MiB of Rust in 1 file not checked (over the size cap)"),
+                "{what}: {}",
+                title(answer)
+            );
+            assert!(
+                answer.summary.starts_with("**Passed with warnings: 9.0 MiB of Rust in 1 file not checked"),
+                "{what}: {}",
+                answer.summary
+            );
+            assert!(
+                answer.summary.contains("it is 9.0 MiB, over the 4 MiB that mek parses of one Rust file"),
+                "{what}: {}",
+                answer.summary
+            );
+            assert_eq!((&answer.value["ok"], &answer.value["capped"]), (&json!(false), &json!(1)), "{what}: never read as all clean");
+        };
+        let alone = answer_of(&[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", big.as_bytes())]);
+        warned(&alone, "the only file");
+        assert!(alone.summary.contains("`src/lib.rs`"), "{}", alone.summary);
+        warned(&of(&format!("mod big;\n{CLEAN}"), &[("src/big.rs", big.as_bytes())]), "a module");
+        warned(&of("include!(\"big.rs\");\n", &[("src/big.rs", big.as_bytes())]), "included");
+        warned(&of(CLEAN, &[("src/unused.rs", big.as_bytes())]), "unused");
+        let mixed = of(&format!("mod gone;\nmod big;\n{CLEAN}"), &[("src/big.rs", big.as_bytes())]);
+        assert_eq!((mixed.outcome, title(&mixed)), (Outcome::Failed, "Not all was checked"), "the rest still fails: {}", mixed.summary);
+        assert!(mixed.summary.contains("**Not checked (over the size cap)**"), "{}", mixed.summary);
     }
 
-    /// Review c of #513, blocker 1: a Rust file over the limit is unchecked wherever it is, with its size; so is what is past
-    /// the total.
+    /// Past [`MAX_PARSED`] of Rust in all, the files past it pass with the warning too.
     #[test]
-    fn every_rust_file_over_the_limits_is_unchecked_and_named_with_its_size() {
-        let big = format!("{WARNED}{}", padding(3));
-        let alone = answer_of(&[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", big.as_bytes())]);
-        assert_eq!((alone.outcome, title(&alone)), (Outcome::Failed, "Not all was checked"), "the only file: {}", alone.summary);
-        assert!(alone.summary.contains("`src/lib.rs`: it is 3.0 MiB, over the 2 MiB"), "{}", alone.summary);
-        let included = of("include!(\"big.rs\");\n", &[("src/big.rs", big.as_bytes())]);
-        assert_eq!(included.outcome, Outcome::Failed, "included: {}", included.summary);
-        let unused = of(CLEAN, &[("src/unused.rs", big.as_bytes())]);
-        assert_eq!(unused.outcome, Outcome::Failed, "unused: {}", unused.summary);
-        let one = padding(1);
-        let names: Vec<String> = (0..13).map(|n| format!("src/m{n:02}.rs")).collect();
-        let lib: String = (0..13).map(|n| format!("mod m{n:02};\n")).collect();
+    fn rust_past_the_jobs_size_cap_passes_with_the_warning_shown() {
+        // One line each: cheap to lex.
+        let one = format!("// {}\n", "x".repeat(7 << 19));
+        let names: Vec<String> = (0..4).map(|n| format!("src/m{n:02}.rs")).collect();
+        let lib: String = (0..4).map(|n| format!("mod m{n:02};\n")).collect();
         let mut files: Vec<(&str, &[u8])> = vec![("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", lib.as_bytes())];
         files.extend(names.iter().map(|name| (name.as_str(), one.as_bytes())));
         let total = answer_of(&files);
-        assert_eq!(total.outcome, Outcome::Failed, "13 MiB in all: {}", total.summary);
-        assert!(total.summary.contains("over the 12 MiB that mek parses for one job"), "{}", total.summary);
+        assert_eq!(total.outcome, Outcome::Passed, "14 MiB in all: {}", total.summary);
+        assert!(
+            title(&total).starts_with("Passed with warnings: ") && title(&total).ends_with("not checked (over the size cap)"),
+            "{}",
+            title(&total)
+        );
+        assert!(total.summary.contains("past the 12 MiB of Rust that mek parses for one job"), "{}", total.summary);
     }
 
     /// Review c of #513, blocker 2: a member read later whose only target is in a left-out directory is linted.
@@ -1137,5 +1122,135 @@ mod tests {
             &[],
         );
         assert_eq!((quiet.outcome, title(&quiet)), (Outcome::Passed, "No findings"), "{}", quiet.summary);
+    }
+
+    /// Review d of #513, its blocker: an `include!` of a file that nagz doesn't lint, as the root's `Cargo.toml` excludes its
+    /// directory or it is in another workspace, is unchecked.
+    #[test]
+    fn an_include_of_a_file_nagz_does_not_lint_is_unchecked() {
+        let excluded = format!("{MANIFEST}[workspace]\nexclude = [\"gen\"]\n");
+        for (manifest, text, more) in [
+            (excluded.as_str(), "include!(\"../gen/x.rs\");\n", vec![("gen/x.rs", WARNED.as_bytes())]),
+            (
+                MANIFEST,
+                "include!(\"../other/src/x.rs\");\n",
+                vec![("other/Cargo.toml", b"[workspace]\n".as_slice()), ("other/src/x.rs", WARNED.as_bytes())],
+            ),
+        ] {
+            let files = [&[("Cargo.toml", manifest.as_bytes()), ("src/lib.rs", text.as_bytes())], more.as_slice()].concat();
+            let included = answer_of(&files);
+            assert_eq!((included.outcome, title(&included)), (Outcome::Failed, "Not all was checked"), "{text}: {}", included.summary);
+            assert!(included.summary.contains("`include!` in `src/lib.rs` loads it, and nagz didn't lint it"), "{}", included.summary);
+        }
+        let linted = of("include!(\"gen.rs\");\n", &[("src/gen.rs", CLEAN.as_bytes())]);
+        assert_eq!(linted.outcome, Outcome::Passed, "nagz lints `src/gen.rs`: {}", linted.summary);
+    }
+
+    /// Review d of #513, p3: the shapes the scanner before the lexer missed.
+    #[test]
+    fn includes_are_found_past_odd_literals_and_spacing() {
+        let found = |text: &str| includes(Path::new("src/lib.rs"), text);
+        let wanted = vec![Include::Path(PathBuf::from("src/x.rs"))];
+        for text in [
+            "const C: [char; 2] = ['\\'','\"'];\ninclude!(\"x.rs\");\n",
+            "const C: [char; 2] = ['é','\"'];\ninclude!(\"x.rs\");\n",
+            "const C: &core::ffi::CStr = cr\"\\\";\ninclude!(\"x.rs\");\n",
+            "include !(\"x.rs\");\n",
+            "include/**/!(\"x.rs\");\n",
+            "::std::include! [ \"x.rs\" ];\n",
+            "r#include!(\"x.rs\");\n",
+        ] {
+            assert_eq!(found(text), wanted, "{text}");
+        }
+        assert_eq!(found("my_include!(\"x.rs\");\nfn include() {}\n"), vec![], "not an include");
+    }
+
+    mod props {
+        use super::*;
+        use tear_pbt::prelude::*;
+        use tear_pbt::property;
+
+        /// Pieces of Rust that hold no `include!`, many of them tricky to lex: comments, literals of every kind, lifetimes. No
+        /// piece is a bare `include`: before a `!` it would be one.
+        const NOISE: &[&str] = &[
+            "fn f() {}",
+            "// include!(\"a.rs\")\n",
+            "/* include!(\"b.rs\") /* nested */ */",
+            "/// a doc \"quote\n",
+            "\"include!(\\\"c.rs\\\")\"",
+            "r\"include!(d)\"",
+            "r#\"\" include!(e) \"#",
+            "br##\"x\"#y\"##",
+            "b\"\\\"\"",
+            "c\"\\\"\"",
+            "cr\"\\\"",
+            "'a'",
+            "'\\''",
+            "'\"'",
+            "b'\"'",
+            "'\\u{22}'",
+            "'é'",
+            "'static",
+            "'label: loop {}",
+            "<'a>",
+            "x",
+            "fn include() {}",
+            "include_str!(\"f.rs\")",
+            "my_include!(\"g.rs\")",
+            "[",
+            "]",
+            "(",
+            ")",
+            "{",
+            "}",
+            ";",
+            ",",
+            "!",
+            "#[cfg(test)]",
+            "1.0e3",
+            "0x_ff_u8",
+            " ",
+            "\n",
+            "\t",
+        ];
+
+        /// What follows the noise: an `include!` of `x.rs` in one of the ways rustc takes it.
+        const INCLUDE: &[&str] = &[
+            "include!(\"x.rs\");",
+            "include! (\"x.rs\");",
+            "include !(\"x.rs\");",
+            "include/**/!(\"x.rs\");",
+            "std::include!{\"x.rs\"}",
+            "include![\n\"x.rs\"\n];",
+            "r#include!(\"x.rs\");",
+        ];
+
+        fn piece(pool: &'static [&'static str]) -> Gen<&'static str> {
+            let last = u32::try_from(pool.len().saturating_sub(1)).unwrap_or(0);
+            gens::u32_range(0..=last).map(move |n| pool.get(usize::try_from(n).unwrap_or(0)).copied().unwrap_or(""))
+        }
+
+        /// After any noise, an `include!` is found, and the noise adds none.
+        #[test]
+        fn every_include_after_any_noise_is_found_and_only_it() {
+            property((gens::vec(piece(NOISE), 0..=24), piece(INCLUDE)), |_cx, (noise, include): (Vec<&str>, &str)| {
+                let text = format!("{}\n{include}\n", noise.join(" "));
+                prop_assert_eq!(includes(Path::new("src/lib.rs"), &text), vec![Include::Path(PathBuf::from("src/x.rs"))], "{text}");
+            })
+            .check();
+        }
+
+        /// Any text ends, and gives no more `include!`s than it has words `include`.
+        #[test]
+        fn any_text_is_scanned() {
+            let char_piece = gens::u32_range(0..=0x0011_0000).map(|n| char::from_u32(n).unwrap_or('"').to_string());
+            let text =
+                gens::vec(gens::one_of(vec![char_piece, piece(NOISE).map(str::to_owned), piece(INCLUDE).map(str::to_owned)]), 0..=40);
+            property(text, |_cx, parts: Vec<String>| {
+                let text = parts.concat();
+                prop_assert!(includes(Path::new("a/b.rs"), &text).len() <= text.matches("include").count(), "{text}");
+            })
+            .check();
+        }
     }
 }

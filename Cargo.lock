@@ -1567,6 +1567,7 @@ dependencies = [
  "nagz",
  "one-unit",
  "psychoscript",
+ "ra-ap-rustc_lexer",
  "repo-rules",
  "ring",
  "serde",
