@@ -10,6 +10,9 @@
 //!   on the wrong volume are destroyed, then that volume, and the next job makes both again at the plan's size. Fly
 //!   can't shrink a volume.
 //!
+//! A plan of no repository destroys nothing: an unset or lost `MEK_MACHINE_SLOTS` isn't "keep no slot" (and the server
+//! runs the reconcile only when `MEK_MACHINE_SLOTS` and `MEK_BOXES` both name a repository).
+//!
 //! It never touches a slot a job holds, a machine that isn't stopped, a volume attached to a machine it didn't destroy,
 //! or a volume or machine with another name. Each destroy is one call that a 404 answers as done, and a volume goes
 //! only once each of its slot's machines is gone, so a reconcile that failed halfway leaves nothing a second run can't
@@ -21,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{FlyProvider, Http, Machine, Method, ProviderError, SPARE_POOL, Volume, check_id};
 use crate::provider::MachineId;
 use crate::slots;
+use mek_core::clock::lock;
 
 /// What a reconcile did, and the slot volumes left on Fly.
 #[derive(Debug, Default)]
@@ -40,28 +44,51 @@ pub struct Reconciled {
 
 impl<H: Http> FlyProvider<H> {
     /// Destroys the slots the plan dropped and the volumes of another size than the plan's (the module's doc).
-    /// Without slots it only lists the volumes, for [`Reconciled::left`].
+    /// Without slots, or with a plan of no repository, it destroys nothing and only lists the volumes, for
+    /// [`Reconciled::left`]: an empty plan never means "keep no slot".
     ///
     /// # Errors
     /// When the volumes or the machines can't be listed: nothing was destroyed.
     pub async fn reconcile(&self) -> Result<Reconciled, ProviderError> {
+        self.reconciled(true).await
+    }
+
+    /// The slot volumes on Fly ([`Reconciled::left`]), with nothing destroyed.
+    ///
+    /// # Errors
+    /// When the volumes can't be listed.
+    pub async fn slot_volumes(&self) -> Result<Reconciled, ProviderError> {
+        self.reconciled(false).await
+    }
+
+    async fn reconciled(&self, destroys: bool) -> Result<Reconciled, ProviderError> {
         let volumes: Vec<Volume> = self.volumes().await?.into_iter().filter(|v| slots::of_volume(&v.name).is_some()).collect();
         let mut done = Reconciled::default();
-        if let Some(slots) = &self.slots {
+        if let Some(slots) = self.slots.as_ref().filter(|s| destroys && !s.plans().is_empty()) {
             let machines = self.slot_machines().await?;
             self.reconcile_slots(slots, &volumes, &machines, &mut done).await;
         }
         let gone: BTreeSet<&str> = done.volumes.iter().map(String::as_str).collect();
         done.left = volumes.iter().filter(|v| !gone.contains(v.id.as_str())).map(|v| (v.name.clone(), v.size_gb)).collect();
+        // What is left of another size than the plan's (a job held it, its machine ran, or nothing was destroyed): no job
+        // starts on its machine until the next start replaces it.
+        if let Some(slots) = &self.slots {
+            let planned = planned(slots);
+            let wrong = done
+                .left
+                .iter()
+                .filter_map(|(volume, gb)| {
+                    let name = slots::of_volume(volume)?;
+                    planned.get(name).is_some_and(|(_, _, want)| want != gb).then(|| name.to_owned())
+                })
+                .collect();
+            *lock(&self.wrong_size) = wrong;
+        }
         Ok(done)
     }
 
     async fn reconcile_slots(&self, slots: &slots::Slots, volumes: &[Volume], machines: &[Machine], done: &mut Reconciled) {
-        let planned: BTreeMap<String, (String, u8, u32)> = slots
-            .plans()
-            .iter()
-            .flat_map(|(repo, plan)| (0..plan.count).map(move |n| (slots::name(repo, n), (repo.clone(), n, plan.gb))))
-            .collect();
+        let planned = planned(slots);
         let names: BTreeSet<&str> = volumes
             .iter()
             .filter_map(|v| slots::of_volume(&v.name))
@@ -169,6 +196,11 @@ impl<H: Http> FlyProvider<H> {
             s => Err(ProviderError::Failed(format!("destroying volume {id} answered {s}{}", super::reason(&a.body)))),
         }
     }
+}
+
+/// Each slot of the plan by name, with its repository, number and size.
+fn planned(slots: &slots::Slots) -> BTreeMap<String, (String, u8, u32)> {
+    slots.plans().iter().flat_map(|(repo, plan)| (0..plan.count).map(move |n| (slots::name(repo, n), (repo.clone(), n, plan.gb)))).collect()
 }
 
 #[cfg(test)]

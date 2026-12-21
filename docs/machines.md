@@ -76,10 +76,15 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   with the plan (`FlyProvider::reconcile`, before the spares are prewarmed): a slot the plan dropped (`n` past the
   count, or a repository no longer in `MEK_MACHINE_SLOTS` or `MEK_BOXES`) loses its machine, then its volume; a volume
   of another size than the plan's is destroyed with the machine on it, and the slot's next job makes both again. It
-  never touches a slot a job holds, a machine that isn't stopped, a volume or machine with another name, or the spares,
-  and it does nothing when a plan's variable doesn't read. What failed is tried again at the next start. Meanwhile no
-  job runs on a volume of another size (it gets a spare or a clean machine). Each tenant's budget books its volumes as
-  Fly has them after that, at $0.15 a GB a month ([design.md](design.md#what-fly-bills)), and `MEK_MACHINE_VOLUME_GB_MAX`
+  never touches a slot a job holds, a machine that isn't stopped, a volume or machine with another name, or the spares.
+  It destroys nothing unless `MEK_MACHINE_SLOTS` and `MEK_BOXES` are both set and each names a repository: an unset,
+  empty or malformed one (or `","`) is never "keep no slot", and the log names it. What failed is tried again at the
+  next start. Once the reconcile has listed the volumes, no job runs on one of another size it left (a job held the
+  slot, its machine ran, or the reconcile was off): `start_slot` refuses that slot's machine until the next start,
+  and the job gets a spare or a clean machine. Before that listing (or when it fails) a slot's existing machine isn't checked; a slot with no machine never
+  gets a volume of another size. Each tenant's budget books
+  each planned slot at the plan's size or its size on Fly, the larger, and its volumes past the count as Fly has
+  them, at $0.15 a GB a month ([design.md](design.md#what-fly-bills)), and `MEK_MACHINE_VOLUME_GB_MAX`
   caps them: a plan over it gives no warm slots, and no new volume passes it.
 - **Cranelift:** cargo doesn't see brrrlift or the backend it loads, and would take another compiler's output as fresh.
   So on a slot or a box `brrrlift cargo` builds in `target/brrrlift-<backend>-<brrrlift>`, named by the SHA-256 of the

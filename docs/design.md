@@ -15,8 +15,9 @@ database faked in its tests. [Reference](#reference), the second half, is for lo
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
 - A fork never gets a machine. mek answers what needs none, and GitHub's runners are to do the rest
   (planned: today a fork's machine jobs have no answer).
-- mek spends at most $250 a month and enforces it (owner, 2026-12-21; $25 before). It is configuration, each
-  tenant's entry of `MEK_MACHINE_BUDGETS`, and needs no release to change. At the limit it is to start the repository's `ci.yml`
+- mek spends at most $250 a month (owner, 2026-12-21; $25 before), enforced once `MEK_MACHINE_BUDGETS` sets it
+  (`tinkworks=25000`): it is configuration, each tenant's entry, and needs no release to change. The source has no
+  default limit; a tenant with no entry gets no machine. At the limit it is to start the repository's `ci.yml`
   on GitHub's runners instead, so its GitHub App may write to Actions (planned: today no machine starts
   and the job has no answer). A tenant's limit can be made a warning instead, which mek books past and
   starts machines past (owner, 2026-12-20, for simee's alone; [below](#the-monthly-limit)).
@@ -941,8 +942,10 @@ From its [price list](https://fly.io/pricing.md) and, for the server, its
 | Traffic out, North America and Europe | $0.02 per GB, once |
 
 A volume costs its provisioned size every day it exists, its machine running or not, and Fly can't shrink one. So
-each tenant's month books its warm slots' volumes with its server: the sum of their `size_gb` as Fly lists them when
-mek starts, after the reconcile at start, not the plan's `count × gb` (#541; [machines.md](machines.md#warm-slots)).
+each tenant's month books its warm slots' volumes with its server, read from Fly when mek starts, after the reconcile
+at start: each planned slot at the plan's size or its `size_gb` on Fly, the larger (a slot the reconcile emptied gets
+its plan's volume again at its next job), and its volumes past the count as Fly has them; never less than the plan's
+`count × gb` (#541; [machines.md](machines.md#warm-slots)).
 `MEK_MACHINE_VOLUME_GB_MAX` caps how many GB they come to. Not booked: the root disks of stopped machines, the slots'
 and the spares', because Fly's Machines API doesn't say how large one is; with traffic out, they can take a month past
 its limit.

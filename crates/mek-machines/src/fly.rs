@@ -107,6 +107,9 @@ pub struct FlyProvider<H> {
     gates: std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// The most GB of slot volumes mek keeps on Fly (`MEK_MACHINE_VOLUME_GB_MAX`); `None`: no cap.
     volume_gb_max: Option<u64>,
+    /// The slots of the plan whose volume on Fly is of another size, as the reconcile at start found them: no job
+    /// starts on their machine ([`FlyProvider::reconcile`]).
+    wrong_size: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 mod reconcile;
@@ -180,6 +183,7 @@ impl<H: Http> FlyProvider<H> {
             seats: None,
             gates: std::sync::Mutex::default(),
             volume_gb_max: None,
+            wrong_size: std::sync::Mutex::default(),
         })
     }
 
@@ -515,6 +519,10 @@ impl<H: Http> FlyProvider<H> {
             0 => None,
             _ => Some(m.volume().ok_or_else(|| ProviderError::Refused(format!("slot machine {id} has no volume")))?.to_owned()),
         };
+        if volume.is_some() && mek_core::clock::lock(&self.wrong_size).contains(&name) {
+            tracing::warn!(slot = %name, machine = %id, "the slot's machine is on a volume that isn't the plan's size: no job on it until mek's next start replaces it");
+            return Err(ProviderError::Refused(format!("slot {name}'s volume isn't the plan's size")));
+        }
         if m.state() != State::Stopped {
             // The last job's machine stops once `mek job` has sent its report: wait for it, a little.
             let secs = if matches!(job.pool.as_ref().map(|p| p.wait), Some(Wait::Always)) { MUST_WAIT_SECS } else { BUSY_WAIT_SECS };

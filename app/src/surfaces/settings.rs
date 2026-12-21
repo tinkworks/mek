@@ -273,7 +273,7 @@ fn nav_line(org: &crate::org::Org) -> String {
 fn integrations(p: &Pal) -> El {
     ui::facts(
         "connected",
-        &[("GitHub App", "installed on every repository".into()), ("Fly Machines", "runs jobs; limit $250 a month".into())],
+        &[("GitHub App", "installed on every repository".into()), ("Fly Machines", "runs jobs; limit $250 a month, set in MEK_MACHINE_BUDGETS".into())],
         p,
     )
 }

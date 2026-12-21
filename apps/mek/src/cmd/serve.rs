@@ -382,8 +382,8 @@ async fn machines(
     // Each box is a slot of its own, keyed `box:<owner>/<name>`, and its owner's box budget pays for it (`box:<owner>`).
     let mut plans = plans;
     plans.extend(mek_machines::slots::box_plans(boxes));
-    let (plans, gb_max, reconcile) =
-        volume_cap(plans, var("MEK_MACHINE_VOLUME_GB_MAX"), slots_read && (var("MEK_BOXES").is_none() || !boxes.is_empty()));
+    let destroys = reconcile_destroys(var("MEK_MACHINE_SLOTS").as_deref(), var("MEK_BOXES").as_deref());
+    let (plans, gb_max, reconcile) = volume_cap(plans, var("MEK_MACHINE_VOLUME_GB_MAX"), slots_read && destroys);
     let box_budgets = var("MEK_BOX_BUDGETS").unwrap_or_default();
     let box_budgets = box_budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(|e| format!("box:{e}"));
     let budgets: Vec<String> = budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned).chain(box_budgets).collect();
@@ -441,11 +441,10 @@ async fn machines(
     let warming = dispatcher.clone();
     // Off the boot path: Fly may be slow, and nothing waits on either.
     tokio::spawn(async move {
-        if reconcile {
-            reconcile_slots(warming.provider(), bookings.as_ref(), &plans, &tenants).await;
-        } else {
-            tracing::warn!("the warm slots' volumes on Fly aren't reconciled with a plan mek couldn't read: none is destroyed");
+        if !reconcile {
+            tracing::warn!("the warm slots' volumes on Fly aren't reconciled with the plan: none is destroyed, they are only booked");
         }
+        reconcile_slots(warming.provider(), bookings.as_ref(), &plans, &tenants, reconcile).await;
         if spares > 0 {
             let (warmed, failed) = warming.provider().prewarm().await;
             for (spare, error) in failed {
@@ -455,6 +454,35 @@ async fn machines(
         }
     });
     Ok(Some(Arc::new(dispatcher)))
+}
+
+/// Whether the reconcile at start may destroy anything: only when `MEK_MACHINE_SLOTS` (`slots`) and `MEK_BOXES` (`boxes`)
+/// are both set and each reads as at least one repository; else nothing is destroyed and the log names the variable. An
+/// unset, empty or `","` plan is never "keep nothing": a lost secret, a `fly secrets unset` or a second deployment on
+/// the same machine app would otherwise destroy every slot and box. To drop every slot, destroy them on Fly by hand.
+fn reconcile_destroys(slots: Option<&str>, boxes: Option<&str>) -> bool {
+    match reconcile_reads(slots, boxes) {
+        Ok(()) => true,
+        Err(variable) => {
+            tracing::warn!(
+                variable,
+                "the reconcile at start is off: the variable is unset, empty, names no repository or doesn't read, so no slot or box is destroyed"
+            );
+            false
+        }
+    }
+}
+
+/// [`reconcile_destroys`]'s answer, or the variable that keeps it off.
+fn reconcile_reads(slots: Option<&str>, boxes: Option<&str>) -> Result<(), &'static str> {
+    let named = |plans: Result<usize, String>| plans.is_ok_and(|n| n > 0);
+    if !slots.is_some_and(|s| named(mek_machines::slots::parse(s).map(|p| p.len()))) {
+        return Err("MEK_MACHINE_SLOTS");
+    }
+    if !boxes.is_some_and(|s| named(mek_machines::slots::parse_boxes(s).map(|b| b.len()))) {
+        return Err("MEK_BOXES");
+    }
+    Ok(())
 }
 
 /// The plans within `MEK_MACHINE_VOLUME_GB_MAX` (`gb_max`), the cap, and whether the slots on Fly may be reconciled with
@@ -485,15 +513,18 @@ fn volume_cap(
     }
 }
 
-/// Makes the slots on Fly match `plans` ([`mek_machines::FlyProvider::reconcile`]), then books each of `tenants`' slot
-/// volumes as Fly has them, at $0.15 a GB a month.
+/// Makes the slots on Fly match `plans` ([`mek_machines::FlyProvider::reconcile`]) when `destroys`, else only lists them,
+/// then books each of `tenants`' slot volumes ([`mek_machines::slots::monthly_held`]): each planned slot at the plan's
+/// size or its size on Fly, the larger, and what else of the tenant's is on Fly, at $0.15 a GB a month.
 async fn reconcile_slots<H: mek_machines::fly::Http>(
     provider: &mek_machines::FlyProvider<H>,
     bookings: &dyn mek_machines::Bookings,
     plans: &std::collections::BTreeMap<String, mek_machines::slots::Plan>,
     tenants: &[(String, mek_machines::Budget)],
+    destroys: bool,
 ) {
-    let done = match provider.reconcile().await {
+    let done = if destroys { provider.reconcile().await } else { provider.slot_volumes().await };
+    let done = match done {
         Ok(done) => done,
         Err(error) => {
             tracing::warn!(%error, "couldn't reconcile the warm slots with their plan: their volumes are booked from the plan");
@@ -506,8 +537,8 @@ async fn reconcile_slots<H: mek_machines::fly::Http>(
     for (slot, error) in &done.failed {
         tracing::warn!(slot, %error, "couldn't reconcile a slot; the next start tries again");
     }
-    let gb: u64 = done.left.iter().map(|(_, gb)| u64::from(*gb)).sum();
-    tracing::info!(machines = done.machines.len(), volumes = done.volumes.len(), gb, "warm slots reconciled with their plan");
+    let gb: u64 = done.left.iter().map(|(_, gb)| u64::from(*gb)).fold(0, u64::saturating_add);
+    tracing::info!(destroys, machines = done.machines.len(), volumes = done.volumes.len(), gb, "warm slots' volumes on Fly read");
     for (volume, gb) in mek_machines::slots::unowned(plans, &done.left) {
         tracing::warn!(volume, gb, "a slot volume no plan owns is on Fly and in no budget");
     }
@@ -836,5 +867,26 @@ mod url_tests {
         let off_fly = vars(&[("MEK_PUBLIC_URL", "https://mek.example")]);
         assert_eq!(machine_url_from(&off_fly).as_deref(), Some("https://mek.example"));
         assert_eq!(machine_url_from(vars(&[])), None);
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::reconcile_reads;
+
+    /// Review of #545: the reconcile at start destroys only when both plans' variables name a repository. An unset,
+    /// empty or `","` `MEK_MACHINE_SLOTS` once read as "keep no slot" and destroyed every stopped warm slot; an unset
+    /// `MEK_BOXES` destroyed the boxes.
+    #[test]
+    fn the_reconcile_destroys_nothing_unless_both_plans_name_a_repository() {
+        let boxes = Some("o/r=100");
+        for slots in [None, Some(""), Some(","), Some(" , "), Some("o/r=0:10"), Some("simee=2:100")] {
+            assert_eq!(reconcile_reads(slots, boxes), Err("MEK_MACHINE_SLOTS"), "{slots:?}");
+        }
+        let slots = Some("o/r=2:50");
+        for boxes in [None, Some(""), Some(","), Some("o/r")] {
+            assert_eq!(reconcile_reads(slots, boxes), Err("MEK_BOXES"), "{boxes:?}");
+        }
+        assert_eq!(reconcile_reads(slots, Some("o/r=100")), Ok(()));
     }
 }

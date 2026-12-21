@@ -122,20 +122,27 @@ pub fn monthly(plans: &BTreeMap<String, Plan>, tenant: &str) -> Cents {
     Cents(gb.saturating_mul(CENTS_PER_GB_MONTH))
 }
 
-/// What `tenant`'s slot volumes on Fly cost in 30 days, whether their machines run or not: the GB of each volume in
-/// `held` (its name and `size_gb`, as Fly lists it) whose slot is a repository of `plans`, `n` past its count
-/// included, at [`CENTS_PER_GB_MONTH`]. Fly bills a volume's provisioned size, so a volume of 100 GB the plan wants
-/// at 50 costs 100 until it is replaced.
+/// What `tenant`'s slot volumes cost in 30 days, whether their machines run or not, from `held` (each slot volume's name
+/// and `size_gb`, as Fly lists it): each slot of the plan at the plan's size or the size on Fly, the larger, so a slot
+/// the reconcile just emptied is booked for the volume its next job makes; and each of the repository's volumes past
+/// its count as Fly has it. At [`CENTS_PER_GB_MONTH`]. Fly bills a volume's provisioned size, so a volume of 100 GB the
+/// plan wants at 50 costs 100 until it is replaced. Never less than [`monthly`].
 pub fn monthly_held(plans: &BTreeMap<String, Plan>, held: &[(String, u32)], tenant: &str) -> Cents {
-    let owners = owners(plans);
-    let gb: u64 = held
+    let mut on_fly: BTreeMap<&str, u64> = BTreeMap::new();
+    for (volume, gb) in held {
+        let sum = on_fly.entry(volume.as_str()).or_default();
+        *sum = sum.saturating_add(u64::from(*gb));
+    }
+    let gb: u64 = plans
         .iter()
-        .filter(|(volume, _)| {
-            owners
-                .get(volume.as_str())
-                .is_some_and(|repo| repo.split_once('/').is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(tenant)))
+        .filter(|(repo, _)| repo.split_once('/').is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(tenant)))
+        .flat_map(|(repo, plan)| {
+            let on_fly = &on_fly;
+            (0..MAX_COUNT).map(move |n| {
+                let there = on_fly.get(volume(&name(repo, n)).as_str()).copied().unwrap_or(0);
+                if n < plan.count { there.max(u64::from(plan.gb)) } else { there }
+            })
         })
-        .map(|(_, gb)| u64::from(*gb))
         .fold(0, u64::saturating_add);
     Cents(gb.saturating_mul(CENTS_PER_GB_MONTH))
 }
@@ -404,6 +411,21 @@ mod tests {
         assert_eq!(unowned(&dropped, &on_fly), Vec::new());
         let gone = (volume(&name("gone/repo", 0)), 20);
         assert_eq!(unowned(&plans, std::slice::from_ref(&gone)), vec![gone]);
+    }
+
+    /// Review of #545: after the reconcile emptied a slot its next job makes the plan's volume again, so the booking is
+    /// never under what can be on Fly this month: each planned slot at the larger of the plan and Fly.
+    #[test]
+    fn a_planned_slot_is_booked_at_the_plan_or_fly_whichever_is_larger() {
+        let plans = parse("o/r=4:50").expect("parse");
+        assert_eq!(monthly_held(&plans, &[], "o"), monthly(&plans, "o"), "nothing on Fly yet: the plan's 200 GB");
+        let on_fly: Vec<(String, u32)> = [(0, 100), (1, 20), (5, 10)].iter().map(|(n, gb)| (volume(&name("o/r", *n)), *gb)).collect();
+        // Slot 0 at 100 (Fly's), 1 to 3 at 50 (the plan's), and 10 past the count: 260 GB.
+        assert_eq!(monthly_held(&plans, &on_fly, "o"), Cents(3_900));
+        let some = parse("o/r=2:10,o/s=1:30,p/q=1:40").expect("parse");
+        for held in [Vec::new(), on_fly] {
+            assert!(monthly_held(&some, &held, "o") >= monthly(&some, "o"), "{held:?}");
+        }
     }
 
     #[test]

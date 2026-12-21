@@ -49,8 +49,8 @@ impl Default for Budget {
 }
 
 impl Budget {
-    /// mek's monthly limit when nothing else is set: $250 (the owner, 2026-12-21). A tenant's own is its entry of
-    /// `MEK_MACHINE_BUDGETS`.
+    /// The limit of [`Budget::default`], used by tests only: $250, the owner's of 2026-12-21. In production a tenant's
+    /// limit is its entry of `MEK_MACHINE_BUDGETS` (`tinkworks=25000`); with no entry it gets no machine.
     pub const DEFAULT_LIMIT: Cents = Cents(25_000);
 
     /// One entry of `MEK_MACHINE_BUDGETS`: `owner=cents`, a cap, or `owner=cents:warn`, where the limit
