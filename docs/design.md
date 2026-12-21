@@ -15,10 +15,12 @@ database faked in its tests. [Reference](#reference), the second half, is for lo
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
 - A fork never gets a machine. mek answers what needs none, and GitHub's runners are to do the rest
   (planned: today a fork's machine jobs have no answer).
-- mek spends at most $25 a month and enforces it. At the limit it is to start the repository's `ci.yml`
+- mek spends at most $250 a month (owner, 2026-12-21; $25 before), enforced once `MEK_MACHINE_BUDGETS` sets it
+  (`tinkworks=25000`): it is configuration, each tenant's entry, and needs no release to change. The source has no
+  default limit; a tenant with no entry gets no machine. At the limit it is to start the repository's `ci.yml`
   on GitHub's runners instead, so its GitHub App may write to Actions (planned: today no machine starts
   and the job has no answer). A tenant's limit can be made a warning instead, which mek books past and
-  starts machines past (owner, 2026-12-20, for simee's alone; [below](#the-25-limit)).
+  starts machines past (owner, 2026-12-20, for simee's alone; [below](#the-monthly-limit)).
 - Jobs that need macOS run on the owner's own Mac through a runner that asks mek for work over an
   outgoing connection, only for the owner's repositories, each slot as its own macOS user with no
   network (2026-12-18, #231; [runners.md](runners.md)). Windows and KVM hosts follow the same way.
@@ -63,7 +65,7 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
 - Git data starts as bare repositories on a Fly volume, served by `git` itself (owner, 2026-12-18,
   [#184](https://github.com/tinkworks/mek/issues/184)); packs move to object storage with refs in Postgres once
   more than one machine serves git or the volume is the bottleneck. GitHub's mirror is the backup meanwhile.
-- The $25 covers CI and mek's server, not grotz (#58). Grotz has its own spending alert and sleeps when idle; mek
+- The limit covers CI and mek's server, not grotz (#58). Grotz has its own spending alert and sleeps when idle; mek
   reports the grotz time its own jobs caused (from grotz's history, by client) but does not enforce it. Hosting git
   data has a budget of its own, not set yet.
 - A job that needs downloads gets a fetch phase, then runs offline (owner, 2026-12-18,
@@ -81,7 +83,7 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   image. A repository that names none explicitly keeps all of them for now; the default becomes `none` once every
   repository has named its own.
 
-Decided without asking the owner, who was told and hasn't objected: the $25 is everything mek spends on
+Decided without asking the owner, who was told and hasn't objected: the limit is everything mek spends on
 Fly for itself, its own server included.
 
 Everything else is a **proposal**.
@@ -332,7 +334,7 @@ called again with other inputs than it has, it loses them, so its answer counts 
 
 psychoscript cancels a program's jobs when its run is dropped. mek must not let a shutdown do that.
 
-## The $25 limit
+## The monthly limit
 
 The month starts with the price of mek's own server booked. Before it starts a machine, mek books the
 most that machine can cost, its price times its time limit, in the same transaction that adds up the
@@ -358,13 +360,14 @@ a check booked past the limit says how much was spent or booked (unless mek rest
 logs a warning. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
 at the limit stored last. `MEK_BOX_BUDGETS` takes the word as well; there only the log tells.
 
-The server's $6.70 for 30 days leaves $18.30 a month ($18.07 in a 31-day month). That buys about 200 hours with 2 CPUs or 50 with 8.
+The server's $6.70 for 30 days leaves $243.30 of $250 a month ($243.07 in a 31-day month), less the warm slots'
+volumes: about 2,700 hours with 2 CPUs or 650 with 8 when there are none.
 
 ## The interface
 
 One crate, `app/`, for the desktop and the browser. It opens on what needs a person: what is red, on
 main or your pull requests, with the first error. Below that, what is running and for how long, and
-the month's spending against $25. A run opens to its jobs, each with its reason, its log and where
+the month's spending against its limit. A run opens to its jobs, each with its reason, its log and where
 its answer came from.
 
 Only the owner can read it, also for a public repository: mek asks for a sign-in with GitHub and
@@ -391,7 +394,7 @@ The bullets are proposals, with what to measure to know whether each was worth i
      started again. Another pull request's is [never joined](#who-may-write-the-cache). Measure: how many.
    - *Check the reuse.* Once a day main runs everything, from an empty cache. Measure: answers that were wrong; pull requests
      that were green and broke main; jobs of a pull request that had main's answer.
-4. **Machines,** with the $25 limit from the first one, and with `repoRules` and `format`.
+4. **Machines,** with the monthly limit from the first one, and with `repoRules` and `format`.
    - *[Undeclared files](#what-a-job-can-touch) aren't there.* Measure: how many reads that finds.
    - *[Main's cache](#who-may-write-the-cache) is read-only* for pull requests. Measure: a test that tries
      to write it; the time it costs them, and what main's run after each merge costs.
@@ -963,9 +966,18 @@ From its [price list](https://fly.io/pricing.md) and, for the server, its
 | mek's server, `shared-cpu-1x` with 1 GB | $6.70 |
 | `performance-2x`, 2 CPUs and 4 GB | $66.00, or 9 cents an hour |
 | `performance-8x`, 8 CPUs and 16 GB | $264.01, or 37 cents an hour |
-| A stopped machine's disk | $0.15 per GB |
-| A volume; mek has none | $0.15 per GB |
+| A stopped machine's disk | $0.15 per GB, not booked |
+| A volume, a warm slot's or a box's | $0.15 per GB of its size, booked |
 | Traffic out, North America and Europe | $0.02 per GB, once |
+
+A volume costs its provisioned size every day it exists, its machine running or not, and Fly can't shrink one. So
+each tenant's month books its warm slots' volumes with its server, read from Fly when mek starts, after the reconcile
+at start: each planned slot at the plan's size or its `size_gb` on Fly, the larger (a slot the reconcile emptied gets
+its plan's volume again at its next job), and its volumes past the count as Fly has them; never less than the plan's
+`count × gb` (#541; [machines.md](machines.md#warm-slots)).
+`MEK_MACHINE_VOLUME_GB_MAX` caps how many GB they come to. Not booked: the root disks of stopped machines, the slots'
+and the spares', because Fly's Machines API doesn't say how large one is; with traffic out, they can take a month past
+its limit.
 
 ## A new Rust version
 

@@ -1,4 +1,4 @@
-//! Machines for the jobs that need one (docs/design.md, "The $25 limit").
+//! Machines for the jobs that need one (docs/design.md, "The monthly limit").
 //!
 //! - [`Provider`]: start a machine for a job, stop it, report its state and what it cost. Fly is
 //!   the first; another provider implements the same three calls. [`FlyProvider`] is Fly's, one

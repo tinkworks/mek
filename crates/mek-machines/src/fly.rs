@@ -24,6 +24,7 @@
 //! not in [`FlyProvider`]'s `Debug`, and no error carries a response body that could echo it.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -105,7 +106,15 @@ pub struct FlyProvider<H> {
     seats: Option<(std::sync::Arc<crate::board::Board>, String)>,
     /// One lock for each reused machine: no job starts on it while the sweep reads its label and stops it.
     gates: std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// The most GB of slot volumes mek keeps on Fly (`MEK_MACHINE_VOLUME_GB_MAX`); `None`: no cap.
+    volume_gb_max: Option<u64>,
+    /// The slots of the plan whose volume on Fly is of another size, as the reconcile at start found them: no job
+    /// starts on their machine ([`FlyProvider::reconcile`]).
+    wrong_size: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
+
+mod reconcile;
+pub use reconcile::Reconciled;
 
 /// The pool every spare machine is a slot of.
 pub const SPARE_POOL: &str = "mek/spare";
@@ -174,6 +183,8 @@ impl<H: Http> FlyProvider<H> {
             spares: None,
             seats: None,
             gates: std::sync::Mutex::default(),
+            volume_gb_max: None,
+            wrong_size: std::sync::Mutex::default(),
         })
     }
 
@@ -294,6 +305,23 @@ impl<H: Http> FlyProvider<H> {
     pub fn with_slots(mut self, slots: std::sync::Arc<Slots>) -> Self {
         self.slots = Some(slots);
         self
+    }
+
+    /// Makes no slot volume that would take the GB of slot volumes on Fly past `gb_max` (`MEK_MACHINE_VOLUME_GB_MAX`).
+    #[must_use]
+    pub fn with_volume_cap(mut self, gb_max: Option<u64>) -> Self {
+        self.volume_gb_max = gb_max;
+        self
+    }
+
+    /// The app's volumes that aren't being destroyed.
+    async fn volumes(&self) -> Result<Vec<Volume>, ProviderError> {
+        let a = self.send(Method::GET, "volumes", None).await?;
+        if a.status != 200 {
+            return Err(ProviderError::Failed(format!("listing volumes answered {}", a.status)));
+        }
+        let list: Vec<Volume> = parse(&a.body)?;
+        Ok(list.into_iter().filter(|v| !v.state.contains("destroy")).collect())
     }
 
     /// Sends to `base` instead of [`API`], for a fake Fly.
@@ -433,9 +461,15 @@ impl<H: Http> FlyProvider<H> {
     /// # Errors
     /// [`ProviderError::Refused`] when a job that must have a slot ([`Wait::Always`]) has waited until `deadline`:
     /// nothing was started.
-    async fn take_slot(&self, job: &Job, deadline: Option<tokio::time::Instant>) -> Result<Option<Taken>, ProviderError> {
+    /// It never takes a slot in `skip` ([`Slots::take_for_except`]).
+    async fn take_slot(
+        &self,
+        job: &Job,
+        deadline: Option<tokio::time::Instant>,
+        skip: &BTreeSet<u8>,
+    ) -> Result<Option<Taken>, ProviderError> {
         let Some((slots, pool)) = self.slots.as_ref().zip(job.pool.as_ref()) else { return Ok(None) };
-        if let Some(taken) = slots.take_for(&pool.repo, &pool.kind) {
+        if let Some(taken) = slots.take_for_except(&pool.repo, &pool.kind, skip) {
             slots.acquired(&pool.repo, Duration::ZERO);
             return Ok(Some(taken));
         }
@@ -446,11 +480,11 @@ impl<H: Http> FlyProvider<H> {
                 // As long as a slot has usually taken to come, and a second more (`Slots::patience`).
                 let patience = slots.patience(&pool.repo, cap);
                 tracing::info!(job = %job.id, ?patience, "every slot is busy; waiting for one, then a clean machine");
-                tokio::time::timeout(patience, slots.take_waiting_for(&pool.repo, &pool.kind)).await.ok().flatten()
+                tokio::time::timeout(patience, slots.take_waiting_except(&pool.repo, &pool.kind, skip)).await.ok().flatten()
             }
             Wait::Always => {
                 tracing::info!(job = %job.id, "every slot is busy; waiting for one");
-                let waiting = slots.take_waiting_for(&pool.repo, &pool.kind);
+                let waiting = slots.take_waiting_except(&pool.repo, &pool.kind, skip);
                 match deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline, waiting).await.map_err(|_| no_slot_came())?,
                     None => waiting.await,
@@ -492,6 +526,10 @@ impl<H: Http> FlyProvider<H> {
             0 => None,
             _ => Some(m.volume().ok_or_else(|| ProviderError::Refused(format!("slot machine {id} has no volume")))?.to_owned()),
         };
+        if volume.is_some() && mek_core::clock::lock(&self.wrong_size).contains(&name) {
+            tracing::warn!(slot = %name, machine = %id, "the slot's machine is on a volume that isn't the plan's size: no job on it until mek's next start replaces it");
+            return Err(ProviderError::Refused(format!("slot {name}'s volume isn't the plan's size")));
+        }
         if m.state() != State::Stopped {
             // The last job's machine stops once `mek job` has sent its report: wait for it, a little.
             let secs = if matches!(job.pool.as_ref().map(|p| p.wait), Some(Wait::Always)) { MUST_WAIT_SECS } else { BUSY_WAIT_SECS };
@@ -601,16 +639,35 @@ impl<H: Http> FlyProvider<H> {
     }
 
     /// The id of slot `name`'s volume, made now if Fly has none: in the template's region, placed for `size`,
-    /// with no snapshots (what it holds is a cache).
+    /// with no snapshots (what it holds is a cache). Refused when Fly's is of another size than the plan's `gb`, which
+    /// the reconcile at start replaces ([`FlyProvider::reconcile`]), or when a new one would pass the cap.
     async fn slot_volume(&self, name: &str, gb: u32, size: Size) -> Result<String, ProviderError> {
         let wanted = slots::volume(name);
-        let a = self.send(Method::GET, "volumes", None).await?;
-        if a.status != 200 {
-            return Err(ProviderError::Failed(format!("listing volumes answered {}", a.status)));
+        let list = self.volumes().await?;
+        if let Some(v) = list.iter().find(|v| v.name == wanted) {
+            if v.size_gb != gb {
+                tracing::warn!(slot = name, volume = %v.id, size_gb = v.size_gb, plan_gb = gb, "the slot's volume isn't the plan's size: no job on it until mek's next start replaces it");
+                // So a job that must have a slot takes another rather than this one again (`Provider::start`).
+                mek_core::clock::lock(&self.wrong_size).insert(name.to_owned());
+                return Err(ProviderError::Refused(format!("slot volume {} is {} GB, the plan's is {gb} GB", v.id, v.size_gb)));
+            }
+            return Ok(v.id.clone());
         }
-        let list: Vec<Volume> = parse(&a.body)?;
-        if let Some(v) = list.into_iter().find(|v| v.name == wanted && !v.state.contains("destroy")) {
-            return Ok(v.id);
+        if let Some(max) = self.volume_gb_max {
+            let kept =
+                list.iter().filter(|v| slots::of_volume(&v.name).is_some()).map(|v| u64::from(v.size_gb)).fold(0, u64::saturating_add);
+            if kept.saturating_add(u64::from(gb)) > max {
+                tracing::warn!(
+                    slot = name,
+                    kept_gb = kept,
+                    gb,
+                    max_gb = max,
+                    "a new slot volume would pass MEK_MACHINE_VOLUME_GB_MAX: not made"
+                );
+                return Err(ProviderError::Refused(format!(
+                    "a volume of {gb} GB would take the slots' {kept} GB past the cap of {max} GB"
+                )));
+            }
         }
         let compute = guest(size).ok_or_else(|| ProviderError::Refused(format!("no Fly size {}", size.name)))?;
         let body = json!({
@@ -640,7 +697,12 @@ impl<H: Http> Provider for FlyProvider<H> {
         // no refusal: that error is returned as it is.
         let must = matches!(job.pool.as_ref().map(|p| p.wait), Some(Wait::Always)) && self.slots.is_some();
         let deadline = must.then(|| tokio::time::Instant::now().checked_add(SLOT_LIMIT)).flatten();
-        while let Some(taken) = self.take_slot(job, deadline).await?
+        // The slots refused for a volume of another size: none of this job's tries takes them again. And those
+        // refused since the last pause: another free slot is tried before a pause, a spare or a clean machine.
+        let mut wrong = BTreeSet::new();
+        let mut tried = BTreeSet::new();
+        let mut next = self.take_slot(job, deadline, &wrong).await?;
+        while let Some(taken) = next
             && let Some(slots) = self.slots.as_ref()
         {
             match self.start_slot(job, &taken).await {
@@ -653,11 +715,22 @@ impl<H: Http> Provider for FlyProvider<H> {
                 Err(e @ (ProviderError::Refused(_) | ProviderError::Unknown(_))) => {
                     tracing::warn!(job = %job.id, slot = %taken.name(), error = %e, "the slot's machine didn't start");
                     slots.release(&taken, true);
+                    if mek_core::clock::lock(&self.wrong_size).contains(&taken.name()) {
+                        wrong.insert(taken.n);
+                    }
+                    tried.insert(taken.n);
+                    let other = job.pool.as_ref().and_then(|pool| slots.take_for_except(&pool.repo, &pool.kind, &tried));
+                    if other.is_some() {
+                        next = other;
+                        continue;
+                    }
                     let Some(deadline) = deadline else { break };
                     match tokio::time::Instant::now().checked_add(RETRY_PAUSE) {
                         Some(pause) if pause < deadline => tokio::time::sleep_until(pause).await,
                         _ => return Err(no_slot_came()),
                     }
+                    tried.clone_from(&wrong);
+                    next = self.take_slot(job, Some(deadline), &wrong).await?;
                 }
                 Err(e) => {
                     slots.release(&taken, true);
@@ -804,6 +877,7 @@ fn step_name(method: &Method, path: &str) -> &'static str {
     let mut parts = path.split('/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some("volumes"), _, _) => "volume",
+        (Some("machines"), Some(_), None) if *method == Method::DELETE => "destroy",
         (Some("machines"), None | Some(""), _) if *method == Method::POST => "create",
         (Some("machines"), None | Some(""), _) => "list",
         (Some("machines"), Some(_), None) if *method == Method::POST => "update",
@@ -876,13 +950,19 @@ struct Mount {
     volume: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Volume {
     id: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
     state: String,
+    /// Its provisioned size, what Fly bills.
+    #[serde(default)]
+    size_gb: u32,
+    /// The machine it is attached to, if any.
+    #[serde(default)]
+    attached_machine_id: Option<String>,
 }
 
 /// `e` as a refusal: nothing was started, so the job may have a clean machine.

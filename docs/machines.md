@@ -71,6 +71,22 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
 - **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
   that change what cargo compiles, so test shards over different packages are one kind), else one that has run
   none, else any.
+- **What stays, and what it costs** ([#541](https://github.com/tinkworks/mek/issues/541)): a slot's volume costs its
+  size every day, its machine stopped or not, and Fly can't shrink one. So when mek starts it reconciles the slots on Fly
+  with the plan (`FlyProvider::reconcile`, before the spares are prewarmed): a slot the plan dropped (`n` past the
+  count, or a repository no longer in `MEK_MACHINE_SLOTS` or `MEK_BOXES`) loses its machine, then its volume; a volume
+  of another size than the plan's is destroyed with the machine on it, and the slot's next job makes both again. It
+  never touches a slot a job holds, a machine that isn't stopped, a volume or machine with another name, or the spares.
+  It destroys nothing unless `MEK_MACHINE_SLOTS` and `MEK_BOXES` are both set and each names a repository: an unset,
+  empty or malformed one (or `","`) is never "keep no slot", and the log names it. What failed is tried again at the
+  next start. Once the reconcile has listed the volumes, no job runs on one of another size it left (a job held the
+  slot, its machine ran, or the reconcile was off): `start_slot` refuses that slot's machine until the next start,
+  and none of the job's tries takes that slot again: it takes another free slot, else what the job would get with
+  every slot busy (below): a spare or a clean machine, or for a `bazel` job or a box, a wait for a slot of the plan's size. Before that listing (or when it fails) a slot's existing machine isn't checked; a slot with no machine never
+  gets a volume of another size. Each tenant's budget books
+  each planned slot at the plan's size or its size on Fly, the larger, and its volumes past the count as Fly has
+  them, at $0.15 a GB a month ([design.md](design.md#what-fly-bills)), and `MEK_MACHINE_VOLUME_GB_MAX`
+  caps them: a plan over it gives no warm slots, and no new volume passes it.
 - **Cranelift:** cargo doesn't see brrrlift or the backend it loads, and would take another compiler's output as fresh.
   So on a slot or a box `brrrlift cargo` builds in `target/brrrlift-<backend>-<brrrlift>`, named by the SHA-256 of the
   backend `brrrlift path` answers after `prepare` and of brrrlift itself, and the directories of other backends are
@@ -83,10 +99,12 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   `Slots::patience`, the owner's rule of 2026-12-19), and never past 90 s (`commands::WARM_PATIENCE`, before any is
   seen): on simee a warm slot's clippy answers in 1.4 s and a clean machine's in about 2 minutes. So a clean machine
   starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, or its
-  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it gets a spare or a clean machine.
+  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it tries another free slot at
+  once, and with none it gets a spare or a clean machine.
   A `bazel` job or a box, which a clean machine's disk can't hold (`commands::needs_room`, `Wait::Always`), never does:
   it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 60 s, an
-  update or a start Fly refuses) it takes one again, this slot or another, after 5 s. All its tries together wait at
+  update or a start Fly refuses) it tries another free slot at once, and with none it takes one again after 5 s,
+  this slot or another but never one refused for its volume's size. All its tries together wait at
   most 5 minutes (`fly::SLOT_LIMIT`, a choice: simee's own check waits 900 s). Past it the job has no machine and its
   check says "no slot came in 5 minutes: mek's own limit", not a failure of the repository. A repository with no slots
   gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
