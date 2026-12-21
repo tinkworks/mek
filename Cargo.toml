@@ -89,8 +89,11 @@ erk-scan = { version = "=0.1.0", default-features = false }
 # git, at the commit that added them: reseetz publishes no crate yet.
 reseetz-receipt = { git = "https://github.com/tinkworks/reseetz", rev = "88ba03dbd8a78abff8104120bbb3aebf9d9d8e3d", default-features = false }
 # nagz, the clippy-parity linter (mek-github's `nagz()`, #367): lints a merge's files in memory. From git, at a
-# commit of its main: nagz publishes no crate yet. No features.
-nagz = { git = "https://github.com/tinkworks/nagz", rev = "2919aa7b24689a8e6c2318309eea84ff82ab6a22", default-features = false }
+# commit of its main: nagz publishes no crate yet. No features. `NAGZ` in crates/mek-github/src/nagz.rs names the
+# commit too, so that an answer of another nagz isn't reused.
+nagz = { git = "https://github.com/tinkworks/nagz", rev = "06c7d635a8eed82c318100ae7100cb0e80cdf980", default-features = false }
+# rust-analyzer's lexer, at the version nagz's parser takes: `nagz()` finds a crate's `include!`s with it.
+ra-ap-rustc_lexer = { version = "=0.180.0", default-features = false }
 # The known-secret store (`mek daemon --erk-state-dir`); keyed hashes only, never a secret in clear.
 erk-store = { version = "=0.1.0", default-features = false }
 # Database backends: only compiled with the `postgres` / `valkey` features.

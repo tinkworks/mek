@@ -231,6 +231,18 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     if jobs.is_empty() {
         return verdict;
     }
+    // A job that passed with a warning, such as `nagz()` over its size cap, says so on this check itself: its title and
+    // its summary's first line, as GitHub shows them (the owner, 2026-12-20). The check stays green.
+    let warnings: Vec<String> = jobs
+        .iter()
+        .filter_map(|job| job.answer.as_ref())
+        .filter(|answer| answer.outcome == Outcome::Passed)
+        .filter_map(|answer| answer.value["warning"].as_str().map(|w| summary::small(w, NAME_MAX)))
+        .collect();
+    let warned = (verdict.conclusion == Conclusion::Success && !warnings.is_empty()).then(|| warnings.join("; "));
+    if let Some(warning) = &warned {
+        verdict.title = format!("Passed with warnings: {warning}");
+    }
     match jobs.iter().filter(|job| on_cranelift(job)).count() {
         0 => {}
         1 => verdict.title.push_str(", 1 job on Cranelift, not LLVM"),
@@ -259,6 +271,13 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     // The table says more than the run's short list of jobs, so it takes its place.
     let short = job_list(jobs.iter());
     let mut prefix = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end().to_owned();
+    if let Some(warning) = &warned {
+        prefix = if prefix.is_empty() {
+            format!("**Passed with warnings:** {warning}")
+        } else {
+            format!("**Passed with warnings:** {warning}\n\n{prefix}")
+        };
+    }
     if !prefix.is_empty() {
         prefix.push_str("\n\n");
     }
@@ -1014,6 +1033,20 @@ fn digest(function: &str, arguments: &Value, facts: &[(String, String)], files: 
         facts.iter().map(|(name, value)| (name.as_str(), value.as_str())),
         files.iter().map(|(path, kind, id)| InputFile { path: path.as_str(), kind: *kind, id: id.as_str() }),
     )
+}
+
+/// The inputs of a `nagz()` call: every file nagz may read, symbolic link and submodule, by path, kind and blob id, and
+/// `nagz`, the one mek links, with the rules of mek's `nagz.rs`.
+fn nagz_digest(arguments: &Value, nagz: &str, entries: &[TreeEntry]) -> Inputs {
+    let facts = [
+        ("mek".to_owned(), MEK_VERSION.to_owned()),
+        ("nagz".to_owned(), nagz.to_owned()),
+        ("rules".to_owned(), crate::nagz::RULES.to_owned()),
+    ];
+    let read = |entry: &&TreeEntry| crate::nagz::is_input(&entry.path, entry.kind);
+    let slots: Vec<(String, Kind, String)> =
+        entries.iter().filter(read).map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone())).collect();
+    digest("nagz", arguments, &facts, &slots)
 }
 
 /// What a run needs from the worker.
@@ -1824,20 +1857,13 @@ impl Context<'_> {
         Ok(Some(digest("repoRules", arguments, &facts, &slots)))
     }
 
-    /// `nagz` inputs: every `.rs` file and `Cargo.toml` of the merge by path, kind and blob id, and the nagz mek
-    /// links. Without a mirror there is no answer to reuse: the job is skipped.
+    /// `nagz` inputs: [`nagz_digest`] of the merge's tree. Without a mirror there is no answer to reuse: the job is skipped.
     async fn nagz_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
         if self.mirror.is_none() {
             return Ok(None);
         }
         let entries = self.tree_entries(self.merge).await?;
-        let facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("nagz".to_owned(), crate::nagz::NAGZ.to_owned())];
-        let slots: Vec<(String, Kind, String)> = entries
-            .iter()
-            .filter(|entry| crate::nagz::wanted(&entry.path, entry.kind))
-            .map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone()))
-            .collect();
-        Ok(Some(digest("nagz", arguments, &facts, &slots)))
+        Ok(Some(nagz_digest(arguments, crate::nagz::NAGZ, &entries)))
     }
 
     /// The tree of `at`, listed once in this run.
@@ -2217,43 +2243,69 @@ impl Context<'_> {
             )
             .map_err(Error::Runs);
         };
-        let wanted: Vec<(String, String)> = self
-            .tree_entries(self.merge)
-            .await?
-            .into_iter()
-            .filter(|entry| crate::nagz::wanted(&entry.path, entry.kind))
-            .map(|entry| (entry.path, entry.sha))
-            .collect();
+        let entries = self.tree_entries(self.merge).await?;
+        let (mut first, mut held, mut links, mut submodules) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for entry in entries {
+            match entry.kind {
+                Kind::Link => links.push((entry.path, entry.sha)),
+                Kind::Submodule => submodules.push(entry.path),
+                kind if crate::nagz::wanted(&entry.path, kind) && crate::nagz::read_first(&entry.path) => {
+                    first.push((entry.path, entry.sha));
+                }
+                kind if crate::nagz::wanted(&entry.path, kind) => held.push((entry.path, entry.sha)),
+                _ => {}
+            }
+        }
         let failed = |why: String| {
             let value = json!({"ok": false, "conclusion": "failure", "title": "Not linted"});
             Answer::new(Outcome::Failed, value, &findings(&[("Why", &[why])])).map_err(Error::Runs)
         };
-        if wanted.len() > MAX_MIRROR_FILES {
+        if first.len().saturating_add(held.len()) > MAX_MIRROR_FILES {
             return failed(format!("The merge has over {MAX_MIRROR_FILES} Rust files and manifests, more than mek reads."));
         }
-        let work = tokio::task::spawn_blocking(move || -> Result<nagz::Report, String> {
-            let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
-            let blobs = mirror.blobs(&ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the files: {error}"))?;
+        if links.len() > crate::nagz::MAX_LINKS {
+            return failed(format!("The merge has over {} symbolic links, more than mek follows.", crate::nagz::MAX_LINKS));
+        }
+        let work = tokio::task::spawn_blocking(move || -> Result<crate::nagz::Linted, String> {
+            // Every byte read for this call, held files read later too, counts towards one limit.
             let mut total = 0usize;
-            let mut files = Vec::with_capacity(blobs.len());
-            for ((path, _), blob) in wanted.iter().zip(blobs) {
-                match blob {
-                    mek_git::Blob::Bytes(bytes) => {
-                        total = total.saturating_add(bytes.len());
-                        if total > MAX_REPO_TEXT {
-                            return Err(format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20));
+            let mut read = |wanted: &[(String, String)]| -> Result<Vec<Vec<u8>>, String> {
+                let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
+                let blobs = mirror.blobs(&ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the files: {error}"))?;
+                let mut out = Vec::with_capacity(blobs.len());
+                for ((path, _), blob) in wanted.iter().zip(blobs) {
+                    match blob {
+                        mek_git::Blob::Bytes(bytes) => {
+                            total = total.saturating_add(bytes.len());
+                            if total > MAX_REPO_TEXT {
+                                return Err(format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20));
+                            }
+                            out.push(bytes);
                         }
-                        files.push((std::path::PathBuf::from(path), bytes));
+                        mek_git::Blob::TooLarge(_) => {
+                            return Err(format!("`{path}` is over {} KiB, the most mek reads of it", MAX_TEXT >> 10));
+                        }
+                        mek_git::Blob::Missing => return Err(format!("the mirror has no `{path}` at the merge")),
                     }
-                    mek_git::Blob::TooLarge(_) => return Err(format!("`{path}` is over {} KiB, the most mek reads of it", MAX_TEXT >> 10)),
-                    mek_git::Blob::Missing => return Err(format!("the mirror has no `{path}` at the merge")),
                 }
-            }
+                Ok(out)
+            };
+            let files = first.iter().map(|(path, _)| path.clone()).zip(read(&first)?).collect();
+            // A link's blob is the path that it holds.
+            let targets = read(&links)?.into_iter().map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            let links = links.iter().map(|(path, _)| path.clone()).zip(targets).collect();
+            let ids: std::collections::HashMap<String, String> = held.iter().cloned().collect();
+            let merge = crate::nagz::Merge { files, held: held.into_iter().map(|(path, _)| path).collect(), links, submodules };
+            let mut load = |paths: &[String]| {
+                let wanted: Vec<(String, String)> =
+                    paths.iter().filter_map(|path| ids.get(path).map(|id| (path.clone(), id.clone()))).collect();
+                read(&wanted)
+            };
             let threads = std::thread::available_parallelism().map_or(1, usize::from);
-            Ok(nagz::lint_files(&nagz::Memory::new(files), &nagz::Config::default(), &mut nagz::Cache::default(), threads))
+            crate::nagz::lint(merge, &mut load, allow, threads)
         });
         match work.await {
-            Ok(Ok(report)) => crate::nagz::answer(&report, allow).map_err(Error::Runs),
+            Ok(Ok(linted)) => crate::nagz::answer(&linted).map_err(Error::Runs),
             Ok(Err(why)) => failed(why),
             Err(_) => failed("mek's nagz run stopped".to_owned()),
         }
@@ -2577,6 +2629,32 @@ fn pool_for(repository: &str, function: &str, arguments: &Value) -> Option<Pool>
 mod tests {
     use super::*;
 
+    /// An earlier `nagz()` answer is reused only for the same nagz, options, files, links and submodules, files in
+    /// `target/` among them; a file it never reads isn't.
+    #[test]
+    fn nagz_inputs_change_with_nagz_its_files_links_and_submodules() {
+        let entry = |path: &str, kind: Kind, sha: &str| TreeEntry { path: path.to_owned(), kind, sha: sha.to_owned() };
+        let tree = |lib: &str, link: &str, module: &str, readme: &str| {
+            [
+                entry("src/lib.rs", Kind::File, lib),
+                entry("tests", Kind::Link, link),
+                entry("third-party", Kind::Submodule, module),
+                entry("README.md", Kind::File, readme),
+            ]
+        };
+        let of = |arguments: &Value, nagz: &str, entries: &[TreeEntry]| nagz_digest(arguments, nagz, entries);
+        let first = of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "1", "1"));
+        assert_eq!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "1", "2")), first, "nagz never reads the README");
+        assert_ne!(of(&json!([]), "nagz 0.1.0", &tree("1", "1", "1", "1")), first, "another nagz");
+        assert_ne!(of(&json!([{"allowWarnings": true}]), crate::nagz::NAGZ, &tree("1", "1", "1", "1")), first, "other options");
+        assert_ne!(of(&json!([]), crate::nagz::NAGZ, &tree("2", "1", "1", "1")), first, "a Rust file");
+        assert_ne!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "2", "1", "1")), first, "a link");
+        assert_ne!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "2", "1")), first, "a submodule");
+        // A file that nagz reads only when a crate needs it, such as for a `mod target;`.
+        let held = |sha: &str| [tree("1", "1", "1", "1").as_slice(), &[entry("src/target/mod.rs", Kind::File, sha)]].concat();
+        assert_ne!(of(&json!([]), crate::nagz::NAGZ, &held("1")), of(&json!([]), crate::nagz::NAGZ, &held("2")), "a held file");
+    }
+
     #[test]
     fn plans_reuse_key_names_the_one_unit_the_workspace_locks() {
         let lock = include_str!("../workspace-Cargo.lock");
@@ -2792,6 +2870,48 @@ mod tests {
         let verdict = run_verdict_with_jobs(&run, &jobs);
         assert_eq!(verdict.title, "Failed, 1 job on Cranelift, not LLVM");
         assert!(verdict.summary.contains("| passed | passed (Cranelift, not LLVM) |"), "{}", verdict.summary);
+    }
+
+    /// The owner's rule (2026-12-20): a job that passed with a warning, such as `nagz()` over its size cap, says so on the
+    /// `mek` check itself, in its title and its summary's first line, and the check stays green.
+    #[test]
+    fn a_job_that_passed_with_a_warning_says_so_on_the_mek_check() {
+        let run = |outcome| Run {
+            id: 1,
+            about: mek_runs::NewRun {
+                repository: mek_runs::Repository { id: 1, name: "o/r".to_owned() },
+                scope: mek_runs::Scope::Pull(5),
+                files: mek_runs::Commit::new(&"9".repeat(40)).expect("a commit"),
+                head: None,
+                round: 1,
+            },
+            outcome: Some(outcome),
+            summary: Some(job_list(std::iter::empty())),
+            timing: None,
+        };
+        let job = |id, value: Value| Job {
+            id,
+            function: "nagz".to_owned(),
+            arguments: json!([{ "n": id }]),
+            machine: false,
+            inputs: None,
+            attempt: 1,
+            answer: Some(Answer::new(Outcome::Passed, value, "Fine.").expect("an answer")),
+            answer_from: None,
+            local_from: None,
+            taken_back: false,
+        };
+        let warning = "nagz didn't check 9.0 MiB of Rust in 1 file (over the size cap)";
+        let warned = job(1, json!({"conclusion": "success", "title": format!("Passed with warnings: {warning}"), "warning": warning}));
+        let jobs = [warned, job(2, json!({"conclusion": "success", "title": "No findings"}))];
+        let passed = run_verdict_with_jobs(&run(Outcome::Passed), &jobs);
+        assert_eq!(passed.conclusion, Conclusion::Success, "still green");
+        assert_eq!(passed.title, format!("Passed with warnings: {warning}"));
+        assert!(passed.summary.starts_with(&format!("**Passed with warnings:** {warning}\n\n")), "{}", passed.summary);
+        let failed = run_verdict_with_jobs(&run(Outcome::Failed), &jobs);
+        assert_eq!(failed.title, "Failed", "a failed run says that first");
+        let clean = run_verdict_with_jobs(&run(Outcome::Passed), &jobs[1..]);
+        assert_eq!(clean.title, "Passed");
     }
 
     #[test]
