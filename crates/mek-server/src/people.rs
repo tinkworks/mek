@@ -135,13 +135,6 @@ impl PeopleApi {
         let settings = mek_settings::Settings::read(mek_settings::Settings::builtin_server(), stored, change).map_err(|e| e.to_string())?;
         Ok(settings.limit_strictness())
     }
-
-    /// Records `owner` as `tenant`'s first owner: whoever installs the App. For the code that takes
-    /// the installation, never a route.
-    pub async fn found(&self, tenant: &str, owner: &str) -> Result<(), String> {
-        let (tenant, owner) = (Name::new(tenant).map_err(|e| e.to_string())?, Name::new(owner).map_err(|e| e.to_string())?);
-        self.trust.found(&tenant, &owner).await.map(|_| ()).map_err(|e| e.to_string())
-    }
 }
 
 fn refuse(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
@@ -376,6 +369,10 @@ fn change_error(e: &ChangeError) -> Response {
         | Trust::NotTheOwner { .. }
         | Trust::NotTheNewOwner
         | Trust::NotAbove { .. }
+        // A read that names GitHub accounts, which no route makes (their tokens name a login): never here.
+        | Trust::OtherTenant(_)
+        | Trust::OtherAccount(_)
+        | Trust::Unbound(_)
         | Trust::Action(_) => (StatusCode::FORBIDDEN, "refused"),
     };
     refuse(status, code, why.to_string())
@@ -1068,7 +1065,9 @@ mod tests {
         let trust = Arc::new(trust::MemStore::new(actions.clone()));
         let vouches = Arc::new(vouch::MemStore::new(clock.clone(), actions.clone(), trust.clone()));
         let (acme, olive) = (Name::new("acme").expect("name"), Principal::person(Name::new("olive").expect("name")));
-        trust.found(&acme, olive.user()).await.expect("found");
+        let id = |n: u64| trust::GithubId::new(n).expect("an id");
+        let account = |login: &Name, n: u64| trust::Account::new(login.clone(), id(n));
+        trust.found(&account(&acme, 1), &account(olive.user(), 2)).await.expect("found");
         let climb = |who: &'static str, levels: &'static [Level]| {
             let (trust, acme, olive) = (trust.clone(), acme.clone(), olive.clone());
             async move {

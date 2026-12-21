@@ -2736,6 +2736,11 @@ async fn pg_lock_waiters(pool: &mek_db::pg::Pool, n: i64, what: &str) {
     poller.await.expect("poller");
 }
 
+/// A GitHub account for `login`, as the trust store's contract suite makes one: its id is derived from the login.
+fn trust_account(login: &mek_settings::action::Name) -> mek_settings::trust::Account {
+    mek_settings::trust::conformance::account(login)
+}
+
 /// A fresh, migrated test database and a trust store over it, or `None` without one.
 #[cfg(feature = "postgres")]
 async fn trust_on_test_backend() -> Option<(TestDb, mek_db::pg::Pool, Arc<mek_settings::trust::PgStore>, mek_settings::action::PgStore)> {
@@ -2770,7 +2775,7 @@ async fn two_trust_founds_at_once_one_wins_on_test_backend() {
     hold_trust_lock(&tx, "acme").await;
     let spawn = |owner: &str| {
         let (trust, acme, owner) = (trust.clone(), acme.clone(), Name::new(owner).expect("name"));
-        tokio::spawn(async move { trust.found(&acme, &owner).await })
+        tokio::spawn(async move { trust.found(&trust_account(&acme), &trust_account(&owner)).await })
     };
     let (a, b) = (spawn("olive"), spawn("oscar"));
     pg_lock_waiters(&pool, 2, "both founds to wait on the tenant's lock").await;
@@ -2795,7 +2800,7 @@ async fn two_trust_undos_at_once_one_wins_on_test_backend() {
         return;
     }
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
-    trust.found(&acme, &olive).await.expect("found");
+    trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("found");
     let change = trust.change(&acme, &Principal::person(olive.clone()), &sam, Level::Vetted).await.expect("promote");
     let mut holder = pool.get().await.expect("conn");
     let tx = holder.transaction().await.expect("tx");
@@ -2831,7 +2836,7 @@ async fn a_trust_change_and_a_plain_append_at_once_on_test_backend() {
     let actions = Arc::new(actions);
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
     let person = Principal::person(olive.clone());
-    trust.found(&acme, &olive).await.expect("found");
+    trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("found");
     let promoted = trust.change(&acme, &person, &sam, Level::Vetted).await.expect("promote");
     let set = actions.append(&Action::done(person.clone(), "settings.set", "acme/widgets", "trust=local").expect("ok")).await.expect("set");
 
@@ -2875,7 +2880,7 @@ async fn trust_level_from_a_newer_mek_on_test_backend() {
     let name = |n: &str| Name::new(n).expect("name");
     let (acme, olive, sam) = (name("acme"), name("olive"), name("sam"));
     let person = Principal::person(olive.clone());
-    trust.found(&acme, &olive).await.expect("found");
+    trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("found");
     let promoted = trust.change(&acme, &person, &sam, Level::Vetted).await.expect("promote");
     let c = pool.get().await.expect("conn");
     c.execute("UPDATE mek_trust SET level = 'architect' WHERE tenant = 'acme' AND subject = 'sam'", &[]).await.expect("newer level");
@@ -2890,7 +2895,7 @@ async fn trust_level_from_a_newer_mek_on_test_backend() {
     assert_eq!(refused(trust.change(&acme, &person, &sam, Level::Contributor).await), Refused::UnknownLevel { who: sam.clone() });
     assert_eq!(refused(trust.change(&acme, &person, &sam, Level::Stranger).await), Refused::UnknownLevel { who: sam.clone() });
     assert_eq!(refused(trust.undo(&acme, &person, promoted.id).await), Refused::UnknownLevel { who: sam.clone() });
-    assert_eq!(refused(trust.found(&name("newer"), &olive).await), Refused::Founded(name("newer")));
+    assert_eq!(refused(trust.found(&trust_account(&name("newer")), &trust_account(&olive)).await), Refused::Founded(name("newer")));
     assert_eq!(trust.level(&name("newer"), &olive).await.expect("level"), Level::Stranger);
 }
 
@@ -3263,7 +3268,7 @@ async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
 
     // A maintainer promotes four strangers while an owner demotes the maintainer.
     let race = name("race");
-    trust.found(&race, &name("olive")).await.expect("found");
+    trust.found(&trust_account(&race), &trust_account(&name("olive"))).await.expect("found");
     ladder(&race, "olive", "max", &maintainer).await;
     let mut tasks = Vec::new();
     for who in ["p0", "p1", "p2", "p3"] {
@@ -3292,7 +3297,7 @@ async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
     // Eight at once try to make someone the owner, the owner and a maintainer, and the founding is asked
     // again at the same time: one owner remains, the founder, and every request is refused.
     let owners = name("owners");
-    trust.found(&owners, &name("olive")).await.expect("found");
+    trust.found(&trust_account(&owners), &trust_account(&name("olive"))).await.expect("found");
     ladder(&owners, "olive", "mia", &maintainer).await;
     let mut asks = Vec::new();
     for i in 0..8 {
@@ -3301,7 +3306,7 @@ async fn trust_changes_at_once(trust: Arc<dyn mek_settings::trust::Store>) {
             let (by, who) = if i % 2 == 0 { ("olive", "mia") } else { ("mia", "mia") };
             match i % 4 {
                 0 | 1 => trust.change(&owners, &person(by), &name(who), Level::Owner).await.map(|_| ()),
-                2 => trust.found(&owners, &name("mia")).await.map(|_| ()),
+                2 => trust.found(&trust_account(&owners), &trust_account(&name("mia"))).await.map(|_| ()),
                 _ => trust.change(&owners, &person("mia"), &name("olive"), Level::Maintainer).await.map(|_| ()),
             }
         }));
@@ -3348,7 +3353,7 @@ async fn trust_agent_and_person_at_once(trust: Arc<dyn mek_settings::trust::Stor
         }
     };
     let agents = name("agents");
-    trust.found(&agents, &name("olive")).await.expect("found");
+    trust.found(&trust_account(&agents), &trust_account(&name("olive"))).await.expect("found");
     ladder(&agents, &name("sam"), &[Level::Vetted, Level::Contributor, Level::Collaborator]).await;
     let kept = mek_settings::trust::agent_subject(&name("waaagh"), &name("sam")).expect("name");
     ladder(&agents, &kept, &[Level::Vetted, Level::Contributor]).await;
@@ -3470,7 +3475,7 @@ impl Round {
     async fn new(trust: &TrustStore, actions: &Arc<dyn mek_settings::action::Store>, tenant: &str, queued: Queued, flipped: bool) -> Round {
         use mek_settings::trust::Level;
         let tenant = named(tenant);
-        trust.found(&tenant, &named("olive")).await.expect("found");
+        trust.found(&trust_account(&tenant), &trust_account(&named("olive"))).await.expect("found");
         for who in ["max", "mia"] {
             for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
                 trust.change(&tenant, &the("olive"), &named(who), to).await.expect("one step");
@@ -3627,6 +3632,21 @@ async fn an_offer_does_not_outlive_a_lowering_by_the_version_before_on_test_back
     }
 }
 
+/// GitHub's ids beside the logins (mek#509): a reused login gets no level, a renamed account is a stranger under its
+/// new login, a level with no id stored (granted by login, or written by the version before migration 32) counts for
+/// nothing that names an account and is never bound by a later delivery. In memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_is_its_account_on_test_backend() {
+    use mek_settings::trust::conformance::a_login_is_its_account as check;
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    check(&trust::MemStore::new(actions.clone()), actions.as_ref()).await;
+    #[cfg(feature = "postgres")]
+    if let Some((_db, _pool, trust, actions)) = trust_on_test_backend().await {
+        check(trust.as_ref(), &actions).await;
+    }
+}
+
 /// The transfer's model (docs/platform.md) on the store, from fixed seeds: in memory and on Postgres.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_model_on_test_backend() {
@@ -3692,7 +3712,7 @@ async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
     let trust = Arc::new(trust::MemStore::new(actions.clone()));
     let vouches = Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust.clone()));
     let (acme, olive, max) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("max").expect("name"));
-    trust.found(&acme, &olive).await.expect("the installer is the first owner");
+    trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("the installer is the first owner");
     for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
         trust.change(&acme, &Principal::person(olive.clone()), &max, to).await.expect("one step");
     }
@@ -3770,7 +3790,7 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     let trust = Arc::new(trust::MemStore::new(actions.clone()));
     let vouches = Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust.clone()));
     let (acme, olive) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"));
-    trust.found(&acme, &olive).await.expect("the installer is the first owner");
+    trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("the installer is the first owner");
     for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
         trust.change(&acme, &Principal::person(olive.clone()), &Name::new("max").expect("name"), to).await.expect("one step");
     }

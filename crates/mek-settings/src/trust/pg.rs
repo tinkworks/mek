@@ -3,11 +3,13 @@
 //! tenant are serialized; it then reads the levels it needs, appends its entry to `mek_action` and
 //! writes the level, and commits both or neither. A level this build doesn't know, written by a newer
 //! mek, reads as [`Level::Unknown`]: it grants nothing, its person is not changed here, and its tenant
-//! is not founded again.
+//! is not founded again. GitHub's ids (migration `000032_trust_github_ids`) are written by `found` on the
+//! first owner's row, in its transaction, and kept by every later write of that row, which sets `level`
+//! alone; the version before writes rows without them.
 
 use super::{
-    Accepted, ChangeError, Level, Plan, Refused, Seen, Store, StoreError, Transfer, VERB, agents_of, capped, plan_change, plan_found,
-    plan_undo, split, target, transfer,
+    Accepted, Account, ChangeError, GithubId, Level, Plan, Refused, Rows, Seen, Store, StoreError, Transfer, VERB, agents_of, capped,
+    judge_account, plan_change, plan_found, plan_undo, split, target, transfer,
 };
 use crate::action::{self, Entry, Name, Principal};
 use mek_core::cache::BoxFut;
@@ -180,6 +182,25 @@ async fn members_of(c: &impl GenericClient, tenant: &Name) -> Result<Vec<(Name, 
     Ok(out)
 }
 
+/// An id as a column holds it: `None` for NULL, and for a value that is no id, which nothing here writes.
+fn id_in(r: &mek_db::pg::tokio_postgres::Row, i: usize) -> Option<GithubId> {
+    r.get::<_, Option<i64>>(i).and_then(GithubId::stored)
+}
+
+/// What a read with ids sees of `tenant`, in one statement: its rows, their tenant ids, and `who`'s row.
+async fn rows_of(c: &impl GenericClient, tenant: &Name, who: &Name) -> Result<Rows, String> {
+    let sql = "SELECT subject, level, github_id, tenant_github_id FROM mek_trust WHERE tenant = $1";
+    let rows = c.query(sql, &[&tenant.as_str()]).await.map_err(|e| e.to_string())?;
+    let mut out = Rows { any: !rows.is_empty(), tenant_ids: Vec::new(), who: None };
+    for r in &rows {
+        out.tenant_ids.extend(id_in(r, 3));
+        if r.get::<_, &str>(0) == who.as_str() {
+            out.who = Some((Level::stored(r.get::<_, &str>(1)), id_in(r, 2)));
+        }
+    }
+    Ok(out)
+}
+
 /// Whether anyone in `tenant` has a level stored, known or not.
 async fn any_in(c: &impl GenericClient, tenant: &Name) -> Result<bool, String> {
     let row = c.query_opt("SELECT 1 FROM mek_trust WHERE tenant = $1 LIMIT 1", &[&tenant.as_str()]).await.map_err(|e| e.to_string())?;
@@ -201,12 +222,31 @@ impl Store for PgStore {
         })
     }
 
-    fn found<'a>(&'a self, tenant: &'a Name, owner: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>> {
-        Box::pin(self.changing(tenant, async |tx| {
-            if any_in(tx, tenant).await.map_err(ChangeError::Store)? {
-                return Err(Refused::Founded(tenant.clone()).into());
+    fn level_of_account<'a>(&'a self, tenant: &'a Account, who: &'a Account) -> BoxFut<'a, Result<Level, ChangeError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(|e| ChangeError::Store(e.to_string()))?;
+            let rows = rows_of(&**client, &tenant.login, &who.login).await.map_err(ChangeError::Store)?;
+            Ok(judge_account(tenant, who, &rows)?)
+        })
+    }
+
+    fn found<'a>(&'a self, tenant: &'a Account, owner: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        Box::pin(self.locked(&tenant.login, async |tx| {
+            let failed = |e: String| ChangeError::Store(e);
+            let rows = rows_of(tx, &tenant.login, &owner.login).await.map_err(failed)?;
+            if rows.any {
+                if rows.tenant_ids.iter().any(|id| *id != tenant.id) {
+                    return Err(Refused::OtherTenant(tenant.login.clone()).into());
+                }
+                return Err(Refused::Founded(tenant.login.clone()).into());
             }
-            plan_found(tenant, owner)
+            let entry = self.write(tx, &tenant.login, plan_found(&tenant.login, &owner.login)?).await?;
+            let sql = "UPDATE mek_trust SET github_id = $3, tenant_github_id = $4 WHERE tenant = $1 AND subject = $2";
+            let (owner_id, tenant_id) = (owner.id.get(), tenant.id.get());
+            tx.execute(sql, &[&tenant.login.as_str(), &owner.login.as_str(), &owner_id, &tenant_id])
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            Ok(entry)
         }))
     }
 
@@ -300,6 +340,16 @@ impl Store for PgStore {
 
 #[cfg(any(test, feature = "conformance"))]
 impl super::conformance::VersionBefore for PgStore {
+    fn found_before<'a>(&'a self, tenant: &'a Name, owner: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        // The version before's statements: it reads `mek_trust` and inserts the owner's row by naming its three columns.
+        Box::pin(self.changing(tenant, async |tx| {
+            if any_in(tx, tenant).await.map_err(ChangeError::Store)? {
+                return Err(Refused::Founded(tenant.clone()).into());
+            }
+            plan_found(tenant, owner)
+        }))
+    }
+
     fn change_before<'a>(
         &'a self,
         tenant: &'a Name,

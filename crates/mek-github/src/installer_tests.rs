@@ -285,3 +285,26 @@ async fn only_a_confirmed_owner_is_ever_recorded() {
         assert_eq!(made, expected, "{at}");
     }
 }
+
+/// mek#509: the owner is recorded with both accounts' ids, and an org whose login another account founded (the org
+/// renamed or deleted, its login taken) founds nothing and reads none of its levels: answered as any ignored delivery.
+#[tokio::test]
+async fn a_reused_org_login_founds_nothing() {
+    let app = app();
+    olive_owns_acme(&app);
+    assert_eq!(app.deliver(&installation_event("created")).await, Answer::Ignored);
+    let (acme, olive) = (trust::Account::new(name("acme"), id(1)), trust::Account::new(name("olive"), id(2)));
+    assert_eq!(app.trust.level_of_account(&acme, &olive).await, Ok(Level::Owner), "recorded with the delivery's ids");
+    let mut reused = installation_event("created");
+    reused["installation"]["account"]["id"] = json!(77);
+    reused["sender"] = json!({"login": "max", "id": 9, "type": "User"});
+    app.github.member("acme", "max", "admin", "active");
+    assert_eq!(app.deliver(&reused).await, Answer::Ignored);
+    assert_eq!(app.members("acme").await, [(name("olive"), Level::Owner)]);
+    let (other, max) = (trust::Account::new(name("acme"), id(77)), trust::Account::new(name("max"), id(9)));
+    assert_eq!(app.trust.level_of_account(&other, &max).await, Err(trust::Refused::OtherTenant(name("acme")).into()));
+}
+
+fn id(n: u64) -> trust::GithubId {
+    trust::GithubId::new(n).expect("an id")
+}
