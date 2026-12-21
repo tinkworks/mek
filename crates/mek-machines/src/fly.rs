@@ -105,7 +105,12 @@ pub struct FlyProvider<H> {
     seats: Option<(std::sync::Arc<crate::board::Board>, String)>,
     /// One lock for each reused machine: no job starts on it while the sweep reads its label and stops it.
     gates: std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// The most GB of slot volumes mek keeps on Fly (`MEK_MACHINE_VOLUME_GB_MAX`); `None`: no cap.
+    volume_gb_max: Option<u64>,
 }
+
+mod reconcile;
+pub use reconcile::Reconciled;
 
 /// The pool every spare machine is a slot of.
 pub const SPARE_POOL: &str = "mek/spare";
@@ -174,6 +179,7 @@ impl<H: Http> FlyProvider<H> {
             spares: None,
             seats: None,
             gates: std::sync::Mutex::default(),
+            volume_gb_max: None,
         })
     }
 
@@ -294,6 +300,23 @@ impl<H: Http> FlyProvider<H> {
     pub fn with_slots(mut self, slots: std::sync::Arc<Slots>) -> Self {
         self.slots = Some(slots);
         self
+    }
+
+    /// Makes no slot volume that would take the GB of slot volumes on Fly past `gb_max` (`MEK_MACHINE_VOLUME_GB_MAX`).
+    #[must_use]
+    pub fn with_volume_cap(mut self, gb_max: Option<u64>) -> Self {
+        self.volume_gb_max = gb_max;
+        self
+    }
+
+    /// The app's volumes that aren't being destroyed.
+    async fn volumes(&self) -> Result<Vec<Volume>, ProviderError> {
+        let a = self.send(Method::GET, "volumes", None).await?;
+        if a.status != 200 {
+            return Err(ProviderError::Failed(format!("listing volumes answered {}", a.status)));
+        }
+        let list: Vec<Volume> = parse(&a.body)?;
+        Ok(list.into_iter().filter(|v| !v.state.contains("destroy")).collect())
     }
 
     /// Sends to `base` instead of [`API`], for a fake Fly.
@@ -601,16 +624,33 @@ impl<H: Http> FlyProvider<H> {
     }
 
     /// The id of slot `name`'s volume, made now if Fly has none: in the template's region, placed for `size`,
-    /// with no snapshots (what it holds is a cache).
+    /// with no snapshots (what it holds is a cache). Refused when Fly's is of another size than the plan's `gb`, which
+    /// the reconcile at start replaces ([`FlyProvider::reconcile`]), or when a new one would pass the cap.
     async fn slot_volume(&self, name: &str, gb: u32, size: Size) -> Result<String, ProviderError> {
         let wanted = slots::volume(name);
-        let a = self.send(Method::GET, "volumes", None).await?;
-        if a.status != 200 {
-            return Err(ProviderError::Failed(format!("listing volumes answered {}", a.status)));
+        let list = self.volumes().await?;
+        if let Some(v) = list.iter().find(|v| v.name == wanted) {
+            if v.size_gb != gb {
+                tracing::warn!(slot = name, volume = %v.id, size_gb = v.size_gb, plan_gb = gb, "the slot's volume isn't the plan's size: no job on it until mek's next start replaces it");
+                return Err(ProviderError::Refused(format!("slot volume {} is {} GB, the plan's is {gb} GB", v.id, v.size_gb)));
+            }
+            return Ok(v.id.clone());
         }
-        let list: Vec<Volume> = parse(&a.body)?;
-        if let Some(v) = list.into_iter().find(|v| v.name == wanted && !v.state.contains("destroy")) {
-            return Ok(v.id);
+        if let Some(max) = self.volume_gb_max {
+            let kept =
+                list.iter().filter(|v| slots::of_volume(&v.name).is_some()).map(|v| u64::from(v.size_gb)).fold(0, u64::saturating_add);
+            if kept.saturating_add(u64::from(gb)) > max {
+                tracing::warn!(
+                    slot = name,
+                    kept_gb = kept,
+                    gb,
+                    max_gb = max,
+                    "a new slot volume would pass MEK_MACHINE_VOLUME_GB_MAX: not made"
+                );
+                return Err(ProviderError::Refused(format!(
+                    "a volume of {gb} GB would take the slots' {kept} GB past the cap of {max} GB"
+                )));
+            }
         }
         let compute = guest(size).ok_or_else(|| ProviderError::Refused(format!("no Fly size {}", size.name)))?;
         let body = json!({
@@ -804,6 +844,7 @@ fn step_name(method: &Method, path: &str) -> &'static str {
     let mut parts = path.split('/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some("volumes"), _, _) => "volume",
+        (Some("machines"), Some(_), None) if *method == Method::DELETE => "destroy",
         (Some("machines"), None | Some(""), _) if *method == Method::POST => "create",
         (Some("machines"), None | Some(""), _) => "list",
         (Some("machines"), Some(_), None) if *method == Method::POST => "update",
@@ -876,13 +917,19 @@ struct Mount {
     volume: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Volume {
     id: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
     state: String,
+    /// Its provisioned size, what Fly bills.
+    #[serde(default)]
+    size_gb: u32,
+    /// The machine it is attached to, if any.
+    #[serde(default)]
+    attached_machine_id: Option<String>,
 }
 
 /// `e` as a refusal: nothing was started, so the job may have a clean machine.

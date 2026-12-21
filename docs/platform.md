@@ -258,7 +258,7 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
     ([requests.md](requests.md)); the caps of 50 reports a project and 100 a tenant are every author's, not a
     stranger's; `mek_core::ratelimit::Bucket` limits routes by address or by one shared bucket, not by person;
     a fork's pull request gets no machine, decided by where its code comes from (`pull.fork`,
-    `mek_machines::decide::Origin`), never by who wrote it; and the $25 limit is mek's own. mek has no rate
+    `mek_machines::decide::Origin`), never by who wrote it; and the monthly limit is mek's own. mek has no rate
     limit for an authenticated person, no per-person cap on machines or runs, and the dispatch decision doesn't
     know a person's level: so a limited person's pull requests, machines and API calls are not slowed. Adding
     one would be a new rule, not a consequence of this one; it is #511.

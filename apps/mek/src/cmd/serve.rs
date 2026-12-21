@@ -346,8 +346,9 @@ fn github_worker(
 
 /// Machines on Fly for a pipeline's machine functions, when `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN`,
 /// `MEK_MACHINE_IMAGE` and `MEK_MACHINE_BUDGETS` are set (docs/machines.md). Each budget is stored for its
-/// tenant on boot, with its warm slots' volumes (`MEK_MACHINE_SLOTS`) booked as a monthly cost. Without one of them, the boot log names it and pipelines' machine functions answer
-/// "no machine".
+/// tenant on boot, with its warm slots' volumes (`MEK_MACHINE_SLOTS`) booked as a monthly cost: from the plan at once,
+/// then from the volumes on Fly once the reconcile at start has made them match the plan. Without one of them, the boot
+/// log names it and pipelines' machine functions answer "no machine".
 async fn machines(
     db: &DbArgs,
     board: Arc<mek_machines::board::Board>,
@@ -370,17 +371,19 @@ async fn machines(
         return Ok(None);
     };
     let bookings = crate::backend::bookings_store(db)?;
-    let plans = match var("MEK_MACHINE_SLOTS").map(|s| mek_machines::slots::parse(&s)) {
-        None => std::collections::BTreeMap::new(),
-        Some(Ok(plans)) => plans,
+    let (plans, slots_read) = match var("MEK_MACHINE_SLOTS").map(|s| mek_machines::slots::parse(&s)) {
+        None => (std::collections::BTreeMap::new(), true),
+        Some(Ok(plans)) => (plans, true),
         Some(Err(why)) => {
             tracing::warn!(why, "MEK_MACHINE_SLOTS isn't read: no warm slots");
-            std::collections::BTreeMap::new()
+            (std::collections::BTreeMap::new(), false)
         }
     };
     // Each box is a slot of its own, keyed `box:<owner>/<name>`, and its owner's box budget pays for it (`box:<owner>`).
     let mut plans = plans;
     plans.extend(mek_machines::slots::box_plans(boxes));
+    let (plans, gb_max, reconcile) =
+        volume_cap(plans, var("MEK_MACHINE_VOLUME_GB_MAX"), slots_read && (var("MEK_BOXES").is_none() || !boxes.is_empty()));
     let box_budgets = var("MEK_BOX_BUDGETS").unwrap_or_default();
     let box_budgets = box_budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(|e| format!("box:{e}"));
     let budgets: Vec<String> = budgets.split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned).chain(box_budgets).collect();
@@ -389,6 +392,7 @@ async fn machines(
         tracing::error!(%error, "no machines: couldn't make the stored budgets caps before reading the new ones");
         return Ok(None);
     }
+    let mut tenants = Vec::new();
     for entry in &budgets {
         let Some((tenant, budget)) = mek_machines::Budget::parse(entry) else {
             tracing::warn!(
@@ -396,11 +400,13 @@ async fn machines(
             );
             continue;
         };
-        // A tenant's warm slots cost their volumes every month, run or not: booked like a server.
-        let budget = mek_machines::Budget { server: mek_machines::slots::monthly(&plans, tenant), ..budget };
-        if let Err(error) = bookings.set_budget(tenant, budget).await {
+        // A tenant's warm slots cost their volumes every month, run or not: booked like a server, from the plan until
+        // the volumes on Fly are read.
+        let planned = mek_machines::Budget { server: mek_machines::slots::monthly(&plans, tenant), ..budget };
+        if let Err(error) = bookings.set_budget(tenant, planned).await {
             tracing::error!(tenant, %error, "couldn't store a machine budget");
         }
+        tenants.push((tenant.to_owned(), budget));
     }
     // The machine image's own ENTRYPOINT (ci/machine/Dockerfile), named again: a wrong image then fails
     // at once instead of serving until the job's limit, as the server's image did on 2026-12-19.
@@ -425,23 +431,92 @@ async fn machines(
         .map_err(|e| anyhow::anyhow!("MEK_MACHINE_APP or MEK_FLY_API_TOKEN: {e}"))?
         .with_slots(Arc::new(mek_machines::slots::Slots::new(plans.clone())))
         .with_spares(spares)
+        .with_volume_cap(gb_max)
         .with_seats(board.clone(), &server);
     let ids: Arc<dyn mek_core::idgen::IdGen> = Arc::new(mek_core::idgen::Random::default());
-    let dispatcher = mek_machines::dispatch::Dispatcher::new(provider, bookings, board, clock.clone(), ids, &server);
+    let dispatcher = mek_machines::dispatch::Dispatcher::new(provider, bookings.clone(), board, clock.clone(), ids, &server);
     let slotted: Vec<&String> = plans.keys().collect();
     tracing::info!(app, server, ?slotted, spares, "machines on Fly for pipelines' test()");
     let dispatcher = Arc::new(dispatcher);
-    if spares > 0 {
-        let warming = dispatcher.clone();
-        tokio::spawn(async move {
+    let warming = dispatcher.clone();
+    // Off the boot path: Fly may be slow, and nothing waits on either.
+    tokio::spawn(async move {
+        if reconcile {
+            reconcile_slots(warming.provider(), bookings.as_ref(), &plans, &tenants).await;
+        } else {
+            tracing::warn!("the warm slots' volumes on Fly aren't reconciled with a plan mek couldn't read: none is destroyed");
+        }
+        if spares > 0 {
             let (warmed, failed) = warming.provider().prewarm().await;
             for (spare, error) in failed {
                 tracing::warn!(spare, %error, "couldn't prewarm a spare machine");
             }
             tracing::info!(warmed, "spare machines prewarmed");
-        });
-    }
+        }
+    });
     Ok(Some(Arc::new(dispatcher)))
+}
+
+/// The plans within `MEK_MACHINE_VOLUME_GB_MAX` (`gb_max`), the cap, and whether the slots on Fly may be reconciled with
+/// them (`read`: the plans' variables read). A cap that doesn't read, or plans over it, leave no warm slots, the
+/// variable named in the log, and nothing reconciled: a slot is never destroyed for a plan mek refused.
+fn volume_cap(
+    plans: std::collections::BTreeMap<String, mek_machines::slots::Plan>,
+    gb_max: Option<String>,
+    read: bool,
+) -> (std::collections::BTreeMap<String, mek_machines::slots::Plan>, Option<u64>, bool) {
+    let gb_max = match gb_max.map(|s| mek_machines::slots::parse_gb_max(&s)) {
+        None => {
+            tracing::info!("MEK_MACHINE_VOLUME_GB_MAX is not set: no cap on the GB of the warm slots' volumes");
+            None
+        }
+        Some(Ok(max)) => Some(max),
+        Some(Err(why)) => {
+            tracing::warn!(why, "MEK_MACHINE_VOLUME_GB_MAX isn't read: no warm slots");
+            return (std::collections::BTreeMap::new(), None, false);
+        }
+    };
+    match mek_machines::slots::within(&plans, gb_max) {
+        Ok(()) => (plans, gb_max, read),
+        Err(why) => {
+            tracing::warn!(why, "MEK_MACHINE_SLOTS and MEK_BOXES pass MEK_MACHINE_VOLUME_GB_MAX: no warm slots");
+            (std::collections::BTreeMap::new(), gb_max, false)
+        }
+    }
+}
+
+/// Makes the slots on Fly match `plans` ([`mek_machines::FlyProvider::reconcile`]), then books each of `tenants`' slot
+/// volumes as Fly has them, at $0.15 a GB a month.
+async fn reconcile_slots<H: mek_machines::fly::Http>(
+    provider: &mek_machines::FlyProvider<H>,
+    bookings: &dyn mek_machines::Bookings,
+    plans: &std::collections::BTreeMap<String, mek_machines::slots::Plan>,
+    tenants: &[(String, mek_machines::Budget)],
+) {
+    let done = match provider.reconcile().await {
+        Ok(done) => done,
+        Err(error) => {
+            tracing::warn!(%error, "couldn't reconcile the warm slots with their plan: their volumes are booked from the plan");
+            return;
+        }
+    };
+    for (slot, why) in &done.kept {
+        tracing::info!(slot, why, "a slot that doesn't match the plan is kept until the next start");
+    }
+    for (slot, error) in &done.failed {
+        tracing::warn!(slot, %error, "couldn't reconcile a slot; the next start tries again");
+    }
+    let gb: u64 = done.left.iter().map(|(_, gb)| u64::from(*gb)).sum();
+    tracing::info!(machines = done.machines.len(), volumes = done.volumes.len(), gb, "warm slots reconciled with their plan");
+    for (volume, gb) in mek_machines::slots::unowned(plans, &done.left) {
+        tracing::warn!(volume, gb, "a slot volume no plan owns is on Fly and in no budget");
+    }
+    for (tenant, budget) in tenants {
+        let budget = mek_machines::Budget { server: mek_machines::slots::monthly_held(plans, &done.left, tenant), ..*budget };
+        if let Err(error) = bookings.set_budget(tenant, budget).await {
+            tracing::error!(tenant, %error, "couldn't store a machine budget");
+        }
+    }
 }
 
 /// The runner, and the client the internal route adds jobs with. They share the store, so a job

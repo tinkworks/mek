@@ -71,6 +71,16 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
 - **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
   that change what cargo compiles, so test shards over different packages are one kind), else one that has run
   none, else any.
+- **What stays, and what it costs** ([#541](https://github.com/tinkworks/mek/issues/541)): a slot's volume costs its
+  size every day, its machine stopped or not, and Fly can't shrink one. So when mek starts it reconciles the slots on Fly
+  with the plan (`FlyProvider::reconcile`, before the spares are prewarmed): a slot the plan dropped (`n` past the
+  count, or a repository no longer in `MEK_MACHINE_SLOTS` or `MEK_BOXES`) loses its machine, then its volume; a volume
+  of another size than the plan's is destroyed with the machine on it, and the slot's next job makes both again. It
+  never touches a slot a job holds, a machine that isn't stopped, a volume or machine with another name, or the spares,
+  and it does nothing when a plan's variable doesn't read. What failed is tried again at the next start. Meanwhile no
+  job runs on a volume of another size (it gets a spare or a clean machine). Each tenant's budget books its volumes as
+  Fly has them after that, at $0.15 a GB a month ([design.md](design.md#what-fly-bills)), and `MEK_MACHINE_VOLUME_GB_MAX`
+  caps them: a plan over it gives no warm slots, and no new volume passes it.
 - **Cranelift:** cargo doesn't see brrrlift or the backend it loads, and would take another compiler's output as fresh.
   So on a slot or a box `brrrlift cargo` builds in `target/brrrlift-<backend>-<brrrlift>`, named by the SHA-256 of the
   backend `brrrlift path` answers after `prepare` and of brrrlift itself, and the directories of other backends are

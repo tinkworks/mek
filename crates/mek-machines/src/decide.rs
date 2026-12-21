@@ -1,4 +1,4 @@
-//! Who gets a machine (docs/design.md, "Forks" and "The $25 limit").
+//! Who gets a machine (docs/design.md, "Forks" and "The monthly limit").
 //!
 //! A fork never does: its jobs are to take the answer of the `ci.yml` run GitHub starts for it. When the
 //! machine's booking would pass the month's limit, mek is to start the repository's `ci.yml` on
@@ -82,7 +82,7 @@ pub enum Unplaced {
     Refused(ProviderError),
     /// The start failed in a way that leaves it unknown whether a machine was made, so the booking
     /// stays: a machine may be running and costing. The caller holds it until the sweep that asks
-    /// the provider for machines with no owner (docs/design.md, "The $25 limit") finds the job's
+    /// the provider for machines with no owner (docs/design.md, "The monthly limit") finds the job's
     /// machine by its label and stops it, or finds none; then it settles or releases the booking.
     Unknown {
         /// The money still booked for the machine that may be running.
@@ -182,7 +182,10 @@ mod tests {
     }
 
     fn machines(clock: &Fake) -> Machines<FakeProvider> {
-        Machines::new(FakeProvider::new(Arc::new(clock.clone())), Ledger::new(Arc::new(clock.clone()), Budget::default()))
+        Machines::new(
+            FakeProvider::new(Arc::new(clock.clone())),
+            Ledger::new(Arc::new(clock.clone()), Budget { limit: Cents(2_500), ..Budget::default() }),
+        )
     }
 
     #[test]
@@ -211,7 +214,7 @@ mod tests {
     fn at_the_limit_the_job_runs_ci_yml_on_githubs_runners() {
         let clock = january();
         let m = machines(&clock);
-        // $18.07 is left after January's server: 48 hours of performance-8x is $17.76, 49 would be $18.13.
+        // With a limit of $25, $18.07 is left after January's server: 48 hours of performance-8x is $17.76, 49 would be $18.13.
         assert!(matches!(ready(m.place(Origin::Repository, &job(49))), Ok(Placement::CiYml(Refusal::AtLimit { .. }))));
         let Ok(Placement::Machine(_held)) = ready(m.place(Origin::Repository, &job(48))) else { panic!("no machine") };
         assert!(matches!(ready(m.place(Origin::Repository, &job(1))), Ok(Placement::CiYml(Refusal::AtLimit { .. }))));
