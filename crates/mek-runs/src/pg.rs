@@ -4,7 +4,7 @@
 use crate::{
     Answer, Below, Boot, Call, Commit, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
     MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing,
-    check_note, no_such_job, nothing_to_take_back, shown, verdict,
+    check_note, is_advisory, no_such_job, nothing_to_take_back, shown, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -272,9 +272,12 @@ impl PgStore {
             }
             Err(e) => return Err(e),
         }
-        let called = "SELECT outcome, taken_back_at IS NOT NULL FROM mek_run_job WHERE run_id = $1 AND called = $2";
+        let called = "SELECT outcome, taken_back_at IS NOT NULL, arguments FROM mek_run_job WHERE run_id = $1 AND called = $2";
         let called = tx.query(called, &[&held.run, &held.epoch]).await.map_err(err)?;
-        let jobs = called.iter().map(|row| Ok((outcome(row)?, row.get(1)))).collect::<Result<Vec<_>, Error>>()?;
+        let jobs = called
+            .iter()
+            .map(|row| Ok((outcome(row)?, row.get(1), is_advisory(&row.get::<_, serde_json::Value>(2)))))
+            .collect::<Result<Vec<_>, Error>>()?;
         let rest = Answer::cancelled();
         tx.execute(
             "UPDATE mek_run_job SET outcome = $2, value = $3, summary = $4, ended_at = now() WHERE run_id = $1 AND outcome IS NULL",

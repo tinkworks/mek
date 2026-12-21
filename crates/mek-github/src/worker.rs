@@ -3818,6 +3818,65 @@ pub(crate) mod tests {
         assert_eq!(job.answer.as_ref().map(|a| a.outcome), Some(mek_runs::Outcome::Failed));
     }
 
+    /// brrrlift#6: an advisory job runs and is shown in `mek`'s table, but its failure leaves the verdict green; a
+    /// required job's failure beside it is still red. `advisory` must be a boolean.
+    #[tokio::test]
+    async fn an_advisory_failure_leaves_the_verdict_green() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut app = pipeline_app("await Promise.all([lockRules({ advisory: true }), repoRules()]);", &lockfile("two"));
+        app.worker = app.worker.with_runs(store);
+        app.deliver("opened");
+        app.work().await;
+        let verdict = app.github.checks().last().cloned().expect("the verdict");
+        assert_eq!((verdict["name"].clone(), verdict["conclusion"].clone()), (json!(VERDICT), json!("success")), "{:?}", app.named());
+        assert_eq!(verdict["output"]["title"], "Passed, 1 advisory job failed");
+        let summary = verdict["output"]["summary"].as_str().unwrap_or_default();
+        assert!(summary.contains("| `lockRules [{\"advisory\":true}]` | advisory: failed | Advisory: 1 problem |"), "{summary}");
+        let jobs = jobs_of(&app, 5, &sha(9), &sha(2)).await;
+        let job = job_of(&jobs, "lockRules");
+        assert!(job.advisory());
+        assert_eq!(job.answer.as_ref().map(|a| a.outcome), Some(mek_runs::Outcome::Failed), "its result is recorded");
+        assert_eq!(run_of(&app, &sha(9), &sha(2)).await.outcome, Some(mek_runs::Outcome::Passed));
+
+        let app = pipeline_app("await Promise.all([lockRules(), repoRules({ advisory: true })]);", &lockfile("two"));
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.named().last().map(String::as_str), Some("mek failure"), "a required failure: {:?}", app.named());
+
+        let app = pipeline_app("await lockRules({ advisory: \"yes\" });", &lockfile("three"));
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.named().last().map(String::as_str), Some("mek failure"), "{:?}", app.named());
+        assert!(app.summary("mek").contains("`advisory` must be true or false"), "{}", app.summary("mek"));
+    }
+
+    /// `advisory` isn't part of the job's inputs: an advisory pass is reused by the same call made required, and is
+    /// itself reused when the job is advisory again. Only a pass is: an advisory failure runs again, as any.
+    #[tokio::test]
+    async fn an_advisory_job_is_reused_as_any_other() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut app = pipeline_app("await Promise.all([lockRules({ advisory: true }), repoRules()]);", &lockfile("three"));
+        app.worker = app.worker.with_runs(store);
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
+        let first = jobs_of(&app, 5, &sha(9), &sha(2)).await;
+        let first = job_of(&first, "lockRules").clone();
+        assert!(first.advisory() && first.inputs.is_some(), "{first:?}");
+
+        app.github.pull(5, &sha(4), &sha(3), &sha(1));
+        app.github.file_at(&sha(10), crate::pipeline::FILE, "await lockRules();");
+        app.github.lock_at(&sha(10), &lockfile("three"));
+        app.github.merge(5, &sha(10));
+        app.deliver("synchronize");
+        app.work().await;
+        let second = jobs_of(&app, 5, &sha(10), &sha(4)).await;
+        let second = job_of(&second, "lockRules");
+        assert!(!second.advisory());
+        assert_eq!(second.answer_from, Some(first.id), "the required call takes the advisory pass");
+        assert_eq!(first.inputs, second.inputs);
+    }
+
     /// A second look within the hour uses the first look's token: no ~190 ms wait for a new one (#211).
     #[tokio::test]
     async fn two_looks_ask_for_one_token() {

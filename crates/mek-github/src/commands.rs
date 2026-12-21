@@ -942,7 +942,7 @@ impl Options<'_> {
     /// `lint`, `check` and `docs`: prepare, argv and limit.
     fn build_command(&self, env: &mut BTreeMap<String, String>) -> Result<Steps, String> {
         if self.function == "check" && self.flag("locked")? {
-            if let Some(key) = self.fields.keys().find(|k| !matches!(k.as_str(), "locked" | "workspace" | "when" | "on")) {
+            if let Some(key) = self.fields.keys().find(|k| !matches!(k.as_str(), "advisory" | "locked" | "workspace" | "when" | "on")) {
                 return Err(self.refuse(&format!("`locked: true` checks only the lockfile, so it takes no `{key}`")));
             }
             // The fetch may rewrite `Cargo.lock` to download what a stale one lacks; `keep-lock` puts the
