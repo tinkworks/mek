@@ -119,9 +119,23 @@ pub enum Ending {
     Cancelled,
 }
 
-/// The verdict on a run, the same for both stores: from the jobs that its program called for, each with its outcome
-/// and whether that was taken back.
-fn verdict(ending: Ending, jobs: &[(Option<Outcome>, bool)]) -> Outcome {
+/// Whether a call's arguments make it advisory: its one object of options says `advisory: true`. An advisory job
+/// runs, is recorded and reused like any other, and its answer is shown, but it never decides the run's verdict.
+/// The flag is in the arguments, which both stores keep: no store needs a column for it, and the job of an advisory
+/// call is another job than the same call without it.
+pub fn is_advisory(arguments: &Value) -> bool {
+    match arguments.as_array().map(Vec::as_slice) {
+        Some([Value::Object(fields)]) => fields.get("advisory") == Some(&Value::Bool(true)),
+        _ => false,
+    }
+}
+
+/// The verdict on a run, the same for both stores: from the jobs that its program called for, each with its outcome,
+/// whether that was taken back, and whether it is [advisory](is_advisory). Advisory jobs don't count, so a program
+/// that calls for nothing else calls for nothing.
+fn verdict(ending: Ending, jobs: &[(Option<Outcome>, bool, bool)]) -> Outcome {
+    let jobs: Vec<(Option<Outcome>, bool)> =
+        jobs.iter().filter(|(_, _, advisory)| !advisory).map(|(outcome, taken_back, _)| (*outcome, *taken_back)).collect();
     let any = |outcome| jobs.iter().any(|(o, _)| *o == outcome);
     let nobody_knows = any(Some(Outcome::NoAnswer)) || jobs.iter().any(|(_, taken_back)| *taken_back);
     match ending {
@@ -542,6 +556,11 @@ impl Source {
 }
 
 impl Job {
+    /// Whether the job is [advisory](is_advisory): shown, never part of the verdict.
+    pub fn advisory(&self) -> bool {
+        is_advisory(&self.arguments)
+    }
+
     /// Where the answer came from: an earlier job's, or this run's own.
     pub fn source(&self) -> Source {
         match (self.answer_from, self.local_from) {

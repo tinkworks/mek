@@ -3,7 +3,8 @@
 //!
 //! Each call of one of mek's functions is a job in [`mek_runs`], with a check of its own. The check [`VERDICT`] is
 //! mek's, not the program's: it is green only when the program ended well, no call was refused, and every job it
-//! called for passed. A program that ignores a failure, catches a refusal or calls for nothing is red.
+//! called for passed, but for an `advisory: true` one's, which is shown and never counted. A program that ignores a
+//! failure, catches a refusal or calls for nothing that counts is red.
 //!
 //! The program reaches only the functions in [`FUNCTIONS`], and their calls only reach mek through a channel: the
 //! work, with GitHub's token, is done by the worker that runs the program.
@@ -62,21 +63,22 @@ pub const VERDICT: &str = "mek";
 pub(crate) const MAX_SOURCE: usize = 64 << 10;
 
 /// What a pipeline may call, and the options each takes. Only the functions that need no machine are here.
-/// Every function but `plan` takes `when`; `plan`'s one object is its config, whose keys are listed here.
+/// Every function but `plan` takes `advisory`, `report` and `when`; `plan`'s one object is its config, whose keys are
+/// listed here.
 const FUNCTIONS: &[(&str, &[&str])] = &[
-    ("actions", &["inputs", "report", "when", "workflow"]),
-    ("lockRules", &["allowDuplicate", "report", "second", "stale", "warn", "when"]),
-    ("nagz", &["allowWarnings", "report", "when"]),
+    ("actions", &["advisory", "inputs", "report", "when", "workflow"]),
+    ("lockRules", &["advisory", "allowDuplicate", "report", "second", "stale", "warn", "when"]),
+    ("nagz", &["advisory", "allowWarnings", "report", "when"]),
     ("plan", &["check", "full", "nothing", "reach", "strict"]),
-    ("provenance", &["report", "when"]),
-    ("repoRules", &["report", "when"]),
+    ("provenance", &["advisory", "report", "when"]),
+    ("repoRules", &["advisory", "report", "when"]),
 ];
 
 /// The most files a `bazel()` fetch phase's key reads: `MODULE.bazel` and what it includes.
 const MAX_BAZEL_FILES: usize = 32;
 
 /// The options every machine function ([`commands::MACHINE`]) takes besides its own.
-const MACHINE_OPTIONS: &[&str] = &["on", "report", "when"];
+const MACHINE_OPTIONS: &[&str] = &["advisory", "on", "report", "when"];
 
 /// The options `function` takes: a function that needs no machine's, or a machine function's with
 /// [`MACHINE_OPTIONS`]. A function mek doesn't have takes none.
@@ -170,17 +172,26 @@ pub fn check_name(job: &Job) -> String {
 /// What a job's check says.
 pub fn job_verdict(job: &Job) -> Verdict {
     let Some(answer) = &job.answer else {
-        return Verdict::new(Conclusion::Failure, "No answer", "The run ended without an answer for this job.");
+        // An advisory job nobody waited for has no answer when its `report` check is posted: neutral, as with its failure.
+        let (conclusion, title) =
+            if job.advisory() { (Conclusion::Neutral, "Advisory: No answer") } else { (Conclusion::Failure, "No answer") };
+        return Verdict::new(conclusion, title, "The run ended without an answer for this job.");
     };
     let conclusion = match answer.outcome {
         Outcome::Passed if answer.value["conclusion"] == "neutral" => Conclusion::Neutral,
         Outcome::Passed => Conclusion::Success,
         Outcome::Skipped => Conclusion::Neutral,
+        // An advisory job's failure is shown, never red: the verdict doesn't count it, and neither does a ruleset that
+        // requires the job's own `report` check.
+        Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled if job.advisory() => Conclusion::Neutral,
         Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled => Conclusion::Failure,
     };
     let mut title = answer.value["title"].as_str().map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
     if on_cranelift(job) {
         title.push_str(" (Cranelift, not LLVM)");
+    }
+    if job.advisory() {
+        title = format!("Advisory: {title}");
     }
     Verdict::new(conclusion, title, with_source(&answer.summary, answer.outcome, job.source()))
 }
@@ -190,6 +201,11 @@ pub fn job_verdict(job: &Job) -> Verdict {
 fn on_cranelift(job: &Job) -> bool {
     let asked = options_of(&job.arguments).and_then(|o| o.get("codegen")).is_some_and(|c| c == "cranelift");
     asked && job.answer.as_ref().is_some_and(|a| a.outcome != Outcome::Skipped)
+}
+
+/// Whether `job` is advisory and didn't pass: its answer failed, has none, or it never got one.
+fn advisory_failed(job: &Job) -> bool {
+    job.advisory() && !job.answer.as_ref().is_some_and(|answer| answer.outcome.is_fine())
 }
 
 /// The summary, then where the answer came from. A skipped job was not run, so it has no source to show.
@@ -248,6 +264,12 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
         1 => verdict.title.push_str(", 1 job on Cranelift, not LLVM"),
         n => verdict.title.push_str(&format!(", {n} jobs on Cranelift, not LLVM")),
     }
+    // An advisory job's failure doesn't turn the check red, so its title says there was one.
+    match jobs.iter().filter(|job| advisory_failed(job)).count() {
+        0 => {}
+        1 => verdict.title.push_str(", 1 advisory job failed"),
+        n => verdict.title.push_str(&format!(", {n} advisory jobs failed")),
+    }
     let (mut rows, mut failed, mut passed) = (Vec::new(), Vec::new(), Vec::new());
     for job in jobs {
         let name = summary::small(&job_name(job), NAME_MAX);
@@ -255,7 +277,7 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
         let title = summary::small(&shown.title, NAME_MAX);
         let time = job_time(job).unwrap_or_default();
         let is_failed = shown.conclusion == Conclusion::Failure;
-        let line = format!("| `{}` | {} | {} | {time} |\n", cell(&name), mark(shown.conclusion), cell(&title));
+        let line = format!("| `{}` | {} | {} | {time} |\n", cell(&name), job_mark(job, shown.conclusion), cell(&title));
         rows.push(summary::Row { failed: is_failed, name, line });
         if shown.summary.is_empty() {
             continue;
@@ -355,6 +377,15 @@ pub(crate) fn mark(conclusion: Conclusion) -> &'static str {
     }
 }
 
+/// A job's result in the verdict's table, an advisory job's as such: `advisory: failed` is no failure of the verdict.
+fn job_mark(job: &Job, conclusion: Conclusion) -> String {
+    match (job.advisory(), advisory_failed(job)) {
+        (false, _) => mark(conclusion).to_owned(),
+        (true, true) => "advisory: failed".to_owned(),
+        (true, false) => format!("advisory: {}", mark(conclusion)),
+    }
+}
+
 /// Where a job's part of the verdict's summary starts: a heading when it failed, a fold when it didn't.
 pub(crate) fn section_start(name: &str, title: &str, failed: bool) -> String {
     if failed {
@@ -422,10 +453,10 @@ fn arguments(name: &str, options: &[&str], arguments: Option<Value>) -> Result<V
             if let Some(key) = fields.keys().find(|key| !options.contains(&key.as_str())) {
                 return Err(format!("{name}: there is no option `{key:.100}`"));
             }
-            if let Some(when) = fields.get("when")
-                && !when.is_boolean()
-            {
-                return Err(format!("{name}: `when` must be true or false"));
+            for flag in ["advisory", "when"] {
+                if fields.get(flag).is_some_and(|value| !value.is_boolean()) {
+                    return Err(format!("{name}: `{flag}` must be true or false"));
+                }
             }
             if let Some(report) = fields.get("report") {
                 report.as_str().and_then(report_name).ok_or_else(|| {
@@ -458,6 +489,20 @@ pub(crate) fn take_report(arguments: Value) -> (Value, Option<String>) {
         list.clear();
     }
     (Value::Array(list), report)
+}
+
+/// A call's arguments without `advisory`, as [`take_report`] leaves them without `report`.
+fn without_advisory(arguments: &Value) -> Value {
+    let mut arguments = arguments.clone();
+    if let Some(Value::Object(fields)) = arguments.as_array_mut().and_then(|list| list.first_mut()) {
+        fields.remove("advisory");
+        if fields.is_empty()
+            && let Some(list) = arguments.as_array_mut()
+        {
+            list.clear();
+        }
+    }
+    arguments
 }
 
 /// The one object of options a call took, or none when it took none.
@@ -1736,6 +1781,9 @@ impl Context<'_> {
         if when_false_args(arguments) || self.left_out(function, arguments) {
             return Ok(None);
         }
+        // `advisory` changes what the verdict counts, not what the job does: an advisory call and the same call
+        // without it have the same inputs, so either reuses the other's pass.
+        let arguments = &without_advisory(arguments);
         match function {
             "lockRules" => self.lock_inputs(arguments).await,
             "repoRules" => self.repo_inputs(arguments).await,
@@ -2602,6 +2650,8 @@ fn summary(error: Option<&str>, refused: &[String], jobs: &BTreeMap<JobId, Job>)
     }
     if jobs.is_empty() {
         out.push_str("The pipeline called for nothing, so it checked nothing.\n");
+    } else if jobs.values().all(Job::advisory) {
+        out.push_str("Every job the pipeline called for is advisory, so it checked nothing that counts.\n");
     }
     out.push_str(&job_list(jobs.values()));
     out
@@ -2609,8 +2659,12 @@ fn summary(error: Option<&str>, refused: &[String], jobs: &BTreeMap<JobId, Job>)
 
 /// The run summary's last part: each job's function and outcome.
 fn job_list<'a>(jobs: impl Iterator<Item = &'a Job>) -> String {
-    let lines: Vec<String> =
-        jobs.map(|job| format!("{}: {}", job.function, job.answer.as_ref().map_or("no answer", |a| a.outcome.as_str()))).collect();
+    let lines: Vec<String> = jobs
+        .map(|job| {
+            let outcome = job.answer.as_ref().map_or("no answer", |a| a.outcome.as_str());
+            if job.advisory() { format!("{} (advisory): {outcome}", job.function) } else { format!("{}: {outcome}", job.function) }
+        })
+        .collect();
     findings(&[("Jobs", &lines)])
 }
 
@@ -2870,6 +2924,66 @@ mod tests {
         let verdict = run_verdict_with_jobs(&run, &jobs);
         assert_eq!(verdict.title, "Failed, 1 job on Cranelift, not LLVM");
         assert!(verdict.summary.contains("| passed | passed (Cranelift, not LLVM) |"), "{}", verdict.summary);
+    }
+
+    /// An advisory job's failure is shown as such, never as red: its own check is neutral, `mek`'s table marks it
+    /// `advisory: failed`, the title counts it. `advisory` changes neither the command a machine runs nor the inputs.
+    #[test]
+    fn an_advisory_job_is_shown_and_never_red() {
+        let job = |id, outcome, advisory: bool| Job {
+            id,
+            function: "test".to_owned(),
+            arguments: if advisory { json!([{ "advisory": true, "codegen": "cranelift" }]) } else { json!([]) },
+            machine: true,
+            inputs: None,
+            attempt: 1,
+            answer: Some(Answer::new(outcome, json!(null), "").expect("an answer")),
+            answer_from: None,
+            local_from: None,
+            taken_back: false,
+        };
+        let failed = job_verdict(&job(1, Outcome::Failed, true));
+        assert_eq!((failed.conclusion, failed.title.as_str()), (Conclusion::Neutral, "Advisory: failed (Cranelift, not LLVM)"));
+        let passed = job_verdict(&job(2, Outcome::Passed, true));
+        assert_eq!((passed.conclusion, passed.title.as_str()), (Conclusion::Success, "Advisory: passed (Cranelift, not LLVM)"));
+        assert_eq!(job_verdict(&job(3, Outcome::Failed, false)).conclusion, Conclusion::Failure, "a required one is red");
+
+        let run = |outcome| Run {
+            id: 1,
+            about: mek_runs::NewRun {
+                repository: mek_runs::Repository { id: 1, name: "o/r".to_owned() },
+                scope: mek_runs::Scope::Pull(5),
+                files: mek_runs::Commit::new(&"9".repeat(40)).expect("a commit"),
+                head: None,
+                round: 1,
+            },
+            outcome: Some(outcome),
+            summary: Some(job_list(std::iter::empty())),
+            timing: None,
+        };
+        let jobs = [job(1, Outcome::Failed, true), job(2, Outcome::Passed, false)];
+        let verdict = run_verdict_with_jobs(&run(Outcome::Passed), &jobs);
+        assert_eq!(verdict.conclusion, Conclusion::Success);
+        assert_eq!(verdict.title, "Passed, 1 job on Cranelift, not LLVM, 1 advisory job failed");
+        assert!(verdict.summary.contains("| advisory: failed | Advisory: failed (Cranelift, not LLVM) |"), "{}", verdict.summary);
+        assert!(!verdict.summary.contains("### `"), "an advisory failure is folded, not opened as the reason: {}", verdict.summary);
+        let both = [job(1, Outcome::Passed, true), job(2, Outcome::Failed, false)];
+        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both).title, "Failed, 1 job on Cranelift, not LLVM");
+        assert!(job_list(jobs.iter()).contains("test (advisory): failed"));
+        let only = BTreeMap::from([(1, job(1, Outcome::Passed, true))]);
+        assert!(summary(None, &[], &only).starts_with("Every job the pipeline called for is advisory"), "red, and says why");
+
+        let options = |given: Value| given.as_object().cloned();
+        let with = options(json!({ "advisory": true, "partition": "1/2" }));
+        let without = options(json!({ "partition": "1/2" }));
+        assert_eq!(commands::command("test", with.as_ref()), commands::command("test", without.as_ref()), "the same command");
+        assert_eq!(commands::kind("test", with.as_ref()), commands::kind("test", without.as_ref()), "the same slot");
+        assert_eq!(without_advisory(&json!([{ "advisory": true, "partition": "1/2" }])), json!([{ "partition": "1/2" }]));
+        assert_eq!(without_advisory(&json!([{ "advisory": false }])), json!([]), "the same inputs as no options");
+        assert!(validate_call("check", &json!([{ "advisory": true, "locked": true }])).is_ok(), "`locked` takes it");
+        let ok = |given: Value| arguments("f", &["advisory"], Some(given));
+        assert!(ok(json!([{ "advisory": false }])).is_ok());
+        assert_eq!(ok(json!([{ "advisory": 1 }])), Err("f: `advisory` must be true or false".to_owned()));
     }
 
     /// The owner's rule (2026-12-20): a job that passed with a warning, such as `nagz()` over its size cap, says so on the

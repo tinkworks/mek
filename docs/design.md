@@ -441,7 +441,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail, with the `cfg` the call names (rustdoc gets them in `RUSTDOCFLAGS`, not only the compiler); takes the build options below | the toolchain |
-| `test({ codegen, features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)); `codegen: "cranelift"` builds with upstream's Cranelift backend through [brrrlift](https://github.com/tinkworks/brrrlift) instead of LLVM ([cold builds about 27% faster on simee](brrrlift.md)), one published build per toolchain of the image ([pinned by tag and SHA-256](machines.md#move-to-a-new-cranelift-backend)), never sharing a build with it and refused with `on: "mac"` ([why](machines.md#the-image)). **mek doesn't keep a required check on LLVM:** a Cranelift job counts in `mek` like any other, so a repository should keep an LLVM `test()` beside it; the check's title and the job's say which jobs were built with Cranelift | nextest |
+| `test({ codegen, features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)); `codegen: "cranelift"` builds with upstream's Cranelift backend through [brrrlift](https://github.com/tinkworks/brrrlift) instead of LLVM ([cold builds about 27% faster on simee](brrrlift.md)), one published build per toolchain of the image ([pinned by tag and SHA-256](machines.md#move-to-a-new-cranelift-backend)), never sharing a build with it and refused with `on: "mac"` ([why](machines.md#the-image)). **mek doesn't keep a required check on LLVM:** a Cranelift job counts in `mek` like any other, so a repository should keep an LLVM `test()` beside it, or make the Cranelift one [`advisory`](#a-job-that-doesnt-decide-advisory); the check's title and the job's say which jobs were built with Cranelift | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
@@ -453,7 +453,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `verify({ check })` | `check` is `"tla"` (TLC on the specs) or `"loom"` (the `cfg(loom)` tests); nothing else, and no default | Java and the pinned `tla2tools.jar`; the toolchain |
 | `dependencyPolicy()`, `unusedDependencies()`, `publicApi()` | cargo-deny, cargo-shear, cargo-semver-checks | pinned in mek's image |
 
-All but `plan` also take `when` and `report`. `change` is data: the pull request's number, commits and labels.
+All but `plan` also take `when`, `report` and `advisory`. `change` is data: the pull request's number, commits and labels.
 
 ### A job's own answer: `report`
 
@@ -491,6 +491,35 @@ await Promise.all([
   other failure of GitHub's.
 
 simee's `scripts/ci/mek-check.sh ondevice-android` already reads `mek / ondevice-android` from mek's App id.
+
+### A job that doesn't decide: `advisory`
+
+*Built (tinkworks/brrrlift#6, owner 2026-12-21).* A call with `advisory: true` runs and is shown like any other, but
+`mek`'s verdict doesn't count it: a lane to learn from, such as a `test()` on Cranelift beside the required one on LLVM.
+
+```js
+await Promise.all([
+  test({ partition: "1/2" }), test({ partition: "2/2" }),
+  test({ codegen: "cranelift", advisory: true }), // its failure leaves `mek` green
+]);
+```
+
+- **An option, as `when` is.** Every function's options are one object, and `when` already says something about the
+  job rather than the tool, so `advisory` sits beside it: true or false, refused otherwise; `plan` doesn't take it.
+- **Its failure** is in `mek`'s table as `advisory: failed`, folded below the required jobs rather than opened as
+  the reason, and the title counts it (`Passed, 1 advisory job failed`). Its own check (`Advisory: …` in mek's
+  app and API, or `mek / <report>` with a `report`) is `neutral`, never `failure`.
+- **Its pass** counts nowhere in the verdict: a program whose only jobs are advisory called for nothing, and is red.
+  The pass is recorded and reused.
+- **Recorded and reused as any job.** Its answer is in the store, and the store, which gives every verdict, leaves it
+  out of the run's (`mek_runs::is_advisory`: the flag is in the stored arguments, so no column). `advisory` isn't
+  one of the job's inputs: the same call made required reuses an advisory pass, and only a pass is reused.
+- **The verdict waits for it.** `mek` is posted once, when the program ends (one write per commit), and the job runs
+  beside the required ones, so it adds only what it takes beyond the slowest of them. Posting before it ends would
+  need a second write and a check that changes after it was final; a job the program doesn't wait for is cancelled
+  at the end, as any. A repository that wants it sooner names a `report`.
+- **The job's name** has the option in it (`test [{"advisory":true,…}]`): an advisory call and the same call without
+  it are two jobs.
 
 The build options of `lint`, `docs` and `check`, most of them also `test`'s, are what auto-mobile-oss/simee's Linux jobs
 pass cargo (#163):

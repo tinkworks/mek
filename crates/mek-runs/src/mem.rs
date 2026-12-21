@@ -213,7 +213,7 @@ impl Inner {
         match self.held(held) {
             Ok(row) => {
                 let called = row.jobs.iter().filter(|e| e.called == held.epoch);
-                let jobs: Vec<_> = called.map(|e| (e.job.answer.as_ref().map(|a| a.outcome), e.job.taken_back)).collect();
+                let jobs: Vec<_> = called.map(|e| (e.job.answer.as_ref().map(|a| a.outcome), e.job.taken_back, e.job.advisory())).collect();
                 for entry in &mut row.jobs {
                     entry.job.answer.get_or_insert_with(Answer::cancelled);
                     entry.answered(now);
