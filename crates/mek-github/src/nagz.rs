@@ -20,7 +20,7 @@ pub(crate) const NAGZ: &str = "nagz 0.1.0 06c7d635a8eed82c318100ae7100cb0e80cdf9
 
 /// The rules of this file, one of a job's inputs beside [`NAGZ`]: what mek gives nagz and how it judges the report. Move
 /// it with a change to either, so that an answer by the old rules isn't reused. mek's version rarely moves.
-pub(crate) const RULES: &str = "3";
+pub(crate) const RULES: &str = "4";
 
 /// The most findings an answer lists; the count is always whole.
 const MAX_LISTED: usize = 200;
@@ -36,9 +36,12 @@ const MAX_WHY: usize = 300;
 pub(crate) const MAX_LINKS: usize = 10_000;
 pub(crate) const MAX_SUBMODULES: usize = 1_000;
 
-/// The largest Rust file nagz parses; a larger one isn't checked. The server has 1 GB: on a Mac, 2026-12-20, in a debug
-/// build, a 7.9 MB chain of `else if` took 676 MB, and one of 2 MiB 233 MB (`/usr/bin/time -l` on the test binary).
+/// The largest Rust file nagz parses, and the most Rust it parses for one job; what is over either isn't checked. The
+/// server has 1 GB, and nagz keeps what it parsed until the run ends. Release build, one thread, on a Mac, 2026-12-20
+/// (`/usr/bin/time -l` on an example of nagz 06c7d635 linting chains of `else if`): one file of 2 MiB peaked at 157 MB,
+/// six (12 MiB) at 538 MB, ten at 844 MB; mek's own 5.5 MB of Rust at 43 MB.
 pub(crate) const MAX_RUST: usize = 2 << 20;
+pub(crate) const MAX_PARSED: usize = 12 << 20;
 
 /// How many times nagz runs at most: again when it asked for files that mek hadn't read, in `target/`, `vendor/`,
 /// `node_modules/` or a hidden directory, such as for a `mod target;`.
@@ -194,14 +197,16 @@ impl nagz::Files for Tree<'_> {
 /// nagz's report, and what mek counts beside it.
 pub(crate) struct Linted {
     report: nagz::Report,
-    /// The Rust files read and given to nagz.
+    /// The merge's Rust files that mek read, and those it wouldn't parse.
     given: usize,
+    /// The Rust files nagz lints from.
+    listed: usize,
     /// The Rust files in left-out directories that nagz never asked for.
     unasked: usize,
-    /// The Rust files over [`MAX_RUST`].
-    big: BTreeSet<String>,
-    /// Each file that an `include!` loads and nagz doesn't read, with the file that has it.
-    included: Vec<(String, String)>,
+    /// The Rust files that mek doesn't parse, and why: too large, alone or in all.
+    big: BTreeMap<String, String>,
+    /// What an `include!` loads that nagz doesn't read, why, and the file that has it.
+    included: Vec<(String, String, String)>,
 }
 
 /// `path` with its `.` and `..` taken out, as text; `None` when it leaves the root or is absolute.
@@ -235,17 +240,120 @@ fn targets(dir: &Path, text: &str) -> Vec<PathBuf> {
     paths.iter().filter_map(|path| normalize(&dir.join(path))).collect()
 }
 
-/// The paths of the `include!("…")`s in `text`, the Rust file `file`, from the root.
-fn includes(file: &Path, text: &str) -> Vec<PathBuf> {
-    let dir = file.parent().unwrap_or(Path::new(""));
-    let mut out = Vec::new();
-    for (at, _) in text.match_indices("include!") {
-        let rest = text.get(at.saturating_add("include!".len())..).unwrap_or_default().trim_start();
-        let Some(rest) = rest.strip_prefix('(').map(str::trim_start).and_then(|r| r.strip_prefix('"')) else { continue };
-        let Some((literal, _)) = rest.split_once('"') else { continue };
-        if !literal.contains('\\') {
-            out.extend(normalize(&dir.join(literal)));
+/// What an `include!` loads.
+#[derive(Debug, PartialEq, Eq)]
+enum Include {
+    /// The path of a plain string literal, from the root.
+    Path(PathBuf),
+    /// Something mek can't tell the path of: a `concat!`, a raw string, an escape, a macro's argument.
+    Other,
+}
+
+fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Where the string literal that starts at `at` (its `"`) ends, past its closing `"`.
+fn string_end(text: &[u8], at: usize) -> usize {
+    let mut i = at.saturating_add(1);
+    while let Some(&byte) = text.get(i) {
+        match byte {
+            b'\\' => i = i.saturating_add(2),
+            b'"' => return i.saturating_add(1),
+            _ => i = i.saturating_add(1),
         }
+    }
+    text.len()
+}
+
+/// Where the raw string literal that starts at `at` (its `r`) ends, if one does start there.
+fn raw_end(text: &[u8], at: usize) -> Option<usize> {
+    let hashes = text.get(at.saturating_add(1)..)?.iter().take_while(|&&b| b == b'#').count();
+    let open = at.saturating_add(1).saturating_add(hashes);
+    if text.get(open) != Some(&b'"') {
+        return None;
+    }
+    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+    let body = open.saturating_add(1);
+    let found = text.get(body..)?.windows(close.len()).position(|w| w == close.as_slice());
+    Some(found.map_or(text.len(), |n| body.saturating_add(n).saturating_add(close.len())))
+}
+
+/// The argument of the `include!` whose `(`, `{` or `[` is at or after `at`.
+fn include_argument(text: &[u8], at: usize, dir: &Path) -> Include {
+    let skip = |mut i: usize| {
+        while text.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
+        i
+    };
+    let open = skip(at);
+    let close = match text.get(open) {
+        Some(b'(') => b')',
+        Some(b'{') => b'}',
+        Some(b'[') => b']',
+        _ => return Include::Other,
+    };
+    let quote = skip(open.saturating_add(1));
+    if text.get(quote) != Some(&b'"') {
+        return Include::Other;
+    }
+    let end = string_end(text, quote);
+    let literal = text.get(quote.saturating_add(1)..end.saturating_sub(1)).unwrap_or_default();
+    if literal.contains(&b'\\') || text.get(skip(end)) != Some(&close) {
+        return Include::Other;
+    }
+    match std::str::from_utf8(literal).ok().and_then(|path| normalize(&dir.join(path))) {
+        Some(path) => Include::Path(path),
+        None => Include::Other,
+    }
+}
+
+/// The `include!`s of `text`, the Rust file `file`, outside of its comments and literals.
+fn includes(file: &Path, text: &str) -> Vec<Include> {
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let text = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(&byte) = text.get(i) {
+        let next = text.get(i.saturating_add(1)).copied();
+        let after_ident = i.checked_sub(1).and_then(|p| text.get(p)).is_some_and(|&b| is_ident(b));
+        i = match byte {
+            b'/' if next == Some(b'/') => {
+                text.get(i..).and_then(|rest| rest.iter().position(|&b| b == b'\n')).map_or(text.len(), |n| i.saturating_add(n))
+            }
+            b'/' if next == Some(b'*') => {
+                let (mut depth, mut j) = (0usize, i);
+                while j < text.len() {
+                    match (text.get(j), text.get(j.saturating_add(1))) {
+                        (Some(b'/'), Some(b'*')) => (depth, j) = (depth.saturating_add(1), j.saturating_add(2)),
+                        (Some(b'*'), Some(b'/')) => {
+                            (depth, j) = (depth.saturating_sub(1), j.saturating_add(2));
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => j = j.saturating_add(1),
+                    }
+                }
+                j
+            }
+            b'"' => string_end(text, i),
+            b'r' if !after_ident || (i > 0 && text.get(i.saturating_sub(1)) == Some(&b'b')) => {
+                raw_end(text, i).unwrap_or(i.saturating_add(1))
+            }
+            b'\'' if next == Some(b'\\') => text
+                .get(i.saturating_add(2)..)
+                .and_then(|r| r.iter().position(|&b| b == b'\''))
+                .map_or(text.len(), |n| i.saturating_add(3).saturating_add(n)),
+            b'\'' if text.get(i.saturating_add(2)) == Some(&b'\'') => i.saturating_add(3),
+            b'i' if !after_ident && text.get(i..).is_some_and(|rest| rest.starts_with(b"include!")) => {
+                let at = i.saturating_add("include!".len());
+                out.push(include_argument(text, at, dir));
+                at
+            }
+            _ => i.saturating_add(1),
+        };
     }
     out
 }
@@ -255,16 +363,43 @@ fn held_below<'h>(held: &'h BTreeSet<PathBuf>, real: &'h Path) -> impl Iterator<
     held.range::<Path, _>((Bound::Included(real), Bound::Unbounded)).take_while(move |p| p.starts_with(real))
 }
 
-/// Of `files`, those over [`MAX_RUST`] go to `big`, and the rest are kept.
-fn sized(files: Vec<(PathBuf, Vec<u8>)>, big: &mut BTreeSet<PathBuf>) -> Vec<(PathBuf, Vec<u8>)> {
-    let (over, fits): (Vec<_>, Vec<_>) =
-        files.into_iter().partition(|(path, bytes)| is_rust(&path.to_string_lossy()) && bytes.len() > MAX_RUST);
-    big.extend(over.into_iter().map(|(path, _)| path));
-    fits
+/// The Rust files that aren't parsed, and why: over [`MAX_RUST`], or past [`MAX_PARSED`] in all.
+#[derive(Default)]
+struct Sizes {
+    parsed: usize,
+    big: BTreeMap<PathBuf, String>,
+}
+
+impl Sizes {
+    /// Of `files`, those that would be too much go to `big`, and the rest are kept.
+    fn keep(&mut self, files: Vec<(PathBuf, Vec<u8>)>) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut kept = Vec::with_capacity(files.len());
+        for (path, bytes) in files {
+            if !is_rust(&path.to_string_lossy()) {
+                kept.push((path, bytes));
+                continue;
+            }
+            let mib = bytes.len() as f64 / f64::from(1u32 << 20);
+            if bytes.len() > MAX_RUST {
+                let why = format!("it is {mib:.1} MiB, over the {} MiB that mek parses of one Rust file", MAX_RUST >> 20);
+                self.big.insert(path, why);
+            } else if self.parsed.saturating_add(bytes.len()) > MAX_PARSED {
+                let why = format!("the merge's Rust files are over the {} MiB that mek parses for one job", MAX_PARSED >> 20);
+                self.big.insert(path, why);
+            } else {
+                self.parsed = self.parsed.saturating_add(bytes.len());
+                kept.push((path, bytes));
+            }
+        }
+        kept
+    }
 }
 
 /// Reads `paths` of `held` with `load`, and takes them out of it.
 fn load_held(paths: Vec<PathBuf>, held: &mut BTreeSet<PathBuf>, load: &mut Load<'_>) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let names: Vec<String> = paths.iter().map(|path| path.to_string_lossy().into_owned()).collect();
     let bytes = load(&names)?;
     for path in &paths {
@@ -273,22 +408,68 @@ fn load_held(paths: Vec<PathBuf>, held: &mut BTreeSet<PathBuf>, load: &mut Load<
     Ok(paths.into_iter().zip(bytes).collect())
 }
 
-/// The targets that the manifests among `files` name.
-fn manifest_targets(files: &[(PathBuf, Vec<u8>)]) -> BTreeSet<PathBuf> {
-    let manifests = files.iter().filter(|(path, _)| path.ends_with("Cargo.toml"));
-    manifests.flat_map(|(path, bytes)| targets(path.parent().unwrap_or(Path::new("")), &String::from_utf8_lossy(bytes))).collect()
+/// Where `path` leads through `links`, as text: `None` out of the tree or past 40 links.
+fn resolve(path: &Path, links: &BTreeMap<PathBuf, PathBuf>) -> Option<PathBuf> {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        let Some(link) = at.ancestors().find(|dir| links.contains_key(*dir)).map(Path::to_path_buf) else { return Some(at) };
+        let rest = at.strip_prefix(&link).ok()?.to_path_buf();
+        at = normalize(&link.parent().unwrap_or(Path::new("")).join(&links[&link]).join(rest))?;
+    }
+    None
 }
 
-/// The held files that the merge needs before nagz runs: the targets its manifests name, and what its links lead to.
-/// nagz never asks for one that a crate has only by a link, or when it has no other file to start from.
-fn needed_first(files: &[(PathBuf, Vec<u8>)], links: &[(PathBuf, PathBuf)], held: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-    let mut needed: BTreeSet<PathBuf> = BTreeSet::new();
-    needed.extend(manifest_targets(files).into_iter().filter(|target| held.contains(target)));
-    for (link, to) in links {
-        let Some(real) = normalize(&link.parent().unwrap_or(Path::new("")).join(to)) else { continue };
-        needed.extend(held_below(held, &real).cloned());
+/// The targets of the manifests among `files`, by the paths they are written with: those a `path` names, and `src/lib.rs`,
+/// `src/main.rs` and `build.rs` beside each, which cargo takes when they are there.
+fn manifest_targets(files: &[(PathBuf, Vec<u8>)]) -> BTreeSet<PathBuf> {
+    let manifests = files.iter().filter(|(path, _)| path.ends_with("Cargo.toml"));
+    let mut out = BTreeSet::new();
+    for (path, bytes) in manifests {
+        let dir = path.parent().unwrap_or(Path::new(""));
+        out.extend(targets(dir, &String::from_utf8_lossy(bytes)));
+        out.extend(["src/lib.rs", "src/main.rs", "build.rs"].into_iter().map(|name| dir.join(name)));
     }
-    needed.into_iter().collect()
+    out
+}
+
+/// Of the targets that the manifests among `files` name, those that lead into a held file, by link or not: each with where
+/// it leads. nagz never asks for one when it has no other file to start from, nor for one behind a link.
+fn held_targets(files: &[(PathBuf, Vec<u8>)], links: &BTreeMap<PathBuf, PathBuf>, held: &BTreeSet<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+    let found = manifest_targets(files).into_iter().filter_map(|target| resolve(&target, links).map(|real| (target, real)));
+    found.filter(|(_, real)| held.contains(real)).collect()
+}
+
+/// What the `include!`s of the Rust files `rust` load that nagz doesn't read: from a link, a left-out file, a submodule
+/// or nothing, or by a path that isn't a plain string literal. Each with why, and the file that has it.
+fn unfollowed_includes(
+    rust: &BTreeSet<PathBuf>,
+    memory: &nagz::Memory,
+    read: &BTreeMap<PathBuf, Vec<u8>>,
+    links: &BTreeMap<PathBuf, PathBuf>,
+    unlisted: &[PathBuf],
+    everything: &BTreeSet<PathBuf>,
+) -> Vec<(String, String, String)> {
+    let mut included = Vec::new();
+    for file in rust {
+        let text = nagz::Files::text(memory, file).or_else(|| read.get(file).and_then(|b| String::from_utf8(b.clone()).ok()));
+        let Some(text) = text else { continue };
+        for found in includes(file, &text) {
+            let shown = file.to_string_lossy().into_owned();
+            let Include::Path(target) = found else {
+                let why = "it has an `include!` whose path isn't a plain string literal, and nagz doesn't read what that loads";
+                included.push((shown.clone(), why.to_owned(), shown.clone()));
+                continue;
+            };
+            let linked = target.ancestors().any(|dir| links.contains_key(dir));
+            let submodule = unlisted.iter().any(|dir| target.starts_with(dir));
+            let left_out = !read_first(&target.to_string_lossy());
+            if linked || submodule || left_out || !everything.contains(&target) {
+                let why = format!("an `include!` in `{}` loads it, and nagz doesn't read it there", cut(&shown, MAX_PATH));
+                included.push((target.to_string_lossy().into_owned(), why, shown.clone()));
+            }
+        }
+    }
+    included
 }
 
 /// Lints `merge`, reading its held files with `load` when nagz asks for them. A warning is an error unless
@@ -302,18 +483,37 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
     if submodules.len() > MAX_SUBMODULES {
         return Err(format!("the merge has over {MAX_SUBMODULES} submodules, more than mek compares with its crates"));
     }
-    let links: Vec<(PathBuf, PathBuf)> = links.into_iter().map(|(path, to)| (PathBuf::from(path), PathBuf::from(to))).collect();
+    let links: BTreeMap<PathBuf, PathBuf> = links.into_iter().map(|(path, to)| (PathBuf::from(path), PathBuf::from(to))).collect();
     let mut held: BTreeSet<PathBuf> = held.into_iter().map(PathBuf::from).collect();
-    let mut big = BTreeSet::new();
-    let mut files = sized(files.into_iter().map(|(path, bytes)| (PathBuf::from(path), bytes)).collect(), &mut big);
-    let first = sized(load_held(needed_first(&files, &links, &held), &mut held, load)?, &mut big);
-    let named = manifest_targets(&first.iter().chain(&files).cloned().collect::<Vec<_>>());
-    let early: Vec<PathBuf> = first.iter().map(|(path, _)| path.clone()).filter(|path| named.contains(path)).collect();
-    files.extend(first);
-    let link_paths: BTreeSet<PathBuf> = links.iter().map(|(path, _)| path.clone()).collect();
-    let memory = nagz::Memory::with_links(files, links);
-    let mut paths: Vec<PathBuf> =
-        nagz::Files::paths(&memory).iter().chain(early.iter().filter(|path| is_rust(&path.to_string_lossy()))).cloned().collect();
+    let everything: BTreeSet<PathBuf> = files.iter().map(|(path, _)| PathBuf::from(path)).chain(held.iter().cloned()).collect();
+    let mut sizes = Sizes::default();
+    let mut files = sizes.keep(files.into_iter().map(|(path, bytes)| (PathBuf::from(path), bytes)).collect());
+    // What the links lead to in held directories, and the targets in them: nagz finds neither by itself.
+    let mut first: BTreeSet<PathBuf> = BTreeSet::new();
+    for (link, to) in &links {
+        if let Some(real) = normalize(&link.parent().unwrap_or(Path::new("")).join(to)) {
+            first.extend(held_below(&held, &real).cloned());
+        }
+    }
+    let targets = held_targets(&files, &links, &held);
+    first.extend(targets.iter().map(|(_, real)| real.clone()));
+    let loaded = sizes.keep(load_held(first.into_iter().collect(), &mut held, load)?);
+    // Their manifests' targets too, when a link led to them.
+    let more = held_targets(&[files.as_slice(), &loaded].concat(), &links, &held);
+    let loaded = [loaded, sizes.keep(load_held(more.iter().map(|(_, real)| real.clone()).collect(), &mut held, load)?)].concat();
+    let present: BTreeSet<PathBuf> = files.iter().chain(&loaded).map(|(path, _)| path.clone()).collect();
+    // nagz lints from the files it lists: a target in a held directory, or behind a link, is one more.
+    let roots: Vec<PathBuf> = held_targets(&[files.as_slice(), &loaded].concat(), &links, &everything)
+        .into_iter()
+        .chain(manifest_targets(&files).into_iter().filter_map(|target| resolve(&target, &links).map(|real| (target, real))))
+        .filter(|(target, real)| present.contains(real) && (target != real || !read_first(&target.to_string_lossy())))
+        .map(|(target, _)| target)
+        .filter(|target| is_rust(&target.to_string_lossy()))
+        .collect();
+    let mut rust_given: BTreeSet<PathBuf> = present.iter().filter(|path| is_rust(&path.to_string_lossy())).cloned().collect();
+    files.extend(loaded);
+    let memory = nagz::Memory::with_links(files, links.clone());
+    let mut paths: Vec<PathBuf> = nagz::Files::paths(&memory).iter().cloned().chain(roots).collect();
     paths.sort();
     paths.dedup();
     let unlisted: Vec<PathBuf> = submodules.into_iter().map(PathBuf::from).collect();
@@ -321,14 +521,20 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
     let mut config = nagz::Config::default();
     config.deny_warnings = !allow_warnings;
     let mut cache = nagz::Cache::default();
-    let once = |read: &BTreeMap<PathBuf, Vec<u8>>, held: &BTreeSet<PathBuf>, big: &BTreeSet<PathBuf>, cache: &mut nagz::Cache| {
-        let tree = Tree { memory: &memory, read, held, asked: Mutex::new(BTreeSet::new()), unlisted: &unlisted, big, paths: &paths };
-        let report = nagz::lint_files(&tree, &config, cache, threads);
-        (report, tree.asked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
-    };
     let mut pass = 1;
     let report = loop {
-        let (report, asked) = once(&read, &held, &big, &mut cache);
+        let big: BTreeSet<PathBuf> = sizes.big.keys().cloned().collect();
+        let tree = Tree {
+            memory: &memory,
+            read: &read,
+            held: &held,
+            asked: Mutex::new(BTreeSet::new()),
+            unlisted: &unlisted,
+            big: &big,
+            paths: &paths,
+        };
+        let report = nagz::lint_files(&tree, &config, &mut cache, threads);
+        let asked = tree.asked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         if asked.is_empty() || pass == MAX_PASSES {
             // What the last run still asks for is in its `unreadable` or `skipped`: not checked.
             break report;
@@ -336,31 +542,28 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
         pass = MAX_PASSES.min(pass.saturating_add(1));
         // The rest of their directories too: their `mod`s are likely there, and so one more run is saved.
         let dirs: BTreeSet<&Path> = asked.iter().filter_map(|path| path.parent()).collect();
-        let mut next: BTreeSet<PathBuf> = held.iter().filter(|path| path.parent().is_some_and(|dir| dirs.contains(dir))).cloned().collect();
-        let loaded = load_held(next.iter().cloned().collect(), &mut held, load)?;
-        // And the targets that a member's manifest among them names.
-        next = needed_first(&loaded, &[], &held).into_iter().collect();
-        let more = load_held(next.into_iter().collect(), &mut held, load)?;
-        read.extend(sized([loaded, more].concat(), &mut big));
+        let next: Vec<PathBuf> = held.iter().filter(|path| path.parent().is_some_and(|dir| dirs.contains(dir))).cloned().collect();
+        let loaded = sizes.keep(load_held(next, &mut held, load)?);
+        // And the targets that a member's manifest among them names: nagz lints from them too.
+        let named = held_targets(&loaded, &BTreeMap::new(), &held);
+        let more = sizes.keep(load_held(named.into_iter().map(|(_, real)| real).collect(), &mut held, load)?);
+        let rust = loaded.iter().chain(&more).map(|(path, _)| path).filter(|path| is_rust(&path.to_string_lossy()));
+        rust_given.extend(rust.cloned());
+        paths.extend(
+            more.iter()
+                .map(|(path, _)| path.clone())
+                .filter(|path| is_rust(&path.to_string_lossy()) && !read_first(&path.to_string_lossy())),
+        );
+        paths.sort();
+        paths.dedup();
+        read.extend([loaded, more].concat());
     };
-    // nagz doesn't follow `include!`: what one loads from a link or a left-out file isn't checked.
-    let rust = paths.iter().chain(read.keys()).filter(|path| is_rust(&path.to_string_lossy()));
-    let mut included = Vec::new();
-    for file in rust.clone() {
-        let Some(text) = nagz::Files::text(&memory, file).or_else(|| read.get(file).and_then(|b| String::from_utf8(b.clone()).ok())) else {
-            continue;
-        };
-        for target in includes(file, &text) {
-            let linked = target.ancestors().any(|dir| link_paths.contains(dir));
-            if linked || held.contains(&target) || read.contains_key(&target) || !read_first(&target.to_string_lossy()) {
-                included.push((target.to_string_lossy().into_owned(), file.to_string_lossy().into_owned()));
-            }
-        }
-    }
-    let given = rust.count();
+    let included = unfollowed_includes(&rust_given, &memory, &read, &links, &unlisted, &everything);
+    let big: BTreeMap<String, String> = sizes.big.into_iter().map(|(path, why)| (path.to_string_lossy().into_owned(), why)).collect();
+    let given = rust_given.len().saturating_add(big.len());
+    let listed = paths.iter().filter(|path| is_rust(&path.to_string_lossy())).count();
     let unasked = held.iter().filter(|path| is_rust(&path.to_string_lossy())).count();
-    let big = big.into_iter().map(|path| path.to_string_lossy().into_owned()).collect();
-    Ok(Linted { report, given, unasked, big, included })
+    Ok(Linted { report, given, listed, unasked, big, included })
 }
 
 /// `text`, cut at `most` characters.
@@ -388,16 +591,14 @@ fn count_of(count: usize, what: &str) -> String {
 /// The answer for what nagz found: failed when a finding is an error or when anything wasn't checked, and neutral when
 /// the merge has no Rust file.
 pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
-    let Linted { report, given, unasked, big, included } = linted;
+    let Linted { report, given, listed, unasked, big, included } = linted;
     let failed = report.findings.iter().filter(|(_, f)| f.level >= nagz::Level::Deny).count();
     let count = report.findings.len();
-    let too_big = format!("it is over {} MiB, more than mek parses", MAX_RUST >> 20);
-    let mut unchecked: Vec<(String, String)> =
-        report.unchecked().into_iter().map(|(path, why)| if big.contains(&path) { (path, too_big.clone()) } else { (path, why) }).collect();
+    // Every file that mek didn't parse is unchecked, whether or not nagz says that a crate needs it.
+    let mut unchecked: Vec<(String, String)> = report.unchecked().into_iter().filter(|(path, _)| !big.contains_key(path)).collect();
+    unchecked.extend(big.iter().map(|(path, why)| (path.clone(), why.clone())));
     let used = |file: &String| !report.skipped.contains(file) && !report.unreadable.contains(file);
-    unchecked.extend(included.iter().filter(|(_, file)| used(file)).map(|(target, file)| {
-        (target.clone(), format!("an `include!` in `{}` loads it, and nagz doesn't read it there", cut(file, MAX_PATH)))
-    }));
+    unchecked.extend(included.iter().filter(|(_, _, file)| used(file)).map(|(target, why, _)| (target.clone(), why.clone())));
     let skipped_rust = report.skipped.iter().filter(|path| is_rust(path)).count();
     let unread = report.unreadable.len().saturating_add(report.too_deep.len()).saturating_add(skipped_rust);
     let checked = report.files.saturating_sub(unread);
@@ -405,7 +606,7 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
     let holes = named(unchecked.iter().map(|(path, why)| (path.as_str(), why.as_str())));
     let warnings = named(report.warnings.iter().map(|(path, why)| (path.as_str(), why.as_str())));
     let mut notes = vec![format!("{} linted, {}.", count_of(checked, "file"), count_of(count, "finding"))];
-    let elsewhere = given.saturating_sub(report.files);
+    let elsewhere = listed.saturating_sub(report.files);
     if elsewhere > 0 {
         let files = count_of(elsewhere, "Rust file");
         notes.push(format!("{files} not linted: in another workspace, or excluded by the root's Cargo.toml."));
@@ -857,6 +1058,84 @@ mod tests {
         let big = format!("{CLEAN}// {}\n", "x".repeat(MAX_RUST));
         let over = of(&format!("mod big;\n{CLEAN}"), &[("src/big.rs", big.as_bytes())]);
         assert_eq!((over.outcome, title(&over)), (Outcome::Failed, "Not all was checked"), "{}", over.summary);
-        assert!(over.summary.contains("`src/big.rs`: it is over 2 MiB"), "{}", over.summary);
+        assert!(over.summary.contains("`src/big.rs`: it is 2.0 MiB, over the 2 MiB"), "{}", over.summary);
+    }
+    /// The comment lines of a Rust file of about `mib` MiB, cheap to parse.
+    fn padding(mib: usize) -> String {
+        "// padding padding padding padding padding padding padding padding padding padding padding\n"
+            .repeat(mib.saturating_mul(1 << 20).div_ceil(92))
+    }
+
+    /// Review c of #513, blocker 1: a Rust file over the limit is unchecked wherever it is, with its size; so is what is past
+    /// the total.
+    #[test]
+    fn every_rust_file_over_the_limits_is_unchecked_and_named_with_its_size() {
+        let big = format!("{WARNED}{}", padding(3));
+        let alone = answer_of(&[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", big.as_bytes())]);
+        assert_eq!((alone.outcome, title(&alone)), (Outcome::Failed, "Not all was checked"), "the only file: {}", alone.summary);
+        assert!(alone.summary.contains("`src/lib.rs`: it is 3.0 MiB, over the 2 MiB"), "{}", alone.summary);
+        let included = of("include!(\"big.rs\");\n", &[("src/big.rs", big.as_bytes())]);
+        assert_eq!(included.outcome, Outcome::Failed, "included: {}", included.summary);
+        let unused = of(CLEAN, &[("src/unused.rs", big.as_bytes())]);
+        assert_eq!(unused.outcome, Outcome::Failed, "unused: {}", unused.summary);
+        let one = padding(1);
+        let names: Vec<String> = (0..13).map(|n| format!("src/m{n:02}.rs")).collect();
+        let lib: String = (0..13).map(|n| format!("mod m{n:02};\n")).collect();
+        let mut files: Vec<(&str, &[u8])> = vec![("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", lib.as_bytes())];
+        files.extend(names.iter().map(|name| (name.as_str(), one.as_bytes())));
+        let total = answer_of(&files);
+        assert_eq!(total.outcome, Outcome::Failed, "13 MiB in all: {}", total.summary);
+        assert!(total.summary.contains("over the 12 MiB that mek parses for one job"), "{}", total.summary);
+    }
+
+    /// Review c of #513, blocker 2: a member read later whose only target is in a left-out directory is linted.
+    #[test]
+    fn a_member_read_later_is_linted_from_its_targets() {
+        for (lib, at) in [("target/l.rs", "vendor/c/target/l.rs"), ("../../target/l.rs", "target/l.rs"), ("../../.gen/l.rs", ".gen/l.rs")] {
+            let member = format!("{MANIFEST}[lib]\npath = \"{lib}\"\n");
+            let linted = answer_of(&[
+                ("Cargo.toml", b"[workspace]\nmembers = [\"vendor/c\"]\n"),
+                ("vendor/c/Cargo.toml", member.as_bytes()),
+                (at, WARNED.as_bytes()),
+            ]);
+            assert_eq!(linted.outcome, Outcome::Failed, "{lib}: {}", linted.summary);
+            assert!(linted.summary.contains(&format!("`{at}:2:5` error")), "{lib}: {}", linted.summary);
+            assert!(!linted.summary.contains("another workspace"), "{lib}: {}", linted.summary);
+        }
+    }
+
+    /// Review c of #513, blocker 3: a crate reached only through a directory link into a left-out directory is linted.
+    #[test]
+    fn a_crate_behind_a_directory_link_into_a_left_out_directory_is_linted() {
+        let gen_lib = format!("{MANIFEST}[lib]\npath = \"gen/lib.rs\"\n");
+        for (manifest, link, to, file) in
+            [(gen_lib.as_str(), "gen", "vendor/gen", "vendor/gen/lib.rs"), (MANIFEST, "src", "vendor/a/src", "vendor/a/src/lib.rs")]
+        {
+            let files: [(&str, &[u8]); 2] = [("Cargo.toml", manifest.as_bytes()), (file, WARNED.as_bytes())];
+            let linked = Fixture { files: &files, links: &[(link, to)], submodules: &[] }.answer();
+            assert_eq!(linked.outcome, Outcome::Failed, "{link}: {}", linked.summary);
+            assert!(linked.summary.contains("error: unneeded `return`"), "{link}: {}", linked.summary);
+        }
+    }
+
+    /// Review c of #513, p3: an `include!` whose path isn't a plain string literal, or of a file that isn't there, is
+    /// unchecked; one in a comment or a string is no `include!`.
+    #[test]
+    fn an_include_that_mek_cannot_follow_is_unchecked() {
+        for text in [
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/vendor/gen.rs\"));\n",
+            "include!(r\"../target/gen.rs\");\n",
+            "include! {\"../target/gen.rs\"}\n",
+            "macro_rules! from {\n    ($p:literal) => {\n        include!($p);\n    };\n}\nfrom!(\"../target/gen.rs\");\n",
+            "include!(\"missing.rs\");\n",
+        ] {
+            let included = of(text, &[("target/gen.rs", WARNED.as_bytes()), ("vendor/gen.rs", WARNED.as_bytes())]);
+            assert_eq!((included.outcome, title(&included)), (Outcome::Failed, "Not all was checked"), "{text}: {}", included.summary);
+        }
+        let quiet = of(
+            "// include!(\"x.rs\");\n/* include!(y) */\npub const S: &str = \"include!(z)\";\npub const R: &str = r#\"include!(w)\"#;\n",
+            &[],
+        );
+        assert_eq!((quiet.outcome, title(&quiet)), (Outcome::Passed, "No findings"), "{}", quiet.summary);
     }
 }
