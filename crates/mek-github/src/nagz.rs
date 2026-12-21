@@ -20,7 +20,7 @@ pub(crate) const NAGZ: &str = "nagz 0.1.0 06c7d635a8eed82c318100ae7100cb0e80cdf9
 
 /// The rules of this file, one of a job's inputs beside [`NAGZ`]: what mek gives nagz and how it judges the report. Move
 /// it with a change to either, so that an answer by the old rules isn't reused. mek's version rarely moves.
-pub(crate) const RULES: &str = "6";
+pub(crate) const RULES: &str = "7";
 
 /// The most findings an answer lists; the count is always whole.
 const MAX_LISTED: usize = 200;
@@ -323,12 +323,12 @@ impl Sizes {
                 kept.push((path, bytes));
                 continue;
             }
-            let mib = bytes.len() as f64 / f64::from(1u32 << 20);
+            let shown = size(bytes.len());
             if bytes.len() > MAX_RUST {
-                let why = format!("it is {mib:.1} MiB, over the {} MiB that mek parses of one Rust file", MAX_RUST >> 20);
+                let why = format!("it is {shown}, over the {} MiB that mek parses of one Rust file", MAX_RUST >> 20);
                 self.big.insert(path, (bytes.len(), why));
             } else if self.parsed.saturating_add(bytes.len()) > MAX_PARSED {
-                let why = format!("it is {mib:.1} MiB, past the {} MiB of Rust that mek parses for one job", MAX_PARSED >> 20);
+                let why = format!("it is {shown}, past the {} MiB of Rust that mek parses for one job", MAX_PARSED >> 20);
                 self.big.insert(path, (bytes.len(), why));
             } else {
                 self.parsed = self.parsed.saturating_add(bytes.len());
@@ -429,7 +429,13 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
     let mut held: BTreeSet<PathBuf> = held.into_iter().map(PathBuf::from).collect();
     let everything: BTreeSet<PathBuf> = files.iter().map(|(path, _)| PathBuf::from(path)).chain(held.iter().cloned()).collect();
     let mut sizes = Sizes::default();
-    let mut files = sizes.keep(files.into_iter().map(|(path, bytes)| (PathBuf::from(path), bytes)).collect());
+    // The budget goes to what crates are built from first: their targets, then what is in a `src/`, then the rest, so that
+    // files no crate uses can't push a crate's own code past it.
+    let mut files: Vec<(PathBuf, Vec<u8>)> = files.into_iter().map(|(path, bytes)| (PathBuf::from(path), bytes)).collect();
+    let roots = manifest_targets(&files);
+    let in_src = |path: &Path| path.components().any(|part| part.as_os_str() == "src");
+    files.sort_by_key(|(path, _)| (!roots.contains(path), !in_src(path)));
+    let mut files = sizes.keep(files);
     // What the links lead to in held directories, and the targets in them: nagz finds neither by itself.
     let mut first: BTreeSet<PathBuf> = BTreeSet::new();
     for (link, to) in &links {
@@ -512,6 +518,11 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
     Ok(Linted { report, given, listed, unasked, big, included })
 }
 
+/// `bytes` as people read it: `3.4 MiB`, or `120 KiB` under a MiB.
+fn size(bytes: usize) -> String {
+    if bytes < 1 << 20 { format!("{} KiB", bytes.div_ceil(1 << 10)) } else { format!("{:.1} MiB", bytes as f64 / f64::from(1u32 << 20)) }
+}
+
 /// `text`, cut at `most` characters.
 fn cut(text: &str, most: usize) -> String {
     let more = if text.chars().count() > most { "…" } else { "" };
@@ -547,10 +558,8 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
     unchecked.extend(unlinted.map(|(target, why, _)| (target.clone(), why.clone())));
     let capped = named(big.iter().map(|(path, (_, why))| (path.as_str(), why.as_str())));
     let capped_bytes = big.values().fold(0usize, |sum, (bytes, _)| sum.saturating_add(*bytes));
-    let over_cap = (!big.is_empty()).then(|| {
-        let mib = capped_bytes as f64 / f64::from(1u32 << 20);
-        format!("{mib:.1} MiB of Rust in {} not checked (over the size cap)", count_of(big.len(), "file"))
-    });
+    let over_cap = (!big.is_empty())
+        .then(|| format!("{} of Rust in {} not checked (over the size cap)", size(capped_bytes), count_of(big.len(), "file")));
     let skipped_rust = report.skipped.iter().filter(|path| is_rust(path)).count();
     let unread = report.unreadable.len().saturating_add(report.too_deep.len()).saturating_add(skipped_rust);
     let checked = report.files.saturating_sub(unread);
@@ -588,10 +597,6 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
         ("Findings", &lines),
     ];
     let mut summary = findings(&sections.map(|(heading, lines)| (heading, lines.as_slice())));
-    if let Some(over) = &over_cap {
-        // First, outside of the blocks: the check's page shows it above all else.
-        summary = format!("**Passed with warnings: {over}.** These files weren't linted.\n\n{summary}");
-    }
 
     let (outcome, conclusion, title) = if failed > 0 && !unchecked.is_empty() {
         (Outcome::Failed, "failure", format!("{}, and not all was checked", count_of(count, "finding")))
@@ -609,6 +614,15 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
     } else {
         (Outcome::Passed, "success", "No findings".to_owned())
     };
+    if let Some(over) = &over_cap {
+        // First, outside of the blocks: the check's page shows it above all else, and a failure is said first.
+        let head = if outcome == Outcome::Failed {
+            format!("**Failed: {title}.** Also {over}.")
+        } else {
+            format!("**Passed with warnings: {over}.** These files weren't linted.")
+        };
+        summary = format!("{head}\n\n{summary}");
+    }
     let mut value = json!({
         "ok": failed == 0 && unchecked.is_empty() && big.is_empty(),
         "conclusion": conclusion,
@@ -620,6 +634,11 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
         "capped": big.len(),
         "cappedBytes": capped_bytes,
     });
+    if over_cap.is_some() && outcome == Outcome::Passed {
+        // What the `mek` check on GitHub says in its own title.
+        let what = format!("{} of Rust in {}", size(capped_bytes), count_of(big.len(), "file"));
+        value["warning"] = json!(format!("nagz didn't check {what} (over the size cap)"));
+    }
     if outcome == Outcome::Skipped {
         value = json!({"skipped": true, "conclusion": conclusion, "title": title});
     }
@@ -1042,6 +1061,10 @@ mod tests {
                 answer.summary
             );
             assert_eq!((&answer.value["ok"], &answer.value["capped"]), (&json!(false), &json!(1)), "{what}: never read as all clean");
+            assert_eq!(
+                answer.value["warning"], "nagz didn't check 9.0 MiB of Rust in 1 file (over the size cap)",
+                "{what}: for the `mek` check"
+            );
         };
         let alone = answer_of(&[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", big.as_bytes())]);
         warned(&alone, "the only file");
@@ -1052,6 +1075,33 @@ mod tests {
         let mixed = of(&format!("mod gone;\nmod big;\n{CLEAN}"), &[("src/big.rs", big.as_bytes())]);
         assert_eq!((mixed.outcome, title(&mixed)), (Outcome::Failed, "Not all was checked"), "the rest still fails: {}", mixed.summary);
         assert!(mixed.summary.contains("**Not checked (over the size cap)**"), "{}", mixed.summary);
+        assert!(mixed.summary.starts_with("**Failed: Not all was checked.** Also 9.0 MiB"), "the failure first: {}", mixed.summary);
+    }
+
+    /// Review e of #513: files that no crate uses can't push a crate's own code past the job's budget, and a failure with a
+    /// file over the cap says that it failed first.
+    #[test]
+    fn unused_files_do_not_push_a_crate_past_the_budget() {
+        let junk = format!("// {}\n", "x".repeat((4 << 20) - 100));
+        for text in [WARNED.to_owned(), format!("mod gone;\n{CLEAN}")] {
+            let files: Vec<(&str, &[u8])> = vec![
+                ("Cargo.toml", MANIFEST.as_bytes()),
+                ("aaa/a.rs", junk.as_bytes()),
+                ("aaa/b.rs", junk.as_bytes()),
+                ("aaa/c.rs", junk.as_bytes()),
+                ("aaa/d.rs", junk.as_bytes()),
+                ("src/lib.rs", text.as_bytes()),
+            ];
+            let answer = answer_of(&files);
+            assert_eq!(answer.outcome, Outcome::Failed, "{text}: {}", answer.summary);
+            assert!(answer.summary.starts_with("**Failed: "), "the failure first: {}", answer.summary);
+            assert!(
+                answer.summary.contains("`aaa/d.rs`: it is 4.0 MiB, past the 12 MiB"),
+                "the junk is what is past it: {}",
+                answer.summary
+            );
+            assert!(answer.value.get("warning").is_none(), "a failure has no warning for the `mek` check's title");
+        }
     }
 
     /// Past [`MAX_PARSED`] of Rust in all, the files past it pass with the warning too.

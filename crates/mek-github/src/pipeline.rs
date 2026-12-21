@@ -231,6 +231,18 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     if jobs.is_empty() {
         return verdict;
     }
+    // A job that passed with a warning, such as `nagz()` over its size cap, says so on this check itself: its title and
+    // its summary's first line, as GitHub shows them (the owner, 2026-12-20). The check stays green.
+    let warnings: Vec<String> = jobs
+        .iter()
+        .filter_map(|job| job.answer.as_ref())
+        .filter(|answer| answer.outcome == Outcome::Passed)
+        .filter_map(|answer| answer.value["warning"].as_str().map(|w| summary::small(w, NAME_MAX)))
+        .collect();
+    let warned = (verdict.conclusion == Conclusion::Success && !warnings.is_empty()).then(|| warnings.join("; "));
+    if let Some(warning) = &warned {
+        verdict.title = format!("Passed with warnings: {warning}");
+    }
     match jobs.iter().filter(|job| on_cranelift(job)).count() {
         0 => {}
         1 => verdict.title.push_str(", 1 job on Cranelift, not LLVM"),
@@ -259,6 +271,13 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     // The table says more than the run's short list of jobs, so it takes its place.
     let short = job_list(jobs.iter());
     let mut prefix = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end().to_owned();
+    if let Some(warning) = &warned {
+        prefix = if prefix.is_empty() {
+            format!("**Passed with warnings:** {warning}")
+        } else {
+            format!("**Passed with warnings:** {warning}\n\n{prefix}")
+        };
+    }
     if !prefix.is_empty() {
         prefix.push_str("\n\n");
     }
@@ -2851,6 +2870,48 @@ mod tests {
         let verdict = run_verdict_with_jobs(&run, &jobs);
         assert_eq!(verdict.title, "Failed, 1 job on Cranelift, not LLVM");
         assert!(verdict.summary.contains("| passed | passed (Cranelift, not LLVM) |"), "{}", verdict.summary);
+    }
+
+    /// The owner's rule (2026-12-20): a job that passed with a warning, such as `nagz()` over its size cap, says so on the
+    /// `mek` check itself, in its title and its summary's first line, and the check stays green.
+    #[test]
+    fn a_job_that_passed_with_a_warning_says_so_on_the_mek_check() {
+        let run = |outcome| Run {
+            id: 1,
+            about: mek_runs::NewRun {
+                repository: mek_runs::Repository { id: 1, name: "o/r".to_owned() },
+                scope: mek_runs::Scope::Pull(5),
+                files: mek_runs::Commit::new(&"9".repeat(40)).expect("a commit"),
+                head: None,
+                round: 1,
+            },
+            outcome: Some(outcome),
+            summary: Some(job_list(std::iter::empty())),
+            timing: None,
+        };
+        let job = |id, value: Value| Job {
+            id,
+            function: "nagz".to_owned(),
+            arguments: json!([{ "n": id }]),
+            machine: false,
+            inputs: None,
+            attempt: 1,
+            answer: Some(Answer::new(Outcome::Passed, value, "Fine.").expect("an answer")),
+            answer_from: None,
+            local_from: None,
+            taken_back: false,
+        };
+        let warning = "nagz didn't check 9.0 MiB of Rust in 1 file (over the size cap)";
+        let warned = job(1, json!({"conclusion": "success", "title": format!("Passed with warnings: {warning}"), "warning": warning}));
+        let jobs = [warned, job(2, json!({"conclusion": "success", "title": "No findings"}))];
+        let passed = run_verdict_with_jobs(&run(Outcome::Passed), &jobs);
+        assert_eq!(passed.conclusion, Conclusion::Success, "still green");
+        assert_eq!(passed.title, format!("Passed with warnings: {warning}"));
+        assert!(passed.summary.starts_with(&format!("**Passed with warnings:** {warning}\n\n")), "{}", passed.summary);
+        let failed = run_verdict_with_jobs(&run(Outcome::Failed), &jobs);
+        assert_eq!(failed.title, "Failed", "a failed run says that first");
+        let clean = run_verdict_with_jobs(&run(Outcome::Passed), &jobs[1..]);
+        assert_eq!(clean.title, "Passed");
     }
 
     #[test]
