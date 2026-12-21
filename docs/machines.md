@@ -81,7 +81,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   empty or malformed one (or `","`) is never "keep no slot", and the log names it. What failed is tried again at the
   next start. Once the reconcile has listed the volumes, no job runs on one of another size it left (a job held the
   slot, its machine ran, or the reconcile was off): `start_slot` refuses that slot's machine until the next start,
-  and the job gets a spare or a clean machine. Before that listing (or when it fails) a slot's existing machine isn't checked; a slot with no machine never
+  and none of the job's tries takes that slot again: it takes another free slot, else what the job would get with
+  every slot busy (below): a spare or a clean machine, or for a `bazel` job or a box, a wait for a slot of the plan's size. Before that listing (or when it fails) a slot's existing machine isn't checked; a slot with no machine never
   gets a volume of another size. Each tenant's budget books
   each planned slot at the plan's size or its size on Fly, the larger, and its volumes past the count as Fly has
   them, at $0.15 a GB a month ([design.md](design.md#what-fly-bills)), and `MEK_MACHINE_VOLUME_GB_MAX`
@@ -98,10 +99,12 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   `Slots::patience`, the owner's rule of 2026-12-19), and never past 90 s (`commands::WARM_PATIENCE`, before any is
   seen): on simee a warm slot's clippy answers in 1.4 s and a clean machine's in about 2 minutes. So a clean machine
   starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, or its
-  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it gets a spare or a clean machine.
+  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it tries another free slot at
+  once, and with none it gets a spare or a clean machine.
   A `bazel` job or a box, which a clean machine's disk can't hold (`commands::needs_room`, `Wait::Always`), never does:
   it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 60 s, an
-  update or a start Fly refuses) it takes one again, this slot or another, after 5 s. All its tries together wait at
+  update or a start Fly refuses) it tries another free slot at once, and with none it takes one again after 5 s,
+  this slot or another but never one refused for its volume's size. All its tries together wait at
   most 5 minutes (`fly::SLOT_LIMIT`, a choice: simee's own check waits 900 s). Past it the job has no machine and its
   check says "no slot came in 5 minutes: mek's own limit", not a failure of the repository. A repository with no slots
   gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second

@@ -248,6 +248,80 @@ async fn mixed_slot_sizes_on_fly_are_reconciled_to_the_plan_541() {
     assert_eq!(slots::monthly_held(&plans, &done.left, "o"), crate::money::Cents(3_000), "200 GB at $0.15");
 }
 
+/// #541's tests, each with a plan that names a repository (review of #545).
+#[tokio::test]
+async fn a_lower_count_destroys_the_slots_past_it_machine_first() {
+    let fly = FakeFly::default();
+    let kept = put(&fly, 0, 10, Some("stopped"));
+    let one = put(&fly, 1, 10, Some("stopped"));
+    let two = put(&fly, 2, 10, None);
+    let (p, _) = provider(&fly, "o/r=1:10");
+    let done = p.reconcile().await.expect("reconciled");
+    let destroyed = lock(&fly.0).destroyed.clone();
+    assert_eq!(destroyed, [format!("machine {}", one.1.clone().expect("m")), format!("volume {}", one.0), format!("volume {}", two.0)]);
+    assert_eq!(done.left, [(slots::volume(&slots::name("o/r", 0)), 10)]);
+    assert!(lock(&fly.0).volumes.iter().any(|v| v.id == kept.0));
+    let again = p.reconcile().await.expect("again");
+    assert!(again.machines.is_empty() && again.volumes.is_empty(), "nothing left to do: {again:?}");
+}
+
+#[tokio::test]
+async fn a_held_slot_and_a_running_machine_are_never_destroyed() {
+    let fly = FakeFly::default();
+    put(&fly, 0, 100, Some("stopped"));
+    put(&fly, 1, 100, Some("started"));
+    put(&fly, 2, 100, Some("stopping"));
+    let (p, slots) = provider(&fly, "o/r=2:50");
+    let held = slots.take("o/r").expect("slot 0");
+    let done = p.reconcile().await.expect("reconciled");
+    assert!(lock(&fly.0).destroyed.is_empty(), "{done:?}");
+    let mut why: Vec<&str> = done.kept.iter().map(|(_, why)| *why).collect();
+    why.sort_unstable();
+    assert_eq!(why, ["a job holds it", "its machine isn't stopped", "its machine isn't stopped"]);
+    assert_eq!(done.left.len(), 3, "all still booked");
+    slots.release(&held, false);
+}
+
+#[tokio::test]
+async fn a_volume_or_machine_mek_didnt_name_is_never_touched() {
+    let fly = FakeFly::default();
+    {
+        let mut w = lock(&fly.0);
+        for name in ["data", "mek_cache", "mek_F0985D381EA2_0", "mek_f0985d381ea2_01", "mek_f0985d381ea2"] {
+            w.volumes.push(Vol { id: format!("vol_{}", name.len()), name: name.to_owned(), gb: 100, attached: None });
+        }
+        w.machines.push(Mach { id: "m1".to_owned(), slot: Some("custom".to_owned()), state: "stopped".to_owned(), volume: None });
+        w.machines.push(Mach { id: "m2".to_owned(), slot: None, state: "stopped".to_owned(), volume: None });
+        // The spares keep their pool, whatever their count.
+        let spare = slots::name(super::SPARE_POOL, 7);
+        w.machines.push(Mach { id: "m3".to_owned(), slot: Some(spare), state: "stopped".to_owned(), volume: None });
+    }
+    let (p, _) = provider(&fly, "o/r=1:10");
+    let done = p.reconcile().await.expect("reconciled");
+    assert!(lock(&fly.0).destroyed.is_empty(), "{done:?}");
+    assert!(done.left.is_empty(), "none of them is a slot's: {done:?}");
+}
+
+/// Review of #545: a job that must have a slot isn't stuck on one of another size while a slot of the plan's is free.
+#[tokio::test(start_paused = true)]
+async fn a_must_job_takes_the_free_slot_of_the_plans_size_not_the_wrong_one_again() {
+    let fly = FakeFly::default();
+    let (_, wrong) = put(&fly, 0, 100, Some("stopped"));
+    put(&fly, 1, 50, None);
+    let (p, slots) = provider(&fly, "o/r=2:50");
+    p.slot_volumes().await.expect("listed");
+    let mut must = job("a");
+    must.pool = Some(Pool { repo: "o/r".to_owned(), kind: "bazel".to_owned(), wait: Wait::Always });
+    let id = p.start(&must).await.expect("on slot 1");
+    let w = lock(&fly.0);
+    let on = w.machines.iter().find(|m| m.id == id.0).expect("its machine");
+    assert_eq!(on.slot.as_deref(), Some(slots::name("o/r", 1).as_str()), "{:?}", w.machines);
+    assert_eq!(w.machines.iter().find(|m| Some(&m.id) == wrong.as_ref()).map(|m| m.state.as_str()), Some("stopped"));
+    assert_eq!(w.machines.len(), 2, "no clean machine: {:?}", w.machines);
+    drop(w);
+    assert_eq!(slots.take("o/r").map(|t| t.n), Some(0), "slot 0 given back");
+}
+
 /// Review of #545: an unset, empty or `","` `MEK_MACHINE_SLOTS` is a plan of no repository, never "keep no slot".
 #[tokio::test]
 async fn a_plan_of_no_repository_destroys_nothing() {

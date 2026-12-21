@@ -10,7 +10,7 @@
 //! and machines.
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -261,6 +261,11 @@ impl Slots {
     /// A free slot of `repo` for a job of `kind`, now held: the one that last took a job of that kind when it is
     /// free (its build is warm for the same target and features), else one that has taken none, else any.
     pub fn take_for(&self, repo: &str, kind: &str) -> Option<Taken> {
+        self.take_for_except(repo, kind, &BTreeSet::new())
+    }
+
+    /// [`Slots::take_for`], never slot `n` for an `n` in `skip`: one this job's start was refused.
+    pub fn take_for_except(&self, repo: &str, kind: &str, skip: &BTreeSet<u8>) -> Option<Taken> {
         let repo = repo.to_ascii_lowercase();
         let gb = self.plans.get(&repo)?.gb;
         let mut held = mek_core::clock::lock(&self.held);
@@ -270,7 +275,11 @@ impl Slots {
             None => 1,
             Some(_) => 2,
         };
-        let (n, slot) = slots.iter_mut().enumerate().filter(|(_, s)| !s.busy).min_by_key(|(n, s)| (rank(s), *n))?;
+        let (n, slot) = slots
+            .iter_mut()
+            .enumerate()
+            .filter(|(n, s)| !s.busy && u8::try_from(*n).is_ok_and(|n| !skip.contains(&n)))
+            .min_by_key(|(n, s)| (rank(s), *n))?;
         slot.busy = true;
         if !kind.is_empty() {
             slot.last = Some(kind.to_owned());
@@ -286,13 +295,19 @@ impl Slots {
 
     /// [`Slots::take_waiting`] for a job of `kind` ([`Slots::take_for`]).
     pub async fn take_waiting_for(&self, repo: &str, kind: &str) -> Option<Taken> {
+        self.take_waiting_except(repo, kind, &BTreeSet::new()).await
+    }
+
+    /// [`Slots::take_waiting_for`], never a slot in `skip` ([`Slots::take_for_except`]): it waits on while every
+    /// other slot is busy, and for ever when `skip` has them all.
+    pub async fn take_waiting_except(&self, repo: &str, kind: &str, skip: &BTreeSet<u8>) -> Option<Taken> {
         if !self.plans.contains_key(&repo.to_ascii_lowercase()) {
             return None;
         }
         loop {
             // Made before the look, so a release between the two still wakes it.
             let freed = self.freed.notified();
-            if let Some(taken) = self.take_for(repo, kind) {
+            if let Some(taken) = self.take_for_except(repo, kind, skip) {
                 return Some(taken);
             }
             freed.await;
