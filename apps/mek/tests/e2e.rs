@@ -1084,6 +1084,13 @@ fn hosting_files_agree() {
     let rune_rev = |text: &str, prefix: &str| text.lines().find_map(|l| Some(l.split_once(prefix)?.1.get(..40)?.to_owned()));
     let pinned = rune_rev(&repo_file("app/Cargo.toml"), "rev = \"").expect("app/Cargo.toml pins Rune");
     assert_eq!(rune_rev(&image, "ARG RUNE_REV=").as_deref(), Some(pinned.as_str()), "{dockerfile} builds the app with the Rune it pins");
+    // The web build compiles the app once per GPU variant: the fallback with the first one's LTO shares every
+    // dependency with it (docs/hosting.md, "The web app's build"). The deploy's key is that script's.
+    assert!(image.contains("--dual-gpu --webgl-lto fat "), "{dockerfile} gives both wasm variants one profile");
+    assert!(
+        deploy.contains("key=\"$(scripts/ci/web-key.sh)\"") && repo_root().join("scripts/ci/web-key.sh").is_file(),
+        "deploy.yml keys the app by its inputs"
+    );
     for name in ["DATABASE_URL", "DATABASE_URL_DIRECT"] {
         assert!(hosting.contains(&format!("s/^/{name}=/")), "docs/hosting.md has no command that sets {name}");
         assert!(!fly.contains(&format!("{name} =")), "{name} is a secret, not a fly.toml setting");
@@ -2601,11 +2608,102 @@ async fn trust_ladder_on_test_backend() {
             test_migrator(Some(db)).up_all().await.expect("migrations");
             let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
             let conn = pool.get().await.expect("conn");
-            conn.execute("TRUNCATE mek_trust, mek_action RESTART IDENTITY", &[]).await.expect("truncate");
+            conn.execute("TRUNCATE mek_trust, mek_trust_transfer, mek_action RESTART IDENTITY", &[]).await.expect("truncate");
             drop(conn);
             let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
             let actions = action::PgStore::new(pool.clone(), clock.clone());
             trust::conformance::run(&trust::PgStore::new(pool, clock), &actions).await;
+        }
+    }
+}
+
+/// Who installs the App is the tenant's first owner, once: deliveries repeat, come late, and a tenant that
+/// has an owner keeps it. Runs on the stores the contract suite runs on.
+async fn installation_founds_the_first_owner(trust: Arc<dyn mek_settings::trust::Store>) {
+    use mek_github::fake::{FakeGithub, installation_event, sign};
+    use mek_github::{Answer, Signature};
+    use mek_settings::action::Name;
+    use mek_settings::trust::Level;
+    use serde_json::json;
+    let pem = mek_testkit::rsa_key();
+    let github = Arc::new(FakeGithub::new(&pem, Arc::new(mek_core::clock::System)));
+    let settings = FakeGithub::settings(&pem, "https://api.github.com");
+    // GitHub says olive owns acme, and oscar is only a member: an organization's first owner is who GitHub confirms.
+    github.member("acme", "olive", "admin", "active");
+    github.member("acme", "oscar", "member", "active");
+    let (receiver, _worker) = mek_github::start(settings, github, Arc::new(mek_core::clock::System), mek_core::retry::Instant::default());
+    let receiver = receiver.with_founding(trust.clone(), mek_github::fake::NeverFires);
+    let deliver = async |event: &serde_json::Value| {
+        let body = event.to_string().into_bytes();
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        receiver.deliver(&signature, Some(b"installation"), None, &body).await
+    };
+    let level = async |tenant: &str, who: &str| {
+        trust.level(&Name::new(tenant).expect("name"), &Name::new(who).expect("name")).await.expect("a level")
+    };
+    let sender = |login: &str, id: u64, kind: &str| json!({"login": login, "id": id, "type": kind});
+
+    // Only a `created` installation makes an owner; a bot, or a body that is no installation, makes nobody.
+    assert_eq!(deliver(&installation_event("deleted")).await, Answer::Ignored);
+    let mut bot = installation_event("created");
+    bot["sender"] = sender("some-app[bot]", 5, "Bot");
+    assert_eq!(deliver(&bot).await, Answer::Ignored);
+    let mut wrong = installation_event("created");
+    wrong["sender"]["id"] = json!("two");
+    assert_eq!(deliver(&wrong).await, Answer::Malformed);
+    assert_eq!(level("acme", "olive").await, Level::Stranger);
+
+    // The installer is the owner; the owner who approves a member's request, not the member.
+    let mut approved = installation_event("created");
+    approved["requester"] = sender("max", 9, "User");
+    assert_eq!(deliver(&approved).await, Answer::Ignored);
+    assert_eq!(level("acme", "olive").await, Level::Owner);
+    assert_eq!(level("acme", "max").await, Level::Stranger);
+
+    // A repeat changes nothing, and the tenant keeps its owner when the App is installed again by another.
+    assert_eq!(deliver(&installation_event("created")).await, Answer::Ignored);
+    let mut again = installation_event("created");
+    again["sender"] = sender("oscar", 3, "User");
+    assert_eq!(deliver(&installation_event("deleted")).await, Answer::Ignored);
+    assert_eq!(deliver(&again).await, Answer::Ignored);
+    assert_eq!(level("acme", "olive").await, Level::Owner);
+    assert_eq!(level("acme", "oscar").await, Level::Stranger);
+    let members = trust.members(&Name::new("acme").expect("name")).await.expect("members");
+    assert_eq!(members, vec![(Name::new("olive").expect("name"), Level::Owner)]);
+
+    // Another tenant is its own.
+    let mut other = installation_event("created");
+    other["installation"]["account"] = sender("zed", 4, "User");
+    other["sender"] = sender("zed", 4, "User");
+    assert_eq!(deliver(&other).await, Answer::Ignored);
+    assert_eq!(level("zed", "zed").await, Level::Owner);
+
+    // The signature comes first: a delivery that isn't signed makes nobody.
+    let unsigned = Signature::parse(format!("sha256={}", "0".repeat(64)).as_bytes()).expect("a signature");
+    let mut third = installation_event("created");
+    third["installation"]["account"] = sender("late", 6, "User");
+    third["sender"] = sender("late", 6, "User");
+    let third = third.to_string().into_bytes();
+    assert_eq!(receiver.deliver(&unsigned, Some(b"installation"), None, &third).await, Answer::Unsigned);
+    assert_eq!(level("late", "late").await, Level::Stranger);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installation_founds_the_first_owner_on_test_backend() {
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    installation_founds_the_first_owner(Arc::new(trust::MemStore::new(actions))).await;
+    #[cfg(feature = "postgres")]
+    {
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+            let conn = pool.get().await.expect("conn");
+            conn.execute("TRUNCATE mek_trust, mek_action RESTART IDENTITY", &[]).await.expect("truncate");
+            drop(conn);
+            let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+            installation_founds_the_first_owner(Arc::new(trust::PgStore::new(pool, clock))).await;
         }
     }
 }
@@ -3016,6 +3114,134 @@ async fn vouches_on_test_backend() {
     }
 }
 
+/// The limit of a vetted person's report (mek#482), on memory and on Postgres, with requests at once: six
+/// vetted people report one person together and one limit runs; a lift against a report
+/// that starts one leaves either a lifted limit or a running one, never a lift that didn't take; a reporter
+/// lowered while reporting leaves no limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limits_at_once_on_test_backend() {
+    use mek_settings::action::{Name, Principal};
+    use mek_settings::trust::Level;
+    use mek_settings::vouch::{Project, RecordError, Refused, Statement, Store, conformance};
+
+    async fn at_once(store: Arc<dyn Store>, trust: Arc<dyn mek_settings::trust::Store>) {
+        let name = |n: &str| Name::new(n).expect("name");
+        let acme = name("acme");
+        let project = Project::parse("acme/limits-race").expect("project");
+        for who in ["lr-a", "lr-b", "lr-c", "lr-d", "lr-e", "lr-f", "lr-low"] {
+            conformance::level(trust.as_ref(), who, Level::Vetted).await;
+        }
+        conformance::level(trust.as_ref(), "lr-max", Level::Maintainer).await;
+        let report = |by: &str, about: &str| {
+            Statement::report(project.clone(), &Principal::person(name(by)), &name(about), "rude").expect("a report")
+        };
+
+        // Six at once about one person: all are stored, and one limit runs, carried by the first of them.
+        let tries: Vec<_> = ["lr-a", "lr-b", "lr-c", "lr-d", "lr-e", "lr-f"]
+            .into_iter()
+            .map(|by| {
+                let (store, statement) = (store.clone(), report(by, "lr-tia"));
+                tokio::spawn(async move { store.record(&statement).await })
+            })
+            .collect();
+        let mut recorded = Vec::new();
+        for t in tries {
+            recorded.push(t.await.expect("task").expect("recorded"));
+        }
+        let first = recorded.iter().min_by_key(|e| (e.at_ms, e.id)).expect("six");
+        let running = store.limit_of(&acme, &name("lr-tia")).await.expect("limit").expect("limited");
+        assert_eq!((running.report, running.until_ms), (first.id, first.at_ms.saturating_add(mek_settings::vouch::LIMIT_MS)));
+
+        // A lift against the report that starts a limit: lifted, or not there yet and then running.
+        for i in 0..6 {
+            let subject = format!("lr-s{i}");
+            let (lifting, reporting) = {
+                let (s1, s2, tenant, who, maintainer) =
+                    (store.clone(), store.clone(), acme.clone(), name(&subject), Principal::person(name("lr-max")));
+                let statement = report("lr-a", &subject);
+                (
+                    tokio::spawn(async move { s1.lift(&tenant, &who, &maintainer).await }),
+                    tokio::spawn(async move { s2.record(&statement).await }),
+                )
+            };
+            let (lifted, entry) = (lifting.await.expect("task"), reporting.await.expect("task").expect("recorded"));
+            assert!(entry.statement.limit().is_some(), "{subject}: nobody limits them yet");
+            let now = store.limit_of(&acme, &name(&subject)).await.expect("limit");
+            match lifted {
+                Ok(limit) => {
+                    assert_eq!(limit.report, entry.id);
+                    assert_eq!(now, None, "{subject}: what was lifted stays lifted");
+                }
+                Err(RecordError::Refused(Refused::NotLimited)) => assert_eq!(now.map(|l| l.report), Some(entry.id), "{subject}"),
+                Err(e) => panic!("{subject}: {e}"),
+            }
+        }
+
+        // A reporter lowered while reporting: whichever came first, nobody is limited after.
+        let lowering = {
+            let trust = trust.clone();
+            tokio::spawn(async move {
+                trust.change(&name("acme"), &Principal::person(name("olive")), &name("lr-low"), Level::Stranger).await.map(|_| ())
+            })
+        };
+        let reporting = {
+            let (store, statement) = (store.clone(), report("lr-low", "lr-ira"));
+            tokio::spawn(async move { store.record(&statement).await })
+        };
+        lowering.await.expect("task").expect("lowered");
+        reporting.await.expect("task").expect("recorded");
+        assert_eq!(store.limit_of(&acme, &name("lr-ira")).await.expect("limit"), None);
+    }
+
+    let clock = mek_core::clock::Fake::default();
+    let actions = Arc::new(mek_settings::action::MemStore::new(Arc::new(clock.clone())));
+    let trust = Arc::new(mek_settings::trust::MemStore::new(actions.clone()));
+    let mem = Arc::new(mek_settings::vouch::MemStore::new(Arc::new(clock.clone()), actions.clone(), trust.clone()));
+    at_once(mem, trust).await;
+    #[cfg(feature = "postgres")]
+    {
+        let Some(db) = test_database().await else { return };
+        test_migrator(Some(&db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
+        let clock = mek_core::clock::Fake::default();
+        let store = Arc::new(mek_settings::vouch::PgStore::new(pool.clone(), Arc::new(clock.clone())));
+        let trust = Arc::new(mek_settings::trust::PgStore::new(pool.clone(), Arc::new(clock.clone())));
+        at_once(store, trust).await;
+    }
+}
+
+/// Whatever is done to the reports about one person, on memory and on Postgres: limited 24 hours in 48 at most, a lift
+/// final (`vouch::conformance::limit_run`, docs/vouching.md).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_keep_to_24_in_48_on_test_backend() {
+    use mek_settings::vouch::conformance;
+    let clock = mek_core::clock::Fake::default();
+    let actions = Arc::new(mek_settings::action::MemStore::new(Arc::new(clock.clone())));
+    let trust = Arc::new(mek_settings::trust::MemStore::new(actions.clone()));
+    let mem = mek_settings::vouch::MemStore::new(Arc::new(clock.clone()), actions, trust.clone());
+    for seed in 0..40 {
+        let ops = conformance::limit_ops(seed);
+        if let Err(e) = conformance::limit_run(&mem, &clock, trust.as_ref(), &format!("m{seed}"), &ops).await {
+            panic!("memory, seed {seed}: {e}\n{ops:?}");
+        }
+    }
+    #[cfg(feature = "postgres")]
+    {
+        let Some(db) = test_database().await else { return };
+        test_migrator(Some(&db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+        let clock = mek_core::clock::Fake::default();
+        let store = mek_settings::vouch::PgStore::new(pool.clone(), Arc::new(clock.clone()));
+        let trust = mek_settings::trust::PgStore::new(pool.clone(), Arc::new(clock.clone()));
+        for seed in [0, 1, 31] {
+            let ops = conformance::limit_ops(seed);
+            if let Err(e) = conformance::limit_run(&store, &clock, &trust, &format!("p{seed}"), &ops).await {
+                panic!("postgres, seed {seed}: {e}\n{ops:?}");
+            }
+        }
+    }
+}
+
 /// Changes of level at once, on any store: each is judged on the levels at its turn, so a maintainer
 /// demoted while promoting loses exactly the changes that came after, nobody is made an owner whoever
 /// asks, and nobody changes their own level however many ask together.
@@ -3158,9 +3384,379 @@ async fn trust_changes_at_once_on_test_backend() {
     }
 }
 
+/// The tenant's lock held by a test on a real Postgres, so that the steps spawned together queue on it.
+#[cfg(feature = "postgres")]
+type Queued = Option<(mek_db::pg::Pool, String)>;
+#[cfg(not(feature = "postgres"))]
+type Queued = Option<std::convert::Infallible>;
+
+type Job<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// Runs `jobs` at once and answers what each returned, in order. With `queued` (a real Postgres) they are
+/// first made to wait on the tenant's lock together, and let go at once.
+async fn at_once<T: Send + 'static>(queued: &Queued, jobs: Vec<Job<T>>) -> Vec<T> {
+    #[cfg(feature = "postgres")]
+    if let Some((pool, tenant)) = queued {
+        let mut holder = pool.get().await.expect("conn");
+        let tx = holder.transaction().await.expect("tx");
+        hold_trust_lock(&tx, tenant).await;
+        let waiting = i64::try_from(jobs.len()).expect("a few");
+        let handles: Vec<_> = jobs.into_iter().map(tokio::spawn).collect();
+        pg_lock_waiters(pool, waiting, "the steps to wait on the tenant's lock").await;
+        tx.commit().await.expect("let go");
+        let mut out = Vec::new();
+        for handle in handles {
+            out.push(handle.await.expect("join"));
+        }
+        return out;
+    }
+    let _ = queued;
+    let handles: Vec<_> = jobs.into_iter().map(tokio::spawn).collect();
+    let mut out = Vec::new();
+    for handle in handles {
+        out.push(handle.await.expect("join"));
+    }
+    out
+}
+
+type TrustStore = Arc<dyn mek_settings::trust::Store>;
+type Step = fn(TrustStore, mek_settings::action::Name) -> Job<Result<(), mek_settings::trust::ChangeError>>;
+
+fn named(n: &str) -> mek_settings::action::Name {
+    mek_settings::action::Name::new(n).expect("name")
+}
+
+fn the(n: &str) -> mek_settings::action::Principal {
+    mek_settings::action::Principal::person(named(n))
+}
+
+fn start_max(t: TrustStore, tenant: mek_settings::action::Name) -> Job<Result<(), mek_settings::trust::ChangeError>> {
+    Box::pin(async move { t.start_transfer(&tenant, &the("olive"), &named("max")).await.map(|_| ()) })
+}
+
+fn start_mia(t: TrustStore, tenant: mek_settings::action::Name) -> Job<Result<(), mek_settings::trust::ChangeError>> {
+    Box::pin(async move { t.start_transfer(&tenant, &the("olive"), &named("mia")).await.map(|_| ()) })
+}
+
+fn accept_max(t: TrustStore, tenant: mek_settings::action::Name) -> Job<Result<(), mek_settings::trust::ChangeError>> {
+    Box::pin(async move { t.accept_transfer(&tenant, &the("max")).await.map(|_| ()) })
+}
+
+fn accept_mia(t: TrustStore, tenant: mek_settings::action::Name) -> Job<Result<(), mek_settings::trust::ChangeError>> {
+    Box::pin(async move { t.accept_transfer(&tenant, &the("mia")).await.map(|_| ()) })
+}
+
+fn withdraw(t: TrustStore, tenant: mek_settings::action::Name) -> Job<Result<(), mek_settings::trust::ChangeError>> {
+    Box::pin(async move { t.withdraw_transfer(&tenant, &the("olive")).await.map(|_| ()) })
+}
+
+fn lower_max(t: TrustStore, tenant: mek_settings::action::Name) -> Job<Result<(), mek_settings::trust::ChangeError>> {
+    use mek_settings::trust::Level;
+    Box::pin(async move { t.change(&tenant, &the("olive"), &named("max"), Level::Collaborator).await.map(|_| ()) })
+}
+
+/// A tenant for the transfer tests to race in: olive the owner, max and mia maintainers.
+struct Round {
+    trust: TrustStore,
+    actions: Arc<dyn mek_settings::action::Store>,
+    tenant: mek_settings::action::Name,
+    /// Whether the steps are made to wait on the tenant's lock together first (a real Postgres).
+    queued: Queued,
+    /// Whether the steps are spawned in the reverse order.
+    flipped: bool,
+}
+
+impl Round {
+    async fn new(trust: &TrustStore, actions: &Arc<dyn mek_settings::action::Store>, tenant: &str, queued: Queued, flipped: bool) -> Round {
+        use mek_settings::trust::Level;
+        let tenant = named(tenant);
+        trust.found(&tenant, &named("olive")).await.expect("found");
+        for who in ["max", "mia"] {
+            for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
+                trust.change(&tenant, &the("olive"), &named(who), to).await.expect("one step");
+            }
+        }
+        Round { trust: trust.clone(), actions: actions.clone(), tenant, queued, flipped }
+    }
+
+    /// Runs the steps at once, in the order of the round, and answers each one's result in the order given.
+    async fn race(&self, mut steps: Vec<Step>) -> Vec<Result<(), mek_settings::trust::ChangeError>> {
+        if self.flipped {
+            steps.reverse();
+        }
+        let jobs = steps.iter().map(|f| f(self.trust.clone(), self.tenant.clone())).collect();
+        let mut done = at_once(&self.queued, jobs).await;
+        if self.flipped {
+            done.reverse();
+        }
+        done
+    }
+
+    async fn owners(&self) -> Vec<String> {
+        let members = self.trust.members(&self.tenant).await.expect("members");
+        members.into_iter().filter(|(_, l)| *l == mek_settings::trust::Level::Owner).map(|(w, _)| w.as_str().to_owned()).collect()
+    }
+
+    async fn count(&self, what: &str) -> usize {
+        let log = self.actions.log(&mek_settings::trust::transfer_target(&self.tenant), 100).await.expect("log");
+        log.iter().filter(|e| e.action.what == what).count()
+    }
+
+    async fn none_open(&self) {
+        assert_eq!(self.trust.transfer(&self.tenant).await.expect("transfer"), None);
+    }
+}
+
+/// What a refused step was refused with; `None` if it was accepted. Anything but a refusal is a failure.
+fn refusal(r: &Result<(), mek_settings::trust::ChangeError>) -> Option<mek_settings::trust::Refused> {
+    match r {
+        Ok(()) => None,
+        Err(mek_settings::trust::ChangeError::Refused(why)) => Some(why.clone()),
+        Err(e) => panic!("the store failed: {e}"),
+    }
+}
+
+/// Two starts at once, to two people: both are made, one is what stands, and only its person accepts, even
+/// when both try at once.
+async fn two_starts_and_two_accepts_at_once(r: &Round) {
+    use mek_settings::trust::{ACCEPT, Refused, START};
+    let done = r.race(vec![start_max, start_mia]).await;
+    assert!(done.iter().all(Result::is_ok), "{done:?}");
+    let open = r.trust.transfer(&r.tenant).await.expect("transfer").expect("one stands");
+    assert_eq!((r.count(START).await, r.owners().await), (2, vec!["olive".to_owned()]));
+    let both = r.race(vec![accept_max, accept_mia]).await;
+    let (won, lost): (Vec<_>, Vec<_>) = both.iter().partition(|x| x.is_ok());
+    assert_eq!((won.len(), lost.len()), (1, 1), "one wins: {both:?}");
+    assert_eq!(refusal(lost[0]), Some(Refused::NotTheNewOwner));
+    assert_eq!(r.owners().await, vec![open.to.as_str().to_owned()], "the one named won");
+    r.none_open().await;
+    assert_eq!(r.count(ACCEPT).await, 1);
+}
+
+/// Two accepts of one transfer at once: one swaps the owners, the other finds it gone.
+async fn two_accepts_of_one_at_once(r: &Round) {
+    use mek_settings::trust::{ACCEPT, Level, Refused};
+    r.trust.start_transfer(&r.tenant, &the("olive"), &named("max")).await.expect("start");
+    let both = r.race(vec![accept_max, accept_max]).await;
+    let (won, lost): (Vec<_>, Vec<_>) = both.iter().partition(|x| x.is_ok());
+    assert_eq!((won.len(), lost.len()), (1, 1), "one wins: {both:?}");
+    assert_eq!(refusal(lost[0]), Some(Refused::NotTheNewOwner));
+    assert_eq!(r.owners().await, ["max"]);
+    assert_eq!(r.trust.level(&r.tenant, &named("olive")).await.expect("level"), Level::Maintainer);
+    assert_eq!(r.count(ACCEPT).await, 1);
+}
+
+/// An accept against a withdrawal: exactly one wins, and the owner is whoever the winner left.
+async fn an_accept_and_a_withdrawal_at_once(r: &Round) {
+    use mek_settings::trust::{ACCEPT, WITHDRAW};
+    r.trust.start_transfer(&r.tenant, &the("olive"), &named("max")).await.expect("start");
+    let both = r.race(vec![accept_max, withdraw]).await;
+    let (accepted, withdrawn) = (both[0].is_ok(), both[1].is_ok());
+    assert!(accepted != withdrawn, "exactly one wins: {both:?}");
+    assert_eq!(r.owners().await, [if accepted { "max" } else { "olive" }]);
+    assert_eq!((r.count(ACCEPT).await, r.count(WITHDRAW).await), (usize::from(accepted), usize::from(withdrawn)));
+    r.none_open().await;
+}
+
+/// An accept against a change of the new owner's level: if the change comes first the transfer is ended and
+/// the accept refused; if the accept does, the old owner is a maintainer and can't change the owner.
+async fn an_accept_and_a_change_of_level_at_once(r: &Round) {
+    use mek_settings::trust::{Level, Refused};
+    r.trust.start_transfer(&r.tenant, &the("olive"), &named("max")).await.expect("start");
+    let both = r.race(vec![accept_max, lower_max]).await;
+    let (accept, lower) = (&both[0], &both[1]);
+    assert!(accept.is_ok() != lower.is_ok(), "exactly one wins: {both:?}");
+    if accept.is_ok() {
+        assert_eq!(refusal(lower), Some(Refused::OwnerStays));
+        assert_eq!(r.owners().await, ["max"]);
+    } else {
+        assert_eq!(refusal(accept), Some(Refused::NotTheNewOwner));
+        assert_eq!(r.owners().await, ["olive"]);
+        assert_eq!(r.trust.level(&r.tenant, &named("max")).await.expect("level"), Level::Collaborator);
+    }
+    r.none_open().await;
+}
+
+/// Steps of an ownership transfer at once (mek#492), a few rounds each way round so that each outcome comes
+/// up. Whatever the order, one wins and the other finds the transfer gone or the levels changed; there is
+/// one owner, the log holds what won, and nothing is half done. `queued` makes the steps of a round wait on
+/// the tenant's lock together (a real Postgres).
+async fn transfers_at_once(
+    trust: TrustStore,
+    actions: Arc<dyn mek_settings::action::Store>,
+    rounds: usize,
+    queued: impl Fn(&str) -> Queued,
+) {
+    for n in 0..rounds {
+        let round = async |k: usize| {
+            let tenant = format!("transfer-{n}-{k}");
+            Round::new(&trust, &actions, &tenant, queued(&tenant), n % 2 == 1).await
+        };
+        two_starts_and_two_accepts_at_once(&round(0).await).await;
+        two_accepts_of_one_at_once(&round(1).await).await;
+        an_accept_and_a_withdrawal_at_once(&round(2).await).await;
+        an_accept_and_a_change_of_level_at_once(&round(3).await).await;
+    }
+}
+
+/// Transfers of ownership at once, in memory and on Postgres (on a real server the steps wait on the tenant's
+/// lock together first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfers_at_once_on_test_backend() {
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    transfers_at_once(Arc::new(trust::MemStore::new(actions.clone())), actions, 6, |_| None).await;
+    #[cfg(feature = "postgres")]
+    if let Some((db, pool, trust, actions)) = trust_on_test_backend().await {
+        let observed = !db.skips_wait_observation("steps of a transfer waiting on the tenant's lock");
+        transfers_at_once(trust, Arc::new(actions), 2, |tenant| observed.then(|| (pool.clone(), tenant.to_owned()))).await;
+    }
+}
+
+/// After a rollback, an offer whose person the version before lowered is not accepted, also once they are a
+/// maintainer again (review of mek#516): in memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_does_not_outlive_a_lowering_by_the_version_before_on_test_backend() {
+    use mek_settings::trust::conformance::an_offer_does_not_outlive_a_lowering_by_the_version_before as check;
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    check(&trust::MemStore::new(actions)).await;
+    #[cfg(feature = "postgres")]
+    if let Some((_db, _pool, trust, _)) = trust_on_test_backend().await {
+        check(trust.as_ref()).await;
+    }
+}
+
+/// The transfer's model (docs/platform.md) on the store, from fixed seeds: in memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_model_on_test_backend() {
+    use mek_settings::trust::conformance::{TransferOp, TransferStats, transfer_model};
+    use mek_settings::{action, trust};
+    /// A small generator of steps from a seed (a fixed sequence: no clock, no host randomness).
+    fn ops(seed: u64, steps: usize) -> Vec<TransferOp> {
+        let mut state = seed;
+        let mut next = move |n: u8| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            u8::try_from((state >> 33) % u64::from(n)).expect("below n")
+        };
+        (0..steps)
+            .map(|_| match next(10) {
+                0..=3 => TransferOp::Start { by: next(3), to: next(3) },
+                4 => TransferOp::Withdraw { by: next(5).min(2) },
+                5..=7 => TransferOp::Accept { by: next(4).min(2) },
+                _ => TransferOp::Change { by: next(3), who: next(3), level: next(5) },
+            })
+            .collect()
+    }
+    // Postgres answers each step's checks slowly: fewer, shorter runs there.
+    let run = async |store: &dyn trust::Store, actions: &dyn action::Store, label: &str, seeds: u64, steps: usize| {
+        let mut seen = TransferStats::default();
+        for seed in 0..seeds {
+            let stats = transfer_model(store, actions, &format!("{label}-{seed}"), &ops(seed, steps))
+                .await
+                .unwrap_or_else(|why| panic!("seed {seed}: {why}"));
+            seen = TransferStats {
+                started: seen.started + stats.started,
+                withdrawn: seen.withdrawn + stats.withdrawn,
+                accepted: seen.accepted + stats.accepted,
+                ended: seen.ended + stats.ended,
+                refused: seen.refused + stats.refused,
+            };
+        }
+        seen
+    };
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    let seen = run(&trust::MemStore::new(actions.clone()), actions.as_ref(), "mem", 12, 60).await;
+    assert!(seen.accepted > 0 && seen.withdrawn > 0 && seen.ended > 0 && seen.refused > 0, "the seeds cover each step: {seen:?}");
+    #[cfg(feature = "postgres")]
+    if let Some((_db, _pool, trust, actions)) = trust_on_test_backend().await {
+        let seen = run(trust.as_ref(), &actions, "pg", 3, 30).await;
+        assert!(seen.accepted > 0 && seen.refused > 0, "{seen:?}");
+    }
+}
+
 const PEOPLE_OLIVE: &str = "e2e-olive-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PEOPLE_MAX: &str = "e2e-max-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PEOPLE_NICK: &str = "e2e-nick-token-cccccccccccccccccccccccccccccccc";
+
+/// The owner hands the org to a maintainer through `mek` as a person at a terminal, and the maintainer
+/// accepts; the shown login is the one the ladder keys; strangers and agents are refused, an agent's `mek`
+/// before any request, and each step is in the action log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
+    use mek_settings::action::{self, Name, Principal, Store as _};
+    use mek_settings::trust::{self, Level, Store as _};
+    use serde_json::json;
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+    let actions = Arc::new(action::MemStore::new(clock.clone()));
+    let trust = Arc::new(trust::MemStore::new(actions.clone()));
+    let vouches = Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust.clone()));
+    let (acme, olive, max) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("max").expect("name"));
+    trust.found(&acme, &olive).await.expect("the installer is the first owner");
+    for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
+        trust.change(&acme, &Principal::person(olive.clone()), &max, to).await.expect("one step");
+    }
+    let tokens = mek_server::settings::ApiTokens::parse(&format!(
+        "user:olive acme admin {PEOPLE_OLIVE}\nuser:max acme maintain {PEOPLE_MAX}\nuser:nick acme triage {PEOPLE_NICK}"
+    ))
+    .expect("tokens");
+    let api = mek_server::people::PeopleApi::new(tokens, trust.clone(), vouches, actions.clone());
+    let state = AppState::new(Config { people: Some(api), ..Config::default() });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let server = srv.url("http", "");
+    let mek = async |token: &str, command: (&str, &str), args: Value| -> Result<String, String> {
+        let around = mek_cli::fake::Around::default().var("MEK_URL", &server).var("MEK_TOKEN", token).at_a_terminal();
+        let asked = mek_cli::Asked { host: Some("mek".to_owned()), repo: Some("acme/widgets".to_owned()) };
+        let ctx = mek_cli::connect(&asked, &around, mek_cli::Limits::TERMINAL, None, |_| ()).map_err(|e| e.to_string())?;
+        let operation = mek_cli::OPERATIONS.iter().find(|o| o.command == command).expect("an operation");
+        let Value::Object(args) = args else { panic!("arguments are an object") };
+        operation.call(&ctx, args).await.map(|answer| answer.text(0)).map_err(|e| e.to_string())
+    };
+
+    assert_eq!(mek(PEOPLE_OLIVE, ("transfer", "show"), json!({})).await.expect("show"), "no transfer is open\n");
+    // A stranger can't be named: the owner is told why. Nobody else is told anything.
+    let stranger = mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "nick"})).await.expect_err("a stranger");
+    assert!(stranger.contains("a maintainer already"), "{stranger}");
+    let by_max = mek(PEOPLE_MAX, ("transfer", "start"), json!({"to": "max"})).await.expect_err("not the owner");
+    let by_nick = mek(PEOPLE_NICK, ("transfer", "start"), json!({"to": "nobody-here"})).await.expect_err("not the owner");
+    assert!(by_max.contains("403") && by_max.contains("this token may not do that here"), "{by_max}");
+    assert_eq!(by_max, by_nick);
+    // The login is shown as the ladder keys it, which is who accepts.
+    let started = mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "Max"})).await.expect("started");
+    assert!(started.contains("user:olive trust.transfer.start") && started.contains("(maintainer, keyed as `max`)"), "{started}");
+    assert!(mek(PEOPLE_MAX, ("transfer", "show"), json!({})).await.expect("show").contains("olive hands the org to max"));
+    let nobody = mek(PEOPLE_NICK, ("transfer", "accept"), json!({})).await.expect_err("not named");
+    assert!(nobody.contains("403") && nobody.contains("this token may not do that here"), "a person who isn't named: {nobody}");
+    // A program without a terminal is an agent's: refused before any request, start and accept alike.
+    for (args, token) in [(vec!["transfer", "start", "max"], PEOPLE_OLIVE), (vec!["transfer", "accept"], PEOPLE_MAX)] {
+        let agent = std::process::Command::new(mek_bin())
+            .args(args)
+            .args(["--owner", "acme", "--server", &server])
+            .env("MEK_TOKEN", token)
+            .env("MEK_URL", &server)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run mek");
+        assert!(!agent.status.success() && String::from_utf8_lossy(&agent.stderr).contains("a person's credential"), "{agent:?}");
+    }
+    assert_eq!(trust.level(&acme, &max).await.expect("level"), Level::Maintainer, "the agents changed nothing");
+    // Withdrawn, started again, accepted.
+    assert!(mek(PEOPLE_OLIVE, ("transfer", "withdraw"), json!({})).await.expect("withdrawn").contains("withdrawn"));
+    assert!(mek(PEOPLE_MAX, ("transfer", "accept"), json!({})).await.is_err());
+    mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "max"})).await.expect("started again");
+    let done = mek(PEOPLE_MAX, ("transfer", "accept"), json!({})).await.expect("accepted");
+    assert!(done.contains("user:max trust.transfer.accept") && done.contains("max is the owner now, and olive a maintainer"), "{done}");
+    let list = mek(PEOPLE_MAX, ("trust", "list"), json!({})).await.expect("listed");
+    assert_eq!(list, "max  owner\nolive  maintainer\n");
+    assert!(mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "max"})).await.is_err(), "the old owner is a maintainer now");
+    let log = actions.log(&trust::transfer_target(&acme), 10).await.expect("log");
+    let steps: Vec<(&str, String)> = log.iter().map(|e| (e.action.what.as_str(), e.action.principal.to_string())).collect();
+    let by = |who: &str| format!("user:{who}");
+    assert_eq!(
+        steps,
+        [(trust::ACCEPT, by("max")), (trust::START, by("olive")), (trust::WITHDRAW, by("olive")), (trust::START, by("olive")),]
+    );
+}
 
 /// A maintainer changes a level and hides a report, through the API and through `mek` as a person at a
 /// terminal, and both are in the action log; an agent's `mek` refuses before any request.
@@ -3265,6 +3861,22 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     assert!(queue.contains("mek@nick about lee") && queue.contains("queued") && queue.contains("looked odd"), "{queue}");
     let usual = mek(PEOPLE_MAX, ("vouch", "list"), json!({"about": "lee"})).await.expect("list");
     assert_eq!(usual, "", "an agent's report is not among what maintainers read about lee");
+
+    // A vetted person's report limits the reported person for a day (mek#482), and a maintainer lifts it.
+    mek(PEOPLE_MAX, ("vouch", "report"), json!({"about": "nick", "reason": "rude"})).await.expect("reported");
+    let own = mek(PEOPLE_NICK, ("vouch", "limit"), json!({"about": "nick"})).await.expect("their own limit");
+    assert!(own.starts_with("nick is limited until ") && own.contains("(stranger)") && !own.contains("max"), "{own}");
+    let seen = mek(PEOPLE_MAX, ("vouch", "limit"), json!({"about": "nick"})).await.expect("a maintainer reads it");
+    assert!(seen.contains("report 3 in acme/widgets by max"), "{seen}");
+    let stopped = mek(PEOPLE_NICK, ("vouch", "add"), json!({"about": "lee"})).await.expect_err("limited");
+    assert!(stopped.contains("limited until") && !stopped.contains("max"), "{stopped}");
+    assert!(mek(PEOPLE_NICK, ("vouch", "lift"), json!({"about": "nick"})).await.expect_err("not theirs").contains("403"));
+    let lifted = mek(PEOPLE_MAX, ("vouch", "lift"), json!({"about": "nick"})).await.expect("lifted");
+    assert_eq!(lifted, "lifted the limit on nick (report 3)\n");
+    assert_eq!(mek(PEOPLE_NICK, ("vouch", "limit"), json!({"about": "nick"})).await.expect("read"), "nick is not limited\n");
+    mek(PEOPLE_NICK, ("vouch", "add"), json!({"about": "lee"})).await.expect("vouches again");
+    let said = mek(PEOPLE_MAX, ("vouch", "log"), json!({"id": 3})).await.expect("log");
+    assert!(said.contains("vouch.lift") && said.contains("user:max"), "{said}");
     srv.shutdown().await;
 }
 
@@ -3307,7 +3919,7 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     let list = ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets"]));
     assert_eq!(
         list,
-        "boxes     off    server\ntrust     local  tenant\nnav       solo   server\ngrotz     -      server\npackages  all    server\n"
+        "boxes     off       server\ntrust     local     tenant\nnav       solo      server\ngrotz     -         server\npackages  all       server\nlimit     stranger  server\n"
     );
     let json: Value =
         serde_json::from_str(&ok(settings_command(&server, SETTINGS_READER, &["list", "-R", "acme/widgets", "--json", "settings"])))
@@ -4626,4 +5238,78 @@ fn mek_tool_rustdoc_walks_the_files_of_a_submodule() {
     put(&root, "crates/user/data/words.txt", "bad");
     let out = mek_rustdoc(&root, &["user"], Some(&path));
     assert_eq!(out.status.code(), Some(1), "a file in the submodule: {}", text_of(&out));
+}
+
+/// `reach` leaves out the packages cargo excludes from a workspace, by cargo's rule for each form of an `exclude` and a
+/// `members` entry. Here cargo is asked, with `crates/a` a path dependency of the member `m` (which cargo makes a member
+/// itself, unless it is excluded): the tool agrees on every form, or, where it can't be sure (an absolute path, a drive
+/// or a backslash in `members`), keeps the crate in.
+#[test]
+fn cargo_metadata_agrees_with_reach_on_which_packages_a_workspace_excludes() {
+    let scratch = mek_testkit::Scratch::new("workspace-excludes");
+    let root = scratch.path();
+    for (dir, extra) in [("m", "[dependencies]\na = { path = \"../crates/a\" }\n"), ("crates/a", ""), ("crates/ab", "")] {
+        std::fs::create_dir_all(root.join(dir).join("src")).expect("dirs");
+        let name = dir.rsplit('/').next().unwrap_or(dir);
+        std::fs::write(
+            root.join(dir).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}"),
+        )
+        .expect("manifest");
+        std::fs::write(root.join(dir).join("src/lib.rs"), "").expect("lib");
+    }
+    let members_of = |manifest: &str| -> Option<Vec<String>> {
+        std::fs::write(root.join("Cargo.toml"), manifest).expect("root");
+        #[expect(clippy::disallowed_methods, reason = "asks cargo what a workspace's members are")]
+        let mut cargo = std::process::Command::new("cargo");
+        cargo.args(["metadata", "--offline", "--no-deps", "--format-version", "1"]);
+        let out = in_fixture(&mut cargo, root).output().expect("cargo metadata");
+        let json: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let ids = json["workspace_members"].as_array()?;
+        Some(ids.iter().filter_map(|i| i.as_str()?.split('#').next()?.rsplit('/').next().map(str::to_owned)).collect())
+    };
+    let mut asked = 0;
+    let mut check = |exclude: &str, members: &str| {
+        let manifest = format!("[workspace]\nmembers = [\"m\"{members}]\nexclude = [{exclude}]\nresolver = \"3\"\n");
+        let ours = mek_github::excluded_from_workspace(&manifest, "crates/a");
+        match members_of(&manifest) {
+            Some(cargo) => {
+                asked += 1;
+                let cargo_excludes = !cargo.contains(&"a".to_owned());
+                // Never leaves a package out that cargo keeps; and agrees wherever the tool is sure.
+                assert!(!ours || cargo_excludes, "the tool excludes what cargo keeps: exclude [{exclude}] members [\"m\"{members}]");
+                if !members.contains(['/', ':', '\\']) || members.contains("crates/*") {
+                    assert_eq!(ours, cargo_excludes, "exclude [{exclude}] members [\"m\"{members}]: cargo has {cargo:?}");
+                }
+            }
+            // cargo can't load a member that isn't there (an absolute or drive path): the tool keeps the crate.
+            None => assert!(!ours, "cargo refuses it, and the tool excludes: exclude [{exclude}] members [\"m\"{members}]"),
+        }
+    };
+    for form in [
+        "crates/a",
+        "/crates/a",
+        "./crates/a",
+        "crates/a/",
+        "crates//a",
+        "crates/./a",
+        "crates/../crates/a",
+        "crates/*",
+        "crates/a*",
+        "",
+        ".",
+        "C:/crates/a",
+        "crates\\a",
+        "crates",
+        "crates/a/src",
+        "../x",
+        "crates/ab",
+    ] {
+        check(&format!("\"{form}\""), "");
+    }
+    for form in ["crates/a", "/crates/a", "./crates/a", "crates/a/", "crates//a", "crates/*", "crates/../crates/a", "C:/crates/a", "", "."]
+    {
+        check("\"crates\"", &format!(", \"{form}\""));
+    }
+    assert!(asked >= 24, "cargo answered {asked} of the cases: the fixture is wrong");
 }

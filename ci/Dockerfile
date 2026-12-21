@@ -20,7 +20,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --profile "$PROFILE" -p mek --features "$FEATURES" && cp "target/$PROFILE/mek" /mek
 
 # The app's first frame as static HTML, light and dark (app/README.md, "First load"): a debug desktop
-# build lays the app out without a GPU (`--html`). Its own stage, so it builds beside the wasm.
+# build lays the app out without a GPU (`--html`). Its own stage, so it builds beside the wasm. Rune and the
+# rest build at opt-level 0 here, not the 2 that app/Cargo.toml gives a window you use: 214 s on a cold
+# builder where 500 s, and the same HTML byte for byte (docs/hosting.md, "The web app's build").
 FROM rust:1.100.1-slim-bookworm AS first
 WORKDIR /src
 COPY . .
@@ -29,7 +31,7 @@ RUN --mount=type=cache,id=first-cargo-registry,target=/usr/local/cargo/registry 
     --mount=type=cache,id=first-app-target,target=/src/app/target \
     cd app && mkdir /first \
     && for theme in light dark; do \
-        cargo run --locked -- --html "/first/$theme.html" --theme "$theme" \
+        cargo run --locked --config 'profile.dev.package."*".opt-level=0' -- --html "/first/$theme.html" --theme "$theme" \
             --html-widths 360,768,1024,1440 --html-template web/first-frame.html || exit 1; \
     done
 
@@ -66,7 +68,7 @@ RUN grep -q "rev = \"$RUNE_REV\"" app/Cargo.toml || { echo "app/Cargo.toml pins 
 RUN --mount=type=cache,id=web-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=web-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/app/target \
-    cd app && PATH="/tools/bin:$PATH" RUNE_CLI=/tools/bin/rune /rune/scripts/web-build.sh mek-app --split --dual-gpu --out /web
+    cd app && PATH="/tools/bin:$PATH" RUNE_CLI=/tools/bin/rune /rune/scripts/web-build.sh mek-app --split --dual-gpu --webgl-lto fat --out /web
 # The page with the first frame and the preloads, and a Brotli and a gzip copy of every file mek serves.
 COPY --from=first /first /first
 RUN python3 app/web/finish.py /web --first-light /first/light.html --first-dark /first/dark.html

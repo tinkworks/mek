@@ -17,8 +17,8 @@
 //! is unknown to [`Store::retract`]. While it stands it still holds its author's place.
 
 use super::{
-    Entry, Hidden, Kind, Level, MAX_REPORTS, MAX_REPORTS_IN_TENANT, Name, Principal, Project, QUEUED, RecordError, Refused, Statement,
-    Store, StoreError, author, now_ms, page, person,
+    Around, Entry, Hidden, Kind, Level, Limit, MAX_REPORTS, MAX_REPORTS_IN_TENANT, Name, Principal, Project, QUEUED, RecordError, Refused,
+    Statement, Store, StoreError, Strictness, author, now_ms, page, person, running,
 };
 use crate::action;
 use crate::store::Scope;
@@ -41,10 +41,42 @@ async fn trust_lock(tx: &impl GenericClient, tenant: &str) -> Result<(), RecordE
     Ok(())
 }
 
+/// The reports about `subject` in `tenant` that may carry a limit on them, oldest first. All of them: which one
+/// carries it is derived from every report that stands (`vouch::windows`), and a cut would change the answer.
+/// They are vetted people's reports about one person, found by the partial index on `(tenant, subject)`.
+async fn effects_of(tx: &impl GenericClient, tenant: &str, subject: &Name) -> Result<Vec<Entry>, RecordError> {
+    let rows = tx
+        .query(
+            &format!("SELECT {COLUMNS} FROM mek_vouch WHERE tenant = $1 AND subject = $2 AND limit_kind IS NOT NULL ORDER BY id"),
+            &[&tenant, &subject.as_str()],
+        )
+        .await
+        .map_err(failed)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.extend(entry(row).map_err(RecordError::Store)?);
+    }
+    Ok(out)
+}
+
+/// The limit that runs on `person` in `tenant` at `now`, with levels read in this transaction.
+async fn running_on(tx: &impl GenericClient, tenant: &str, person: &Name, now: u64) -> Result<Option<Limit>, RecordError> {
+    let found = effects_of(tx, tenant, person).await?;
+    let mut reporters = std::collections::BTreeMap::new();
+    for e in &found {
+        let who = e.statement.author.clone();
+        let level = level_in(tx, tenant, &who).await?;
+        reporters.insert(who, level);
+    }
+    let subject = level_in(tx, tenant, person).await?;
+    let refs: Vec<&Entry> = found.iter().collect();
+    Ok(running(&refs, now, subject, |n| reporters.get(n).copied().unwrap_or(Level::Stranger)))
+}
+
 /// The first key of an author's advisory lock in a project; the second is the `hashtext` of their name.
 const LOCK: i32 = 1_505_733_266;
 
-const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms, hidden_by, hidden_at_ms";
+const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms, hidden_by, hidden_at_ms, limit_kind, lifted_by, lifted_at_ms, first_hidden_at_ms";
 
 pub struct PgStore {
     pool: Pool,
@@ -81,20 +113,26 @@ fn entry(row: &Row) -> Result<Option<Entry>, String> {
         subject: name("subject")?,
         reason: row.get("reason"),
         queued,
+        limit: row.get::<_, Option<&str>>("limit_kind").map(Strictness::stored),
+        asks: Strictness::default(),
     };
     let retracted: Option<i64> = row.get("retracted_at_ms");
-    let hidden = match (row.get::<_, Option<&str>>("hidden_by"), row.get::<_, Option<i64>>("hidden_at_ms")) {
+    let who_when = |by: &str, at: &str| match (row.get::<_, Option<&str>>(by), row.get::<_, Option<i64>>(at)) {
         (Some(by), Some(at)) => {
-            Some(Hidden { by: Name::new(by).map_err(|e| e.to_string())?, at_ms: u64::try_from(at).map_err(|e| e.to_string())? })
+            Ok(Some(Hidden { by: Name::new(by).map_err(|e| e.to_string())?, at_ms: u64::try_from(at).map_err(|e| e.to_string())? }))
         }
-        _ => None,
+        _ => Ok::<_, String>(None),
     };
+    let hidden = who_when("hidden_by", "hidden_at_ms")?;
+    let lifted = who_when("lifted_by", "lifted_at_ms")?;
     Ok(Some(Entry {
         id: unsigned(row, "id")?,
         at_ms: unsigned(row, "at_ms")?,
         statement,
         retracted_at_ms: retracted.map(u64::try_from).transpose().map_err(|e| e.to_string())?,
         hidden,
+        lifted,
+        first_hidden_at_ms: row.get::<_, Option<i64>>("first_hidden_at_ms").map(u64::try_from).transpose().map_err(|e| e.to_string())?,
     }))
 }
 
@@ -108,9 +146,16 @@ impl Store for PgStore {
             // The tenant's trust lock first, then the author's: the level is read under the first, so it is
             // the level at the moment this is recorded, and no change of it runs between.
             trust_lock(&*tx, statement.project.owner()).await?;
-            let level =
-                if statement.by_agent() { Level::Stranger } else { level_in(&*tx, statement.project.owner(), &statement.author).await? };
-            let s = &statement.judged(level)?;
+            let tenant = statement.project.owner();
+            let level = if statement.by_agent() { Level::Stranger } else { level_in(&*tx, tenant, &statement.author).await? };
+            // The limit on the author, and the one that may start on the subject, are read in the same step.
+            let person = statement.person();
+            let own = running_on(&*tx, tenant, &person, at_ms).await?;
+            let around = Around {
+                limited: own.map(|l| (l.strictness, l.until_ms)),
+                subject_level: level_in(&*tx, tenant, &statement.subject).await?,
+            };
+            let s = &statement.judged(level, &around)?;
             let key = format!("{}/{}/{}", s.project.owner(), s.project.name(), s.author);
             tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &key]).await.map_err(failed)?;
             // A standing statement is answered first, as the memory store does, whatever the limits say.
@@ -142,8 +187,8 @@ impl Store for PgStore {
             }
             let row = tx
                 .query_opt(
-                    "INSERT INTO mek_vouch (at_ms, tenant, repository, kind, author, subject, reason) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                    "INSERT INTO mek_vouch (at_ms, tenant, repository, kind, author, subject, reason, limit_kind) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                      ON CONFLICT (tenant, repository, author, subject) WHERE retracted_at_ms IS NULL DO NOTHING RETURNING id",
                     &[
                         &signed(at_ms).map_err(RecordError::Store)?,
@@ -153,6 +198,7 @@ impl Store for PgStore {
                         &s.author.as_str(),
                         &s.subject.as_str(),
                         &s.reason,
+                        &s.limit.map(Strictness::name),
                     ],
                 )
                 .await
@@ -166,6 +212,8 @@ impl Store for PgStore {
                 statement: s.clone(),
                 retracted_at_ms: None,
                 hidden: None,
+                lifted: None,
+                first_hidden_at_ms: None,
             })
         })
     }
@@ -224,13 +272,16 @@ impl Store for PgStore {
                 .map_err(|e| RecordError::Store(e.to_string()))?;
             let (who, at) = if hide { (Some(author(by)?), Some(signed(at_ms).map_err(RecordError::Store)?)) } else { (None, None) };
             tx.execute(
-                "UPDATE mek_vouch SET hidden_by = $2, hidden_at_ms = $3 WHERE id = $1",
+                "UPDATE mek_vouch SET hidden_by = $2, hidden_at_ms = $3, first_hidden_at_ms = COALESCE(first_hidden_at_ms, $3) WHERE id = $1",
                 &[&key, &who.as_ref().map(Name::as_str), &at],
             )
             .await
             .map_err(failed)?;
             tx.commit().await.map_err(failed)?;
             entry.hidden = who.map(|by| Hidden { by, at_ms });
+            if hide {
+                entry.first_hidden_at_ms.get_or_insert(at_ms);
+            }
             Ok(entry)
         })
     }
@@ -292,6 +343,45 @@ impl Store for PgStore {
                 out.extend(entry(row).map_err(err)?);
             }
             Ok(out)
+        })
+    }
+
+    fn limit_of<'a>(&'a self, tenant: &'a Name, person: &'a Name) -> BoxFut<'a, Result<Option<Limit>, StoreError>> {
+        Box::pin(async move {
+            let err = |e: RecordError| StoreError::Store(e.to_string());
+            let at_ms = now_ms(self.clock.as_ref()).map_err(StoreError::Store)?;
+            let client = self.pool.get().await.map_err(|e| StoreError::Store(e.to_string()))?;
+            running_on(&**client, tenant.as_str(), person, at_ms).await.map_err(err)
+        })
+    }
+
+    fn lift<'a>(&'a self, tenant: &'a Name, subject: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Limit, RecordError>> {
+        Box::pin(async move {
+            let who = author(by)?;
+            let mut client = self.pool.get().await.map_err(failed)?;
+            let tx = client.transaction().await.map_err(failed)?;
+            trust_lock(&*tx, tenant.as_str()).await?;
+            if level_in(&*tx, tenant.as_str(), &who).await? < Level::Maintainer {
+                return Err(Refused::NotMaintainer.into());
+            }
+            if who == *subject {
+                return Err(Refused::OwnLimit.into());
+            }
+            let at_ms = now_ms(self.clock.as_ref()).map_err(RecordError::Store)?;
+            let limit = running_on(&*tx, tenant.as_str(), subject, at_ms).await?.ok_or(Refused::NotLimited)?;
+            let key = signed(limit.report).map_err(RecordError::Store)?;
+            let row = tx.query_opt(&format!("SELECT {COLUMNS} FROM mek_vouch WHERE id = $1 FOR UPDATE"), &[&key]).await.map_err(failed)?;
+            let found = row.as_ref().map(entry).transpose().map_err(RecordError::Store)?.flatten();
+            let Some(entry) = found else { return Err(Refused::Unknown(limit.report).into()) };
+            action::pg::append_in(&*tx, self.clock.as_ref(), &entry.lifting(by)?).await.map_err(|e| RecordError::Store(e.to_string()))?;
+            tx.execute(
+                "UPDATE mek_vouch SET lifted_by = $2, lifted_at_ms = $3 WHERE id = $1",
+                &[&key, &who.as_str(), &signed(at_ms).map_err(RecordError::Store)?],
+            )
+            .await
+            .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
+            Ok(limit)
         })
     }
 }

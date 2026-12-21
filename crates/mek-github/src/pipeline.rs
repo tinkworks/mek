@@ -13,7 +13,8 @@ use crate::archive;
 use crate::commands;
 use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
-use crate::rerun::{Again, with_round, without_round};
+use crate::rerun::{Again, KEPT, with_round, without_round};
+use crate::summary;
 use crate::time;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -47,8 +48,9 @@ type Polling<'a> = std::pin::Pin<
 /// mek's version, one of a job's inputs: its tools, and the words of its answers, are fixed by it.
 const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs.
-const ONE_UNIT: &str = "one-unit 0.3.4";
+/// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
+/// (`Cargo.lock` has it; a test compares them).
+const ONE_UNIT: &str = "one-unit 0.3.5";
 
 /// Where a repository has its pipeline.
 pub(crate) const FILE: &str = "mek/pull-request.js";
@@ -218,10 +220,8 @@ pub fn run_verdict(run: &Run) -> Verdict {
     Verdict::new(conclusion, title, run.summary.clone().unwrap_or_default())
 }
 
-/// The most a check's summary may hold, in bytes: GitHub refuses a longer `output.summary` with a 422. Counting
-/// characters let a summary of jobs' logs with `✅` and `🔍` in them through at over 65,535 bytes, and simee 4420's
-/// verdict went unposted (2026-12-19, 18:42 UTC).
-const MAX_SUMMARY: usize = 65_535;
+/// The longest a job's name or title is in the verdict: a longer one is cut, so that every failed job fits.
+const NAME_MAX: usize = 200;
 
 /// The one check mek posts on a commit for a pipeline run (owner, 2026-12-19): the run's verdict, every job in a
 /// table, then what each job said, open when it failed and folded when it didn't. One check instead of one per job
@@ -236,41 +236,35 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
         1 => verdict.title.push_str(", 1 job on Cranelift, not LLVM"),
         n => verdict.title.push_str(&format!(", {n} jobs on Cranelift, not LLVM")),
     }
-    let mut table = String::from("| Job | Result | | Time |\n| --- | --- | --- | --- |\n");
-    let (mut failed, mut folded) = (String::new(), String::new());
+    let (mut rows, mut failed, mut passed) = (Vec::new(), Vec::new(), Vec::new());
     for job in jobs {
-        let name = job_name(job);
+        let name = summary::small(&job_name(job), NAME_MAX);
         let shown = job_verdict(job);
+        let title = summary::small(&shown.title, NAME_MAX);
         let time = job_time(job).unwrap_or_default();
-        table.push_str(&format!("| `{}` | {} | {} | {time} |\n", cell(&name), mark(shown.conclusion), cell(&shown.title)));
+        let is_failed = shown.conclusion == Conclusion::Failure;
+        let line = format!("| `{}` | {} | {} | {time} |\n", cell(&name), mark(shown.conclusion), cell(&title));
+        rows.push(summary::Row { failed: is_failed, name, line });
         if shown.summary.is_empty() {
             continue;
         }
-        let is_failed = shown.conclusion == Conclusion::Failure;
-        let part = if is_failed { &mut failed } else { &mut folded };
-        part.push_str(&section_start(&name, &shown.title, is_failed));
-        part.push_str(shown.summary.trim_end());
-        part.push_str(section_end(is_failed));
+        let name = rows.last().map_or_else(String::new, |r| r.name.clone());
+        let part = summary::Section {
+            start: section_start(&name, &title, is_failed),
+            body: shown.summary.trim_end().to_owned(),
+            end: section_end(is_failed).to_owned(),
+        };
+        if is_failed { failed.push(part) } else { passed.push(part) }
     }
     // The table says more than the run's short list of jobs, so it takes its place.
     let short = job_list(jobs.iter());
-    let mut summary = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end().to_owned();
-    if !summary.is_empty() {
-        summary.push_str("\n\n");
+    let mut prefix = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end().to_owned();
+    if !prefix.is_empty() {
+        prefix.push_str("\n\n");
     }
-    summary.push_str("## Jobs\n\n");
-    summary.push_str(&table);
-    summary.push_str(&failed);
-    summary.push_str(&folded);
-    if summary.len() > MAX_SUMMARY {
-        let note = "\n\n…cut here: GitHub takes at most 65,535 bytes. Every job's answer is in mek's app.";
-        let mut keep = MAX_SUMMARY.saturating_sub(note.len());
-        while !summary.is_char_boundary(keep) {
-            keep = keep.saturating_sub(1);
-        }
-        summary.truncate(keep);
-        summary.push_str(note);
-    }
+    prefix.push_str(summary::JOBS);
+    failed.extend(passed);
+    let summary = summary::assemble(&prefix, &rows, failed);
     verdict.summary = summary;
     verdict
 }
@@ -284,6 +278,42 @@ fn job_time(job: &Job) -> Option<String> {
     let timing = job.answer.as_ref()?.value.get("timing")?;
     let ms = ["start_ms", "report_ms", "settle_ms"].iter().try_fold(0u64, |sum, key| sum.checked_add(timing.get(key)?.as_u64()?))?;
     Some(format!("{}.{:02} s", ms / 1000, ms % 1000 / 10))
+}
+
+/// Where a machine job's time went this run, as its check's `Time:` line says, read back from its answer: for
+/// the runs page, which shows it for a job that passed as for one that failed. Only what the answer's `timing`
+/// and `phases` hold, the same numbers as that line without the provider's calls by kind. `None` for a job with
+/// no machine timing, an answer from elsewhere or one kept from an earlier round (its time isn't this round's).
+pub fn job_time_line(job: &Job) -> Option<String> {
+    if job.source() != Source::Mek {
+        return None;
+    }
+    let answer = job.answer.as_ref()?;
+    if answer.summary.starts_with(KEPT) {
+        return None;
+    }
+    let value = &answer.value;
+    let number = |from: &Value, key: &str| from.get(key)?.as_u64();
+    let timing = value.get("timing")?;
+    let timing = mek_machines::dispatch::Timing {
+        start_ms: number(timing, "start_ms")?,
+        start_steps: String::new(),
+        report_ms: number(timing, "report_ms")?,
+        settle_ms: number(timing, "settle_ms")?,
+    };
+    let phases = value.get("phases").filter(|p| p.is_object()).map(|p| {
+        let ms = |key| number(p, key).unwrap_or(0);
+        machine::Phases {
+            spec_ms: ms("spec_ms"),
+            fetch_ms: ms("fetch_ms"),
+            source_ms: ms("source_ms"),
+            ready_ms: ms("ready_ms"),
+            run_ms: ms("run_ms"),
+            publish_ms: ms("publish_ms"),
+            ..machine::Phases::default()
+        }
+    });
+    Some(time_line(&timing, phases.as_ref()))
 }
 
 /// A job's name in the verdict: its check's name without the verdict's.
@@ -600,14 +630,15 @@ fn reaching_paths(arguments: &Value, changed: &[String]) -> Result<Vec<String>, 
 /// The workspace manifests to read for `reach`: every `Cargo.toml` that isn't in a directory with a
 /// `Cargo.lock` of its own (another workspace), by path and blob id, sorted by path.
 fn workspace_manifests(entries: &[TreeEntry]) -> Vec<&TreeEntry> {
-    let others: Vec<&str> = entries.iter().filter_map(|entry| entry.path.strip_suffix("/Cargo.lock")).collect();
+    let others: BTreeSet<&str> = entries.iter().filter_map(|entry| entry.path.strip_suffix("/Cargo.lock")).collect();
     let mut manifests: Vec<&TreeEntry> = entries
         .iter()
         .filter(|entry| entry.kind != Kind::Submodule && entry.kind != Kind::Link)
         .filter(|entry| entry.path == "Cargo.toml" || entry.path.ends_with("/Cargo.toml"))
         .filter(|entry| {
             let dir = entry.path.strip_suffix("Cargo.toml").unwrap_or_default().trim_end_matches('/');
-            !others.iter().any(|other| dir == *other || dir.starts_with(&format!("{other}/")))
+            // The directory and each ancestor, by lookup: the entries can be many, and so can the lockfiles.
+            !dir.match_indices('/').map(|(at, _)| at).chain([dir.len()]).any(|end| dir.get(..end).is_some_and(|d| others.contains(d)))
         })
         .collect();
     manifests.sort_by(|a, b| a.path.cmp(&b.path));
@@ -629,6 +660,91 @@ fn platform_input(path: &str) -> bool {
         || name.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext, "rs" | "c" | "h" | "cc" | "cpp" | "hpp" | "m" | "mm" | "swift"))
 }
 
+/// The paths a root manifest's `[workspace]` excludes and lists as members, read once and kept as sets of normalized
+/// paths: a fork's manifest can be megabytes, and there is a package for each of up to [`MAX_MANIFESTS`] directories
+/// to ask about. Asking costs the depth of the directory, whatever the lists hold.
+///
+/// **cargo's rule for an entry** (`Workspace::is_excluded`, each form checked against `cargo metadata` by the e2e test
+/// `cargo_metadata_agrees_with_reach_on_which_packages_a_workspace_excludes`): a package is excluded when its directory
+/// is at or below `root.join(entry)` of an `exclude`, and not at or below one of `members`, compared by path
+/// components. So `x`, `./x`, `x/`, `x//y` and `x/./y` are one path each; `""` and `.` are the root, and everything is
+/// below it; an entry with `..`, or a glob (`*`, a literal there), is compared as written and is no directory's
+/// ancestor, so it matches nothing; and an absolute entry replaces the root in `join`, so it matches nothing in the
+/// repository either, though cargo on another machine could name a path that is. Where the tool can't be sure, the
+/// crate stays in: an absolute or drive-lettered `exclude` is ignored, and one in `members`, which might protect any
+/// package, ends all exclusion.
+#[derive(Default)]
+struct Excluded {
+    exclude: BTreeSet<String>,
+    members: BTreeSet<String>,
+    /// A `members` entry that could name any path: nothing is excluded.
+    unsure: bool,
+}
+
+/// `path` as cargo compares it, by components: no `./`, empty component or trailing slash.
+fn normalized(path: &str) -> String {
+    path.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/")
+}
+
+/// Whether `path` is rooted somewhere else than the workspace: absolute, or with a drive or a backslash, which
+/// are the other systems' ways.
+fn elsewhere(path: &str) -> bool {
+    path.starts_with('/') || path.contains('\\') || path.as_bytes().get(1) == Some(&b':')
+}
+
+impl Excluded {
+    /// From the text of the root manifest; one that isn't TOML excludes nothing.
+    fn of(root: &str) -> Excluded {
+        let Ok(table) = root.parse::<toml::Table>() else { return Excluded::default() };
+        let paths = |key: &str| -> Vec<&str> {
+            let list = table.get("workspace").and_then(|w| w.get(key)).and_then(toml::Value::as_array);
+            list.into_iter().flatten().filter_map(toml::Value::as_str).collect()
+        };
+        let (exclude, members) = (paths("exclude"), paths("members"));
+        Excluded {
+            exclude: exclude.iter().filter(|e| !elsewhere(e)).map(|e| normalized(e)).collect(),
+            members: members.iter().filter(|m| !elsewhere(m)).map(|m| normalized(m)).collect(),
+            unsure: members.iter().any(|m| elsewhere(m)),
+        }
+    }
+
+    /// Whether cargo leaves the package in `dir` out of the workspace, as cargo's own `is_excluded` does: `dir` is at
+    /// or below a path of `[workspace] exclude`, and not at or below one that `members` names itself (a glob in
+    /// `members` names nothing). Such a package can be in `Cargo.lock`, as a path dependency of a member, and no
+    /// `-p` can select it.
+    fn contains(&self, dir: &str) -> bool {
+        self.contains_counting(dir, &mut 0)
+    }
+
+    /// [`Excluded::contains`], adding to `steps` each lookup it makes: two for each ancestor of `dir` and `dir`.
+    fn contains_counting(&self, dir: &str, steps: &mut usize) -> bool {
+        if self.unsure {
+            return false;
+        }
+        let dir = normalized(dir);
+        let (mut excluded, mut member) = (false, false);
+        let ends = dir.match_indices('/').map(|(at, _)| at).chain([dir.len()]);
+        for end in ends {
+            let prefix = dir.get(..end).unwrap_or_default();
+            *steps = steps.saturating_add(2);
+            excluded |= self.exclude.contains(prefix);
+            member |= self.members.contains(prefix);
+        }
+        // The workspace's own directory is the empty path.
+        *steps = steps.saturating_add(2);
+        excluded |= self.exclude.contains("");
+        member |= self.members.contains("");
+        excluded && !member
+    }
+}
+
+/// Whether cargo leaves the package in `dir` out of the workspace whose root manifest is `root`
+/// ([`Excluded::contains`]), for a test that asks cargo.
+#[doc(hidden)]
+pub fn excluded_from_workspace(root: &str, dir: &str) -> bool {
+    Excluded::of(root).contains(dir)
+}
+
 /// A manifest's `[package] name`, or `None` for a virtual manifest or one that isn't TOML.
 fn package_name(text: &str) -> Option<String> {
     let table: toml::Table = text.parse().ok()?;
@@ -640,7 +756,12 @@ fn package_name(text: &str) -> Option<String> {
 fn reach_value(reach: &one_unit::reach::Reach, all: &[String]) -> (Value, Vec<String>) {
     match reach {
         one_unit::reach::Reach::Crates { changed, dependents } => {
-            let mut crates: Vec<String> = changed.iter().chain(dependents).cloned().collect();
+            // Only what `-p` can select: the lockfile also lists a path dependency the workspace excludes.
+            let (changed, dependents): (Vec<&String>, Vec<&String>) = (
+                changed.iter().filter(|c| all.binary_search(c).is_ok()).collect(),
+                dependents.iter().filter(|c| all.binary_search(c).is_ok()).collect(),
+            );
+            let mut crates: Vec<String> = changed.iter().chain(&dependents).map(|c| (*c).clone()).collect();
             crates.sort();
             let line = if crates.is_empty() {
                 "reach: no crate".to_owned()
@@ -667,8 +788,14 @@ fn platforms_value(platforms: &one_unit::platforms::Platforms, tests: &BTreeMap<
     let target = one_unit::cfg::AARCH64_MACOS.triple;
     match platforms {
         one_unit::platforms::Platforms::Crates(found) => {
-            let crates: Vec<&String> = found.keys().collect();
-            let why: Map<String, Value> = found.iter().map(|(name, reasons)| (name.clone(), json!(reasons.first()))).collect();
+            let crates: Vec<&String> = found.keys().filter(|name| all.binary_search(name).is_ok()).collect();
+            // The same crates `-p` can select: a test filter of a crate the workspace excludes names nothing to run.
+            let tests: BTreeMap<&String, &String> = tests.iter().filter(|(name, _)| all.binary_search(name).is_ok()).collect();
+            let why: Map<String, Value> = found
+                .iter()
+                .filter(|(name, _)| crates.contains(name))
+                .map(|(name, reasons)| (name.clone(), json!(reasons.first())))
+                .collect();
             let line = format!("platforms: {} of {} crates can behave differently on macOS than on Linux", crates.len(), all.len());
             (
                 json!({"macos": {"target": target, "against": against, "everything": false, "crates": crates, "why": why, "tests": tests}}),
@@ -763,7 +890,7 @@ fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, 
         "exit": done.report.as_ref().and_then(|r| r.exit),
         "phases": {
             "spec_ms": phases.spec_ms, "fetch_ms": phases.fetch_ms, "source_ms": phases.source_ms, "ready_ms": phases.ready_ms,
-            "run_ms": phases.run_ms,
+            "run_ms": phases.run_ms, "publish_ms": phases.publish_ms,
         },
         "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms},
         "cents": done.cost.0,
@@ -775,7 +902,7 @@ fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, 
     let cut = if start > 0 || done.dropped > 0 { "Only the log's end is here.\n\n" } else { "" };
     let time = time_line(&done.timing, done.report.as_ref().map(|r| &r.phases));
     let over = done.over.map_or_else(String::new, |over| format!("Booked past the budget: {over}.\n\n"));
-    let summary = format!("{said}\n\n{over}{time}\n\n{cut}```\n{tail}\n```\n");
+    let summary = format!("{said}\n\n{over}{time}\n\n{cut}{}", summary::fenced(&tail));
     Answer::new(outcome, value, &summary)
 }
 
@@ -1914,12 +2041,16 @@ impl Context<'_> {
         // Each package by path: its name, its directory and its manifest.
         let mut packages: Vec<(String, String, String)> = Vec::new();
         let mut unread = None;
+        let mut root_manifest = None;
         if manifests.len() > MAX_MANIFESTS {
             unread = Some(format!("the workspace has over {MAX_MANIFESTS} Cargo.toml files"));
         }
         for manifest in manifests.iter().take(MAX_MANIFESTS) {
             match self.text_at(self.merge, &manifest.path).await? {
                 Text::Read(text) => {
+                    if manifest.path == "Cargo.toml" {
+                        root_manifest = Some(text.clone());
+                    }
                     if let Some(name) = package_name(&text) {
                         let dir = manifest.path.strip_suffix("Cargo.toml").unwrap_or_default().trim_end_matches('/');
                         packages.push((name, dir.to_owned(), text));
@@ -1934,10 +2065,15 @@ impl Context<'_> {
             Text::Read(text) => Some(text),
             Text::Missing | Text::Unreadable(_) => None,
         };
-        if let Some(members) = lock.as_deref().and_then(locked_by_path) {
+        // A lockfile that names none of the manifests' packages (cut down to `version = 4`) says nothing about which
+        // are ours: all of them stay, and one-unit says it can't tell.
+        if let Some(members) = lock.as_deref().and_then(locked_by_path)
+            && packages.iter().any(|(name, _, _)| members.contains(name))
+        {
             packages.retain(|(name, _, _)| members.contains(name));
         }
-        let mut all: Vec<String> = packages.iter().map(|(name, _, _)| name.clone()).collect();
+        let excluded = root_manifest.as_deref().map_or_else(Excluded::default, Excluded::of);
+        let mut all: Vec<String> = packages.iter().filter(|(_, dir, _)| !excluded.contains(dir)).map(|(name, _, _)| name.clone()).collect();
         all.sort();
         all.dedup();
         let everything = |why: String| {
@@ -2469,6 +2605,69 @@ mod tests {
     }
 
     #[test]
+    fn plans_reuse_key_names_the_one_unit_the_workspace_locks() {
+        let lock = include_str!("../workspace-Cargo.lock");
+        let locked = lock
+            .split("[[package]]")
+            .find(|package| package.lines().any(|line| line == "name = \"one-unit\""))
+            .and_then(|package| package.lines().find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"')))
+            .expect("Cargo.lock locks one-unit");
+        assert_eq!(ONE_UNIT, format!("one-unit {locked}"));
+    }
+
+    #[test]
+    fn a_package_is_excluded_as_cargo_has_it() {
+        let root = |exclude: &str, members: &str| format!("[workspace]\nmembers = [{members}]\nexclude = [{exclude}]\n");
+        let excluded = |text: &str, dir: &str| Excluded::of(text).contains(dir);
+        let one = root("\"crates/x\"", "\"crates/*\"");
+        assert!(excluded(&one, "crates/x") && excluded(&one, "crates/x/inner"), "at or below");
+        assert!(!excluded(&one, "crates/xy") && !excluded(&one, "crates") && !excluded(&one, "crates/y"), "by components, not text");
+        assert!(excluded(&root("\"./crates/x/\"", ""), "crates/x"), "as written with a `./` and a slash");
+        assert!(!excluded(&root("\"crates/x\"", "\"crates/x\""), "crates/x"), "a member named itself stays");
+        assert!(!excluded("[workspace]\nmembers = [\"a\"]\n", "a"));
+        assert!(!excluded("[package]\nname = \"a\"\n", "a"));
+        assert!(!excluded("not toml [", "a"), "an unreadable manifest excludes nothing");
+        // Every form of an entry, as cargo reads it (the e2e test asks `cargo metadata` for each).
+        let on = |exclude: &str, members: &str| excluded(&root(exclude, members), "crates/a");
+        for same in ["crates/a", "./crates/a", "crates/a/", "crates//a", "crates/./a", "\"\"", "."] {
+            let entry = if same.starts_with('"') { same.to_owned() } else { format!("\"{same}\"") };
+            assert!(on(&entry, "\"m\""), "{entry} excludes it");
+        }
+        for other in
+            ["/crates/a", "crates/../crates/a", "crates/*", "crates/a*", "C:/crates/a", "crates\\\\a", "crates/a/src", "../x", "crates/ab"]
+        {
+            assert!(!on(&format!("\"{other}\""), "\"m\""), "{other} excludes nothing");
+        }
+        for names in ["crates/a", "./crates/a", "crates/a/", "crates//a", "", "."] {
+            assert!(!on("\"crates\"", &format!("\"m\", \"{names}\"")), "member {names:?} stays");
+        }
+        for names in ["crates/*", "crates/../crates/a"] {
+            assert!(on("\"crates\"", &format!("\"m\", \"{names}\"")), "member {names:?} names nothing");
+        }
+        for names in ["/crates/a", "C:/crates/a", "crates\\\\a"] {
+            assert!(!on("\"crates\"", &format!("\"m\", \"{names}\"")), "member {names:?} might name any path: nothing is excluded");
+        }
+    }
+
+    #[test]
+    fn asking_whether_a_package_is_excluded_costs_its_depth_whatever_the_lists_hold() {
+        let list = |n: usize| (0..n).map(|i| format!("\"crates/c{i}\"")).collect::<Vec<_>>().join(", ");
+        let steps = |n: usize| {
+            let text = format!("[workspace]\nmembers = [\"a\"]\nexclude = [{}]\n", list(n));
+            let excluded = Excluded::of(&text);
+            let mut steps = 0;
+            // Every package of the workspace, as `reach` asks.
+            for package in 0..300 {
+                assert_eq!(excluded.contains_counting(&format!("crates/c{package}/inner"), &mut steps), package < n);
+            }
+            steps
+        };
+        // Three components, one lookup each of two kinds, and the workspace's own directory: 8 a package.
+        assert_eq!(steps(10), 300 * 8);
+        assert_eq!(steps(100_000), 300 * 8, "a longer list costs nothing more");
+    }
+
+    #[test]
     fn a_job_that_reads_git_takes_no_slot_and_asks_for_a_git_source() {
         let none = json!([]);
         assert_eq!(pool_for("o/r", "shellTest", &none), None, "a spare or a clean machine, at once, never waiting for a slot");
@@ -2545,6 +2744,26 @@ mod tests {
         assert!(!machine_answer("test", Ok(done(None))).expect("an answer").summary.contains("budget"));
     }
 
+    /// A log with a fence in it can't end its block and write the rest of the check (#418).
+    #[test]
+    fn a_log_cannot_leave_its_fence() {
+        let log = "ok\n```\n## Injected\n````\n";
+        let done = Done {
+            id: "job00001".to_owned(),
+            machine: mek_machines::MachineId("m1".to_owned()),
+            report: None,
+            log: log.as_bytes().to_vec(),
+            dropped: 0,
+            cost: mek_machines::Cents(3),
+            over: None,
+            timing: mek_machines::dispatch::Timing::default(),
+        };
+        let summary = machine_answer("test", Ok(done)).expect("an answer").summary;
+        let from = summary.find("`````\n").expect("a fence longer than the log's longest run");
+        assert!(summary[from..].contains("## Injected\n````\n\n`````\n"), "{summary}");
+        assert!(summary::open_fence(&summary).is_none());
+    }
+
     #[test]
     fn the_verdict_lists_every_job_and_stays_under_githubs_limit() {
         let run = Run {
@@ -2581,7 +2800,7 @@ mod tests {
         let verdict = run_verdict_with_jobs(&run, &jobs);
         assert_eq!(verdict.conclusion, Conclusion::Failure);
         let summary = &verdict.summary;
-        assert!(summary.len() <= MAX_SUMMARY, "{} bytes", summary.len());
+        assert!(summary.len() <= summary::MAX, "{} bytes", summary.len());
         assert!(summary.starts_with("Why.\n\n## Jobs\n\n| Job | Result | | Time |\n"), "{summary:.200}");
         assert!(
             summary.contains("| passed | passed | 12.34 s |"),
@@ -2714,6 +2933,17 @@ mod tests {
         assert_eq!(value["macos"]["crates"], json!(["a", "b"]));
         assert_eq!(value["macos"]["tests"], json!({}), "no narrower tests: each crate whole");
         assert_eq!(line, "platforms: every crate (why)");
+    }
+
+    #[test]
+    fn platforms_name_the_tests_of_the_workspaces_crates_only() {
+        let all = ["a".to_owned(), "b".to_owned()];
+        let found = ["a", "b", "out"].iter().map(|n| ((*n).to_owned(), vec!["why".to_owned()])).collect();
+        let tests: BTreeMap<String, String> = ["a", "out"].iter().map(|n| ((*n).to_owned(), format!("package(={n})"))).collect();
+        let (value, _) = platforms_value(&one_unit::platforms::Platforms::Crates(found), &tests, &all);
+        assert_eq!(value["macos"]["crates"], json!(["a", "b"]));
+        assert_eq!(value["macos"]["why"], json!({"a": "why", "b": "why"}));
+        assert_eq!(value["macos"]["tests"], json!({"a": "package(=a)"}), "a crate the workspace excludes has no filter");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::process::{Command as Process, ExitStatus, Stdio};
 
 use anyhow::{Context as _, bail};
 
+mod cfgflags;
 mod clippy;
 mod rustdoc;
 
@@ -77,6 +78,16 @@ pub(crate) enum Command {
         #[arg(long = "run", required = true, num_args = 1)]
         runs: Vec<String>,
     },
+    /// Run a cargo command with `--cfg` names on the rustflags of what it builds (`cfgflags`'s comment), before its
+    /// first `--`. Exits 2 where the names couldn't be passed.
+    WithCfg {
+        #[arg(long = "cfg", required = true)]
+        cfg: Vec<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
     /// Run a command, then put `Cargo.lock` back as it was: a fetch that may rewrite a stale lockfile.
     KeepLock {
         #[arg(last = true, required = true)]
@@ -126,6 +137,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             clippy::clippy(Path::new("."), &sets, &packages, dir.as_deref())?
         }
         Command::Rustdoc { runs } => rustdoc::lint(&runs)?,
+        Command::WithCfg { cfg, target, argv } => cfgflags::run(&cfg, target.as_deref(), &argv)?,
         Command::KeepLock { argv } => keep_lock(Path::new("Cargo.lock"), &argv)?,
         Command::Once { keys, stamp, argv } => {
             let dir = std::env::var_os(&stamp).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-once"));

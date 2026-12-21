@@ -54,7 +54,7 @@ fn read(argv: &[String]) -> (Vec<(&str, &str)>, &[String]) {
 /// it more than once.
 fn builds(argv: &[String]) -> bool {
     let argv: Vec<&str> = argv.iter().take(3).map(String::as_str).collect();
-    matches!(argv.as_slice(), ["cargo", ..] | ["brrrlift", "cargo", ..] | ["mek", "tool", "coverage" | "features" | "rustdoc"])
+    matches!(argv.as_slice(), ["cargo", ..] | ["brrrlift", "cargo", ..] | ["mek", "tool", "coverage" | "features" | "rustdoc" | "with-cfg"])
 }
 
 /// The command that names the backend a Cranelift build in the kept target directory will use, run as the job in the
@@ -340,6 +340,7 @@ mod tests {
             &["mek", "tool", "coverage", "--floor", "1"],
             &["mek", "tool", "features"],
             &["mek", "tool", "rustdoc", "--run", "{}"],
+            &["mek", "tool", "with-cfg", "--cfg", "a", "--", "cargo", "clippy"],
         ] {
             assert_eq!(of(argv, &[], Some(cache)), (on.clone(), target.clone()), "{argv:?}");
             assert_eq!(of(argv, &[(VARIABLE, "1")], Some(cache)), (on.clone(), target.clone()), "{argv:?}");

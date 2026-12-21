@@ -104,21 +104,24 @@ the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` 0.2.129, Python 3.11 or 
 
 ```bash
 cd app
-RUNE_CLI=<rune>/target/release/rune <rune>/scripts/web-build.sh mek-app --split --dual-gpu --out target/web
+RUNE_CLI=<rune>/target/release/rune <rune>/scripts/web-build.sh mek-app --split --dual-gpu --webgl-lto fat --out target/web
 ```
 
 `--dual-gpu` writes `loader.js`, which picks WebGPU (`app_bg.wasm`) or the fallback variant
-(`app-webgl_bg.wasm`). Add `?renderer=webgl` to the page's address to force the fallback. At this
+(`app-webgl_bg.wasm`). It compiles the app twice, once per variant: `--webgl-lto fat` gives the second the
+same profile as the first, so Cargo compiles 2 units again, `rune` and the app, not all 101 (the default,
+thin LTO for the fallback, recompiles every one; docs/hosting.md, "The web app's build"). Add `?renderer=webgl` to the page's address to force the fallback. At this
 Rune revision the WebGL2 backend is retired, so a browser without WebGPU draws on the CPU canvas
 (`CpuFirst::Auto`). It still draws.
 
 Then finish it for the first load (next section): export the first frame, light and dark, from a
-debug desktop build, and fill the page and the compressed copies (`web/finish.py` needs Python's
-`brotli`, Debian's `python3-brotli`):
+debug desktop build (its dependencies at opt-level 0: the HTML is the same byte for byte, and a cold
+build takes 43% of the time), and fill the page and the compressed copies (`web/finish.py` needs
+Python's `brotli`, Debian's `python3-brotli`):
 
 ```bash
 for theme in light dark; do
-  cargo run -- --html target/first-$theme.html --theme $theme --html-widths 360,768,1024,1440 --html-template web/first-frame.html
+  cargo run --config 'profile.dev.package."*".opt-level=0' -- --html target/first-$theme.html --theme $theme --html-widths 360,768,1024,1440 --html-template web/first-frame.html
 done
 python3 web/finish.py target/web --first-light target/first-light.html --first-dark target/first-dark.html
 ```

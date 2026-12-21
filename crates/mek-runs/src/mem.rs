@@ -2,8 +2,8 @@
 
 use crate::{
     Answer, Boot, Call, Commit, Ending, Error, Found, Held, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD, MAX_ATTEMPTS, MAX_JOBS,
-    MAX_RECENT, NewRun, Opened, Outcome, Run, RunId, Scope, Seen, Store, Times, Timing, check_note, no_such_job, nothing_to_take_back,
-    shown, verdict,
+    MAX_RECENT, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing, check_note, no_such_job,
+    nothing_to_take_back, shown, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_core::clock::{SharedClock, lock};
@@ -346,6 +346,13 @@ impl Store for MemStore {
     fn look(&self, run: RunId) -> BoxFut<'_, Result<Option<Seen>, Error>> {
         let inner = lock(&self.inner);
         ready(Ok(inner.runs.get(&run).map(|row| (row.run.clone(), row.jobs.iter().map(|e| e.job.clone()).collect()))))
+    }
+
+    fn runs_of<'a>(&'a self, jobs: &'a [JobId]) -> BoxFut<'a, Result<BTreeMap<JobId, RunOf>, Error>> {
+        let inner = lock(&self.inner);
+        let of = |row: &Row| RunOf { run: row.run.id, open: row.run.outcome.is_none(), ended_ms: row.times.ended_ms };
+        let found = inner.runs.values().flat_map(|row| row.jobs.iter().map(move |e| (e.job.id, of(row))));
+        ready(Ok(found.filter(|(id, _)| jobs.contains(id)).collect()))
     }
 
     fn record_timing(&self, run: RunId, timing: Timing) -> BoxFut<'_, Result<bool, Error>> {

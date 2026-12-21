@@ -1,4 +1,4 @@
-//! `mek trust` and `mek vouch`: the trust ladder and the vouches and reports people make about each other
+//! `mek trust`, `mek transfer` and `mek vouch`: the trust ladder and the vouches and reports people make about each other
 //! (docs/platform.md, docs/vouching.md; the owner's decisions of 2026-12-20, issue #476). They ask mek's
 //! own server as `mek settings` does: `--server`, else `MEK_URL`, with `MEK_TOKEN`. What each may do is
 //! the server's to decide, on the asker's level: these commands check nothing of their own but the shape
@@ -7,7 +7,8 @@
 //! Everything that changes a level or makes a vouch is a person's: an agent is refused here before any
 //! request, as it is by the server. So is reading a reason or the queue, since a stranger may have
 //! written it. An agent may report someone other than its own person (owner, mek#482), and its report is
-//! queued; it may not change a level, not even its own.
+//! queued; it may not change a level, not even its own. Nor may it start, withdraw or accept a transfer of
+//! the org's ownership, nor read one (docs/platform.md, mek#492).
 #![deny(clippy::arithmetic_side_effects)]
 
 use super::settings::{SERVER, call, utc};
@@ -58,7 +59,7 @@ pub(super) const TRUST_LIST: Operation = Operation {
 };
 pub(super) const TRUST_SET: Operation = Operation {
     command: ("trust", "set"),
-    help: "Change a person's level. Only a maintainer or the owner does, above both the old and the new level, never for themselves; nobody is made the owner, who is the one who installed the App. The action log keeps who.",
+    help: "Change a person's level. Only a maintainer or the owner does, above both the old and the new level, never for themselves; nobody is made the owner this way: `mek transfer` moves ownership. The action log keeps who.",
     safety: Safety::Person { instead: None },
     params: &[WHO, LEVEL, OWNER, SERVER],
     fields: &["entry", "person"],
@@ -87,6 +88,45 @@ pub(super) const TRUST_LOG: Operation = Operation {
     params: &[WHO, Param { need: Need::Never, help: "Read this agent's level instead.", ..AGENT }, LIMIT, OWNER, SERVER],
     fields: &["entries"],
     handler: trust_log,
+};
+const TO: Param = Param {
+    name: "to",
+    kind: Kind::Text,
+    need: Need::Always,
+    help: "The person to hand the org to, by their login, as the trust ladder keys them. They must be a maintainer already.",
+};
+
+pub(super) const TRANSFER_SHOW: Operation = Operation {
+    command: ("transfer", "show"),
+    help: "The open transfer of an org's ownership: who started it and who may accept it. The owner and the person named are told; anyone else is refused.",
+    safety: Safety::Person { instead: None },
+    params: &[OWNER, SERVER],
+    fields: &["transfer"],
+    handler: transfer_show,
+};
+pub(super) const TRANSFER_START: Operation = Operation {
+    command: ("transfer", "start"),
+    help: "Start handing the org to another person: only the owner does, and only to a maintainer. It takes effect when they accept, and then you become a maintainer. A second start replaces the first. Shows the login as the trust ladder keys it, which is who may accept. An agent never starts one, not even the owner's.",
+    safety: Safety::Person { instead: None },
+    params: &[TO, OWNER, SERVER],
+    fields: &["entry", "transfer"],
+    handler: transfer_start,
+};
+pub(super) const TRANSFER_WITHDRAW: Operation = Operation {
+    command: ("transfer", "withdraw"),
+    help: "Withdraw the open transfer, as the owner, until it is accepted.",
+    safety: Safety::Person { instead: None },
+    params: &[OWNER, SERVER],
+    fields: &["entry", "transfer"],
+    handler: transfer_withdraw,
+};
+pub(super) const TRANSFER_ACCEPT: Operation = Operation {
+    command: ("transfer", "accept"),
+    help: "Accept the transfer of an org to you, as the person named: you become the owner and the old owner a maintainer, at once. An agent never accepts one.",
+    safety: Safety::Person { instead: None },
+    params: &[OWNER, SERVER],
+    fields: &["entry", "levels", "owner", "previous"],
+    handler: transfer_accept,
 };
 pub(super) const VOUCH_ADD: Operation = Operation {
     command: ("vouch", "add"),
@@ -150,6 +190,22 @@ pub(super) const VOUCH_UNHIDE: Operation = Operation {
     fields: &["statement"],
     handler: vouch_unhide,
 };
+pub(super) const VOUCH_LIMIT: Operation = Operation {
+    command: ("vouch", "limit"),
+    help: "Whether the rate limit of a vetted person's report runs on a person, and until when: your own to read, and a maintainer's. You are never told who reported you. It ends by itself after 24 hours.",
+    safety: Safety::Person { instead: None },
+    params: &[ABOUT, OWNER, SERVER],
+    fields: &["limited", "person", "report", "strictness", "until", "until_ms"],
+    handler: vouch_limit,
+};
+pub(super) const VOUCH_LIFT: Operation = Operation {
+    command: ("vouch", "lift"),
+    help: "Lift the rate limit that runs on a person, as a maintainer or the owner. The report stays and the action log keeps who lifted it. For a stronger step, change their level.",
+    safety: Safety::Person { instead: None },
+    params: &[ABOUT, OWNER, SERVER],
+    fields: &["lifted"],
+    handler: vouch_lift,
+};
 pub(super) const VOUCH_LOG: Operation = Operation {
     command: ("vouch", "log"),
     help: "Who hid or showed a statement, newest first.",
@@ -171,6 +227,7 @@ pub struct PeopleView {
 #[derive(Clone, Copy, Debug)]
 enum Shape {
     Levels,
+    Transfer,
     Person,
     Changed,
     Log,
@@ -179,6 +236,8 @@ enum Shape {
     /// What was said, as told to its author: that it was received.
     Said,
     Queue,
+    Limit,
+    Lifted,
 }
 
 impl PeopleView {
@@ -186,6 +245,7 @@ impl PeopleView {
         let answer = Value::Object(self.answer.clone());
         match self.shape {
             Shape::Levels => levels(&answer),
+            Shape::Transfer => transfer(&answer),
             Shape::Person => person(&answer),
             Shape::Changed => changed(&answer),
             Shape::Log => logged(&answer),
@@ -193,6 +253,8 @@ impl PeopleView {
             Shape::Statement => statement(&answer["statement"]),
             Shape::Said => format!("received\n{}", statement(&answer["statement"])),
             Shape::Queue => queue(&answer),
+            Shape::Limit => limit_line(&answer),
+            Shape::Lifted => lifted_line(&answer),
         }
     }
 }
@@ -297,6 +359,35 @@ fn said(ctx: &Context, p: &Params, kind: &str, reason: Option<String>) -> Result
     Ok((format!("/api/repos/{repo}/{kind}"), json!({ "about": about, "reason": reason })))
 }
 
+fn transfer_show(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let path = format!("/api/owners/{}/transfer", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::GET, path, None, Shape::Transfer).await
+    })
+}
+
+fn transfer_start(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let to = name(p.text(TO.name), "a person's login")?;
+        let path = format!("/api/owners/{}/transfer", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::PUT, path, Some(json!({ "to": to })), Shape::Transfer).await
+    })
+}
+
+fn transfer_withdraw(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let path = format!("/api/owners/{}/transfer", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::DELETE, path, None, Shape::Transfer).await
+    })
+}
+
+fn transfer_accept(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let path = format!("/api/owners/{}/transfer/accept", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::POST, path, None, Shape::Transfer).await
+    })
+}
+
 fn vouch_add(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let (path, body) = said(ctx, &p, "vouches", p.text(REASON.name))?;
@@ -354,6 +445,22 @@ fn vouch_queue(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     })
 }
 
+fn vouch_limit(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let about = name(p.text(ABOUT.name), "a person's login")?;
+        let path = format!("/api/owners/{}/people/{about}/limit", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::GET, path, None, Shape::Limit).await
+    })
+}
+
+fn vouch_lift(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
+    Box::pin(async move {
+        let about = name(p.text(ABOUT.name), "a person's login")?;
+        let path = format!("/api/owners/{}/people/{about}/limit", tenant(ctx, &p)?);
+        ask(ctx, &p, Method::DELETE, path, None, Shape::Lifted).await
+    })
+}
+
 fn vouch_log(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let path = format!("{}?limit={}", on_statement(ctx, &p, "log")?, limit(&p)?);
@@ -382,6 +489,30 @@ fn levels(answer: &Value) -> String {
 fn person(answer: &Value) -> String {
     let mut out = level_line(&answer["person"]);
     out.extend(answer["agents"].as_array().into_iter().flatten().map(level_line));
+    out
+}
+
+/// A transfer in any of its answers: the open one, a started one, a withdrawn one, an accepted one.
+fn transfer(answer: &Value) -> String {
+    let mut out = if answer["entry"].is_object() { action(&answer["entry"]) } else { String::new() };
+    let open = &answer["transfer"];
+    if open.is_object() {
+        out.push_str(&format!(
+            "{} hands the org to {} ({}, keyed as `{}`), who accepts it with `mek transfer accept`; action {}\n",
+            text(&open["from"]),
+            text(&open["to"]["name"]),
+            text(&open["to"]["level"]),
+            text(&open["to"]["name"]),
+            open["entry"]
+        ));
+    } else if answer["owner"].is_object() {
+        out.push_str(&format!("{} is the owner now", text(&answer["owner"]["name"])));
+        out.push_str(&format!(", and {} a maintainer\n", answer["previous"]["name"].as_str().unwrap_or("the one before")));
+    } else if answer.get("transfer").is_some() && out.is_empty() {
+        out.push_str("no transfer is open\n");
+    } else if answer.get("transfer").is_some() {
+        out.push_str("withdrawn\n");
+    }
     out
 }
 
@@ -437,6 +568,25 @@ fn paged(list: &Value, answer: &Value) -> String {
     out
 }
 
+/// `NAME is limited until TIME (strictness)`, and for a maintainer the report that did it; or `not limited`.
+fn limit_line(answer: &Value) -> String {
+    let who = text(&answer["person"]);
+    if answer["limited"].as_bool() != Some(true) {
+        return format!("{who} is not limited\n");
+    }
+    let mut out = format!("{who} is limited until {} ({})\n", time(&answer["until_ms"]), text(&answer["strictness"]));
+    if let Some(report) = answer["report"].as_object() {
+        let field = |k: &str| report.get(k).map_or_else(|| "-".to_owned(), |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned));
+        out.push_str(&format!("report {} in {} by {}\n", field("id"), field("project"), field("author")));
+    }
+    out
+}
+
+fn lifted_line(answer: &Value) -> String {
+    let l = &answer["lifted"];
+    format!("lifted the limit on {} (report {})\n", text(&l["person"]), l["report"])
+}
+
 fn queue(answer: &Value) -> String {
     paged(&answer["queue"], answer)
 }
@@ -469,6 +619,38 @@ mod tests {
             statement(&hidden["statement"]),
             "3  report  alice about bob  2026-12-17T14:05:09Z  hidden by max\n    spam\n    again\n"
         );
+    }
+
+    /// A transfer is told as it is: none, open with the login the ladder keys, withdrawn, accepted.
+    #[test]
+    fn a_transfer_is_told_with_the_login_it_is_keyed_by() {
+        let entry = json!({"id": 9, "actor": "user:olive", "what": "trust.transfer.start", "target": "transfer/acme"});
+        assert_eq!(transfer(&json!({"transfer": null})), "no transfer is open\n");
+        let open = json!({"entry": entry, "transfer": {"from": "olive", "to": {"name": "max", "level": "maintainer"}, "entry": 9}});
+        assert_eq!(
+            transfer(&open),
+            "action 9: user:olive trust.transfer.start transfer/acme\n\
+             olive hands the org to max (maintainer, keyed as `max`), who accepts it with `mek transfer accept`; action 9\n"
+        );
+        assert_eq!(
+            transfer(&json!({"entry": entry, "transfer": null})),
+            "action 9: user:olive trust.transfer.start transfer/acme\nwithdrawn\n"
+        );
+        let accepted = json!({"entry": entry, "owner": {"name": "max"}, "previous": {"name": "olive"}});
+        assert!(transfer(&accepted).ends_with("max is the owner now, and olive a maintainer\n"));
+    }
+
+    #[test]
+    fn a_limit_reads_as_who_until_when_and_for_a_maintainer_which_report() {
+        let own = json!({"person": "nick", "limited": true, "until_ms": 1_797_516_309_000_u64, "strictness": "stranger"});
+        assert_eq!(limit_line(&own), "nick is limited until 2026-12-17T14:05:09Z (stranger)\n");
+        let seen = json!({
+            "person": "nick", "limited": true, "until_ms": 1_797_516_309_000_u64, "strictness": "quiet",
+            "report": {"id": 3, "project": "acme/widgets", "author": "max"},
+        });
+        assert_eq!(limit_line(&seen), "nick is limited until 2026-12-17T14:05:09Z (quiet)\nreport 3 in acme/widgets by max\n");
+        assert_eq!(limit_line(&json!({"person": "nick", "limited": false})), "nick is not limited\n");
+        assert_eq!(lifted_line(&json!({"lifted": {"person": "nick", "report": 3}})), "lifted the limit on nick (report 3)\n");
     }
 
     #[test]
