@@ -1793,7 +1793,7 @@ dependencies = [
 [[package]]
 name = "nagz"
 version = "0.1.0"
-source = "git+https://github.com/tinkworks/nagz?rev=e7a331a0f53765bc79aec5f22a372a4a16f1bf09#e7a331a0f53765bc79aec5f22a372a4a16f1bf09"
+source = "git+https://github.com/tinkworks/nagz?rev=06c7d635a8eed82c318100ae7100cb0e80cdf980#06c7d635a8eed82c318100ae7100cb0e80cdf980"
 dependencies = [
  "pulldown-cmark",
  "ra_ap_syntax",

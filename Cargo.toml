@@ -91,7 +91,7 @@ reseetz-receipt = { git = "https://github.com/tinkworks/reseetz", rev = "88ba03d
 # nagz, the clippy-parity linter (mek-github's `nagz()`, #367): lints a merge's files in memory. From git, at a
 # commit of its main: nagz publishes no crate yet. No features. `NAGZ` in crates/mek-github/src/nagz.rs names the
 # commit too, so that an answer of another nagz isn't reused.
-nagz = { git = "https://github.com/tinkworks/nagz", rev = "e7a331a0f53765bc79aec5f22a372a4a16f1bf09", default-features = false }
+nagz = { git = "https://github.com/tinkworks/nagz", rev = "06c7d635a8eed82c318100ae7100cb0e80cdf980", default-features = false }
 # The known-secret store (`mek daemon --erk-state-dir`); keyed hashes only, never a secret in clear.
 erk-store = { version = "=0.1.0", default-features = false }
 # Database backends: only compiled with the `postgres` / `valkey` features.

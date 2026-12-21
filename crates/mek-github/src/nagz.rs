@@ -2,35 +2,45 @@
 //! from mek's mirror, with no machine and no checkout (#367). Its answer is clippy's for the lints nagz ports,
 //! at the levels the repository's `Cargo.toml`s set; the rest of clippy stays the machine's `lint()`.
 //!
-//! It passes only what nagz checked: a file of a crate that nagz couldn't read, or not in every way its crates have it,
-//! fails the job (`nagz`'s exit 4), and a merge with no Rust file to lint is neutral (its exit 2).
+//! It passes only what nagz checked: whatever is in nagz's [`nagz::Report::unchecked`] fails the job (the command's
+//! exit 4), such as a `mod` with no file on every target, a manifest that cargo refuses or code that nests too deep. A
+//! `mod` that only some targets lack is a warning, shown and not failed. A merge with no Rust file is neutral (exit 2).
 
 use crate::lock::findings;
 use mek_runs::{Answer, Kind, Outcome};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The nagz mek links, one of a job's inputs: its findings are fixed by it, so an answer of another nagz isn't reused.
 /// The version alone doesn't say which, as nagz has no release yet. A test compares the commit with `Cargo.lock`'s.
-pub(crate) const NAGZ: &str = "nagz 0.1.0 e7a331a0f53765bc79aec5f22a372a4a16f1bf09";
+pub(crate) const NAGZ: &str = "nagz 0.1.0 06c7d635a8eed82c318100ae7100cb0e80cdf980";
+
+/// The rules of this file, one of a job's inputs beside [`NAGZ`]: what mek gives nagz and how it judges the report. Move
+/// it with a change to either, so that an answer by the old rules isn't reused. mek's version rarely moves.
+pub(crate) const RULES: &str = "2";
 
 /// The most findings an answer lists; the count is always whole.
 const MAX_LISTED: usize = 200;
 
-/// The most files an answer names as not checked, and as skipped, and the most characters of each name. A stranger
-/// chooses the names: with these the findings still have room.
+/// The most files an answer names of each kind, and the most characters of each name and of each reason. A stranger
+/// chooses the names, and a manifest's text is in a reason: with these the findings still have room.
 const MAX_NAMED: usize = 20;
 const MAX_PATH: usize = 200;
+const MAX_WHY: usize = 300;
 
-/// The most bytes of manifests nagz may read to say which links and submodules a crate needs: it reads every
-/// `Cargo.toml` again for each of them.
-const MAX_MANIFEST_READS: usize = 256 << 20;
+/// The most symbolic links and submodules a merge may have. nagz compares each submodule with the `mod`s that have no
+/// file, so the work grows with both; a link is followed by its path, and each is one more read.
+pub(crate) const MAX_LINKS: usize = 10_000;
+pub(crate) const MAX_SUBMODULES: usize = 1_000;
 
-/// What stands for a symbolic link named `x.rs`: not UTF-8, so nagz says whether a crate uses the file.
-const NOT_TEXT: &[u8] = &[0xff];
+/// How many times nagz runs at most: again when it asked for files that mek hadn't read, in `target/`, `vendor/`,
+/// `node_modules/` or a hidden directory, such as for a `mod target;`.
+const MAX_PASSES: usize = 4;
 
-/// Is `path` in a directory that nagz leaves out?
+/// Is `path` in a directory that nagz lists only when a crate needs it?
 fn left_out(path: &str) -> bool {
     let dirs = path.rsplit_once('/').map_or("", |(dirs, _)| dirs);
     dirs.split('/').any(|d| d.starts_with('.') || matches!(d, "target" | "vendor" | "node_modules"))
@@ -44,17 +54,22 @@ fn is_config(path: &str) -> bool {
     matches!(path.rsplit('/').next(), Some("Cargo.toml" | "clippy.toml" | ".clippy.toml"))
 }
 
-/// Is `path` a file nagz reads: a `.rs` file, a `Cargo.toml` or a `clippy.toml` (its thresholds and
-/// `allow-*-in-tests`), outside `target/`, `vendor/`, `node_modules/`
-/// and hidden directories (nagz drops those itself; not reading them saves the read).
+/// Is `path` a file nagz may read: a `.rs` file, a `Cargo.toml` or a `clippy.toml` (its thresholds and
+/// `allow-*-in-tests`), anywhere in the tree.
 pub(crate) fn wanted(path: &str, kind: Kind) -> bool {
-    matches!(kind, Kind::File | Kind::Executable) && (is_rust(path) || is_config(path)) && !left_out(path)
+    matches!(kind, Kind::File | Kind::Executable) && (is_rust(path) || is_config(path))
 }
 
-/// Is `path` a symbolic link or a submodule where nagz would look? What it stands for isn't read, so it is an input too:
-/// a crate may need it.
-pub(crate) fn unfollowed(path: &str, kind: Kind) -> bool {
-    matches!(kind, Kind::Link | Kind::Submodule) && !left_out(path)
+/// Is `path`, one of the [`wanted`], read before nagz runs? Those in `target/`, `vendor/`, `node_modules/` and hidden
+/// directories are read only when nagz asks for them: such a directory may hold a hundred thousand files.
+pub(crate) fn read_first(path: &str) -> bool {
+    !left_out(path)
+}
+
+/// Is the tree entry one of a job's inputs: a file nagz may read, a symbolic link (nagz follows it) or a submodule (it
+/// says whether a crate needs one)?
+pub(crate) fn is_input(path: &str, kind: Kind) -> bool {
+    wanted(path, kind) || matches!(kind, Kind::Link | Kind::Submodule)
 }
 
 /// `nagz({ allowWarnings })`: whether a warning passes. By default it fails, as clippy's `-D warnings`.
@@ -66,99 +81,176 @@ pub(crate) fn allow_warnings(fields: Option<&Map<String, Value>>) -> Result<bool
     }
 }
 
-/// The merge's files as nagz sees them.
-struct Tree {
-    files: nagz::Memory,
-    /// The submodules and the links that may stand for a directory: nagz says which of them may hold a crate's files.
-    unlisted: Vec<PathBuf>,
+/// The merge as mek gives it to nagz.
+#[derive(Default)]
+pub(crate) struct Merge {
+    /// The [`wanted`] files that are [`read_first`], with their bytes.
+    pub(crate) files: Vec<(String, Vec<u8>)>,
+    /// The other [`wanted`] files, by path: read when nagz asks for one.
+    pub(crate) held: Vec<String>,
+    /// Each symbolic link, and the path that it holds.
+    pub(crate) links: Vec<(String, String)>,
+    /// Each submodule: nagz can't list it, and says whether a crate may need it.
+    pub(crate) submodules: Vec<String>,
 }
 
-impl nagz::Files for Tree {
+/// Reads the bytes of held files by their paths, in that order.
+pub(crate) type Load<'a> = dyn FnMut(&[String]) -> Result<Vec<Vec<u8>>, String> + 'a;
+
+/// The merge's files as nagz sees them: those in `memory`, with their links, and those read or held beside them.
+struct Tree<'a> {
+    memory: &'a nagz::Memory,
+    /// Held files that were read since, by their path without links.
+    read: &'a BTreeMap<PathBuf, Vec<u8>>,
+    /// Held files not yet read.
+    held: &'a BTreeSet<PathBuf>,
+    /// The held files nagz asked for.
+    asked: Mutex<BTreeSet<PathBuf>>,
+    unlisted: &'a [PathBuf],
+}
+
+/// Whether `rel`, a path below a directory, is one that a listing of it has: nothing in a left-out directory below it.
+fn listed_below(rel: &Path) -> bool {
+    rel.to_str().is_some_and(|rel| is_rust(rel) || is_config(rel)) && rel.to_str().is_some_and(|rel| !left_out(rel))
+}
+
+impl Tree<'_> {
+    /// Whether the file `real` leads to is beside the memory.
+    fn beside(&self, real: &Path) -> bool {
+        self.read.contains_key(real) || self.held.contains(real)
+    }
+
+    /// The paths beside the memory below `real`, from `real`.
+    fn below_beside<'s>(&'s self, real: &'s Path) -> impl Iterator<Item = &'s Path> + 's {
+        let from = || (Bound::Included(real), Bound::Unbounded);
+        let read = self.read.range::<Path, _>(from()).map(|(p, _)| p.as_path());
+        let held = self.held.range::<Path, _>(from()).map(PathBuf::as_path);
+        let inside = move |p: &'s Path| p.strip_prefix(real).ok().filter(|rel| !rel.as_os_str().is_empty());
+        read.take_while(move |p| p.starts_with(real)).chain(held.take_while(move |p| p.starts_with(real))).filter_map(inside)
+    }
+}
+
+impl nagz::Files for Tree<'_> {
     fn root(&self) -> &Path {
-        self.files.root()
+        self.memory.root()
     }
     fn paths(&self) -> &[PathBuf] {
-        self.files.paths()
+        self.memory.paths()
     }
     fn has(&self, path: &Path) -> bool {
-        self.files.has(path)
+        self.memory.has(path) || self.beside(&self.memory.real(path))
+    }
+    fn links(&self) -> &[PathBuf] {
+        self.memory.links()
+    }
+    fn real(&self, path: &Path) -> PathBuf {
+        self.memory.real(path)
+    }
+    fn dirs_in(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut dirs = self.memory.dirs_in(dir);
+        let real = self.memory.real(dir);
+        let deeper = self.below_beside(&real).filter(|rel| rel.components().count() > 1);
+        dirs.extend(deeper.filter_map(|rel| rel.components().next()).map(|first| dir.join(first)));
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+    fn below(&self, dir: &Path) -> nagz::Listing {
+        let mut listing = self.memory.below(dir);
+        if listing.outside.is_empty() {
+            let real = self.memory.real(dir);
+            listing.paths.extend(self.below_beside(&real).filter(|rel| listed_below(rel)).map(|rel| dir.join(rel)));
+            listing.paths.sort();
+            listing.paths.dedup();
+        }
+        listing
     }
     fn unlisted(&self) -> &[PathBuf] {
-        &self.unlisted
+        self.unlisted
     }
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
-        self.files.read(path)
+        if let Some(bytes) = self.memory.read(path) {
+            return Some(bytes);
+        }
+        let real = self.memory.real(path);
+        if let Some(bytes) = self.read.get(&real) {
+            return Some(bytes.clone());
+        }
+        if self.held.contains(&real) {
+            self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(real);
+        }
+        None
     }
 }
 
-/// nagz's report, and what of the merge it doesn't say.
+/// nagz's report, and what mek counts beside it.
 pub(crate) struct Linted {
     report: nagz::Report,
-    /// The `Cargo.toml`s and `clippy.toml`s above a Rust file that aren't text or are links: nagz takes them for absent,
-    /// and lints with other levels than the repository's.
-    configs: Vec<String>,
-    /// The Rust files of another workspace, or that the root's manifest excludes.
-    elsewhere: usize,
+    /// The Rust files given to nagz outside of left-out directories, links among them.
+    given: usize,
 }
 
-/// Lints `files`, the [`wanted`] ones with their bytes, beside `unfollowed`. A warning is an error unless
-/// `allow_warnings`, as with clippy's `-D warnings`. An error when the merge has too many links for its manifests.
-pub(crate) fn lint(
-    mut files: Vec<(String, Vec<u8>)>,
-    unfollowed: Vec<(String, Kind)>,
-    allow_warnings: bool,
-    threads: usize,
-) -> Result<Linted, String> {
-    let manifests = files.iter().filter(|(path, _)| is_config(path)).fold(0usize, |sum, (_, bytes)| sum.saturating_add(bytes.len()));
-    if manifests.saturating_mul(unfollowed.len()) > MAX_MANIFEST_READS {
-        return Err("the merge has too many symbolic links and submodules, for the size of its manifests".to_owned());
+/// Lints `merge`, reading its held files with `load` when nagz asks for them. A warning is an error unless
+/// `allow_warnings`, as with clippy's `-D warnings`. An error when the merge has more links or submodules than mek
+/// follows, or when `load` fails.
+pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, threads: usize) -> Result<Linted, String> {
+    let Merge { files, held, links, submodules } = merge;
+    if links.len() > MAX_LINKS {
+        return Err(format!("the merge has over {MAX_LINKS} symbolic links, more than mek follows"));
     }
-    let (mut unlisted, mut quiet) = (Vec::new(), BTreeSet::new());
-    for (path, kind) in unfollowed {
-        if kind == Kind::Link && (is_rust(&path) || is_config(&path)) {
-            files.push((path, NOT_TEXT.to_vec()));
-            continue;
-        }
-        if kind == Kind::Link {
-            // Most are to a text, such as a license: only one that a crate may need is worth a word.
-            quiet.insert(path.clone());
-        }
-        unlisted.push(PathBuf::from(path));
+    if submodules.len() > MAX_SUBMODULES {
+        return Err(format!("the merge has over {MAX_SUBMODULES} submodules, more than mek compares with its crates"));
     }
-    let given = files.iter().filter(|(path, _)| is_rust(path)).count();
-    let mut above: HashSet<&Path> = HashSet::new();
-    for (path, _) in files.iter().filter(|(path, _)| is_rust(path)) {
-        // A directory already there has all of those above it there too.
-        let _ = Path::new(path).ancestors().skip(1).find(|dir| !above.insert(dir));
-    }
-    let above_rust = |config: &str| Path::new(config).parent().is_some_and(|dir| above.contains(dir));
-    let unread = files.iter().filter(|(path, bytes)| is_config(path) && std::str::from_utf8(bytes).is_err() && above_rust(path));
-    let configs = unread.map(|(path, _)| path.clone()).collect();
-    if !files.iter().any(|(path, _)| path.ends_with("Cargo.toml")) {
-        // nagz can't rule any directory out where it finds no crate: a link to a text would fail the job.
-        unlisted.retain(|path| !quiet.contains(&*path.to_string_lossy()));
-    }
-    let tree = Tree { files: nagz::Memory::new(files.into_iter().map(|(path, bytes)| (path.into(), bytes))), unlisted };
+    let shown = |path: &str| read_first(path) && is_rust(path);
+    let given = files.iter().filter(|(path, _)| shown(path)).count().saturating_add(links.iter().filter(|(path, _)| shown(path)).count());
+    let memory = nagz::Memory::with_links(
+        files.into_iter().map(|(path, bytes)| (PathBuf::from(path), bytes)),
+        links.into_iter().map(|(path, to)| (PathBuf::from(path), PathBuf::from(to))),
+    );
+    let unlisted: Vec<PathBuf> = submodules.into_iter().map(PathBuf::from).collect();
+    let mut held: BTreeSet<PathBuf> = held.into_iter().map(PathBuf::from).collect();
+    let mut read: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
     let mut config = nagz::Config::default();
     config.deny_warnings = !allow_warnings;
-    let mut report = nagz::lint_files(&tree, &config, &mut nagz::Cache::default(), threads);
-    report.skipped.retain(|path| !quiet.contains(path));
-    let elsewhere = given.saturating_sub(report.files);
-    Ok(Linted { report, configs, elsewhere })
+    let mut cache = nagz::Cache::default();
+    let once = |read: &BTreeMap<PathBuf, Vec<u8>>, held: &BTreeSet<PathBuf>, cache: &mut nagz::Cache| {
+        let tree = Tree { memory: &memory, read, held, asked: Mutex::new(BTreeSet::new()), unlisted: &unlisted };
+        let report = nagz::lint_files(&tree, &config, cache, threads);
+        (report, tree.asked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+    };
+    for _ in 1..MAX_PASSES {
+        let (report, asked) = once(&read, &held, &mut cache);
+        if asked.is_empty() {
+            return Ok(Linted { report, given });
+        }
+        // The rest of their directories too: their `mod`s are likely there, and so one more run is saved.
+        let dirs: BTreeSet<&Path> = asked.iter().filter_map(|path| path.parent()).collect();
+        let next: Vec<PathBuf> = held.iter().filter(|path| path.parent().is_some_and(|dir| dirs.contains(dir))).cloned().collect();
+        let paths: Vec<String> = next.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+        let bytes = load(&paths)?;
+        for (path, bytes) in next.into_iter().zip(bytes) {
+            held.remove(&path);
+            read.insert(path, bytes);
+        }
+    }
+    // What the last run still asks for is in its `unreadable` or `skipped`: not checked.
+    let (report, _) = once(&read, &held, &mut cache);
+    Ok(Linted { report, given })
 }
 
-/// The first [`MAX_NAMED`] of `paths` with `what` is said of them, and how many more there are.
-fn named(paths: &[String], what: &str) -> Vec<String> {
-    let mut lines: Vec<String> = paths
-        .iter()
-        .take(MAX_NAMED)
-        .map(|path| {
-            let cut = if path.chars().count() > MAX_PATH { "…" } else { "" };
-            format!("`{}{cut}` {what}", path.chars().take(MAX_PATH).collect::<String>())
-        })
-        .collect();
-    if paths.len() > MAX_NAMED {
-        lines.push(format!("And {} more.", paths.len().saturating_sub(MAX_NAMED)));
+/// `text`, cut at `most` characters.
+fn cut(text: &str, most: usize) -> String {
+    let more = if text.chars().count() > most { "…" } else { "" };
+    format!("{}{more}", text.chars().take(most).collect::<String>())
+}
+
+/// The first [`MAX_NAMED`] of `paths`, each with why, and how many more there are.
+fn named<'a>(paths: impl ExactSizeIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+    let all = paths.len();
+    let mut lines: Vec<String> =
+        paths.take(MAX_NAMED).map(|(path, why)| format!("`{}`: {}", cut(path, MAX_PATH), cut(why, MAX_WHY))).collect();
+    if all > MAX_NAMED {
+        lines.push(format!("And {} more.", all.saturating_sub(MAX_NAMED)));
     }
     lines
 }
@@ -168,29 +260,27 @@ fn count_of(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
-/// The answer for what nagz found: failed when a finding is an error or when a crate's file wasn't checked, and neutral
-/// when there was no file to check.
+/// The answer for what nagz found: failed when a finding is an error or when anything wasn't checked, and neutral when
+/// the merge has no Rust file.
 pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
-    let Linted { report, configs, elsewhere } = linted;
+    let Linted { report, given } = linted;
     let failed = report.findings.iter().filter(|(_, f)| f.level >= nagz::Level::Deny).count();
     let count = report.findings.len();
-    let unchecked: usize = [&report.unreadable, &report.unlisted, &report.cut, configs].iter().map(|paths| paths.len()).sum();
-    let unread = report.unreadable.len().saturating_add(report.skipped.iter().filter(|path| is_rust(path)).count());
+    let unchecked = report.unchecked();
+    let skipped_rust = report.skipped.iter().filter(|path| is_rust(path)).count();
+    let unread = report.unreadable.len().saturating_add(report.too_deep.len()).saturating_add(skipped_rust);
     let checked = report.files.saturating_sub(unread);
 
-    let holes: Vec<String> = [
-        named(&report.unreadable, "isn't UTF-8 text, or is a symbolic link, which nagz doesn't follow"),
-        named(&report.unlisted, "is a submodule or a symbolic link, and may hold a crate's files"),
-        named(&report.cut, "is in its crates in more ways than nagz follows"),
-        named(configs, "isn't UTF-8 text, or is a symbolic link, so the lint levels aren't known"),
-    ]
-    .concat();
+    let holes = named(unchecked.iter().map(|(path, why)| (path.as_str(), why.as_str())));
+    let warnings = named(report.warnings.iter().map(|(path, why)| (path.as_str(), why.as_str())));
     let mut notes = vec![format!("{} linted, {}.", count_of(checked, "file"), count_of(count, "finding"))];
-    if *elsewhere > 0 {
-        let files = count_of(*elsewhere, "Rust file");
+    let elsewhere = given.saturating_sub(report.files);
+    if elsewhere > 0 {
+        let files = count_of(elsewhere, "Rust file");
         notes.push(format!("{files} not linted: in another workspace, or excluded by the root's Cargo.toml."));
     }
-    notes.extend(named(&report.skipped, "wasn't read, and no crate uses it"));
+    let skipped = report.skipped.iter().map(|path| (path.as_str(), "wasn't read, and nagz found no crate that uses it"));
+    notes.extend(named(skipped));
     if count > MAX_LISTED {
         notes.push(format!("Only the first {MAX_LISTED} findings are listed."));
     }
@@ -201,15 +291,16 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
         .map(|(path, f)| format!("`{path}:{}:{}` {}: {} (`{}`)", f.line, f.column, f.level.word(), f.message, f.lint.name()))
         .collect();
     // The findings come last: they may take all the room that the others leave.
-    let summary = findings(&[("Not checked", &holes), ("Notes", &notes), ("Findings", &lines)]);
+    let summary = findings(&[("Not checked", &holes), ("Warnings", &warnings), ("Notes", &notes), ("Findings", &lines)]);
 
-    let (outcome, conclusion, title) = if failed > 0 && unchecked > 0 {
+    let (outcome, conclusion, title) = if failed > 0 && !unchecked.is_empty() {
         (Outcome::Failed, "failure", format!("{}, and not all was checked", count_of(count, "finding")))
     } else if failed > 0 {
         (Outcome::Failed, "failure", count_of(count, "finding"))
-    } else if unchecked > 0 {
+    } else if !unchecked.is_empty() {
         (Outcome::Failed, "failure", "Not all was checked".to_owned())
-    } else if checked == 0 {
+    } else if *given == 0 && report.files == 0 {
+        // Only when no Rust file was given: files that went missing can't look like an empty repository.
         (Outcome::Skipped, "neutral", "No Rust file to lint".to_owned())
     } else if count > 0 {
         (Outcome::Passed, "success", format!("{}, allowed", count_of(count, "warning")))
@@ -217,12 +308,13 @@ pub(crate) fn answer(linted: &Linted) -> Result<Answer, mek_runs::Error> {
         (Outcome::Passed, "success", "No findings".to_owned())
     };
     let mut value = json!({
-        "ok": failed == 0 && unchecked == 0,
+        "ok": failed == 0 && unchecked.is_empty(),
         "conclusion": conclusion,
         "title": title,
         "findings": count,
         "files": checked,
-        "unchecked": unchecked,
+        "unchecked": unchecked.len(),
+        "warnings": report.warnings.len(),
     });
     if outcome == Outcome::Skipped {
         value = json!({"skipped": true, "conclusion": conclusion, "title": title});
@@ -235,27 +327,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_rust_files_and_manifests_and_nothing_built_or_hidden() {
+    fn reads_rust_files_and_manifests_and_holds_those_built_or_hidden() {
         assert!(wanted("crates/a/src/lib.rs", Kind::File));
         assert!(wanted("Cargo.toml", Kind::File));
         assert!(wanted("clippy.toml", Kind::File));
         assert!(wanted("crates/a/.clippy.toml", Kind::File));
         assert!(!wanted("crates/a/README.md", Kind::File));
-        assert!(!wanted("target/debug/build/x.rs", Kind::File));
-        assert!(!wanted(".github/x.rs", Kind::File));
-        assert!(!wanted("vendor/y/lib.rs", Kind::File));
         assert!(!wanted("sub/lib.rs", Kind::Submodule));
         assert!(!wanted("src/lib.rs", Kind::Link));
+        assert!(read_first("crates/a/src/lib.rs") && read_first("crates/a/.clippy.toml"));
+        for held in ["target/debug/build/x.rs", ".github/x.rs", "vendor/y/lib.rs", "src/target/mod.rs", "a/node_modules/b.rs"] {
+            assert!(wanted(held, Kind::File) && !read_first(held), "{held}");
+        }
     }
 
     #[test]
-    fn links_and_submodules_are_not_followed_where_nagz_would_look() {
-        assert!(unfollowed("src/a.rs", Kind::Link));
-        assert!(unfollowed("crates/a/src", Kind::Link));
-        assert!(unfollowed("crates/a", Kind::Submodule));
-        assert!(!unfollowed("src/a.rs", Kind::File));
-        assert!(!unfollowed("vendor/a", Kind::Submodule));
-        assert!(!unfollowed(".github/a.rs", Kind::Link));
+    fn links_and_submodules_are_inputs_wherever_they_are() {
+        assert!(is_input("src/a.rs", Kind::Link));
+        assert!(is_input("crates/a/src", Kind::Link));
+        assert!(is_input("crates/a", Kind::Submodule));
+        assert!(is_input("vendor/a", Kind::Submodule));
+        assert!(is_input("src/target/a.rs", Kind::File));
+        assert!(!is_input("README.md", Kind::File));
     }
 
     /// The commit in [`NAGZ`] is the one linked: an answer of another nagz isn't reused.
@@ -279,124 +372,280 @@ mod tests {
 
     const CLEAN: &str = "pub fn f() -> u8 {\n    1\n}\n";
     const WARNED: &str = "pub fn f() -> u8 {\n    return 1;\n}\n";
-    const MANIFEST: &str = "[package]\nname = \"a\"\n";
+    const MANIFEST: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
-    fn answer_of(files: &[(&str, &[u8])], unfollowed: &[(&str, Kind)], allow_warnings: bool) -> Answer {
-        let files = files.iter().map(|(path, bytes)| ((*path).to_owned(), bytes.to_vec())).collect();
-        let unfollowed = unfollowed.iter().map(|(path, kind)| ((*path).to_owned(), *kind)).collect();
-        answer(&lint(files, unfollowed, allow_warnings, 1).expect("linted")).expect("an answer")
+    /// A merge of `files`, `links` and `submodules`, split as the pipeline splits a tree: what is held is read when asked.
+    struct Fixture<'a> {
+        files: &'a [(&'a str, &'a [u8])],
+        links: &'a [(&'a str, &'a str)],
+        submodules: &'a [&'a str],
+    }
+
+    impl Fixture<'_> {
+        fn lint(&self, allow_warnings: bool) -> Result<Linted, String> {
+            let all: BTreeMap<String, Vec<u8>> = self.files.iter().map(|(path, bytes)| ((*path).to_owned(), bytes.to_vec())).collect();
+            let (first, held): (Vec<_>, Vec<_>) = all.iter().partition(|(path, _)| read_first(path));
+            let merge = Merge {
+                files: first.into_iter().map(|(path, bytes)| (path.clone(), bytes.clone())).collect(),
+                held: held.into_iter().map(|(path, _)| path.clone()).collect(),
+                links: self.links.iter().map(|(path, to)| ((*path).to_owned(), (*to).to_owned())).collect(),
+                submodules: self.submodules.iter().map(|path| (*path).to_owned()).collect(),
+            };
+            let mut load = |paths: &[String]| Ok(paths.iter().map(|path| all[path].clone()).collect());
+            lint(merge, &mut load, allow_warnings, 1)
+        }
+
+        fn answer(&self) -> Answer {
+            answer(&self.lint(false).expect("linted")).expect("an answer")
+        }
+    }
+
+    fn answer_of(files: &[(&str, &[u8])]) -> Answer {
+        Fixture { files, links: &[], submodules: &[] }.answer()
     }
 
     /// The answer for a crate with `text` in its `src/lib.rs`, beside `more`.
-    fn of(text: &str, more: &[(&str, &[u8])], unfollowed: &[(&str, Kind)]) -> Answer {
-        let files = [&[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", text.as_bytes())], more].concat();
-        answer_of(&files, unfollowed, false)
+    fn of(text: &str, more: &[(&str, &[u8])]) -> Answer {
+        answer_of(&[&[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", text.as_bytes())], more].concat())
     }
 
     fn title(answer: &Answer) -> &str {
         answer.value["title"].as_str().expect("a title")
     }
 
+    /// nagz's exit 4: a `mod` with no file on every target fails the job, and the check names the file that wants it and
+    /// the files it looked for.
     #[test]
-    fn a_warning_fails_unless_allowed_and_a_clean_tree_passes() {
+    fn a_missing_module_file_fails_and_is_named() {
+        let missing = of(&format!("mod gone;\n{CLEAN}"), &[]);
+        assert_eq!((missing.outcome, title(&missing)), (Outcome::Failed, "Not all was checked"), "{}", missing.summary);
+        assert_eq!((&missing.value["ok"], &missing.value["unchecked"]), (&json!(false), &json!(1)));
+        assert!(missing.summary.contains("**Not checked**"), "{}", missing.summary);
+        assert!(missing.summary.contains("`src/lib.rs`: rustc refuses its crate"), "{}", missing.summary);
+        assert!(missing.summary.contains("`src/gone.rs`"), "{}", missing.summary);
+    }
+
+    /// A `mod` that only some targets lack is a warning, as cargo has it on those targets: shown, and the job passes.
+    #[test]
+    fn a_module_missing_only_on_windows_passes_with_the_warning_shown() {
+        let windows = of(&format!("#[cfg(windows)]\nmod win;\n{CLEAN}"), &[]);
+        assert_eq!((windows.outcome, title(&windows)), (Outcome::Passed, "No findings"), "{}", windows.summary);
+        assert_eq!((&windows.value["warnings"], &windows.value["unchecked"]), (&json!(1), &json!(0)));
+        assert!(windows.summary.contains("**Warnings**"), "{}", windows.summary);
+        assert!(windows.summary.contains("`src/lib.rs`: on ") && windows.summary.contains("mod win"), "{}", windows.summary);
+        assert!(!windows.summary.contains("Not checked"), "{}", windows.summary);
+    }
+
+    #[test]
+    fn a_clean_crate_passes_with_nothing_unchecked_or_warned() {
+        let clean = of(&format!("mod b;\n{CLEAN}"), &[("src/b.rs", CLEAN.as_bytes())]);
+        assert_eq!((clean.outcome, title(&clean)), (Outcome::Passed, "No findings"), "{}", clean.summary);
+        assert!(clean.summary.contains("2 files linted, 0 findings."), "{}", clean.summary);
+        assert!(!clean.summary.contains("Not checked") && !clean.summary.contains("Warnings"), "{}", clean.summary);
+    }
+
+    #[test]
+    fn a_warning_fails_unless_allowed() {
         let files = [("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", WARNED.as_bytes())];
-        let strict = answer_of(&files, &[], false);
+        let strict = answer_of(&files);
         assert_eq!((strict.outcome, title(&strict)), (Outcome::Failed, "1 finding"));
         assert!(
             strict.summary.contains("`src/lib.rs:2:5` error: unneeded `return` statement (`clippy::needless_return`)"),
             "{}",
             strict.summary
         );
-        let allowed = answer_of(&files, &[], true);
+        let fixture = Fixture { files: &files, links: &[], submodules: &[] };
+        let allowed = answer(&fixture.lint(true).expect("linted")).expect("an answer");
         assert_eq!((allowed.outcome, title(&allowed)), (Outcome::Passed, "1 warning, allowed"));
-        let clean = of(CLEAN, &[], &[]);
-        assert_eq!((clean.outcome, title(&clean)), (Outcome::Passed, "No findings"));
-        assert!(!clean.summary.contains("Not checked"), "{}", clean.summary);
     }
 
     /// `warnings` acts as with clippy's `-D warnings`: the crate may allow them, and a lint at deny fails whatever
     /// `allowWarnings` says.
     #[test]
     fn warnings_are_judged_as_clippy_does_with_deny_warnings() {
-        let allowed = of(&format!("#![allow(warnings)]\n{WARNED}"), &[], &[]);
+        let allowed = of(&format!("#![allow(warnings)]\n{WARNED}"), &[]);
         assert_eq!((allowed.outcome, title(&allowed)), (Outcome::Passed, "No findings"));
         let denied = format!("#![deny(clippy::needless_return)]\n{WARNED}");
         let files = [("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", denied.as_bytes())];
-        assert_eq!(answer_of(&files, &[], true).outcome, Outcome::Failed);
+        let fixture = Fixture { files: &files, links: &[], submodules: &[] };
+        assert_eq!(answer(&fixture.lint(true).expect("linted")).expect("an answer").outcome, Outcome::Failed);
     }
 
     #[test]
     fn a_crates_file_that_is_not_text_fails_the_job_and_is_named() {
-        let holed = of(&format!("mod b;\n{CLEAN}"), &[("src/b.rs", b"\xff")], &[]);
+        let holed = of(&format!("mod b;\n{CLEAN}"), &[("src/b.rs", b"\xff")]);
         assert_eq!((holed.outcome, title(&holed)), (Outcome::Failed, "Not all was checked"));
         assert_eq!((&holed.value["ok"], &holed.value["unchecked"], &holed.value["files"]), (&json!(false), &json!(1), &json!(1)));
-        assert!(holed.summary.contains("**Not checked**") && holed.summary.contains("`src/b.rs` isn't UTF-8 text"), "{}", holed.summary);
-        let both = of(&format!("mod b;\n{WARNED}"), &[("src/b.rs", b"\xff")], &[]);
+        assert!(holed.summary.contains("`src/b.rs`: it can't be read as UTF-8 text"), "{}", holed.summary);
+        let both = of(&format!("mod b;\n{WARNED}"), &[("src/b.rs", b"\xff")]);
         assert_eq!((both.outcome, title(&both)), (Outcome::Failed, "1 finding, and not all was checked"));
     }
 
     #[test]
     fn a_file_no_crate_uses_passes_and_is_named_as_skipped() {
-        let data = of(CLEAN, &[("tests/data/latin1.rs", b"\xff")], &[("crates/gone.rs", Kind::Link), ("LICENSE", Kind::Link)]);
+        let data = of(CLEAN, &[("tests/data/latin1.rs", b"\xff")]);
         assert_eq!((data.outcome, title(&data)), (Outcome::Passed, "No findings"), "{}", data.summary);
         assert!(data.summary.contains("1 file linted, 0 findings."), "{}", data.summary);
-        assert!(data.summary.contains("`tests/data/latin1.rs` wasn't read, and no crate uses it"), "{}", data.summary);
-        assert!(data.summary.contains("`crates/gone.rs` wasn't read"), "{}", data.summary);
-        assert!(!data.summary.contains("LICENSE"), "a link to a text is no news: {}", data.summary);
+        assert!(data.summary.contains("`tests/data/latin1.rs`: wasn't read, and nagz found no crate that uses it"), "{}", data.summary);
     }
 
-    /// cargo follows a link and checks out a submodule; nagz has neither, so a crate that needs one isn't checked.
+    /// Review of #513, finding 1: a cut-off line made the check green, or neutral with one thread. nagz no longer panics on
+    /// it; whatever the threads, the defect beside it is found.
     #[test]
-    fn a_link_or_a_submodule_that_a_crate_needs_fails_the_job() {
-        let module = format!("mod b;\n{CLEAN}");
-        for (text, path, kind) in [
-            (module.as_str(), "src/b.rs", Kind::Link),
-            (module.as_str(), "src/b", Kind::Link),
-            (CLEAN, "tests", Kind::Link),
-            (CLEAN, "tests", Kind::Submodule),
-            (CLEAN, "clippy.toml", Kind::Link),
-        ] {
-            let holed = of(text, &[], &[(path, kind)]);
-            assert_eq!((holed.outcome, title(&holed)), (Outcome::Failed, "Not all was checked"), "{path}: {}", holed.summary);
-            assert!(holed.summary.contains(&format!("`{path}` ")), "{path}: {}", holed.summary);
+    fn a_cut_off_file_does_not_hide_the_findings_of_the_others() {
+        let cut_off = "pub fn g(a: &[u8]) {\n    for i in 0..3 { let _ = matches!(a[i],";
+        let lib = format!("mod cut;\n{WARNED}");
+        let files: [(&str, &[u8]); 3] =
+            [("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", lib.as_bytes()), ("src/cut.rs", cut_off.as_bytes())];
+        for threads in [1, 2, 4] {
+            let merge = Merge { files: files.iter().map(|(p, b)| ((*p).to_owned(), b.to_vec())).collect(), ..Merge::default() };
+            let linted = lint(merge, &mut |_: &[String]| Ok(Vec::new()), false, threads).expect("linted");
+            let answer = answer(&linted).expect("an answer");
+            assert_eq!(answer.outcome, Outcome::Failed, "{threads} threads: {}", answer.summary);
+            assert!(answer.summary.contains("`src/lib.rs:3:5` error: unneeded `return`"), "{threads} threads: {}", answer.summary);
         }
-        let aside = of(CLEAN, &[], &[("third-party", Kind::Submodule)]);
-        assert_eq!(aside.outcome, Outcome::Passed, "{}", aside.summary);
-        assert!(aside.summary.contains("`third-party` wasn't read"), "{}", aside.summary);
     }
 
+    /// Review of #513, finding 2: a manifest or `clippy.toml` that cargo or clippy refuses isn't read with the default
+    /// levels and passed.
     #[test]
-    fn a_manifest_that_is_not_text_fails_only_above_a_rust_file() {
-        let member = of(CLEAN, &[("b/Cargo.toml", b"\xff"), ("b/src/lib.rs", CLEAN.as_bytes())], &[]);
-        assert_eq!(member.outcome, Outcome::Failed);
-        assert!(member.summary.contains("`b/Cargo.toml` isn't UTF-8 text"), "{}", member.summary);
-        assert_eq!(of(CLEAN, &[("tests/data/Cargo.toml", b"\xff")], &[]).outcome, Outcome::Passed);
+    fn a_manifest_or_clippy_toml_that_does_not_parse_fails() {
+        let unwrap = "pub fn f(a: Option<u8>) -> u8 {\n    a.unwrap()\n}\n";
+        let denied = format!("{MANIFEST}[lints.clippy]\nunwrap_used = \"deny\"\n");
+        assert_eq!(answer_of(&[("Cargo.toml", denied.as_bytes()), ("src/lib.rs", unwrap.as_bytes())]).outcome, Outcome::Failed);
+        for (path, text) in [
+            ("Cargo.toml", format!("{denied}this is not = = toml\n")),
+            ("Cargo.toml", format!("{MANIFEST}[lints.clippy]\nunwrap_used = \"denny\"\n")),
+            ("Cargo.toml", "\u{ff}".to_owned()),
+            ("clippy.toml", "too-many-lines-threshold = = 1\n".to_owned()),
+        ] {
+            let mut files: Vec<(&str, &[u8])> = vec![("src/lib.rs", unwrap.as_bytes()), (path, text.as_bytes())];
+            if path != "Cargo.toml" {
+                files.push(("Cargo.toml", MANIFEST.as_bytes()));
+            }
+            let broken = answer_of(&files);
+            assert_eq!(broken.outcome, Outcome::Failed, "{path}: {text}: {}", broken.summary);
+            assert!(broken.summary.contains(&format!("`{path}`: ")), "{path}: {}", broken.summary);
+        }
+        let member = of(CLEAN, &[("b/Cargo.toml", b"[package\n"), ("b/src/lib.rs", CLEAN.as_bytes())]);
+        assert_eq!(member.outcome, Outcome::Passed, "not a member of the root's workspace: {}", member.summary);
+    }
+
+    /// Review of #513, finding 3: a crate's module in `src/target/` is read when nagz asks for it, linted, and in the
+    /// inputs; one it can't read fails.
+    #[test]
+    fn a_module_in_a_left_out_directory_is_read_when_a_crate_needs_it() {
+        let found = of(
+            &format!("mod target;\n{CLEAN}"),
+            &[("src/target/mod.rs", format!("mod a;\n{CLEAN}").as_bytes()), ("src/target/a.rs", WARNED.as_bytes())],
+        );
+        assert_eq!((found.outcome, title(&found)), (Outcome::Failed, "1 finding"), "{}", found.summary);
+        assert!(found.summary.contains("`src/target/a.rs:2:5` error"), "{}", found.summary);
+        let deeper = of(
+            &format!("mod vendor;\n{CLEAN}"),
+            &[("src/vendor/mod.rs", b"mod x;\n"), ("src/vendor/x/mod.rs", b"mod y;\n"), ("src/vendor/x/y.rs", WARNED.as_bytes())],
+        );
+        assert!(deeper.summary.contains("`src/vendor/x/y.rs:2:5` error"), "{}", deeper.summary);
+        let unread = of(&format!("mod target;\n{CLEAN}"), &[("src/target/mod.rs", b"\xff")]);
+        assert_eq!(unread.outcome, Outcome::Failed, "{}", unread.summary);
+        assert!(unread.summary.contains("`src/target/mod.rs`"), "{}", unread.summary);
+        let member = answer_of(&[
+            ("Cargo.toml", b"[workspace]\nmembers = [\"vendor/b\"]\n"),
+            ("vendor/b/Cargo.toml", MANIFEST.as_bytes()),
+            ("vendor/b/src/lib.rs", WARNED.as_bytes()),
+        ]);
+        assert!(member.summary.contains("`vendor/b/src/lib.rs:2:5` error"), "a member in vendor/: {}", member.summary);
+        let aside = of(CLEAN, &[("vendor/c/src/lib.rs", WARNED.as_bytes()), ("target/debug/build/x.rs", WARNED.as_bytes())]);
+        assert_eq!((aside.outcome, title(&aside)), (Outcome::Passed, "No findings"), "no crate needs them: {}", aside.summary);
+    }
+
+    /// Review of #513, finding 4 and its p3: nagz follows links in the tree, and a submodule that a crate may need fails,
+    /// a path dependency's too.
+    #[test]
+    fn links_are_followed_and_a_submodule_a_crate_needs_fails() {
+        let linked = Fixture {
+            files: &[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", b"mod b;\n"), ("shared/b.rs", WARNED.as_bytes())],
+            links: &[("src/b.rs", "../shared/b.rs")],
+            submodules: &[],
+        }
+        .answer();
+        assert_eq!(linked.outcome, Outcome::Failed, "{}", linked.summary);
+        assert!(linked.summary.contains("`src/b.rs:2:5` error"), "the module through the link: {}", linked.summary);
+        let dir = Fixture {
+            files: &[("Cargo.toml", MANIFEST.as_bytes()), ("real/lib.rs", WARNED.as_bytes())],
+            links: &[("src", "real")],
+            submodules: &[],
+        }
+        .answer();
+        assert!(dir.summary.contains("`src/lib.rs:2:5` error"), "a linked src: {}", dir.summary);
+        let nowhere = Fixture {
+            files: &[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", b"mod b;\n")],
+            links: &[("src/b.rs", "../../out.rs")],
+            submodules: &[],
+        }
+        .answer();
+        assert_eq!(nowhere.outcome, Outcome::Failed, "a link out of the tree: {}", nowhere.summary);
+        assert!(nowhere.summary.contains("`src/b.rs`"), "{}", nowhere.summary);
+        let path_dependency = Fixture {
+            files: &[
+                ("Cargo.toml", format!("{MANIFEST}[workspace]\n[dependencies]\nb = {{ path = \"crates/b\" }}\n").as_bytes()),
+                ("src/lib.rs", CLEAN.as_bytes()),
+            ],
+            links: &[],
+            submodules: &["crates/b"],
+        }
+        .answer();
+        assert_eq!(path_dependency.outcome, Outcome::Failed, "{}", path_dependency.summary);
+        assert!(path_dependency.summary.contains("`crates/b`"), "{}", path_dependency.summary);
+        let aside = Fixture {
+            files: &[("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", CLEAN.as_bytes())],
+            links: &[("LICENSE", "../LICENSE")],
+            submodules: &["third-party"],
+        }
+        .answer();
+        assert_eq!(aside.outcome, Outcome::Passed, "{}", aside.summary);
+        assert!(aside.summary.contains("`third-party`: wasn't read, and nagz found no crate that uses it"), "{}", aside.summary);
+        assert!(!aside.summary.contains("LICENSE"), "a link to a text is no news: {}", aside.summary);
+    }
+
+    /// Review of #513, finding 6: deep nesting is unchecked, and fails, instead of overflowing the stack of the server.
+    #[test]
+    fn deep_nesting_fails_and_does_not_overflow_the_stack() {
+        for text in ["fn f() { let _ = ".to_owned() + &"(".repeat(3000), "fn f() ".to_owned() + &"{".repeat(2000), "mod a {".repeat(3000)] {
+            let deep = of(&format!("mod deep;\n{CLEAN}"), &[("src/deep.rs", text.as_bytes())]);
+            assert_eq!(deep.outcome, Outcome::Failed, "{}", deep.summary);
+            assert!(deep.summary.contains("`src/deep.rs`: its code nests too deep"), "{}", deep.summary);
+        }
     }
 
     #[test]
     fn a_merge_with_no_rust_file_is_neutral() {
-        let empty = answer_of(&[("Cargo.toml", MANIFEST.as_bytes())], &[], false);
+        let empty = answer_of(&[("Cargo.toml", MANIFEST.as_bytes())]);
         assert_eq!((empty.outcome, title(&empty)), (Outcome::Skipped, "No Rust file to lint"));
         assert_eq!(empty.value["conclusion"], "neutral");
-        assert_eq!(answer_of(&[], &[("LICENSE", Kind::Link)], false).outcome, Outcome::Skipped, "no crate, and a link to a text");
-        assert_eq!(answer_of(&[], &[("crates/a", Kind::Submodule)], false).outcome, Outcome::Failed, "the crates may be there");
+        let only = Fixture { files: &[], links: &[("LICENSE", "../LICENSE")], submodules: &[] }.answer();
+        assert_eq!(only.outcome, Outcome::Skipped, "no crate, and a link to a text");
+        let module = Fixture { files: &[], links: &[], submodules: &["crates/a"] }.answer();
+        assert_eq!(module.outcome, Outcome::Failed, "the crates may be there: {}", module.summary);
     }
 
     #[test]
     fn the_files_of_another_workspace_are_counted() {
-        let nested =
-            of(CLEAN, &[("app/Cargo.toml", b"[workspace]\n[package]\nname = \"b\"\n"), ("app/src/lib.rs", WARNED.as_bytes())], &[]);
-        assert_eq!(nested.outcome, Outcome::Passed);
+        let nested = of(CLEAN, &[("app/Cargo.toml", b"[workspace]\n[package]\nname = \"b\"\n"), ("app/src/lib.rs", WARNED.as_bytes())]);
+        assert_eq!(nested.outcome, Outcome::Passed, "{}", nested.summary);
         assert!(nested.summary.contains("1 Rust file not linted: in another workspace"), "{}", nested.summary);
     }
 
+    /// Review of #513, finding 5: links and submodules are bounded.
     #[test]
-    fn too_many_links_for_the_manifests_are_refused() {
-        let files = vec![("Cargo.toml".to_owned(), vec![b'#'; 1 << 20]), ("src/lib.rs".to_owned(), CLEAN.into())];
-        let links = |count: usize| (0..count).map(|n| (format!("l{n}"), Kind::Link)).collect();
-        assert!(lint(files, links(257), false, 1).is_err_and(|why| why.contains("too many symbolic links")));
-        let small = vec![("Cargo.toml".to_owned(), MANIFEST.into()), ("src/lib.rs".to_owned(), CLEAN.into())];
-        assert!(lint(small, links(257), false, 1).is_ok());
+    fn too_many_links_or_submodules_are_refused() {
+        let files = vec![("Cargo.toml".to_owned(), MANIFEST.into()), ("src/lib.rs".to_owned(), CLEAN.into())];
+        let links = (0..=MAX_LINKS).map(|n| (format!("l{n}"), "x".to_owned())).collect();
+        let merge = Merge { files: files.clone(), links, ..Merge::default() };
+        assert!(lint(merge, &mut |_: &[String]| Ok(Vec::new()), false, 1).is_err_and(|why| why.contains("symbolic links")));
+        let submodules = (0..=MAX_SUBMODULES).map(|n| format!("s{n}")).collect();
+        let merge = Merge { files, submodules, ..Merge::default() };
+        assert!(lint(merge, &mut |_: &[String]| Ok(Vec::new()), false, 1).is_err_and(|why| why.contains("submodules")));
     }
 
     /// A stranger chooses the names: however many and long, the text stays bounded, is only text, and keeps the findings.
@@ -405,12 +654,12 @@ mod tests {
         let long = "x".repeat(5_000);
         let names: Vec<String> = (0..500).map(|n| format!("tests/{n:03}```\n@everyone {long}.rs")).collect();
         let more: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), b"\xff".as_slice())).collect();
-        let many = of(WARNED, &more, &[]);
-        assert_eq!((many.outcome, title(&many)), (Outcome::Failed, "1 finding, and not all was checked"));
+        let many = of(WARNED, &more);
+        assert_eq!((many.outcome, title(&many)), (Outcome::Failed, "1 finding, and not all was checked"), "tests: {}", many.summary);
         assert_eq!(many.value["unchecked"], 500);
         assert!(many.summary.contains("And 480 more"), "{}", many.summary);
         assert!(many.summary.chars().count() < 20_000, "{}", many.summary.chars().count());
-        assert!(many.summary.contains("````") && !many.summary.contains("\n@everyone"), "{}", many.summary);
-        assert!(many.summary.contains("`src/lib.rs:2:5` error"), "{}", many.summary);
+        assert!(!many.summary.contains("\n@everyone"), "{}", many.summary);
+        assert!(many.summary.contains("error: unneeded `return`"), "{}", many.summary);
     }
 }
