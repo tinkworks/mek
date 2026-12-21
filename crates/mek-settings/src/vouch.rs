@@ -924,7 +924,7 @@ pub mod conformance {
     pub async fn level(trust: &dyn trust::Store, who: &str, to: Level) {
         let acme = name("acme");
         let olive = Principal::person(name("olive"));
-        let _ = trust.found(&acme, &name("olive")).await;
+        let _ = trust.found(&trust::conformance::account(&acme), &trust::conformance::account(&name("olive"))).await;
         let now = trust.level(&acme, &name(who)).await.expect("level");
         let steps: Vec<Level> = if to > now { Level::ALL.iter().copied().filter(|l| *l > now && *l <= to).collect() } else { vec![to] };
         for step in steps.into_iter().filter(|step| *step != now) {
@@ -1847,7 +1847,7 @@ mod tests {
                 rt.block_on(async {
                     use crate::trust::Store as _;
                     let (acme, alice) = (name("acme"), Principal::person(name("alice")));
-                    trust.found(&acme, &name("alice")).await.expect("found");
+                    trust.found(&trust::conformance::account(&acme), &trust::conformance::account(&name("alice"))).await.expect("found");
                     for other in ["bob", "carol"] {
                         trust.change(&acme, &alice, &name(other), Level::Vetted).await.expect("vetted");
                     }
