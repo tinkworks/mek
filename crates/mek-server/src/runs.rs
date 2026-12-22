@@ -270,7 +270,14 @@ mod tests {
             machine: true,
             inputs: None,
             attempt: 1,
-            answer: Some(Answer::new(outcome, value.clone(), "Said.").expect("an answer")),
+            answer: Some(
+                Answer::new(
+                    outcome,
+                    value.clone(),
+                    "Booked past the budget: $210.20 was spent or booked in 2026-12, past the limit of $200.00.",
+                )
+                .expect("an answer"),
+            ),
             answer_from,
             local_from: None,
             taken_back: false,
@@ -292,5 +299,6 @@ mod tests {
         let line = "Time: 11.50 s in all: start 1.00 s, boot and report 1.90 s, spec 0.10 s, source 1.50 s, ready 0.20 s, fetch phase 0.30 s, command 6.00 s, settle 0.50 s.";
         assert_eq!(page.matches(line).count(), 2, "the passed and the failed job, not the reused or the kept: {page}");
         assert!(!page.contains("an-internal-machine-id") && !page.contains("cents"), "nothing from the answer but its time");
+        assert!(!page.contains(['$', '¢']), "no amount of the budget (#560): {page}");
     }
 }

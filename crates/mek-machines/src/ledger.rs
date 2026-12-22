@@ -98,11 +98,14 @@ impl Booking {
     }
 }
 
-/// Why no booking was made.
+/// What a refusal at the limit says. Checks on public repositories show it, so it names no amount (#560).
+pub const AT_LIMIT: &str = "the monthly limit for machines is reached, so no machine starts";
+
+/// Why no booking was made. Its text is shown to strangers; the amounts are for mek's own log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     /// The month's sum is at the limit, or the booking would pass it.
-    #[error("{committed} of {limit} is spent or booked this month; {asked} more would pass the limit")]
+    #[error("{}", AT_LIMIT)]
     AtLimit {
         /// The month's sum before this booking.
         committed: Cents,

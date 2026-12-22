@@ -1305,6 +1305,7 @@ pub(crate) mod tests {
     use mek_core::clock::{Clock as _, Fake};
     use mek_core::retry::Instant;
 
+    mod amounts;
     mod mask;
     mod rerun;
     mod shared_level;

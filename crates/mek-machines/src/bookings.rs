@@ -67,19 +67,13 @@ pub struct Booked {
     pub over: Option<Over>,
 }
 
-/// A month's sum past a limit that only warns.
+/// A month's sum past a limit that only warns. It has no text of its own: strangers see no amounts (#560).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Over {
     pub month: Month,
     /// What was spent or booked in it, with the new booking.
     pub committed: Cents,
     pub limit: Cents,
-}
-
-impl std::fmt::Display for Over {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} was spent or booked in {}, past the limit of {}", self.committed, self.month, self.limit)
-    }
 }
 
 /// A month's spending for one tenant.

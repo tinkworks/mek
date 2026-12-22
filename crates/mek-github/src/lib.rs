@@ -17,6 +17,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 mod actions;
+mod amounts;
 mod api;
 mod archive;
 mod bisect;

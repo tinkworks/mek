@@ -9,6 +9,7 @@
 //! The program reaches only the functions in [`FUNCTIONS`], and their calls only reach mek through a channel: the
 //! work, with GitHub's token, is done by the worker that runs the program.
 
+use crate::amounts;
 use crate::api::{Error, File, InstallationApi, Sha, TreeEntry};
 use crate::archive;
 use crate::commands;
@@ -204,6 +205,7 @@ pub fn job_verdict(job: &Job) -> Verdict {
     }
     let masked = !commands::is_machine(&job.function) || answer.value[MASKED] == true;
     let summary = if masked { Cow::Borrowed(answer.summary.as_str()) } else { Cow::Owned(mask_stored(&answer.summary)) };
+    let summary = if commands::is_machine(&job.function) { amounts::stored(&summary) } else { Cow::Borrowed(&*summary) };
     Verdict::new(conclusion, title, with_source(&summary, answer.outcome, job.source()))
 }
 
@@ -1047,7 +1049,7 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
         log: "mek couldn't look through this job's log for secrets, so the log isn't shown.\n".to_owned(),
     });
     let time = time_line(&done.timing, done.report.as_ref().map(|r| &r.phases));
-    let over = done.over.map_or_else(String::new, |over| format!("Booked past the budget: {over}.\n\n"));
+    let over = done.over.map_or_else(String::new, |_| format!("{}\n\n", amounts::PAST_LIMIT));
     let summary = format!("{said}\n\n{over}{time}\n\n{log}");
     Answer::new(outcome, value, &summary)
 }
@@ -1785,7 +1787,7 @@ impl Context<'_> {
         let Some(job) = id.and_then(|id| ran.jobs.get(&id)).cloned() else { return Err(MEK_FAILED.to_owned()) };
         if let Some(answer) = &job.answer {
             // Answered at its call (an earlier run's answer, reused).
-            let value = answer.value.clone();
+            let value = amounts::for_program(&answer.value);
             self.report_ended(&job, ran).await;
             return Ok(value);
         }
@@ -1843,7 +1845,7 @@ impl Context<'_> {
                 Box::pin(self.wait(id, ran)).await
             }
             Ok(job) => {
-                let value = job.answer.as_ref().map_or(Value::Null, |answer| answer.value.clone());
+                let value = job.answer.as_ref().map_or(Value::Null, |answer| amounts::for_program(&answer.value));
                 self.report_ended(&job, ran).await;
                 ran.jobs.insert(job.id, job);
                 Ok(value)
@@ -2942,9 +2944,8 @@ mod tests {
             limit: mek_machines::Cents(20_000),
         };
         let said = answered(&done(Some(over))).expect("an answer");
-        let line = "Booked past the budget: $210.20 was spent or booked in 2026-12, past the limit of $200.00.";
-        assert!(said.summary.contains(line), "{}", said.summary);
-        assert!(!answered(&done(None)).expect("an answer").summary.contains("budget"));
+        assert!(said.summary.contains(amounts::PAST_LIMIT) && !said.summary.contains('$'), "{}", said.summary);
+        assert!(!answered(&done(None)).expect("an answer").summary.contains("limit"));
     }
 
     /// A log with a fence in it can't end its block and write the rest of the check (#418).

@@ -353,7 +353,7 @@ The owner is an open run, or the [stock of prepared machines](#machines-prepared
 Only when that program hangs and mek is down as well does a machine cost more than its booking.
 
 If the sum would pass the limit, no machine starts, and a job that needs one has no answer: `mek` is red
-and the check says the booking was refused. Planned, not built: mek starts
+and the check says that the monthly limit is reached. Planned, not built: mek starts
 [`ci.yml`](#what-ciyml-still-does) instead, and the jobs that need a machine take its answer.
 `mek_machines::decide` holds that choice, but the pipeline doesn't call it. The exact commit goes in that
 file's `ref` input, and GitHub
@@ -362,12 +362,17 @@ mek follows the id: the run's own commit is the branch's, whatever it tests.
 
 **A limit that only warns** (owner, 2026-12-20, for simee's budget): an entry `owner=cents:warn` in
 `MEK_MACHINE_BUDGETS` books past the limit, with no upper bound. The month's sum counts everything as before;
-a check booked past the limit says how much was spent or booked (unless mek restarted while it ran), and mek
-logs a warning. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
+a check booked past the limit says that the limit is reached (unless mek restarted while it ran), and mek
+logs a warning with the amounts. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
 at the limit stored last. `MEK_BOX_BUDGETS` takes the word as well; there only the log tells.
 
 The server's $6.70 for 30 days leaves $243.30 of $250 a month ($243.07 in a 31-day month), less the warm slots'
 volumes: about 2,700 hours with 2 CPUs or 650 with 8 when there are none.
+
+**No amount on a check** (owner, 2026-12-22): mek's checks say that the limit is reached and what happens then, never the
+limit, what was spent or what a job cost. The amounts are in mek's log and its bookings. An answer stored with amounts,
+before this, loses them when it is shown again. A job's time stays on its check, and [the price of its machine](#what-fly-bills)
+is public, so what one job cost can still be worked out; the month's sum and the limit aren't shown.
 
 ## The interface
 
