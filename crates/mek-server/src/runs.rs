@@ -293,4 +293,32 @@ mod tests {
         assert_eq!(page.matches(line).count(), 2, "the passed and the failed job, not the reused or the kept: {page}");
         assert!(!page.contains("an-internal-machine-id") && !page.contains("cents"), "nothing from the answer but its time");
     }
+
+    /// The page says a job's title, the same as its check's, and nothing of its summary, which it doesn't mask (#556).
+    #[test]
+    fn a_job_is_shown_with_its_title_and_without_its_summary() {
+        use mek_runs::{Answer, Outcome};
+        let job = |outcome, value| Job {
+            id: 1,
+            function: "test".to_owned(),
+            arguments: serde_json::json!([]),
+            machine: true,
+            inputs: None,
+            attempt: 1,
+            answer: Some(Answer::new(outcome, value, "API_TOKEN=hunter2").expect("an answer")),
+            answer_from: None,
+            local_from: None,
+            taken_back: false,
+        };
+        for job in [
+            job(Outcome::Failed, serde_json::json!({"title": "Failed with <exit> code 1"})),
+            job(Outcome::Passed, serde_json::json!({"conclusion": "neutral"})),
+        ] {
+            let mut out = String::new();
+            row(&mut out, &job, Times::default());
+            let check = mek_github::job_verdict(&job);
+            let shown = format!("<span class=\"{0}\">{0}</span> {1}</td>", check.conclusion.as_str(), escape(&check.title));
+            assert!(out.contains(&shown) && !out.contains("hunter2"), "{out}");
+        }
+    }
 }

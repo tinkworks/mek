@@ -20,8 +20,8 @@
 //! - tear's replay value after `PBT_REPLAY=`, when its frame and checksum are right ([`is_replay`]);
 //! - a Rust symbol, as a linker prints it: a whole legacy one with its hash, or a whole v0 one ([`in_symbol`]). A
 //!   secret would have to be a name within a symbol; a token with a known start is masked there too;
-//! - the right side of `key == other`, when it is a name in a program ([`Line::is_compared`]). A secret would have to
-//!   stand there without quotes, in letters alone, each word of it all small or all capitals;
+//! - the right side of `key == other`, when it is a name in a program ([`Line::is_compared`]), and the left side is
+//!   called `key` and no more: what an `api_key`, a `token` or a `password` is compared with is masked;
 //! - the files after `--key` in mek's own `mek tool once` ([`own_keys`]). A secret would have to be the directory of a
 //!   `Cargo.lock` or a `rust-toolchain`.
 //!
@@ -36,6 +36,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// What a masked value is replaced with.
 pub(crate) const MASK: &str = "[masked]";
@@ -370,10 +371,14 @@ impl Line<'_> {
         }
     }
 
-    /// Whether ` == ` and a name in a program follow a name that ends at `end`: `key == other`, `token == self.token`.
-    /// What is quoted, has a digit, or mixes small letters and capitals in a word is no such name.
+    /// Whether ` == ` and a name in a program follow a `key` that ends at `end`: `key == other`, `self.key == map::first(a)`.
+    /// What is quoted, has a digit, or mixes small letters and capitals in a word is no such name. A password can be all
+    /// small letters, so any other name on the left (`token`, `api_key`) has what follows it masked.
     fn is_compared(&self, end: usize) -> bool {
         let Some(right) = self.text.get(end..).and_then(|rest| rest.strip_prefix(" == ")) else { return false };
+        if self.lower.get(self.word_start(end)..end) != Some(b"key".as_slice()) {
+            return false;
+        }
         let stops = |b: &u8| b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}');
         let len = right.bytes().take(MAX_COMPARED.saturating_add(1)).position(|b| stops(&b)).unwrap_or(right.len());
         let Some(name) = right.get(..len).filter(|name| name.len() <= MAX_COMPARED) else { return false };
@@ -392,10 +397,11 @@ impl Line<'_> {
     }
 }
 
-/// Where the `--key FILE`s end that directly follow the line's first [`ONCE`], each file one of [`ONCE_KEYS`], in a
-/// directory or not. 0 without one. What another program is given as its `--key` comes after that or has no `ONCE`.
-fn own_keys(text: &str) -> usize {
-    let Some((_, mut rest)) = text.split_once(ONCE) else { return 0 };
+/// The bytes of the `--key FILE`s that directly follow the line's first [`ONCE`], each file one of [`ONCE_KEYS`], in a
+/// directory or not. Empty without one. What another program is given as its `--key` is before or after that.
+fn own_keys(text: &str) -> Range<usize> {
+    let Some((_, mut rest)) = text.split_once(ONCE) else { return 0..0 };
+    let start = text.len().saturating_sub(rest.len());
     while let Some(given) = rest.strip_prefix(" --key ") {
         let (file, _) = given.split_once(' ').unwrap_or((given, ""));
         let name = file.rsplit_once('/').map_or(file, |(_, name)| name);
@@ -405,7 +411,7 @@ fn own_keys(text: &str) -> usize {
         }
         rest = given.get(file.len()..).unwrap_or_default();
     }
-    text.len().saturating_sub(rest.len())
+    start..text.len().saturating_sub(rest.len())
 }
 
 /// The byte ranges of values named as secrets, of headers that hold one, and of the word after `Bearer`.
@@ -418,7 +424,7 @@ fn named_values(text: &str) -> Vec<(usize, usize)> {
     let flags = text.contains('-') && text.contains("--");
     let names = if assigns || flags { NAMES } else { &[] };
     let headers = if assigns { HEADERS } else { &[] };
-    let own = if flags { own_keys(text) } else { 0 };
+    let own = if flags { own_keys(text) } else { 0..0 };
     // A name's values, in order. One that starts within the last isn't read: it is masked, and reading every one
     // to the line's end would take time in the square of a long line's length.
     let mut each = |name: &str, value: &dyn Fn(usize, usize) -> Option<(usize, Until)>| {
@@ -443,7 +449,7 @@ fn named_values(text: &str) -> Vec<(usize, usize)> {
             // `--token VALUE`, but not `--token --other`.
             let start = line.skip(end, b" \t");
             let flag = start > end && lower.get(line.word_start(at)..).is_some_and(|word| word.starts_with("--"));
-            (flag && start >= own && line.byte(start) != Some(b'-')).then_some((start, Until::Separator))
+            (flag && !own.contains(&start) && line.byte(start) != Some(b'-')).then_some((start, Until::Separator))
         });
     }
     for name in headers {
@@ -789,7 +795,7 @@ mod tests {
     fn the_right_side_of_a_comparison_stays() {
         for line in [
             "assertion failed: key == other",
-            "assertion failed: self.token == expected_token.as_str()",
+            "assertion failed: self.key == expected_key.as_str()",
             "assert!(key == EMPTY_KEY);",
             "    if key == map::first(a) {",
             "error: `key == other`",
@@ -802,33 +808,39 @@ mod tests {
     fn what_a_name_is_compared_with_is_masked_unless_it_is_a_name() {
         let long = "x".repeat(MAX_COMPARED + 1);
         for (line, left) in [
-            ("token == \"hunter\"", "token == \"[masked]\""),
-            ("token == 'hunter'", "token == '[masked]'"),
-            ("token == \\\"hunter\\\"", "token == \\\"[masked]\""),
-            ("token == hunter2", "token == [masked]"),
-            ("token == hunTer", "token == [masked]"),
-            ("token == Hunter", "token == [masked]"),
-            ("token == hunter-value", "token == [masked]"),
-            ("token == hunter`value", "token == [masked]"),
-            ("token == hunter=", "token == [masked]"),
-            ("token == hünter", "token == [masked]"),
-            ("token == from(\"hunter\")", "token == [masked])"),
-            ("token==hunter", "token==[masked]"),
-            ("token= =hunter", "token= =[masked]"),
-            ("token = hunter", "token = [masked]"),
-            ("token === hunter", "token === [masked]"),
-            ("token ==  hunter", "token ==  [masked]"),
-            ("token => hunter", "token => [masked]"),
-            ("\"token\" == hunter", "\"token\" == [masked]"),
-            ("token == LONG", "token == [masked]"),
-            ("token == key=hunter", "token == [masked]"),
+            ("key == \"hunter\"", "key == \"[masked]\""),
+            ("key == 'hunter'", "key == '[masked]'"),
+            ("key == \\\"hunter\\\"", "key == \\\"[masked]\""),
+            ("key == hunter2", "key == [masked]"),
+            ("key == hunTer", "key == [masked]"),
+            ("key == Hunter", "key == [masked]"),
+            ("key == hunter-value", "key == [masked]"),
+            ("key == hunter`value", "key == [masked]"),
+            ("key == hunter=", "key == [masked]"),
+            ("key == hünter", "key == [masked]"),
+            ("key == from(\"hunter\")", "key == [masked])"),
+            ("key==hunter", "key==[masked]"),
+            ("key= =hunter", "key= =[masked]"),
+            ("key = hunter", "key = [masked]"),
+            ("key === hunter", "key === [masked]"),
+            ("key ==  hunter", "key ==  [masked]"),
+            ("key => hunter", "key => [masked]"),
+            ("\"key\" == hunter", "\"key\" == [masked]"),
+            ("key == LONG", "key == [masked]"),
+            ("key == token=hunter", "key == [masked]"),
+            // In letters alone, but the name on the left is a secret's.
+            ("token == hunter", "token == [masked]"),
+            ("assertion failed: password == correcthorse", "assertion failed: password == [masked]"),
+            ("self.token == expected", "self.token == [masked]"),
+            ("API_KEY == HUNTER", "API_KEY == [masked]"),
+            ("x-api-key == hunter", "x-api-key == [masked]"),
             ("authorization == hunter", "authorization == [masked]"),
         ] {
             assert_eq!(scrub(&line.replace("LONG", &long)), left, "{line}");
         }
         // What masks by its own shape still does.
         let hex = "abcdefab".repeat(4);
-        assert_eq!(scrub(&format!("token == {hex}")), format!("token == {MASK}"));
+        assert_eq!(scrub(&format!("key == {hex}")), format!("key == {MASK}"));
     }
 
     /// The files that name the cache of mek's own `cargo fetch`, in the log of most cargo jobs.
@@ -856,6 +868,8 @@ mod tests {
             ("`mek tool once --key Cargo.lock2 x`", "`mek tool once --key [masked] x`"),
             ("`mek tool once --key hun:ter/Cargo.lock x`", "`mek tool once --key [masked] x`"),
             ("`mek tool once --key=Cargo.lock x`", "`mek tool once --key=[masked] x`"),
+            ("tool --token hunter2 `mek tool once --key Cargo.lock x`", "tool --token [masked] `mek tool once --key Cargo.lock x`"),
+            ("tool --key hunter2 `mek tool once`", "tool --key [masked] `mek tool once`"),
             ("`mek tool once --token Cargo.lock x`", "`mek tool once --token [masked] x`"),
             (
                 "`mek tool once --key Cargo.lock --stamp X -- sign --key rust-toolchain x`",
