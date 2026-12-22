@@ -275,6 +275,28 @@ impl Runners {
         Claimed { job, stop }
     }
 
+    /// Has `tenant`'s runner that named job `id` as running in its last claim stop it, when this mek knows no such job:
+    /// an earlier version of mek handed it out under a key this one no longer asks for, so nothing here waits for its
+    /// report. Whether it was told to stop; a job this mek queued itself is left to its own dispatch.
+    fn stop_unowned(&self, id: &str, tenant: &str) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.jobs.contains_key(id) {
+            return false;
+        }
+        let holder = inner
+            .running
+            .iter()
+            .find(|(name, ids)| self.registry.get(name.as_str()).is_some_and(|t| t == tenant) && ids.iter().any(|r| r == id))
+            .map(|(name, _)| name.clone());
+        let Some(runner) = holder else { return false };
+        let seq = inner.seq;
+        inner.seq = seq.saturating_add(1);
+        inner.jobs.insert(id.to_owned(), Queued { tenant: tenant.to_owned(), env: Vec::new(), stage: Stage::Stopping { runner }, seq });
+        drop(inner);
+        self.wake.notify_waiters();
+        true
+    }
+
     fn stop(&self, id: &str) -> Result<(), ProviderError> {
         let now = self.clock.unix();
         let mut inner = lock(&self.inner);
@@ -322,6 +344,13 @@ impl RunnerDispatcher {
         server: &str,
     ) -> Self {
         RunnerDispatcher { runners, board, ids, server: server.to_owned() }
+    }
+
+    /// Has the runner that still runs the job `key` of `tenant` stop it, when nothing here waits for it: an earlier version
+    /// of mek keyed it differently, so this one asks for the job under another id and never adopts it. Nothing is
+    /// booked for a runner, so nothing is settled. Whether a runner was told to stop.
+    pub fn stop_earlier(&self, tenant: &str, key: &str) -> bool {
+        self.runners.stop_unowned(&crate::dispatch::stable_id(tenant, key), tenant)
     }
 
     /// Runs `spec` on one of `tenant`'s runners, to its report or its limit and [`crate::dispatch::GRACE`].
@@ -548,6 +577,30 @@ mod tests {
         let _ = runners.claim("other", &free(0, &["j3"]), Duration::ZERO).await;
         let id = provider.start(&job("j3")).await.expect("queued");
         assert_eq!(provider.status(&id).await.expect("status").state, State::Starting);
+    }
+
+    /// A deploy: a job the version before handed out under its own key is told to stop, and never taken for the new
+    /// version's call, which asks under another id.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_an_earlier_version_started_under_another_key_is_stopped_not_adopted() {
+        let (_, runners, _) = world();
+        let dispatcher = RunnerDispatcher::new(
+            runners.clone(),
+            Arc::new(crate::board::Board::new(b"jobs".to_vec())),
+            Arc::new(mek_core::idgen::Sequence::new("job")),
+            "https://mek.example",
+        );
+        let old = crate::dispatch::stable_id("acme", "old key");
+        let _ = runners.claim("mac", &free(0, std::slice::from_ref(&old.as_str())), Duration::ZERO).await;
+        assert!(!dispatcher.stop_earlier("acme", "another key"), "a job nobody runs");
+        assert!(!dispatcher.stop_earlier("other", "old key"), "another tenant's runner is none of its");
+        assert!(dispatcher.stop_earlier("acme", "old key"));
+        let answer = runners.claim("mac", &free(0, std::slice::from_ref(&old.as_str())), Duration::ZERO).await;
+        assert_eq!(answer.stop, vec![old.clone()], "the runner is told to stop it");
+        assert_eq!(answer.job, None);
+        // Once it has ended it is done, and the new version's call under the new key is a job of its own.
+        let _ = runners.claim("mac", &free(1, &[]), Duration::ZERO).await;
+        assert!(!dispatcher.stop_earlier("acme", "old key"), "nothing runs now");
     }
 
     #[tokio::test(start_paused = true)]

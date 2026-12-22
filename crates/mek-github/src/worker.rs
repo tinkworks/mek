@@ -1299,6 +1299,7 @@ pub(crate) mod tests {
     use mek_core::retry::Instant;
 
     mod rerun;
+    mod shared_level;
     mod sweep;
 
     #[test]
@@ -2237,9 +2238,10 @@ pub(crate) mod tests {
         fn settle_earlier(
             &self,
             tenant: String,
+            size: mek_machines::Size,
             spec: &mek_machines::job::Spec,
         ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
-            crate::Machines::settle_earlier(&self.dispatcher, tenant, spec)
+            crate::Machines::settle_earlier(&self.dispatcher, tenant, size, spec)
         }
     }
 
@@ -2421,7 +2423,13 @@ pub(crate) mod tests {
             app.work().await;
             let specs = mek_core::clock::lock(&machines.specs).clone();
             assert_eq!(specs.len(), 3, "{group}: {:?}", app.named());
-            keys.push((group, specs.iter().map(crate::machines::dispatch_key).collect::<Vec<_>>()));
+            keys.push((
+                group,
+                specs
+                    .iter()
+                    .map(|s| crate::dispatch_key::dispatch_key(s, crate::dispatch_key::PLACE_FLY, mek_machines::Size::PERFORMANCE_8X))
+                    .collect::<Vec<_>>(),
+            ));
         }
         let mut all: Vec<&String> = keys.iter().flat_map(|(_, k)| k.iter()).collect();
         let total = all.len();
@@ -3353,8 +3361,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A Windows lint keeps cargo-xwin's SDK in the fetch phase's cache, in the repository's shared level that every
-    /// run reads and writes; a Linux lint has nothing to keep beyond the crates.
+    /// A Windows lint keeps cargo-xwin's SDK in the fetch phase's cache like any other fetch cache: a pull request's job
+    /// reads its own level and then main's and writes its own, never a level every run writes; a Linux lint has nothing to
+    /// keep beyond the crates.
     #[tokio::test]
     async fn a_windows_lint_keeps_its_sdk_in_the_fetch_cache() {
         let program = "await lint({ target: \"x86_64-pc-windows-msvc\" }); await lint();";
@@ -3378,8 +3387,10 @@ pub(crate) mod tests {
         let windows = specs.iter().map(|(_, s)| s).find(|s| s.argv.contains(&"xwin".to_owned())).expect("the Windows lint");
         let cache = windows.fetch.cache.as_ref().expect("a cache");
         assert_eq!(cache.paths, [".cache/cargo-xwin"]);
-        assert!(cache.levels.len() == 1 && cache.levels[0].manifest.contains("/shared/"), "one level for every run");
-        assert!(cache.put.as_ref().is_some_and(|put| put.manifest.contains("/shared/")), "written for the next pull request");
+        assert!(!cache.clean, "a pull request's job keeps what its slot has");
+        let reads: Vec<&str> = cache.levels.iter().map(|l| l.manifest.as_str()).collect();
+        assert!(reads.len() == 2 && reads[0].contains("/pr-5/") && reads[1].contains("/main/"), "its own level, then main's: {reads:?}");
+        assert!(cache.put.as_ref().is_some_and(|put| put.manifest.contains("/pr-5/")), "and writes its own only");
         let linux = specs.iter().map(|(_, s)| s).find(|s| !s.argv.contains(&"xwin".to_owned())).expect("the Linux lint");
         assert!(linux.fetch.cache.is_none());
     }

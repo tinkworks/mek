@@ -173,14 +173,14 @@ pub(crate) fn dispatch(
             if matches!(known.peek(), Some(Ok(None)))
                 && let Some(settled) = builds.settled.get(&plan.key)
             {
-                settle_earlier(machines, &tenant, &plan.build, settled);
+                settle_earlier(machines, &tenant, size, &plan.build, settled);
             }
             (known.clone(), false)
         }
         _ => {
             let settled = Arc::new(tokio::sync::Mutex::new(false));
             builds.settled.insert(plan.key.clone(), settled.clone());
-            let settle = (machines.clone(), tenant.clone(), plan.build.clone(), settled);
+            let settle = (machines.clone(), tenant.clone(), size, plan.build.clone(), settled);
             // On a clean machine, as the shares: both must see the source and `target/` where the build did.
             let (machines, presence, head, tenant, job) = (machines.clone(), presence.clone(), plan.head, tenant.clone(), job.clone());
             let build_spec = plan.build;
@@ -190,7 +190,7 @@ pub(crate) fn dispatch(
                 if presence.present(head).await == Ok(true) {
                     // The earlier build may still be booked, and nothing else will ever settle it. Not waited for:
                     // the shares start now, and a failure is tried again by the next share, never on a timer.
-                    settle_earlier(&settle.0, &settle.1, &settle.2, &settle.3);
+                    settle_earlier(&settle.0, &settle.1, settle.2, &settle.3, &settle.4);
                     return Ok(None);
                 }
                 machines.run(tenant, None, job, size, build_spec).await.map(Some)
@@ -240,14 +240,14 @@ pub(crate) fn dispatch(
 
 /// Settles the booking an earlier mek left of `build`, in a task of its own: a failure is logged (its text holds no URL
 /// or token) and leaves `settled` false, so the next call tries again.
-fn settle_earlier(machines: &Arc<dyn Machines>, tenant: &str, build: &Spec, settled: &Arc<tokio::sync::Mutex<bool>>) {
+fn settle_earlier(machines: &Arc<dyn Machines>, tenant: &str, size: Size, build: &Spec, settled: &Arc<tokio::sync::Mutex<bool>>) {
     let (machines, tenant, build, settled) = (machines.clone(), tenant.to_owned(), build.clone(), settled.clone());
     tokio::spawn(async move {
         let mut done = settled.lock().await;
         if *done {
             return;
         }
-        match machines.settle_earlier(tenant, &build).await {
+        match machines.settle_earlier(tenant, size, &build).await {
             Ok(()) => *done = true,
             Err(error) => tracing::warn!(%error, "the booking of an earlier build was not settled; the next share tries again"),
         }
@@ -372,7 +372,7 @@ mod tests {
     }
 
     impl Machines for Held {
-        fn settle_earlier(&self, _tenant: String, _spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
+        fn settle_earlier(&self, _tenant: String, _size: Size, _spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
             let mut asked = self.settles.lock().expect("lock");
             *asked = asked.saturating_add(1);
             let mut fails = self.settle_fails.lock().expect("lock");

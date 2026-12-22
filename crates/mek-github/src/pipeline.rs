@@ -1022,9 +1022,10 @@ fn when_false_args(arguments: &Value) -> bool {
 /// Whether a call writes something a pull request reads, which is all that main's own run does: the fetch cache of
 /// `bazel()`, and of a function whose command keeps files in it (`commands::kept`). What is still to come goes here:
 /// the action results `bazel()` uploads to grotz (#269) and a copy of main's target directory for a slot (#405).
+/// A call with an `on` other than `fly` is none: main's level is written from mek's own machines only.
 fn writes_for_pulls(function: &str, arguments: &Value) -> bool {
-    function == "bazel"
-        || commands::command(function, options_of(arguments)).is_ok_and(|command| commands::kept(&command.prepare).is_some())
+    let keeps = || commands::command(function, options_of(arguments)).is_ok_and(|command| commands::kept(&command.prepare).is_some());
+    matches!(place(arguments), Ok(None)) && (function == "bazel" || keeps())
 }
 
 /// `repo-rules.toml` as fetched once for a run: naming a job's inputs takes the same read its check does.
@@ -1428,17 +1429,18 @@ impl Context<'_> {
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
-    /// request's job reads its own level, then main's, and writes its own. A merge group's (no `number`: it is not a
-    /// pull request, though it can have a machine, for one of the repository's own pull requests alone) reads main's and
-    /// writes nothing. That holds for this cache; `spec()`'s shared level (what cargo-xwin downloads, for `lint`, `docs`
-    /// and `check` for Windows) still has a `put` for a group until mek#517 lands.
+    /// request's job reads its own level, then main's, and writes its own. Main's own run writes main's, from a job made
+    /// `clean`. A merge group's (no `number`: it is not a pull request, though it can have a machine, for one of the
+    /// repository's own pull requests alone) reads main's and writes nothing. Every function that keeps files in the
+    /// fetch cache goes through here: `bazel()`, and a function whose command keeps files (`commands::kept`).
     fn fetch_cache_for(&self, key: &str, paths: &[&str], limit_secs: u64) -> Option<fetch::Cache> {
         let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
         self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {
             Some(number) => fetch::cache(bucket, &self.repository, fetch::Level::Pull(number), key, paths, self.clock.unix(), life),
             // Only main's own run writes main's level: a merge group's reads it and writes nothing.
             None if self.push => fetch::Cache {
-                // A warm slot is shared with pull requests' jobs: nothing it kept goes into main's level.
+                // A warm slot is shared with pull requests' jobs: nothing it kept goes into main's level, so the job
+                // starts with none of it (`Cache::clean`).
                 clean: true,
                 ..fetch::cache(bucket, &self.repository, fetch::Level::Main, key, paths, self.clock.unix(), life)
             },
@@ -1452,14 +1454,12 @@ impl Context<'_> {
     /// A machine function's spec, from its command: the merge's tarball, in the call's workspace. A command whose
     /// `prepare` downloads what the crates don't name (`commands::kept`: cargo-xwin's SDK) keeps it in the fetch cache.
     fn spec(&self, function: &str, arguments: &Value, command: commands::Command) -> Spec {
-        // What mek's own tools download before any of the repository's code runs is the same for every run: one level
-        // for all of them, so only the repository's first such job downloads it (docs/design.md, "Who may write the cache").
+        // What mek's own tools download is kept like any other fetch cache, never at a level that every run reads and any
+        // run writes: a pull request's job reads main's and writes its own, and only main's run, made clean, writes
+        // main's (docs/design.md, "Who may write the cache").
         let cache = commands::kept(&command.prepare).and_then(|(paths, fills)| {
-            let life = fetch::url_life(std::time::Duration::from_secs(command.limit_secs));
             let key = fetch::key(&BTreeMap::new(), &[], &fills);
-            self.fetch_cache
-                .as_deref()
-                .map(|bucket| fetch::cache(bucket, &self.repository, fetch::Level::Shared, &key, &paths, self.clock.unix(), life))
+            self.fetch_cache_for(&key, &paths, command.limit_secs)
         });
         Spec {
             id: String::new(),

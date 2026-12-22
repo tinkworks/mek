@@ -723,11 +723,14 @@ A machine runs dependencies that nobody here wrote, and they could leave a bad f
 - **Files,** compiled or downloaded: only a run of main writes main's level. A pull request reads that,
   and writes a level of its own that nobody else reads and that goes when it closes. The key has the level
   from the start.
-- **Files mek's own tools download** before any code of the repository or its dependencies runs, such as
-  cargo-xwin's Windows SDK (`cargo xwin cache xwin`, 1,064 s on a machine without it, simee 2026-12-19): one
-  `shared` level that every run of the repository reads and writes. No run can make them differ, and a pull
-  request's first push no longer pays for the download (2026-12-19, at the owner's direction to make simee's
-  mek CI as fast as it can be).
+- **Files mek's own tools download,** such as cargo-xwin's Windows SDK (`cargo xwin cache xwin`, 1,064 s on a
+  machine without it, simee 2026-12-19): the same rule as any file. They were once a `shared` level that every run read
+  and wrote (2026-12-19, to make a pull request's first push fast). It held what a pull request could have written: a
+  job restores nothing into a slot's `~/.cache` that its own earlier job didn't leave, and a pull request's
+  `.cargo/config.toml` is read by the `cargo xwin` that downloads. So nothing a pull request could have written may
+  reach a level that every run reads (2026-12-20, [#506](https://github.com/tinkworks/mek/issues/506)): a pull
+  request's job reads its own level and then main's, and writes its own. The cost is that a pull request's first
+  push downloads the SDK until a run of main has saved it, once for each key.
 - **Answers from a machine:** only main's are shared. One from a pull request's machine is for that pull
   request only, whether the job has ended or another run waits for it, and for the layer above it in a stack
   whose files have its newest commit in them, from runs of that commit (owner, 2026-12-19; [stacks.md](stacks.md)):
@@ -770,7 +773,7 @@ only as the rule above says, and writes nothing to main's level.
   Nothing asks the database on a timer for this.
 - **What runs.** Only the calls that write something a pull request reads: today `bazel()`, whose fetch cache
   goes to main's level, and a function whose command keeps files in the fetch cache (cargo-xwin's SDK in `lint` for
-  Windows, which is the `shared` level). The action results `bazel()` would upload to grotz (#269) and a copy of
+  Windows, whose files go to main's level like `bazel()`'s). The action results `bazel()` would upload to grotz (#269) and a copy of
   main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
   is where each is added, and `bazel()`'s remote cache is where #269 turns on uploads for a run of main.
 - **What every other call returns there.** The answer of a call whose `when` is false: `{ skipped: true, conclusion:
@@ -797,8 +800,21 @@ only as the rule above says, and writes nothing to main's level.
   The cost: the slot's warm Bazel output base goes with each push of main, so the next pull request on that slot
   restores main's cache and analyses again, and the slot's cargo and checkout stay for the jobs that may use them. A
   slot only main uses would keep it and cost a volume, a machine's start-up and a place in the pool more; not
-  chosen. `lint`'s `shared` level is written by pull requests too (by design) and is not made clean. A job doesn't
-  yet skip when main's level has the key: it restores it and builds (#493).
+  chosen. A function whose command keeps files in the fetch cache (cargo-xwin's SDK in `lint` for Windows) is made
+  clean the same way: its job in main's run starts with an empty `~/.cache` and restores main's level or downloads,
+  so what is saved is what mek's own tool fetched. Main's run leaves out a call with `on: "mac"`: main's level is
+  written from mek's own machines only. The alternatives, judged by "nothing a pull request could have
+  written may reach main's level": checking the files against a pinned SHA-256 before the save can't be done, as
+  mek pins none of the SDK's files (`cargo xwin cache xwin` takes what Microsoft's manifest names that day), so it
+  would only check that a file is there; giving the job a clean machine instead of a slot holds as well, but
+  needs the pool chosen by the kind of run and gains nothing the first doesn't.
+  The cost, from [machines.md](machines.md#warm-slots): the job has no slot's checkout or target directory, so it
+  builds as a clean machine does, which was 91 s of clippy for Linux against 0.61 s on a warm slot (simee#4427; the
+  Windows lint wasn't measured); and the slot's `~/.cache` is emptied, so the next pull request on it restores the SDK
+  from main's level where it found it on the slot's volume (the SDK's packed size, and so that time, isn't measured).
+  Main's run pays both, and nothing waits for it but a pull request's first push. The first run of main for a key also
+  downloads the SDK (1,064 s). Objects the `shared` level left in the bucket are never read now, and are kept
+  (`fetch/<repository>/shared/`; owner, 2026-12-20). A job doesn't yet skip when main's level has the key: it restores it and builds (#493).
 - **The checks API.** `/commits/{sha}/check-runs` and `/status` leave out a run of main's push, so they never say
   `mek: success` for a commit from a run that skipped the tests, nor hide a merge group's verdict on the same
   commit. `/runs/` labels it "main, cache only".

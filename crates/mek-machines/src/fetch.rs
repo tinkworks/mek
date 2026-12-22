@@ -239,13 +239,11 @@ pub const BAZEL: &[Pin] = &[Pin {
 /// The level a cache is read from and written to (docs/design.md, "Who may write the cache").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
-    /// A run of main: reads and writes main's.
+    /// A run of main: reads and writes main's. Every run reads it, so only main's own run writes it, and from a job that
+    /// starts with nothing a pull request could have left on a warm slot ([`Cache::clean`]).
     Main,
     /// A run of pull request `n`: reads its own, then main's, and writes only its own.
     Pull(u64),
-    /// Every run of the repository reads and writes it: for files mek's own tools download before any code of the
-    /// repository or its dependencies runs (cargo-xwin's Windows SDK), which no run can make differ.
-    Shared,
 }
 
 impl Level {
@@ -253,7 +251,6 @@ impl Level {
         match self {
             Level::Main => "main".to_owned(),
             Level::Pull(n) => format!("pr-{n}"),
-            Level::Shared => "shared".to_owned(),
         }
     }
 }
@@ -274,7 +271,7 @@ fn signed(bucket: &Bucket, method: &str, name: &str, now: Duration, life: Durati
 /// for `life` from `now` (since the Unix epoch).
 pub fn cache(bucket: &Bucket, repository: &str, level: Level, key: &str, paths: &[&str], now: Duration, life: Duration) -> Cache {
     let reads = match level {
-        Level::Main | Level::Shared => vec![level],
+        Level::Main => vec![level],
         Level::Pull(_) => vec![level, Level::Main],
     };
     Cache {
@@ -599,9 +596,6 @@ mod tests {
         assert!(pull.levels[0].manifest.contains("/pr-7/k.manifest?") && pull.levels[1].manifest.contains("/main/k.manifest?"));
         assert!(pull.put.as_ref().is_some_and(|o| o.parts[0].contains("/pr-7/k.tar.zst.0?")), "a pull request never writes main's");
         assert!(!format!("{pull:?}").contains("Signature"), "Debug shows no URL");
-        let shared = cache(&bucket(), "o/r", Level::Shared, "k", &["bin"], now, life);
-        assert!(shared.levels.len() == 1 && shared.levels[0].manifest.contains("/fetch/o/r/shared/k.manifest?"));
-        assert!(shared.put.as_ref().is_some_and(|o| o.manifest.contains("/fetch/o/r/shared/k.manifest?")));
     }
 
     #[test]

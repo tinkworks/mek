@@ -38,9 +38,7 @@
 //! **What a group's own answers are for.** Its machine answers are the group's alone, in a scope of their own that no
 //! run of another scope reads, main's included: the group may never land, and what its machine made says nothing of
 //! main. They are not shared with the pull request either, whose own level is its own. What needs no machine is
-//! shared as always. The cache for fetches: a group reads main's level and writes nothing. Not yet true for `lint`,
-//! `docs` and `check` for Windows: `spec()` still gives every run, a group's too, the shared level with a `put` for what
-//! cargo-xwin downloads, until mek#517 lands after this.
+//! shared as always. The cache for fetches: a group reads main's level and writes nothing.
 
 use crate::api::{Error, InstallationApi, Sha};
 use http::StatusCode;

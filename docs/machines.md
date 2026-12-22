@@ -353,7 +353,7 @@ and never carries the bytes. Its variables, all needed, none with a default: `ME
 (`https://<account>.r2.cloudflarestorage.com`), `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, and
 `MEK_CACHE_REGION` (default `auto`). Without them a job downloads everything every time. A pull request's
 level is `pr-<number>`. A merge group that has a machine reads
-main's level and writes nothing. Not yet true for `lint`, `docs` and `check` for Windows: `spec()` still gives every run, a group's too, the shared level with a `put` for what cargo-xwin downloads, until #517 lands after this.
+main's level and writes nothing.
 Main's level is written by the run that a push to the default branch starts, and only by it
 ([Main's own run](design.md#mains-own-run)). A pull request's level
 should go when it closes: a lifecycle rule on `fetch/*/*/pr-*` that expires objects after 14 days does that
@@ -461,3 +461,34 @@ next. A stopped spare costs only its root filesystem.
 At its start mek stops the machines that no run waits for any more and closes their bookings at what they cost. Which
 ones it may stop, and what protects the others: [design.md](design.md#the-sweep).
 
+
+## Which calls are one job
+
+A machine's booking and its job id are named by the call's dispatch key (`dispatch_key.rs` in `mek-github`), so a mek
+that starts again takes the report of a machine an earlier start left running, and no other. Two calls that could give
+different answers must never have one key. The key is a SHA-256 over every field of the call's `Spec` that changes what the
+machine does and where it runs: the place (`fly` or a runner: `test()` and `test({ on: "mac" })` are one `Spec` on two dispatchers that share one board) and the machine's size, then function, the repository's tarball URL and commit, workspace, `prepare`, `argv`, `env`, `git`, the time
+limit, the network, packages, the overlay, the downloads, the fetch cache's key, directories and `clean`, whether it
+may save, the handoff's name and path, and the round. Each text is written with its length in front and each list with its
+count, so where one field ends is part of what is hashed: `["ab", "c"]` and `["a", "bc"]` differ. What is left out is new
+for each dispatch or is a secret: the booking's id, the source's token, signed URLs, the remote cache's upstream and
+headers. The match on `Spec` names every field, so a new one doesn't build until it is put in the key or named there as
+left out, with its reason. The pool a call asks for is a function of the function and its options, which the spec holds, and only chooses a warm slot. A key is a digest, so it and the booking id made from it show nothing of `env` in a log.
+
+Before 2026-12-20 the key left out `env` for a pipeline's jobs (#490), so two calls of one function that differed only in it
+shared a key: one lost an attempt, and after a restart one could take the other's machine and report.
+
+**A deploy while jobs run.** The new version's keys can't equal the old ones (an old key is JSON, a new one is `v2:` and
+hex), so it never takes a machine that the version before started for one of its calls: the old key couldn't tell which
+of the calls that differ in `env` the machine ran. Before it dispatches a call it settles what the old key names
+(`legacy_key`, until no machine of that version can run, one release later): a machine that runs is stopped and its
+booking closed at what it cost; one the provider has lost is closed at the most it could cost; a booking that names no
+machine is left to the sweep, as a machine may have started. A runner's job under the old key is told to stop. The
+call then gets a machine of its own and loses the minutes the old one had run. If settling fails (the store or Fly
+is down) the call goes on, and the sweep at mek's next start finds what is left. During the few seconds a rolling
+deploy has two meks, the new one can stop a machine the old one still waits for: the old one's job then ends as failed and is run again.
+
+**A rollback.** The mek before this one doesn't know the new keys. It starts its jobs again under the old keys, and the
+machines the new version started keep running with bookings it never asks for. The sweep at its start leaves them, as
+their run is open again; the sweep after that run has ended stops them and closes their bookings (design.md, "The
+sweep"). Until then, or their time limit, both versions' machines cost. A rollback loses the minutes those machines had run, as a deploy does.

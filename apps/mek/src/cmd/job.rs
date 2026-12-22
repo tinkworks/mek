@@ -1621,6 +1621,26 @@ mod tests {
         drop_kept(&cache, &fetch, &tools).await.expect("a home with no .cache");
     }
 
+    /// A clean job's slot has nothing a pull request's job left in `~/.cache`, which is where cargo-xwin's SDK is kept
+    /// (#506): its files, the record of which key the slot holds, and what else is there; the room stays.
+    #[tokio::test]
+    async fn a_clean_job_starts_with_no_file_of_the_slots_home_cache() {
+        let scratch = mek_testkit::Scratch::new("drop-kept-xwin");
+        let home = scratch.path().join("home");
+        let xwin = home.join(".cache/cargo-xwin/splat/crt");
+        std::fs::create_dir_all(&xwin).expect("the SDK");
+        std::fs::write(xwin.join("planted.lib"), "a pull request's").expect("a file");
+        std::fs::create_dir_all(home.join(KEPT)).expect("the record");
+        std::fs::write(home.join(KEPT).join("_cache_cargo-xwin"), "a key").expect("a record");
+        std::fs::write(home.join(".cache/other"), "x").expect("another");
+        let (host, mek) = (plain_host(), Mek::new("http://127.0.0.1:1", "aaaaaaa1", "t").expect("mek"));
+        let tools = Tools { host: &host, mek: &mek, home: &home, scratch: scratch.path() };
+        let cache = mek_machines::fetch::Cache { clean: true, paths: vec![".cache/cargo-xwin".to_owned()], ..Default::default() };
+        drop_kept(&cache, &mek_machines::fetch::Fetch::default(), &tools).await.expect("dropped");
+        assert_eq!(std::fs::read_dir(home.join(".cache")).expect("the directory stays").count(), 0, "nothing of the slot's is left");
+        assert_eq!(kept(&cache, &home), Kept::Nothing, "the slot's record of the key is gone: the cache is restored, not trusted");
+    }
+
     #[cfg(unix)]
     #[test]
     fn on_a_slot_the_homes_cache_is_the_volumes_and_stays() {
