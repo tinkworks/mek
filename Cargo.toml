@@ -78,7 +78,7 @@ lock-rules = { version = "0.5.1", default-features = false }
 # Pinned to the binary version in ci/tools.txt: CI and mek-classify must read the config alike.
 ci-verdict = { version = "=0.4.3", default-features = false }
 # Which crates a change reaches (mek-github's `plan({ reach: true })`). Without `cli`: the library is std alone.
-one-unit = { version = "=0.3.5", default-features = false }
+one-unit = { version = "=0.3.7", default-features = false }
 # Checks repo-rules.toml (mek-github's `repoRules()`). Without `cli`, as lock-rules.
 repo-rules = { version = "=0.5.1", default-features = false }
 # Secret scanning and redaction before content leaves a machine (mek-cli) and after it arrives
