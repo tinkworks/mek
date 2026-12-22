@@ -65,6 +65,7 @@ pub async fn run_all(s: Arc<dyn Store>) {
             a_repository_is_its_number(&*s),
             answers_go_to_whom_they_may(&*s),
             a_layer_takes_the_answers_of_the_one_below(&*s),
+            a_group_takes_the_answers_of_the_run_that_proved_its_tree(&*s),
             a_run_has_a_limit_of_jobs(&*s),
             work_that_begins_again_has_new_inputs(&*s),
             timing_round_trips(&*s),
@@ -381,6 +382,7 @@ pub async fn a_repository_is_its_number(s: &dyn Store) {
 pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
     const MINE: &str = "conformance/share";
     let (main, five, six) = (Scope::Main, Scope::Pull(5), Scope::Pull(6));
+    let (group5, group6) = (Scope::Group(5), Scope::Group(6));
     let mut files = 0;
     let mut version = 0;
     for (machine, from, to, user, shared) in [
@@ -389,6 +391,16 @@ pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
         (true, five, five, MINE, true),
         (true, five, six, MINE, false),
         (true, five, main, MINE, false),
+        // A group may never land: what a machine answered for it is for that group alone.
+        (true, group5, group5, MINE, true),
+        (true, group5, group6, MINE, false),
+        (true, group5, five, MINE, false),
+        (true, group5, six, MINE, false),
+        (true, group5, main, MINE, false),
+        (true, five, group5, MINE, false),
+        (true, main, group5, MINE, true),
+        (false, group5, six, MINE, true),
+        (false, group5, main, MINE, true),
         (false, five, six, MINE, true),
         (false, five, main, MINE, true),
         (false, main, main, "conformance/other", false),
@@ -451,6 +463,70 @@ pub async fn a_layer_takes_the_answers_of_the_one_below(s: &dyn Store) {
         assert_eq!(got.answer_from, shared.then_some(made.id), "case {n}: {below:?}");
         s.end(source, Ending::Done, "").await.expect("end");
         s.end(user, Ending::Broken, "").await.expect("end");
+    }
+}
+
+/// A group of pull request 5 alone takes a machine's answer from a passed run of 5 whose tree the caller proved the
+/// group has, for a call with the same inputs, none included; nothing else does.
+pub async fn a_group_takes_the_answers_of_the_run_that_proved_its_tree(s: &dyn Store) {
+    const MINE: &str = "conformance/proof";
+    let (five, group5) = (Scope::Pull(5), Scope::Group(5));
+    let (named, unnamed) = (call("format", true, Some("proof")), call("test", true, None));
+    let (named_other, free) = (call("format", true, Some("other")), call("docs", false, None));
+    // The pull request's run: both machine calls passed, and a job that needs no machine and has no inputs.
+    let source = opened(s, &about(MINE, five, 1)).await;
+    let mut made = BTreeMap::new();
+    for call in [&named, &unnamed, &free] {
+        let job = s.call(source, call).await.expect("call");
+        s.finish(source, job.id, 1, &answer(Outcome::Passed)).await.expect("finish");
+        made.insert(job.function.clone(), job.id);
+    }
+    let open = about(MINE, five, 3);
+    let open = opened(s, &open).await;
+    let unfinished = s.call(open, &unnamed).await.expect("call");
+    let source_run = source.run();
+    // Ended: a run that hasn't passed proves nothing.
+    assert_eq!(s.end(source, Ending::Done, "").await.expect("end").outcome, Some(Outcome::Passed));
+
+    let from = |scope: Scope, files: u8| about(MINE, scope, files);
+    let user = opened(s, &from(group5, 10)).await;
+    for (call, machine_made) in [(&named, true), (&unnamed, true), (&free, false)] {
+        let got = s.call(user, &call.clone().proved_by(source_run)).await.expect("call");
+        let expected = if machine_made { made.get(&call.function).copied() } else { None };
+        assert_eq!(got.answer_from, expected, "{}: the proof's machine answers, with or without inputs; nothing else", call.function);
+        assert_eq!(got.answer.is_some(), machine_made, "{}", call.function);
+    }
+    // Other inputs, or a call the proof didn't make, take nothing.
+    let wrong = opened(s, &from(group5, 15)).await;
+    assert_eq!(s.call(wrong, &named_other.clone().proved_by(source_run)).await.expect("call").answer, None);
+    assert_eq!(s.call(wrong, &call("lint", true, None).proved_by(source_run)).await.expect("call").answer, None);
+    s.end(wrong, Ending::Cancelled, "").await.expect("end");
+    // Without the proof, nothing is taken: a call with no inputs is for its own run alone.
+    let bare = opened(s, &from(group5, 11)).await;
+    assert_eq!(s.call(bare, &unnamed).await.expect("call").answer, None);
+    // Not for another group, nor for the pull request or main, which look for the same files elsewhere.
+    for (n, scope) in [Scope::Group(6), Scope::Group(0), Scope::Pull(6), Scope::Main].into_iter().enumerate() {
+        let other = opened(s, &from(scope, 20 + u8::try_from(n).unwrap_or_default())).await;
+        assert_eq!(s.call(other, &unnamed.clone().proved_by(source_run)).await.expect("call").answer, None, "{scope}");
+        s.end(other, Ending::Cancelled, "").await.expect("end");
+    }
+    // Not from another repository's run, a run that hasn't passed, or an answer that isn't the first.
+    let elsewhere = opened(s, &about("conformance/proof-elsewhere", group5, 12)).await;
+    assert_eq!(s.call(elsewhere, &unnamed.clone().proved_by(source_run)).await.expect("call").answer, None);
+    let open_run = open.run();
+    let unproven = opened(s, &from(group5, 13)).await;
+    assert_eq!(s.call(unproven, &unnamed.clone().proved_by(open_run)).await.expect("call").answer, None, "a run still open");
+    s.finish(open, unfinished.id, 1, &answer(Outcome::Failed)).await.expect("finish");
+    s.end(open, Ending::Done, "").await.expect("end");
+    assert_eq!(s.call(unproven, &unnamed.clone().proved_by(open_run)).await.expect("call").answer, None, "a failed run");
+    // What was taken is a copy of the proof's answer: taking that back takes it from the group too.
+    let taken = s.call(user, &unnamed.clone().proved_by(source_run)).await.expect("call");
+    assert_eq!(taken.answer_from, made.get("test").copied());
+    s.take_back(made["test"]).await.expect("take back");
+    let later = opened(s, &from(group5, 14)).await;
+    assert_eq!(s.call(later, &unnamed.clone().proved_by(source_run)).await.expect("call").answer, None, "taken back");
+    for held in [user, bare, elsewhere, unproven, later] {
+        s.end(held, Ending::Cancelled, "").await.expect("end");
     }
 }
 

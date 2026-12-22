@@ -242,9 +242,16 @@ const NAME_MAX: usize = 200;
 /// The one check mek posts on a commit for a pipeline run (owner, 2026-12-19): the run's verdict, every job in a
 /// table, then what each job said, open when it failed and folded when it didn't. One check instead of one per job
 /// spends one GitHub write per commit; each job's own check stays in mek's API and app.
-pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
+///
+/// `note` is a line for the top of the summary (whose pull requests a merge group holds). It goes into the text that is
+/// shared out under [`summary::MAX`], so that whatever the jobs said, the check fits.
+pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>) -> Verdict {
     let mut verdict = run_verdict(run);
     if jobs.is_empty() {
+        if let Some(note) = note {
+            let said = std::mem::take(&mut verdict.summary);
+            verdict.summary = if said.is_empty() { note.to_owned() } else { format!("{note}\n\n{said}") };
+        }
         return verdict;
     }
     // A job that passed with a warning, such as `nagz()` over its size cap, says so on this check itself: its title and
@@ -292,7 +299,12 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job]) -> Verdict {
     }
     // The table says more than the run's short list of jobs, so it takes its place.
     let short = job_list(jobs.iter());
-    let mut prefix = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end().to_owned();
+    let said = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end();
+    let mut prefix = match note {
+        Some(note) if said.is_empty() => note.to_owned(),
+        Some(note) => format!("{note}\n\n{said}"),
+        None => said.to_owned(),
+    };
     if let Some(warning) = &warned {
         prefix = if prefix.is_empty() {
             format!("**Passed with warnings:** {warning}")
@@ -412,7 +424,8 @@ fn refuse(message: String) -> HostValue {
 }
 
 /// Why a machine function has no answer for a fork's pull request, or for a merge group, which can hold one.
-const NOT_FOR_A_FORK: &str = "a fork's code gets no machine: this is a fork's pull request, or a merge group, which can hold one";
+const NOT_FOR_A_FORK: &str =
+    "no machine for this change: it is a fork's pull request, or a merge group not known to hold only the repository's own";
 
 /// What the program gets when mek, not the program, failed: the run isn't judged, and is run again.
 const MEK_FAILED: &str = "mek failed to do this, and will run the pipeline again";
@@ -1122,12 +1135,15 @@ pub(crate) struct Context<'a> {
     pub(crate) packages: Option<Vec<&'static Package>>,
     /// Whether the change comes from the repository itself, not a fork: only then does a job get a machine.
     pub(crate) own: bool,
-    /// Whether this is main's own run, started by a push to the default branch (a merge group's run is `Scope::Main`
-    /// too, and has `own: false`). It runs only what writes something a pull request reads ([`writes_for_pulls`]), may
+    /// Whether this is main's own run, started by a push to the default branch (a merge group's run has `Scope::Group`
+    /// and is never main's). It runs only what writes something a pull request reads ([`writes_for_pulls`]), may
     /// write main's level of the fetch cache, and posts no check (docs/design.md, "Who may write the cache").
     pub(crate) push: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
+    /// A merge group's proof: the passed run of its pull request, with the group's tree, whose machine answers it takes
+    /// ([`crate::group`]).
+    pub(crate) proof: Option<mek_runs::RunId>,
     /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
     pub(crate) trees: Mutex<BTreeMap<String, Vec<TreeEntry>>>,
     /// `repo-rules.toml` as first read in this run, so naming `repoRules` inputs and checking them read it once.
@@ -1412,13 +1428,15 @@ impl Context<'_> {
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
-    /// request's job reads its own level, then main's, and writes its own. A merge group's would read main's and write
-    /// nothing, but `dispatch` starts no machine for a group yet, so this branch isn't reached for a job's machine.
+    /// request's job reads its own level, then main's, and writes its own. A merge group's (no `number`: it is not a
+    /// pull request, though it can have a machine, for one of the repository's own pull requests alone) reads main's and
+    /// writes nothing. That holds for this cache; `spec()`'s shared level (what cargo-xwin downloads, for `lint`, `docs`
+    /// and `check` for Windows) still has a `put` for a group until mek#517 lands.
     fn fetch_cache_for(&self, key: &str, paths: &[&str], limit_secs: u64) -> Option<fetch::Cache> {
         let life = fetch::url_life(std::time::Duration::from_secs(limit_secs));
         self.fetch_cache.as_deref().map(|bucket| match self.change.get("number").and_then(Value::as_u64) {
             Some(number) => fetch::cache(bucket, &self.repository, fetch::Level::Pull(number), key, paths, self.clock.unix(), life),
-            // Only main's own run writes main's level: a merge group's reads it (`own: false` besides).
+            // Only main's own run writes main's level: a merge group's reads it and writes nothing.
             None if self.push => fetch::Cache {
                 // A warm slot is shared with pull requests' jobs: nothing it kept goes into main's level.
                 clean: true,
@@ -1610,6 +1628,11 @@ impl Context<'_> {
                     .map(|call| if self.trust_local && commands::is_neutral(function) { call.trusting_local() } else { call })
                     .map(|call| match &self.below {
                         Some(below) if commands::is_machine(function) => call.sharing_below(below.clone()),
+                        _ => call,
+                    })
+                    // A job that reads git sees the commit id and its history, which are not the pull request's.
+                    .map(|call| match self.proof {
+                        Some(proof) if !commands::needs_git(function) => call.proved_by(proof),
                         _ => call,
                     })
                     .map_err(|e| e.to_string()),
@@ -2902,7 +2925,7 @@ mod tests {
         let timing = json!({ "timing": { "start_ms": 1_000, "report_ms": 10_000, "settle_ms": 1_340 } });
         timed.answer = Some(Answer::new(Outcome::Passed, timing, "Fine.").expect("an answer"));
         let jobs = [timed, job(2, Outcome::Failed, &long), job(3, Outcome::Failed, &long)];
-        let verdict = run_verdict_with_jobs(&run, &jobs);
+        let verdict = run_verdict_with_jobs(&run, &jobs, None);
         assert_eq!(verdict.conclusion, Conclusion::Failure);
         let summary = &verdict.summary;
         assert!(summary.len() <= summary::MAX, "{} bytes", summary.len());
@@ -2921,7 +2944,7 @@ mod tests {
         let on = |id, outcome, codegen: &str| Job { arguments: json!([{ "codegen": codegen }]), ..job(id, outcome, "") };
         let jobs = [on(1, Outcome::Passed, "cranelift"), on(2, Outcome::Skipped, "cranelift"), on(3, Outcome::Passed, "llvm")];
         assert_eq!(jobs.each_ref().map(|j| job_verdict(j).title), ["passed (Cranelift, not LLVM)", "skipped", "passed"]);
-        let verdict = run_verdict_with_jobs(&run, &jobs);
+        let verdict = run_verdict_with_jobs(&run, &jobs, None);
         assert_eq!(verdict.title, "Failed, 1 job on Cranelift, not LLVM");
         assert!(verdict.summary.contains("| passed | passed (Cranelift, not LLVM) |"), "{}", verdict.summary);
     }
@@ -2962,13 +2985,13 @@ mod tests {
             timing: None,
         };
         let jobs = [job(1, Outcome::Failed, true), job(2, Outcome::Passed, false)];
-        let verdict = run_verdict_with_jobs(&run(Outcome::Passed), &jobs);
+        let verdict = run_verdict_with_jobs(&run(Outcome::Passed), &jobs, None);
         assert_eq!(verdict.conclusion, Conclusion::Success);
         assert_eq!(verdict.title, "Passed, 1 job on Cranelift, not LLVM, 1 advisory job failed");
         assert!(verdict.summary.contains("| advisory: failed | Advisory: failed (Cranelift, not LLVM) |"), "{}", verdict.summary);
         assert!(!verdict.summary.contains("### `"), "an advisory failure is folded, not opened as the reason: {}", verdict.summary);
         let both = [job(1, Outcome::Passed, true), job(2, Outcome::Failed, false)];
-        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both).title, "Failed, 1 job on Cranelift, not LLVM");
+        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both, None).title, "Failed, 1 job on Cranelift, not LLVM");
         assert!(job_list(jobs.iter()).contains("test (advisory): failed"));
         let only = BTreeMap::from([(1, job(1, Outcome::Passed, true))]);
         assert!(summary(None, &[], &only).starts_with("Every job the pipeline called for is advisory"), "red, and says why");
@@ -3018,13 +3041,13 @@ mod tests {
         let warning = "nagz didn't check 9.0 MiB of Rust in 1 file (over the size cap)";
         let warned = job(1, json!({"conclusion": "success", "title": format!("Passed with warnings: {warning}"), "warning": warning}));
         let jobs = [warned, job(2, json!({"conclusion": "success", "title": "No findings"}))];
-        let passed = run_verdict_with_jobs(&run(Outcome::Passed), &jobs);
+        let passed = run_verdict_with_jobs(&run(Outcome::Passed), &jobs, None);
         assert_eq!(passed.conclusion, Conclusion::Success, "still green");
         assert_eq!(passed.title, format!("Passed with warnings: {warning}"));
         assert!(passed.summary.starts_with(&format!("**Passed with warnings:** {warning}\n\n")), "{}", passed.summary);
-        let failed = run_verdict_with_jobs(&run(Outcome::Failed), &jobs);
+        let failed = run_verdict_with_jobs(&run(Outcome::Failed), &jobs, None);
         assert_eq!(failed.title, "Failed", "a failed run says that first");
-        let clean = run_verdict_with_jobs(&run(Outcome::Passed), &jobs[1..]);
+        let clean = run_verdict_with_jobs(&run(Outcome::Passed), &jobs[1..], None);
         assert_eq!(clean.title, "Passed");
     }
 

@@ -5,7 +5,7 @@
 //! GitHub's runners instead. Otherwise the job gets a machine, its most possible cost booked first.
 //!
 //! Planned, not built: the pipeline doesn't call this. It books through `Dispatcher`, which refuses a
-//! booking past a cap, so the job has no answer; and it starts no machine for a fork or a merge group.
+//! booking past a cap, so the job has no answer; and it starts no machine for a fork or for a merge group that isn't known to be one of the repository's own pull requests.
 
 use crate::ledger::{Booking, Ledger, Refusal};
 use crate::money::Cents;

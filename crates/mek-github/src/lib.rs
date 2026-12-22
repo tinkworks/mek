@@ -27,6 +27,7 @@ mod credentials;
 pub mod fake;
 mod founding;
 pub mod grotz;
+mod group;
 #[cfg(test)]
 mod installer_tests;
 mod lock;

@@ -84,6 +84,8 @@ fn run(out: &mut String, l: &Listed) {
         Scope::Main if r.about.is_push() => "main, cache only".to_owned(),
         Scope::Main => "main".to_owned(),
         Scope::Pull(n) => format!("<a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>"),
+        Scope::Group(0) => "merge group".to_owned(),
+        Scope::Group(n) => format!("merge group of <a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>"),
     };
     let head = r.about.head.as_ref().map_or_else(|| r.about.files.as_str().to_owned(), |h| h.as_str().to_owned());
     let short: String = head.chars().take(7).collect();
@@ -205,7 +207,7 @@ mod tests {
         assert_eq!(millis(-5), "0 ms");
     }
 
-    /// Main's own run (#475) says it ran the jobs that write the cache, never just "main": a merge group's run is that.
+    /// Main's own run (#475) says it ran the jobs that write the cache, never just "main": a merge group's run (`Scope::Group`) is that.
     #[test]
     fn a_run_of_mains_push_is_labeled_as_cache_only_and_a_merge_groups_is_not() {
         use mek_runs::{Commit, NewRun, Repository};

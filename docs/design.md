@@ -732,6 +732,15 @@ A machine runs dependencies that nobody here wrote, and they could leave a bad f
   request only, whether the job has ended or another run waits for it, and for the layer above it in a stack
   whose files have its newest commit in them, from runs of that commit (owner, 2026-12-19; [stacks.md](stacks.md)):
   that layer runs all of its code anyway.
+- **Answers from a merge group's machine:** the group's own, in a scope that no run of another scope reads, main's
+  included: the group may never land, and a fork's pull request with the same files must not take what it made.
+  A machine starts for a group only when it is one of the repository's own pull requests alone, as GitHub says, and
+  mek's newest finished run of that pull request's newest commit passed, on files that are GitHub's merge of it and have the group's
+  tree (owner, 2026-12-20). The same code as the pull request passed with is instant: the group takes each passed
+  answer that run's machine made, for the same call and the same inputs, and for a call with no named inputs. Not
+  `actions()` (it names the merge commit), a job that reads git, nor what names the commit or the base (`plan`,
+  `repoRules`, `lockRules`: they need no machine). The proof is mek's record of the run, not what GitHub shows now.
+  Rules, and each case of them: `crates/mek-github/src/group.rs`.
 
 That is because a job's inputs don't tell everything that its answer came from. All jobs of a run use one
 machine, so a bad dependency of one can leave a file that the next one uses, and that one's inputs don't name
@@ -745,10 +754,11 @@ a forged answer still counts in its own pull request: that run of main is what s
 
 ### Main's own run
 
-A push to the default branch runs the repository's pipeline as a run of `Scope::Main` (built, #475). So does a
-merge group, and main's new commit may be the group's own (GitHub's documentation doesn't say, so mek doesn't rely on either), so both can be about the same files: the run says
-which it is (`mek_runs::PUSH_ROUND`), and a push's run is never taken for the group's. A merge group's run still
-gets no machine and writes nothing.
+A push to the default branch runs the repository's pipeline as a run of `Scope::Main` (built, #475). A merge group's
+run is not main's: it has `Scope::Group`, so what its machine made is not main's, though main's new commit may be the
+group's own (GitHub's documentation doesn't say, so mek doesn't rely on either) and both can be about the same files.
+The push's run says which it is (`mek_runs::PUSH_ROUND`) and is never taken for the group's. A merge group has a machine
+only as the rule above says, and writes nothing to main's level.
 
 - **Which commit.** The webhook is a hint, and only for a push to the branch the event names as the default. mek
   asks GitHub for the default branch and its newest commit, and runs the pipeline file at that commit. A push to
