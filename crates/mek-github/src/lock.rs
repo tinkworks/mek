@@ -6,6 +6,7 @@
 
 use crate::api::{Error, File};
 use lock_rules::{Kind, Lock};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,7 +69,7 @@ impl Verdict {
 
 /// Names what [`compare_with`] knows. It is part of each check's identity: when it changes, an open pull
 /// request gets a new check at its next event instead of keeping the old judge's.
-pub(crate) const JUDGE: &str = "lock-rules-0.5.1 and git 3";
+pub(crate) const JUDGE: &str = "lock-rules-0.5.1 and git 4";
 
 /// What [`compare_with`] found, as lines for people. Each can start with a package's name, which the pull
 /// request's author chose.
@@ -90,15 +91,20 @@ struct Package<'a> {
     version: &'a str,
     /// Empty for the repository's own crates.
     source: &'a str,
+    /// `source` as version 4 writes it, to compare with a lockfile of the other version.
+    same: Cow<'a, str>,
     /// `name`, `name version` or `name version (source)`, the source without its commit.
     needs: Vec<&'a str>,
 }
 
 /// The text has the lines Cargo writes ([`not_cargos`]), so a value is all there is after the `=`.
 fn packages(text: &str) -> Vec<Package<'_>> {
+    // lock-rules refuses every version but 3 and 4.
+    let escaped = text.lines().take_while(|line| !line.starts_with("[[")).any(|line| line == "version = 4");
     let read = |block| {
-        let mut package = Package { name: "", version: "", source: "", needs: Vec::new() };
-        for line in str::lines(block) {
+        let mut package = Package { name: "", version: "", source: "", same: Cow::Borrowed(""), needs: Vec::new() };
+        // `lines` leaves the `\r` of a block's last line, whose `\n` went with the split.
+        for line in str::lines(block).map(|line| line.trim_end_matches('\r')) {
             match line.split_once(" = \"").and_then(|(key, value)| Some((key, value.strip_suffix('"')?))) {
                 Some(("name", value)) => package.name = value,
                 Some(("version", value)) => package.version = value,
@@ -106,16 +112,17 @@ fn packages(text: &str) -> Vec<Package<'_>> {
                 _ => package.needs.extend(line.strip_prefix(" \"").and_then(|l| l.strip_suffix("\","))),
             }
         }
+        package.same = if escaped { Cow::Borrowed(package.source) } else { as_version_4(package.source) };
         package
     };
     text.split("\n[[").filter(|block| block.trim_start_matches('[').starts_with("package]]")).map(read).collect()
 }
 
 /// Who needs which package: for each package that needs one, by name and with each version of its own, the name of
-/// what it needs and the sources that comes from.
+/// what it needs and the sources that comes from, as version 4 writes them.
 type Needs<'a> = HashMap<(&'a str, Option<&'a str>, &'a str), BTreeSet<&'a str>>;
 
-fn needs<'a>(packages: &[Package<'a>]) -> Needs<'a> {
+fn needs<'a>(packages: &'a [Package<'a>]) -> Needs<'a> {
     let mut named: HashMap<&str, Vec<&Package<'a>>> = HashMap::new();
     for package in packages {
         named.entry(package.name).or_default().push(package);
@@ -125,7 +132,8 @@ fn needs<'a>(packages: &[Package<'a>]) -> Needs<'a> {
         for need in &package.needs {
             let mut parts = need.splitn(3, ' ');
             let (name, version, source) = (parts.next().unwrap_or_default(), parts.next(), parts.next());
-            let source = source.map(|s| s.trim_start_matches('(').trim_end_matches(')'));
+            // One parenthesis at each end: in version 3 a branch can end in one of its own.
+            let source = source.map(|s| s.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(s));
             let mut found: Vec<&Package<'a>> = named.get(name).cloned().unwrap_or_default();
             found.retain(|p| version.is_none_or(|v| v == p.version) && source.is_none_or(|s| s == no_commit(p.source)));
             // Cargo leaves the repository's own crate without a source.
@@ -134,7 +142,7 @@ fn needs<'a>(packages: &[Package<'a>]) -> Needs<'a> {
             }
             for found in found {
                 for version in [None, Some(package.version)] {
-                    needs.entry((package.name, version, found.name)).or_default().insert(found.source);
+                    needs.entry((package.name, version, found.name)).or_default().insert(&found.same);
                 }
             }
         }
@@ -142,25 +150,48 @@ fn needs<'a>(packages: &[Package<'a>]) -> Needs<'a> {
     needs
 }
 
+/// A source without its commit, cut as lock-rules cuts it. The commit is after the last `#`: a branch, tag or `rev`
+/// can hold a `#` too, and version 3 writes it as it is.
 fn no_commit(source: &str) -> &str {
-    source.split_once('#').map_or(source, |(source, _)| source)
+    source.rsplit_once('#').map_or(source, |(source, _)| source)
 }
 
-/// The repository of a git source: without its commit, and without the branch, tag or `rev` asked for.
+/// The repository of a git source: without its commit, and without the branch, tag or `rev` asked for. Those come
+/// after the first `?`, whatever they hold.
 fn repository(source: &str) -> &str {
-    let source = no_commit(source);
-    source.split_once('?').map_or(source, |(source, _)| source)
+    source.split(['?', '#']).next().unwrap_or(source)
+}
+
+/// A source of a version 3 lockfile as Cargo writes it in version 4, which escapes the branch, tag or `rev` and
+/// nothing else: `?branch=we#ird` becomes `?branch=we%23ird`.
+fn as_version_4(source: &str) -> Cow<'_, str> {
+    let asked = no_commit(source);
+    let commit = source.strip_prefix(asked).unwrap_or_default();
+    let Some((repository, query)) = asked.rsplit_once('?') else { return Cow::Borrowed(source) };
+    let Some((kind @ ("branch" | "tag" | "rev"), value)) = query.split_once('=') else { return Cow::Borrowed(source) };
+    let mut out = format!("{repository}?{kind}=");
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(byte as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out.push_str(commit);
+    Cow::Owned(out)
 }
 
 /// What comes from git and wasn't there before: a package from a commit that the old file doesn't have, or one
 /// that the old file has, but not for the package that needs it now. A package that needs a crate by a name it
 /// didn't need before, as when the crate was renamed between the two commits, is compared with what it needed from the
-/// same repository by any name.
+/// same repository by any name. Sources are compared as version 4 writes them, so a lockfile that only went from one
+/// version to the other has moved nothing, and shown as the new file has them.
 fn moved(old: &[Package], new: &[Package]) -> Vec<String> {
     let from_git = |source: &str| source.starts_with("git+");
-    let locked: HashSet<(&str, &str)> = old.iter().map(|p| (p.name, p.source)).collect();
+    let locked: HashSet<(&str, &str)> = old.iter().map(|p| (p.name, &*p.same)).collect();
+    let written: HashMap<&str, &str> = new.iter().map(|p| (&*p.same, p.source)).collect();
     let is_new = |name: &str, source: &str| from_git(source) && !locked.contains(&(name, source));
-    let mut out: BTreeSet<String> = new.iter().filter(|p| is_new(p.name, p.source)).map(|p| format!("{} {}", p.name, p.source)).collect();
+    let mut out: BTreeSet<String> = new.iter().filter(|p| is_new(p.name, &p.same)).map(|p| format!("{} {}", p.name, p.source)).collect();
     let (before, now) = (needs(old), needs(new));
     let mut repositories: HashMap<(&str, Option<&str>, &str), BTreeSet<&str>> = HashMap::new();
     for ((package, version, _), sources) in &before {
@@ -178,6 +209,7 @@ fn moved(old: &[Package], new: &[Package]) -> Vec<String> {
                 repositories.get(&(*package, *version, repository)).or_else(|| repositories.get(&(*package, None, repository)))
             });
             if had.is_some_and(|had| !had.contains(source)) {
+                let source = written.get(source).unwrap_or(source);
                 out.insert(format!("{name} {source}, now for {package}"));
             }
         }
@@ -608,6 +640,102 @@ mod tests {
         let switched = judged(&Judge::new(), text(&old), text(&file(&["b"], &["b"], &[("b", "bbb")]))).await;
         assert_eq!(switched.summary.matches("now for").count(), 1, "{switched:?}");
         assert!(switched.summary.contains("b git+https://x.example/b?rev=bbb#bbb, now for x\n"), "{switched:?}");
+    }
+
+    /// What was asked of git, as cargo 1.100.1 writes it in version 3 and in version 4 (2026-12-22).
+    const ASKED: &[(&str, &str)] = &[
+        ("", ""),
+        ("?branch=main", "?branch=main"),
+        ("?branch=we", "?branch=we"),
+        ("?branch=we#ird", "?branch=we%23ird"),
+        ("?branch=we#ird+(a)", "?branch=we%23ird%2B%28a%29"),
+        ("?branch=we%23ird", "?branch=we%2523ird"),
+        ("?branch=end", "?branch=end"),
+        ("?branch=end)", "?branch=end%29"),
+        ("?branch=feature/x", "?branch=feature%2Fx"),
+        ("?branch=é&='!,;@$", "?branch=%C3%A9%26%3D%27%21%2C%3B%40%24"),
+        ("?tag=t#1/a", "?tag=t%231%2Fa"),
+        ("?tag=we#ird", "?tag=we%23ird"),
+        ("?rev=refs/heads/feature/x", "?rev=refs%2Fheads%2Ffeature%2Fx"),
+    ];
+
+    /// A lockfile of this version in which `x` needs `g` from the first source and `y` from the second. Both are locked
+    /// at one commit, as when two branches point to it.
+    fn two_sources(version: u8, x: &str, y: &str) -> String {
+        let source = |asked: &str| format!("git+https://x.example/g{asked}");
+        let mut out = format!("version = {version}\n");
+        for asked in BTreeSet::from([x, y]) {
+            out += &format!("\n[[package]]\nname = \"g\"\nversion = \"1.0.0\"\nsource = \"{}#{}\"\n", source(asked), "a".repeat(40));
+        }
+        for (name, asked) in [("x", x), ("y", y)] {
+            // With one `g` in the file, Cargo writes the short form.
+            let need = if x == y { "g".to_owned() } else { format!("g 1.0.0 ({})", source(asked)) };
+            out += &format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\ndependencies = [\n \"{need}\",\n]\n");
+        }
+        out
+    }
+
+    /// Two sources change places, so both were locked before: each pair of [`ASKED`], from each version of the
+    /// lockfile to each. Only a pair of the same source has moved nothing (#549).
+    #[tokio::test]
+    async fn a_switch_is_seen_whatever_the_branch_holds_and_whichever_version_wrote_it() {
+        for (i, a) in ASKED.iter().enumerate() {
+            assert_eq!(as_version_4(&format!("git+https://x.example/g{}#1", a.0)), format!("git+https://x.example/g{}#1", a.1));
+            for b in &ASKED[i..] {
+                for (old, new) in [(3, 3), (3, 4), (4, 3), (4, 4)] {
+                    let as_in = |version, asked: &(&'static str, &'static str)| if version == 3 { asked.0 } else { asked.1 };
+                    let before = two_sources(old, as_in(old, a), as_in(old, b));
+                    let kept = two_sources(new, as_in(new, a), as_in(new, b));
+                    let (na, nb) = (as_in(new, a), as_in(new, b));
+                    let switched = two_sources(new, nb, na);
+                    assert_eq!(moved(&packages(&before), &packages(&kept)), Vec::<String>::new(), "{before}\n{kept}");
+                    if a == b {
+                        continue;
+                    }
+                    let line = |asked, who| format!("g git+https://x.example/g{asked}#{}, now for {who}", "a".repeat(40));
+                    let lines = BTreeSet::from([line(nb, "x"), line(na, "y")]);
+                    assert_eq!(moved(&packages(&before), &packages(&switched)), Vec::from_iter(lines), "{before}\n{switched}");
+                    // lock-rules may refuse the file. The check must not pass.
+                    let verdict = judged(&Judge::new(), text(&before), text(&switched)).await;
+                    assert_ne!(verdict.conclusion, Conclusion::Success, "{before}\n{switched}\n{verdict:?}");
+                }
+            }
+        }
+    }
+
+    /// Cargo's step from version 3 to 4 escapes the branch and moves nothing. Another branch in that step is a change.
+    #[tokio::test]
+    async fn a_lockfile_that_only_changed_its_version_has_no_problem() {
+        let old = two_sources(3, "?branch=feature/x", "?branch=feature/x");
+        for (new, title) in [("?branch=feature%2Fx", "No problems"), ("?branch=feature%2Fy", "A git dependency changed, not judged")] {
+            let verdict = judged(&Judge::new(), text(&old), text(&two_sources(4, new, new))).await;
+            assert_eq!(verdict.title, title, "{verdict:?}");
+        }
+    }
+
+    /// With `\r\n` and no empty line between packages, the source is the last line of its package.
+    #[tokio::test]
+    async fn a_source_on_the_last_line_of_its_package_is_read() {
+        let file = |asked| two_sources(4, asked, asked).replace("\n\n", "\n").replace('\n', "\r\n");
+        let verdict = judged(&Judge::new(), text(&file("?branch=main")), text(&file("?branch=we"))).await;
+        assert_eq!(verdict.title, "A git dependency changed, not judged", "{verdict:?}");
+    }
+
+    /// What isn't a branch, tag or `rev` of git is the same in both versions.
+    #[test]
+    fn a_source_is_taken_apart_at_the_right_places() {
+        for same in ["", "registry+https://x/a#b", "git+https://x/a", "git+https://x/a#1", "git+https://x/a?q=b/c#1", "git+https://x/a#f#1"]
+        {
+            assert_eq!(as_version_4(same), same);
+        }
+        assert_eq!(as_version_4("git+https://x/a?q=b/c?tag=d/e#1"), "git+https://x/a?q=b/c?tag=d%2Fe#1");
+        assert_eq!(as_version_4("git+https://x/a?tag=d/e"), "git+https://x/a?tag=d%2Fe", "without a commit");
+        for source in
+            ["git+https://x/a", "git+https://x/a#1", "git+https://x/a?branch=b#c#1", "git+https://x/a?rev=b?c#1", "git+https://x/a#f#1"]
+        {
+            assert_eq!(repository(source), "git+https://x/a");
+        }
+        assert_eq!(no_commit("git+https://x/a?branch=b#c#1"), "git+https://x/a?branch=b#c");
     }
 
     /// A TOML parser works through nested values with recursion. In 6.5 KB, this used up the judge thread's

@@ -387,11 +387,17 @@ fn locked(lock: &str) -> BTreeMap<(String, String), Vec<String>> {
                 .unwrap_or_default()
         };
         let (source, checksum) = (value("source"), value("checksum"));
-        if !checksum.is_empty() || source.starts_with("git+") && source.contains('#') {
+        if !checksum.is_empty() || source.starts_with("git+") && has_commit(&source) {
             out.entry((value("name"), value("version"))).or_default().push(format!("{source} {checksum}"));
         }
     }
     out
+}
+
+/// Whether a git source ends in a commit's full SHA. A `#` alone doesn't say so: version 3 of the lockfile writes the
+/// one in a branch's name as it is.
+fn has_commit(source: &str) -> bool {
+    source.rsplit_once('#').is_some_and(|(_, sha)| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The files and the environment variables in rustc's dep-info: it has a line `<file>:` for each file, with the
@@ -414,13 +420,16 @@ mod tests {
 
     #[test]
     fn a_lockfile_pins_a_git_source_by_commit_and_a_download_by_checksum() {
-        let lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"g\",\n]\n\n[[package]]\nname = \"g\"\nversion = \"1.0.0\"\nsource = \"git+https://example.com/g#abc\"\n\n[[package]]\nname = \"r\"\nversion = \"2.0.0\"\nsource = \"registry+https://example.com/index\"\nchecksum = \"12\"\n\n[[package]]\nname = \"loose\"\nversion = \"2.0.0\"\nsource = \"registry+https://example.com/index\"\n";
-        let base = Base { locked: locked(lock), downloads: vec![PathBuf::from("/home/registry/src")], ..Base::default() };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"g\",\n]\n\n[[package]]\nname = \"g\"\nversion = \"1.0.0\"\nsource = \"git+https://example.com/g#abc\"\n\n[[package]]\nname = \"r\"\nversion = \"2.0.0\"\nsource = \"registry+https://example.com/index\"\nchecksum = \"12\"\n\n[[package]]\nname = \"loose\"\nversion = \"2.0.0\"\nsource = \"registry+https://example.com/index\"\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\nsource = \"git+https://example.com/b?branch=we#ird\"\n"
+            .replace("#abc", &format!("#{sha}"));
+        let base = Base { locked: locked(&lock), downloads: vec![PathBuf::from("/home/registry/src")], ..Base::default() };
         let downloaded = Path::new("/home/registry/src/index/r/src/lib.rs");
-        assert_eq!(base.locked("g", "1.0.0", downloaded), Some(&["git+https://example.com/g#abc ".to_owned()][..]));
+        assert_eq!(base.locked("g", "1.0.0", downloaded), Some(&[format!("git+https://example.com/g#{sha} ")][..]));
         assert_eq!(base.locked("r", "2.0.0", downloaded), Some(&["registry+https://example.com/index 12".to_owned()][..]));
         assert_eq!(base.locked("r", "2.0.1", downloaded), None);
         assert_eq!(base.locked("loose", "2.0.0", downloaded), None, "nothing says what its files are");
+        assert_eq!(base.locked("b", "1.0.0", downloaded), None, "the `#` is the branch's, and there is no commit");
         assert_eq!(base.locked("app", "0.1.0", downloaded), None);
         assert_eq!(base.locked("r", "2.0.0", Path::new("/repo/vendor/r/src/lib.rs")), None, "vendored files can be edited");
     }
