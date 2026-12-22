@@ -4439,6 +4439,62 @@ pub(crate) mod tests {
         assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
     }
 
+    /// `other` uses no crate, and its tests read the cases of `core` (`reads` in `[package.metadata.one-unit]`): a
+    /// change to one of them reaches `other` too (#552).
+    #[tokio::test]
+    async fn plan_reach_names_a_crate_whose_reads_hold_a_changed_file() {
+        let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                        if (p.reach.everything || p.reach.crates.join() !== 'api,cli,core,other' \
+                            || p.reach.changed.join() !== 'core,other' || p.reach.dependents.join() !== 'api,cli') \
+                          throw new Error('reached wrong: ' + JSON.stringify(p.reach)); \
+                        await lockRules({when: false});";
+        let app = reach_app(pipeline);
+        let manifest = "[package]\nname = \"other\"\n\n[package.metadata.one-unit]\nreads = [\"../core/tests/cases\"]\n";
+        app.github.file_at(&sha(9), "crates/other/Cargo.toml", manifest);
+        app.github.changed(5, &[("crates/core/tests/cases/one.json", None)]);
+        app.deliver("opened");
+        app.work().await;
+        let (_, conclusion, summary) = app.started("mek / plan");
+        assert_eq!(conclusion, "success");
+        assert!(summary.contains("reach: 4 crates (2 changed, 2 using them)"), "{summary}");
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
+    }
+
+    /// A `reads` that one-unit can't read, or can't place in the repository with no checkout, is every crate, and
+    /// the summary says why.
+    #[tokio::test]
+    async fn plan_reach_is_every_crate_when_a_reads_list_cant_be_understood() {
+        let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                        if (!p.reach.everything || p.reach.crates.join() !== 'api,cli,core,other' \
+                            || p.reach.platforms.macos.crates.join() !== 'api,cli,core,other') \
+                          throw new Error('reached wrong: ' + JSON.stringify(p.reach)); \
+                        await lockRules({when: false});";
+        let listing = |reads: &str| format!("[package]\nname = \"other\"\n\n[package.metadata.one-unit]\nreads = {reads}\n");
+        for (manifest, why) in [
+            (listing("\"../core\""), "the `reads` of `other` can't be read"),
+            (listing("[\"../*/tests\"]"), "`reads` of `other` names ../*/tests, which can't be placed"),
+            (listing("[\"../../../elsewhere\"]"), "`reads` of `other` names ../../../elsewhere, which can't be placed"),
+            // With no list at all: one-unit reads no manifest with `\r`, which TOML allows only before `\n`.
+            ("[package]\r\nname = \"other\"\r\n".to_owned(), "the `reads` of `other` can't be read"),
+        ] {
+            let app = reach_app(pipeline);
+            app.github.file_at(&sha(9), "crates/other/Cargo.toml", &manifest);
+            app.github.changed(5, &[("crates/core/src/lib.rs", None)]);
+            app.deliver("opened");
+            app.work().await;
+            let (_, conclusion, summary) = app.started("mek / plan");
+            assert_eq!(conclusion, "success", "{manifest:?}");
+            assert!(summary.contains(&format!("reach: every crate ({why})")), "{manifest:?}: {summary}");
+            assert_eq!(
+                app.named().last().map(String::as_str),
+                Some("mek success"),
+                "{manifest:?}: {:?}: {}",
+                app.named(),
+                app.summary("mek")
+            );
+        }
+    }
+
     /// A standalone crate with no lockfile is in no `Cargo.lock`, so `-p` can't name it.
     #[tokio::test]
     async fn plan_reach_of_every_crate_leaves_out_a_crate_outside_the_workspace() {

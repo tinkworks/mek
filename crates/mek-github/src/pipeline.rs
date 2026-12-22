@@ -53,7 +53,7 @@ const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
 /// (`Cargo.lock` has it; a test compares them).
-const ONE_UNIT: &str = "one-unit 0.3.5";
+const ONE_UNIT: &str = "one-unit 0.3.7";
 
 /// Where a repository has its pipeline.
 pub(crate) const FILE: &str = "mek/pull-request.js";
@@ -2205,9 +2205,9 @@ impl Context<'_> {
         })
     }
 
-    /// The crates the change of `reaching` reaches, from one-unit's `reach`, with no checkout: the workspace's
-    /// manifests and `Cargo.lock` at the merge, and `Cargo.lock` at the base when the change edits it. Whatever
-    /// can't be read answers every crate, never none. Beside them, `platforms`: the workspace's crates that can
+    /// The crates the change of `reaching` reaches, from one-unit's `reach_reading`, with no checkout: the workspace's
+    /// manifests and `Cargo.lock` at the merge, and `Cargo.lock` at the base when the change edits it. A changed file
+    /// that a package's `reads` names reaches that package. Whatever can't be read answers every crate, never none. Beside them, `platforms`: the workspace's crates that can
     /// behave differently on macOS than on Linux ([`platforms_value`]).
     async fn reach(&self, reaching: &[String]) -> Result<(Value, Vec<String>), Error> {
         let entries = self.tree_entries(self.merge).await?;
@@ -2271,8 +2271,11 @@ impl Context<'_> {
         };
         let placed: Vec<one_unit::reach::Package<'_>> =
             packages.iter().map(|(name, dir, _)| one_unit::reach::Package { name, dir }).collect();
+        // Each manifest, for the files its package's tests and build read (`reads` in `[package.metadata.one-unit]`).
+        let manifests: Vec<one_unit::reach::Manifest<'_>> =
+            packages.iter().map(|(name, _, text)| one_unit::reach::Manifest { name, text }).collect();
         let paths: Vec<&str> = reaching.iter().map(String::as_str).collect();
-        let reach = one_unit::reach::reach(&lock, old_lock.as_deref(), &placed, &paths);
+        let reach = one_unit::reach::reach_reading(&lock, old_lock.as_deref(), &placed, &manifests, &paths);
         let (mut value, mut lines) = reach_value(&reach, &all);
         let (platforms, tests) = self.platforms(&entries, lock, packages).await;
         let (platforms, line) = platforms_value(&platforms, &tests, &all);
