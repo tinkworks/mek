@@ -214,7 +214,8 @@ It is about the `Cargo.lock` at the repository's root only, and
 [lock-rules](https://github.com/tinkworks/lock-rules) judges it. The check lists what changed. It is red when a
 crate's checksum changed and its version didn't. A crate that is now compiled in more versions, or comes from
 a new source, is a warning: cargo-deny judges those by the repository's own rules. It is also red when the
-file can't be judged: over 512 KiB, a line that Cargo wouldn't write in version 3 or 4, added, removed, over
+file can't be judged: over 512 KiB, a line that Cargo wouldn't write in version 3 or 4, a
+package that it would refuse (no name, a version that isn't one, or listed twice), added, removed, over
 10 seconds of work, or GitHub didn't give mek what it needs.
 
 It is grey, "A git dependency changed, not judged", and names the package when a git dependency is new or
