@@ -30,13 +30,14 @@ lock-rules.workspace = true
 mek-client.workspace = true
 mek-core.workspace = true
 mek-git.workspace = true
+# Webhook signatures, the App's key and its tokens, shared with waaagh (crates/mek-github-app).
+mek-github-app.workspace = true
 mek-machines.workspace = true
 mek-provenance.workspace = true
 mek-runs.workspace = true
 mek-settings.workspace = true
 mek-telemetry.workspace = true
 one-unit.workspace = true
-mek-tls.workspace = true
 # nagz(): the clippy-parity linter, on the merge's files in memory (#367).
 nagz.workspace = true
 # nagz(): the `include!`s of a crate, by rust-analyzer's lexer.

@@ -1558,13 +1558,13 @@ dependencies = [
  "mek-client",
  "mek-core",
  "mek-git",
+ "mek-github-app",
  "mek-machines",
  "mek-provenance",
  "mek-runs",
  "mek-settings",
  "mek-telemetry",
  "mek-testkit",
- "mek-tls",
  "nagz",
  "one-unit",
  "psychoscript",
@@ -1580,6 +1580,17 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "mek-github-app"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "mek-testkit",
+ "ring",
+ "rustls-pki-types",
+ "serde_json",
 ]
 
 [[package]]

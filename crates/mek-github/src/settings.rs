@@ -1,6 +1,6 @@
 //! The App's settings, from the environment only: a flag would show a secret to `ps`.
 
-use crate::credentials::{AppKey, Secret};
+use mek_github_app::{AppKey, MIN_SECRET, WebhookSecret};
 use std::fmt;
 
 const APP_ID: &str = "MEK_GITHUB_APP_ID";
@@ -9,9 +9,8 @@ const WEBHOOK_SECRET: &str = "MEK_GITHUB_WEBHOOK_SECRET";
 const REPOSITORIES: &str = "MEK_GITHUB_REPOSITORIES";
 const API: &str = "MEK_GITHUB_API";
 
-/// Shorter webhook secrets are refused: the endpoint is public, and one can be guessed offline from a
-/// single signed delivery. GitHub makes one of 40 characters.
-const MIN_SECRET: usize = 20;
+// The error for a short webhook secret says "at least 20 characters long".
+const _: () = assert!(MIN_SECRET == 20);
 
 /// What is wrong with the settings. It names the variable, never its value.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -59,7 +58,7 @@ impl fmt::Display for Repository {
 pub struct Settings {
     pub(crate) app_id: u64,
     pub(crate) key: AppKey,
-    pub(crate) webhook_secret: Secret,
+    pub(crate) webhook_secret: WebhookSecret,
     pub(crate) repositories: Vec<Repository>,
     pub(crate) api: String,
 }
@@ -81,13 +80,11 @@ impl Settings {
         let repositories = get(REPOSITORIES).ok_or(SettingsError::Missing(REPOSITORIES))?;
         let api = get(API).unwrap_or_else(|| "https://api.github.com".to_owned());
 
-        if secret.len() < MIN_SECRET {
-            return Err(SettingsError::Bad(WEBHOOK_SECRET, "at least 20 characters long"));
-        }
+        let webhook_secret = WebhookSecret::new(&secret).ok_or(SettingsError::Bad(WEBHOOK_SECRET, "at least 20 characters long"))?;
         Ok(Some(Settings {
             app_id: id.parse().map_err(|_| SettingsError::Bad(APP_ID, "a number"))?,
             key: AppKey::parse(&key).ok_or(SettingsError::Bad(APP_KEY, "an RSA private key in PEM, or that in base64"))?,
-            webhook_secret: Secret(secret),
+            webhook_secret,
             repositories: repositories
                 .split(',')
                 .map(|r| Repository::parse(r.trim()))

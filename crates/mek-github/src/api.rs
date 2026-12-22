@@ -2,13 +2,13 @@
 //! never quoted in an error: it can hold a token or what a stranger wrote.
 
 use crate::PERMISSIONS;
-use crate::credentials::{AppKey, Secret};
 use crate::lock::Verdict;
 use crate::settings::Repository;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::{ClientOptions, HttpClient, Response};
 use mek_core::clock::SharedClock;
+use mek_github_app::{AppKey, Secret};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -331,7 +331,7 @@ impl Tokens {
 
     fn get(&self, key: &str, now_ms: i64) -> Option<Secret> {
         let tokens = mek_core::clock::lock(&self.0);
-        tokens.get(key).filter(|(_, until)| now_ms < *until).map(|(token, _)| Secret(token.clone()))
+        tokens.get(key).filter(|(_, until)| now_ms < *until).map(|(token, _)| Secret::new(token.clone()))
     }
 
     fn keep(&self, key: String, token: &str, expires_at: Option<&str>) {
@@ -370,7 +370,7 @@ impl Github {
         body: Option<serde_json::Value>,
         max: usize,
     ) -> Result<Response, Error> {
-        let mut authorization = HeaderValue::try_from(format!("Bearer {}", token.0)).map_err(|_| Error::Answer { what })?;
+        let mut authorization = HeaderValue::try_from(format!("Bearer {}", token.expose())).map_err(|_| Error::Answer { what })?;
         // Keeps it out of every `Debug`, so out of hyper's and h2's trace logs too.
         authorization.set_sensitive(true);
         let accept = if raw { "application/vnd.github.raw+json" } else { "application/vnd.github+json" };
@@ -402,7 +402,7 @@ impl Github {
             }
         }
         if answer.status == StatusCode::UNAUTHORIZED {
-            self.tokens.forget(&token.0);
+            self.tokens.forget(token.expose());
         }
         if answer.body.len() > max {
             return Err(Error::Transport { what, source: mek_client::Error::TooLarge(max) });
@@ -539,7 +539,7 @@ impl Github {
                 Err(error) => return Err(error),
             };
             self.tokens.keep(key, &token.token, token.expires_at.as_deref());
-            Secret(token.token)
+            Secret::new(token.token)
         };
         let path = format!("/orgs/{org}/memberships/{user}");
         let answer = self.call(what, Method::GET, &path, &token, false, None).await?;
@@ -589,7 +589,7 @@ impl Github {
         let token: Token = read(what, &answer)?;
         self.tokens.keep(key, &token.token, token.expires_at.as_deref());
         // The token's own request is one of the look's.
-        Ok(InstallationApi { github: self, repository, token: Secret(token.token), calls: AtomicU64::new(1) })
+        Ok(InstallationApi { github: self, repository, token: Secret::new(token.token), calls: AtomicU64::new(1) })
     }
 }
 
@@ -634,12 +634,12 @@ impl InstallationApi<'_> {
     /// The installation token, for a machine to fetch the repository's tarball: it reads only this
     /// repository, and expires within the hour.
     pub(crate) fn token(&self) -> String {
-        self.token.0.clone()
+        self.token.expose().to_owned()
     }
 
     /// The installation token, for git: it reads the repository with [`PERMISSIONS`]' `contents: read`.
     pub(crate) fn git_token(&self) -> mek_git::Token {
-        mek_git::Token::new(self.token.0.clone())
+        mek_git::Token::new(self.token.expose().to_owned())
     }
 
     async fn get<T: DeserializeOwned>(&self, what: &'static str, path: &str) -> Result<T, Error> {
@@ -1336,7 +1336,7 @@ mod tests {
         let at = crate::time::rfc3339_ms(expires).expect("a time");
         tokens.keep("k".to_owned(), "ghs_a", Some(expires));
         tokens.keep("never".to_owned(), "ghs_b", None);
-        assert_eq!(tokens.get("k", at - Tokens::MARGIN_MS - 1).map(|t| t.0), Some("ghs_a".to_owned()));
+        assert_eq!(tokens.get("k", at - Tokens::MARGIN_MS - 1).map(|t| t.expose().to_owned()), Some("ghs_a".to_owned()));
         assert!(tokens.get("k", at - Tokens::MARGIN_MS).is_none(), "5 minutes before it expires");
         assert!(tokens.get("never", 0).is_none(), "no expiry, not kept");
         assert!(tokens.get("other", 0).is_none());
@@ -1390,7 +1390,7 @@ mod tests {
             tokens: Tokens::default(),
             answers: Answers::default(),
         };
-        let token = Secret("ghs_t".to_owned());
+        let token = Secret::new("ghs_t".to_owned());
         for _ in 0..2 {
             let answer = github.call("reading", Method::GET, "/repos/o/r/branches/main", &token, false, None).await.expect("an answer");
             assert_eq!(answer.status, StatusCode::OK);

@@ -6,9 +6,9 @@ use crate::rerun::{self, Remembered, RerunJob};
 use crate::settings::Repository;
 use crate::time;
 use mek_core::clock::SharedClock;
+use mek_github_app::WebhookSecret;
 use mek_runs::{Commit, RunConclusion, RunStatus};
 use mek_settings::trust::Account;
-use ring::hmac;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -20,23 +20,7 @@ pub const MAX_DELIVERY: usize = 1 << 20;
 const ACTIONS: &[&str] = &["edited", "opened", "reopened", "synchronize"];
 
 /// The signature a request claims to have. It proves nothing until [`Receiver::receive`] checks it.
-#[derive(Clone, Copy, Debug)]
-pub struct Signature([u8; 32]);
-
-impl Signature {
-    /// Reads GitHub's `X-Hub-Signature-256` header: `sha256=` and 64 hex digits. Without one, a
-    /// request can be refused before its body is read.
-    pub fn parse(header: &[u8]) -> Option<Signature> {
-        let hex = header.strip_prefix(b"sha256=")?;
-        let digit = |c: u8| char::from(c).to_digit(16).and_then(|d| u8::try_from(d).ok());
-        let pairs: &[[u8; 2]; 32] = hex.as_chunks().0.try_into().ok().filter(|_| hex.len() == 64)?;
-        let mut bytes = [0; 32];
-        for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
-            *byte = digit(*high)? << 4 | digit(*low)?;
-        }
-        Some(Signature(bytes))
-    }
-}
+pub use mek_github_app::Signature;
 
 /// What became of a delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +174,7 @@ impl Drop for Unanswered<'_> {
 
 /// Takes deliveries. Made by [`start`](crate::start).
 pub struct Receiver {
-    pub(crate) secret: hmac::Key,
+    pub(crate) secret: WebhookSecret,
     pub(crate) repositories: Vec<Repository>,
     pub(crate) queue: Arc<Queue>,
     pub(crate) clock: SharedClock,
@@ -237,7 +221,7 @@ impl Receiver {
         if event != Some(b"installation") {
             return self.receive(signature, event, body);
         }
-        if hmac::verify(&self.secret, body, &signature.0).is_err() {
+        if !self.secret.verify(signature, body) {
             return Answer::Unsigned;
         }
         self.receive_installation(delivery, body).await
@@ -334,7 +318,7 @@ impl Receiver {
     /// Checks the signature over the exact bytes, then reads them. `event` is the `X-GitHub-Event`
     /// header, which the signature doesn't cover: it can only make mek ignore a delivery.
     pub fn receive(&self, signature: &Signature, event: Option<&[u8]>, body: &[u8]) -> Answer {
-        if hmac::verify(&self.secret, body, &signature.0).is_err() {
+        if !self.secret.verify(signature, body) {
             return Answer::Unsigned;
         }
         match event {
@@ -343,7 +327,7 @@ impl Receiver {
             Some(b"merge_group") => self.receive_merge_group(body),
             Some(b"push") => self.receive_push(body),
             Some(b"check_run") => self.receive_rerun(None, body),
-            Some(b"check_suite") => self.receive_rerun(Some(signature.0), body),
+            Some(b"check_suite") => self.receive_rerun(Some(*signature.as_bytes()), body),
             _ => Answer::Ignored,
         }
     }
@@ -609,7 +593,7 @@ mod tests {
     #[test]
     fn githubs_own_example_verifies() {
         let mut receiver = receiver();
-        receiver.secret = hmac::Key::new(hmac::HMAC_SHA256, b"It's a Secret to Everybody");
+        receiver.secret = WebhookSecret::new("It's a Secret to Everybody").expect("long enough");
         let signature = Signature::parse(b"sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17").expect("hex");
         assert_eq!(receiver.receive(&signature, Some(b"ping"), b"Hello, World!"), Answer::Ignored);
         assert_eq!(receiver.receive(&signature, Some(b"ping"), b"Hello, World?"), Answer::Unsigned);

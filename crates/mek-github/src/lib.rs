@@ -12,8 +12,9 @@
 //! GitHub for everything else as it is now. So a delivery that comes twice, late or out of order can't
 //! bring an old answer back, and a check that is already there isn't posted again.
 //!
-//! **Credentials stay here.** The webhook secret, the App's key, the tokens made with it and the headers
-//! that carry them have no readable `Debug`, and no error quotes what GitHub answered.
+//! **Credentials stay here.** The webhook secret, the App's key and the tokens made with it are
+//! `mek_github_app`'s types, the headers that carry them are sensitive, none has a readable `Debug`, and no
+//! error quotes what GitHub answered.
 #![deny(clippy::arithmetic_side_effects)]
 
 mod actions;
@@ -23,7 +24,6 @@ mod archive;
 mod bisect;
 pub mod boxes;
 mod commands;
-mod credentials;
 mod dispatch_key;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;

@@ -27,11 +27,11 @@ mek_library(
         "//crates/mek-client",
         "//crates/mek-core",
         "//crates/mek-git",
+        "//crates/mek-github-app",
         "//crates/mek-machines",
         "//crates/mek-provenance",
         "//crates/mek-runs",
         "//crates/mek-settings",
         "//crates/mek-telemetry",
-        "//crates/mek-tls",
     ],
 )

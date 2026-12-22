@@ -51,6 +51,7 @@ filegroup(
         "//crates/mek-fake:repo_files",
         "//crates/mek-git:repo_files",
         "//crates/mek-github:repo_files",
+        "//crates/mek-github-app:repo_files",
         "//crates/mek-jobs:repo_files",
         "//crates/mek-machines:repo_files",
         "//crates/mek-provenance:repo_files",
