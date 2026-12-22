@@ -1187,7 +1187,7 @@ pub(crate) struct Context<'a> {
     pub(crate) judge: &'a Judge,
     pub(crate) store: &'a dyn Store,
     pub(crate) held: Held,
-    /// Which run of these files this is, from 1: more when someone asked for it again.
+    /// Which run of these files this is, from 1: more when someone asked for it again, or the judge is new.
     pub(crate) round: i32,
     /// What was asked to run again, and the answers of the round before that others keep.
     pub(crate) again: Option<Again>,
@@ -2089,6 +2089,7 @@ impl Context<'_> {
     /// The root `Cargo.lock` of the target, and of the merge, and each `second` one when asked: each
     /// judged the same way, in its own section. With no options this is exactly the verdict as before, and
     /// with one `second` the answer is as before too: `second` holds that lockfile's conclusion and title.
+    /// `judge` says who judged, so that a later mek with another [`JUDGE`] judges again.
     async fn lock_rules(&self, job: &Job) -> Result<Answer, Error> {
         let refused = |e: String| Error::Runs(mek_runs::Error::Refused(e));
         let (options, second, stale) = lock_options("lockRules", &job.arguments).map_err(refused)?;
@@ -2107,6 +2108,7 @@ impl Context<'_> {
                 "ok": outcome == Outcome::Passed,
                 "conclusion": verdict.conclusion.as_str(),
                 "title": verdict.title,
+                "judge": JUDGE,
             });
             return Answer::new(outcome, value, &verdict.summary).map_err(Error::Runs);
         }
@@ -2144,6 +2146,7 @@ impl Context<'_> {
             "ok": outcome == Outcome::Passed,
             "conclusion": conclusion.as_str(),
             "title": titles.join("; "),
+            "judge": JUDGE,
         });
         // One `second` answers as it always did, with an object; a list answers with a list, in its order.
         value["second"] = match (options_of(&job.arguments).and_then(|fields| fields.get("second")), others.as_slice()) {

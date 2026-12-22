@@ -31,7 +31,7 @@ tla2tools              1.7.4     -
 kani-verifier          0.68.0    -
 aeneas                 nightly-2026.12.17-ab0f217 -
 repo-rules             0.5.1     -
-lock-rules             0.5.0     -
+lock-rules             0.5.4     -
 ci-verdict             0.4.3     -
 ci-setup               0.3.9     -
 brrrlift               cdb74c39947bf0d7527cb91a1ab37ae8c14c3b97 -

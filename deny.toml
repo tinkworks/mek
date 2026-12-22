@@ -36,6 +36,8 @@ exceptions = [
     # Sibling tinkworks tools (erk #69/#68); the report format is the cross-repo contract.
     { crate = "erk-scan", allow = ["FSL-1.1-ALv2"] },
     { crate = "erk-store", allow = ["FSL-1.1-ALv2"] },
+    # A sibling tinkworks tool: its library judges `Cargo.lock`; 0.5.2 moved it to mek's own license, as ci-verdict.
+    { crate = "lock-rules", allow = ["FSL-1.1-ALv2"] },
     # A sibling tinkworks tool: its library answers `plan({ reach: true })` (#159).
     # A sibling tinkworks tool: its library answers `nagz()` (#367).
     { crate = "nagz", allow = ["FSL-1.1-ALv2"] },

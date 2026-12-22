@@ -86,7 +86,7 @@ pub struct Spec {
     /// A file the jobs of one run pass to each other, such as a partitioned `test()`'s archive of test binaries (#407).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Handoff>,
-    /// Which run of the same files a pipeline's job is of, from 1: more when someone asked for it again. It tells mek's
+    /// Which run of the same files a pipeline's job is of, from 1: more when it runs again on them. It tells mek's
     /// dispatches apart (`mek-github`'s `dispatch_key`), and the machine isn't told.
     #[serde(skip)]
     pub round: i32,

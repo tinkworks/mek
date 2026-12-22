@@ -981,9 +981,16 @@ impl<S: Sleeper> Worker<S> {
         {
             return Ok(None);
         }
-        let (run_id, timing) = self.open_and_run(github, job, subject, files, shown, stages).await?;
-        let gone = || Error::Runs(mek_runs::Error::Store(format!("run {run_id} is gone")));
-        let (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(gone)?;
+        let gone = |id| Error::Runs(mek_runs::Error::Store(format!("run {id} is gone")));
+        let (mut run_id, mut timing) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+        let (mut run, mut jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
+        // A run that a deploy interrupted can end with the old judge's answer. Its verdict isn't posted, not even for a
+        // moment, as a green one could merge the pull request: the round that judges again comes first.
+        let stale = jobs.iter().any(crate::rerun::judged_by_another);
+        if stale && run.outcome.is_some() && matches!(subject.scope, Scope::Pull(_)) {
+            (run_id, timing) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+            (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
+        }
         if run.outcome.is_none() {
             return Ok(None);
         }
