@@ -169,9 +169,8 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   **The first owner, as built (mek#481).** The `installation` delivery with the action `created`, once its
   signature is checked, calls `found` with the account the App was installed on and the delivery's `sender`
   (`crates/mek-github/src/founding.rs`). A tenant is its account's login and a person is a login, both
-  lowercased: the trust store keys on the login, not on GitHub's numeric id, so a login that is renamed or
-  given up and then taken by someone else takes the owner's level with it (mek#509). The ids are only used to
-  check the delivery against itself. Deliveries repeat and come late: a tenant that has any level keeps its
+  lowercased, and the first owner's row also holds GitHub's numeric ids of both accounts (mek#509, below).
+  The ids also check the delivery against itself. Deliveries repeat and come late: a tenant that has any level keeps its
   owner, also when the App is removed and installed again by someone else, and the repeat answers the same
   as any ignored delivery. Nobody is recorded, and the log says why without a name, when the action is not
   `created`, the sender is not a `User` (a bot or an App), the account is neither a user nor an
@@ -180,6 +179,26 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   accounts with `--` or a last `-` are recorded; managed users' `_` logins are not recorded yet). A
   field of the wrong type is a malformed delivery. When an owner approves a member's request, the `sender` is
   the owner and the `requester` is not recorded.
+
+  **GitHub's ids beside the logins (owner decision of 2026-12-21 on mek#509: store the id, refuse on
+  mismatch).** GitHub lets an account rename its login, and lets another account take a login that was
+  given up; an id stays with its account. `found` stores the installation's `account.id` and the `sender.id`
+  on the first owner's row (migration 32 adds two nullable columns; a delivery without both ids records
+  nobody). A read that names the two accounts, as a delivery can, gets a level only from a row bound to them:
+  - Another account under a stored login, a person's or the tenant's (a reused login): refused. An
+    installation on an org whose login another account founded records nobody, answers as any ignored
+    delivery, and logs a warning with the delivery's id and no names; the action log gets nothing, since
+    nothing changed.
+  - The same account under a new login (a rename): a stranger there. Nothing moves to the new login, since
+    the login is also the key of the action log, the settings and `MEK_API_TOKENS`; the old login's row keeps
+    its id, so whoever takes the old login gets nothing from it. A renamed org's installer founds its new
+    login as any new tenant.
+  - A level with no id stored: rows from before migration 32, from the version before after a rollback, and
+    every level a route sets (a route knows a login only): refused when above stranger, and never bound to the
+    first delivery that comes with the login, which could be the login's next holder. Today that leaves the
+    first owner as the only level that counts for a delivery; binding a level granted by a route is to come.
+  The routes read a token's holder by login as before: an operator names a login in `MEK_API_TOKENS`, not an
+  id. Nothing but `found` reads a level from a delivery yet.
 
   **An organization's first owner is who GitHub confirms (owner decision of 2026-12-20: only organization
   owners).** The `sender` of an installation on an organization is only who clicked, and by GitHub's
@@ -218,6 +237,31 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   lower of it and the person's level: changing a level or undoing one needs `maintain` or `admin`, as
   settings do; vouching, reporting, retracting and hiding need `triage` or more; a `read` token writes
   nothing on these routes. Vouching and reporting, queued reports and an agent's report: [vouching.md](vouching.md).
+- **A report by someone vetted or above limits the reported person** (owner, 2026-12-20, mek#482, answer 6;
+  built: [vouching.md](vouching.md#the-limit)). It goes straight to the maintainers and puts a rate limit on the
+  reported person for a fixed 24 hours, which always ends after a day; a maintainer can lift it sooner or take
+  a stronger step (a change of level). How strict the limit is, an organization sets (the `limit` setting,
+  [settings.md](settings.md)). Anyone else's report only goes into the queue and has no effect by itself, and
+  an agent only reports, always into the queue, never with this effect. **Our own choices, not the owner's:**
+  the default strictness is the limits a stranger has, the limit never applies to a maintainer or the owner,
+  and a person is limited at most 24 hours in any 48 and none within 24 hours after a lift. **What a limited
+  person gets, found 2026-12-20 by reading the code:** mek has few limits keyed to a person, so a limit gets
+  only these, and invents none.
+  - *Stranger's limits that are keyed to a person and so apply* (`stranger`, the default): no vouching
+    (`may_vouch` needs vetted), and what they report is queued and has no effect (`counts_as_vouched`),
+    whatever their level. Their agents are limited with them. A stricter setting, `quiet`, stops every
+    statement they would make (a vouch or a report) with a refusal that says until when; retracting their own
+    stays. Nothing else of theirs changes: their level, their token and what a level above stranger allows
+    elsewhere stay as they were, since no other part of mek reads a person's level yet (only `Moderate` is used).
+  - *Stranger's limits that are not keyed to a person, so a limit can't reach them:* the rate limits and caps
+    on `POST /api/repos/*/requests` are per client address, network and repository, for someone with no token
+    ([requests.md](requests.md)); the caps of 50 reports a project and 100 a tenant are every author's, not a
+    stranger's; `mek_core::ratelimit::Bucket` limits routes by address or by one shared bucket, not by person;
+    a fork's pull request gets no machine, decided by where its code comes from (`pull.fork`,
+    `mek_machines::decide::Origin`), never by who wrote it; and the monthly limit is mek's own. mek has no rate
+    limit for an authenticated person, no per-person cap on machines or runs, and the dispatch decision doesn't
+    know a person's level: so a limited person's pull requests, machines and API calls are not slowed. Adding
+    one would be a new rule, not a consequence of this one; it is #511.
 - **Strangers send requests, not issues.** Requests live in separate lists and storage that agents never
   read, so they can't be prompt injection. Unlike GitHub's all-or-nothing block, this lets strangers ask
   something of a project.
@@ -264,10 +308,10 @@ other state.
   owner's agents stay at most at maintainer, as every agent of an owner does.
 - **Who may be named.** Someone mek already knows: `to` must be a maintainer of the tenant now, and still
   is when accepting. So a login that never got a level in the tenant, such as a mistyped one, is a stranger
-  and can't be named. That doesn't cover a login that changed hands: the ladder keys levels by login (no
-  stable account id exists yet), so whoever holds a maintainer's login after them, renamed or given up and
-  taken again, has that maintainer's level, can be named and, with a token from `MEK_API_TOKENS` for that
-  login, can accept (mek#509). The owner is therefore shown that key, with the level it holds, when
+  and can't be named. That doesn't cover a login that changed hands: the routes read levels by login (a
+  token names a login, not GitHub's id, mek#509), so whoever holds a maintainer's login after them, renamed or
+  given up and taken again, has that maintainer's level, can be named and, with a token from
+  `MEK_API_TOKENS` for that login, can accept. The owner is therefore shown that key, with the level it holds, when
   starting (`mek transfer start` and the app say it; the answer to `PUT` has it): the person who
   accepts is the token's holder under exactly that key. Not oneself, not an agent's name.
 - **What ends it.** Accept; withdraw; a second start (replaces it); the new owner losing the maintainer level

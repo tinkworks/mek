@@ -15,10 +15,12 @@ database faked in its tests. [Reference](#reference), the second half, is for lo
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
 - A fork never gets a machine. mek answers what needs none, and GitHub's runners are to do the rest
   (planned: today a fork's machine jobs have no answer).
-- mek spends at most $25 a month and enforces it. At the limit it is to start the repository's `ci.yml`
+- mek spends at most $250 a month (owner, 2026-12-21; $25 before), enforced once `MEK_MACHINE_BUDGETS` sets it
+  (`tinkworks=25000`): it is configuration, each tenant's entry, and needs no release to change. The source has no
+  default limit; a tenant with no entry gets no machine. At the limit it is to start the repository's `ci.yml`
   on GitHub's runners instead, so its GitHub App may write to Actions (planned: today no machine starts
   and the job has no answer). A tenant's limit can be made a warning instead, which mek books past and
-  starts machines past (owner, 2026-12-20, for simee's alone; [below](#the-25-limit)).
+  starts machines past (owner, 2026-12-20, for simee's alone; [below](#the-monthly-limit)).
 - Jobs that need macOS run on the owner's own Mac through a runner that asks mek for work over an
   outgoing connection, only for the owner's repositories, each slot as its own macOS user with no
   network (2026-12-18, #231; [runners.md](runners.md)). Windows and KVM hosts follow the same way.
@@ -63,7 +65,7 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
 - Git data starts as bare repositories on a Fly volume, served by `git` itself (owner, 2026-12-18,
   [#184](https://github.com/tinkworks/mek/issues/184)); packs move to object storage with refs in Postgres once
   more than one machine serves git or the volume is the bottleneck. GitHub's mirror is the backup meanwhile.
-- The $25 covers CI and mek's server, not grotz (#58). Grotz has its own spending alert and sleeps when idle; mek
+- The limit covers CI and mek's server, not grotz (#58). Grotz has its own spending alert and sleeps when idle; mek
   reports the grotz time its own jobs caused (from grotz's history, by client) but does not enforce it. Hosting git
   data has a budget of its own, not set yet.
 - A job that needs downloads gets a fetch phase, then runs offline (owner, 2026-12-18,
@@ -81,7 +83,7 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   image. A repository that names none explicitly keeps all of them for now; the default becomes `none` once every
   repository has named its own.
 
-Decided without asking the owner, who was told and hasn't objected: the $25 is everything mek spends on
+Decided without asking the owner, who was told and hasn't objected: the limit is everything mek spends on
 Fly for itself, its own server included.
 
 Everything else is a **proposal**.
@@ -332,7 +334,7 @@ called again with other inputs than it has, it loses them, so its answer counts 
 
 psychoscript cancels a program's jobs when its run is dropped. mek must not let a shutdown do that.
 
-## The $25 limit
+## The monthly limit
 
 The month starts with the price of mek's own server booked. Before it starts a machine, mek books the
 most that machine can cost, its price times its time limit, in the same transaction that adds up the
@@ -358,13 +360,14 @@ a check booked past the limit says how much was spent or booked (unless mek rest
 logs a warning. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
 at the limit stored last. `MEK_BOX_BUDGETS` takes the word as well; there only the log tells.
 
-The server's $6.70 for 30 days leaves $18.30 a month ($18.07 in a 31-day month). That buys about 200 hours with 2 CPUs or 50 with 8.
+The server's $6.70 for 30 days leaves $243.30 of $250 a month ($243.07 in a 31-day month), less the warm slots'
+volumes: about 2,700 hours with 2 CPUs or 650 with 8 when there are none.
 
 ## The interface
 
 One crate, `app/`, for the desktop and the browser. It opens on what needs a person: what is red, on
 main or your pull requests, with the first error. Below that, what is running and for how long, and
-the month's spending against $25. A run opens to its jobs, each with its reason, its log and where
+the month's spending against its limit. A run opens to its jobs, each with its reason, its log and where
 its answer came from.
 
 Only the owner can read it, also for a public repository: mek asks for a sign-in with GitHub and
@@ -391,7 +394,7 @@ The bullets are proposals, with what to measure to know whether each was worth i
      started again. Another pull request's is [never joined](#who-may-write-the-cache). Measure: how many.
    - *Check the reuse.* Once a day main runs everything, from an empty cache. Measure: answers that were wrong; pull requests
      that were green and broke main; jobs of a pull request that had main's answer.
-4. **Machines,** with the $25 limit from the first one, and with `repoRules` and `format`.
+4. **Machines,** with the monthly limit from the first one, and with `repoRules` and `format`.
    - *[Undeclared files](#what-a-job-can-touch) aren't there.* Measure: how many reads that finds.
    - *[Main's cache](#who-may-write-the-cache) is read-only* for pull requests. Measure: a test that tries
      to write it; the time it costs them, and what main's run after each merge costs.
@@ -433,7 +436,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
 | `release({ changelog })` | decides what merging would release | release-plan, no machine |
 | `repoRules()` | checks `repo-rules.toml` | repo-rules |
-| `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`; neutral without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
+| `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`, and so does anything nagz didn't check (its exit 4), while a `mod` that only some targets lack is a warning shown; neutral with no Rust file, and without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
 | `actions({ workflow, inputs })` | a job of the repository's own GitHub Actions, for what mek's machines can't run yet (Windows, `/dev/kvm`): starts `workflow` from the default branch with `inputs` and `ref` (the merge), waits for the run (read every 15 s, at most 90 minutes) and takes its conclusion. Never for a fork's pull request. Needs the App's Actions write | GitHub's runners |
 | `provenance()` | which changed lines a proven tool call wrote, and which are unaccounted; neutral always ([verification/provenance.md](verification/provenance.md)) | mek's provenance log, no machine |
 | `format({ files, workspace })` | rustfmt: `files` alone, or else every package of the workspace at once (`mek tool fmt`; simee's 44 packages in 4.0 s on 4 cores against `cargo fmt --check`'s 14.5 s, measured 2026-12-19 in a cloud container) | the repository's toolchain |
@@ -441,7 +444,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail, with the `cfg` the call names (rustdoc gets them in `RUSTDOCFLAGS`, not only the compiler); takes the build options below | the toolchain |
-| `test({ codegen, features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)); `codegen: "cranelift"` builds with upstream's Cranelift backend through [brrrlift](https://github.com/tinkworks/brrrlift) instead of LLVM ([cold builds about 27% faster on simee](brrrlift.md)), one published build per toolchain of the image ([pinned by tag and SHA-256](machines.md#move-to-a-new-cranelift-backend)), never sharing a build with it and refused with `on: "mac"` ([why](machines.md#the-image)). **mek doesn't keep a required check on LLVM:** a Cranelift job counts in `mek` like any other, so a repository should keep an LLVM `test()` beside it; the check's title and the job's say which jobs were built with Cranelift | nextest |
+| `test({ codegen, features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)); `codegen: "cranelift"` builds with upstream's Cranelift backend through [brrrlift](https://github.com/tinkworks/brrrlift) instead of LLVM ([cold builds about 27% faster on simee](brrrlift.md)), one published build per toolchain of the image ([pinned by tag and SHA-256](machines.md#move-to-a-new-cranelift-backend)), never sharing a build with it and refused with `on: "mac"` ([why](machines.md#the-image)). **mek doesn't keep a required check on LLVM:** a Cranelift job counts in `mek` like any other, so a repository should keep an LLVM `test()` beside it, or make the Cranelift one [`advisory`](#a-job-that-doesnt-decide-advisory); the check's title and the job's say which jobs were built with Cranelift | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
@@ -453,7 +456,7 @@ environment or imports. No function takes a version, a URL, a secret or a shell 
 | `verify({ check })` | `check` is `"tla"` (TLC on the specs) or `"loom"` (the `cfg(loom)` tests); nothing else, and no default | Java and the pinned `tla2tools.jar`; the toolchain |
 | `dependencyPolicy()`, `unusedDependencies()`, `publicApi()` | cargo-deny, cargo-shear, cargo-semver-checks | pinned in mek's image |
 
-All but `plan` also take `when` and `report`. `change` is data: the pull request's number, commits and labels.
+All but `plan` also take `when`, `report` and `advisory`. `change` is data: the pull request's number, commits and labels.
 
 ### A job's own answer: `report`
 
@@ -491,6 +494,35 @@ await Promise.all([
   other failure of GitHub's.
 
 simee's `scripts/ci/mek-check.sh ondevice-android` already reads `mek / ondevice-android` from mek's App id.
+
+### A job that doesn't decide: `advisory`
+
+*Built (tinkworks/brrrlift#6, owner 2026-12-21).* A call with `advisory: true` runs and is shown like any other, but
+`mek`'s verdict doesn't count it: a lane to learn from, such as a `test()` on Cranelift beside the required one on LLVM.
+
+```js
+await Promise.all([
+  test({ partition: "1/2" }), test({ partition: "2/2" }),
+  test({ codegen: "cranelift", advisory: true }), // its failure leaves `mek` green
+]);
+```
+
+- **An option, as `when` is.** Every function's options are one object, and `when` already says something about the
+  job rather than the tool, so `advisory` sits beside it: true or false, refused otherwise; `plan` doesn't take it.
+- **Its failure** is in `mek`'s table as `advisory: failed`, folded below the required jobs rather than opened as
+  the reason, and the title counts it (`Passed, 1 advisory job failed`). Its own check (`Advisory: …` in mek's
+  app and API, or `mek / <report>` with a `report`) is `neutral`, never `failure`.
+- **Its pass** counts nowhere in the verdict: a program whose only jobs are advisory called for nothing, and is red.
+  The pass is recorded and reused.
+- **Recorded and reused as any job.** Its answer is in the store, and the store, which gives every verdict, leaves it
+  out of the run's (`mek_runs::is_advisory`: the flag is in the stored arguments, so no column). `advisory` isn't
+  one of the job's inputs: the same call made required reuses an advisory pass, and only a pass is reused.
+- **The verdict waits for it.** `mek` is posted once, when the program ends (one write per commit), and the job runs
+  beside the required ones, so it adds only what it takes beyond the slowest of them. Posting before it ends would
+  need a second write and a check that changes after it was final; a job the program doesn't wait for is cancelled
+  at the end, as any. A repository that wants it sooner names a `report`.
+- **The job's name** has the option in it (`test [{"advisory":true,…}]`): an advisory call and the same call without
+  it are two jobs.
 
 The build options of `lint`, `docs` and `check`, most of them also `test`'s, are what auto-mobile-oss/simee's Linux jobs
 pass cargo (#163):
@@ -944,9 +976,18 @@ From its [price list](https://fly.io/pricing.md) and, for the server, its
 | mek's server, `shared-cpu-1x` with 1 GB | $6.70 |
 | `performance-2x`, 2 CPUs and 4 GB | $66.00, or 9 cents an hour |
 | `performance-8x`, 8 CPUs and 16 GB | $264.01, or 37 cents an hour |
-| A stopped machine's disk | $0.15 per GB |
-| A volume; mek has none | $0.15 per GB |
+| A stopped machine's disk | $0.15 per GB, not booked |
+| A volume, a warm slot's or a box's | $0.15 per GB of its size, booked |
 | Traffic out, North America and Europe | $0.02 per GB, once |
+
+A volume costs its provisioned size every day it exists, its machine running or not, and Fly can't shrink one. So
+each tenant's month books its warm slots' volumes with its server, read from Fly when mek starts, after the reconcile
+at start: each planned slot at the plan's size or its `size_gb` on Fly, the larger (a slot the reconcile emptied gets
+its plan's volume again at its next job), and its volumes past the count as Fly has them; never less than the plan's
+`count × gb` (#541; [machines.md](machines.md#warm-slots)).
+`MEK_MACHINE_VOLUME_GB_MAX` caps how many GB they come to. Not booked: the root disks of stopped machines, the slots'
+and the spares', because Fly's Machines API doesn't say how large one is; with traffic out, they can take a month past
+its limit.
 
 ## A new Rust version
 

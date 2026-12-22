@@ -52,6 +52,9 @@ pub enum Key {
     /// The packages of mek's list the jobs of a repository see (#164, `mek_core::packages`): `none`, or their names
     /// separated by commas; `all`, which can't be written, while nobody has set it. Stored layers only: a change never names one for itself.
     Packages,
+    /// How strict the limit is that a vetted person's report puts on the reported person for 24 hours (mek#482,
+    /// `vouch::Strictness`): the organization's to say.
+    Limit,
     /// Only in tests: a setting any layer may set, to check the layers' order.
     #[cfg(test)]
     Sample,
@@ -65,9 +68,10 @@ pub enum Key {
 
 impl Key {
     #[cfg(not(test))]
-    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz, Key::Packages];
+    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz, Key::Packages, Key::Limit];
     #[cfg(test)]
-    pub const ALL: &'static [Key] = &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz, Key::Packages, Key::Sample, Key::Fixed, Key::Local];
+    pub const ALL: &'static [Key] =
+        &[Key::Boxes, Key::Trust, Key::Nav, Key::Grotz, Key::Packages, Key::Limit, Key::Sample, Key::Fixed, Key::Local];
 
     /// The name the API, the CLI and the store use. Never `log`: the routes use that word.
     pub fn name(self) -> &'static str {
@@ -77,6 +81,7 @@ impl Key {
             Key::Nav => "nav",
             Key::Grotz => "grotz",
             Key::Packages => "packages",
+            Key::Limit => "limit",
             #[cfg(test)]
             Key::Sample => "sample",
             #[cfg(test)]
@@ -99,6 +104,7 @@ impl Key {
             Key::Nav => "Mek-Nav",
             Key::Grotz => "Mek-Grotz",
             Key::Packages => "Mek-Packages",
+            Key::Limit => "Mek-Limit",
             #[cfg(test)]
             Key::Sample => "Mek-Sample",
             #[cfg(test)]
@@ -108,8 +114,8 @@ impl Key {
         }
     }
 
-    /// The values the setting accepts, the most restrictive first: it is the server's default and
-    /// what a read falls back to.
+    /// The values the setting accepts, the first being the server's default and what a read falls back to (the
+    /// most restrictive, except for `limit`).
     pub fn choices(self) -> &'static [&'static str] {
         match self {
             Key::Boxes => &["off", "maintain", "write"],
@@ -118,6 +124,8 @@ impl Key {
             Key::Nav => &["solo", "team", "admin", "all"],
             // Free text: see `Key::is_text`.
             Key::Grotz | Key::Packages => &[],
+            // The default first, not the strictest: a stranger's limits (docs/vouching.md, "The limit").
+            Key::Limit => &["stranger", "quiet"],
             #[cfg(test)]
             Key::Sample | Key::Fixed | Key::Local => &["a", "b"],
         }
@@ -136,6 +144,8 @@ impl Key {
             Key::Grotz => &[Source::Server, Source::Tenant],
             // The repository's, never a change's: what a job sees is the maintainers' to say.
             Key::Packages => &[Source::Server, Source::Tenant, Source::Repository],
+            // The organization's alone, as who may be trusted in it is: not a repository's, never a change's.
+            Key::Limit => &[Source::Server, Source::Tenant],
             #[cfg(test)]
             Key::Sample => &[Source::Server, Source::Tenant, Source::Repository, Source::Cr],
             #[cfg(test)]
@@ -499,6 +509,12 @@ impl Settings {
         let r = self.get(Key::Trust);
         (r.value.as_str() == "local", r.source)
     }
+
+    /// How strict the limit is that a vetted person's report puts on the reported person (mek#482): the
+    /// organization's setting, a stranger's limits unless it says more.
+    pub fn limit_strictness(&self) -> vouch::Strictness {
+        vouch::Strictness::named(self.get(Key::Limit).value.as_str()).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -620,6 +636,21 @@ mod tests {
     }
 
     #[test]
+    fn an_organization_sets_how_strict_a_limit_is_and_a_repository_or_a_change_cannot() {
+        let none = || empty(Source::Cr);
+        let s = settings(tenant(&[]), repo(&[]), none());
+        assert_eq!(s.limit_strictness(), vouch::Strictness::Stranger, "a stranger's limits by default");
+        let s = settings(tenant(&[("limit", "quiet")]), repo(&[]), none());
+        assert_eq!((s.limit_strictness(), s.get(Key::Limit).source), (vouch::Strictness::Quiet, Source::Tenant));
+        let s = settings(tenant(&[]), repo(&[("limit", "quiet")]), none());
+        assert_eq!(s.limit_strictness(), vouch::Strictness::Stranger, "a repository's own value is ignored");
+        assert!(empty(Source::Cr).set(Key::Limit, "quiet").is_err());
+        assert_eq!(Key::Limit.choices().iter().map(|c| vouch::Strictness::named(c)).collect::<Vec<_>>().len(), 2);
+        assert!(Key::Limit.choices().iter().all(|c| vouch::Strictness::named(c).is_some()));
+        assert_eq!(vouch::Strictness::ALL.iter().map(|s| s.name()).collect::<Vec<_>>(), Key::Limit.choices());
+    }
+
+    #[test]
     fn a_cr_can_set_trust_either_way() {
         // Decided in #98.
         let up = read(&[], "Land it\n\nMek-Trust: local\n", false);
@@ -683,7 +714,7 @@ mod tests {
         assert_eq!(
             messages,
             [
-                "repository: stored `trsut` skipped: repository: unknown setting `trsut` (known: boxes, trust, nav, grotz, packages, sample, fixed, local)",
+                "repository: stored `trsut` skipped: repository: unknown setting `trsut` (known: boxes, trust, nav, grotz, packages, limit, sample, fixed, local)",
                 "repository: stored `sample` skipped: repository: `sample` can't be `c` (allowed: a, b)",
             ]
         );
@@ -738,7 +769,7 @@ mod tests {
         assert_eq!(l.warnings().len(), 1);
         assert!(l.warnings()[0].message.contains("unknown setting `Mek-Trsut`"), "{:?}", l.warnings());
         assert!(
-            l.warnings()[0].message.contains("known: Mek-Boxes, Mek-Trust, Mek-Nav, Mek-Grotz, Mek-Packages, Mek-Sample"),
+            l.warnings()[0].message.contains("known: Mek-Boxes, Mek-Trust, Mek-Nav, Mek-Grotz, Mek-Packages, Mek-Limit, Mek-Sample"),
             "{:?}",
             l.warnings()
         );

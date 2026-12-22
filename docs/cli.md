@@ -54,7 +54,7 @@ agent, over a route, a command or MCP, and the answer to anyone else is the same
 (vouches and reports, hiding a report): they ask mek's server the same way, the asker's level on the ladder and the token's grant decide (the
 lower of the two), and every operation that changes something is a person's, never an agent's, except
 `vouch report` (about someone but its own person, and queued); so are `vouch list` and `vouch queue`,
-whose reasons are strangers' text (docs/platform.md, docs/vouching.md).
+whose reasons are strangers' text (docs/platform.md, docs/vouching.md), and `vouch limit` and `vouch lift`.
 
 **Every operation is a tool, also one only a person may do,** such as `review approve` or `billing
 limit`: the caller's credential decides, not whether the tool exists. Until mek has credentials, every

@@ -1567,6 +1567,7 @@ dependencies = [
  "nagz",
  "one-unit",
  "psychoscript",
+ "ra-ap-rustc_lexer",
  "repo-rules",
  "ring",
  "serde",
@@ -1793,8 +1794,9 @@ dependencies = [
 [[package]]
 name = "nagz"
 version = "0.1.0"
-source = "git+https://github.com/tinkworks/nagz?rev=2919aa7b24689a8e6c2318309eea84ff82ab6a22#2919aa7b24689a8e6c2318309eea84ff82ab6a22"
+source = "git+https://github.com/tinkworks/nagz?rev=06c7d635a8eed82c318100ae7100cb0e80cdf980#06c7d635a8eed82c318100ae7100cb0e80cdf980"
 dependencies = [
+ "pulldown-cmark",
  "ra_ap_syntax",
  "ring",
  "serde",
@@ -2606,6 +2608,17 @@ dependencies = [
  "unicode-normalization",
  "url",
  "web-time",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "679341d22c78c6c649893cbd6c3278dcbe9fc4faa62fea3a9296ae2b50c14625"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]
@@ -3767,6 +3780,12 @@ name = "tz-rs"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4fc6c929ffa10fb34f4a3c7e9a73620a83ef2e85e47f9ec3381b8289e6762f42"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

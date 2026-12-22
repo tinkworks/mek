@@ -7,7 +7,7 @@ use crate::settings::Repository;
 use crate::time;
 use mek_core::clock::SharedClock;
 use mek_runs::{Commit, RunConclusion, RunStatus};
-use mek_settings::action::Name;
+use mek_settings::trust::Account;
 use ring::hmac;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -281,6 +281,15 @@ impl Receiver {
                 Answer::Ignored
             }
             Settled::Recorded(Recorded::Kept) => Answer::Ignored,
+            Settled::Recorded(Recorded::OtherAccount) => {
+                // No names: the delivery id finds it in GitHub's "Recent deliveries".
+                tracing::warn!(
+                    delivery,
+                    "an installation's account has the login of a tenant another GitHub account founded (a renamed or reused \
+                     login, mek#509): no owner is recorded and none of that tenant's levels are its. {OPERATOR}"
+                );
+                Answer::Ignored
+            }
             Settled::NotOwner => {
                 tracing::info!(delivery, "the installer is not an active owner of the organization: no owner is recorded. {OPERATOR}");
                 Answer::Ignored
@@ -309,10 +318,10 @@ impl Receiver {
 
     /// Asks GitHub, for an organization, and records the owner if GitHub says they are one. Nobody is recorded
     /// on any other answer.
-    async fn settle(&self, founding: &Founding, tenant: &Name, owner: &Name, organization: Option<u64>) -> Settled {
+    async fn settle(&self, founding: &Founding, tenant: &Account, owner: &Account, organization: Option<u64>) -> Settled {
         use crate::api::Installer;
         if let Some(installation) = organization {
-            match self.github.installer(installation, tenant.as_str(), owner.as_str()).await {
+            match self.github.installer(installation, tenant.login.as_str(), owner.login.as_str()).await {
                 Ok(Installer::Owner) => {}
                 Ok(Installer::NotOwner) => return Settled::NotOwner,
                 Ok(Installer::Unknowable(why)) => return Settled::Unknowable(why),
@@ -453,7 +462,7 @@ mod tests {
     use mek_core::cache::BoxFut;
     use mek_settings::action::Entry;
     use mek_settings::action::{Name, Principal};
-    use mek_settings::trust::{Accepted, ChangeError, Level, StoreError, Transfer};
+    use mek_settings::trust::{Accepted, Account, ChangeError, Level, StoreError, Transfer};
     use serde_json::json;
 
     fn receiver() -> Receiver {
@@ -491,7 +500,10 @@ mod tests {
         fn members<'a>(&'a self, _: &'a Name) -> BoxFut<'a, Result<Vec<(Name, Level)>, StoreError>> {
             unimplemented!("not used")
         }
-        fn found<'a>(&'a self, _: &'a Name, _: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        fn level_of_account<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<Level, ChangeError>> {
+            unimplemented!("not used")
+        }
+        fn found<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>> {
             if self.fails { Box::pin(async { Err(ChangeError::Store("down".to_owned())) }) } else { Box::pin(std::future::pending()) }
         }
         fn change<'a>(&'a self, _: &'a Name, _: &'a Principal, _: &'a Name, _: Level) -> BoxFut<'a, Result<Entry, ChangeError>> {

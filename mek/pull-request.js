@@ -1,5 +1,6 @@
 // What a pull request to tinkworks/mek has to pass, as mek itself runs it (docs/design.md).
-// The functions that need no machine exist: `plan`, `lockRules` and `repoRules`.
+// It calls the functions that need no machine: `plan`, `lockRules`, `repoRules` and `nagz`, which lints as clippy does
+// for the lints it has; clippy itself is in ci.yml.
 // The rest of what `.github/workflows/ci.yml` checks (format, lint, test and the rest, which need a
 // machine) still comes from there, not from this file, until those functions exist (#50).
 //
@@ -72,4 +73,5 @@ await Promise.all([
   // Compiles nothing.
   repoRules(),
   lockRules({ when: rust }),
+  nagz({ when: rust }),
 ]);

@@ -60,6 +60,7 @@ pub async fn run_all(s: Arc<dyn Store>) {
             values_come_back_as_they_were(&*s),
             a_failed_machine_gets_one_more_attempt(&*s),
             the_jobs_decide_how_a_run_ends(&*s),
+            advisory_jobs_dont_decide_how_a_run_ends(&*s),
             an_answer_can_be_taken_back(&*s),
             a_repository_is_its_number(&*s),
             answers_go_to_whom_they_may(&*s),
@@ -210,6 +211,63 @@ pub async fn the_jobs_decide_how_a_run_ends(s: &dyn Store) {
             assert_eq!(ended.outcome, Some(expected), "{ending:?} with {outcomes:?}");
         }
     }
+}
+
+/// An advisory job (`advisory: true` among its options) is recorded with its answer, but the verdict is the other
+/// jobs': its failure, or its having none, leaves a run green, and its pass alone is no pass. Its answers are reused
+/// as any job's, by their inputs: a pass, never a failure.
+pub async fn advisory_jobs_dont_decide_how_a_run_ends(s: &dyn Store) {
+    use Outcome::{Cancelled, Failed, NoAnswer, Passed};
+    let advisory = |function: &str, inputs: Option<&str>| {
+        let inputs = inputs.map(|version| Inputs::new(function, &Value::Null, [("mek", version)], []));
+        Call::new(function, json!([{ "advisory": true }]), true, inputs).expect("a call")
+    };
+    let mut files = 0;
+    // Each case: the advisory job's outcome, the required one's (none: there is no required job), the verdict.
+    for (advised, required, expected) in [
+        (Some(Failed), Some(Passed), Passed),
+        (Some(NoAnswer), Some(Passed), Passed),
+        (Some(Cancelled), Some(Passed), Passed),
+        (None, Some(Passed), Passed),
+        (Some(Passed), Some(Failed), Failed),
+        (Some(Failed), Some(Failed), Failed),
+        (Some(Passed), None, Failed),
+    ] {
+        files += 1;
+        let held = opened(s, &about("conformance/advisory", Scope::Main, files)).await;
+        let job = s.call(held, &advisory("test", None)).await.expect("call");
+        assert!(job.advisory(), "{job:?}");
+        let mut job = job;
+        while let (Some(outcome), None) = (advised, &job.answer) {
+            job = s.finish(held, job.id, job.attempt, &answer(outcome)).await.expect("finish");
+        }
+        if let Some(outcome) = required {
+            let job = s.call(held, &call("lint", false, None)).await.expect("call");
+            assert!(!job.advisory());
+            s.finish(held, job.id, 1, &answer(outcome)).await.expect("finish");
+        }
+        let ended = s.end(held, Ending::Done, "").await.expect("end");
+        assert_eq!(ended.outcome, Some(expected), "advisory {advised:?}, required {required:?}");
+        let jobs = seen(s, held.run()).await.1;
+        let kept = jobs.iter().find(|j| j.advisory()).and_then(|j| j.answer.as_ref()).map(|a| a.outcome);
+        assert_eq!(kept, Some(advised.unwrap_or(Cancelled)), "its answer is recorded: {jobs:?}");
+    }
+
+    // Reuse: an advisory pass answers a later call with the same inputs, an advisory failure doesn't.
+    let run = |files| about("conformance/advisory-reuse", Scope::Main, files);
+    let first = opened(s, &run(1)).await;
+    let passed = s.call(first, &advisory("test", Some("passes"))).await.expect("call");
+    s.finish(first, passed.id, 1, &answer(Passed)).await.expect("finish");
+    let failed = s.call(first, &advisory("lint", Some("fails"))).await.expect("call");
+    s.finish(first, failed.id, 1, &answer(Failed)).await.expect("finish");
+    let required = s.call(first, &call("format", false, None)).await.expect("call");
+    s.finish(first, required.id, 1, &answer(Passed)).await.expect("finish");
+    assert_eq!(s.end(first, Ending::Done, "").await.expect("end").outcome, Some(Passed), "the advisory failure");
+    let second = opened(s, &run(2)).await;
+    let again = s.call(second, &advisory("test", Some("passes"))).await.expect("call");
+    assert_eq!((again.answer_from, again.answer.map(|a| a.outcome)), (Some(passed.id), Some(Passed)), "reused");
+    assert_eq!(s.call(second, &advisory("lint", Some("fails"))).await.expect("call").answer, None, "a failure is run again");
+    s.end(second, Ending::Cancelled, "").await.expect("end");
 }
 
 /// A mek that doesn't get the reply asks again, and learns what is true.
@@ -1062,7 +1120,15 @@ impl Model<'_> {
     async fn call(&mut self, step: u32, held: Held, again: bool) -> Result<Result<(), Error>, String> {
         let (function, machine) = [("plan", false), ("test", true), ("lint", true)][pick(step, 12, 3)];
         let version = ["1", "2"][pick(step, 16, 2)];
-        let call = call(function, machine, (pick(step, 18, 8) > 0).then_some(version));
+        let inputs = (pick(step, 18, 8) > 0).then_some(version);
+        // Sometimes an advisory `check`, which the run's verdict leaves out (`Model::outcome`), whatever crashes and
+        // takeovers do. Its own function: the model has one job for a function in a run.
+        let call = if pick(step, 20, 5) == 0 {
+            let inputs = inputs.map(|version| Inputs::new("check", &Value::Null, [("mek", version)], []));
+            Call::new("check", json!([{ "advisory": true }]), true, inputs).expect("a call")
+        } else {
+            call(function, machine, inputs)
+        };
         let job = self.s.call(held, &call).await;
         if again {
             expect("asked again", &self.s.call(held, &call).await, &job)?;
@@ -1132,7 +1198,7 @@ impl Model<'_> {
     /// How a run has to end: the rule of docs/design.md in other words than the store's.
     fn outcome(&self, run: RunId, jobs: &[Job], ending: Ending) -> Outcome {
         let called = self.called.get(&run);
-        let jobs: Vec<&Job> = jobs.iter().filter(|job| called.is_some_and(|c| c.contains(&job.id))).collect();
+        let jobs: Vec<&Job> = jobs.iter().filter(|job| called.is_some_and(|c| c.contains(&job.id)) && !job.advisory()).collect();
         let outcome = |job: &Job| job.answer.as_ref().map(|a| a.outcome);
         let good = |job: &&Job| outcome(job).is_some_and(Outcome::is_fine) && !job.taken_back;
         let open = jobs.iter().any(|job| outcome(job).is_none());
