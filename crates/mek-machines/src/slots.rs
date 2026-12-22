@@ -10,7 +10,7 @@
 //! and machines.
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -85,7 +85,34 @@ pub fn box_plans(boxes: &BTreeMap<String, u32>) -> BTreeMap<String, Plan> {
     boxes.iter().map(|(repo, gb)| (format!("box:{repo}"), Plan { count: 1, gb: *gb })).collect()
 }
 
-/// What `tenant`'s slots cost in 30 days, whether they run or not: their volumes.
+/// The most GB of slot volumes the plans keep: each repository's `count × gb`, added up.
+#[must_use]
+pub fn planned_gb(plans: &BTreeMap<String, Plan>) -> u64 {
+    plans.values().map(|plan| u64::from(plan.count).saturating_mul(u64::from(plan.gb))).fold(0, u64::saturating_add)
+}
+
+/// `MEK_MACHINE_VOLUME_GB_MAX`: the most GB of slot volumes mek keeps on Fly, a whole number.
+///
+/// # Errors
+/// What isn't one.
+pub fn parse_gb_max(s: &str) -> Result<u64, String> {
+    s.trim().parse().map_err(|_| format!("{s:?} isn't a whole number of GB"))
+}
+
+/// Whether `plans` stay within `gb_max` GB of volumes (none: no cap).
+///
+/// # Errors
+/// How many GB the plans keep, over the cap.
+pub fn within(plans: &BTreeMap<String, Plan>, gb_max: Option<u64>) -> Result<(), String> {
+    let gb = planned_gb(plans);
+    match gb_max {
+        Some(max) if gb > max => Err(format!("the slots keep {gb} GB of volumes, over the cap of {max} GB")),
+        _ => Ok(()),
+    }
+}
+
+/// What `tenant`'s slots would cost in 30 days by their plans: their volumes. What is booked is [`monthly_held`], from
+/// the volumes on Fly; this is the plan's, booked until those are read.
 pub fn monthly(plans: &BTreeMap<String, Plan>, tenant: &str) -> Cents {
     let gb: u64 = plans
         .iter()
@@ -93,6 +120,64 @@ pub fn monthly(plans: &BTreeMap<String, Plan>, tenant: &str) -> Cents {
         .map(|(_, plan)| u64::from(plan.count).saturating_mul(u64::from(plan.gb)))
         .fold(0, u64::saturating_add);
     Cents(gb.saturating_mul(CENTS_PER_GB_MONTH))
+}
+
+/// What `tenant`'s slot volumes cost in 30 days, whether their machines run or not, from `held` (each slot volume's name
+/// and `size_gb`, as Fly lists it): each slot of the plan at the plan's size or the size on Fly, the larger, so a slot
+/// the reconcile just emptied is booked for the volume its next job makes; and each of the repository's volumes past
+/// its count as Fly has it. At [`CENTS_PER_GB_MONTH`]. Fly bills a volume's provisioned size, so a volume of 100 GB the
+/// plan wants at 50 costs 100 until it is replaced. Never less than [`monthly`].
+pub fn monthly_held(plans: &BTreeMap<String, Plan>, held: &[(String, u32)], tenant: &str) -> Cents {
+    let mut on_fly: BTreeMap<&str, u64> = BTreeMap::new();
+    for (volume, gb) in held {
+        let sum = on_fly.entry(volume.as_str()).or_default();
+        *sum = sum.saturating_add(u64::from(*gb));
+    }
+    let gb: u64 = plans
+        .iter()
+        .filter(|(repo, _)| repo.split_once('/').is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(tenant)))
+        .flat_map(|(repo, plan)| {
+            let on_fly = &on_fly;
+            (0..MAX_COUNT).map(move |n| {
+                let there = on_fly.get(volume(&name(repo, n)).as_str()).copied().unwrap_or(0);
+                if n < plan.count { there.max(u64::from(plan.gb)) } else { there }
+            })
+        })
+        .fold(0, u64::saturating_add);
+    Cents(gb.saturating_mul(CENTS_PER_GB_MONTH))
+}
+
+/// The volumes of `held` that no repository of `plans` owns, so no budget pays for them: a repository whose plan is
+/// gone, until the reconcile at start removes them.
+#[must_use]
+pub fn unowned(plans: &BTreeMap<String, Plan>, held: &[(String, u32)]) -> Vec<(String, u32)> {
+    let owners = owners(plans);
+    held.iter().filter(|(volume, _)| !owners.contains_key(volume.as_str())).cloned().collect()
+}
+
+/// Each volume name a repository of `plans` could have, any `n` up to [`MAX_COUNT`], with its repository.
+fn owners(plans: &BTreeMap<String, Plan>) -> BTreeMap<String, &str> {
+    plans.keys().flat_map(|repo| (0..MAX_COUNT).map(move |n| (volume(&name(repo, n)), repo.as_str()))).collect()
+}
+
+/// The slot `name` as its hash and number when it is one [`name`] makes: 12 lowercase hex digits, `_` and a
+/// number written as [`name`] writes it. `None` for anything else, which mek never touches.
+#[must_use]
+pub fn parse_name(name: &str) -> Option<(&str, u8)> {
+    let (hex, n) = name.split_once('_')?;
+    let hex_ok = hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let n_ok = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (n == "0" || !n.starts_with('0'));
+    if !hex_ok || !n_ok {
+        return None;
+    }
+    Some((hex, n.parse().ok()?))
+}
+
+/// The slot whose volume is `volume` when it is named `mek_<12 hex>_<n>` ([`parse_name`]).
+#[must_use]
+pub fn of_volume(volume: &str) -> Option<&str> {
+    let name = volume.strip_prefix("mek_")?;
+    parse_name(name).map(|_| name)
 }
 
 /// A slot's name, in its machine's metadata and its volume's name: `<12 hex of the repository's SHA-256>_<n>`. A
@@ -176,6 +261,11 @@ impl Slots {
     /// A free slot of `repo` for a job of `kind`, now held: the one that last took a job of that kind when it is
     /// free (its build is warm for the same target and features), else one that has taken none, else any.
     pub fn take_for(&self, repo: &str, kind: &str) -> Option<Taken> {
+        self.take_for_except(repo, kind, &BTreeSet::new())
+    }
+
+    /// [`Slots::take_for`], never slot `n` for an `n` in `skip`: one this job's start was refused.
+    pub fn take_for_except(&self, repo: &str, kind: &str, skip: &BTreeSet<u8>) -> Option<Taken> {
         let repo = repo.to_ascii_lowercase();
         let gb = self.plans.get(&repo)?.gb;
         let mut held = mek_core::clock::lock(&self.held);
@@ -185,7 +275,11 @@ impl Slots {
             None => 1,
             Some(_) => 2,
         };
-        let (n, slot) = slots.iter_mut().enumerate().filter(|(_, s)| !s.busy).min_by_key(|(n, s)| (rank(s), *n))?;
+        let (n, slot) = slots
+            .iter_mut()
+            .enumerate()
+            .filter(|(n, s)| !s.busy && u8::try_from(*n).is_ok_and(|n| !skip.contains(&n)))
+            .min_by_key(|(n, s)| (rank(s), *n))?;
         slot.busy = true;
         if !kind.is_empty() {
             slot.last = Some(kind.to_owned());
@@ -201,13 +295,19 @@ impl Slots {
 
     /// [`Slots::take_waiting`] for a job of `kind` ([`Slots::take_for`]).
     pub async fn take_waiting_for(&self, repo: &str, kind: &str) -> Option<Taken> {
+        self.take_waiting_except(repo, kind, &BTreeSet::new()).await
+    }
+
+    /// [`Slots::take_waiting_for`], never a slot in `skip` ([`Slots::take_for_except`]): it waits on while every
+    /// other slot is busy, and for ever when `skip` has them all.
+    pub async fn take_waiting_except(&self, repo: &str, kind: &str, skip: &BTreeSet<u8>) -> Option<Taken> {
         if !self.plans.contains_key(&repo.to_ascii_lowercase()) {
             return None;
         }
         loop {
             // Made before the look, so a release between the two still wakes it.
             let freed = self.freed.notified();
-            if let Some(taken) = self.take_for(repo, kind) {
+            if let Some(taken) = self.take_for_except(repo, kind, skip) {
                 return Some(taken);
             }
             freed.await;
@@ -258,6 +358,16 @@ impl Slots {
         self.freed.notify_waiters();
     }
 
+    /// Slot `n` of `repo`, now held, when it is free: the reconcile at start holds a slot while it replaces it.
+    pub fn hold(&self, repo: &str, n: u8) -> Option<Taken> {
+        let repo = repo.to_ascii_lowercase();
+        let gb = self.plans.get(&repo)?.gb;
+        let mut held = mek_core::clock::lock(&self.held);
+        let slot = held.get_mut(&repo)?.get_mut(usize::from(n)).filter(|s| !s.busy)?;
+        slot.busy = true;
+        Some(Taken { repo, n, gb, machine: slot.machine.clone() })
+    }
+
     /// The held slot whose machine is `machine`, if any: a stop frees it.
     #[must_use]
     pub fn of_machine(&self, machine: &str) -> Option<Taken> {
@@ -301,6 +411,81 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert_eq!(parse("").expect("empty"), BTreeMap::new());
+    }
+
+    #[test]
+    fn what_is_booked_is_the_volumes_on_fly_not_the_plan() {
+        let plans = parse("o/r=4:50").expect("parse");
+        let on_fly: Vec<(String, u32)> =
+            [(0, 100), (1, 100), (2, 50), (3, 50)].iter().map(|(n, gb)| (volume(&name("o/r", *n)), *gb)).collect();
+        assert_eq!(monthly(&plans, "o"), Cents(3_000), "the plan: 200 GB");
+        assert_eq!(monthly_held(&plans, &on_fly, "o"), Cents(4_500), "on Fly: 300 GB, $45.00");
+        assert_eq!(monthly_held(&plans, &on_fly, "else"), Cents::ZERO);
+        let dropped = parse("o/r=2:50").expect("parse");
+        assert_eq!(monthly_held(&dropped, &on_fly, "o"), Cents(4_500), "slots past the count are still the owner's");
+        assert_eq!(unowned(&dropped, &on_fly), Vec::new());
+        let gone = (volume(&name("gone/repo", 0)), 20);
+        assert_eq!(unowned(&plans, std::slice::from_ref(&gone)), vec![gone]);
+    }
+
+    /// Review of #545: after the reconcile emptied a slot its next job makes the plan's volume again, so the booking is
+    /// never under what can be on Fly this month: each planned slot at the larger of the plan and Fly.
+    #[test]
+    fn a_planned_slot_is_booked_at_the_plan_or_fly_whichever_is_larger() {
+        let plans = parse("o/r=4:50").expect("parse");
+        assert_eq!(monthly_held(&plans, &[], "o"), monthly(&plans, "o"), "nothing on Fly yet: the plan's 200 GB");
+        let on_fly: Vec<(String, u32)> = [(0, 100), (1, 20), (5, 10)].iter().map(|(n, gb)| (volume(&name("o/r", *n)), *gb)).collect();
+        // Slot 0 at 100 (Fly's), 1 to 3 at 50 (the plan's), and 10 past the count: 260 GB.
+        assert_eq!(monthly_held(&plans, &on_fly, "o"), Cents(3_900));
+        let some = parse("o/r=2:10,o/s=1:30,p/q=1:40").expect("parse");
+        for held in [Vec::new(), on_fly] {
+            assert!(monthly_held(&some, &held, "o") >= monthly(&some, "o"), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn the_cap_refuses_a_plan_over_it() {
+        let plans = parse("o/r=4:50,o/s=1:20").expect("parse");
+        assert_eq!(planned_gb(&plans), 220);
+        assert!(within(&plans, None).is_ok(), "no cap");
+        assert!(within(&plans, Some(220)).is_ok());
+        assert_eq!(within(&plans, Some(219)), Err("the slots keep 220 GB of volumes, over the cap of 219 GB".to_owned()));
+        assert_eq!(parse_gb_max(" 300 "), Ok(300));
+        for bad in ["", "-1", "1.5", "300GB"] {
+            assert!(parse_gb_max(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_names_mek_makes_are_slots() {
+        let n = name("o/r", 12);
+        assert_eq!(parse_name(&n).map(|(_, n)| n), Some(12));
+        assert_eq!(of_volume(&volume(&n)), Some(n.as_str()));
+        for bad in [
+            "mek_f0985d381ea2",
+            "f0985d381ea2_0",
+            "mek_F0985D381EA2_0",
+            "mek_f0985d381ea_0",
+            "mek_f0985d381ea2_01",
+            "mek_f0985d381ea2_x",
+            "mek_f0985d381ea2_256",
+            "cache",
+            "mek_f0985d381ea2_0_1",
+        ] {
+            assert_eq!(of_volume(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_reconcile_holds_one_slot_by_its_number() {
+        let slots = Slots::new(parse("o/r=2:10").expect("parse"));
+        let one = slots.hold("o/r", 1).expect("free");
+        assert_eq!(slots.hold("o/r", 1), None, "held");
+        assert_eq!(slots.hold("o/r", 2), None, "past the count");
+        assert_eq!(slots.take("o/r").map(|t| t.n), Some(0), "a job gets the other");
+        assert_eq!(slots.take("o/r"), None);
+        slots.release(&one, true);
+        assert_eq!(slots.take("o/r").map(|t| t.n), Some(1));
     }
 
     #[test]

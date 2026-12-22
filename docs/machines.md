@@ -71,6 +71,22 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
 - **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
   that change what cargo compiles, so test shards over different packages are one kind), else one that has run
   none, else any.
+- **What stays, and what it costs** ([#541](https://github.com/tinkworks/mek/issues/541)): a slot's volume costs its
+  size every day, its machine stopped or not, and Fly can't shrink one. So when mek starts it reconciles the slots on Fly
+  with the plan (`FlyProvider::reconcile`, before the spares are prewarmed): a slot the plan dropped (`n` past the
+  count, or a repository no longer in `MEK_MACHINE_SLOTS` or `MEK_BOXES`) loses its machine, then its volume; a volume
+  of another size than the plan's is destroyed with the machine on it, and the slot's next job makes both again. It
+  never touches a slot a job holds, a machine that isn't stopped, a volume or machine with another name, or the spares.
+  It destroys nothing unless `MEK_MACHINE_SLOTS` and `MEK_BOXES` are both set and each names a repository: an unset,
+  empty or malformed one (or `","`) is never "keep no slot", and the log names it. What failed is tried again at the
+  next start. Once the reconcile has listed the volumes, no job runs on one of another size it left (a job held the
+  slot, its machine ran, or the reconcile was off): `start_slot` refuses that slot's machine until the next start,
+  and none of the job's tries takes that slot again: it takes another free slot, else what the job would get with
+  every slot busy (below): a spare or a clean machine, or for a `bazel` job or a box, a wait for a slot of the plan's size. Before that listing (or when it fails) a slot's existing machine isn't checked; a slot with no machine never
+  gets a volume of another size. Each tenant's budget books
+  each planned slot at the plan's size or its size on Fly, the larger, and its volumes past the count as Fly has
+  them, at $0.15 a GB a month ([design.md](design.md#what-fly-bills)), and `MEK_MACHINE_VOLUME_GB_MAX`
+  caps them: a plan over it gives no warm slots, and no new volume passes it.
 - **Cranelift:** cargo doesn't see brrrlift or the backend it loads, and would take another compiler's output as fresh.
   So on a slot or a box `brrrlift cargo` builds in `target/brrrlift-<backend>-<brrrlift>`, named by the SHA-256 of the
   backend `brrrlift path` answers after `prepare` and of brrrlift itself, and the directories of other backends are
@@ -83,10 +99,12 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   `Slots::patience`, the owner's rule of 2026-12-19), and never past 90 s (`commands::WARM_PATIENCE`, before any is
   seen): on simee a warm slot's clippy answers in 1.4 s and a clean machine's in about 2 minutes. So a clean machine
   starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, or its
-  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it gets a spare or a clean machine.
+  machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it tries another free slot at
+  once, and with none it gets a spare or a clean machine.
   A `bazel` job or a box, which a clean machine's disk can't hold (`commands::needs_room`, `Wait::Always`), never does:
   it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 60 s, an
-  update or a start Fly refuses) it takes one again, this slot or another, after 5 s. All its tries together wait at
+  update or a start Fly refuses) it tries another free slot at once, and with none it takes one again after 5 s,
+  this slot or another but never one refused for its volume's size. All its tries together wait at
   most 5 minutes (`fly::SLOT_LIMIT`, a choice: simee's own check waits 900 s). Past it the job has no machine and its
   check says "no slot came in 5 minutes: mek's own limit", not a failure of the repository. A repository with no slots
   gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
@@ -111,7 +129,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   used and free), and a fetch phase that fails with either under 1 GiB free says the disk filled.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine: a machine function in its pull request has no answer, so `mek` is red. Nor
-  does a merge group, as it can hold a fork's pull request and mek doesn't ask whose commits it has.
+  does a merge group unless mek knows it is one of the repository's own pull requests alone, with the code that passed
+  (docs/design.md, "Who may write the cache"); a group of several is not named yet and gets none.
 - **Paid for:** each job its own run, from its `start` event to the `exit` after it. The volumes every month, run
   or not: Fly's $0.15 per GB, booked in the owner's budget when mek starts (`auto-mobile-oss/simee=2:100` is
   $30 of a month).
@@ -240,7 +259,7 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    report says "mek handoff failed" and the call runs as it would without `archive`: its own machine builds and runs (on a
    warm slot, as before). The build's cost is then spent for nothing, and it is on the first share's check.
 7. **A run that ends** (a newer push replaced it) while the build is on its machine starts no share. The build ends as it was.
-8. **A fork's change and a merge group get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("a fork's code gets no machine").
+8. **A fork's change and a merge group that isn't known to be one own pull request's get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("no machine for this change").
 9. **Without a store**, with `on: "mac"`, with no `partition`, or without `archive: true`: every machine builds and runs as before.
 10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line and cents are on its
    check ("built once for every share") and its cost is the sum of both. When that machine failed to start or the run ended
@@ -333,8 +352,8 @@ object and method (AWS Signature Version 4, `crates/mek-machines/src/store.rs`, 
 and never carries the bytes. Its variables, all needed, none with a default: `MEK_CACHE_ENDPOINT`
 (`https://<account>.r2.cloudflarestorage.com`), `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, and
 `MEK_CACHE_REGION` (default `auto`). Without them a job downloads everything every time. A pull request's
-level is `pr-<number>`. A merge group starts no machine today, so it reads
-nothing and writes nothing. When groups get machines, the code reads main's level for a group and writes nothing.
+level is `pr-<number>`. A merge group that has a machine reads
+main's level and writes nothing.
 Main's level is written by the run that a push to the default branch starts, and only by it
 ([Main's own run](design.md#mains-own-run)). A pull request's level
 should go when it closes: a lifecycle rule on `fetch/*/*/pr-*` that expires objects after 14 days does that
@@ -470,5 +489,6 @@ is down) the call goes on, and the sweep at mek's next start finds what is left.
 deploy has two meks, the new one can stop a machine the old one still waits for: the old one's job then ends as failed and is run again.
 
 **A rollback.** The mek before this one doesn't know the new keys. It starts its jobs again under the old keys, and the
-machines the new version started keep running with bookings it never asks for. The sweep at its start stops them and
-closes their bookings (design.md, "The sweep"). A rollback loses the minutes those machines had run, as a deploy does.
+machines the new version started keep running with bookings it never asks for. The sweep at its start leaves them, as
+their run is open again; the sweep after that run has ended stops them and closes their bookings (design.md, "The
+sweep"). Until then, or their time limit, both versions' machines cost. A rollback loses the minutes those machines had run, as a deploy does.

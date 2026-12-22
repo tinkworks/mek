@@ -1,4 +1,4 @@
-//! The month's spending against mek's limit (docs/design.md, "The $25 limit").
+//! The month's spending against mek's limit (docs/design.md, "The monthly limit").
 //!
 //! The month starts with mek's own server booked. Before a machine starts, the most it can cost is
 //! booked; [`Ledger::book`] refuses when the month's sum is at the limit or the booking would pass
@@ -13,8 +13,10 @@
 //! machine ran over its booking, and by what was carried in at its turn when that is more than the
 //! limit leaves.
 //!
-//! Not booked, so also past the limit when they add up (docs/design.md, "What Fly bills"): the disks
-//! of stopped machines and traffic out. mek has no volume.
+//! The warm slots' volumes are booked with the server, as a monthly cost: the GB of those on Fly when mek starts, at
+//! $0.15 a GB ([`crate::slots::monthly_held`]). Not booked, so also past the limit when they add up (docs/design.md,
+//! "What Fly bills"): the root disks of stopped machines (the slots' and the spares'), whose size Fly's Machines API
+//! doesn't give, and traffic out.
 //!
 //! In memory for now; on Postgres the booking and the month's sum go in one transaction.
 #![deny(clippy::arithmetic_side_effects)]
@@ -39,14 +41,18 @@ pub struct Budget {
 }
 
 impl Default for Budget {
-    /// $25 a month, with mek's `shared-cpu-1x` server at $6.70 for 30 days (docs/design.md, "What
-    /// Fly bills").
+    /// [`Budget::DEFAULT_LIMIT`] a month, with mek's `shared-cpu-1x` server at $6.70 for 30 days (docs/design.md,
+    /// "What Fly bills").
     fn default() -> Self {
-        Budget { limit: Cents(2_500), server: Cents(670), warns: false }
+        Budget { limit: Budget::DEFAULT_LIMIT, server: Cents(670), warns: false }
     }
 }
 
 impl Budget {
+    /// The limit of [`Budget::default`], used by tests only: $250, the owner's of 2026-12-21. In production a tenant's
+    /// limit is its entry of `MEK_MACHINE_BUDGETS` (`tinkworks=25000`); with no entry it gets no machine.
+    pub const DEFAULT_LIMIT: Cents = Cents(25_000);
+
     /// One entry of `MEK_MACHINE_BUDGETS`: `owner=cents`, a cap, or `owner=cents:warn`, where the limit
     /// only warns. The owner, and the budget with no server. `None` when it reads as neither: a mistyped
     /// word is never taken for a cap that doesn't hold, nor for one that does.
@@ -290,8 +296,11 @@ mod tests {
     const MID_NOVEMBER: u64 = 1_795_132_800;
     const HOUR: Duration = Duration::from_hours(1);
 
+    /// A limit of $25, mek's until 2026-12-21: the sums below are worked out for it.
+    const TEST_LIMIT: Cents = Cents(2_500);
+
     fn ledger(clock: &Fake) -> Ledger {
-        Ledger::new(Arc::new(clock.clone()), Budget::default())
+        Ledger::new(Arc::new(clock.clone()), Budget { limit: TEST_LIMIT, ..Budget::default() })
     }
 
     #[test]
@@ -300,7 +309,8 @@ mod tests {
         let s = l.spending();
         assert_eq!(s.committed(), Cents(693));
         assert_eq!(s.month, Month { year: 2026, month: 12 });
-        assert_eq!(l.budget().limit, Cents(2_500));
+        assert_eq!(l.budget().limit, TEST_LIMIT);
+        assert_eq!(Budget::default().limit, Cents(25_000), "$250 a month unless configured (the owner, 2026-12-21)");
     }
 
     /// Regression: the server was booked at its 30-day price in every month, so a 31-day month
@@ -322,7 +332,7 @@ mod tests {
 
     #[test]
     fn a_budget_that_warns_books_past_its_limit_but_never_an_overflow() {
-        let budget = Budget { warns: true, ..Budget::default() };
+        let budget = Budget { warns: true, limit: TEST_LIMIT, ..Budget::default() };
         let l = Ledger::new(Arc::new(Fake::at_unix(NEW_YEARS_EVE)), budget);
         let _ = l.book(Cents(1_807), HOUR).expect("at the limit");
         let _ = l.book(Cents(500), HOUR).expect("past it");

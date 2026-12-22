@@ -846,8 +846,8 @@ impl Options<'_> {
         Ok((prepare, argv))
     }
 
-    /// `target` and `cfg` of the cargo command `argv` (cargo first): `--target`, cargo-xwin's command for Windows and
-    /// the `--cfg`s as the target's rustflags; and what the machine prepares for them.
+    /// `target` of the cargo command `argv` (cargo first): `--target`, and cargo-xwin's command for Windows; and what
+    /// the machine prepares for it.
     fn target_and_cfg(
         &self,
         prepare: &mut Vec<Vec<String>>,
@@ -870,14 +870,27 @@ impl Options<'_> {
             }
             env.insert("XWIN_ACCEPT_LICENSE".to_owned(), "1".to_owned());
         }
-        let cfg = self.names("cfg", cfg_name)?;
-        if !cfg.is_empty() {
-            let flags: Vec<String> = cfg.iter().flat_map(|c| ["--cfg".to_owned(), c.clone()]).collect();
-            let flags = Value::from(flags).to_string();
-            let key = target.map_or_else(|| "build.rustflags".to_owned(), |target| format!("target.{target}.rustflags"));
-            argv.extend(["--config".to_owned(), format!("{key}={flags}")]);
-        }
         Ok(())
+    }
+
+    /// `argv`, a cargo command, as `mek tool with-cfg` runs it when the call has `cfg`: the tool puts the names on the
+    /// rustflags where cargo's own configuration can't shadow them (`cfgflags` in the `mek` crate), which only the
+    /// machine's checkout can tell. Without `cfg`, `argv` as it is.
+    fn with_cfg(&self, argv: Vec<String>) -> Result<Vec<String>, String> {
+        let cfg = self.names("cfg", cfg_name)?;
+        if cfg.is_empty() {
+            return Ok(argv);
+        }
+        let mut wrapped = words(&["mek", "tool", "with-cfg"]);
+        for name in cfg {
+            wrapped.extend(["--cfg".to_owned(), name]);
+        }
+        if let Some(target) = self.target()? {
+            wrapped.extend(words(&["--target", target]));
+        }
+        wrapped.push("--".to_owned());
+        wrapped.extend(argv);
+        Ok(wrapped)
     }
 
     /// `rustdoc`'s argv and what it prepares: `mek tool rustdoc` with a `--run` for each of `runs` (or the one the
@@ -916,6 +929,7 @@ impl Options<'_> {
             let options = run.cargo_options(fields, "--profile")?;
             cargo.extend(options.iter().cloned());
             run.target_and_cfg(&mut prepare, &mut cargo, &mut env)?;
+            let cargo = run.with_cfg(cargo)?;
             let label = format!("{} {}", run.target()?.unwrap_or("the host target"), options.join(" "));
             argv.push("--run".to_owned());
             // rustdoc gets them from the tool: cargo passes `rustflags` to the compiler only.
@@ -928,7 +942,7 @@ impl Options<'_> {
     /// `lint`, `check` and `docs`: prepare, argv and limit.
     fn build_command(&self, env: &mut BTreeMap<String, String>) -> Result<Steps, String> {
         if self.function == "check" && self.flag("locked")? {
-            if let Some(key) = self.fields.keys().find(|k| !matches!(k.as_str(), "locked" | "workspace" | "when" | "on")) {
+            if let Some(key) = self.fields.keys().find(|k| !matches!(k.as_str(), "advisory" | "locked" | "workspace" | "when" | "on")) {
                 return Err(self.refuse(&format!("`locked: true` checks only the lockfile, so it takes no `{key}`")));
             }
             // The fetch may rewrite `Cargo.lock` to download what a stale one lacks; `keep-lock` puts the
@@ -953,7 +967,7 @@ impl Options<'_> {
             }
             _ => {}
         }
-        Ok((prepare, argv, LIMIT_SECS))
+        Ok((prepare, self.with_cfg(argv)?, LIMIT_SECS))
     }
 
     /// `partition: "m/n"`: the m-th of n shares of the tests, every n-th test from the m-th (nextest's `count:`), so
@@ -1183,7 +1197,7 @@ mod tests {
         .expect("lint");
         assert_eq!(
             cmd.argv.join(" "),
-            r#"cargo clippy --locked --offline --all-targets --workspace --no-default-features --target aarch64-apple-darwin --config target.aarch64-apple-darwin.rustflags=["--cfg","simee_no_apple_sdk"] -- -D warnings"#
+            "mek tool with-cfg --cfg simee_no_apple_sdk --target aarch64-apple-darwin -- cargo clippy --locked --offline --all-targets --workspace --no-default-features --target aarch64-apple-darwin -- -D warnings"
         );
         assert_eq!(cmd.prepare[1], words(&["rustup", "target", "add", "aarch64-apple-darwin"]));
         assert_eq!(cmd.env.get("LIBSQLITE3_SYS_USE_PKG_CONFIG").map(String::as_str), Some("1"));
@@ -1301,6 +1315,14 @@ mod tests {
         assert_eq!(
             runs[1]["argv"],
             json!([
+                "mek",
+                "tool",
+                "with-cfg",
+                "--cfg",
+                "simee_no_apple_sdk",
+                "--target",
+                "aarch64-apple-darwin",
+                "--",
                 "cargo",
                 "doc",
                 "--locked",
@@ -1315,9 +1337,7 @@ mod tests {
                 "--profile",
                 "ci",
                 "--target",
-                "aarch64-apple-darwin",
-                "--config",
-                r#"target.aarch64-apple-darwin.rustflags=["--cfg","simee_no_apple_sdk"]"#
+                "aarch64-apple-darwin"
             ])
         );
         assert_eq!(runs[1]["env"], json!({"LIBSQLITE3_SYS_USE_PKG_CONFIG": "1"}));
@@ -1375,10 +1395,10 @@ mod tests {
     fn docs_gives_rustdoc_the_cfgs_and_not_only_the_compiler() {
         let cmd = run("docs", json!({"cfg": ["a", "b_c"]})).expect("docs");
         assert_eq!(cmd.env.get("RUSTDOCFLAGS").map(String::as_str), Some("-D warnings --cfg a --cfg b_c"));
-        assert!(
-            cmd.argv.iter().any(|a| a == r#"build.rustflags=["--cfg","a","--cfg","b_c"]"#),
-            "the compiler has them too: {:?}",
-            cmd.argv
+        assert_eq!(
+            cmd.argv.join(" "),
+            "mek tool with-cfg --cfg a --cfg b_c -- cargo doc --locked --offline --no-deps --workspace",
+            "the compiler has them too"
         );
         assert!(run("docs", json!({"cfg": ["a b"]})).is_err());
     }

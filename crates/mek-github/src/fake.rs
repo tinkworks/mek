@@ -154,6 +154,14 @@ pub fn group_delivery(action: &str, head_sha: &str, base_sha: &str, base_ref: &s
     .into_bytes()
 }
 
+/// [`group_delivery`] for the group of pull request `number`, as the queue names its branch.
+pub fn group_delivery_of(head_sha: &str, base_sha: &str, number: u64) -> Vec<u8> {
+    let mut body: Value =
+        serde_json::from_slice(&group_delivery("checks_requested", head_sha, base_sha, "refs/heads/trunk")).unwrap_or_default();
+    body["merge_group"]["head_ref"] = json!(format!("refs/heads/gh-readonly-queue/{DEFAULT_BRANCH}/pr-{number}-{base_sha}"));
+    body.to_string().into_bytes()
+}
+
 /// [`group_delivery`] for a group whose commit the queue made at `timestamp`.
 pub fn group_delivery_at(action: &str, head_sha: &str, base_sha: &str, base_ref: &str, timestamp: &str) -> Vec<u8> {
     let mut body: Value = serde_json::from_slice(&group_delivery(action, head_sha, base_sha, base_ref)).unwrap_or_default();
@@ -185,6 +193,8 @@ pub enum Trouble {
     Overtaken(Value),
     /// Every request for a path that starts like this fails, until [`FakeGithub::unbreak`].
     Broken(&'static str),
+    /// Every request for a path that starts like this is refused with 403, until [`FakeGithub::unbreak`].
+    Forbidden(&'static str),
     /// The next token comes as bare text, which a careless error message would quote.
     TokenAsText,
 }
@@ -248,6 +258,8 @@ struct State {
     files: BTreeMap<(String, String), Vec<u8>>,
     /// Each commit's parents, for those that tests make.
     parents: BTreeMap<String, Vec<String>>,
+    /// The tree of a commit that has one of another's; a commit with no entry has a tree of its own, named by its id.
+    trees: BTreeMap<String, String>,
     files_read: Vec<String>,
     /// Every contents, tree and compare read, as `path@commit` or the call: what a skipped job must not add to.
     reads: Vec<String>,
@@ -258,6 +270,7 @@ struct State {
     /// Only checks that are posted, how many requests still work, and how many after those fail.
     refuse: Option<(bool, usize, usize)>,
     broken: Vec<&'static str>,
+    forbidden: Vec<&'static str>,
     /// The tokens that may write to Actions.
     actions_tokens: Vec<String>,
     /// Each Actions run's jobs, as name and conclusion.
@@ -466,6 +479,18 @@ impl FakeGithub {
         state.parents.insert(merge.to_owned(), parents);
     }
 
+    /// Commit `commit` has these parents, as GitHub's merge of a pull request does.
+    pub fn parents_of(&self, commit: &str, parents: &[String]) {
+        lock(&self.state).parents.insert(commit.to_owned(), parents.to_vec());
+    }
+
+    /// Commit `other` holds the same files as `of`: they have one tree, as a group and the merge it was tested as do.
+    pub fn same_tree(&self, of: &str, other: &str) {
+        let mut state = lock(&self.state);
+        let tree = state.trees.get(of).cloned().unwrap_or_else(|| of.to_owned());
+        state.trees.insert(other.to_owned(), tree);
+    }
+
     /// The pull request can't be merged into its target.
     pub fn conflict(&self, number: u64) {
         if let Some(pull) = lock(&self.state).pulls.get_mut(&number) {
@@ -534,6 +559,7 @@ impl FakeGithub {
         let mut state = lock(&self.state);
         match trouble {
             Trouble::Broken(path) => state.broken.push(path),
+            Trouble::Forbidden(path) => state.forbidden.push(path),
             trouble => state.trouble.push_back(trouble),
         }
     }
@@ -547,6 +573,7 @@ impl FakeGithub {
     pub fn unbreak(&self) {
         let mut state = lock(&self.state);
         state.broken.clear();
+        state.forbidden.clear();
         state.refuse = None;
     }
 
@@ -698,6 +725,9 @@ impl FakeGithub {
         state.credentials.push(bearer.clone());
         if state.broken.iter().any(|start| path.starts_with(start)) {
             return Some(refused(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        if state.forbidden.iter().any(|start| path.starts_with(start)) {
+            return Some(refused(StatusCode::FORBIDDEN));
         }
         let posts = *method == Method::POST && path.ends_with("/check-runs");
         if let Some((only_posts, after, times)) = &mut state.refuse
@@ -875,6 +905,11 @@ impl State {
             return ok(&json!({"default_branch": DEFAULT_BRANCH, "id": REPOSITORY_ID}));
         }
         if *method == Method::POST && path == "/check-runs" {
+            // GitHub refuses a check whose summary or text is over 65,535 bytes, as it does a title over 255.
+            let too_long = |field: &str| body["output"][field].as_str().is_some_and(|text| text.len() > crate::summary::MAX);
+            if too_long("summary") || too_long("text") {
+                return refused(StatusCode::UNPROCESSABLE_ENTITY);
+            }
             if matches!(self.trouble.front(), Some(Trouble::Overtaken(_)))
                 && let Some(Trouble::Overtaken(first)) = self.trouble.pop_front()
             {
@@ -895,13 +930,16 @@ impl State {
         if let Some(at) = path.strip_prefix("/git/commits/") {
             return self.parents.get(at).map_or_else(missing, |parents| {
                 let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
-                ok(&json!({"sha": at, "parents": parents}))
+                let tree = self.trees.get(at).map_or(at, String::as_str);
+                ok(&json!({"sha": at, "parents": parents, "tree": {"sha": tree}}))
             });
         }
         if let Some(tree) = path.strip_prefix("/git/trees/").and_then(|p| p.strip_suffix("?recursive=1")) {
             self.reads.push(format!("tree@{tree}"));
+            // A commit that has the tree of another lists its files.
+            let held = self.trees.get(tree).map_or(tree, String::as_str);
             let mut entries: Vec<(&String, &Vec<u8>)> =
-                self.files.iter().filter(|((at, _), _)| at == tree).map(|((_, file), bytes)| (file, bytes)).collect();
+                self.files.iter().filter(|((at, _), _)| at == held).map(|((_, file), bytes)| (file, bytes)).collect();
             entries.sort();
             // The blob id is a digest of the contents, as Git's is: the same contents, the same id.
             let listed: Vec<Value> = entries

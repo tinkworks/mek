@@ -1,7 +1,7 @@
 # Runners: machines you keep yourself
 
 A runner is a computer you own, such as your Mac, that runs mek's jobs for your repositories (#231).
-Fly has no macOS, no Windows and no nested KVM; a runner fills those gaps at no cost to mek's $25.
+Fly has no macOS, no Windows and no nested KVM; a runner fills those gaps at no cost to mek's monthly limit.
 
 ## How it works
 

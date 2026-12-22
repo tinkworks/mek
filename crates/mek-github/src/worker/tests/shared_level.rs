@@ -73,6 +73,54 @@ async fn no_function_that_keeps_files_writes_a_level_every_run_reads_from_a_pull
     }
 }
 
+/// Main's level is written from mek's own machines only: main's run gives a runner no job, and a pull request's job there
+/// writes its own level.
+#[tokio::test]
+async fn mains_run_gives_a_runner_no_job_that_keeps_files() {
+    for function in ["lint", "docs", "check"] {
+        let (machines, mac) = (passing(), passing());
+        let (mut app, _) = main_app(&machines);
+        app.worker = app.worker.with_machines_on("mac", mac.clone());
+        for at in [sha(3), sha(9)] {
+            app.github.file_at(&at, crate::pipeline::FILE, &format!("await {function}({{ target: \"{WINDOWS}\", on: \"mac\" }});"));
+        }
+        app.deliver_push("refs/heads/trunk");
+        app.work().await;
+        assert_eq!(mek_core::clock::lock(&mac.specs).len(), 0, "{function}: main's run");
+        app.deliver("opened");
+        app.work().await;
+        let specs = mek_core::clock::lock(&mac.specs).clone();
+        assert_eq!(specs.len(), 1, "{function}: the pull request's run");
+        let cache = specs[0].1.fetch.cache.as_ref().expect("a cache");
+        assert_eq!(cache.put.as_ref().map(|put| level(&put.manifest)).as_deref(), Some("pr-5"), "{function}");
+        assert_eq!(mek_core::clock::lock(&machines.specs).len(), 0, "{function}: nothing ran on mek's own machines instead");
+    }
+}
+
+/// A merge group of one pull request has a machine, whose job reads main's level and writes none.
+#[tokio::test]
+async fn a_merge_group_of_one_reads_mains_level_and_writes_none() {
+    let machines = passing();
+    let (app, _) = main_app(&machines);
+    // The group runs the base's pipeline: it asks for what the pull request's run has no answer to.
+    app.github.file_at(&sha(9), crate::pipeline::FILE, "await shellTest();");
+    app.github.file_at(&sha(3), crate::pipeline::FILE, &format!("await lint({{ target: \"{WINDOWS}\" }});"));
+    app.github.main_line(&[sha(3), sha(0x30)]);
+    app.github.lock_at(&sha(0x30), &lockfile("three"));
+    app.github.same_tree(&sha(9), &sha(0x30));
+    app.deliver("opened");
+    app.work().await;
+    let before = mek_core::clock::lock(&machines.specs).len();
+    app.deliver_group_of(5);
+    app.work().await;
+    let specs = mek_core::clock::lock(&machines.specs).clone();
+    assert_eq!(specs.len(), before + 1, "the group's lint has a machine");
+    let cache = specs[before].1.fetch.cache.as_ref().expect("a cache");
+    assert!(cache.put.is_none(), "a group writes no level");
+    let reads: Vec<String> = cache.levels.iter().map(|l| level(&l.manifest)).collect();
+    assert_eq!(reads, ["main"]);
+}
+
 /// What a file in the slot's `~/.cache/cargo-xwin` is: what mek's tool fetched, or what the code of pull request `n` left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum File {

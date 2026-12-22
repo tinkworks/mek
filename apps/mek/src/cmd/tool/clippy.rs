@@ -27,7 +27,7 @@ use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use serde_json::Value;
 
 use super::process;
@@ -36,7 +36,7 @@ use inputs::{Base, Sources, digest, feed, finish};
 mod inputs;
 
 /// Part of every key: a change to how keys are made starts every stamp over.
-const KEY_VERSION: &str = "mek-clippy-2";
+const KEY_VERSION: &str = "mek-clippy-3";
 
 /// One target and feature set, as `commands.rs` writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +53,8 @@ pub(super) struct Set {
     pub workspace: String,
     /// Lint every crate in this set, whether or not an earlier one gave it the same key.
     pub exhaustive: bool,
+    /// The `--config` arguments that carry `cfg`, once [`Set::resolve`] has read what cargo would use without it.
+    rustflags: Vec<String>,
 }
 
 impl Set {
@@ -80,7 +82,23 @@ impl Set {
             env,
             workspace: text_of("workspace").unwrap_or_default(),
             exhaustive: v.get("exhaustive").and_then(Value::as_bool).unwrap_or(false),
+            rustflags: Vec::new(),
         })
+    }
+
+    /// Works out how `cfg` reaches every unit the set builds, by the rule in `cfgflags`'s comment: in the
+    /// `target.<triple>.rustflags` of each triple cargo will build for, with `build.rustflags` where that entry
+    /// shadows it; what can't be carried is an error.
+    fn resolve(&mut self, root: &Path) -> anyhow::Result<()> {
+        if self.cfg.is_empty() {
+            return Ok(());
+        }
+        super::cfgflags::check_command(&self.args, self.target.as_deref()).with_context(|| format!("set `{}`", self.name))?;
+        let program = self.program.first().map_or("cargo", String::as_str);
+        let given = super::cfgflags::config(program, &root.join(&self.workspace), &self.env, self.target.as_deref(), &self.cfg)
+            .with_context(|| format!("set `{}`", self.name))?;
+        self.rustflags = given.into_iter().flat_map(|c| ["--config".to_owned(), c]).collect();
+        Ok(())
     }
 
     /// What names the set in a diagnostic: its target and its build options.
@@ -89,28 +107,20 @@ impl Set {
         format!("{}, {args}", self.target.as_deref().unwrap_or("host target"))
     }
 
-    /// The `--config` that adds the set's `--cfg` names to its target's rustflags.
-    fn cfg_config(&self) -> Option<String> {
-        if self.cfg.is_empty() {
-            return None;
-        }
-        let flags: Vec<String> = self.cfg.iter().flat_map(|c| ["--cfg".to_owned(), c.clone()]).collect();
-        let key = self.target.as_ref().map_or_else(|| "build.rustflags".to_owned(), |t| format!("target.{t}.rustflags"));
-        Some(format!("{key}={}", Value::from(flags)))
-    }
-
-    /// `selection` is `--workspace` or `-p` and a name for each crate.
-    fn cargo_args(&self, selection: &[String]) -> Vec<String> {
+    /// `selection` is `--workspace` or `-p` and a name for each crate. A set with a `cfg` that [`Set::resolve`] hasn't
+    /// seen is an error, never a call without it.
+    fn cargo_args(&self, selection: &[String]) -> anyhow::Result<Vec<String>> {
         let mut argv: Vec<String> = ["--locked", "--offline", "--all-targets"].iter().map(|s| (*s).to_owned()).collect();
         argv.extend(selection.iter().cloned());
         argv.extend(self.args.iter().cloned());
         if let Some(target) = &self.target {
             argv.extend(["--target".to_owned(), target.clone()]);
         }
-        if let Some(config) = self.cfg_config() {
-            argv.extend(["--config".to_owned(), config]);
+        if !self.cfg.is_empty() {
+            ensure!(!self.rustflags.is_empty(), "the cfg of set `{}` has nowhere to go yet", self.name);
+            argv.extend(self.rustflags.iter().cloned());
         }
-        argv
+        Ok(argv)
     }
 }
 
@@ -190,12 +200,13 @@ fn parse_graph(v: &Value) -> anyhow::Result<Graph> {
 }
 
 /// A package's name and, for a path package, its directory, from a unit graph's `pkg_id`
-/// (`path+file:///dir#1.0.0`, or `path+file:///dir#name@1.0.0` when the directory isn't the name).
+/// (`path+file:///dir#1.0.0`, or `path+file:///dir#name@1.0.0` when the directory isn't the name). The directory is
+/// a URL's path, so a space in it is `%20` and a `%` is `%25`.
 fn package(id: &str) -> (String, Option<PathBuf>) {
     let Some((location, rest)) = id.rsplit_once('#') else { return (id.to_owned(), None) };
     let named = rest.split_once('@').map(|(name, _)| name.to_owned());
     if let Some(dir) = location.strip_prefix("path+file://") {
-        let dir = PathBuf::from(dir);
+        let dir = PathBuf::from(percent_decoded(dir));
         let name = named.or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
         (name, Some(dir))
     } else {
@@ -204,6 +215,27 @@ fn package(id: &str) -> (String, Option<PathBuf>) {
         let name = named.or_else(|| url.rsplit('/').next().map(str::to_owned)).unwrap_or_default();
         (name, None)
     }
+}
+
+/// `text` with each `%XX` as its byte; a `%` that isn't followed by two hex digits stays as it is.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let decoded = (byte == b'%')
+            .then(|| bytes.get(at.checked_add(1)?..at.checked_add(3)?))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        if let Some(decoded) = decoded {
+            out.push(decoded);
+            at = at.saturating_add(3);
+        } else {
+            out.push(byte);
+            at = at.saturating_add(1);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -395,20 +427,55 @@ pub(super) fn assign(
     plans
 }
 
-/// The stamp of a key: a file named by it.
+/// The most stamps a directory keeps; the ones used longest ago go first ([`prune`]).
+const MAX_STAMPS: usize = 10_000;
+
+/// The stamp of a key: a file named by it. One that answers is written again, so that its modification time says
+/// when a run last used it.
 fn stamped(dir: Option<&Path>, key: &str) -> bool {
-    dir.is_some_and(|d| d.join(key).is_file())
+    let Some(file) = dir.map(|d| d.join(key)).filter(|f| f.is_file()) else { return false };
+    let _ = std::fs::write(file, b"");
+    true
+}
+
+/// Removes the stamps beyond `max`, the least recently used first (the name breaks a tie). Best effort: a stamp that
+/// stays only costs a file.
+fn prune(dir: &Path, max: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut stamps: Vec<(std::time::SystemTime, std::ffi::OsString)> =
+        entries.filter_map(Result::ok).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.file_name()))).collect();
+    if stamps.len() <= max {
+        return;
+    }
+    stamps.sort();
+    for (_, name) in stamps.iter().take(stamps.len().saturating_sub(max)) {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
 }
 
 /// Stamps the crates of `plan` that passed and whose key held all that was linted: `linted` is their keys as cargo
-/// built them (`graph`), and `read` what rustc read. The keys that say nothing about another set with the same key.
-fn stamp(plan: &Plan, linted: &BTreeMap<String, Key>, graph: &Graph, read: &Read, stamps: Option<&Path>) -> Vec<String> {
+/// built them (`graph`), `after` their keys made again once cargo had passed (a file edited while it ran is not what
+/// the key says was linted), and `read` what rustc read. The keys that say nothing about another set with the same key.
+fn stamp(
+    plan: &Plan,
+    linted: &BTreeMap<String, Key>,
+    after: &BTreeMap<String, Key>,
+    graph: &Graph,
+    read: &Read,
+    stamps: Option<&Path>,
+) -> Vec<String> {
     let mut unproven = Vec::new();
+    let mut wrote = false;
     for (name, key) in &plan.lint {
         let Some(of) = linted.get(name).filter(|k| k.digest == *key) else {
             unproven.push(key.clone());
             continue;
         };
+        if after.get(name).is_none_or(|k| k.digest != *key) {
+            println!("   {name}: changed while it was linted: no stamp");
+            unproven.push(key.clone());
+            continue;
+        }
         let outside = read_outside(graph, name, read);
         // What was read outside was the same for a set with the same target, cfgs and environment.
         if outside.is_some() && !of.sensitive {
@@ -419,8 +486,12 @@ fn stamp(plan: &Plan, linted: &BTreeMap<String, Key>, graph: &Graph, read: &Read
         } else if let Some(dir) = stamps {
             // Best effort: a stamp that can't be written only means the crate is linted again.
             let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join(key), b"");
+            wrote |= std::fs::write(dir.join(key), b"").is_ok();
         }
+    }
+    // Once, not for each stamp: it reads the whole directory.
+    if let Some(dir) = stamps.filter(|_| wrote) {
+        prune(dir, MAX_STAMPS);
     }
     unproven
 }
@@ -433,7 +504,7 @@ fn selection(names: &[String], all: usize) -> Vec<String> {
 fn unit_graph(root: &Path, set: &Set, names: &[String]) -> anyhow::Result<Option<Graph>> {
     let select = if names.is_empty() { vec!["--workspace".to_owned()] } else { selection(names, usize::MAX) };
     let mut cmd = process(set.program.first().map_or("cargo", String::as_str));
-    cmd.arg("check").args(set.cargo_args(&select)).args(["-Zunstable-options", "--unit-graph"]);
+    cmd.arg("check").args(set.cargo_args(&select)?).args(["-Zunstable-options", "--unit-graph"]);
     // `--unit-graph` is unstable; RUSTC_BOOTSTRAP lets the pinned stable toolchain take it.
     cmd.env("RUSTC_BOOTSTRAP", "1").envs(&set.env).current_dir(root.join(&set.workspace)).stdin(Stdio::null());
     let out = cmd.output().context("running cargo")?;
@@ -500,7 +571,7 @@ impl Linted {
 /// `configuration` as a cfg nothing reads: cargo lints again when clippy's own arguments change.
 fn lint(root: &Path, set: &Set, names: &[String], all: usize, configuration: &[u8; 32]) -> anyhow::Result<Linted> {
     let mut cmd = process(set.program.first().map_or("cargo", String::as_str));
-    cmd.args(set.program.get(1..).unwrap_or_default()).arg("clippy").args(set.cargo_args(&selection(names, all)));
+    cmd.args(set.program.get(1..).unwrap_or_default()).arg("clippy").args(set.cargo_args(&selection(names, all))?);
     cmd.args(["--keep-going", "--message-format=json", "--no-deps", "--", "-D", "warnings"]);
     cmd.args(["--cfg".to_owned(), format!("mek_configuration=\"{}\"", hex(configuration))]);
     cmd.envs(&set.env).current_dir(root.join(&set.workspace)).stdin(Stdio::null()).stdout(Stdio::piped());
@@ -619,9 +690,14 @@ fn all_known(packages: &[String], keys: &[BTreeMap<String, Key>]) -> bool {
 
 /// [`super::Command::Clippy`]: see the module's comment. `stamps` is the directory a warm machine keeps.
 pub(super) fn clippy(root: &Path, sets: &[String], packages: &[String], stamps: Option<&Path>) -> anyhow::Result<i32> {
-    let sets: Vec<Set> = sets.iter().map(|s| Set::parse(s)).collect::<anyhow::Result<_>>()?;
+    let mut sets: Vec<Set> = sets.iter().map(|s| Set::parse(s)).collect::<anyhow::Result<_>>()?;
     if sets.is_empty() {
         bail!("clippy needs a --set");
+    }
+    for set in &mut sets {
+        if let Err(error) = set.resolve(root) {
+            return Ok(super::cfgflags::refused(&error));
+        }
     }
     let mut graphs = Vec::new();
     for graph in unit_graphs(root, &sets, &vec![Some(&[][..]); sets.len()]) {
@@ -695,8 +771,11 @@ pub(super) fn clippy(root: &Path, sets: &[String], packages: &[String], stamps: 
         };
         let result = lint(root, set, &names, keys.len(), &base.configuration())?;
         if result.code == 0 {
+            // What was hashed before cargo ran may not be what it read: hash it all again.
+            sources.forget();
+            let after = crate_keys(narrow.as_ref().unwrap_or(whole), set, &mut sources, &base.again(set)?)?;
             let read = result.read(set, base, &mut sources)?;
-            unproven.extend(stamp(&plan, &linted, narrow.as_ref().unwrap_or(whole), &read, stamps));
+            unproven.extend(stamp(&plan, &linted, &after, narrow.as_ref().unwrap_or(whole), &read, stamps));
         } else {
             code = if code == 1 { 1 } else { result.code };
             failed.extend(result.failed.into_iter().map(|c| format!("{c} ({})", set.name)));
@@ -716,6 +795,7 @@ mod tests {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt as _;
 
+    mod leftovers;
     mod reuse;
 
     fn write(root: &Path, files: &[(&str, &str)]) {

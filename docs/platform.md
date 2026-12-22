@@ -154,10 +154,11 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   4. A tenant has exactly one owner (owner, mek#482, 2026-12-20; this replaces the first reading of
      the decision, that an owner may make someone else an owner). The org's owner is the owner of its
      repositories: levels are kept per tenant, none per repository, so there is nothing to override.
-     All other roles and permissions are for the other tiers. No route, command, app action, agent or
-     undo sets anyone to owner or changes the owner's level, and so the one exception to rule 1, a
-     person's own agent, never reaches the owner's level: the owner's agent stops at maintainer.
-     Ownership moves by a transfer (an org or a repository to another owner), which is not built (#492).
+     All other roles and permissions are for the other tiers. No change of level, by a route, a command,
+     an app action, an agent or an undo, sets anyone to owner or touches the owner's level,
+     and so the one exception to rule 1, a person's own agent, never reaches the owner's level: the
+     owner's agent stops at maintainer.
+     Ownership moves by a transfer of the org to another owner, [below](#transferring-an-orgs-ownership).
   5. Each agent has its own level, never above its person's. It is kept under `agent@person` and
      changed by the rules above. When a person is lowered, the stored level of each of their agents goes
      down to the person's new level in the same transaction (an entry of its own in the action log each)
@@ -168,9 +169,8 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   **The first owner, as built (mek#481).** The `installation` delivery with the action `created`, once its
   signature is checked, calls `found` with the account the App was installed on and the delivery's `sender`
   (`crates/mek-github/src/founding.rs`). A tenant is its account's login and a person is a login, both
-  lowercased: the trust store keys on the login, not on GitHub's numeric id, so a login that is renamed or
-  given up and then taken by someone else takes the owner's level with it (mek#509). The ids are only used to
-  check the delivery against itself. Deliveries repeat and come late: a tenant that has any level keeps its
+  lowercased, and the first owner's row also holds GitHub's numeric ids of both accounts (mek#509, below).
+  The ids also check the delivery against itself. Deliveries repeat and come late: a tenant that has any level keeps its
   owner, also when the App is removed and installed again by someone else, and the repeat answers the same
   as any ignored delivery. Nobody is recorded, and the log says why without a name, when the action is not
   `created`, the sender is not a `User` (a bot or an App), the account is neither a user nor an
@@ -179,6 +179,26 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   accounts with `--` or a last `-` are recorded; managed users' `_` logins are not recorded yet). A
   field of the wrong type is a malformed delivery. When an owner approves a member's request, the `sender` is
   the owner and the `requester` is not recorded.
+
+  **GitHub's ids beside the logins (owner decision of 2026-12-21 on mek#509: store the id, refuse on
+  mismatch).** GitHub lets an account rename its login, and lets another account take a login that was
+  given up; an id stays with its account. `found` stores the installation's `account.id` and the `sender.id`
+  on the first owner's row (migration 32 adds two nullable columns; a delivery without both ids records
+  nobody). A read that names the two accounts, as a delivery can, gets a level only from a row bound to them:
+  - Another account under a stored login, a person's or the tenant's (a reused login): refused. An
+    installation on an org whose login another account founded records nobody, answers as any ignored
+    delivery, and logs a warning with the delivery's id and no names; the action log gets nothing, since
+    nothing changed.
+  - The same account under a new login (a rename): a stranger there. Nothing moves to the new login, since
+    the login is also the key of the action log, the settings and `MEK_API_TOKENS`; the old login's row keeps
+    its id, so whoever takes the old login gets nothing from it. A renamed org's installer founds its new
+    login as any new tenant.
+  - A level with no id stored: rows from before migration 32, from the version before after a rollback, and
+    every level a route sets (a route knows a login only): refused when above stranger, and never bound to the
+    first delivery that comes with the login, which could be the login's next holder. Today that leaves the
+    first owner as the only level that counts for a delivery; binding a level granted by a route is to come.
+  The routes read a token's holder by login as before: an operator names a login in `MEK_API_TOKENS`, not an
+  id. Nothing but `found` reads a level from a delivery yet.
 
   **An organization's first owner is who GitHub confirms (owner decision of 2026-12-20: only organization
   owners).** The `sender` of an installation on an organization is only who clicked, and by GitHub's
@@ -207,15 +227,41 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   level there through the routes. The owner's choices for a way that doesn't need that: mek#510.
 
   What follows from them, as built: only a person changes a level, never an agent. Nobody is above
-  the owner, so nobody changes theirs, and `found` is the one thing that makes an owner, once per
-  tenant (the store refuses a second, also when two ask at once, and the database has an index to
-  that effect). An undo restores no agent level above its person's, as a change would not set one, and
-  agent changes have an undo like any other. The routes and commands
+  the owner, so no change or undo of a level touches theirs. Two things make an owner: `found`, the first
+  one, once per tenant (the store refuses a second, also when two ask at once), and an accepted
+  [transfer](#transferring-an-orgs-ownership), which makes the old owner a maintainer in the same step. The
+  database has an index that allows one owner per tenant. An undo restores no agent level above its
+  person's, as a change would not set one, and agent changes have an undo like any other. The routes and commands
   (`mek trust`, `/api/owners/{owner}/people`) let only a maintainer or an owner change a level, and
   say nothing to anyone else, whether the person or the tenant exists. The token's grant counts too, the
   lower of it and the person's level: changing a level or undoing one needs `maintain` or `admin`, as
   settings do; vouching, reporting, retracting and hiding need `triage` or more; a `read` token writes
   nothing on these routes. Vouching and reporting, queued reports and an agent's report: [vouching.md](vouching.md).
+- **A report by someone vetted or above limits the reported person** (owner, 2026-12-20, mek#482, answer 6;
+  built: [vouching.md](vouching.md#the-limit)). It goes straight to the maintainers and puts a rate limit on the
+  reported person for a fixed 24 hours, which always ends after a day; a maintainer can lift it sooner or take
+  a stronger step (a change of level). How strict the limit is, an organization sets (the `limit` setting,
+  [settings.md](settings.md)). Anyone else's report only goes into the queue and has no effect by itself, and
+  an agent only reports, always into the queue, never with this effect. **Our own choices, not the owner's:**
+  the default strictness is the limits a stranger has, the limit never applies to a maintainer or the owner,
+  and a person is limited at most 24 hours in any 48 and none within 24 hours after a lift. **What a limited
+  person gets, found 2026-12-20 by reading the code:** mek has few limits keyed to a person, so a limit gets
+  only these, and invents none.
+  - *Stranger's limits that are keyed to a person and so apply* (`stranger`, the default): no vouching
+    (`may_vouch` needs vetted), and what they report is queued and has no effect (`counts_as_vouched`),
+    whatever their level. Their agents are limited with them. A stricter setting, `quiet`, stops every
+    statement they would make (a vouch or a report) with a refusal that says until when; retracting their own
+    stays. Nothing else of theirs changes: their level, their token and what a level above stranger allows
+    elsewhere stay as they were, since no other part of mek reads a person's level yet (only `Moderate` is used).
+  - *Stranger's limits that are not keyed to a person, so a limit can't reach them:* the rate limits and caps
+    on `POST /api/repos/*/requests` are per client address, network and repository, for someone with no token
+    ([requests.md](requests.md)); the caps of 50 reports a project and 100 a tenant are every author's, not a
+    stranger's; `mek_core::ratelimit::Bucket` limits routes by address or by one shared bucket, not by person;
+    a fork's pull request gets no machine, decided by where its code comes from (`pull.fork`,
+    `mek_machines::decide::Origin`), never by who wrote it; and the monthly limit is mek's own. mek has no rate
+    limit for an authenticated person, no per-person cap on machines or runs, and the dispatch decision doesn't
+    know a person's level: so a limited person's pull requests, machines and API calls are not slowed. Adding
+    one would be a new rule, not a consequence of this one; it is #511.
 - **Strangers send requests, not issues.** Requests live in separate lists and storage that agents never
   read, so they can't be prompt injection. Unlike GitHub's all-or-nothing block, this lets strangers ask
   something of a project.
@@ -228,6 +274,71 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   transfer, secret purges, legal takedowns. Any other exception needs the owner's direct approval. Each
   exception needs a second confirmation and a waiting period (configurable, with a default), which an admin
   can override to act at once.
+
+#### Transferring an org's ownership
+
+Decided by the owner (mek#492, 2026-12-20): only the current owner starts a transfer; it takes effect when
+the new owner accepts; the old owner becomes a maintainer; there is no waiting period. The accept is the
+second confirmation that `project.transfer` ([`Exception::OwnershipTransfer`](../crates/mek-settings/src/action.rs))
+asks of an irreversible action, so the waiting period of that exception does not apply and a transfer
+uses its own verbs, `trust.transfer.*`, written by the trust store alone. Built for the org (the
+tenant), in `crates/mek-settings` `trust`.
+
+**One repository apart from its org is not built.** Levels are kept per tenant and none per repository: a
+repository's owner is its org's, so a repository can't have another owner until levels can be set per
+repository (mek#482, 1). A transfer of one repository to another org is a move of code between tenants,
+tracked in its own issue (mek#507).
+
+**State.** A tenant has at most one open transfer, `from` (the owner who started it) and `to` (the person
+named, kept under the same key as the ladder keeps people: the login, in lower case). No transfer is the
+other state.
+
+| From | Step | By | Result |
+| --- | --- | --- | --- |
+| none or open | **start** `to` | the owner, a person | open (`from` the owner, `to` the person); any open one is replaced |
+| open | **withdraw** | the owner | none |
+| open | **accept** | `to`, a person | none, and in one transaction: `from` becomes a maintainer and `to` the owner |
+| open | `to` is lowered below maintainer, or removed (stranger) | a change or an undo of a level | none |
+| open | `from` is no longer the owner | (only a database edited by hand) | accept refused; the next start replaces it |
+
+- **Who.** Start and withdraw: the owner, read by the store in its own transaction (as `trust::Store::change`
+  reads the actor's level), not only by the route. Accept: the named person alone. An agent does none of
+  the three, over a route, a command or MCP, whoever it acts for, the owner's own agent included. It
+  needs a person's token, at `admin` to start or withdraw and `maintain` or more to accept. The old
+  owner's agents stay at most at maintainer, as every agent of an owner does.
+- **Who may be named.** Someone mek already knows: `to` must be a maintainer of the tenant now, and still
+  is when accepting. So a login that never got a level in the tenant, such as a mistyped one, is a stranger
+  and can't be named. That doesn't cover a login that changed hands: the routes read levels by login (a
+  token names a login, not GitHub's id, mek#509), so whoever holds a maintainer's login after them, renamed or
+  given up and taken again, has that maintainer's level, can be named and, with a token from
+  `MEK_API_TOKENS` for that login, can accept. The owner is therefore shown that key, with the level it holds, when
+  starting (`mek transfer start` and the app say it; the answer to `PUT` has it): the person who
+  accepts is the token's holder under exactly that key. Not oneself, not an agent's name.
+- **What ends it.** Accept; withdraw; a second start (replaces it); the new owner losing the maintainer level
+  or being removed (a stranger), which ends it in the same transaction as that change and is its own entry
+  in the action log; the old owner no longer being the owner. Accept checks both ends again under the lock,
+  and refuses when the action log has any change of `to`'s level after the start, whoever made it and
+  with whichever version: an offer can't outlive a lowering, also when `to` is a maintainer again. The owner
+  then starts a new one.
+- **One transaction.** Accept takes the tenant's advisory lock, as every change of level does, and in
+  that transaction lowers the old owner to maintainer first and raises the new owner second, so the partial
+  unique index `mek_trust_one_owner` holds at every statement: there is never a moment with two owners, and
+  none exists only inside the transaction. Overlapping accepts, an accept against a withdrawal and an
+  accept against a change of the new owner's level are serialized by that lock: one wins, the others find
+  the transfer gone or the level changed.
+- **The action log.** `trust.transfer.start`, `.withdraw`, `.accept` and `.end` (the new owner lowered), each
+  on the target `transfer/TENANT` with who did it, and the swap as the two changes of level it is
+  (`trust.set` on each person, by the new owner). Neither is undone: the entries of the swap are refused an
+  undo as the founding is, since the owner's level is changed by nobody.
+- **Rollback.** Migration `000030_trust_transfer` is a table only, which the version before ignores. That
+  version doesn't end a transfer when it lowers someone, so the offer is still listed as open when this
+  version returns. Accepting it is refused, by the levels (the owner is still `from`, `to` is still a
+  maintainer) and by the action log (no `trust.set` on `to` since the start), which that version writes too.
+- **Anyone else.** The routes answer a person who is neither the owner nor the named one with the same 403
+  as every other refusal: nothing of the tenant, the transfer or the person.
+- Routes `GET|PUT|DELETE /api/owners/{owner}/transfer` and `POST .../transfer/accept`, the commands
+  `mek transfer show|start|withdraw|accept` and the app actions `people.transfer`, `.start`, `.withdraw`
+  and `.accept` match one to one ([cli.md](cli.md)).
 
 ### Operating mek
 

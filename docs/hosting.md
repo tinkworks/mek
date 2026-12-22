@@ -54,10 +54,11 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked in the owner's box budget every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
 | `MEK_GITHUB_CLIENT_ID` | the GitHub App's client id (public; the App's settings, with "Enable Device Flow" ticked): developers sign in for boxes with `mek box login`, and their tokens are signed under `MEK_MACHINE_SECRET` ([boxes.md](boxes.md#who-may)) | only `MEK_DAEMON_TOKEN` runs boxes |
 | `MEK_BOX_BUDGETS` | each tenant's monthly limit for boxes, `owner=cents` separated by commas (`auto-mobile-oss=5000`), apart from its CI budget; `owner=cents:warn` makes it a warning, and then only the log tells | a box run is refused for want of money |
-| `MEK_MACHINE_BUDGETS` | each tenant's monthly limit for machines, `owner=cents` separated by commas (`tinkworks=500`); stored on boot. Past it no machine starts; `owner=cents:warn` makes it a warning instead: machines start past it with no upper bound, the checks say by how much, and mek logs it ([design.md](design.md#the-25-limit)) | no machines start |
+| `MEK_MACHINE_BUDGETS` | each tenant's monthly limit for machines, `owner=cents` separated by commas (`tinkworks=25000`, $250); stored on boot. Past it no machine starts; `owner=cents:warn` makes it a warning instead: machines start past it with no upper bound, the checks say by how much, and mek logs it ([design.md](design.md#the-monthly-limit)) | no machines start |
 | `MEK_MACHINE_REGION` | the Fly region machines start in | `iad` |
-| `MEK_MACHINE_SLOTS` | warm slots: `owner/name=count:gb` separated by commas (`auto-mobile-oss/simee=2:100`); their volumes are booked in the owner's budget every month ([machines.md](machines.md#warm-slots)) | every job gets a clean machine |
+| `MEK_MACHINE_SLOTS` | warm slots: `owner/name=count:gb` separated by commas (`auto-mobile-oss/simee=2:100`); their volumes are booked in the owner's budget every month, each at the plan's size or its size on Fly, the larger; at start, when this and `MEK_BOXES` both name a repository, mek destroys the slots the plan dropped and replaces the volumes of another size ([machines.md](machines.md#warm-slots)) | every job gets a clean machine |
 | `MEK_MACHINE_SPARES` | how many stopped machines with no volume mek keeps for jobs with no slot, with the machine image already on their host; made and moved to each new image at start ([machines.md](machines.md#spare-machines)) | a job with no slot gets a new machine, and on a host that never pulled the image waits about 20 s for it |
+| `MEK_MACHINE_VOLUME_GB_MAX` | the most GB of warm slots' and boxes' volumes mek keeps on Fly, a whole number: a plan of `MEK_MACHINE_SLOTS` and `MEK_BOXES` over it is refused at start, and no new volume passes it ([machines.md](machines.md#warm-slots)); one that doesn't read leaves no warm slots, and the log names it | no cap |
 | `MEK_PROVENANCE_KEY` | the provenance log's signing key, base64 PKCS#8 Ed25519 (`mek hook keygen --key <file>` writes one); a secret, no default | the provenance routes are off, and the boot log names `MEK_PROVENANCE_KEY` |
 | `MEK_LOCAL_SIGNERS` | `name=key` entries separated by commas: the Ed25519 public keys (64 hex digits) of the owner and of each of their agents, whose reseetz check receipts count; a bare key is named `owner`, and the name (`a-z`, `0-9`, `-`) is shown in the job's row of the `mek` check as a job's answer from the owner's machine ([design.md](design.md#answers-from-the-owners-machine)); not a secret. Needs `MEK_DAEMON_TOKEN` and `DATABASE_URL` | `/daemon/local/*` is off; a malformed list, or one without the other two, is named in the boot log |
 | `MEK_PROVENANCE_NOTARIES` | comma-separated hex public keys of the notaries whose provider proofs count | none: every record is logged as unproven |
@@ -257,6 +258,39 @@ added at any time:
 | --- | --- | --- |
 | Merge queues | read | the `merge_group` event |
 
+and the event `Merge group`, subscribed in the App's settings. A `checks_requested` group on the default
+branch gets the checks of the base's pipeline (never one that the group brings) on the group's own commit,
+or the check on `Cargo.lock` where the base has no pipeline. Its run is the group's own
+(`group/<number>`), not main's: it reuses what needs no machine for the same inputs, as any run does, and takes
+machine answers only as below. For the queue to land on `mek`, the branch's ruleset requires `mek`
+and the merge queue is turned on.
+
+**A group gets a machine only when mek knows whose pull requests it holds.** mek asks GitHub and its own
+runs, never the branch's name (which anyone with push access can give a branch; it is only the pull request to ask
+about). A group is one pull request's when its commit is the one commit after the queue's base, GitHub says that
+pull request is open and for the default branch, and mek's newest finished run of the pull request's newest commit passed,
+on GitHub's merge of exactly that commit, with the tree of the group's commit: the group holds the code the pull
+request passed with. The proof is mek's record of the run, not the merge that GitHub shows now, so a pull request
+pushed to since is not known. Then the group has the rights that pull request has alone: a fork's gets no machine,
+and the check's summary starts with "Pull requests in this group".
+
+A group of one takes the passed answers that the proof run's machines made themselves, those with no named inputs
+too. An answer that run took from another run isn't taken again from it: the group looks for it by its inputs as any
+run does, and where that finds nothing (a function with no named inputs, or a run whose answer came from main or from an
+earlier push of the pull request) a machine starts. So a pull request pushed again with the same files, whose run
+reused `format`, `shellLint` and `textLint`, gave a group that started four machines (those three and `shellTest`),
+not one. A machine also starts for `shellTest` always (it reads git, so the commit and its history), and `actions()`
+runs a workflow again (it names the merge commit). What needs no machine and names the commit or the base (`plan`, `repoRules`, `lockRules`) is computed again, as it
+costs nothing. The machine answers a group makes are its own (`group/<number>` in the database), and no other run
+reads them, main's included. A group of several, a pull request pushed to or closed since, one that mek or
+GitHub can't say anything of, or code other than the pull request passed with (main moved on since its last run)
+is not known: no machine, and each machine job in it has no answer, so `mek` is red and the group fails unless every
+answer is reused. Naming the members of a group of several is still to be built. Nothing of this runs while the
+merge queue is off. A deploy that rolls back leaves `group/<number>` runs in the database, as the migrations' rule
+allows for a scope the mek before doesn't know: it reports such a run when it takes runs over and leaves it, and
+never writes to it. But its runs page and `Store::recent` fail while one is among the newest runs, until newer runs
+push it out (measured by no test: the mek before isn't in this repository).
+
 Recording an organization's first owner (#481) needs one more, which the owner adds in the App's settings. It
 can be added at any time, because no other token asks for it: the only request that does asks for a token of
 its own, `members: read` and no repository, and never `PERMISSIONS`'. GitHub refuses a token that asks for more
@@ -270,17 +304,6 @@ a third party"), which is what makes the installer an owner here.
 
 Until an installation accepts it, only this check has no answer: the token is refused, nobody is recorded and
 the log says why; everything else goes on.
-
-and the event `Merge group`, subscribed in the App's settings. A `checks_requested` group on the default
-branch gets the checks of the base's pipeline (never one that the group brings) on the group's own commit,
-or the check on `Cargo.lock` where the base has no pipeline. Its run is main's, so it reuses a pull
-request's answers for the same inputs. For the queue to land on `mek`, the branch's ruleset requires `mek`
-and the merge queue is turned on.
-
-**Don't turn the merge queue on yet if a pipeline has machine jobs.** A group gets no machine, because it
-can hold a fork's pull request and mek doesn't yet ask whose pull requests it holds. Each machine job in a
-group has no answer, so `mek` is red and the group fails. Only the jobs that need no machine, and reused
-answers, can pass.
 
 "Re-run" on one of mek's checks needs no permission and no event of its own: GitHub sends `check_run` and
 `check_suite` to every App that may write to Checks ([design.md](design.md#when-someone-presses-re-run)).

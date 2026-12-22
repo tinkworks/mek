@@ -20,7 +20,7 @@ In this order, as [docs/design.md](docs/design.md) explains; its "Decided" list 
 3. Result reuse: answer from an earlier result when the inputs are the same. Built: `pipeline.rs`
    names a job's inputs (docs/design.md); `crates/mek-runs` reuses a passed answer.
 4. The runner interface, with Fly Machines first, small enough to add another provider. A fork never
-   gets a machine. mek enforces its limit of $25 a month, its own server included: at the limit it
+   gets a machine. mek enforces its limit of $250 a month, its own server included: at the limit it
    is to start `ci.yml` on GitHub's runners (planned), or warns.
 5. The functions that need a machine, beside rust-build's `ci.yml` until both always agree.
 6. The Rune interface, desktop and browser.
@@ -135,7 +135,7 @@ The only paths that may use `unsafe`; a new one: docs/unsafe-boundaries.md.
 - `crates/mek-git` — git mirrors (#51).
 - `crates/mek-github` — the GitHub App: webhook, API calls, the check on `Cargo.lock`, a repository's pipeline (`mek/pull-request.js`, on the merged files) with one check, `mek`, listing the jobs, main's Actions runs, a fake GitHub.
 - `crates/mek-jobs` — background jobs: `MemStore`, `PgStore` (feature `postgres`), `Runner`, the `Store` contract suite.
-- `crates/mek-machines` — machines for jobs within the $25 limit.
+- `crates/mek-machines` — machines for jobs within the monthly limit.
 - `crates/mek-provenance` — which lines of a push an agent wrote: signed edit records, an RFC 9162 log, the replay that labels lines (docs/verification/provenance.md).
 - `crates/mek-runs` — runs of pipelines and their jobs, who may reuse whose answer, main's Actions runs; in memory or Postgres, with a crash model.
 - `crates/mek-ux` — the app's surfaces and actions as data.

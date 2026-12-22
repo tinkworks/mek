@@ -56,6 +56,9 @@ pub(crate) enum Kind {
 pub(crate) struct GroupJob {
     /// The group's commit, which gets the checks: the queue's base with each pull request of the group merged.
     pub(crate) head: Commit,
+    /// The queue's branch for the group, as the delivery names it. A name anyone with push access can give a branch:
+    /// only a hint for which pull request to ask GitHub about ([`crate::group`]).
+    pub(crate) head_ref: String,
     /// The queue's base, which can be several commits behind `head`.
     pub(crate) base: Commit,
     /// The branch the queue lands on, as `refs/heads/<name>`.
@@ -204,6 +207,7 @@ mod tests {
                 1 => Kind::Run(run_event(id)),
                 _ => Kind::Group(GroupJob {
                     head: Commit::new(&format!("{id:040x}")).expect("a commit"),
+                    head_ref: String::new(),
                     base: Commit::new(&format!("{:040x}", 0)).expect("a commit"),
                     base_ref: "refs/heads/trunk".to_owned(),
                     made: None,

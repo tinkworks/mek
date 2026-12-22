@@ -119,9 +119,23 @@ pub enum Ending {
     Cancelled,
 }
 
-/// The verdict on a run, the same for both stores: from the jobs that its program called for, each with its outcome
-/// and whether that was taken back.
-fn verdict(ending: Ending, jobs: &[(Option<Outcome>, bool)]) -> Outcome {
+/// Whether a call's arguments make it advisory: its one object of options says `advisory: true`. An advisory job
+/// runs, is recorded and reused like any other, and its answer is shown, but it never decides the run's verdict.
+/// The flag is in the arguments, which both stores keep: no store needs a column for it, and the job of an advisory
+/// call is another job than the same call without it.
+pub fn is_advisory(arguments: &Value) -> bool {
+    match arguments.as_array().map(Vec::as_slice) {
+        Some([Value::Object(fields)]) => fields.get("advisory") == Some(&Value::Bool(true)),
+        _ => false,
+    }
+}
+
+/// The verdict on a run, the same for both stores: from the jobs that its program called for, each with its outcome,
+/// whether that was taken back, and whether it is [advisory](is_advisory). Advisory jobs don't count, so a program
+/// that calls for nothing else calls for nothing.
+fn verdict(ending: Ending, jobs: &[(Option<Outcome>, bool, bool)]) -> Outcome {
+    let jobs: Vec<(Option<Outcome>, bool)> =
+        jobs.iter().filter(|(_, _, advisory)| !advisory).map(|(outcome, taken_back, _)| (*outcome, *taken_back)).collect();
     let any = |outcome| jobs.iter().any(|(o, _)| *o == outcome);
     let nobody_knows = any(Some(Outcome::NoAnswer)) || jobs.iter().any(|(_, taken_back)| *taken_back);
     match ending {
@@ -142,6 +156,16 @@ pub enum Scope {
     Main,
     /// The pull request with this number.
     Pull(u64),
+    /// A merge group that holds the pull request with this number alone, or `Group(0)` for one whose pull requests
+    /// aren't known (a pull request's number is never 0). Its machine answers are its own: no run of another scope
+    /// reads them, main's included, since the group may never land. It reads main's machine answers and those that
+    /// need no machine, as any run does, and, with [`Call::proved_by`], those of its pull request's run.
+    ///
+    /// A deploy rolls back, not the database: the mek before reads `group/<n>` as a scope it doesn't know. It reports
+    /// the run when it takes runs over ([`Found::unknown`]) and leaves it alone, but its listings
+    /// ([`Store::recent`], [`Store::at_head`]) fail while the run is among those they read, and the run is never
+    /// written by it. That is the cost of a scope the group's answers can't leak from (docs/hosting.md).
+    Group(u64),
 }
 
 impl std::fmt::Display for Scope {
@@ -149,6 +173,7 @@ impl std::fmt::Display for Scope {
         match self {
             Scope::Main => f.write_str("main"),
             Scope::Pull(number) => write!(f, "pull/{number}"),
+            Scope::Group(number) => write!(f, "group/{number}"),
         }
     }
 }
@@ -156,9 +181,10 @@ impl std::fmt::Display for Scope {
 impl Scope {
     #[cfg_attr(not(any(test, feature = "postgres")), expect(dead_code, reason = "only a database has text"))]
     fn parse(text: &str) -> Option<Scope> {
-        let scope = match text.strip_prefix("pull/") {
-            Some(number) => Scope::Pull(number.parse().ok()?),
-            None => Scope::Main,
+        let scope = match (text.strip_prefix("pull/"), text.strip_prefix("group/")) {
+            (Some(number), _) => Scope::Pull(number.parse().ok()?),
+            (_, Some(number)) => Scope::Group(number.parse().ok()?),
+            _ => Scope::Main,
         };
         (scope.to_string() == text).then_some(scope)
     }
@@ -208,10 +234,10 @@ pub struct NewRun {
     pub round: i32,
 }
 
-/// The `round` of a run of main's own push. A merge group's run is `Scope::Main` too, and the queue moves main to
-/// the group's commit, so the two can be about the same files: the round tells them apart, and the push's run
-/// is never taken for the group's (docs/design.md, "Who may write the cache"). No run is repeated on purpose
-/// this often.
+/// The `round` of a run of main's own push. The queue moves main to a merge group's commit, so the push and the group
+/// can be about the same files: the group's run has a scope of its own ([`Scope::Group`]), and this round marks the
+/// push's, so that nothing takes one for the other (docs/design.md, "Who may write the cache"). No run is repeated on
+/// purpose this often.
 pub const PUSH_ROUND: i32 = i32::MAX;
 
 impl NewRun {
@@ -377,6 +403,7 @@ pub struct Call {
     key: [u8; 32],
     local: bool,
     below: Option<Below>,
+    proof: Option<RunId>,
 }
 
 /// The pull request below another in a stack (docs/stacks.md): the run's files have its newest commit in them, so
@@ -400,7 +427,7 @@ impl Call {
         }
         let text = storable(&arguments).map_err(|why| Error::Refused(format!("{function}: its arguments {why}")))?;
         let key = digest([function, &text]);
-        Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false, below: None })
+        Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false, below: None, proof: None })
     }
 
     /// Lets the job take a [`LocalAnswer`] of its own pull request when no answer of mek's fits: for a change whose
@@ -409,6 +436,21 @@ impl Call {
     #[must_use]
     pub fn trusting_local(mut self) -> Call {
         self.local = self.machine;
+        self
+    }
+
+    /// Lets a job of a [`Scope::Group`] run take the answer that `proof`, a passed run of the pull request that the
+    /// group holds alone, has for the same call (the same function and arguments), when the group has the very tree that
+    /// run was judged on: the caller proved that, and the store checks only what it can: the run is of the
+    /// repository, of `Scope::Pull(n)` for this group's `Scope::Group(n)`, and passed.
+    ///
+    /// For a call that needs a machine. The answer is the proof's own, never a copy of another's, and still not taken
+    /// back. A call with inputs needs the same inputs there, and one without needs none there: the run's code is the
+    /// group's, so what was not named is the same too (owner, 2026-12-20). Otherwise nothing is reused for a call
+    /// without inputs.
+    #[must_use]
+    pub fn proved_by(mut self, proof: RunId) -> Call {
+        self.proof = self.machine.then_some(proof);
         self
     }
 
@@ -542,6 +584,11 @@ impl Source {
 }
 
 impl Job {
+    /// Whether the job is [advisory](is_advisory): shown, never part of the verdict.
+    pub fn advisory(&self) -> bool {
+        is_advisory(&self.arguments)
+    }
+
     /// Where the answer came from: an earlier job's, or this run's own.
     pub fn source(&self) -> Source {
         match (self.answer_from, self.local_from) {
@@ -736,10 +783,24 @@ mod tests {
 
     #[test]
     fn names_have_one_spelling() {
-        for scope in [Scope::Main, Scope::Pull(0), Scope::Pull(u64::MAX)] {
+        for scope in [Scope::Main, Scope::Pull(0), Scope::Pull(u64::MAX), Scope::Group(0), Scope::Group(u64::MAX)] {
             assert_eq!(Scope::parse(&scope.to_string()), Some(scope));
         }
-        for bad in ["", "Main", "main ", "pull", "pull/", "pull/05", "pull/+5", "pull/-1", "branch/main"] {
+        for bad in [
+            "",
+            "Main",
+            "main ",
+            "pull",
+            "pull/",
+            "pull/05",
+            "pull/+5",
+            "pull/-1",
+            "group",
+            "group/",
+            "group/05",
+            "group/+5",
+            "branch/main",
+        ] {
             assert_eq!(Scope::parse(bad), None, "{bad}");
         }
         assert!(Commit::new(&"a1".repeat(20)).is_some() && Commit::new(&"0".repeat(64)).is_some());

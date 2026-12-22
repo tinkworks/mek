@@ -4,7 +4,7 @@
 use crate::{
     Answer, Below, Boot, Call, Commit, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
     MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing,
-    check_note, no_such_job, nothing_to_take_back, shown, verdict,
+    check_note, is_advisory, no_such_job, nothing_to_take_back, shown, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -112,6 +112,27 @@ async fn earlier(tx: &Transaction<'_>, run: RunId, inputs: &[u8], below: Option<
     Ok(row.map(|row| row.get(0)))
 }
 
+/// The answer that the call's proof run has for it ([`Call::proved_by`]): a group's `group/<n>` takes it from a passed run of
+/// `pull/<n>`, the original job's own, with the same inputs (none included). Locked like [`earlier`]'s.
+async fn proved(tx: &Transaction<'_>, run: RunId, proof: RunId, call: &Call) -> Result<Option<JobId>, Error> {
+    let (key, inputs) = (call.key.as_slice(), call.inputs.as_ref().map(|i| i.0.as_slice()));
+    let row = tx
+        .query_opt(
+            "SELECT j.id FROM mek_run_job j
+             JOIN mek_run r ON r.id = j.run_id
+             JOIN mek_run mine ON mine.id = $1
+             WHERE j.run_id = $2 AND j.call = $3 AND j.inputs IS NOT DISTINCT FROM $4
+               AND j.machine AND j.outcome = 'passed' AND j.answer_from IS NULL AND j.local_from IS NULL AND j.taken_back_at IS NULL
+               AND r.outcome = 'passed' AND r.repository = mine.repository
+               AND mine.scope LIKE 'group/%' AND r.scope = 'pull/' || substr(mine.scope, 7)
+             FOR SHARE OF j",
+            &[&run, &proof, &key, &inputs],
+        )
+        .await
+        .map_err(err)?;
+    Ok(row.map(|row| row.get(0)))
+}
+
 /// The newest local answer that passed and that a job of the run may use: one of its own pull request. Locked like
 /// [`earlier`]'s.
 async fn local(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Option<LocalId>, Error> {
@@ -195,6 +216,10 @@ impl PgStore {
             Some(inputs) => earlier(&tx, held.run, inputs, call.below.as_ref()).await?,
             None => None,
         };
+        let from = match (from, call.proof) {
+            (None, Some(proof)) => proved(&tx, held.run, proof, call).await?,
+            (from, _) => from,
+        };
         let local_from = match inputs {
             Some(inputs) if from.is_none() && call.local => local(&tx, held.run, inputs).await?,
             _ => None,
@@ -272,9 +297,12 @@ impl PgStore {
             }
             Err(e) => return Err(e),
         }
-        let called = "SELECT outcome, taken_back_at IS NOT NULL FROM mek_run_job WHERE run_id = $1 AND called = $2";
+        let called = "SELECT outcome, taken_back_at IS NOT NULL, arguments FROM mek_run_job WHERE run_id = $1 AND called = $2";
         let called = tx.query(called, &[&held.run, &held.epoch]).await.map_err(err)?;
-        let jobs = called.iter().map(|row| Ok((outcome(row)?, row.get(1)))).collect::<Result<Vec<_>, Error>>()?;
+        let jobs = called
+            .iter()
+            .map(|row| Ok((outcome(row)?, row.get(1), is_advisory(&row.get::<_, serde_json::Value>(2)))))
+            .collect::<Result<Vec<_>, Error>>()?;
         let rest = Answer::cancelled();
         tx.execute(
             "UPDATE mek_run_job SET outcome = $2, value = $3, summary = $4, ended_at = now() WHERE run_id = $1 AND outcome IS NULL",

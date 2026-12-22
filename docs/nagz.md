@@ -213,10 +213,55 @@ One function, `nagz({ allowWarnings })`, beside `lockRules` and `repoRules`: a f
 ([#367](https://github.com/tinkworks/mek/issues/367)). It is named `nagz`, not `lint`, because `lint()` is already clippy on
 a machine, and both stay until nagz matches clippy. mek links the tool as a crate (`crates/mek-github/src/nagz.rs`, nagz
 pinned by git rev until its first release is on crates.io), reads the merge's `.rs`, `Cargo.toml` and `clippy.toml` files from its git
-mirror into nagz's `Memory`, and posts the findings as one check: a `deny` fails, a `warn` fails unless `allowWarnings`.
-Without a mirror it is neutral; it never reads a tree file by file through GitHub's API. Its inputs are those files'
-blobs and mek's version (which pins nagz's), so a job with the same inputs gets its earlier answer
-([design.md](design.md#from-a-push-to-a-result) item 3).
+mirror into nagz's `Memory`, with its symbolic links, which nagz follows, and posts the findings as one check: a `deny` fails, a `warn` fails unless `allowWarnings`
+(nagz's `-D warnings`, so a crate's own `#![allow(warnings)]` holds as it does for clippy).
+Such files in `target/`, `vendor/`, `node_modules/` and hidden directories are read before nagz runs when a manifest names
+one as a target (`[lib] path = "vendor/lib.rs"`, a `[[bin]]`, `[[test]]`, `[[example]]`, `[[bench]]`, a build script, or a
+default `src/lib.rs` behind a link such as `src -> vendor/a/src`) or a link leads there, and are given to nagz as files to
+lint from; otherwise they are read only when nagz asks for one, as for a `mod target;` or a member in `vendor/`. nagz then
+runs again with them, and with the targets of a member read that way, at most four times in all.
+Without a mirror it is neutral; it never reads a tree file by file through GitHub's API. Its inputs are the blobs of
+those files wherever they are, of the links and of the submodules, the commit of nagz that mek links and the version of the
+rules in mek's `nagz.rs`, so a job with the same inputs gets its earlier answer
+([design.md](design.md#from-a-push-to-a-result) item 3), and a new nagz or new rules answer anew.
+
+It is green only for what nagz checked:
+
+| What nagz says | mek's check |
+| --- | --- |
+| Anything in its report's `unchecked()` (the command's exit 4): a `mod` with no file on every target, a `Cargo.toml` or `clippy.toml` that cargo or clippy refuses, a crate's file that isn't UTF-8 text, nests too deep, is outside of the tree or is in its crates in more ways than nagz follows, a submodule that may hold a crate's files | fails, and names each file and why |
+| An `include!` of a file that nagz didn't lint (a link, a file in those directories, a submodule, a directory the root's `Cargo.toml` excludes, another workspace, a file that isn't there), or whose path isn't a plain string literal (a `concat!`, a raw string, a macro's argument); mek finds them with rust-analyzer's lexer | fails, and names it |
+| A Rust file over 4 MiB, and the files past 12 MiB of Rust in all, which mek doesn't parse (the owner's rule, 2026-12-20: only these two size caps warn); the 12 MiB go to crate targets first, then files in a `src/`, then the rest | passes, and the `mek` check on GitHub says so in its title and its summary's first line ("Passed with warnings: nagz didn't check … of Rust in … files (over the size cap)"), with each file and its size in the job's section; a check that fails for anything else says "Failed" first |
+| A `mod` that only some targets lack, such as a `#[cfg(windows)] mod w;` with no file, and what else cargo only warns about | passes, and shows each warning |
+| No Rust file in the merge at all (the command's exit 2) | neutral |
+| Rust files in those directories that no crate asks for | passes, and says how many |
+| A file it couldn't read that no crate uses, such as a test's data | passes, and names it |
+| Rust files of another workspace, or that the root's `Cargo.toml` excludes | passes, and says how many |
+
+So a crate with `include!(concat!(env!("OUT_DIR"), "/gen.rs"))`, as prost and bindgen write, always fails: the file is a
+build script's output, which mek never has (it runs no build), so neither nagz nor mek can lint it, as clippy would.
+
+nagz keeps what it parsed until the run ends, and the server has 1 GB: the caps keep the worst shape measured under
+650 MB, with room for the server's own use. Release build of nagz 06c7d635, one thread, on a Mac on 2026-12-20,
+`/usr/bin/time -l` on an example that lints the files as modules of one crate:
+
+| Shape | one 4 MiB file | three 4 MiB files (12 MiB) | seven 2 MiB files (14 MiB) |
+| --- | --: | --: | --: |
+| one chain of `else if` | 304 MB | 609 MB | 609 MB |
+| lines of `pub const A: [u8; 32] = [...]` | 227 MB | 280 MB | 319 MB |
+| one-line `fn`s | 241 MB | 388 MB | 241 MB |
+
+Six 2 MiB `else if` files (12 MiB) peaked at 538 MB, and twelve (24 MiB) at 988 MB. mek's own 5.5 MB of Rust peaked
+at 43 MB, and `mek serve` (release, `postgres` feature, idle, no database) at 14 MB (`ps -o rss`, same Mac and day).
+Through mek's `lint` in its release test binary (the review of #513, same day), six 2 MiB `else if` files peaked at
+350 MB. A larger repository gets the warning; linting it whole is a follow-up.
+
+It names at most 20 files of each kind, each cut at 200 characters and each reason at 300. It refuses a merge with over
+10,000 symbolic links or 1,000 submodules: nagz compares each submodule with the `mod`s that have no file.
+
+nagz has no release until it covers all of clippy (the owner's rule), so a repository that runs the command itself pins a
+commit. On a pull request it runs beside a `cargo check` that fails on the compiler's warnings, and clippy stays
+on main until then.
 
 The one-unit part, an interface hash so `plan({ reach })` stops at a dependent whose dependency's public items
 didn't change, is [tinkworks/one-unit#63](https://github.com/tinkworks/one-unit/issues/63).

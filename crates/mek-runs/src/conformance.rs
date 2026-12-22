@@ -60,10 +60,12 @@ pub async fn run_all(s: Arc<dyn Store>) {
             values_come_back_as_they_were(&*s),
             a_failed_machine_gets_one_more_attempt(&*s),
             the_jobs_decide_how_a_run_ends(&*s),
+            advisory_jobs_dont_decide_how_a_run_ends(&*s),
             an_answer_can_be_taken_back(&*s),
             a_repository_is_its_number(&*s),
             answers_go_to_whom_they_may(&*s),
             a_layer_takes_the_answers_of_the_one_below(&*s),
+            a_group_takes_the_answers_of_the_run_that_proved_its_tree(&*s),
             a_run_has_a_limit_of_jobs(&*s),
             work_that_begins_again_has_new_inputs(&*s),
             timing_round_trips(&*s),
@@ -211,6 +213,63 @@ pub async fn the_jobs_decide_how_a_run_ends(s: &dyn Store) {
     }
 }
 
+/// An advisory job (`advisory: true` among its options) is recorded with its answer, but the verdict is the other
+/// jobs': its failure, or its having none, leaves a run green, and its pass alone is no pass. Its answers are reused
+/// as any job's, by their inputs: a pass, never a failure.
+pub async fn advisory_jobs_dont_decide_how_a_run_ends(s: &dyn Store) {
+    use Outcome::{Cancelled, Failed, NoAnswer, Passed};
+    let advisory = |function: &str, inputs: Option<&str>| {
+        let inputs = inputs.map(|version| Inputs::new(function, &Value::Null, [("mek", version)], []));
+        Call::new(function, json!([{ "advisory": true }]), true, inputs).expect("a call")
+    };
+    let mut files = 0;
+    // Each case: the advisory job's outcome, the required one's (none: there is no required job), the verdict.
+    for (advised, required, expected) in [
+        (Some(Failed), Some(Passed), Passed),
+        (Some(NoAnswer), Some(Passed), Passed),
+        (Some(Cancelled), Some(Passed), Passed),
+        (None, Some(Passed), Passed),
+        (Some(Passed), Some(Failed), Failed),
+        (Some(Failed), Some(Failed), Failed),
+        (Some(Passed), None, Failed),
+    ] {
+        files += 1;
+        let held = opened(s, &about("conformance/advisory", Scope::Main, files)).await;
+        let job = s.call(held, &advisory("test", None)).await.expect("call");
+        assert!(job.advisory(), "{job:?}");
+        let mut job = job;
+        while let (Some(outcome), None) = (advised, &job.answer) {
+            job = s.finish(held, job.id, job.attempt, &answer(outcome)).await.expect("finish");
+        }
+        if let Some(outcome) = required {
+            let job = s.call(held, &call("lint", false, None)).await.expect("call");
+            assert!(!job.advisory());
+            s.finish(held, job.id, 1, &answer(outcome)).await.expect("finish");
+        }
+        let ended = s.end(held, Ending::Done, "").await.expect("end");
+        assert_eq!(ended.outcome, Some(expected), "advisory {advised:?}, required {required:?}");
+        let jobs = seen(s, held.run()).await.1;
+        let kept = jobs.iter().find(|j| j.advisory()).and_then(|j| j.answer.as_ref()).map(|a| a.outcome);
+        assert_eq!(kept, Some(advised.unwrap_or(Cancelled)), "its answer is recorded: {jobs:?}");
+    }
+
+    // Reuse: an advisory pass answers a later call with the same inputs, an advisory failure doesn't.
+    let run = |files| about("conformance/advisory-reuse", Scope::Main, files);
+    let first = opened(s, &run(1)).await;
+    let passed = s.call(first, &advisory("test", Some("passes"))).await.expect("call");
+    s.finish(first, passed.id, 1, &answer(Passed)).await.expect("finish");
+    let failed = s.call(first, &advisory("lint", Some("fails"))).await.expect("call");
+    s.finish(first, failed.id, 1, &answer(Failed)).await.expect("finish");
+    let required = s.call(first, &call("format", false, None)).await.expect("call");
+    s.finish(first, required.id, 1, &answer(Passed)).await.expect("finish");
+    assert_eq!(s.end(first, Ending::Done, "").await.expect("end").outcome, Some(Passed), "the advisory failure");
+    let second = opened(s, &run(2)).await;
+    let again = s.call(second, &advisory("test", Some("passes"))).await.expect("call");
+    assert_eq!((again.answer_from, again.answer.map(|a| a.outcome)), (Some(passed.id), Some(Passed)), "reused");
+    assert_eq!(s.call(second, &advisory("lint", Some("fails"))).await.expect("call").answer, None, "a failure is run again");
+    s.end(second, Ending::Cancelled, "").await.expect("end");
+}
+
 /// A mek that doesn't get the reply asks again, and learns what is true.
 pub async fn asking_again_changes_nothing(s: &dyn Store) {
     let run = about("conformance/again", Scope::Main, 1);
@@ -323,6 +382,7 @@ pub async fn a_repository_is_its_number(s: &dyn Store) {
 pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
     const MINE: &str = "conformance/share";
     let (main, five, six) = (Scope::Main, Scope::Pull(5), Scope::Pull(6));
+    let (group5, group6) = (Scope::Group(5), Scope::Group(6));
     let mut files = 0;
     let mut version = 0;
     for (machine, from, to, user, shared) in [
@@ -331,6 +391,16 @@ pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
         (true, five, five, MINE, true),
         (true, five, six, MINE, false),
         (true, five, main, MINE, false),
+        // A group may never land: what a machine answered for it is for that group alone.
+        (true, group5, group5, MINE, true),
+        (true, group5, group6, MINE, false),
+        (true, group5, five, MINE, false),
+        (true, group5, six, MINE, false),
+        (true, group5, main, MINE, false),
+        (true, five, group5, MINE, false),
+        (true, main, group5, MINE, true),
+        (false, group5, six, MINE, true),
+        (false, group5, main, MINE, true),
         (false, five, six, MINE, true),
         (false, five, main, MINE, true),
         (false, main, main, "conformance/other", false),
@@ -393,6 +463,70 @@ pub async fn a_layer_takes_the_answers_of_the_one_below(s: &dyn Store) {
         assert_eq!(got.answer_from, shared.then_some(made.id), "case {n}: {below:?}");
         s.end(source, Ending::Done, "").await.expect("end");
         s.end(user, Ending::Broken, "").await.expect("end");
+    }
+}
+
+/// A group of pull request 5 alone takes a machine's answer from a passed run of 5 whose tree the caller proved the
+/// group has, for a call with the same inputs, none included; nothing else does.
+pub async fn a_group_takes_the_answers_of_the_run_that_proved_its_tree(s: &dyn Store) {
+    const MINE: &str = "conformance/proof";
+    let (five, group5) = (Scope::Pull(5), Scope::Group(5));
+    let (named, unnamed) = (call("format", true, Some("proof")), call("test", true, None));
+    let (named_other, free) = (call("format", true, Some("other")), call("docs", false, None));
+    // The pull request's run: both machine calls passed, and a job that needs no machine and has no inputs.
+    let source = opened(s, &about(MINE, five, 1)).await;
+    let mut made = BTreeMap::new();
+    for call in [&named, &unnamed, &free] {
+        let job = s.call(source, call).await.expect("call");
+        s.finish(source, job.id, 1, &answer(Outcome::Passed)).await.expect("finish");
+        made.insert(job.function.clone(), job.id);
+    }
+    let open = about(MINE, five, 3);
+    let open = opened(s, &open).await;
+    let unfinished = s.call(open, &unnamed).await.expect("call");
+    let source_run = source.run();
+    // Ended: a run that hasn't passed proves nothing.
+    assert_eq!(s.end(source, Ending::Done, "").await.expect("end").outcome, Some(Outcome::Passed));
+
+    let from = |scope: Scope, files: u8| about(MINE, scope, files);
+    let user = opened(s, &from(group5, 10)).await;
+    for (call, machine_made) in [(&named, true), (&unnamed, true), (&free, false)] {
+        let got = s.call(user, &call.clone().proved_by(source_run)).await.expect("call");
+        let expected = if machine_made { made.get(&call.function).copied() } else { None };
+        assert_eq!(got.answer_from, expected, "{}: the proof's machine answers, with or without inputs; nothing else", call.function);
+        assert_eq!(got.answer.is_some(), machine_made, "{}", call.function);
+    }
+    // Other inputs, or a call the proof didn't make, take nothing.
+    let wrong = opened(s, &from(group5, 15)).await;
+    assert_eq!(s.call(wrong, &named_other.clone().proved_by(source_run)).await.expect("call").answer, None);
+    assert_eq!(s.call(wrong, &call("lint", true, None).proved_by(source_run)).await.expect("call").answer, None);
+    s.end(wrong, Ending::Cancelled, "").await.expect("end");
+    // Without the proof, nothing is taken: a call with no inputs is for its own run alone.
+    let bare = opened(s, &from(group5, 11)).await;
+    assert_eq!(s.call(bare, &unnamed).await.expect("call").answer, None);
+    // Not for another group, nor for the pull request or main, which look for the same files elsewhere.
+    for (n, scope) in [Scope::Group(6), Scope::Group(0), Scope::Pull(6), Scope::Main].into_iter().enumerate() {
+        let other = opened(s, &from(scope, 20 + u8::try_from(n).unwrap_or_default())).await;
+        assert_eq!(s.call(other, &unnamed.clone().proved_by(source_run)).await.expect("call").answer, None, "{scope}");
+        s.end(other, Ending::Cancelled, "").await.expect("end");
+    }
+    // Not from another repository's run, a run that hasn't passed, or an answer that isn't the first.
+    let elsewhere = opened(s, &about("conformance/proof-elsewhere", group5, 12)).await;
+    assert_eq!(s.call(elsewhere, &unnamed.clone().proved_by(source_run)).await.expect("call").answer, None);
+    let open_run = open.run();
+    let unproven = opened(s, &from(group5, 13)).await;
+    assert_eq!(s.call(unproven, &unnamed.clone().proved_by(open_run)).await.expect("call").answer, None, "a run still open");
+    s.finish(open, unfinished.id, 1, &answer(Outcome::Failed)).await.expect("finish");
+    s.end(open, Ending::Done, "").await.expect("end");
+    assert_eq!(s.call(unproven, &unnamed.clone().proved_by(open_run)).await.expect("call").answer, None, "a failed run");
+    // What was taken is a copy of the proof's answer: taking that back takes it from the group too.
+    let taken = s.call(user, &unnamed.clone().proved_by(source_run)).await.expect("call");
+    assert_eq!(taken.answer_from, made.get("test").copied());
+    s.take_back(made["test"]).await.expect("take back");
+    let later = opened(s, &from(group5, 14)).await;
+    assert_eq!(s.call(later, &unnamed.clone().proved_by(source_run)).await.expect("call").answer, None, "taken back");
+    for held in [user, bare, elsewhere, unproven, later] {
+        s.end(held, Ending::Cancelled, "").await.expect("end");
     }
 }
 
@@ -986,7 +1120,15 @@ impl Model<'_> {
     async fn call(&mut self, step: u32, held: Held, again: bool) -> Result<Result<(), Error>, String> {
         let (function, machine) = [("plan", false), ("test", true), ("lint", true)][pick(step, 12, 3)];
         let version = ["1", "2"][pick(step, 16, 2)];
-        let call = call(function, machine, (pick(step, 18, 8) > 0).then_some(version));
+        let inputs = (pick(step, 18, 8) > 0).then_some(version);
+        // Sometimes an advisory `check`, which the run's verdict leaves out (`Model::outcome`), whatever crashes and
+        // takeovers do. Its own function: the model has one job for a function in a run.
+        let call = if pick(step, 20, 5) == 0 {
+            let inputs = inputs.map(|version| Inputs::new("check", &Value::Null, [("mek", version)], []));
+            Call::new("check", json!([{ "advisory": true }]), true, inputs).expect("a call")
+        } else {
+            call(function, machine, inputs)
+        };
         let job = self.s.call(held, &call).await;
         if again {
             expect("asked again", &self.s.call(held, &call).await, &job)?;
@@ -1056,7 +1198,7 @@ impl Model<'_> {
     /// How a run has to end: the rule of docs/design.md in other words than the store's.
     fn outcome(&self, run: RunId, jobs: &[Job], ending: Ending) -> Outcome {
         let called = self.called.get(&run);
-        let jobs: Vec<&Job> = jobs.iter().filter(|job| called.is_some_and(|c| c.contains(&job.id))).collect();
+        let jobs: Vec<&Job> = jobs.iter().filter(|job| called.is_some_and(|c| c.contains(&job.id)) && !job.advisory()).collect();
         let outcome = |job: &Job| job.answer.as_ref().map(|a| a.outcome);
         let good = |job: &&Job| outcome(job).is_some_and(Outcome::is_fine) && !job.taken_back;
         let open = jobs.iter().any(|job| outcome(job).is_none());

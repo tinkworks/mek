@@ -29,8 +29,7 @@ One versioned store for every org and repository, so the most used tools are on 
 - **Retention:** a version is kept 30 days after its last use. A fast-path tool stays while it is on the approved list.
 - **cargo-xwin's Windows SDK and CRT are allowed, by Microsoft's hashes:** mek checks the files against Microsoft's
   manifest and keeps them in the store. This replaces the `~/.cache/cargo-xwin` cache of #483 and the `shared` level.
-- **Only mek's server writes the store.** A job gets short-lived read-only signed URLs for the exact versions it needs,
-  which expire when the job ends. A job can't write, list or read another version.
+- **Only mek's server writes the store.** A job gets short-lived read-only signed URLs for the exact versions it needs. A job can't write, list or read another version.
 
 **Proposal**
 
