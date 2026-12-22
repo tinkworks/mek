@@ -1,24 +1,48 @@
 # mek
 
-mek will be a self-hosted CI service. GitHub keeps the code and the pull requests; mek is the
-backend of a GitHub App that:
+mek is a self-hosted CI service. GitHub keeps the code and the pull requests; mek is the backend of
+a GitHub App that decides which checks a change needs and posts the results on the pull request. It
+is early work: parts of it are built, and others are only planned.
 
-1. gets a webhook when something is pushed;
-2. decides which checks the change needs;
-3. answers from an earlier result when the inputs are the same;
-4. otherwise runs the job on a machine it starts, Fly Machines first, behind a small interface so
-   that another provider can be added. At a monthly limit, $250 once `MEK_MACHINE_BUDGETS` sets it (a tenant with no entry gets no machine), it starts no more machines, and the
-   jobs that need one have no answer; it is to leave them to GitHub's runners, as it is for a fork
-   (planned, not built). A tenant's limit can be a warning instead, and then machines start past it;
-5. posts the result as a check.
+**What it does.** A repository says what a pull request has to pass in `mek/pull-request.js`, a
+small [psychoscript](https://github.com/anomalyco/psychoscript) program. GitHub tells mek about the
+pull request. mek runs that program on the files as they would be after the merge. Each call to one
+of mek's functions is a job, and one check, `mek`, lists the jobs; it passes only if every job that
+counts passed. A repository without the file gets one check instead, `mek / Cargo.lock`, about its
+root `Cargo.lock`.
 
-**Little of that exists yet.** For a pull request, mek can post one check about `Cargo.lock`, once its
-GitHub App is [set up](docs/hosting.md#the-first-check);
-[lock-rules](https://github.com/tinkworks/lock-rules) judges the file. The rest is a skeleton, made from the
-[rust-build template](docs/template.md), that builds, is tested and can be deployed: an HTTP server
-with a health check and one static page, a database with migrations, and a background job queue.
+The live service at <https://mek.fly.dev> does this for this repository's pull requests
+([mek/pull-request.js](mek/pull-request.js)), next to its GitHub Actions CI.
+
+**Built.**
+
+- Functions that need no extra machine: `plan` (which checks the change needs), `lockRules`
+  ([lock-rules](https://github.com/tinkworks/lock-rules)), `repoRules` and `nagz` (a Rust linter).
+- Reusing a passed result when the inputs are the same, for `plan`, `lockRules`, `repoRules`,
+  `nagz`, `actions`, `format`, `shellLint` and `textLint`. mek doesn't yet name the inputs of
+  compiling, Clippy or tests, so it doesn't reuse their results this way. On a machine, `clippy`
+  skips a crate that passed before with the same key.
+
+**Built, but needs setting up** ([docs/hosting.md](docs/hosting.md#how-it-starts)):
+
+- Jobs on machines, such as `lint`, `test` and `format`. mek starts Fly Machines, behind an
+  interface that another provider can implement. It needs a monthly spending limit for the
+  repository's owner; without one no machine starts. At the limit no more start, unless the limit is
+  set to only warn.
+- `actions`, which starts one of the repository's GitHub Actions workflows. The GitHub App needs
+  permission to do that.
+- [Runners](docs/runners.md) on computers you keep yourself, such as a Mac, and
+  [boxes](docs/boxes.md), machines to run your own commands on.
+- `provenance`, which says what changed lines agents' signed edit records account for.
+- [Accounts](docs/accounts.md), and receiving unpushed changes from `mek daemon`.
+
+**Planned, not built.** GitHub's runners taking over a fork's machine jobs, and those past the
+limit, and running the pipeline on unpushed changes. A pull request from a fork never gets a
+machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) is
+built, but shows sample data.
+
 How it will work, what a pipeline looks like, and what comes first: [docs/design.md](docs/design.md).
-Settings (server, repository file, CR trailers): [docs/settings.md](docs/settings.md).
+Settings (server, tenant, repository, CR trailers): [docs/settings.md](docs/settings.md).
 Caches and tool binaries (decided 2026-12-20, not built): [docs/caches.md](docs/caches.md).
 The platform mek is part of, and what its owner decided about it: [docs/platform.md](docs/platform.md).
 How the tools mek links release, from the newest green `main`: [docs/releasing.md](docs/releasing.md).
@@ -46,9 +70,9 @@ is no pooler. `sslmode` is `disable`, `prefer` (the default) or `require`.
 
 ### Commands
 
-`mek --help` lists them; `mek <command> --help` gives the flags. Only `serve` and `migrate` matter
-to the hosted service. The first three ask about CI, on github.com or a GitHub Enterprise Server, with
-the token `gh` has; only `rerun`, `cancel` and `pr land` change anything ([crates/mek-cli](crates/mek-cli/README.md)).
+`mek --help` lists them; `mek <command> --help` gives the flags. The hosted service runs `serve`, and
+the machines it starts run `job`. The first three ask about CI, on github.com or a GitHub Enterprise
+Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change anything ([crates/mek-cli](crates/mek-cli/README.md)).
 
 | Command | |
 | --- | --- |
