@@ -73,7 +73,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi", "std", "json", "registry"] }
 prometheus-client = "0.26"
 # Judges a change to Cargo.lock. Without `cli`, which brings clap and anyhow.
-lock-rules = { version = "0.5.1", default-features = false }
+lock-rules = { version = "0.5.4", default-features = false }
 # Which CI checks a change needs, from ci-verdict.toml (mek-classify). Without `cli`, as lock-rules.
 # Pinned to the binary version in ci/tools.txt: CI and mek-classify must read the config alike.
 ci-verdict = { version = "=0.4.3", default-features = false }

@@ -67,9 +67,10 @@ impl Verdict {
     }
 }
 
-/// Names what [`compare_with`] knows. It is part of each check's identity: when it changes, an open pull
-/// request gets a new check at its next event instead of keeping the old judge's.
-pub(crate) const JUDGE: &str = "lock-rules-0.5.1 and git 4";
+/// Names what [`compare_with`] knows: change it with lock-rules' version, or with what mek adds. It is part of each
+/// check's identity and in each answer of `lockRules()`: when it changes, an open pull request's lockfile is judged
+/// again at its next event, also when its pipeline's run has ended (`rerun::judged_by_another`).
+pub(crate) const JUDGE: &str = "lock-rules-0.5.4 and git 4";
 
 /// What [`compare_with`] found, as lines for people. Each can start with a package's name, which the pull
 /// request's author chose.
@@ -262,7 +263,7 @@ fn compare(old: &str, new: &str) -> Result<Report, String> {
 ///   thread's stack. That ends the process, and can't be caught. In these lines nothing is inside anything but
 ///   a text inside one list. The other way was a child process for each lockfile, with limits and a protocol
 ///   of its own, to survive a crash instead of ruling it out.
-///   lock-rules 0.5 still hands the parser any text, and such a file still ends the process.
+///   lock-rules refuses an inline table itself since 0.5.1, but hands the parser any other text.
 /// - **Long sources.** [`moved`] repeats a git dependency's source for each package that needs it, so a long one
 ///   costs far more than the file's size: with two of 100 KB in 507 KB, it made 400 MB of text. With two of
 ///   900 bytes it made 4 MB (2026-12-13). lock-rules itself refuses a name or version over 128 bytes and an
@@ -695,12 +696,54 @@ mod tests {
                     let line = |asked, who| format!("g git+https://x.example/g{asked}#{}, now for {who}", "a".repeat(40));
                     let lines = BTreeSet::from([line(nb, "x"), line(na, "y")]);
                     assert_eq!(moved(&packages(&before), &packages(&switched)), Vec::from_iter(lines), "{before}\n{switched}");
-                    // lock-rules may refuse the file. The check must not pass.
+                    // lock-rules finds each `g` by its source without the commit, so it cuts a source where mek does.
                     let verdict = judged(&Judge::new(), text(&before), text(&switched)).await;
-                    assert_ne!(verdict.conclusion, Conclusion::Success, "{before}\n{switched}\n{verdict:?}");
+                    assert_eq!(verdict.title, "A git dependency changed, not judged", "{before}\n{switched}\n{verdict:?}");
                 }
             }
         }
+    }
+
+    /// Cargo never writes this: `x` needs `g` from the branch `we`, and the only such source goes on after another `#`. Cut at
+    /// the first `#` it was found, and mek, which cuts at the last, saw no change in the switch (#549).
+    #[tokio::test]
+    async fn a_source_cut_at_another_hash_is_not_found() {
+        let crafted = |x: &str, y: &str| {
+            let locked = two_sources(3, x, y);
+            locked.replacen("?branch=we#", "?branch=we#ird#", 1)
+        };
+        let old = crafted("?branch=we", "?branch=main");
+        assert!(old.contains("?branch=we#ird#a") && old.contains("(git+https://x.example/g?branch=we)"), "{old}");
+        let verdict = judged(&Judge::new(), text(&old), text(&crafted("?branch=main", "?branch=we"))).await;
+        assert_eq!((verdict.conclusion, verdict.title.as_str()), (Conclusion::Failure, "Could not be judged"));
+        assert!(verdict.summary.contains("matches 0 packages"), "{}", verdict.summary);
+    }
+
+    /// What cargo refuses, or reads as another file than it looks, isn't judged: not after the change, nor before it.
+    #[tokio::test]
+    async fn a_lockfile_that_cargo_refuses_is_not_judged() {
+        let good = lockfile(&[("a", "1.0.0", "aa")]);
+        let twice = good.clone() + good.rsplit_once("\n\n").map_or("", |(_, last)| last).replacen("[[", "\n[[", 1).as_str();
+        for (bad, says) in [
+            (good.replace("1.0.0", "1.0"), "isn't one"),
+            (good.replace("name = \"a\"", "name = \"\""), "has no name"),
+            (twice, "is listed twice"),
+            (good.replace("version = 4\n", ""), "cargo's old format"),
+        ] {
+            for (old, new) in [(&good, &bad), (&bad, &good)] {
+                let verdict = judged(&Judge::new(), text(old), text(new)).await;
+                assert_eq!((verdict.conclusion, verdict.title.as_str()), (Conclusion::Failure, "Could not be judged"), "{new}");
+                assert!(verdict.summary.contains(says), "{}", verdict.summary);
+            }
+        }
+    }
+
+    /// A new lock-rules is another judge, so [`JUDGE`] must change with it.
+    #[test]
+    fn the_judges_name_has_the_lock_rules_the_workspace_locks() {
+        let locked = include_str!("../workspace-Cargo.lock");
+        let version = packages(locked).iter().find(|p| p.name == "lock-rules").map(|p| p.version.to_owned()).expect("locked");
+        assert!(JUDGE.starts_with(&format!("lock-rules-{version} ")), "{JUDGE}, {version}");
     }
 
     /// Cargo's step from version 3 to 4 escapes the branch and moves nothing. Another branch in that step is a change.

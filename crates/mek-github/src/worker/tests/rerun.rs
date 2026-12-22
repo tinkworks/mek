@@ -1,12 +1,12 @@
 //! "Re-run" from the webhook to the checks, with the fake GitHub.
 
 use super::{App, Machined, app, expected, lockfile, pipeline_app, posted_in};
-use crate::fake::{FakeGithub, Trouble, delivery, rerun_delivery, sha, sign, suite_delivery};
+use crate::fake::{FakeGithub, REPOSITORY, REPOSITORY_ID, Trouble, delivery, rerun_delivery, sha, sign, suite_delivery};
 use crate::pipeline::VERDICT;
 use crate::webhook::{Answer, Receiver, Signature};
 use mek_core::clock::lock;
 use mek_machines::job::{Ending, Phases, Report, Spec};
-use mek_runs::{MemStore, Outcome, Store};
+use mek_runs::{Call, Commit, Inputs, MemStore, NewRun, Opened, Outcome, Repository, Scope, Store};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -910,4 +910,123 @@ async fn a_rerun_builds_its_own_archive_and_its_shares_read_it() {
     assert!(gets(2).iter().all(|g| *g == second[0]), "round 2's shares read round 2's archive: {:?}", gets(2));
     assert!(!gets(2).is_empty(), "a share ran in round 2");
     assert!(gets(1).iter().all(|g| *g == first[0]));
+}
+
+/// The run of `sha(9)` that `app` has ended, as an older mek left it, `ended` or stopped before its end: its judge had
+/// another name, or none in the answer, and said `outcome` of the lockfile.
+async fn left_by_another_judge(app: &App, judge: Option<&str>, outcome: Outcome, ended: bool) -> Arc<dyn Store> {
+    let commit = |n| Commit::new(&sha(n)).expect("a commit");
+    let mut runs = app.worker.runs.recent(None).await.expect("runs");
+    let last = runs.pop().expect("the run");
+    let store = MemStore::default();
+    let about = NewRun {
+        repository: Repository { id: REPOSITORY_ID, name: REPOSITORY.to_owned() },
+        scope: Scope::Pull(5),
+        files: commit(9),
+        head: Some(commit(2)),
+        round: 1,
+    };
+    let boot = store.boot().await.expect("boot");
+    let Opened::New(held) = store.open(boot, &about).await.expect("open") else { panic!("a new store") };
+    for (job, _) in last.jobs {
+        let (mut inputs, mut answer) = (job.inputs, job.answer.expect("an answer"));
+        if job.function == "lockRules" {
+            // The judge is one of the inputs.
+            inputs = Some(Inputs::from_digest([7; 32]));
+            answer.outcome = outcome;
+            let value = answer.value.as_object_mut().expect("an object");
+            value.remove("judge").expect("it says who judged");
+            value.extend(judge.map(|judge| ("judge".to_owned(), judge.into())));
+        }
+        let call = Call::new(&job.function, job.arguments, job.machine, inputs).expect("a call");
+        let job = store.call(held, &call).await.expect("called");
+        store.finish(held, job.id, job.attempt, &answer).await.expect("finished");
+    }
+    if ended {
+        store.end(held, mek_runs::Ending::Done, "").await.expect("ended");
+    }
+    Arc::new(store)
+}
+
+/// After a deploy with a new judge, the next event judges the lockfile of a pull request whose run has ended, whatever
+/// the old one said, once. The other jobs keep their answers, a red one too (#554).
+#[tokio::test]
+async fn a_new_judge_judges_the_lockfile_of_an_ended_run_again() {
+    for (merged, now, before) in [("two", "failed", Outcome::Passed), ("three", "passed", Outcome::Failed)] {
+        for judge in [Some("lock-rules-0.1.0 and git 1"), None] {
+            for (after, refused) in [(0, 0), (0, 1), (0, 4), (1, 1), (1, 4), (2, 4)] {
+                let (app, machines) = ran(&[("test", &[Ending::Failed])], merged).await;
+                let store = left_by_another_judge(&app, judge, before, true).await;
+                app.github.forget_checks();
+                let mut later = app.another();
+                later.worker = later.worker.with_runs(store.clone());
+                later.worker.machines = Some(machines.clone());
+                if refused > 0 {
+                    // GitHub fails after the round began: the look is tried again, or the next event goes on with it.
+                    later.github.refuse(true, after, refused);
+                }
+                for action in ["synchronize", "edited", "edited"] {
+                    later.deliver(action);
+                    later.work().await;
+                }
+                assert_eq!(later.jobs(), ["test failed", "docs passed", &format!("lockRules {now}")]);
+                assert!(later.verdict().ends_with(" round 2"), "{}", later.verdict());
+                // Without its check, the round's own answer is posted again and nothing is judged.
+                later.github.forget_checks();
+                let read = later.github.files_read().len();
+                later.deliver("edited");
+                later.work().await;
+                assert!(later.verdict().ends_with(" round 2"), "{}", later.verdict());
+                assert_eq!((later.github.files_read().len(), machines.ran()), (read, vec![]), "refused {refused} after {after}");
+                assert_eq!(store.recent(None).await.expect("runs").len(), 2, "one round more");
+            }
+        }
+    }
+}
+
+/// The deploy stopped the run after the old judge had answered. The look that ends the run finds that, though the commit
+/// shows its verdict by then, and judges the lockfile again.
+#[tokio::test]
+async fn a_new_judge_judges_again_what_a_deploy_interrupted() {
+    let (app, machines) = ran(&[("test", &[Ending::Failed])], "two").await;
+    let store = left_by_another_judge(&app, None, Outcome::Passed, false).await;
+    app.github.forget_checks();
+    let mut later = app.another();
+    later.worker = later.worker.with_runs(store.clone());
+    later.worker.machines = Some(machines.clone());
+    for _ in 0..2 {
+        later.deliver("edited");
+        later.work().await;
+        let runs = store.recent(None).await.expect("runs");
+        assert!(runs.len() == 2 && runs.iter().all(|l| l.run.outcome.is_some()), "{runs:?}");
+        assert_eq!(later.jobs(), ["test failed", "docs passed", "lockRules failed"]);
+    }
+    assert_eq!(machines.ran(), Vec::<String>::new());
+    let ended: Vec<String> = later.posted(VERDICT).into_iter().filter(|v| v.starts_with("completed ")).collect();
+    assert!(ended.len() == 1 && ended[0].ends_with(" round 2"), "the old judge's answer is never the verdict: {ended:?}");
+}
+
+/// A press on another job doesn't keep what another judge said.
+#[tokio::test]
+async fn a_rerun_of_another_job_keeps_nothing_of_another_judge() {
+    let (app, machines) = ran(&[("test", &[Ending::Failed])], "three").await;
+    let store = left_by_another_judge(&app, None, Outcome::Failed, true).await;
+    let mut later = app.another();
+    later.worker = later.worker.with_runs(store);
+    later.worker.machines = Some(machines.clone());
+    later.press("mek / tests").await;
+    assert_eq!(machines.ran(), ["test"]);
+    assert_eq!(later.jobs(), ["test passed", "docs passed", "lockRules passed"]);
+}
+
+/// A `lockRules()` that judged nothing has no judge, so there is nothing to judge again.
+#[tokio::test]
+async fn a_lockfile_that_nobody_judged_gets_no_new_round() {
+    let app = pipeline_app("await lockRules({ when: false }); await lockRules({ second: \"b/Cargo.lock\" });", &lockfile("three"));
+    for action in ["opened", "edited", "edited"] {
+        app.deliver(action);
+        app.work().await;
+        app.github.forget_checks();
+    }
+    assert_eq!(app.worker.runs.recent(None).await.expect("runs").len(), 1);
 }

@@ -2,6 +2,7 @@
 //! was asked and waits, and which answers of the round before a new round keeps. `worker/rerun.rs` acts on it.
 
 use crate::api::{CHECK, Sha};
+use crate::lock::JUDGE;
 use crate::pipeline::{VERDICT, external_id, report_name};
 use crate::webhook::{EventRepository, Installation};
 use mek_core::clock::lock;
@@ -267,6 +268,14 @@ impl Reruns {
         }
     }
 
+    /// The look goes on with `round`, which nobody asked for: a new judge did. A look tried again finds it here, and
+    /// so knows that no job was asked for.
+    pub(crate) fn begins(&self, repository: &str, number: u64, head: &Sha, round: i32) {
+        let mut pulls = lock(&self.0);
+        let pull = pulls.entry((repository.to_owned(), number)).or_default();
+        pull.doing = Some(Asked { head: head.clone(), what: What::default(), round: Some(round) });
+    }
+
     /// Forgets what waits, when no look will come for it.
     pub(crate) fn forget(&self, repository: &str, number: u64) {
         let key = (repository.to_owned(), number);
@@ -341,10 +350,13 @@ pub(crate) fn names(id: &str, files: &Commit) -> bool {
 }
 
 /// Whether the verdict with this `id` speaks for its files: `runs`, the store's at that commit, has no newer round of
-/// them, nor one that hasn't ended. Without a run of them there is only the check to go by.
+/// them, nor one that hasn't ended or that another judge answered in. Without a run of them there is only the check to go by.
 pub(crate) fn speaks(runs: &[Listed], id: &str) -> bool {
     let newest = runs.iter().filter(|l| names(id, &l.run.about.files)).max_by_key(|l| l.run.about.round);
-    newest.is_none_or(|l| l.run.outcome.is_some() && with_round(without_round(id), l.run.about.round) == id)
+    newest.is_none_or(|l| {
+        let stale = l.jobs.iter().any(|(job, _)| judged_by_another(job));
+        l.run.outcome.is_some() && !stale && with_round(without_round(id), l.run.about.round) == id
+    })
 }
 
 /// Whether the run `open`, which goes on for `doing`, will answer a press for `what` on the check with this `id`.
@@ -361,6 +373,13 @@ pub(crate) fn will_answer(open: &Listed, doing: &What, what: &What, id: Option<&
     // The first round runs every job; a later one for all runs what didn't pass.
     let passed = id.is_some_and(|id| without_round(id).ends_with(" passed"));
     round == 1 || ((doing.all || !what.all) && (what.names.is_subset(&doing.names) || (doing.all && !passed)))
+}
+
+/// Whether another judge than this mek's ([`JUDGE`]) gave `job` its answer about a lockfile (#554). An answer from before
+/// they said who judged counts as another's. `Skipped` and `NoAnswer` are nobody's opinion.
+pub(crate) fn judged_by_another(job: &Job) -> bool {
+    let judged = |answer: &Answer| matches!(answer.outcome, Outcome::Passed | Outcome::Failed) && answer.value["judge"] != JUDGE;
+    job.function == "lockRules" && job.answer.as_ref().is_some_and(judged)
 }
 
 /// A round after the first: what was asked, and the jobs of the round before.
@@ -391,6 +410,9 @@ impl Again {
             return None;
         }
         let before = self.before.iter().find(|b| b.function == job.function && b.arguments == job.arguments)?;
+        if judged_by_another(before) {
+            return None;
+        }
         let answer = before.answer.as_ref()?;
         let keep = match answer.outcome {
             Outcome::Passed => before.inputs.is_none() && job.inputs.is_none() && !before.taken_back && (own || !before.machine),
