@@ -312,7 +312,8 @@ copied from the round before. A fork still gets no machine.
   who judged. At the next event of an open pull request whose run has ended, an answer of another judge gets the files
   a new round, as if someone had asked for that job alone: it is judged again, and every other job keeps its answer as
   after a press. If mek restarts in the middle of that round, it goes on as any round does (above). A merge group has no
-  rounds, so its ended run stays as it is.
+  rounds, so a run of it that has ended, or that the deploy interrupted after `lockRules()` had answered, keeps the
+  old judge's answer.
 - *The repository is renamed:* mek finds a commit's runs by the repository's name, so a press then finds no later round
   and posts the first round's verdict. Push a commit instead.
 

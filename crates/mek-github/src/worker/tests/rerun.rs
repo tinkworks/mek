@@ -1002,6 +1002,8 @@ async fn a_new_judge_judges_again_what_a_deploy_interrupted() {
         assert_eq!(later.jobs(), ["test failed", "docs passed", "lockRules failed"]);
     }
     assert_eq!(machines.ran(), Vec::<String>::new());
+    let ended: Vec<String> = later.posted(VERDICT).into_iter().filter(|v| v.starts_with("completed ")).collect();
+    assert!(ended.len() == 1 && ended[0].ends_with(" round 2"), "the old judge's answer is never the verdict: {ended:?}");
 }
 
 /// A press on another job doesn't keep what another judge said.

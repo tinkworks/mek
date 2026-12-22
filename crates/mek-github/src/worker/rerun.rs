@@ -185,7 +185,8 @@ impl<S: Sleeper> Worker<S> {
         let last = newest.map_or(1, |l| l.run.about.round);
         let ended = newest.is_some_and(|l| l.run.outcome.is_some());
         let mut asked = self.reruns.asked(repository, number, head);
-        if asked.is_none()
+        // A look that goes on with an open round has its answer once that round has ended.
+        if asked.as_ref().is_none_or(|asked| asked.round == Some(last))
             && ended
             && let Some(next) = last.checked_add(1)
             && newest.is_some_and(|l| l.jobs.iter().any(|(job, _)| judged_by_another(job)))
