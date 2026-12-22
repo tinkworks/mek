@@ -19,6 +19,11 @@ provider's calls), `boot and report` (what the machine's own phases leave: its b
 `fetch phase`, the `command`, and `settle` (stopping the machine and settling its booking). The check's value has
 the same numbers as `phases` and `timing`.
 
+What looks like a secret in a job's log or in its report's summary shows as `[masked]`: mek masks both before it
+stores the answer, and cuts the log to its last 48 KiB after that (`crates/mek-github/src/scrub.rs` lists what it
+looks for). It is no guarantee, so a job shouldn't print a secret. An answer stored by a mek before this is masked
+each time it is shown. A check already posted on GitHub stays as it was.
+
 `test({ on: "mac" })` runs the same spec on the repository owner's own Mac, through a runner that asks mek for
 work ([runners.md](runners.md)): nothing is booked, as it costs mek nothing. With no runner of the owner's
 online, it answers at once with no machine. `on: "fly"` is the default.
