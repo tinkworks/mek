@@ -3,7 +3,7 @@
 //! Access is configured and there is a run store, so a run's names and summaries never reach a stranger.
 //!
 //! `?repo=owner/name` shows one repository's. The checks on GitHub carry the same verdicts
-//! (`mek_github::run_verdict`, `job_verdict`); this page adds the times and the run's push-to-verdict.
+//! (`mek_github::run_verdict`, `job_title`); this page adds the times and the run's push-to-verdict.
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::state::AppState;
@@ -119,8 +119,8 @@ fn run(out: &mut String, l: &Listed) {
 fn row(out: &mut String, job: &Job, times: Times) {
     let (conclusion, title) = match &job.answer {
         Some(_) => {
-            let v = mek_github::job_verdict(job);
-            (v.conclusion.as_str(), escape(&v.title))
+            let (conclusion, title) = mek_github::job_title(job);
+            (conclusion.as_str(), escape(&title))
         }
         None => ("running", String::new()),
     };

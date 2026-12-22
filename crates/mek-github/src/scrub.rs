@@ -7,12 +7,23 @@
 //! the job prints) is masked by neither. So the shapes such values take are replaced with [`MASK`]:
 //!
 //! - tokens with a known start ([`PREFIXES`]): GitHub's, AWS access keys, Slack's, GitLab's, Fly's, Google's, JWTs;
-//! - a PEM private key block, from its `-----BEGIN` line through its `-----END` line, or to the log's end;
+//! - a PEM private key block, from its `-----BEGIN` line through its `-----END` line, or to the log's end, and then
+//!   [`UNENDED`] says so;
 //! - the value after a name with one of the ends in [`NAMES`] and an `=` or a `:`, or after a `--` flag so named;
 //!   the word after `Bearer`; what an `Authorization` or `Cookie` header holds; the user and password in a URL;
 //! - a run of at least 32 hex digits, but not of exactly 40, a commit's id, nor a digest that is named as one
 //!   (`sha256:…`); and a run of at least 32 base64 characters with a capital, a small letter and a digit in it,
 //!   with the shorter lines that end it when it is wrapped.
+//!
+//! Four things a reader needs look like that and stay:
+//!
+//! - tear's replay value after `PBT_REPLAY=`, when its frame and checksum are right ([`is_replay`]);
+//! - a Rust symbol, as a linker prints it: a whole legacy one with its hash, or a whole v0 one ([`in_symbol`]). A
+//!   secret would have to be a name within a symbol; a token with a known start is masked there too;
+//! - the right side of `key == other`, when it is a name in a program ([`Line::is_compared`]). A secret would have to
+//!   stand there without quotes, in letters alone, each word of it all small or all capitals;
+//! - the files after `--key` in mek's own `mek tool once` ([`own_keys`]). A secret would have to be the directory of a
+//!   `Cargo.lock` or a `rust-toolchain`.
 //!
 //! Terminal colors, control and invisible characters and bytes that are no UTF-8 are taken out first: within a
 //! token they would hide it. Work and memory stay in proportion to the log, whatever is in it.
@@ -21,6 +32,10 @@
 //! (docs/platform.md), replaces it when it lands.
 
 #![deny(clippy::arithmetic_side_effects)]
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use std::borrow::Cow;
 
 /// What a masked value is replaced with.
 pub(crate) const MASK: &str = "[masked]";
@@ -73,6 +88,19 @@ const MIN_RUN: usize = 32;
 /// How far into a URL a password with a `/` in it is looked for.
 const MAX_USERINFO: usize = 256;
 
+/// The fewest bytes of a line with something to mask, unless the lines before say so: `key=x`, `://a@`.
+const SHORTEST: usize = 5;
+
+/// How mek's own command for each cargo job starts, as the log quotes it, and the files it names (`commands.rs`).
+const ONCE: &str = "`mek tool once";
+const ONCE_KEYS: &[&str] = &["Cargo.lock", "rust-toolchain", "rust-toolchain.toml"];
+
+/// The longest right side of a `==` that stays.
+const MAX_COMPARED: usize = 64;
+
+/// The last line of a text that ends within a private key, when lines were left out for it.
+const UNENDED: &str = "[masked] The rest is hidden: a private key begins above, and no line ends it.\n";
+
 /// `log` with what looks like a secret replaced with [`MASK`].
 pub(crate) fn scrub(log: &str) -> String {
     scrub_tail(log.as_bytes(), usize::MAX).0
@@ -86,11 +114,14 @@ pub(crate) fn scrub_tail(log: &[u8], max: usize) -> (String, bool) {
     let mut out = String::new();
     let mut cut = false;
     for line in log.split_inclusive(|b| *b == b'\n') {
-        masker.line(&clean(&String::from_utf8_lossy(line)), &mut out);
+        masker.line(&readable(line), &mut out);
         // Now and then, so that what is kept stays small and is moved seldom.
         if out.len() > max.saturating_mul(4) {
             cut |= keep_end(&mut out, max);
         }
+    }
+    if masker.hidden {
+        out.push_str(UNENDED);
     }
     cut |= keep_end(&mut out, max);
     (out, cut)
@@ -105,6 +136,15 @@ fn keep_end(out: &mut String, max: usize) -> bool {
     let next = rest.find('\n').map(|end| end.saturating_add(1)).filter(|next| !whole && *next < rest.len());
     out.drain(..at.saturating_add(next.unwrap_or(0)));
     true
+}
+
+/// `line` as [`clean`] leaves it; most lines are plain ASCII and stay as they are.
+fn readable(line: &[u8]) -> Cow<'_, str> {
+    let plain = line.iter().all(|b| matches!(b, b' '..=b'~' | b'\t' | b'\r' | b'\n'));
+    match std::str::from_utf8(line) {
+        Ok(line) if plain => Cow::Borrowed(line),
+        _ => Cow::Owned(clean(&String::from_utf8_lossy(line))),
+    }
 }
 
 /// `line` without what a reader doesn't see: terminal escapes, control characters but for tabs and line ends,
@@ -153,6 +193,8 @@ fn visible(text: &str, out: &mut String) {
 struct Masker {
     /// Within a private key block.
     in_key: bool,
+    /// A line that isn't blank was left out of the block that is open.
+    hidden: bool,
     /// The line before was one masked run and nothing else, all hex digits or not: a wrapped secret may go on.
     wrapped: Option<Wrapped>,
 }
@@ -167,6 +209,10 @@ impl Masker {
     /// Puts `line`, its secrets masked, after `out`.
     fn line(&mut self, line: &str, out: &mut String) {
         let (text, end) = line.strip_suffix('\n').map_or((line, ""), |text| (text, "\n"));
+        if text.len() < SHORTEST && !self.in_key && self.wrapped.is_none() {
+            out.push_str(line);
+            return;
+        }
         let last = |what| text.rfind(what);
         // Whether a block that is open in this line is still open after it.
         let open = match (last("-----BEGIN"), last("-----END")) {
@@ -175,6 +221,7 @@ impl Masker {
         };
         if self.in_key {
             self.in_key = open;
+            self.hidden = open && (self.hidden || !text.trim().is_empty());
             return;
         }
         let begin = text.find("-----BEGIN").filter(|at| text.get(*at..).is_some_and(|rest| rest.contains("PRIVATE KEY")));
@@ -323,10 +370,42 @@ impl Line<'_> {
         }
     }
 
+    /// Whether ` == ` and a name in a program follow a name that ends at `end`: `key == other`, `token == self.token`.
+    /// What is quoted, has a digit, or mixes small letters and capitals in a word is no such name.
+    fn is_compared(&self, end: usize) -> bool {
+        let Some(right) = self.text.get(end..).and_then(|rest| rest.strip_prefix(" == ")) else { return false };
+        let stops = |b: &u8| b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}');
+        let len = right.bytes().take(MAX_COMPARED.saturating_add(1)).position(|b| stops(&b)).unwrap_or(right.len());
+        let Some(name) = right.get(..len).filter(|name| name.len() <= MAX_COMPARED) else { return false };
+        // A message quotes code in backticks.
+        let name = name.strip_suffix('`').unwrap_or(name);
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'.' | b':' | b'('))
+            && name
+                .split(['_', '.', ':', '('])
+                .all(|word| word.bytes().all(|b| b.is_ascii_lowercase()) || word.bytes().all(|b| b.is_ascii_uppercase()))
+    }
+
     /// Whether only what may stand before a variable's assignment is before `at`.
     fn starts_line(&self, at: usize) -> bool {
         at < 32 && matches!(self.text.get(..at).map(str::trim), Some("" | "+" | "export" | "declare -x"))
     }
+}
+
+/// Where the `--key FILE`s end that directly follow the line's first [`ONCE`], each file one of [`ONCE_KEYS`], in a
+/// directory or not. 0 without one. What another program is given as its `--key` comes after that or has no `ONCE`.
+fn own_keys(text: &str) -> usize {
+    let Some((_, mut rest)) = text.split_once(ONCE) else { return 0 };
+    while let Some(given) = rest.strip_prefix(" --key ") {
+        let (file, _) = given.split_once(' ').unwrap_or((given, ""));
+        let name = file.rsplit_once('/').map_or(file, |(_, name)| name);
+        let path = file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'));
+        if !path || !ONCE_KEYS.contains(&name) {
+            break;
+        }
+        rest = given.get(file.len()..).unwrap_or_default();
+    }
+    text.len().saturating_sub(rest.len())
 }
 
 /// The byte ranges of values named as secrets, of headers that hold one, and of the word after `Bearer`.
@@ -334,6 +413,12 @@ fn named_values(text: &str) -> Vec<(usize, usize)> {
     let lower = text.to_ascii_lowercase();
     let line = Line { text, lower: lower.as_bytes() };
     let mut out: Vec<(usize, usize)> = Vec::new();
+    // Without one of these a name has no value: most short lines are done here.
+    let assigns = text.bytes().any(|b| matches!(b, b'=' | b':'));
+    let flags = text.contains('-') && text.contains("--");
+    let names = if assigns || flags { NAMES } else { &[] };
+    let headers = if assigns { HEADERS } else { &[] };
+    let own = if flags { own_keys(text) } else { 0 };
     // A name's values, in order. One that starts within the last isn't read: it is masked, and reading every one
     // to the line's end would take time in the square of a long line's length.
     let mut each = |name: &str, value: &dyn Fn(usize, usize) -> Option<(usize, Until)>| {
@@ -346,8 +431,11 @@ fn named_values(text: &str) -> Vec<(usize, usize)> {
             }
         }
     };
-    for name in NAMES {
+    for name in names {
         each(name, &|at, end| {
+            if line.is_compared(end) {
+                return None;
+            }
             if let Some(start) = line.assigned(end) {
                 let variable = line.byte(end) == Some(b'=') && line.starts_line(line.word_start(at));
                 return Some((start, if variable { Until::Space } else { Until::Separator }));
@@ -355,10 +443,10 @@ fn named_values(text: &str) -> Vec<(usize, usize)> {
             // `--token VALUE`, but not `--token --other`.
             let start = line.skip(end, b" \t");
             let flag = start > end && lower.get(line.word_start(at)..).is_some_and(|word| word.starts_with("--"));
-            (flag && line.byte(start) != Some(b'-')).then_some((start, Until::Separator))
+            (flag && start >= own && line.byte(start) != Some(b'-')).then_some((start, Until::Separator))
         });
     }
-    for name in HEADERS {
+    for name in headers {
         each(name, &|at, end| {
             let start = line.assigned(end)?;
             let quote = line.word_start(at).checked_sub(1).and_then(|i| line.byte(i)).filter(|b| matches!(b, b'"' | b'\''));
@@ -400,6 +488,9 @@ fn runs(line: &str) -> Vec<(usize, usize)> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut at = 0usize;
+    // The end of the last legacy symbol, which `$` and `.` part into several runs, and how far one was looked for: a
+    // start within that isn't tried, so that a line of many starts is read once.
+    let (mut symbol, mut read) = (0usize, 0usize);
     while at < bytes.len() {
         if !bytes.get(at).copied().is_some_and(token_byte) {
             at = at.saturating_add(1);
@@ -410,7 +501,13 @@ fn runs(line: &str) -> Vec<(usize, usize)> {
             at = at.saturating_add(1);
         }
         let run = line.get(start..at).unwrap_or_default();
-        if run.len() < MIN_AFTER_PREFIX {
+        if let Some(names) = run.strip_prefix("__ZN").or_else(|| run.strip_prefix("_ZN")).filter(|_| start >= read) {
+            let names = at.saturating_sub(names.len());
+            let (len, whole) = legacy_names(line.get(names..).unwrap_or_default());
+            read = names.saturating_add(len);
+            symbol = if whole { read } else { symbol };
+        }
+        if run.len() < MIN_AFTER_PREFIX || run.strip_prefix("PBT_REPLAY=").is_some_and(is_replay) {
             continue;
         }
         let known = PREFIXES.iter().filter_map(|prefix| {
@@ -421,13 +518,66 @@ fn runs(line: &str) -> Vec<(usize, usize)> {
         // In `NAME=value` only the value is looked at for hex digits, and masked.
         let name = run.trim_end_matches('=').rfind('=').map_or(0, |i| i.saturating_add(1));
         let value = start.saturating_add(name);
-        let random = run.len() >= MIN_RUN && looks_random(run, run.get(name..).unwrap_or_default(), line.get(..value).unwrap_or_default());
+        let random = run.len() >= MIN_RUN
+            && !in_symbol(run, at, symbol)
+            && looks_random(run, run.get(name..).unwrap_or_default(), line.get(..value).unwrap_or_default());
         // The start of a known token can be in the middle of longer base64 by chance.
         if let Some(from) = known.into_iter().chain(random.then_some(value)).min() {
             out.push((from, at));
         }
     }
     out
+}
+
+/// Whether `value` is a whole replay value of tear's (`tpbt2_`): base64 of `TPBT`, the version 2, a flag byte, a seed of
+/// 8 bytes, the choices, and the CRC-32C of all that. Another value passes by chance less than once in 2^64.
+fn is_replay(value: &str) -> bool {
+    let Some(bytes) = value.strip_prefix("tpbt2_").and_then(|frame| URL_SAFE_NO_PAD.decode(frame).ok()) else { return false };
+    let Some((frame, sum)) = bytes.split_last_chunk::<4>() else { return false };
+    frame.len() >= 14 && frame.starts_with(b"TPBT\x02") && crc32c(frame) == u32::from_be_bytes(*sum)
+}
+
+/// The Castagnoli CRC of 32 bits.
+fn crc32c(bytes: &[u8]) -> u32 {
+    let bit = |crc: u32, _| if crc & 1 == 1 { (crc >> 1) ^ 0x82f6_3b78 } else { crc >> 1 };
+    !bytes.iter().fold(u32::MAX, |crc, b| (0..8).fold(crc ^ u32::from(*b), bit))
+}
+
+/// Whether the run of token bytes that ends at `end` is a part of a legacy symbol that ends at `symbol`, or a whole v0
+/// symbol (`_R…`); either may have an offset after it, `+0x1f`.
+fn in_symbol(run: &str, end: usize, symbol: usize) -> bool {
+    let offset = run.rsplit_once("+0x").filter(|(_, hex)| (1..=8).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    let name = offset.map_or(run, |(name, _)| name);
+    let end = end.saturating_sub(run.len()).saturating_add(name.len());
+    // macOS puts one more `_` before a symbol. Only letters, digits and `_`: what the crate takes after a `.` is no symbol.
+    let v0 = name.strip_prefix('_').filter(|rest| rest.starts_with("_R")).unwrap_or(name);
+    end <= symbol
+        // Something in a crate (`N`) or an instance of it (`I`). The other kinds are parts of a symbol, and a crate
+        // alone is what a random value is likeliest to read as.
+        || ((v0.starts_with("_RN") || v0.starts_with("_RI"))
+            && v0.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && rustc_demangle::try_demangle(v0).is_ok())
+}
+
+/// How much of `text`, what follows a `_ZN`, reads as a legacy Rust symbol, and whether that is a whole one: names that
+/// each say their length, the last one `h` and 16 hex digits, and `E`.
+fn legacy_names(text: &str) -> (usize, bool) {
+    let (mut at, mut last) = (0usize, "");
+    let mut next = |at: usize| {
+        let rest = text.get(at..)?;
+        let digits = rest.bytes().take(5).take_while(u8::is_ascii_digit).count();
+        let len: usize = rest.get(..digits)?.parse().ok()?;
+        last = rest.get(digits..)?.get(..len)?;
+        at.checked_add(digits)?.checked_add(len)
+    };
+    while let Some(end) = next(at) {
+        at = end;
+    }
+    let hash = last.strip_prefix('h').unwrap_or_default();
+    let hashed = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let named = |names: &str| names.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'));
+    let whole = hashed && text.get(at..).is_some_and(|rest| rest.starts_with('E')) && text.get(..at).is_some_and(named);
+    (at.saturating_add(usize::from(whole)), whole)
 }
 
 /// Whether `value` is at least [`MIN_RUN`] hex digits but no commit's id (40) and no named digest, or `run`, which
@@ -505,7 +655,233 @@ mod tests {
         let log = format!("step 1\nkey: -----BEGIN RSA PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\nstep 2\n");
         assert_eq!(scrub(&log), format!("step 1\nkey: {MASK}\nstep 2\n"));
         let cut = format!("step 1\n-----BEGIN OPENSSH PRIVATE KEY-----\n{body}");
-        assert_eq!(scrub(&cut), format!("step 1\n{MASK}\n"));
+        assert_eq!(scrub(&cut), format!("step 1\n{MASK}\n{UNENDED}"));
+    }
+
+    /// A failed test that prints a key's first line hides what comes after it, and the text says so (#556).
+    #[test]
+    fn a_key_without_its_end_says_that_the_rest_is_hidden() {
+        let begin = "-----BEGIN PRIVATE KEY-----";
+        let log = format!("ok\n  left: \"{begin}\"\n right: \"\"\n\ntest result: FAILED\n");
+        let shown = format!("ok\n  left: \"{MASK}\n{UNENDED}");
+        assert_eq!(scrub(&log), shown);
+        assert_eq!(scrub(&scrub(&log)), shown, "masked again it stays");
+        assert_eq!(scrub_tail(log.as_bytes(), UNENDED.len()), (UNENDED.to_owned(), true), "it is in the log's end");
+        // Nothing was left out, or the block ended.
+        for whole in [begin.to_owned(), format!("{begin}\n \n"), format!("{begin}\nQUJD\n-----END PRIVATE KEY-----\nok\n")] {
+            assert!(!scrub(&whole).contains(UNENDED), "{whole}");
+        }
+        let two = format!("{begin}\nQUJD\n-----END PRIVATE KEY-----\n{begin}\n");
+        assert_eq!(scrub(&two), format!("{MASK}\n{MASK}\n"), "the second block hid nothing");
+    }
+
+    /// tear's own replay value: what its failure report prints, and what `PBT_REPLAY` takes.
+    fn replay() -> String {
+        let tape = tear_pbt::tape::PlainTape::default();
+        tear_pbt::token::encode_token(0x5EED_5EED_5EED_5EED, &tape)
+    }
+
+    #[test]
+    fn a_replay_value_stays() {
+        let token = replay();
+        assert!(token.len() >= MIN_RUN && token.starts_with("tpbt2_"), "{token}");
+        for line in [
+            format!("  Replay natively:   PBT_REPLAY={token} cargo test props::a_key_is_read"),
+            format!("PBT_REPLAY={token}"),
+            format!("run `PBT_REPLAY={token}`"),
+        ] {
+            assert_eq!(scrub(&line), line);
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_replay_value_is_masked() {
+        let token = replay();
+        let github = format!("ghp_{}", "Z1b2Y3d4".repeat(5));
+        let mut changed = token.clone();
+        let last = if changed.pop() == Some('A') { 'Q' } else { 'A' };
+        changed.push(last);
+        for (name, value) in [
+            ("PBT_REPLAY", format!("tpbt2_{}", "Z1b2Y3d4".repeat(5))),
+            ("PBT_REPLAY", "Z1b2Y3d4".repeat(5)),
+            ("PBT_REPLAY", github.clone()),
+            ("PBT_REPLAY", format!("tpbt2_{github}")),
+            ("PBT_REPLAY", format!("{token}{github}")),
+            ("PBT_REPLAY", format!("{token}=")),
+            ("PBT_REPLAY", format!("{token}/{github}")),
+            ("PBT_REPLAY", changed),
+            ("PBT_REPLAY", token[..token.len() - 4].to_owned()),
+            ("PBT_REPLAY", token.replace("tpbt2_", "tpbt1_")),
+            ("MY_PBT_REPLAY", token.clone()),
+            ("PBT_REPLAY_TOKEN", token.clone()),
+            ("REPLAY", token.clone()),
+        ] {
+            let shown = scrub(&format!("{name}={value} cargo test"));
+            assert!(shown.contains(MASK) && !shown.contains(&value), "{name}={value}: {shown}");
+        }
+        assert!(!scrub(&format!("a {token} b")).contains(&token), "without its name");
+        assert_eq!(scrub(&format!("PBT_REPLAY={token},{github}")), format!("PBT_REPLAY={token},{MASK}"));
+    }
+
+    /// From what rustc 1.100.1 and the linkers of macOS and Linux print of a program that calls what isn't there.
+    const V0: &str = "_RNvMNtCs8nJtbtylot8_1l5outerINtB2_7Reader2INtNtCsknDr5v74dwp_5alloc3vec3VechEE18next_value_of_kindB4_";
+    const LEGACY: &str = "_ZN4core3ptr67drop_glue$LT$l..outer..Reader2$LT$alloc..vec..Vec$LT$u8$GT$$GT$$GT$17h6259884de95c9568E";
+    const CALL_ONCE: &str = "_ZN4core3ops8function6FnOnce9call_once17h264ec10ccb021f8fE";
+
+    #[test]
+    fn a_linkers_symbols_stay() {
+        for symbol in [V0, LEGACY, CALL_ONCE] {
+            for line in [
+                format!("rust-lld: error: undefined symbol: {symbol}"),
+                format!("            _{symbol} in l.61a3be0bd82d7388-cgu.0.rcgu.o"),
+                format!("  \"_{symbol}\", referenced from:"),
+                format!("l.rs:(.text.{symbol}+0x1c): undefined reference to `{symbol}'"),
+                format!("/usr/bin/ld: l.o: in function `{symbol}':"),
+                format!("{symbol}.llvm.1234567890123456789"),
+            ] {
+                assert_eq!(scrub(&line), line);
+            }
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_symbol_is_masked() {
+        let random = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+        let github = format!("ghp_{}", "Z1b2Y3d4".repeat(5));
+        for word in [
+            format!("_R{random}"),
+            format!("_RNv{random}"),
+            format!("_ZN{random}"),
+            format!("_ZN{random}E"),
+            // Names, but no hash, or one that is none.
+            format!("_ZN36{random}E"),
+            format!("_ZN36{random}17hA259884de95c9568E"),
+            format!("_ZN36{random}16h259884de95c9568E"),
+            format!("_ZN38a:{random}17h6259884de95c9568E"),
+            // A length that isn't the name's.
+            format!("_ZN35{random}17h6259884de95c9568E"),
+            format!("_RNvC1l35{random}"),
+            format!("_RC36{random}"),
+            format!("_RMC36{random}l"),
+            format!("_RYlC36{random}"),
+            // More than a symbol.
+            format!("{V0}{random}"),
+            format!("{CALL_ONCE}{random}"),
+            format!("{V0}/{random}"),
+            format!("{V0}.{random}"),
+            format!("{CALL_ONCE}.{random}"),
+            format!("{V0}+0x{random}"),
+            format!("{V0}+0x123456789"),
+            format!("x{CALL_ONCE}"),
+            format!("X={V0}"),
+            // A token with a known start within a name.
+            format!("_ZN{}{github}17h6259884de95c9568E", github.len()),
+            format!("_RNvC1l{}{github}", github.len()),
+        ] {
+            let shown = scrub(&format!("symbol {word} here"));
+            assert!(shown.contains(MASK) && !shown.contains(random) && !shown.contains(&github), "{word}: {shown}");
+        }
+        assert_eq!(scrub(&format!("api_key: {V0}")), format!("api_key: {MASK}"));
+        assert_eq!(scrub(&format!("{random}\n{V0}\n")), format!("{MASK}\n{MASK}\n"), "a wrapped secret goes on");
+    }
+
+    #[test]
+    fn the_right_side_of_a_comparison_stays() {
+        for line in [
+            "assertion failed: key == other",
+            "assertion failed: self.token == expected_token.as_str()",
+            "assert!(key == EMPTY_KEY);",
+            "    if key == map::first(a) {",
+            "error: `key == other`",
+        ] {
+            assert_eq!(scrub(line), line);
+        }
+    }
+
+    #[test]
+    fn what_a_name_is_compared_with_is_masked_unless_it_is_a_name() {
+        let long = "x".repeat(MAX_COMPARED + 1);
+        for (line, left) in [
+            ("token == \"hunter\"", "token == \"[masked]\""),
+            ("token == 'hunter'", "token == '[masked]'"),
+            ("token == \\\"hunter\\\"", "token == \\\"[masked]\""),
+            ("token == hunter2", "token == [masked]"),
+            ("token == hunTer", "token == [masked]"),
+            ("token == Hunter", "token == [masked]"),
+            ("token == hunter-value", "token == [masked]"),
+            ("token == hunter`value", "token == [masked]"),
+            ("token == hunter=", "token == [masked]"),
+            ("token == hünter", "token == [masked]"),
+            ("token == from(\"hunter\")", "token == [masked])"),
+            ("token==hunter", "token==[masked]"),
+            ("token= =hunter", "token= =[masked]"),
+            ("token = hunter", "token = [masked]"),
+            ("token === hunter", "token === [masked]"),
+            ("token ==  hunter", "token ==  [masked]"),
+            ("token => hunter", "token => [masked]"),
+            ("\"token\" == hunter", "\"token\" == [masked]"),
+            ("token == LONG", "token == [masked]"),
+            ("token == key=hunter", "token == [masked]"),
+            ("authorization == hunter", "authorization == [masked]"),
+        ] {
+            assert_eq!(scrub(&line.replace("LONG", &long)), left, "{line}");
+        }
+        // What masks by its own shape still does.
+        let hex = "abcdefab".repeat(4);
+        assert_eq!(scrub(&format!("token == {hex}")), format!("token == {MASK}"));
+    }
+
+    /// The files that name the cache of mek's own `cargo fetch`, in the log of most cargo jobs.
+    #[test]
+    fn the_keys_of_meks_own_command_stay() {
+        let options = serde_json::json!({ "workspace": "desktop" });
+        let command = crate::commands::command("test", options.as_object()).expect("a command");
+        let once: Vec<String> = command.prepare.iter().map(|argv| argv.join(" ")).filter(|line| line.contains(" once ")).collect();
+        assert!(once.len() >= 2 && once.iter().all(|line| line.contains("--key ")), "{once:?}");
+        let other = "mek tool once --key desktop/Cargo.lock --key rust-toolchain --stamp CARGO_HOME -- sh -c cargo fetch".to_owned();
+        for line in once.iter().chain([&other]).map(|line| format!("mek job: `{line}` took 0.25 s")) {
+            assert_eq!(scrub(&line), line);
+        }
+    }
+
+    #[test]
+    fn the_key_of_another_command_is_masked() {
+        for (line, left) in [
+            ("tool --key Cargo.lock", "tool --key [masked]"),
+            ("`tool once --key Cargo.lock`", "`tool once --key [masked]"),
+            ("mek tool once --key Cargo.lock", "mek tool once --key [masked]"),
+            ("`mek tool other --key Cargo.lock`", "`mek tool other --key [masked]"),
+            ("`mek tool once --key hunter`", "`mek tool once --key [masked]"),
+            ("`mek tool once --key hunter/x --key Cargo.lock x`", "`mek tool once --key [masked] --key [masked] x`"),
+            ("`mek tool once --key Cargo.lock2 x`", "`mek tool once --key [masked] x`"),
+            ("`mek tool once --key hun:ter/Cargo.lock x`", "`mek tool once --key [masked] x`"),
+            ("`mek tool once --key=Cargo.lock x`", "`mek tool once --key=[masked] x`"),
+            ("`mek tool once --token Cargo.lock x`", "`mek tool once --token [masked] x`"),
+            (
+                "`mek tool once --key Cargo.lock --stamp X -- sign --key rust-toolchain x`",
+                "`mek tool once --key Cargo.lock --stamp X -- sign --key [masked] x`",
+            ),
+            (
+                "`mek tool once --key Cargo.lock x` `mek tool once --key Cargo.lock x`",
+                "`mek tool once --key Cargo.lock x` `mek tool once --key [masked] x`",
+            ),
+        ] {
+            assert_eq!(scrub(line), left);
+        }
+        let token = format!("ghp_{}", "Z1b2Y3d4".repeat(5));
+        assert!(!scrub(&format!("`mek tool once --key {token}/Cargo.lock x`")).contains(&token));
+    }
+
+    /// The shortest line of each kind that has something to mask: none is passed over for its length.
+    #[test]
+    fn short_lines_are_masked() {
+        for (line, left) in [("key=x", "key=[masked]"), ("pwd:x", "pwd:[masked]"), ("://a@", "://[masked]@"), ("--key x", "--key [masked]")]
+        {
+            assert_eq!(scrub(line), left);
+        }
+        let run = "0123456789ab".repeat(5);
+        assert_eq!(scrub(&format!("{run}\nab\n\nab\n")), format!("{MASK}\n{MASK}\n\nab\n"), "the end of a wrapped secret, and after it");
+        assert_eq!(scrub("-----BEGIN PRIVATE KEY-----\nab\n\n-----END PRIVATE KEY-----\nab\n"), format!("{MASK}\nab\n"));
     }
 
     #[test]
@@ -643,6 +1019,20 @@ mod tests {
             "\x1b]",
             "-",
             "Some(\"key:",
+            "`mek tool once --key Cargo.lock",
+            " --key Cargo.lock",
+            "PBT_REPLAY=tpbt2_",
+            "PBT_REPLAY=tpbt2_AAAA ",
+            "key == ",
+            "key == a",
+            "key == a(\"",
+            "_ZN",
+            "._ZN4",
+            "._ZN9xxxx",
+            "._ZN1a1a",
+            "_RNvC",
+            " _RNvC1a",
+            " _RB_",
         ] {
             let line = part.repeat((1 << 20) / part.len());
             assert!(scrub_tail(line.as_bytes(), 1_000).0.len() <= 1_000, "{part}");
@@ -698,6 +1088,11 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----",
             "-----END PRIVATE KEY-----",
             "word",
+            " == ",
+            "PBT_REPLAY=tpbt2_",
+            "_ZN1a17h0123456789abcdefE",
+            "_RNvC1a1b",
+            "+0x",
         ];
 
         fn text(choices: &[u64]) -> String {

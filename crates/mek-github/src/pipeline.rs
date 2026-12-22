@@ -178,13 +178,15 @@ pub fn check_name(job: &Job) -> String {
     }
 }
 
-/// What a job's check says.
-pub fn job_verdict(job: &Job) -> Verdict {
+/// What a job's check concludes, and its title. Unlike [`job_verdict`] it reads no summary, so it masks none.
+pub fn job_title(job: &Job) -> (Conclusion, String) {
     let Some(answer) = &job.answer else {
         // An advisory job nobody waited for has no answer when its `report` check is posted: neutral, as with its failure.
-        let (conclusion, title) =
-            if job.advisory() { (Conclusion::Neutral, "Advisory: No answer") } else { (Conclusion::Failure, "No answer") };
-        return Verdict::new(conclusion, title, "The run ended without an answer for this job.");
+        return if job.advisory() {
+            (Conclusion::Neutral, "Advisory: No answer".to_owned())
+        } else {
+            (Conclusion::Failure, "No answer".to_owned())
+        };
     };
     let conclusion = match answer.outcome {
         Outcome::Passed if answer.value["conclusion"] == "neutral" => Conclusion::Neutral,
@@ -202,6 +204,15 @@ pub fn job_verdict(job: &Job) -> Verdict {
     if job.advisory() {
         title = format!("Advisory: {title}");
     }
+    (conclusion, title)
+}
+
+/// What a job's check says.
+pub fn job_verdict(job: &Job) -> Verdict {
+    let (conclusion, title) = job_title(job);
+    let Some(answer) = &job.answer else {
+        return Verdict::new(conclusion, title, "The run ended without an answer for this job.");
+    };
     let masked = !commands::is_machine(&job.function) || answer.value[MASKED] == true;
     let summary = if masked { Cow::Borrowed(answer.summary.as_str()) } else { Cow::Owned(mask_stored(&answer.summary)) };
     Verdict::new(conclusion, title, with_source(&summary, answer.outcome, job.source()))
@@ -3000,6 +3011,18 @@ mod tests {
         }
     }
 
+    /// A test that prints a key's first line hides its own result, and the check says so (#556).
+    #[test]
+    fn a_check_says_that_an_unfinished_key_hides_the_rest() {
+        let log = b"left: \"-----BEGIN PRIVATE KEY-----\"\ntest result: FAILED\n".to_vec();
+        let summary = answered(&printed(log, 0)).expect("an answer").summary;
+        assert!(
+            !summary.contains("test result") && summary.contains("[masked] The rest is hidden: a private key begins above"),
+            "{summary}"
+        );
+        assert!(summary::open_fence(&summary).is_none(), "{summary}");
+    }
+
     /// mek keeps a log's first bytes up to a cap, which can go through a token too: that line isn't shown.
     #[test]
     fn a_log_past_its_cap_shows_only_whole_lines() {
@@ -3040,7 +3063,7 @@ mod tests {
         let key = shown("abc\nQUJD\n-----END PRIVATE KEY-----\nok\n");
         assert!(!key.contains("QUJD") && key.contains("ok\n"), "{key}");
         let open = shown("a\nb\n-----BEGIN PRIVATE KEY-----\nQUJD\n");
-        assert!(!open.contains("QUJD") && open.contains("b\n[masked]\n"), "{open}");
+        assert!(!open.contains("QUJD") && open.contains("b\n[masked]\n[masked] The rest is hidden:"), "{open}");
         // One stored since then is shown as it is.
         let masked = answered(&printed(b"ok\n".to_vec(), 0)).expect("an answer");
         assert_eq!(job_verdict(&job(masked.value.clone(), "id [masked]")).summary.lines().next(), Some("id [masked]"));
@@ -3125,6 +3148,9 @@ mod tests {
         let passed = job_verdict(&job(2, Outcome::Passed, true));
         assert_eq!((passed.conclusion, passed.title.as_str()), (Conclusion::Success, "Advisory: passed (Cranelift, not LLVM)"));
         assert_eq!(job_verdict(&job(3, Outcome::Failed, false)).conclusion, Conclusion::Failure, "a required one is red");
+        let unanswered = |advisory| Job { answer: None, ..job(4, Outcome::Failed, advisory) };
+        assert_eq!(job_title(&unanswered(true)), (Conclusion::Neutral, "Advisory: No answer".to_owned()));
+        assert_eq!(job_title(&unanswered(false)), (Conclusion::Failure, "No answer".to_owned()));
 
         let run = |outcome| Run {
             id: 1,
