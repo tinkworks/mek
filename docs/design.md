@@ -1,9 +1,9 @@
 # Design
 
 mek answers one question for every push: may this merge? It reuses what it already knows, and runs
-the rest on machines it starts. Steps 1, 2 (the functions that need no machine) and step 3's input reuse
-are built: the pipeline below runs on every pull request of this repository, with GitHub and the
-database faked in its tests. [Reference](#reference), the second half, is for looking things up.
+the rest on machines it starts. [Order](#order)'s steps 1 and 2 are built, and parts of 3 to 6:
+[mek/pull-request.js](../mek/pull-request.js) runs on this repository's pull requests. Input reuse does not
+yet cover the functions that compile or test. [Reference](#reference), the second half, is for looking things up.
 
 **Decided** by the owner:
 
@@ -434,10 +434,12 @@ Measure first, then decide: whether mek's own server should sleep when nothing h
 
 Besides the language's own objects, these names are all a program can reach: no network, files,
 environment or imports. No function takes a version, a URL, a secret or a shell command.
+Of the table's functions, `release`, `checkUnsafe`, `verify`, `dependencyPolicy`, `unusedDependencies` and
+`publicApi` are not built yet: a pipeline can't call them.
 
 | Function | Does | With |
 | --- | --- | --- |
-| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones and those that use them, or every crate when it can't tell, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
+| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones, those whose `reads` in `[package.metadata.one-unit]` name a changed file or a directory that holds one, and those that use them, or every crate when it can't tell, a `reads` it can't read or place in the repository included, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
 | `release({ changelog })` | decides what merging would release | release-plan, no machine |
 | `repoRules()` | checks `repo-rules.toml` | repo-rules |
@@ -648,7 +650,14 @@ ready.
 one-unit isn't a function of its own: `plan({ reach: true })` asks its library which crates a change reaches,
 from the workspace's `Cargo.toml` files and `Cargo.lock` with no checkout, and a path that `nothing` covers reaches
 none. It answers wider than a checkout would, never narrower: every edge of `Cargo.lock` counts, dev-dependencies
-too, and a changed file in no crate, the root `Cargo.toml` or what configures several crates reaches every crate. The
+too, and a changed file in no crate that no package reads, the root `Cargo.toml` or what configures several crates
+reaches every crate. A package's `reads` in `[package.metadata.one-unit]` count too (one-unit's `reach_reading`, which
+gets each package's manifest): a changed file that the list names, or that is below a directory it names, reaches that
+package, as `one-unit affected` does with a checkout. The one way it answers narrower: with no checkout it doesn't
+follow a link that the list names, so a change to the file the link points at doesn't reach the package. A manifest
+whose list one-unit can't read (another key in that table, the table written inline or as dotted keys, an escape in a
+string) or can't place (an absolute path, one that leaves the repository, a glob), and any manifest with whitespace
+other than a space, a tab or `\n` (`\r\n` line ends), with a list or not, answers every crate and says which package's. The
 same call answers which crates can behave differently on macOS than on Linux (`reach.platforms.macos`, #232), so a
 repository needs no hand-kept list of the crates to test on a Mac: one-unit scans every Rust, C and C++ file of the
 workspace's crates for cfgs that differ, target-specific dependencies, build scripts that read the target and the

@@ -1,9 +1,8 @@
 # mek
 
 A self-hosted CI service: a GitHub App backend that decides which checks a change needs, reuses
-earlier results and runs the rest on machines it starts. Steps 1 to 3 below exist, and of step 2 only
-the functions that need no machine (`plan`, `lockRules`, `repoRules`, `provenance`), from the
-[rust-build template](docs/template.md). How it is hosted: [docs/hosting.md](docs/hosting.md).
+earlier results and runs the rest on machines it starts. Steps 1 to 3 below exist, and parts of 4 to 6.
+It was made from the [rust-build template](docs/template.md). How it is hosted: [docs/hosting.md](docs/hosting.md).
 
 ## Next
 
