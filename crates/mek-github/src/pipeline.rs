@@ -2985,13 +2985,13 @@ mod tests {
             timing: None,
         };
         let jobs = [job(1, Outcome::Failed, true), job(2, Outcome::Passed, false)];
-        let verdict = run_verdict_with_jobs(&run(Outcome::Passed), &jobs);
+        let verdict = run_verdict_with_jobs(&run(Outcome::Passed), &jobs, None);
         assert_eq!(verdict.conclusion, Conclusion::Success);
         assert_eq!(verdict.title, "Passed, 1 job on Cranelift, not LLVM, 1 advisory job failed");
         assert!(verdict.summary.contains("| advisory: failed | Advisory: failed (Cranelift, not LLVM) |"), "{}", verdict.summary);
         assert!(!verdict.summary.contains("### `"), "an advisory failure is folded, not opened as the reason: {}", verdict.summary);
         let both = [job(1, Outcome::Passed, true), job(2, Outcome::Failed, false)];
-        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both).title, "Failed, 1 job on Cranelift, not LLVM");
+        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both, None).title, "Failed, 1 job on Cranelift, not LLVM");
         assert!(job_list(jobs.iter()).contains("test (advisory): failed"));
         let only = BTreeMap::from([(1, job(1, Outcome::Passed, true))]);
         assert!(summary(None, &[], &only).starts_with("Every job the pipeline called for is advisory"), "red, and says why");
@@ -3041,13 +3041,13 @@ mod tests {
         let warning = "nagz didn't check 9.0 MiB of Rust in 1 file (over the size cap)";
         let warned = job(1, json!({"conclusion": "success", "title": format!("Passed with warnings: {warning}"), "warning": warning}));
         let jobs = [warned, job(2, json!({"conclusion": "success", "title": "No findings"}))];
-        let passed = run_verdict_with_jobs(&run(Outcome::Passed), &jobs);
+        let passed = run_verdict_with_jobs(&run(Outcome::Passed), &jobs, None);
         assert_eq!(passed.conclusion, Conclusion::Success, "still green");
         assert_eq!(passed.title, format!("Passed with warnings: {warning}"));
         assert!(passed.summary.starts_with(&format!("**Passed with warnings:** {warning}\n\n")), "{}", passed.summary);
-        let failed = run_verdict_with_jobs(&run(Outcome::Failed), &jobs);
+        let failed = run_verdict_with_jobs(&run(Outcome::Failed), &jobs, None);
         assert_eq!(failed.title, "Failed", "a failed run says that first");
-        let clean = run_verdict_with_jobs(&run(Outcome::Passed), &jobs[1..]);
+        let clean = run_verdict_with_jobs(&run(Outcome::Passed), &jobs[1..], None);
         assert_eq!(clean.title, "Passed");
     }
 
