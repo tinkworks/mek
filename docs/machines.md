@@ -267,7 +267,7 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
 8. **A fork's change and a merge group that isn't known to be one own pull request's get neither the build nor a share:** both start below `Context::dispatch`'s refusal ("no machine for this change").
 9. **Without a store**, with `on: "mac"`, with no `partition`, or without `archive: true`: every machine builds and runs as before.
 10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line is on its
-   check ("built once for every share"). What either cost is in mek's booking ledger only, never in a check.
+   check ("built once for every share"). What they cost is in mek's database, never in a check.
 
 **No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list.
 `the_shares_of_an_archive_run_every_test_once` builds a 16-test workspace into an archive with the commands a machine runs,
