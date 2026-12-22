@@ -577,7 +577,7 @@ mod tests {
         }
     }
 
-    /// A colour, an invisible character or a stray byte in a token doesn't hide it, nor leave a part of it.
+    /// A color, an invisible character or a stray byte in a token doesn't hide it, nor leave a part of it.
     #[test]
     fn what_a_reader_does_not_see_hides_no_secret() {
         let (a, b) = ("ghp_A1b2C3d4", "E5f6G7h8I9j0K1l2");
@@ -602,7 +602,7 @@ mod tests {
 
     /// Two blocks on one line, and one that a certificate comes before.
     #[test]
-    fn a_key_block_that_starts_on_anothers_line_is_masked() {
+    fn a_key_block_that_starts_on_another_line_is_masked() {
         let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
         assert_eq!(scrub(&format!("{begin}\nQUJD\n{end}{begin}\nQUJD\n{end}\nok\n")), format!("{MASK}\nok\n"));
         let certificate = "-----BEGIN CERTIFICATE-----QUJD-----END CERTIFICATE-----";
