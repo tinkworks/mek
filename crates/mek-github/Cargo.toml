@@ -45,6 +45,7 @@ ra-ap-rustc_lexer.workspace = true
 psychoscript.workspace = true
 repo-rules.workspace = true
 ring.workspace = true
+rustc-demangle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

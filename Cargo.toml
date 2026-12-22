@@ -104,6 +104,8 @@ deadpool-postgres = { version = "0.15.0", default-features = false, features = [
 # wire protocol; jsonb-fidelity stays off so it does not change our serde_json.
 pgmem = { version = "0.2.1", default-features = false, features = ["server"] }
 crc32fast = "1"
+# Tells a mangled Rust symbol from a secret in a log (mek-github's scrub.rs). No features.
+rustc-demangle = { version = "0.1.28", default-features = false }
 # TLS via rustls with no provider feature: mek-db installs ring as the process default.
 redis = { version = "1.8.2", default-features = false, features = ["tokio-rustls-comp", "connection-manager"] }
 # OpenTelemetry: only compiled with the `otel` feature (OTLP over HTTP via hyper; no tonic, no reqwest).
