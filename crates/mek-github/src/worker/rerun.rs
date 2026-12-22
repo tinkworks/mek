@@ -4,7 +4,7 @@ use super::{Outcome, Worker};
 use crate::api::{Error, InstallationApi, MAX_WAIT, Sha};
 use crate::pipeline::{VERDICT, external_id};
 use crate::queue::{Job, Kind, PullJob};
-use crate::rerun::{Again, RerunJob, What, is_running, names, running, speaks, will_answer, without_round};
+use crate::rerun::{Again, RerunJob, What, is_running, judged_by_another, names, running, speaks, will_answer, without_round};
 use mek_core::retry::{Sleeper, Verdict as Retry};
 use mek_runs::{Commit, Listed, NewRun, Scope};
 
@@ -148,7 +148,7 @@ impl<S: Sleeper> Worker<S> {
         self.reruns.asked(&job.repository.to_string(), pull.number, head).is_some_and(|asked| asked.round.is_none())
     }
 
-    /// Opens the run of `about`, in the round of a pull request's files that someone asked for again, if any: `about`'s
+    /// Opens the run of `about`, in the newest round of a pull request's files, or in a new one ([`Self::round`]): `about`'s
     /// round is then that one. Only a pull request's files have rounds; a push to main is always its own.
     pub(super) async fn open_round(
         &self,
@@ -174,7 +174,8 @@ impl<S: Sleeper> Worker<S> {
     }
 
     /// The round of `about`'s files to run, when there is a first one already, and what it keeps of the one before:
-    /// the newest, or with a question that has no answer yet and the newest at its end, the next.
+    /// the newest, or the next if the newest has ended and there is a question that has no answer yet, or a lockfile that
+    /// another judge answered for.
     pub(super) async fn round(&self, repository: &str, number: u64, head: &Sha, about: &NewRun) -> Result<(i32, Option<Again>), Error> {
         let Some(at) = &about.head else { return Ok((1, None)) };
         let same = |l: &Listed| l.run.about.scope == about.scope && l.run.about.files == about.files;
@@ -183,7 +184,15 @@ impl<S: Sleeper> Worker<S> {
         let newest = runs.iter().max_by_key(|l| l.run.about.round);
         let last = newest.map_or(1, |l| l.run.about.round);
         let ended = newest.is_some_and(|l| l.run.outcome.is_some());
-        let asked = self.reruns.asked(repository, number, head);
+        let mut asked = self.reruns.asked(repository, number, head);
+        if asked.is_none()
+            && ended
+            && let Some(next) = last.checked_add(1)
+            && newest.is_some_and(|l| l.jobs.iter().any(|(job, _)| judged_by_another(job)))
+        {
+            self.reruns.begins(repository, number, head, next);
+            asked = self.reruns.asked(repository, number, head);
+        }
         let round = match &asked {
             Some(asked) => match asked.round {
                 Some(round) => round,
@@ -222,7 +231,8 @@ impl<S: Sleeper> Worker<S> {
         let shown = crate::lock::Verdict::new(
             crate::lock::Conclusion::Neutral,
             "Running again",
-            "Someone asked for this again. mek runs the jobs that were asked for and keeps the other answers.",
+            "Someone asked for this again, or mek has a new judge for `Cargo.lock`. mek runs the jobs this is about and keeps \
+             the other answers.",
         );
         github.post_running(head, VERDICT, &id, &shown, began).await
     }
