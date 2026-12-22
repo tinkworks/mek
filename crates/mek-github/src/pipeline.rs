@@ -15,6 +15,7 @@ use crate::commands;
 use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
 use crate::rerun::{Again, KEPT, with_round, without_round};
+use crate::scrub::{scrub, scrub_tail};
 use crate::summary;
 use crate::time;
 use futures_util::StreamExt;
@@ -30,6 +31,7 @@ use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId
 use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramOptions, Runtime};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -94,6 +96,13 @@ fn options_for(function: &str) -> Vec<&'static str> {
 
 /// The most of a machine's log an answer keeps: its end, where the failure is.
 const LOG_TAIL: usize = 48 << 10;
+
+/// In a machine job's value: its summary was masked before it was stored ([`scrub`]). An answer without it is from a
+/// mek before #550, or has no log.
+const MASKED: &str = "masked";
+
+/// What a summary whose log was cut said before #550. The cut could go through a secret.
+const CUT_UNMASKED: &str = "Only the log's end is here.\n\n";
 
 /// The most `Cargo.toml` files `plan({ reach: true })` reads: past them it answers every crate.
 const MAX_MANIFESTS: usize = 300;
@@ -193,7 +202,33 @@ pub fn job_verdict(job: &Job) -> Verdict {
     if job.advisory() {
         title = format!("Advisory: {title}");
     }
-    Verdict::new(conclusion, title, with_source(&answer.summary, answer.outcome, job.source()))
+    let masked = !commands::is_machine(&job.function) || answer.value[MASKED] == true;
+    let summary = if masked { Cow::Borrowed(answer.summary.as_str()) } else { Cow::Owned(mask_stored(&answer.summary)) };
+    Verdict::new(conclusion, title, with_source(&summary, answer.outcome, job.source()))
+}
+
+/// A machine job's summary as a mek before #550 stored it, masked now: it is shown again when its answer is reused or
+/// kept, and by mek's API. The log in it was cut first, so its first line, which can be the end of a secret, goes too,
+/// and so does the end of a private key whose start was cut off.
+fn mask_stored(summary: &str) -> String {
+    let cut = summary.split_once(CUT_UNMASKED).and_then(|(head, block)| Some((head, block.split_once('\n')?)));
+    let text = match cut {
+        Some((head, (fence, log))) => {
+            let log = match log.split_once("PRIVATE KEY-----") {
+                Some((body, rest)) if !body.contains("-----BEGIN") => rest,
+                _ => log,
+            };
+            let log = log.split_once('\n').map_or("", |(_, rest)| rest);
+            format!("{head}{CUT_UNMASKED}{fence}\n{log}")
+        }
+        None => summary.to_owned(),
+    };
+    let mut masked = scrub(&text);
+    // A private key without its end is masked to the text's end, the fence that closes the log included.
+    if let Some(fence) = summary::open_fence(&masked) {
+        masked.push_str(&format!("\n{fence}\n"));
+    }
+    masked
 }
 
 /// Whether `job` ran a build by another compiler than the one that ships, `codegen: "cranelift"`: its check and the
@@ -941,15 +976,48 @@ fn workspace(arguments: &Value) -> Result<String, String> {
     }
 }
 
-/// What a machine's end means for its job.
-fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, mek_runs::Error> {
-    let done = match done {
-        Ok(done) => done,
-        Err(why) => {
-            let value = json!({"conclusion": "neutral", "title": "No machine"});
-            return Answer::new(Outcome::NoAnswer, value, &format!("mek couldn't run `{function}()` on a machine: {why}"));
-        }
+/// What a machine wrote, masked: its report's summary, and its log's end as a block of the check.
+struct Masked {
+    said: String,
+    log: String,
+}
+
+/// Masks what `done`'s machine wrote (#550).
+fn mask_done(done: &Done) -> Masked {
+    // Past its cap a log's last line ends anywhere, in the middle of a token too: it isn't shown.
+    let whole =
+        if done.dropped > 0 { done.log.iter().rposition(|b| *b == b'\n').map_or(0, |at| at.saturating_add(1)) } else { done.log.len() };
+    let (tail, cut) = scrub_tail(done.log.get(..whole).unwrap_or_default(), LOG_TAIL);
+    let cut = match (done.dropped > 0, cut) {
+        (true, _) => "The job wrote more than mek keeps, so the log's last lines aren't here.\n\n",
+        (false, true) => "Only the end of the log is here.\n\n",
+        (false, false) => "",
     };
+    let said = done.report.as_ref().map_or_else(String::new, |r| scrub(&r.summary));
+    Masked { said, log: format!("{cut}{}", summary::fenced(&tail)) }
+}
+
+/// [`machine_answer`] with what the machine wrote masked off the async threads: a log is up to 8 MiB
+/// ([`machine::MAX_LOG`]). If masking fails, nothing the machine wrote is shown.
+async fn masked_answer(function: &str, done: Result<Done, String>) -> Result<Answer, mek_runs::Error> {
+    let done = match done {
+        Ok(done) => Arc::new(done),
+        Err(why) => return no_machine(function, &why),
+    };
+    let task = tokio::task::spawn_blocking({
+        let done = done.clone();
+        move || mask_done(&done)
+    });
+    machine_answer(&done, task.await.ok())
+}
+
+fn no_machine(function: &str, why: &str) -> Result<Answer, mek_runs::Error> {
+    let value = json!({"conclusion": "neutral", "title": "No machine"});
+    Answer::new(Outcome::NoAnswer, value, &format!("mek couldn't run `{function}()` on a machine: {}", scrub(why)))
+}
+
+/// What a machine's end means for its job. `None`: what it wrote couldn't be masked.
+fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs::Error> {
     let (outcome, conclusion, title) = match done.report.as_ref().map(|r| r.ending) {
         Some(machine::Ending::Passed) => (Outcome::Passed, "success", "Passed".to_owned()),
         Some(machine::Ending::Failed) => {
@@ -972,14 +1040,15 @@ fn machine_answer(function: &str, done: Result<Done, String>) -> Result<Answer, 
         "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms},
         "cents": done.cost.0,
         "machine": done.machine.0,
+        MASKED: true,
     });
-    let start = done.log.len().saturating_sub(LOG_TAIL);
-    let tail = String::from_utf8_lossy(done.log.get(start..).unwrap_or_default());
-    let said = done.report.as_ref().map_or("", |r| r.summary.as_str());
-    let cut = if start > 0 || done.dropped > 0 { "Only the log's end is here.\n\n" } else { "" };
+    let Masked { said, log } = wrote.unwrap_or_else(|| Masked {
+        said: String::new(),
+        log: "mek couldn't look through this job's log for secrets, so the log isn't shown.\n".to_owned(),
+    });
     let time = time_line(&done.timing, done.report.as_ref().map(|r| &r.phases));
     let over = done.over.map_or_else(String::new, |over| format!("Booked past the budget: {over}.\n\n"));
-    let summary = format!("{said}\n\n{over}{time}\n\n{cut}{}", summary::fenced(&tail));
+    let summary = format!("{said}\n\n{over}{time}\n\n{log}");
     Answer::new(outcome, value, &summary)
 }
 
@@ -1590,7 +1659,7 @@ impl Context<'_> {
     /// The answer to a wait on a machine job whose machine has reported (or failed), as [`Self::wait`] gives it.
     async fn machine_done(&self, id: JobId, started: Instant, done: Result<Done, String>, ran: &mut Ran) -> Result<Value, String> {
         let Some(job) = ran.jobs.get(&id).cloned() else { return Err(MEK_FAILED.to_owned()) };
-        let answer = machine_answer(&job.function, done).map_err(Error::Runs);
+        let answer = masked_answer(&job.function, done).await.map_err(Error::Runs);
         self.count(started, ran);
         self.conclude(Some(id), &job, answer, ran).await
     }
@@ -1742,9 +1811,9 @@ impl Context<'_> {
                 f if commands::is_machine(f) => match ran.machines.remove(&job.id) {
                     Some(running) => {
                         let done = running.await.unwrap_or_else(|e| Err(format!("the machine's task ended: {e}")));
-                        machine_answer(&job.function, done).map_err(Error::Runs)
+                        masked_answer(&job.function, done).await.map_err(Error::Runs)
                     }
-                    None => machine_answer(&job.function, Err("this mek has no machines".to_owned())).map_err(Error::Runs),
+                    None => no_machine(&job.function, "this mek has no machines").map_err(Error::Runs),
                 },
                 _ => Err(Error::Runs(mek_runs::Error::Refused(format!("mek has no function {}", job.function)))),
             };
@@ -2866,10 +2935,10 @@ mod tests {
             committed: mek_machines::Cents(21_020),
             limit: mek_machines::Cents(20_000),
         };
-        let said = machine_answer("test", Ok(done(Some(over)))).expect("an answer");
+        let said = answered(&done(Some(over))).expect("an answer");
         let line = "Booked past the budget: $210.20 was spent or booked in 2026-12, past the limit of $200.00.";
         assert!(said.summary.contains(line), "{}", said.summary);
-        assert!(!machine_answer("test", Ok(done(None))).expect("an answer").summary.contains("budget"));
+        assert!(!answered(&done(None)).expect("an answer").summary.contains("budget"));
     }
 
     /// A log with a fence in it can't end its block and write the rest of the check (#418).
@@ -2886,10 +2955,96 @@ mod tests {
             over: None,
             timing: mek_machines::dispatch::Timing::default(),
         };
-        let summary = machine_answer("test", Ok(done)).expect("an answer").summary;
+        let summary = answered(&done).expect("an answer").summary;
         let from = summary.find("`````\n").expect("a fence longer than the log's longest run");
         assert!(summary[from..].contains("## Injected\n````\n\n`````\n"), "{summary}");
         assert!(summary::open_fence(&summary).is_none());
+    }
+
+    fn answered(done: &Done) -> Result<Answer, mek_runs::Error> {
+        machine_answer(done, Some(mask_done(done)))
+    }
+
+    #[test]
+    fn what_cannot_be_masked_is_not_shown() {
+        let answer = machine_answer(&printed(b"a line\n".to_vec(), 0), None).expect("an answer");
+        assert!(!answer.summary.contains("a line") && answer.summary.contains("the log isn't shown"), "{}", answer.summary);
+    }
+
+    fn printed(log: Vec<u8>, dropped: usize) -> Done {
+        Done {
+            id: "job00001".to_owned(),
+            machine: mek_machines::MachineId("m1".to_owned()),
+            report: None,
+            log,
+            dropped,
+            cost: mek_machines::Cents(3),
+            over: None,
+            timing: mek_machines::dispatch::Timing::default(),
+        }
+    }
+
+    /// Wherever the cut to the log's end goes through a token, no part of the token is shown (#550).
+    #[test]
+    fn a_token_at_the_logs_cut_is_masked_whole() {
+        let token = format!("ghs_{}", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+        for shown in 0..=token.len() + 1 {
+            for (before, after) in [("\n", "\n"), (" ", " ")] {
+                let rest = "x ".repeat(LOG_TAIL / 2);
+                let end = &rest[..LOG_TAIL - shown];
+                let log = format!("{}{before}{token}{after}{end}", "y ".repeat(1_000));
+                let summary = answered(&printed(log.into_bytes(), 0)).expect("an answer").summary;
+                assert!(summary.contains("Only the end of the log is here."), "{summary:.300}");
+                assert!(token.as_bytes().windows(4).all(|part| !summary.contains(&String::from_utf8_lossy(part)[..])), "{summary:.300}");
+            }
+        }
+    }
+
+    /// mek keeps a log's first bytes up to a cap, which can go through a token too: that line isn't shown.
+    #[test]
+    fn a_log_past_its_cap_shows_only_whole_lines() {
+        let summary = |log: &str| answered(&printed(log.as_bytes().to_vec(), 7)).expect("an answer").summary;
+        let said = summary("error: refused\npushing with ghs_a1B2c3");
+        assert!(said.contains("error: refused") && said.contains("the log's last lines aren't here"), "{said}");
+        assert!(!said.contains("ghs_"), "{said}");
+        assert!(!summary("ghs_a1B2c3").contains("ghs_"));
+    }
+
+    /// An answer stored before #550 has its log as the job wrote it, cut anywhere. It is masked when it is shown.
+    #[test]
+    fn an_answer_stored_unmasked_is_masked_when_it_is_shown() {
+        let token = format!("ghs_{}", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+        let job = |value: Value, summary: &str| Job {
+            id: 1,
+            function: "test".to_owned(),
+            arguments: json!([]),
+            machine: true,
+            inputs: None,
+            attempt: 1,
+            answer: Some(Answer::new(Outcome::Passed, value, summary).expect("an answer")),
+            answer_from: Some(7),
+            local_from: None,
+            taken_back: false,
+        };
+        let shown = |log: &str| {
+            let stored = format!("it ran\n\nTime: 1.00 s in all.\n\n{CUT_UNMASKED}{}", summary::fenced(log));
+            let shown = job_verdict(&job(json!({"title": "Passed"}), &stored)).summary;
+            assert!(shown.starts_with("it ran\n\nTime: 1.00 s in all.\n\n"), "{shown}");
+            assert!(shown.ends_with("Result: reused from an earlier run with the same inputs."), "{shown}");
+            assert!(summary::open_fence(&shown).is_none(), "{shown}");
+            shown
+        };
+        let log = shown(&format!("F6g7H8i9J0 pushed\nwith {token}\nok\n"));
+        assert!(!log.contains("F6g7") && log.contains("with [masked]\nok\n"), "{log}");
+        assert!(!shown("F6g7H8i9J0").contains("F6g7"));
+        let key = shown("abc\nQUJD\n-----END PRIVATE KEY-----\nok\n");
+        assert!(!key.contains("QUJD") && key.contains("ok\n"), "{key}");
+        let open = shown("a\nb\n-----BEGIN PRIVATE KEY-----\nQUJD\n");
+        assert!(!open.contains("QUJD") && open.contains("b\n[masked]\n"), "{open}");
+        // One stored since then is shown as it is.
+        let masked = answered(&printed(b"ok\n".to_vec(), 0)).expect("an answer");
+        assert_eq!(job_verdict(&job(masked.value.clone(), "id [masked]")).summary.lines().next(), Some("id [masked]"));
+        assert_eq!(masked.value[MASKED], true);
     }
 
     #[test]
