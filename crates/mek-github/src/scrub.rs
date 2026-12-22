@@ -14,7 +14,7 @@
 //!   (`sha256:…`); and a run of at least 32 base64 characters with a capital, a small letter and a digit in it,
 //!   with the shorter lines that end it when it is wrapped.
 //!
-//! Terminal colours, control and invisible characters and bytes that are no UTF-8 are taken out first: within a
+//! Terminal colors, control and invisible characters and bytes that are no UTF-8 are taken out first: within a
 //! token they would hide it. Work and memory stay in proportion to the log, whatever is in it.
 //!
 //! It masks too much rather than too little, and it is no guarantee: erk, the platform's scrubber
@@ -119,7 +119,7 @@ fn clean(line: &str) -> String {
         rest = rest.get(at.saturating_add(1)..).unwrap_or_default();
         let bytes = rest.as_bytes();
         let skipped = match bytes.first() {
-            // Colours and cursor moves: parameters, then one letter.
+            // Colors and cursor moves: parameters, then one letter.
             Some(b'[') => {
                 let parameters = bytes.iter().skip(1).take_while(|b| (0x20..0x40).contains(*b)).count();
                 let end = parameters.saturating_add(1);
