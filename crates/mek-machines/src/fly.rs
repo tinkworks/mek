@@ -649,7 +649,7 @@ impl<H: Http> FlyProvider<H> {
                 tracing::warn!(slot = name, volume = %v.id, size_gb = v.size_gb, plan_gb = gb, "the slot's volume isn't the plan's size: no job on it until mek's next start replaces it");
                 // So a job that must have a slot takes another rather than this one again (`Provider::start`).
                 mek_core::clock::lock(&self.wrong_size).insert(name.to_owned());
-                return Err(ProviderError::Refused(format!("slot volume {} is {} GB, the plan's is {gb} GB", v.id, v.size_gb)));
+                return Err(ProviderError::Refused(format!("slot volume {} isn't the plan's size", v.id)));
             }
             return Ok(v.id.clone());
         }
@@ -664,9 +664,8 @@ impl<H: Http> FlyProvider<H> {
                     max_gb = max,
                     "a new slot volume would pass MEK_MACHINE_VOLUME_GB_MAX: not made"
                 );
-                return Err(ProviderError::Refused(format!(
-                    "a volume of {gb} GB would take the slots' {kept} GB past the cap of {max} GB"
-                )));
+                // Not the sizes, which are in the log: with Fly's price they are what the volumes cost (#560).
+                return Err(ProviderError::Refused("a new slot volume would pass mek's cap on volumes".to_owned()));
             }
         }
         let compute = guest(size).ok_or_else(|| ProviderError::Refused(format!("no Fly size {}", size.name)))?;

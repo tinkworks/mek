@@ -265,8 +265,8 @@ fn not_run(built: Done) -> Done {
     Done { report, log: why.as_bytes().to_vec(), dropped: 0, cost: Cents::ZERO, ..built }
 }
 
-/// The build's time and cost go to the share that started it, which is in a check unless that share's own machine fails
-/// to start (then they are only in the booking ledger). A build that was not run, as the archive was there, says so.
+/// The build's time and cost go to the share that started it. The time is in its check, unless that share's own machine
+/// fails to start; the cost is in no check (#560). A build that was not run, as the archive was there, says so.
 fn fold(done: &mut Done, built: Option<&Done>) {
     let Some(built) = built else {
         if let Some(report) = &mut done.report {
@@ -274,15 +274,11 @@ fn fold(done: &mut Done, built: Option<&Done>) {
         }
         return;
     };
-    let cost = Cents(done.cost.0.saturating_add(built.cost.0));
     let time = time_line(&built.timing, built.report.as_ref().map(|r| &r.phases));
     if let Some(report) = &mut done.report {
-        report.summary = format!(
-            "{}\n\nThe archive of test binaries was built once for every share ({} ¢ of the {} ¢ here): {time}",
-            report.summary, built.cost.0, cost.0
-        );
+        report.summary = format!("{}\n\nThe archive of test binaries was built once for every share: {time}", report.summary);
     }
-    done.cost = cost;
+    done.cost = Cents(done.cost.0.saturating_add(built.cost.0));
 }
 
 #[cfg(test)]
@@ -759,6 +755,6 @@ mod tests {
         fold(&mut share, Some(&done(Some(Ending::Passed), 70)));
         assert_eq!(share.cost, Cents(100));
         let summary = share.report.expect("a report").summary;
-        assert!(summary.contains("built once for every share (70 ¢ of the 100 ¢ here)"), "{summary}");
+        assert!(summary.contains("built once for every share: Time: ") && !summary.contains('¢'), "{summary}");
     }
 }

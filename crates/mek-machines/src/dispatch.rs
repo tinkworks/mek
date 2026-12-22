@@ -19,6 +19,7 @@ use mek_core::idgen::IdGen;
 use crate::board::{Board, Posted};
 use crate::bookings::{Ask, BookingError, Bookings, Over};
 use crate::job::{Report, Spec};
+use crate::ledger::Refusal;
 use crate::money::{Cents, Size};
 use crate::provider::{Job, List, MachineId, ProviderError, Work};
 use crate::sweep::{RunState, SweepError, Swept};
@@ -311,9 +312,14 @@ impl<P: List> Dispatcher<P> {
             time_limit: limit,
             now: self.clock.unix(),
         };
-        let over = self.bookings.book(&ask).await?.over;
-        if let Some(over) = over {
-            tracing::warn!(tenant = ask.tenant, job = ask.job, "{over}; this budget only warns, so the machine starts");
+        let booked = self.bookings.book(&ask).await;
+        // The amounts are in this log only: what the job's check says names none (#560).
+        if let Err(BookingError::Refused(Refusal::AtLimit { committed, asked, limit })) = &booked {
+            tracing::warn!(tenant = ask.tenant, job = ask.job, %committed, %asked, %limit, "a booking would pass the month's limit: no machine starts");
+        }
+        let over = booked?.over;
+        if let Some(Over { month, committed, limit }) = over {
+            tracing::warn!(tenant = ask.tenant, job = ask.job, %month, %committed, %limit, "booked past the month's limit, which only warns: the machine starts");
         }
         self.launch(id, request, limit, over, Attempt::First).await
     }
@@ -550,7 +556,7 @@ mod tests {
         assert_eq!(done.report, Some(passed()));
         let over = done.over.expect("past the limit");
         assert_eq!(over.limit, Cents(1));
-        assert!(over.committed > over.limit, "{over}");
+        assert!(over.committed > over.limit, "{over:?}");
     }
 
     #[tokio::test(start_paused = true)]
