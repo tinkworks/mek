@@ -2,7 +2,6 @@
 
 use crate::PERMISSIONS;
 use crate::api::{Http, MAX_TREE};
-use crate::credentials::AppKey;
 #[cfg(test)]
 use crate::settings::Repository;
 use crate::settings::Settings;
@@ -12,6 +11,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::Response;
 use mek_core::clock::{SharedClock, lock};
+use mek_github_app::AppKey;
 use ring::{hmac, signature};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};

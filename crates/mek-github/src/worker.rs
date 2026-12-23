@@ -17,7 +17,6 @@ use mek_core::clock::SharedClock;
 use mek_core::retry::{Executor, Policy, Sleeper, Verdict as Retry};
 use mek_runs::{Boot, MainRun, MainRuns, MemMainRuns, MemStore, NewRun, Opened, RunId, Scope, Store, Timing};
 use mek_telemetry::metrics::Metrics;
-use ring::hmac;
 use serde_json::json;
 use std::future::Future;
 use std::sync::Arc;
@@ -45,7 +44,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         answers: crate::api::Answers::default(),
     });
     let receiver = Receiver {
-        secret: hmac::Key::new(hmac::HMAC_SHA256, settings.webhook_secret.0.as_bytes()),
+        secret: settings.webhook_secret,
         repositories: settings.repositories.clone(),
         queue: queue.clone(),
         clock: clock.clone(),
@@ -1685,6 +1684,23 @@ pub(crate) mod tests {
         let log = String::from_utf8(LOG.take()).expect("text");
         assert_eq!(log.matches("looked at a pull request").count(), 2, "{log}");
         assert!(!log.contains("error::") && !log.contains("someone"), "{log}");
+    }
+
+    /// A delivery and the look it asks for, logged at TRACE, show no credential: not the webhook secret, the App's
+    /// key, the App's token (a JWT, whose header starts `eyJhbGci`) or the installation's (`ghs_`).
+    #[tokio::test]
+    async fn credentials_never_reach_the_log() {
+        keep_logs();
+        let app = app();
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.checks(), [expected(2, "failure", 1)]);
+        let log = String::from_utf8(LOG.take()).expect("text");
+        assert!(log.contains("looked at a pull request"), "{log}");
+        let key = app.pem.lines().nth(1).expect("a line of the key");
+        for secret in [crate::fake::SECRET, key, "eyJhbGci", "ghs_"] {
+            assert!(!log.contains(secret), "{secret} in {log}");
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,13 @@
+load("//bazel:crate.bzl", "mek_library")
+
+exports_files(["Cargo.toml"])
+
+mek_library(
+    name = "mek-github-app",
+    # border.rs's tests include_str! both: the library names no crate of the workspace, its tests mek-testkit.
+    compile_data = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
+    dev_deps = ["//crates/mek-testkit"],
+)

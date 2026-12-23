@@ -1,0 +1,27 @@
+[package]
+name = "mek-github-app"
+description = "The part of a GitHub App that mek and waaagh share: webhook signatures, the App's key and its tokens."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+# No mek crate and nothing that logs: `border::tests` reads this file and fails on either (README.md).
+[dependencies]
+base64.workspace = true
+ring.workspace = true
+rustls-pki-types.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+mek-testkit.workspace = true
