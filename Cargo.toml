@@ -200,6 +200,25 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# The in-process Postgres the data-layer tests run on computes the whole time: unoptimized, the runs
+# store's contract took 202 s and takes 75 s optimized (2026-12-23, 4 cores, `cargo test -p mek --features postgres --test e2e runs_survive`).
+[profile.dev.package.pgmem]
+opt-level = 2
+[profile.dev.package.pgmem-catalog]
+opt-level = 2
+[profile.dev.package.pgmem-exec]
+opt-level = 2
+[profile.dev.package.pgmem-ir]
+opt-level = 2
+[profile.dev.package.pgmem-parse]
+opt-level = 2
+[profile.dev.package.pgmem-storage]
+opt-level = 2
+[profile.dev.package.pgmem-types]
+opt-level = 2
+[profile.dev.package.pgmem-wire]
+opt-level = 2
+
 [profile.dev.build-override]
 opt-level = 0
 debug = false
