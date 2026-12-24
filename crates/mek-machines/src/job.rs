@@ -159,7 +159,7 @@ pub fn hex_sha256(hash: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Network {
-    /// Loopback only (`unshare --net`, or a Mac's pf group): every pipeline job.
+    /// Loopback only (`unshare --net`; a Mac can't, and refuses the job): every pipeline job.
     #[default]
     None,
     /// The host's network, as the machine has it, without Fly's private one: a box run's default.
