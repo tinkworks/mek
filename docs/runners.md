@@ -28,12 +28,18 @@ address first, which Cloudflare Access answers with a redirect to its sign-in).
   and reports a job from any other repository as broken. mek already never gives a fork a machine.
 - **Which user.** With `--user-prefix _mekjob`, slot `n` runs as the user `_mekjob<n>` through
   `sudo -n`, so a job can't read your files or another slot's.
-- **No network.** On macOS, `mek job` runs the command as the slot's user in the group `_meknonet`
-  (`sudo -g`), and a pf rule the setup script loads at every boot drops what that group's sockets send
-  anywhere but loopback. Unix sockets, Mach and XPC services, the simulator's included, are not network
-  and stay reachable. Fetching the source and a fetch phase come before, in the user's own group, with
-  the network. `sandbox-exec` did this before (2026-12-19): no profile of it, not even `(allow default)`,
-  lets a setuid binary such as `/bin/ps` run, and simee's tests call it.
+- **No network: not on a Mac yet.** A pipeline job's command must have no network, and nothing we know
+  cuts it off safely on macOS. So `mek runner run` takes no jobs on a Mac, and `mek job` refuses one that
+  must have no network, unless `--host-network` lets jobs have the Mac's. Two ways were tried:
+  - `sandbox-exec` (until 2026-12-19): no profile of it, not even `(allow default)`, lets a setuid binary
+    such as `/bin/ps` run, and simee's tests call it.
+  - A pf rule on the command's group (`block return out ... group _meknonet`, 2026-12-19 to 2026-12-23):
+    don't bring it back, nor any pf rule with `user` or `group`. To match one, macOS looks up each outgoing
+    packet's socket, taking the lock on the table of connections while the sender holds its own socket's
+    lock; an incoming packet can take the two in the other order. Then all networking hangs until a forced
+    restart. The owner's Mac froze that way on 2026-12-21 and 2026-12-23. The report macOS wrote on
+    2026-12-21 (26.6.2) shows a deadlock of that shape; it names no pf function, so the link to the rule is
+    inferred from the call order in Apple's published source.
 - **You first.** While the 1-minute load per CPU is above `--max-load` (0.7 by default), the runner asks
   for nothing new and mek keeps the job queued.
 
@@ -62,12 +68,10 @@ scripts/mac-runner-setup.sh 1   # the number of slots
 [scripts/mac-runner-setup.sh](../scripts/mac-runner-setup.sh) makes, per slot `n`, a hidden user
 `_mekjob<n>` with no login shell and a random password nobody keeps, its directory `/var/mek/<n>` (mode
 700), and in its cache its own rustup (no toolchain yet: a job's `rustup show` installs the one the
-repository pins, once per slot) and cargo-nextest. Once for all slots: the group `_meknonet`, the pf rule
-`/etc/pf.anchors/mek` (loaded under Apple's `com.apple/` anchor, so `/etc/pf.conf` is untouched, and again at
-every boot by the launch daemon `dev.mek.pf`), and sudoers lines, checked with `visudo`, that let you run
-`/usr/local/bin/mek job` as those users and nothing else, and let each of them run as itself in
-`_meknonet`. It ends by checking that a slot's user in that group can't reach the internet. Running it
-again changes nothing that is already set.
+repository pins, once per slot) and cargo-nextest. Once for all slots: a sudoers line, checked with
+`visudo`, that lets you run `/usr/local/bin/mek job` as those users and nothing else. Running it again
+changes nothing that is already set, and takes away the pf rule and the launch daemon `dev.mek.pf` of an
+earlier setup.
 
 mek's operator names the runner in `MEK_RUNNERS` (`name=tenant`, comma-separated) and sets
 `MEK_RUNNER_SECRET` (32 characters or more). The runner's token is printed once with
@@ -80,7 +84,8 @@ scripts/mac-runner-agent.sh <name> <owner>/<repo>
 
 [scripts/mac-runner-agent.sh](../scripts/mac-runner-agent.sh) installs a launchd agent in your login
 session (`dev.mek.runner`) that starts `mek runner run` at login and again whenever it exits, logging to
-`~/Library/Logs/mek-runner.log`; `--remove` takes it away. To try it in a terminal instead:
+`~/Library/Logs/mek-runner.log`; `--remove` takes it away. It doesn't pass `--host-network`, so until a
+Mac can cut a job's network the runner it starts only logs why it takes no jobs. To try it in a terminal instead:
 `mek runner run --name <name> --repo <owner>/<repo> --user-prefix _mekjob --root /var/mek`.
 
 ## Not yet

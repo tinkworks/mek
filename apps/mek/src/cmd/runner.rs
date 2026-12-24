@@ -8,8 +8,8 @@
 //! - **Which user.** With `--user-prefix`, slot `n` runs as the macOS user `<prefix><n>` through
 //!   `sudo -n` (docs/runners.md sets the users and the one sudoers line up), so a job can't read the
 //!   owner's files or another slot's. Its directory and its cache are `<root>/<n>/`.
-//! - **No network.** `mek job` runs the command under `sandbox-exec` with only loopback; the
-//!   `prepare` commands that fetch run before it, with the network, as the slot's user.
+//! - **No network.** `mek job` cuts the command's network on Linux. A Mac has no safe way to
+//!   (docs/runners.md), so there the runner takes no jobs unless `--host-network` lets them have it.
 //! - **The owner first.** While the host's load per CPU is over `--max-load`, the runner asks for
 //!   nothing new; mek keeps the job queued.
 //!
@@ -64,6 +64,10 @@ pub(crate) struct RunArgs {
     /// Ask for no new job while the host's 1-minute load per CPU is above this.
     #[arg(long, default_value_t = 0.7)]
     max_load: f64,
+    /// On a Mac, run jobs with this Mac's network: nothing here can cut it off, so without this a Mac's
+    /// runner takes no jobs. Changes nothing elsewhere.
+    #[arg(long)]
+    host_network: bool,
 }
 
 pub(crate) async fn run(c: RunnerCommand) -> anyhow::Result<()> {
@@ -87,6 +91,7 @@ async fn serve(a: RunArgs) -> anyhow::Result<()> {
     for r in &a.repos {
         anyhow::ensure!(parse_repo(r).is_some(), "--repo {r:?} isn't OWNER/NAME");
     }
+    may_run(cfg!(target_os = "macos"), a.host_network)?;
     let token = runner_token(&a.name)?;
     let server = a.server.clone().unwrap_or_else(|| "https://mek.fly.dev".to_owned());
     let mek = Mek::new(&server, &a.name, &token)?;
@@ -125,6 +130,16 @@ async fn serve(a: RunArgs) -> anyhow::Result<()> {
             start(&a, &exe, &mek, &slots, job, ended_tx.clone()).await;
         }
     }
+}
+
+/// Whether a runner may take jobs on this host: not on a Mac, which can't cut a job's network, unless the
+/// owner lets jobs have it. Asked before the first claim, so mek counts no runner that would refuse its jobs.
+fn may_run(mac: bool, host_network: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !mac || host_network,
+        "a Mac has no safe way to cut a job's network (docs/runners.md): `--host-network` runs jobs with this Mac's"
+    );
+    Ok(())
 }
 
 /// A job running in a slot.
@@ -170,7 +185,7 @@ async fn start(
     };
     let number = n.saturating_add(1);
     let dir = a.root.join(number.to_string());
-    let argv = job_command(exe, &dir, a.user_prefix.as_deref().map(|p| format!("{p}{number}")).as_deref());
+    let argv = job_command(exe, &dir, a.user_prefix.as_deref().map(|p| format!("{p}{number}")).as_deref(), a.host_network);
     let mut env = env;
     env.insert("MEK_JOB".to_owned(), job.id.clone());
     env.insert("MEK_JOB_CACHE".to_owned(), dir.join("cache").display().to_string());
@@ -226,10 +241,13 @@ fn parse_repo(s: &str) -> Option<(&str, &str)> {
 
 /// The command that runs a job in slot directory `dir`: `mek job` as this user, or as `user` through
 /// `sudo -n`, passing on only the variables `mek job` reads.
-fn job_command(exe: &Path, dir: &Path, user: Option<&str>) -> Vec<String> {
-    let job =
-        [exe.display().to_string(), "job".to_owned(), "--dir".to_owned(), dir.join("job").display().to_string(), "--clean".to_owned()];
-    let Some(user) = user else { return job.to_vec() };
+fn job_command(exe: &Path, dir: &Path, user: Option<&str>, host_network: bool) -> Vec<String> {
+    let mut job =
+        vec![exe.display().to_string(), "job".to_owned(), "--dir".to_owned(), dir.join("job").display().to_string(), "--clean".to_owned()];
+    if host_network {
+        job.push("--host-network".to_owned());
+    }
+    let Some(user) = user else { return job };
     let mut argv =
         vec!["sudo".to_owned(), "-n".to_owned(), "-u".to_owned(), user.to_owned(), format!("--preserve-env={}", PASSED.join(","))];
     argv.extend(job);
@@ -400,12 +418,19 @@ mod tests {
 
     #[test]
     fn a_slot_runs_as_its_own_user_with_only_mek_jobs_variables() {
-        let argv = job_command(Path::new("/usr/local/bin/mek"), Path::new("/var/mek/2"), Some("_mekjob2"));
+        let argv = job_command(Path::new("/usr/local/bin/mek"), Path::new("/var/mek/2"), Some("_mekjob2"), false);
         assert_eq!(argv[..4], ["sudo", "-n", "-u", "_mekjob2"]);
         assert_eq!(argv[4], format!("--preserve-env={}", PASSED.join(",")));
         assert_eq!(argv[5..], ["/usr/local/bin/mek", "job", "--dir", "/var/mek/2/job", "--clean"]);
-        let argv = job_command(Path::new("/usr/local/bin/mek"), Path::new("/var/mek/1"), None);
-        assert_eq!(argv, ["/usr/local/bin/mek", "job", "--dir", "/var/mek/1/job", "--clean"]);
+        let argv = job_command(Path::new("/usr/local/bin/mek"), Path::new("/var/mek/1"), None, true);
+        assert_eq!(argv, ["/usr/local/bin/mek", "job", "--dir", "/var/mek/1/job", "--clean", "--host-network"]);
+    }
+
+    #[test]
+    fn a_macs_runner_takes_no_jobs_unless_they_may_have_its_network() {
+        assert!(may_run(true, false).is_err());
+        assert!(may_run(true, true).is_ok());
+        assert!(may_run(false, false).is_ok());
     }
 
     #[test]
