@@ -26,12 +26,22 @@ const PACK: [&str; 3] = ["-T0", "-q", "-c"];
 /// zstd unpacks, in a pipe of its own before `tar`.
 const UNPACK: [&str; 3] = ["-d", "-q", "-c"];
 
+/// Where a level is unpacked on a warm slot, in the slot's own `~/.cache` ([`unpack_home`]).
+const RESTORING: &str = "mek-restore";
+
+/// curl's limits for reading a level: a store that doesn't answer in 30 s, or sends under 1,000 bytes a second for a
+/// minute, breaks the level, and the job goes on to the next one or fetches. No limit on the whole: it can be 32 GiB.
+const STALLED: [&str; 6] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60"];
+
+/// The most of a tool's messages that is kept, for the job's log.
+const SAID: usize = 2 << 10;
+
 /// Restores the first of the cache's levels that answers into the job's home, and says which. A level
 /// that is missing, or that breaks partway, leaves nothing of itself behind.
 pub(super) async fn restore(cache: &Cache, t: &Tools<'_>) -> anyhow::Result<Option<usize>> {
     for (i, level) in cache.levels.iter().enumerate() {
         let began = Instant::now();
-        match restore_level(level, cache.part_bytes, t) {
+        match restore_level(level, cache, t) {
             Ok((bytes, parts)) => {
                 let line = format!(
                     "mek job: cache restored from level {i}: {} in {parts} parts in {} ms\n",
@@ -53,9 +63,9 @@ pub(super) async fn restore(cache: &Cache, t: &Tools<'_>) -> anyhow::Result<Opti
 }
 
 /// Reads a level's manifest, then streams its parts in order into one `tar`.
-fn restore_level(level: &Object, part_bytes: u64, t: &Tools<'_>) -> Result<(u64, usize), Missed> {
+fn restore_level(level: &Object, cache: &Cache, t: &Tools<'_>) -> Result<(u64, usize), Missed> {
     let text = read_manifest(&level.manifest, t.scratch)?;
-    let lengths = parse_manifest(&text, part_bytes).map_err(|e| Missed::Broken(anyhow::anyhow!("the manifest: {e}")))?;
+    let lengths = parse_manifest(&text, cache.part_bytes).map_err(|e| Missed::Broken(anyhow::anyhow!("the manifest: {e}")))?;
     if lengths.len() > level.parts.len() {
         return Err(Missed::Broken(anyhow::anyhow!("the manifest names {} parts; {} are signed", lengths.len(), level.parts.len())));
     }
@@ -63,19 +73,91 @@ fn restore_level(level: &Object, part_bytes: u64, t: &Tools<'_>) -> Result<(u64,
     for (n, url) in level.parts.iter().take(lengths.len()).enumerate() {
         configs.push(config(t.scratch, &format!("restore-{n}"), url).map_err(Missed::Broken)?);
     }
-    let got = unpack_from(&configs, &lengths, t.home);
+    let got = unpack_home(&cache.paths, t.home, |dir| unpack_from(&configs, &lengths, dir));
     for c in &configs {
         let _ = std::fs::remove_file(c);
     }
     got.map(|bytes| (bytes, lengths.len()))
 }
 
+/// Has `unpack` unpack a level so that `paths` end up in `home`, and gives what it gives.
+///
+/// On a warm slot `~/.cache` is a link to the slot's volume, and tar unpacks nothing through a link that leads out of
+/// its directory (Ubuntu's 1.35: "Cannot mkdir: Invalid cross-device link", for each file). So there a level is unpacked
+/// beside where the link leads, on the volume, and each of its directories is then moved into place.
+fn unpack_home(paths: &[String], home: &Path, unpack: impl FnOnce(&Path) -> Result<u64, Missed>) -> Result<u64, Missed> {
+    let link = home.join(".cache");
+    if !std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+        return unpack(home);
+    }
+    let dir = std::fs::canonicalize(&link).context("the slot's ~/.cache").map_err(Missed::Broken)?.join(RESTORING);
+    // What a job that was cut off partway left.
+    super::remove_any(&dir).and_then(|()| super::make_private(&dir)).map_err(Missed::Broken)?;
+    let got = unpack(&dir).and_then(|bytes| place(paths, &dir, home).map(|()| bytes).map_err(Missed::Broken));
+    let _ = std::fs::remove_dir_all(&dir);
+    got
+}
+
+/// Moves each of `paths` from `dir` to `home`, in place of what is there. One that isn't on the volume (`~/bin`, an SDK)
+/// is copied.
+fn place(paths: &[String], dir: &Path, home: &Path) -> anyhow::Result<()> {
+    for p in paths.iter().filter(|p| inside(p)) {
+        let (from, to) = (dir.join(p), home.join(p));
+        if std::fs::symlink_metadata(&from).is_err() {
+            continue;
+        }
+        super::remove_any(&to)?;
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("making {}", parent.display()))?;
+        }
+        match std::fs::rename(&from, &to) {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => super::copy_tree(&from, &to)?,
+            moved => moved.with_context(|| format!("moving the cache to {}", to.display()))?,
+        }
+    }
+    Ok(())
+}
+
+/// Reads all of a tool's messages on a thread of its own, and keeps the first [`SAID`] bytes. A tool whose messages
+/// nobody reads stops once the pipe is full (64 KiB), and with it every tool that feeds it: a tar with one message for
+/// each file did, and held a slot until the job's limit.
+fn listen(from: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let Some(mut from) = from else { return String::new() };
+        let (mut kept, mut buf, mut all) = (Vec::new(), [0u8; 16 << 10], 0usize);
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    all = all.saturating_add(n);
+                    let room = SAID.saturating_sub(kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..room]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let said = String::from_utf8_lossy(&kept).trim().to_owned();
+        if all > kept.len() { format!("{said} … ({all} bytes of messages)") } else { said }
+    })
+}
+
+/// What [`listen`] heard, once the tool has ended.
+fn heard(said: std::thread::JoinHandle<String>) -> String {
+    said.join().unwrap_or_default()
+}
+
 /// A level's manifest, or [`Missed::Missing`] when the level has none.
 #[expect(clippy::disallowed_methods, reason = "once per cache level: curl reads its manifest")]
 fn read_manifest(url: &str, scratch: &Path) -> Result<String, Missed> {
     let config = config(scratch, "manifest", url).map_err(Missed::Broken)?;
-    let out =
-        Command::new("curl").args(["-fsS", "--retry", "2", "--max-filesize", "4096", "-K"]).arg(&config).stdin(Stdio::null()).output();
+    let out = Command::new("curl")
+        .args(["-fsS", "--retry", "2", "--max-filesize", "4096"])
+        .args(STALLED)
+        .arg("-K")
+        .arg(&config)
+        .stdin(Stdio::null())
+        .output();
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl").map_err(Missed::Broken)?;
     // curl -f exits 22 on an HTTP error, a missing object's 404 among them.
@@ -109,9 +191,25 @@ impl std::fmt::Display for Missed {
     }
 }
 
-/// Streams each part (`curl -K config`) in order into one `tar` in `home`, each its manifest's length.
+/// Streams each part (`curl -K config`) in order into one `tar` in `dir`, each its manifest's length.
 #[expect(clippy::disallowed_methods, reason = "once per cache level: curl and tar stream the cache, which no library here does")]
-fn unpack_from(configs: &[PathBuf], lengths: &[u64], home: &Path) -> Result<u64, Missed> {
+fn unpack_from(configs: &[PathBuf], lengths: &[u64], dir: &Path) -> Result<u64, Missed> {
+    let mut tar = Command::new("tar");
+    tar.args(["-xf", "-", "--no-same-owner", "-C"]).arg(dir);
+    unpack_with(tar, |to| {
+        let mut total = 0u64;
+        for (n, (config, &want)) in configs.iter().zip(lengths).enumerate() {
+            let got = copy_part(config, to).with_context(|| format!("part {n}"))?;
+            anyhow::ensure!(got == want, "part {n} is {got} bytes, not the manifest's {want}");
+            total = total.saturating_add(got);
+        }
+        Ok(total)
+    })
+}
+
+/// Unpacks what `feed` writes, a `tar.zst`, through zstd into `tar`; gives what `feed` gives.
+#[expect(clippy::disallowed_methods, reason = "once per cache level: zstd and tar unpack the cache as it arrives")]
+fn unpack_with(mut tar: Command, feed: impl FnOnce(&mut std::process::ChildStdin) -> anyhow::Result<u64>) -> Result<u64, Missed> {
     let broken = |e: anyhow::Error| Missed::Broken(e);
     let mut zstd = Command::new("zstd")
         .args(UNPACK)
@@ -122,39 +220,20 @@ fn unpack_from(configs: &[PathBuf], lengths: &[u64], home: &Path) -> Result<u64,
         .context("starting zstd")
         .map_err(broken)?;
     let unpacked = zstd.stdout.take().context("zstd's stdout").map_err(broken)?;
-    let tar = Command::new("tar")
-        .args(["-xf", "-", "--no-same-owner", "-C"])
-        .arg(home)
-        .stdin(unpacked)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting tar")
-        .map_err(broken)?;
+    let mut tar = tar.stdin(unpacked).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("starting tar").map_err(broken)?;
     let mut to = zstd.stdin.take().context("zstd's stdin").map_err(broken)?;
-    let mut total = 0u64;
-    let mut failed = None;
-    for (n, (config, &want)) in configs.iter().zip(lengths).enumerate() {
-        match copy_part(config, &mut to) {
-            Ok(got) if got == want => total = total.saturating_add(got),
-            Ok(got) => failed = Some(anyhow::anyhow!("part {n} is {got} bytes, not the manifest's {want}")),
-            Err(e) => failed = Some(e.context(format!("part {n}"))),
-        }
-        if failed.is_some() {
-            break;
-        }
-    }
+    let (zstd_said, tar_said) = (listen(zstd.stderr.take()), listen(tar.stderr.take()));
+    let fed = feed(&mut to);
     drop(to);
-    let zstd = zstd.wait_with_output().context("waiting for zstd").map_err(broken)?;
-    let tar = tar.wait_with_output().context("waiting for tar").map_err(broken)?;
-    if let Some(e) = failed {
-        return Err(Missed::Broken(e));
+    let zstd = zstd.wait().context("waiting for zstd").map_err(broken)?;
+    let tar = tar.wait().context("waiting for tar").map_err(broken)?;
+    let (zstd_said, tar_said) = (heard(zstd_said), heard(tar_said));
+    let total = fed.map_err(broken)?;
+    if !zstd.success() {
+        return Err(Missed::Broken(anyhow::anyhow!("zstd failed: {zstd_said}")));
     }
-    if !zstd.status.success() {
-        return Err(Missed::Broken(anyhow::anyhow!("zstd failed: {}", String::from_utf8_lossy(&zstd.stderr).trim())));
-    }
-    if !tar.status.success() {
-        return Err(Missed::Broken(anyhow::anyhow!("tar failed: {}", String::from_utf8_lossy(&tar.stderr).trim())));
+    if !tar.success() {
+        return Err(Missed::Broken(anyhow::anyhow!("tar failed: {tar_said}")));
     }
     Ok(total)
 }
@@ -163,7 +242,9 @@ fn unpack_from(configs: &[PathBuf], lengths: &[u64], home: &Path) -> Result<u64,
 #[expect(clippy::disallowed_methods, reason = "once per cache part: curl streams it")]
 fn copy_part(config: &Path, to: &mut impl std::io::Write) -> anyhow::Result<u64> {
     let mut curl = Command::new("curl")
-        .args(["-fsS", "--retry", "2", "-K"])
+        .args(["-fsS", "--retry", "2"])
+        .args(STALLED)
+        .arg("-K")
         .arg(config)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -283,6 +364,7 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
     let mut zstd =
         Command::new("zstd").args(PACK).stdin(archive).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting zstd")?;
     let packed = zstd.stdout.take().context("zstd's stdout")?;
+    let (tar_said, zstd_said) = (listen(tar.stderr.take()), listen(zstd.stderr.take()));
     // Suffixes 0 to 9: more than MAX_PARTS, so one too many is seen and refused.
     let split = Command::new("split")
         .args(["-b", &part_bytes.to_string(), "-d", "-a", "1", "-", "part."])
@@ -290,11 +372,12 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
         .stdin(packed)
         .output()
         .context("starting split")?;
-    let tar = tar.wait_with_output().context("waiting for tar")?;
-    let zstd = zstd.wait_with_output().context("waiting for zstd")?;
+    let tar = tar.wait().context("waiting for tar")?;
+    let zstd = zstd.wait().context("waiting for zstd")?;
+    let (tar_said, zstd_said) = (heard(tar_said), heard(zstd_said));
     // zstd first: when it fails, tar only sees a broken pipe.
-    anyhow::ensure!(zstd.status.success(), "zstd failed: {}", String::from_utf8_lossy(&zstd.stderr).trim());
-    anyhow::ensure!(tar.status.success(), "tar failed: {}", String::from_utf8_lossy(&tar.stderr).trim());
+    anyhow::ensure!(zstd.success(), "zstd failed: {zstd_said}");
+    anyhow::ensure!(tar.success(), "tar failed: {tar_said}");
     anyhow::ensure!(split.status.success(), "split failed: {}", String::from_utf8_lossy(&split.stderr).trim());
     let mut parts = Vec::new();
     for n in 0..=9u8 {
@@ -411,6 +494,71 @@ mod tests {
         assert!(config(scratch.path(), "x", "https://h/\"a").is_err());
         assert!(config(scratch.path(), "x", "https://h/a\nurl = \"file:///etc/passwd\"").is_err());
         assert!(config(scratch.path(), "x", "file:///etc/passwd").is_err());
+    }
+
+    /// A tar with more to say than a pipe holds, before it reads anything, still gets all of the cache and ends: its
+    /// messages are read meanwhile. Nobody read them, and each such restore held a slot for 35 minutes (2026-12-25).
+    #[cfg(unix)]
+    #[test]
+    fn a_tar_with_many_messages_does_not_stop_the_restore() {
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut tar = Command::new("sh");
+            tar.args(["-c", "head -c 1000000 /dev/zero | tr '\\0' 'x' >&2; cat >/dev/null; exit 2"]);
+            // A frame of stored blocks: more bytes than the pipes between here and tar hold.
+            let mut packed = Command::new("sh")
+                .args(["-c", "head -c 4000000 /dev/urandom | zstd -q -c"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("zstd packs");
+            let mut from = packed.stdout.take().expect("its output");
+            let got = unpack_with(tar, |to| Ok(std::io::copy(&mut from, to)?));
+            packed.wait().expect("packed");
+            let _ = done.send(got.map_err(|e| e.to_string()));
+        });
+        let got = ended.recv_timeout(std::time::Duration::from_secs(30)).expect("the restore ends");
+        let why = got.expect_err("tar's own failure");
+        assert!(why.starts_with("tar failed: xxx") && why.ends_with("(1000000 bytes of messages)"), "{}", &why[..40]);
+        assert!(why.len() < 2 * SAID, "the log gets the start of them");
+    }
+
+    /// On a slot, a level's directories take the place of what a restore cut off left, on the volume and in the home, and
+    /// nothing else in `~/.cache` changes. A level that breaks leaves nothing of itself.
+    #[cfg(unix)]
+    #[test]
+    fn on_a_slot_a_level_is_unpacked_on_the_volume_and_moved_into_place() {
+        let scratch = mek_testkit::Scratch::new("job-unpack-home");
+        let (home, volume) = (scratch.path().join("home"), scratch.path().join("volume"));
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("dirs");
+            std::fs::write(path, text).expect("a file");
+        };
+        write(volume.join("bazel/output"), "another tool's");
+        write(volume.join("bazel-repo/half"), "cut off");
+        write(volume.join(RESTORING).join("bin/old"), "cut off");
+        std::fs::create_dir_all(&home).expect("home");
+        std::os::unix::fs::symlink(&volume, home.join(".cache")).expect("a link");
+        let paths = [".cache/bazel-repo", "bin", "not-in-it"].map(str::to_owned);
+        let level = |dir: &Path| {
+            assert_ne!(dir, home, "not through the link");
+            assert_eq!(std::fs::read_dir(dir).expect("made").count(), 0, "empty");
+            write(dir.join(".cache/bazel-repo/file"), "restored");
+            write(dir.join("bin/tool"), "restored");
+        };
+        let got = unpack_home(&paths, &home, |dir| {
+            level(dir);
+            Ok(7)
+        });
+        assert_eq!(got.expect("restored"), 7);
+        assert_eq!(std::fs::read_to_string(volume.join("bazel-repo/file")).expect("on the volume"), "restored");
+        assert_eq!(std::fs::read_to_string(home.join("bin/tool")).expect("in the home"), "restored");
+        assert!(!volume.join("bazel-repo/half").exists() && !volume.join(RESTORING).exists());
+        assert!(volume.join("bazel/output").is_file() && home.join(".cache").is_symlink());
+        let broke = unpack_home(&paths, &home, |dir| {
+            level(dir);
+            Err(Missed::Missing)
+        });
+        assert!(broke.is_err() && !volume.join(RESTORING).exists());
     }
 
     #[test]

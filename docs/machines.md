@@ -350,7 +350,12 @@ saved, and the log says so. simee's Android repository cache was 5.9 GB packed o
 **On a warm slot** the cache's directories under `~/.cache` are the volume's, and `~/.cache/mek-fetch-key` records
 whose they are. The same key: nothing is restored or saved. Another key: nothing is restored (the fetch adds what
 that cache lacks, which beats unpacking gigabytes over it), and the save runs only when the job's level has no
-manifest yet. On a slot the parts are cut on the volume, not the 8 GB root file system.
+manifest yet. On a slot the parts are cut on the volume, not the 8 GB root file system. A slot that holds no cache yet
+restores one as a clean machine does, but `~/.cache` is a link there, which tar doesn't unpack through: the level is
+unpacked in `~/.cache/mek-restore`, on the volume, and its directories are moved into place.
+
+**A store that stalls** doesn't hold the job: a level that sends under 1,000 bytes a second for a minute is broken, and
+the next one, or a fetch, takes its place.
 
 **The store** is any S3-compatible bucket, Cloudflare R2 first (no charge for traffic out). mek signs one URL per
 object and method (AWS Signature Version 4, `crates/mek-machines/src/store.rs`, checked against AWS's own example)

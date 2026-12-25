@@ -1725,6 +1725,19 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
         assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
         assert!(log.contains("cache restored from level 0") && log.contains("fetched\n"), "{log}");
     }
+
+    // On a warm slot that holds no cache yet, `~/.cache` is a link to the volume: main's level is restored there too, and
+    // the slot has it for the next job.
+    let slot = scratch.join("slot-new");
+    let posted = board.post(spec("aaaaaad5", "main-a", false, "cat ~/.cache/bazel-repo/real && tool"));
+    run_job_on(&server, &scratch, "aaaaaad5", &posted.token.clone(), Some(&slot)).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    let (log, _) = board.log("aaaaaad5").expect("log");
+    let log = String::from_utf8_lossy(&log).into_owned();
+    assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+    assert!(log.contains("cache restored from level 0") && log.contains("fetched\n") && !log.contains("cache saved"), "{log}");
+    assert!(slot.join("home-cache/bazel-repo/real").is_file(), "on the slot's volume");
+    assert!(!slot.join("home-cache/mek-restore").exists(), "nothing of the restore is left beside it");
     server.shutdown().await;
 }
 
