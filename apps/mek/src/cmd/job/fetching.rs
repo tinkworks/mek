@@ -569,7 +569,7 @@ mod tests {
         assert!(broke.is_err() && !volume.join(RESTORING).exists());
     }
 
-    /// What is on another file system than the volume, as `~/bin` is on Fly, is copied, and nothing half-copied stays.
+    /// What is on another file system than the volume, as `~/bin` is on Fly, is copied.
     #[cfg(unix)]
     #[test]
     fn a_directory_that_cannot_be_moved_across_file_systems_is_copied() {

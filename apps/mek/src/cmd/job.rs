@@ -602,7 +602,7 @@ fn unpack(tarball: &[u8], dir: &Path, commit: &str) -> anyhow::Result<()> {
     let written = tar.stdin.take().context("tar's stdin")?.write_all(tarball).context("writing to tar");
     let ended = tar.wait()?;
     let said = fetching::heard(said);
-    anyhow::ensure!(ended.success(), "tar failed: {said}");
+    anyhow::ensure!(ended.success(), "tar failed ({ended}): {said}");
     written?;
     tracing::info!(commit, bytes = tarball.len(), "unpacked");
     Ok(())
@@ -983,8 +983,6 @@ impl Host {
     fn keep_home_cache(&self, cache: &Path, home: &Path) -> anyhow::Result<()> {
         let kept = cache.join(HOME_CACHE);
         std::fs::create_dir_all(&kept).with_context(|| format!("making {}", kept.display()))?;
-        // Gigabytes that a machine stopped in the middle of a restore may have left.
-        remove_any(&kept.join(fetching::RESTORING))?;
         if self.switches_user() && !owned_by_job(&kept) {
             chown_one(&kept)?;
         }
@@ -1008,6 +1006,9 @@ impl Host {
     /// installs none, and the volume's root is given to `job`. A runner's slot does this itself. The line for the
     /// job's log says what was dropped.
     fn ready_cache(&self, cache: &Path, spec: &Spec) -> anyhow::Result<String> {
+        // Gigabytes that a machine stopped in the middle of a restore may have left: gone before room is made, which would
+        // drop a build for them. No job fails for it: a restore clears the directory again, and says so when it can't.
+        let _ = remove_any(&cache.join(HOME_CACHE).join(fetching::RESTORING));
         if !self.switches_user() {
             return Ok(String::new());
         }
@@ -1055,7 +1056,7 @@ const HOME_CACHE: &str = "home-cache";
 #[expect(clippy::disallowed_methods, reason = "once per slot: the image's toolchains into its volume")]
 fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
     let partial = to.with_extension("partial");
-    let _ = std::fs::remove_dir_all(&partial);
+    let _ = remove_any(&partial);
     let out = Command::new("cp").arg("-a").arg(from).arg(&partial).output().context("starting cp")?;
     let copied = if out.status.success() {
         std::fs::rename(&partial, to).with_context(|| format!("moving the copy to {}", to.display()))
@@ -1064,7 +1065,7 @@ fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
     };
     if copied.is_err() {
         // Its room above all: a disk that filled is why most copies fail.
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = remove_any(&partial);
     }
     copied
 }
@@ -1606,6 +1607,41 @@ mod tests {
         assert_eq!(kept(&cache, &home), Kept::Nothing, "the slot's record of the key is gone: the cache is restored, not trusted");
     }
 
+    #[test]
+    fn what_a_restore_that_was_cut_off_left_on_a_slot_goes_before_the_next_job() {
+        let scratch = mek_testkit::Scratch::new("cut-off-restore");
+        let kept = scratch.path().join(HOME_CACHE);
+        std::fs::create_dir_all(kept.join(fetching::RESTORING).join("bin")).expect("a restore that was cut off");
+        std::fs::create_dir_all(kept.join("bazel")).expect("another tool's");
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "id": "",
+            "function": "lint",
+            "workspace": "",
+            "env": {},
+            "source": { "kind": "tarball", "url": "", "token": "", "commit": "" },
+            "argv": ["true"],
+            "time_limit_secs": 1,
+        }))
+        .expect("a spec");
+        plain_host().ready_cache(scratch.path(), &spec).expect("readied");
+        assert!(!kept.join(fetching::RESTORING).exists() && kept.join("bazel").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_fails_leaves_nothing_beside_its_target() {
+        let scratch = mek_testkit::Scratch::new("copy-tree");
+        let path = |p: &str| scratch.path().join(p);
+        std::fs::create_dir_all(path("dir")).expect("dirs");
+        std::fs::write(path("dir/file"), "x").expect("a file");
+        // Copied whole, then not moved into place: what is there isn't an empty directory.
+        std::fs::create_dir_all(path("to/full")).expect("dirs");
+        for from in ["dir", "dir/file"] {
+            assert!(copy_tree(&path(from), &path("to")).is_err(), "{from}");
+            assert!(!path("to.partial").exists() && path("to/full").is_dir(), "{from}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn on_a_slot_the_homes_cache_is_the_volumes_and_stays() {
@@ -1616,9 +1652,7 @@ mod tests {
         host.keep_home_cache(&cache, &home).expect("linked");
         std::fs::write(home.join(".cache/kept"), "x").expect("write through the link");
         assert!(cache.join(HOME_CACHE).join("kept").is_file());
-        std::fs::create_dir_all(cache.join(HOME_CACHE).join(fetching::RESTORING)).expect("a restore that was cut off");
         host.keep_home_cache(&cache, &home).expect("again, for the next job");
-        assert!(!cache.join(HOME_CACHE).join(fetching::RESTORING).exists(), "its leavings go");
         assert!(home.join(".cache/kept").is_file(), "the next job sees it");
         assert!(!cache.join(HOME_CACHE).join("old").exists(), "the home's own .cache went, not into the volume");
     }
