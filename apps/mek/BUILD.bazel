@@ -35,11 +35,8 @@ rust_binary(
 rust_test(
     name = "unit",
     size = "small",
-    # The restore's test runs zstd, the streamed tarball's curl, and `mek tool clippy`'s cargo and clippy, which a
-    # remote machine doesn't have. `cargo t` runs them.
+    # `mek tool clippy`'s tests run cargo and clippy, which a remote machine doesn't have. `cargo t` runs them.
     args = [
-        "--skip=cmd::job::fetching::tests::a_tar_with_many_messages_",
-        "--skip=cmd::job::tests::a_tarball_streams_from_curl_into_tar",
         "--skip=cmd::tool::cfgflags::tests::",
         "--skip=cmd::tool::clippy::tests::leftovers::with_cargo_",
         "--skip=cmd::tool::clippy::tests::reuse::with_cargo_",
@@ -56,13 +53,11 @@ rust_test(
 rust_test(
     name = "e2e",
     size = "medium",
-    # The license test reads git's file list, the fetch phase's tests run curl and zstd, and the rustdoc and archive tests run
-    # cargo, which a remote machine doesn't have. `cargo t` runs them.
+    # The license test reads git's file list, and the rustdoc and archive tests run cargo, which a remote machine
+    # doesn't have. `cargo t` runs them.
     args = [
         "--skip=cargo_metadata_agrees_",
         "--skip=license_is_one_choice_",
-        "--skip=mek_job_fetches_",
-        "--skip=mek_job_refuses_a_download_",
         "--skip=mek_tool_rustdoc_",
         "--skip=the_shares_of_an_archive_",
     ],
