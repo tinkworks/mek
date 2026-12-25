@@ -1806,15 +1806,17 @@ dependencies = [
 
 [[package]]
 name = "nagz"
-version = "0.1.0"
-source = "git+https://github.com/tinkworks/nagz?rev=06c7d635a8eed82c318100ae7100cb0e80cdf980#06c7d635a8eed82c318100ae7100cb0e80cdf980"
+version = "0.1.1"
+source = "git+https://github.com/tinkworks/nagz?rev=cbb49872b9a75525baf3c9cb0b85cb6e1f372f2a#cbb49872b9a75525baf3c9cb0b85cb6e1f372f2a"
 dependencies = [
  "pulldown-cmark",
+ "ra-ap-rustc_lexer",
  "ra_ap_syntax",
  "ring",
  "serde",
  "serde_json",
  "toml",
+ "unicode-normalization",
 ]
 
 [[package]]

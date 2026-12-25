@@ -16,11 +16,11 @@ use std::sync::Mutex;
 
 /// The nagz mek links, one of a job's inputs: its findings are fixed by it, so an answer of another nagz isn't reused.
 /// The version alone doesn't say which, as nagz has no release yet. A test compares the commit with `Cargo.lock`'s.
-pub(crate) const NAGZ: &str = "nagz 0.1.0 06c7d635a8eed82c318100ae7100cb0e80cdf980";
+pub(crate) const NAGZ: &str = "nagz 0.1.1 cbb49872b9a75525baf3c9cb0b85cb6e1f372f2a";
 
 /// The rules of this file, one of a job's inputs beside [`NAGZ`]: what mek gives nagz and how it judges the report. Move
 /// it with a change to either, so that an answer by the old rules isn't reused. mek's version rarely moves.
-pub(crate) const RULES: &str = "7";
+pub(crate) const RULES: &str = "8";
 
 /// The most findings an answer lists; the count is always whole.
 const MAX_LISTED: usize = 200;
@@ -38,12 +38,13 @@ pub(crate) const MAX_SUBMODULES: usize = 1_000;
 
 /// The largest Rust file nagz parses, and the most Rust it parses for one job; what is over either isn't parsed, and the
 /// check passes with a warning on its title (the owner, 2026-12-20). nagz keeps what it parsed until the run ends, and the
-/// server has 1 GB: the caps keep the worst shape measured under 650 MB, with room for the server's own use. Release build
-/// of nagz 06c7d635, one thread, on a Mac, 2026-12-20, `/usr/bin/time -l` on an example that lints the files as modules
-/// of one crate: three 4 MiB chains of `else if` peaked at 609 MB, six 2 MiB ones at 538 MB, three 4 MiB files of flat
-/// `const` arrays at 280 MB and of one-line `fn`s at 388 MB; mek's own 5.5 MB of Rust at 43 MB.
+/// server has 1 GB: with these caps the worst shape measured peaks at 794 MB. Release build of nagz cbb49872, one thread,
+/// on a Mac, 2026-12-23, `/usr/bin/time -l` on [`lint`] in this crate's test binary, the files as modules of one crate, the
+/// highest of two runs or more: two 4 MiB chains of `else if` 794 MB, four 2 MiB ones 773 MB, one 4 MiB `println!` with
+/// an argument every three bytes 664 MB, two 697 MB; mek's own 6.1 MiB of Rust 76 MB. Three `else if` chains of 3.9 MiB
+/// peaked at 1,317 MB, more than the server has: hence 8 MiB in all, where nagz 06c7d635 had 12.
 pub(crate) const MAX_RUST: usize = 4 << 20;
-pub(crate) const MAX_PARSED: usize = 12 << 20;
+pub(crate) const MAX_PARSED: usize = 8 << 20;
 
 /// How many times nagz runs at most: again when it asked for files that mek hadn't read, in `target/`, `vendor/`,
 /// `node_modules/` or a hidden directory, such as for a `mod target;`.
@@ -1096,7 +1097,7 @@ mod tests {
             assert_eq!(answer.outcome, Outcome::Failed, "{text}: {}", answer.summary);
             assert!(answer.summary.starts_with("**Failed: "), "the failure first: {}", answer.summary);
             assert!(
-                answer.summary.contains("`aaa/d.rs`: it is 4.0 MiB, past the 12 MiB"),
+                answer.summary.contains("`aaa/d.rs`: it is 4.0 MiB, past the 8 MiB"),
                 "the junk is what is past it: {}",
                 answer.summary
             );
@@ -1120,7 +1121,7 @@ mod tests {
             "{}",
             title(&total)
         );
-        assert!(total.summary.contains("past the 12 MiB of Rust that mek parses for one job"), "{}", total.summary);
+        assert!(total.summary.contains("past the 8 MiB of Rust that mek parses for one job"), "{}", total.summary);
     }
 
     /// Review c of #513, blocker 2: a member read later whose only target is in a left-out directory is linted.
