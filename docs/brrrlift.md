@@ -201,7 +201,7 @@ On this VM:
 - **Cold builds**: about 50 s of 196 s clean, and about 90 s of 344 s for the first test build.
 - **The inner loop**: none. A leaf or `sim-core` change rebuilds in the same time, and `cargo check` doesn't generate code.
 - **mek#351's budget (60 s / 1 s lint)**: unchanged. It is a `check`-class budget.
-- **mek's $250 a month** (once `MEK_MACHINE_BUDGETS` sets it): a cold CI run on simee is the case that gains; a machine started warm gains little. The
+- **mek's monthly limit** (once `MEK_MACHINE_BUDGETS` sets it): a cold CI run on simee is the case that gains; a machine started warm gains little. The
   saving is 27% of a cold compile, not of a job (checkout, fetch, test run and link are not shortened).
 
 A dollar figure is not given: no CI run was priced.

@@ -15,9 +15,9 @@ yet cover the functions that compile or test. [Reference](#reference), the secon
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
 - A fork never gets a machine. mek answers what needs none, and GitHub's runners are to do the rest
   (planned: today a fork's machine jobs have no answer).
-- mek spends at most $250 a month (owner, 2026-12-21; $25 before), enforced once `MEK_MACHINE_BUDGETS` sets it
-  (`tinkworks=25000`): it is configuration, each tenant's entry, and needs no release to change. The source has no
-  default limit; a tenant with no entry gets no machine. At the limit it is to start the repository's `ci.yml`
+- mek spends at most $635 a month, all tenants' limits together (owner, 2026-12-25; $250 before), enforced once
+  `MEK_MACHINE_BUDGETS` and `MEK_BOX_BUDGETS` set them (`tinkworks=25000`): a limit is configuration, each
+  tenant's entry, and needs no release to change. The source has no default limit; a tenant with no entry gets no machine. At the limit it is to start the repository's `ci.yml`
   on GitHub's runners instead, so its GitHub App may write to Actions (planned: today no machine starts
   and the job has no answer). A tenant's limit can be made a warning instead, which mek books past and
   starts machines past (owner, 2026-12-20, for simee's alone; [below](#the-monthly-limit)).
@@ -366,8 +366,8 @@ a check booked past the limit says that the limit is reached (unless mek restart
 logs a warning with the amounts. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
 at the limit stored last. `MEK_BOX_BUDGETS` takes the word as well; there only the log tells.
 
-The server's $6.70 for 30 days leaves $243.30 of $250 a month ($243.07 in a 31-day month), less the warm slots'
-volumes: about 2,700 hours with 2 CPUs or 650 with 8 when there are none.
+The server's $6.70 for 30 days leaves $628.30 of $635 a month ($628.07 in a 31-day month), less the warm slots'
+volumes: about 7,000 hours with 2 CPUs or 1,700 with 8 when there are none.
 
 **No amount on a check** (owner, 2026-12-22): mek's checks say that the limit is reached and what happens then, never the
 limit, what was spent or what a job cost. The amounts are in mek's log and its bookings. An answer stored with amounts,
