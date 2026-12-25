@@ -35,9 +35,10 @@ rust_binary(
 rust_test(
     name = "unit",
     size = "small",
-    # The streamed tarball's test runs curl, and `mek tool clippy`'s run cargo and clippy, which a remote machine
-    # doesn't have. `cargo t` runs them.
+    # The restore's test runs zstd, the streamed tarball's curl, and `mek tool clippy`'s cargo and clippy, which a
+    # remote machine doesn't have. `cargo t` runs them.
     args = [
+        "--skip=cmd::job::fetching::tests::a_tar_with_many_messages_",
         "--skip=cmd::job::tests::a_tarball_streams_from_curl_into_tar",
         "--skip=cmd::tool::cfgflags::tests::",
         "--skip=cmd::tool::clippy::tests::leftovers::with_cargo_",
