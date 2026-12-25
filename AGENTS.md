@@ -19,7 +19,7 @@ In this order, as [docs/design.md](docs/design.md) explains; its "Decided" list 
 3. Result reuse: answer from an earlier result when the inputs are the same. Built: `pipeline.rs`
    names a job's inputs (docs/design.md); `crates/mek-runs` reuses a passed answer.
 4. The runner interface, with Fly Machines first, small enough to add another provider. A fork never
-   gets a machine. mek enforces its limit of $250 a month, its own server included: at the limit it
+   gets a machine. mek enforces each tenant's monthly limit, $635 together, its own server not included: at the limit it
    is to start `ci.yml` on GitHub's runners (planned), or warns.
 5. The functions that need a machine, beside rust-build's `ci.yml` until both always agree.
 6. The Rune interface, desktop and browser.

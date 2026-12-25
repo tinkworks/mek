@@ -15,12 +15,14 @@ yet cover the functions that compile or test. [Reference](#reference), the secon
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
 - A fork never gets a machine. mek answers what needs none, and GitHub's runners are to do the rest
   (planned: today a fork's machine jobs have no answer).
-- mek spends at most $250 a month (owner, 2026-12-21; $25 before), enforced once `MEK_MACHINE_BUDGETS` sets it
-  (`tinkworks=25000`): it is configuration, each tenant's entry, and needs no release to change. The source has no
-  default limit; a tenant with no entry gets no machine. At the limit it is to start the repository's `ci.yml`
-  on GitHub's runners instead, so its GitHub App may write to Actions (planned: today no machine starts
-  and the job has no answer). A tenant's limit can be made a warning instead, which mek books past and
-  starts machines past (owner, 2026-12-20, for simee's alone; [below](#the-monthly-limit)).
+- The tenants' limits for machines and their volumes add up to $635 a month (owner, 2026-12-25; $250 before); mek's
+  own server, $6.70, comes on top. `MEK_MACHINE_BUDGETS` (`tinkworks=25000`) and `MEK_BOX_BUDGETS` set them, and mek
+  enforces each one, not their sum: a limit is configuration, each tenant's entry, and needs no release to change. The
+  source has no default limit; a tenant that never had an entry gets no machine, and one whose entry is removed keeps
+  its last limit as a cap. At the limit it is to start the repository's `ci.yml` on GitHub's runners instead, so its
+  GitHub App may write to Actions (planned: today no machine starts and the job has no answer). A tenant's limit can
+  be made a warning instead, which mek books past and starts machines past (owner, 2026-12-20, for simee's alone;
+  [below](#the-monthly-limit)).
 - Jobs that need macOS run on the owner's own Mac through a runner that asks mek for work over an
   outgoing connection, only for the owner's repositories, each slot as its own macOS user with no
   network (2026-12-18, #231; [runners.md](runners.md)). Windows and KVM hosts follow the same way.
@@ -65,7 +67,7 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
 - Git data starts as bare repositories on a Fly volume, served by `git` itself (owner, 2026-12-18,
   [#184](https://github.com/tinkworks/mek/issues/184)); packs move to object storage with refs in Postgres once
   more than one machine serves git or the volume is the bottleneck. GitHub's mirror is the backup meanwhile.
-- The limit covers CI and mek's server, not grotz (#58). Grotz has its own spending alert and sleeps when idle; mek
+- The limits cover CI and boxes, not mek's own server or grotz (#58). Grotz has its own spending alert and sleeps when idle; mek
   reports the grotz time its own jobs caused (from grotz's history, by client) but does not enforce it. Hosting git
   data has a budget of its own, not set yet.
 - A job that needs downloads gets a fetch phase, then runs offline (owner, 2026-12-18,
@@ -82,9 +84,6 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   `mold` and `ffmpeg` ([settings.md](settings.md#packages)). Adding one is a mek release. A tenant can't bring its own
   image. A repository that names none explicitly keeps all of them for now; the default becomes `none` once every
   repository has named its own.
-
-Decided without asking the owner, who was told and hasn't objected: the limit is everything mek spends on
-Fly for itself, its own server included.
 
 Everything else is a **proposal**.
 
@@ -342,10 +341,10 @@ psychoscript cancels a program's jobs when its run is dropped. mek must not let 
 
 ## The monthly limit
 
-The month starts with the price of mek's own server booked. Before it starts a machine, mek books the
+The month starts with the price of the warm slots' volumes booked. Before it starts a machine, mek books the
 most that machine can cost, its price times its time limit, in the same transaction that adds up the
-month. When the machine is gone, the booking becomes what it did cost. What is cheap but doesn't stop
-[counts too](#what-fly-bills): the disks of stopped machines, volumes, and traffic.
+month. When the machine is gone, the booking becomes what it did cost. Volumes cost while
+nothing runs, so they are booked too; the disks of stopped machines and traffic [are not](#what-fly-bills).
 
 **Fly has no time limit for a machine.** mek's program on it ends it in time, but one that hangs would go
 on costing. So mek also asks Fly which machines there are, and removes each that has no owner in Postgres.
@@ -366,8 +365,8 @@ a check booked past the limit says that the limit is reached (unless mek restart
 logs a warning with the amounts. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
 at the limit stored last. `MEK_BOX_BUDGETS` takes the word as well; there only the log tells.
 
-The server's $6.70 for 30 days leaves $243.30 of $250 a month ($243.07 in a 31-day month), less the warm slots'
-volumes: about 2,700 hours with 2 CPUs or 650 with 8 when there are none.
+$635 would pay for about 7,000 hours with 2 CPUs or 1,700 with 8, before the volumes of warm slots and boxes.
+mek's own server, $6.70 for 30 days, is in no tenant's limit.
 
 **No amount on a check** (owner, 2026-12-22): mek's checks say that the limit is reached and what happens then, never the
 limit, what was spent or what a job cost. The amounts are in mek's log and its bookings. An answer stored with amounts,
@@ -1017,7 +1016,7 @@ From its [price list](https://fly.io/pricing.md) and, for the server, its
 | Traffic out, North America and Europe | $0.02 per GB, once |
 
 A volume costs its provisioned size every day it exists, its machine running or not, and Fly can't shrink one. So
-each tenant's month books its warm slots' volumes with its server, read from Fly when mek starts, after the reconcile
+each tenant's month books its warm slots' volumes, read from Fly when mek starts, after the reconcile
 at start: each planned slot at the plan's size or its `size_gb` on Fly, the larger (a slot the reconcile emptied gets
 its plan's volume again at its next job), and its volumes past the count as Fly has them; never less than the plan's
 `count × gb` (#541; [machines.md](machines.md#warm-slots)).
