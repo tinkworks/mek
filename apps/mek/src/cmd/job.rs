@@ -598,9 +598,12 @@ fn unpack(tarball: &[u8], dir: &Path, commit: &str) -> anyhow::Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .context("starting tar")?;
-    tar.stdin.take().context("tar's stdin")?.write_all(tarball).context("writing to tar")?;
-    let out = tar.wait_with_output()?;
-    anyhow::ensure!(out.status.success(), "tar failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let said = fetching::listen(tar.stderr.take());
+    let written = tar.stdin.take().context("tar's stdin")?.write_all(tarball).context("writing to tar");
+    let ended = tar.wait()?;
+    let said = fetching::heard(said);
+    anyhow::ensure!(ended.success(), "tar failed: {said}");
+    written?;
     tracing::info!(commit, bytes = tarball.len(), "unpacked");
     Ok(())
 }
@@ -980,6 +983,8 @@ impl Host {
     fn keep_home_cache(&self, cache: &Path, home: &Path) -> anyhow::Result<()> {
         let kept = cache.join(HOME_CACHE);
         std::fs::create_dir_all(&kept).with_context(|| format!("making {}", kept.display()))?;
+        // Gigabytes that a machine stopped in the middle of a restore may have left.
+        remove_any(&kept.join(fetching::RESTORING))?;
         if self.switches_user() && !owned_by_job(&kept) {
             chown_one(&kept)?;
         }
@@ -1052,9 +1057,16 @@ fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
     let partial = to.with_extension("partial");
     let _ = std::fs::remove_dir_all(&partial);
     let out = Command::new("cp").arg("-a").arg(from).arg(&partial).output().context("starting cp")?;
-    anyhow::ensure!(out.status.success(), "cp failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    std::fs::rename(&partial, to).with_context(|| format!("moving the copy to {}", to.display()))?;
-    Ok(())
+    let copied = if out.status.success() {
+        std::fs::rename(&partial, to).with_context(|| format!("moving the copy to {}", to.display()))
+    } else {
+        Err(anyhow::anyhow!("cp failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    };
+    if copied.is_err() {
+        // Its room above all: a disk that filled is why most copies fail.
+        let _ = std::fs::remove_dir_all(&partial);
+    }
+    copied
 }
 
 /// Gives `dir` itself, not what is in it, to `job`.
@@ -1604,7 +1616,9 @@ mod tests {
         host.keep_home_cache(&cache, &home).expect("linked");
         std::fs::write(home.join(".cache/kept"), "x").expect("write through the link");
         assert!(cache.join(HOME_CACHE).join("kept").is_file());
+        std::fs::create_dir_all(cache.join(HOME_CACHE).join(fetching::RESTORING)).expect("a restore that was cut off");
         host.keep_home_cache(&cache, &home).expect("again, for the next job");
+        assert!(!cache.join(HOME_CACHE).join(fetching::RESTORING).exists(), "its leavings go");
         assert!(home.join(".cache/kept").is_file(), "the next job sees it");
         assert!(!cache.join(HOME_CACHE).join("old").exists(), "the home's own .cache went, not into the volume");
     }

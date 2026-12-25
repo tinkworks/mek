@@ -27,11 +27,13 @@ const PACK: [&str; 3] = ["-T0", "-q", "-c"];
 const UNPACK: [&str; 3] = ["-d", "-q", "-c"];
 
 /// Where a level is unpacked on a warm slot, in the slot's own `~/.cache` ([`unpack_home`]).
-const RESTORING: &str = "mek-restore";
+pub(super) const RESTORING: &str = "mek-restore";
 
 /// curl's limits for reading a level: a store that doesn't answer in 30 s, or sends under 1,000 bytes a second for a
-/// minute, breaks the level, and the job goes on to the next one or fetches. No limit on the whole: it can be 32 GiB.
-const STALLED: [&str; 6] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60"];
+/// minute, breaks the level, and the job goes on to the next one or fetches. A stall isn't tried again, only what fails in
+/// the first 30 s: a second try would send the part from its start into the same zstd. No limit on the whole, which can
+/// be 32 GiB.
+const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry-max-time", "30"];
 
 /// The most of a tool's messages that is kept, for the job's log.
 const SAID: usize = 2 << 10;
@@ -93,14 +95,15 @@ fn unpack_home(paths: &[String], home: &Path, unpack: impl FnOnce(&Path) -> Resu
     let dir = std::fs::canonicalize(&link).context("the slot's ~/.cache").map_err(Missed::Broken)?.join(RESTORING);
     // What a job that was cut off partway left.
     super::remove_any(&dir).and_then(|()| super::make_private(&dir)).map_err(Missed::Broken)?;
-    let got = unpack(&dir).and_then(|bytes| place(paths, &dir, home).map(|()| bytes).map_err(Missed::Broken));
+    let got = unpack(&dir)
+        .and_then(|bytes| place(paths, &dir, home, |from, to| std::fs::rename(from, to)).map(|()| bytes).map_err(Missed::Broken));
     let _ = std::fs::remove_dir_all(&dir);
     got
 }
 
 /// Moves each of `paths` from `dir` to `home`, in place of what is there. One that isn't on the volume (`~/bin`, an SDK)
 /// is copied.
-fn place(paths: &[String], dir: &Path, home: &Path) -> anyhow::Result<()> {
+fn place(paths: &[String], dir: &Path, home: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) -> anyhow::Result<()> {
     for p in paths.iter().filter(|p| inside(p)) {
         let (from, to) = (dir.join(p), home.join(p));
         if std::fs::symlink_metadata(&from).is_err() {
@@ -110,7 +113,7 @@ fn place(paths: &[String], dir: &Path, home: &Path) -> anyhow::Result<()> {
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("making {}", parent.display()))?;
         }
-        match std::fs::rename(&from, &to) {
+        match rename(&from, &to) {
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => super::copy_tree(&from, &to)?,
             moved => moved.with_context(|| format!("moving the cache to {}", to.display()))?,
         }
@@ -121,7 +124,7 @@ fn place(paths: &[String], dir: &Path, home: &Path) -> anyhow::Result<()> {
 /// Reads all of a tool's messages on a thread of its own, and keeps the first [`SAID`] bytes. A tool whose messages
 /// nobody reads stops once the pipe is full (64 KiB), and with it every tool that feeds it: a tar with one message for
 /// each file did, and held a slot until the job's limit.
-fn listen(from: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+pub(super) fn listen(from: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let Some(mut from) = from else { return String::new() };
         let (mut kept, mut buf, mut all) = (Vec::new(), [0u8; 16 << 10], 0usize);
@@ -143,7 +146,7 @@ fn listen(from: Option<impl std::io::Read + Send + 'static>) -> std::thread::Joi
 }
 
 /// What [`listen`] heard, once the tool has ended.
-fn heard(said: std::thread::JoinHandle<String>) -> String {
+pub(super) fn heard(said: std::thread::JoinHandle<String>) -> String {
     said.join().unwrap_or_default()
 }
 
@@ -228,7 +231,11 @@ fn unpack_with(mut tar: Command, feed: impl FnOnce(&mut std::process::ChildStdin
     let zstd = zstd.wait().context("waiting for zstd").map_err(broken)?;
     let tar = tar.wait().context("waiting for tar").map_err(broken)?;
     let (zstd_said, tar_said) = (heard(zstd_said), heard(tar_said));
-    let total = fed.map_err(broken)?;
+    // What feeds them sees only a broken pipe when one of them ends early: why is in what they said.
+    let total = fed.map_err(|e| match format!("{zstd_said} {tar_said}").trim() {
+        "" => broken(e),
+        said => broken(e.context(format!("unpacking: {said}"))),
+    })?;
     if !zstd.success() {
         return Err(Missed::Broken(anyhow::anyhow!("zstd failed: {zstd_said}")));
     }
@@ -519,7 +526,7 @@ mod tests {
         });
         let got = ended.recv_timeout(std::time::Duration::from_secs(30)).expect("the restore ends");
         let why = got.expect_err("tar's own failure");
-        assert!(why.starts_with("tar failed: xxx") && why.ends_with("(1000000 bytes of messages)"), "{}", &why[..40]);
+        assert!(why.starts_with("tar failed: xxx") && why.ends_with("(1000000 bytes of messages)"), "{why}");
         assert!(why.len() < 2 * SAID, "the log gets the start of them");
     }
 
@@ -560,6 +567,24 @@ mod tests {
             Err(Missed::Missing)
         });
         assert!(broke.is_err() && !volume.join(RESTORING).exists());
+    }
+
+    /// What is on another file system than the volume, as `~/bin` is on Fly, is copied, and nothing half-copied stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_moved_across_file_systems_is_copied() {
+        let scratch = mek_testkit::Scratch::new("job-place");
+        let (dir, home) = (scratch.path().join("dir"), scratch.path().join("home"));
+        std::fs::create_dir_all(dir.join("bin")).expect("dirs");
+        std::fs::write(dir.join("bin/tool"), "restored").expect("a file");
+        std::fs::create_dir_all(home.join("bin")).expect("dirs");
+        std::fs::write(home.join("bin/old"), "before").expect("a file");
+        let crosses = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices));
+        place(&["bin".to_owned()], &dir, &home, crosses).expect("copied");
+        assert_eq!(std::fs::read_to_string(home.join("bin/tool")).expect("in the home"), "restored");
+        assert!(!home.join("bin/old").exists() && !home.join("bin.partial").exists());
+        let refused = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(place(&["bin".to_owned()], &dir, &home, refused).is_err(), "any other failure breaks the level");
     }
 
     #[test]

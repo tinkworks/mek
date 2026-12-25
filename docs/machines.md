@@ -354,7 +354,7 @@ manifest yet. On a slot the parts are cut on the volume, not the 8 GB root file 
 restores one as a clean machine does, but `~/.cache` is a link there, which tar doesn't unpack through: the level is
 unpacked in `~/.cache/mek-restore`, on the volume, and its directories are moved into place.
 
-**A store that stalls** doesn't hold the job: a level that sends under 1,000 bytes a second for a minute is broken, and
+**A store that stalls** doesn't hold a restore: a level that sends under 1,000 bytes a second for a minute is broken, and
 the next one, or a fetch, takes its place.
 
 **The store** is any S3-compatible bucket, Cloudflare R2 first (no charge for traffic out). mek signs one URL per
