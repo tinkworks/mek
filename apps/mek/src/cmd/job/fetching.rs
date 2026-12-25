@@ -500,6 +500,7 @@ mod tests {
     /// messages are read meanwhile. Nobody read them, and each such restore held a slot for 35 minutes (2026-12-25).
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "stands in for tar, and packs what it is given")]
     fn a_tar_with_many_messages_does_not_stop_the_restore() {
         let (done, ended) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
