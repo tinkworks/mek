@@ -284,9 +284,17 @@ pub(crate) fn is_machine(function: &str) -> bool {
     MACHINE.iter().any(|(name, _)| *name == function)
 }
 
+/// Offline, then with the network. A download under 1 MB/s for 10 s is dropped, and cargo tries it again on a new
+/// connection; the last try has no such limit. One connection to GitHub in some hundred crawls at about 300 kB/s: the
+/// 311 MB of simee's one git dependency then took 1,000 s, not 40 (2026-12-26).
+const FETCH: &str = "cargo fetch --locked --offline 2>/dev/null \
+    || CARGO_HTTP_LOW_SPEED_LIMIT=1000000 CARGO_HTTP_TIMEOUT=10 cargo fetch --locked \
+    || cargo fetch --locked";
+
 /// `cargo fetch --locked`, once per lockfile on a warm slot (`mek tool once`, its stamp in `CARGO_HOME`): with the
 /// same `Cargo.lock` and toolchain, everything it names is in the slot's cargo home already. Even offline, the fetch
-/// took 0.89 s of simee's warm lint (2026-12-19). Otherwise offline first, then with the network for what is missing.
+/// took 0.89 s of simee's warm lint (2026-12-19). Otherwise offline first, then with the network for what is missing
+/// ([`FETCH`]).
 fn fetch_locked() -> Vec<String> {
     words(&[
         "mek",
@@ -303,7 +311,7 @@ fn fetch_locked() -> Vec<String> {
         "--",
         "sh",
         "-c",
-        "cargo fetch --locked --offline 2>/dev/null || cargo fetch --locked",
+        FETCH,
     ])
 }
 
@@ -349,11 +357,7 @@ fn in_workspace(dir: &str) -> Vec<Vec<String>> {
     };
     vec![
         once(&["rust-toolchain.toml", "rust-toolchain"], "RUSTUP_HOME", r#"cd "$0" && rustup show"#),
-        once(
-            &["Cargo.lock", "rust-toolchain.toml", "rust-toolchain"],
-            "CARGO_HOME",
-            r#"cd "$0" && (cargo fetch --locked --offline 2>/dev/null || cargo fetch --locked)"#,
-        ),
+        once(&["Cargo.lock", "rust-toolchain.toml", "rust-toolchain"], "CARGO_HOME", &format!(r#"cd "$0" && ({FETCH})"#)),
     ]
 }
 

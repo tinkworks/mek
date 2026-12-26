@@ -64,7 +64,7 @@ pub(super) fn checkout(cache: &Path, owner: &str, name: &str, token: &str, commi
     }
     std::fs::create_dir_all(&src).with_context(|| format!("making {}", src.display()))?;
     let git = Git { dir: &git_dir, work: Some(&src), token };
-    git.run(&["fetch", "-q", "--no-tags", "--filter=blob:none", "origin", commit])?;
+    git.fetch(&["fetch", "-q", "--no-tags", "--filter=blob:none", "origin", commit])?;
     git.run(&["checkout", "-q", "--force", "--detach", commit])?;
     git.run(&["clean", "-q", "-ffdx"])?;
     let head = git.output(&["rev-parse", "HEAD"])?;
@@ -102,7 +102,7 @@ fn fetch_git(dir: &Path, url: &str, token: &str, commit: &str) -> anyhow::Result
     for (key, value) in [("core.checkStat", "minimal"), ("core.trustctime", "false"), ("gc.auto", "0")] {
         git.run(&["config", key, value])?;
     }
-    git.run(&["fetch", "-q", "--no-tags", "--depth=1", url, commit])?;
+    git.fetch(&["fetch", "-q", "--no-tags", "--depth=1", url, commit])?;
     git.run(&["checkout", "-q", "--force", "--detach", commit])?;
     let head = git.output(&["rev-parse", "HEAD"])?;
     anyhow::ensure!(head.trim() == commit, "the checkout is at {}, not {commit}", head.trim());
@@ -204,8 +204,25 @@ impl Git<'_> {
         self.output(args).map(drop)
     }
 
+    /// Runs a `git fetch`, once more when it fails or crawls ([`super::CRAWLING_SECS`]), then with no limit on its speed.
+    fn fetch(&self, args: &[&str]) -> anyhow::Result<()> {
+        let mut first = self.command(args);
+        first.env("GIT_HTTP_LOW_SPEED_LIMIT", super::CRAWLING.to_string()).env("GIT_HTTP_LOW_SPEED_TIME", super::CRAWLING_SECS.to_string());
+        match Self::said(first, args) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "fetching with git failed: again");
+                self.run(args)
+            }
+        }
+    }
+
     fn output(&self, args: &[&str]) -> anyhow::Result<String> {
-        let out = self.command(args).output().context("starting git")?;
+        Self::said(self.command(args), args)
+    }
+
+    fn said(mut command: Command, args: &[&str]) -> anyhow::Result<String> {
+        let out = command.output().context("starting git")?;
         anyhow::ensure!(out.status.success(), "git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
