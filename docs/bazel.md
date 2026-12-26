@@ -40,6 +40,10 @@ with the address and key in the repository secrets `GROTZ_APP` and `GROTZ_KEY`. 
 required `ci` check. A run outside Fly pays $0.02 per GB it downloads from grotz, until CI runs on mek's
 own machines ([#59](https://github.com/tinkworks/mek/issues/59)); `--remote_download_minimal` keeps that small.
 
+Between runs it keeps in GitHub's cache what Bazel fetches before it can start (the rules, the crates' sources, the
+Rust toolchain), about 700 MB, and it hides the runner's Swift compiler, which a rule nothing here uses asks about for
+23 s. In tinkworks/rust-build that took the job from 84 s to 27 s when little had changed (2026-12-26).
+
 A pull request from a fork gets no secrets, so its `bazel` check builds on GitHub's runner without the
 shared cache, and can't write to it.
 
