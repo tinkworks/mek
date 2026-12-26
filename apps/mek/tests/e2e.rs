@@ -1214,7 +1214,7 @@ fn readme_command_table_matches_the_cli() {
 }
 
 /// README "API" lists every route of each router, with the one it is on, and no other: a new public
-/// route has to be written down as one. The account and people routes are the public router's, each in its own function.
+/// route has to be written down as one. The account, people and limit routes are the public router's, each in its own function.
 #[test]
 fn readme_route_table_matches_the_routers() {
     let src = repo_file("crates/mek-server/src/api.rs");
@@ -1227,6 +1227,7 @@ fn readme_route_table_matches_the_routers() {
         routes("pub fn router(", "public"),
         routes("fn account_routes(", "public"),
         routes("fn people_routes(", "public"),
+        routes("fn limit_routes(", "public"),
         routes("pub fn internal_router(", "internal"),
     ]
     .concat();

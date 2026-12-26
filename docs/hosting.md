@@ -17,13 +17,14 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | Address | What | Who |
 | --- | --- | --- |
 | `https://mek.fly.dev/` | a static page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
-| `/admin/`, `/app/`, `/runs/` | who is signed in; the app; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/` and `/runs/` are a 404 without it ([access.md](access.md)) |
+| `/admin/`, `/app/`, `/limits/`, `/runs/` | who is signed in; the app; each tenant's monthly limit and spending; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/`, `/limits/` and `/runs/` are a 404 without it ([access.md](access.md)) |
 | `https://mek.fly.dev/healthz` | `{"status":"ok"}` | anyone |
 | `https://mek.fly.dev/github/webhook` | takes a delivery, once [the GitHub App](#the-first-check) is set up; a 404 before | whoever has the webhook secret: GitHub. Others get a 401 |
 | `https://mek.fly.dev/daemon/*` | takes a local `mek daemon`'s blobs and change manifests; a 404 before `MEK_DAEMON_TOKEN` is set | whoever has the daemon token. Others get a 401 |
 | `https://mek.fly.dev/machine/jobs/*` | a machine's `mek job` reads its spec and sends its log and report; a 404 before `MEK_MACHINE_SECRET` is set | the job's own token, an HMAC of its id; anything else gets the same 404 as an unknown job |
 | `https://mek.fly.dev/machine/seats/*` | a reused machine's `mek job` asks which job it was started for; a 404 before `MEK_MACHINE_SECRET` is set | the machine's own token, an HMAC of its id; anything else gets the same 404 |
 | `https://mek.fly.dev/api/owners/*`, `/api/repos/*` | the settings stored for a tenant or a repository, and their audit log ([settings.md](settings.md)); a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant; changing needs `maintain`, `admin` or an agent's `settings:write`. Others get a 401 or a 403. The trust ladder and vouches ([platform.md](platform.md), [vouching.md](vouching.md)) are on these paths too, with the lower of the token's role and the person's level: a level changes with `maintain` or `admin`, a statement with `triage` or more |
+| `https://mek.fly.dev/api/owners/*/limits` | a tenant's [monthly limits](#monthly-limits) and spending; a 404 before `MEK_API_TOKENS` is set | a person whose token has `maintain` or `admin` in that tenant; changing needs `admin`. Never an agent. Others get a 401 or 403 that names no amount |
 | `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for 30 days, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers only `received`. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
 | port 9091: `/metrics`, `/readyz` | request counts and latency, push-to-verdict timing; database probe | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
 | port 9091: `POST /jobs/ping` | adds a `ping` job, deduped per message per minute; only with `MEK_JOBS` | the same |
@@ -51,18 +52,16 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `GROTZ_APP`, `GROTZ_KEY` | the fallback grotz, for repositories whose tenant has none: `bazel()`'s remote cache at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | those repositories' `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
 | `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)); the key's secret is a secret, no default | every `bazel()` job downloads everything; the boot log names the first missing variable |
 | `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN` | the Fly app machines start in, and a token that may create machines there (a secret, no default) | no machines start; the boot log names the missing variable |
-| `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked in the owner's box budget every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
+| `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked against the owner's box limit every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
 | `MEK_GITHUB_CLIENT_ID` | the GitHub App's client id (public; the App's settings, with "Enable Device Flow" ticked): developers sign in for boxes with `mek box login`, and their tokens are signed under `MEK_MACHINE_SECRET` ([boxes.md](boxes.md#who-may)) | only `MEK_DAEMON_TOKEN` runs boxes |
-| `MEK_BOX_BUDGETS` | each tenant's monthly limit for boxes, `owner=cents` separated by commas (`auto-mobile-oss=5000`), apart from its CI budget; `owner=cents:warn` makes it a warning, and then only the log tells | a box run is refused for want of money |
-| `MEK_MACHINE_BUDGETS` | each tenant's monthly limit for machines, `owner=cents` separated by commas (`tinkworks=25000`, $250); stored on boot. Past it no machine starts; `owner=cents:warn` makes it a warning instead: machines start past it with no upper bound, the checks say that the limit is reached, and mek logs the amounts ([design.md](design.md#the-monthly-limit)) | no machines start |
 | `MEK_MACHINE_REGION` | the Fly region machines start in | `iad` |
-| `MEK_MACHINE_SLOTS` | warm slots: `owner/name=count:gb` separated by commas (`auto-mobile-oss/simee=2:100`); their volumes are booked in the owner's budget every month, each at the plan's size or its size on Fly, the larger; at start, when this and `MEK_BOXES` both name a repository, mek destroys the slots the plan dropped and replaces the volumes of another size ([machines.md](machines.md#warm-slots)) | every job gets a clean machine |
+| `MEK_MACHINE_SLOTS` | warm slots: `owner/name=count:gb` separated by commas (`auto-mobile-oss/simee=2:100`); their volumes are booked against the owner's limit every month, each at the plan's size or its size on Fly, the larger; at start, when this and `MEK_BOXES` both name a repository, mek destroys the slots the plan dropped and replaces the volumes of another size ([machines.md](machines.md#warm-slots)) | every job gets a clean machine |
 | `MEK_MACHINE_SPARES` | how many stopped machines with no volume mek keeps for jobs with no slot, with the machine image already on their host; made and moved to each new image at start ([machines.md](machines.md#spare-machines)) | a job with no slot gets a new machine, and on a host that never pulled the image waits about 20 s for it |
 | `MEK_MACHINE_VOLUME_GB_MAX` | the most GB of warm slots' and boxes' volumes mek keeps on Fly, a whole number: a plan of `MEK_MACHINE_SLOTS` and `MEK_BOXES` over it is refused at start, and no new volume passes it ([machines.md](machines.md#warm-slots)); one that doesn't read leaves no warm slots, and the log names it | no cap |
 | `MEK_PROVENANCE_KEY` | the provenance log's signing key, base64 PKCS#8 Ed25519 (`mek hook keygen --key <file>` writes one); a secret, no default | the provenance routes are off, and the boot log names `MEK_PROVENANCE_KEY` |
 | `MEK_LOCAL_SIGNERS` | `name=key` entries separated by commas: the Ed25519 public keys (64 hex digits) of the owner and of each of their agents, whose reseetz check receipts count; a bare key is named `owner`, and the name (`a-z`, `0-9`, `-`) is shown in the job's row of the `mek` check as a job's answer from the owner's machine ([design.md](design.md#answers-from-the-owners-machine)); not a secret. Needs `MEK_DAEMON_TOKEN` and `DATABASE_URL` | `/daemon/local/*` is off; a malformed list, or one without the other two, is named in the boot log |
 | `MEK_PROVENANCE_NOTARIES` | comma-separated hex public keys of the notaries whose provider proofs count | none: every record is logged as unproven |
-| `MEK_API_TOKENS` | the bearer tokens of the settings, trust ladder and vouches, requests, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
+| `MEK_API_TOKENS` | the bearer tokens of the settings, [monthly limits](#monthly-limits), trust ladder and vouches, requests, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
 | `MEK_ACCOUNTS` | `on` serves sign-up and sign-in ([accounts.md](accounts.md)); not a secret. Leave it unset until the `MEK_MAIL_*` variables below are set | the `/api/account*` routes are off, and the boot log names `MEK_ACCOUNTS` |
 | `MEK_APP_DIR` | the app's web build, served under `/app/`; ci/Dockerfile builds it into the image and sets `/app` | `/app/` is a 404 |
 | `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD`, `MEK_ADMIN_EMAILS` | Cloudflare Access in front of the pages ([access.md](access.md)) | the pages are public, `/admin/` is off, and the boot log says so |
@@ -116,6 +115,35 @@ Fly app), and derives the public URL from `FLY_APP`:
 
 `ci/github-app.html` is a template: the script substitutes these names into a copy in a scratch
 directory and opens that, never the template.
+
+## Monthly limits
+
+What each tenant may spend in a month is a record in mek's database, one for its machines and one for its boxes
+(owner, 2026-12-26). No variable, file or document holds one: the figures below are made up. Without a limit a tenant
+gets no machine, and no box run.
+
+- **See them:** `https://<domain>/limits/`, signed in as an admin, or `GET /api/owners/{owner}/limits`.
+- **Set one:** with a person's token of `MEK_API_TOKENS` whose grant is `admin` in the tenant. The next job is held to
+  it, with no restart. `"warns": true` makes it a warning: machines start past it with no upper bound, the checks say
+  that the limit is reached, and mek logs the amounts ([design.md](design.md#the-monthly-limit)).
+
+  ```bash
+  curl -X PUT https://mek.fly.dev/api/owners/acme/limits/machines \
+    -H "authorization: Bearer $MEK_TOKEN" -d '{"limit_cents": 4200, "warns": false}'
+  ```
+
+- **Who changed one:** `GET /api/owners/{owner}/limits/machines/log`.
+
+Whoever holds a tenant's `admin` token can raise its limit, so that token is for who pays. Without `DATABASE_URL` a limit
+is in memory and gone at the next start.
+
+The volumes of warm slots and boxes are booked when mek starts: a tenant that gets its first limit has them booked from
+the next start.
+
+Versions before this read the limits from `MEK_MACHINE_BUDGETS` and `MEK_BOX_BUDGETS` at each start and stored them,
+so the first start after the change finds them in the database. mek no longer reads either variable. A rollback to such
+a version sets the limits those variables hold, and starts no machine without the first one; the next version keeps what
+it set, so look at `/limits/` after rolling forward again.
 
 ## One-time setup
 

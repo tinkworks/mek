@@ -9,6 +9,9 @@
 //! most that open ones may; a booking that would pass the tenant's limit is refused in the same
 //! transaction that adds the sum up.
 //!
+//! The limits live here and nowhere else ([`Bookings::set_limit`]): no variable, file or default holds one. Each
+//! change is kept with who made it and when ([`Bookings::limit_log`]).
+//!
 //! A booking counts in the month it was made, also when its machine runs past the turn: a time
 //! limit is an hour at most, so that is a few cents in the new month, not counted there.
 #![deny(clippy::arithmetic_side_effects)]
@@ -116,14 +119,58 @@ pub enum BookingError {
     Store(String),
 }
 
+/// A change of a tenant's monthly limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetLimit {
+    pub tenant: String,
+    pub limit: Cents,
+    /// Past it mek books on ([`Budget::warns`]).
+    pub warns: bool,
+    /// Who changes it, as the audit log names them.
+    pub actor: String,
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+}
+
+/// A change of a limit as the audit log keeps it. Nothing updates or deletes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitEntry {
+    pub id: u64,
+    pub at_ms: u64,
+    pub actor: String,
+    pub tenant: String,
+    /// The limit before and whether it only warned; `None` when the tenant had none.
+    pub old: Option<(Cents, bool)>,
+    pub new: (Cents, bool),
+}
+
+/// The most entries [`Bookings::limit_log`] reads.
+pub const MAX_LIMIT_LOG: usize = 100;
+
 /// Where bookings are kept.
 pub trait Bookings: Send + Sync {
-    /// Sets `tenant`'s budget: its limit and its server's price for 30 days.
-    fn set_budget<'a>(&'a self, tenant: &'a str, budget: Budget) -> BoxFut<'a, Result<(), BookingError>>;
+    /// Sets a tenant's limit and logs the change, both or neither. `None` when it already is that: nothing is
+    /// written. A tenant's first limit starts with nothing booked for its volumes ([`Bookings::set_server`]).
+    fn set_limit<'a>(&'a self, change: &'a SetLimit) -> BoxFut<'a, Result<Option<LimitEntry>, BookingError>>;
 
-    /// Makes every stored limit a cap again. A start of mek calls it before it sets the budgets it was given,
-    /// so a tenant whose entry is gone or mistyped never keeps a limit that only warns.
-    fn caps(&self) -> BoxFut<'_, Result<(), BookingError>>;
+    /// Sets what `tenant` pays for 30 days whether anything runs or not. A tenant with no limit has nothing to book
+    /// it against: nothing is kept.
+    fn set_server<'a>(&'a self, tenant: &'a str, server: Cents) -> BoxFut<'a, Result<(), BookingError>>;
+
+    /// Every tenant that has a limit, by name, with its budget.
+    fn budgets(&self) -> BoxFut<'_, Result<Vec<(String, Budget)>, BookingError>>;
+
+    /// The newest changes of `tenant`'s limit, newest first, at most `most` and [`MAX_LIMIT_LOG`].
+    fn limit_log<'a>(&'a self, tenant: &'a str, most: usize) -> BoxFut<'a, Result<Vec<LimitEntry>, BookingError>>;
+
+    /// Sets `tenant`'s whole budget, for tests: the limit, logged as `test`'s, and the server.
+    fn set_budget<'a>(&'a self, tenant: &'a str, budget: Budget) -> BoxFut<'a, Result<(), BookingError>> {
+        Box::pin(async move {
+            let Budget { limit, server, warns } = budget;
+            self.set_limit(&SetLimit { tenant: tenant.to_owned(), limit, warns, actor: "test".to_owned(), at_ms: 0 }).await?;
+            self.set_server(tenant, server).await
+        })
+    }
 
     /// Books the most `ask`'s machine can cost. When that passes its tenant's limit this month it is
     /// refused, or booked with [`Booked::over`] when the budget only [warns](Budget::warns).
@@ -183,6 +230,7 @@ pub struct MemBookings {
 struct Mem {
     budgets: BTreeMap<String, Budget>,
     bookings: BTreeMap<String, Booked>,
+    limits: Vec<LimitEntry>,
 }
 
 impl MemBookings {
@@ -217,16 +265,43 @@ impl Mem {
 }
 
 impl Bookings for MemBookings {
-    fn set_budget<'a>(&'a self, tenant: &'a str, budget: Budget) -> BoxFut<'a, Result<(), BookingError>> {
-        lock(&self.inner).budgets.insert(tenant.to_owned(), budget);
+    fn set_limit<'a>(&'a self, change: &'a SetLimit) -> BoxFut<'a, Result<Option<LimitEntry>, BookingError>> {
+        let mut inner = lock(&self.inner);
+        let before = inner.budgets.get(&change.tenant).copied();
+        let old = before.map(|b| (b.limit, b.warns));
+        let new = (change.limit, change.warns);
+        let entry = (old != Some(new)).then(|| LimitEntry {
+            id: u64::try_from(inner.limits.len()).unwrap_or(u64::MAX).saturating_add(1),
+            at_ms: change.at_ms,
+            actor: change.actor.clone(),
+            tenant: change.tenant.clone(),
+            old,
+            new,
+        });
+        if let Some(entry) = &entry {
+            let server = before.map_or(Cents::ZERO, |b| b.server);
+            inner.budgets.insert(change.tenant.clone(), Budget { limit: change.limit, server, warns: change.warns });
+            inner.limits.push(entry.clone());
+        }
+        Box::pin(std::future::ready(Ok(entry)))
+    }
+
+    fn set_server<'a>(&'a self, tenant: &'a str, server: Cents) -> BoxFut<'a, Result<(), BookingError>> {
+        if let Some(budget) = lock(&self.inner).budgets.get_mut(tenant) {
+            budget.server = server;
+        }
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn caps(&self) -> BoxFut<'_, Result<(), BookingError>> {
-        for budget in lock(&self.inner).budgets.values_mut() {
-            budget.warns = false;
-        }
-        Box::pin(std::future::ready(Ok(())))
+    fn budgets(&self) -> BoxFut<'_, Result<Vec<(String, Budget)>, BookingError>> {
+        let budgets = lock(&self.inner).budgets.iter().map(|(tenant, budget)| (tenant.clone(), *budget)).collect();
+        Box::pin(std::future::ready(Ok(budgets)))
+    }
+
+    fn limit_log<'a>(&'a self, tenant: &'a str, most: usize) -> BoxFut<'a, Result<Vec<LimitEntry>, BookingError>> {
+        let inner = lock(&self.inner);
+        let entries = inner.limits.iter().rev().filter(|e| e.tenant == tenant).take(most.min(MAX_LIMIT_LOG)).cloned().collect();
+        Box::pin(std::future::ready(Ok(entries)))
     }
 
     fn book<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Booked, BookingError>> {
@@ -300,7 +375,7 @@ impl Bookings for MemBookings {
 pub mod conformance {
     use std::time::Duration;
 
-    use super::{Ask, BookingError, Bookings, Over};
+    use super::{Ask, BookingError, Bookings, LimitEntry, Over, SetLimit};
     use crate::ledger::{Budget, Refusal};
     use crate::money::{Cents, Month, Size};
 
@@ -328,11 +403,49 @@ pub mod conformance {
         tenants_are_apart(store).await;
         every_tenants_open_bookings_are_listed(store).await;
         of_two_that_close_a_booking_the_first_sets_the_cost(store).await;
+        a_limit_is_kept_with_who_changed_it(store).await;
+    }
+
+    async fn a_limit_is_kept_with_who_changed_it(store: &dyn Bookings) {
+        let set =
+            |limit, warns, actor: &str, at_ms| SetLimit { tenant: "t11".into(), limit: Cents(limit), warns, actor: actor.into(), at_ms };
+        // With no limit there is nothing to book a server against.
+        store.set_server("t11", Cents(30)).await.expect("no row, no error");
+        assert_eq!(store.month("t11", Month::of(NOW)).await, Err(BookingError::NoTenant("t11".to_owned())));
+
+        let first = store.set_limit(&set(4_200, false, "user:ana", 5)).await.expect("set").expect("a change");
+        assert_eq!((first.old, first.new, first.actor.as_str(), first.at_ms), (None, (Cents(4_200), false), "user:ana", 5));
+        store.set_server("t11", Cents(30)).await.expect("server");
+        assert_eq!(store.set_limit(&set(4_200, false, "user:ben", 6)).await.expect("set"), None, "the same limit changes nothing");
+        let second = store.set_limit(&set(4_300, true, "user:ben", 7)).await.expect("set").expect("a change");
+        assert_eq!((second.old, second.new), (Some((Cents(4_200), false)), (Cents(4_300), true)));
+
+        let budgets = store.budgets().await.expect("budgets");
+        let own: Vec<Budget> = budgets.iter().filter(|(t, _)| t == "t11").map(|(_, b)| *b).collect();
+        assert_eq!(own, vec![Budget { limit: Cents(4_300), server: Cents(30), warns: true }], "a new limit keeps the server");
+        let log: Vec<LimitEntry> = store.limit_log("t11", 10).await.expect("log");
+        assert_eq!(log, vec![second.clone(), first], "newest first, and nobody else's");
+        assert_eq!(store.limit_log("t11", 1).await.expect("log"), vec![second]);
+        assert_eq!(store.limit_log("nobody", 10).await, Ok(Vec::new()));
+
+        // Two at once, and a tenant's first: each is logged, and the second says what the first left.
+        let [one, two] = [("user:ana", 1_100), ("user:ben", 1_200)].map(|(actor, limit)| SetLimit {
+            tenant: "t12".into(),
+            limit: Cents(limit),
+            warns: false,
+            actor: actor.into(),
+            at_ms: 8,
+        });
+        let (a, b) = tokio::join!(store.set_limit(&one), store.set_limit(&two));
+        assert!(a.is_ok_and(|e| e.is_some()) && b.is_ok_and(|e| e.is_some()), "both changed it");
+        let log = store.limit_log("t12", 10).await.expect("log");
+        assert_eq!((log.len(), log[1].old, log[0].old), (2, None, Some(log[1].new)), "{log:?}");
+        assert_eq!(store.month("t12", Month::of(NOW)).await.expect("month").limit, log[0].new.0, "the last one logged stands");
     }
 
     async fn every_tenants_open_bookings_are_listed(store: &dyn Bookings) {
         for tenant in ["t8", "t9"] {
-            store.set_budget(tenant, Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+            store.set_budget(tenant, Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         }
         for (id, tenant) in [("hhhhhhh1", "t8"), ("hhhhhhh2", "t9"), ("hhhhhhh3", "t9"), ("hhhhhhh4", "t9")] {
             store.book(&ask(id, tenant, 1)).await.expect("book");
@@ -350,7 +463,7 @@ pub mod conformance {
     }
 
     async fn of_two_that_close_a_booking_the_first_sets_the_cost(store: &dyn Bookings) {
-        store.set_budget("t10", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t10", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("iiiiiii1", "t10", 1)).await.expect("book");
         store.settle("iiiiiii1", Cents(4)).await.expect("settle");
         store.settle("iiiiiii1", Cents(9)).await.expect("settle again");
@@ -367,7 +480,7 @@ pub mod conformance {
     }
 
     async fn a_booking_counts_its_most_until_settled(store: &dyn Bookings) {
-        store.set_budget("t1", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t1", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         let b = store.book(&ask("aaaaaaa1", "t1", 1)).await.expect("book");
         assert_eq!((b.most, b.closed, b.machine.as_deref()), (Cents(37), false, None));
         store.placed("aaaaaaa1", "148e21ea7e5089").await.expect("placed");
@@ -402,17 +515,14 @@ pub mod conformance {
         assert_eq!(over, Some(Over { month: Month::of(NOW), committed: Cents(74), limit: Cents(50) }));
         let month = store.month("t7", Month::of(NOW)).await.expect("month");
         assert_eq!((month.booked, month.warns), (Cents(74), true), "the sum counts what passed the limit");
-        // Set back to a cap, it refuses again; so it does after `caps`, when nothing sets it anew.
+        // Set back to a cap, it refuses again.
         let at_limit = Err(BookingError::Refused(Refusal::AtLimit { committed: Cents(74), asked: Cents(37), limit: Cents(50) }));
         store.set_budget("t7", Budget { warns: false, ..warns }).await.expect("budget");
-        assert_eq!(store.book(&ask("ggggggg3", "t7", 1)).await, at_limit);
-        store.set_budget("t7", warns).await.expect("budget");
-        store.caps().await.expect("caps");
         assert_eq!(store.book(&ask("ggggggg3", "t7", 1)).await, at_limit);
     }
 
     async fn a_release_costs_nothing_and_closing_twice_changes_nothing(store: &dyn Bookings) {
-        store.set_budget("t3", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t3", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("ccccccc1", "t3", 1)).await.expect("book");
         store.release("ccccccc1").await.expect("release");
         store.settle("ccccccc1", Cents(9)).await.expect("settle after release");
@@ -424,7 +534,7 @@ pub mod conformance {
     }
 
     async fn ids_are_checked_and_unique(store: &dyn Bookings) {
-        store.set_budget("t4", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t4", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("ddddddd1", "t4", 1)).await.expect("book");
         assert_eq!(store.book(&ask("ddddddd1", "t4", 1)).await, Err(BookingError::BadId("ddddddd1".to_owned())));
         assert_eq!(store.book(&ask("a-b", "t4", 1)).await, Err(BookingError::BadId("a-b".to_owned())));

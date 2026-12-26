@@ -49,24 +49,9 @@ impl Default for Budget {
 }
 
 impl Budget {
-    /// The limit of [`Budget::default`], used by tests only: $250, the owner's of 2026-12-21. In production a tenant's
-    /// limit is its entry of `MEK_MACHINE_BUDGETS` (`tinkworks=25000`); with no entry it gets no machine.
-    pub const DEFAULT_LIMIT: Cents = Cents(25_000);
-
-    /// One entry of `MEK_MACHINE_BUDGETS`: `owner=cents`, a cap, or `owner=cents:warn`, where the limit
-    /// only warns. The owner, and the budget with no server. `None` when it reads as neither: a mistyped
-    /// word is never taken for a cap that doesn't hold, nor for one that does.
-    pub fn parse(entry: &str) -> Option<(&str, Budget)> {
-        let (owner, rest) = entry.split_once('=')?;
-        let (cents, warns) = match rest.split_once(':') {
-            None => (rest, false),
-            Some((cents, word)) if word.trim() == "warn" => (cents, true),
-            Some(_) => return None,
-        };
-        let owner = owner.trim();
-        let limit = Cents(cents.trim().parse().ok()?);
-        (!owner.is_empty()).then_some((owner, Budget { limit, server: Cents::ZERO, warns }))
-    }
+    /// The limit of [`Budget::default`], a made-up figure for tests. A tenant's own is in mek's database
+    /// ([`crate::Bookings::set_limit`]); with none it gets no machine.
+    pub const DEFAULT_LIMIT: Cents = Cents(10_000);
 
     /// The server for `month`: its 30-day price times the month's days over 30, rounded up, so a
     /// 31-day month books $6.93 and February $6.26 or $6.48. `u64::MAX` cents when it doesn't fit,
@@ -299,8 +284,8 @@ mod tests {
     const MID_NOVEMBER: u64 = 1_795_132_800;
     const HOUR: Duration = Duration::from_hours(1);
 
-    /// A limit of $25, mek's until 2026-12-21: the sums below are worked out for it.
-    const TEST_LIMIT: Cents = Cents(2_500);
+    /// A made-up limit: the sums below are worked out for it.
+    const TEST_LIMIT: Cents = Cents(2_600);
 
     fn ledger(clock: &Fake) -> Ledger {
         Ledger::new(Arc::new(clock.clone()), Budget { limit: TEST_LIMIT, ..Budget::default() })
@@ -313,7 +298,6 @@ mod tests {
         assert_eq!(s.committed(), Cents(693));
         assert_eq!(s.month, Month { year: 2026, month: 12 });
         assert_eq!(l.budget().limit, TEST_LIMIT);
-        assert_eq!(Budget::default().limit, Cents(25_000), "$250 a month unless configured (the owner, 2026-12-21)");
     }
 
     /// Regression: the server was booked at its 30-day price in every month, so a 31-day month
@@ -337,35 +321,22 @@ mod tests {
     fn a_budget_that_warns_books_past_its_limit_but_never_an_overflow() {
         let budget = Budget { warns: true, limit: TEST_LIMIT, ..Budget::default() };
         let l = Ledger::new(Arc::new(Fake::at_unix(NEW_YEARS_EVE)), budget);
-        let _ = l.book(Cents(1_807), HOUR).expect("at the limit");
+        let _ = l.book(Cents(1_907), HOUR).expect("at the limit");
         let _ = l.book(Cents(500), HOUR).expect("past it");
-        assert_eq!(l.spending().committed(), Cents(3_000), "the sum still counts it");
+        assert_eq!(l.spending().committed(), Cents(3_100), "the sum still counts it");
         assert_eq!(l.book(Cents(u64::MAX), HOUR), Err(Refusal::Overflow));
-    }
-
-    #[test]
-    fn a_budget_entry_is_a_cap_unless_it_says_warn() {
-        let cap = Budget { limit: Cents(500), server: Cents::ZERO, warns: false };
-        assert_eq!(Budget::parse("tinkworks=500"), Some(("tinkworks", cap)));
-        assert_eq!(Budget::parse(" box:tinkworks = 500 "), Some(("box:tinkworks", cap)));
-        assert_eq!(Budget::parse("tinkworks=500:warn"), Some(("tinkworks", Budget { warns: true, ..cap })));
-        for bad in
-            ["", "tinkworks", "=500", "tinkworks=", "tinkworks=5.00", "tinkworks=500:", "tinkworks=500:wran", "tinkworks=500:warn:warn"]
-        {
-            assert_eq!(Budget::parse(bad), None, "{bad:?}");
-        }
     }
 
     #[test]
     fn books_up_to_the_limit_and_refuses_past_it() {
         let l = ledger(&Fake::at_unix(NEW_YEARS_EVE));
-        let a = l.book(Cents(1_807), HOUR).expect("ok");
-        assert_eq!(l.spending().committed(), Cents(2_500));
-        assert_eq!(l.book(Cents(0), HOUR), Err(Refusal::AtLimit { committed: Cents(2_500), asked: Cents(0), limit: Cents(2_500) }));
+        let a = l.book(Cents(1_907), HOUR).expect("ok");
+        assert_eq!(l.spending().committed(), Cents(2_600));
+        assert_eq!(l.book(Cents(0), HOUR), Err(Refusal::AtLimit { committed: Cents(2_600), asked: Cents(0), limit: Cents(2_600) }));
         l.settle(a, Cents(807));
         assert_eq!(l.spending().committed(), Cents(1_500));
-        assert!(matches!(l.book(Cents(1_001), HOUR), Err(Refusal::AtLimit { .. })));
-        let _ = l.book(Cents(1_000), HOUR).expect("ok");
+        assert!(matches!(l.book(Cents(1_101), HOUR), Err(Refusal::AtLimit { .. })));
+        let _ = l.book(Cents(1_100), HOUR).expect("ok");
     }
 
     #[test]
@@ -395,13 +366,13 @@ mod tests {
     fn the_next_month_starts_from_its_server_when_nothing_runs() {
         let clock = Fake::at_unix(NEW_YEARS_EVE);
         let l = ledger(&clock);
-        let old = l.book(Cents(1_807), Duration::from_mins(30)).expect("ok");
+        let old = l.book(Cents(1_907), Duration::from_mins(30)).expect("ok");
         assert!(l.book(Cents(1), HOUR).is_err());
         clock.advance(HOUR);
         let s = l.spending();
         assert_eq!(s.month, Month { year: 2027, month: 1 });
         assert_eq!((s.committed(), s.carried), (Cents(693), Cents::ZERO));
-        l.settle(old, Cents(1_807));
+        l.settle(old, Cents(1_907));
         assert_eq!(l.spending().committed(), Cents(693));
         let _ = l.book(Cents(1), HOUR).expect("ok");
     }
@@ -413,18 +384,18 @@ mod tests {
         let clock = Fake::at_unix(NEW_YEARS_EVE);
         let l = ledger(&clock);
         // 49 hours of performance-8x from 23:00: one hour in December, 48 in January.
-        let held = l.book(Cents(1_807), Duration::from_hours(49)).expect("ok");
+        let held = l.book(Cents(1_907), Duration::from_hours(49)).expect("ok");
         clock.advance(HOUR);
         let s = l.spending();
-        // 1,807 × 48 / 49 = 1,770.1, rounded up.
-        assert_eq!((s.booked, s.carried, s.committed()), (Cents(1_771), Cents(1_771), Cents(2_464)));
-        assert!(matches!(l.book(Cents(37), HOUR), Err(Refusal::AtLimit { .. })));
-        let _ = l.book(Cents(36), HOUR).expect("ok");
-        // It ran the whole 49 hours and cost 1,813: January counts it less December's 36.
+        // 1,907 × 48 / 49 = 1,868.1, rounded up.
+        assert_eq!((s.booked, s.carried, s.committed()), (Cents(1_869), Cents(1_869), Cents(2_562)));
+        assert!(matches!(l.book(Cents(39), HOUR), Err(Refusal::AtLimit { .. })));
+        let _ = l.book(Cents(38), HOUR).expect("ok");
+        // It ran the whole 49 hours and cost 1,813: January counts it less December's 38.
         clock.advance(Duration::from_hours(48));
         l.settle(held, Cents(1_813));
         let s = l.spending();
-        assert_eq!((s.settled, s.booked), (Cents(1_777), Cents(36)));
+        assert_eq!((s.settled, s.booked), (Cents(1_775), Cents(38)));
     }
 
     #[test]

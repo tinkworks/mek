@@ -18,7 +18,7 @@ mek box run --size 16x-64gb --limit 45m -- cargo build --release
    named, and only the blobs mek's server doesn't hold are sent. erk scans them first and a finding
    holds the run.
 2. `POST /api/v1/box/runs` records that manifest, then books the repository's box: a warm slot
-   (`box:<owner>/<name>`) with its own volume, in the tenant's box budget (`box:<owner>`), apart from
+   (`box:<owner>/<name>`) with its own volume, on the tenant's box limit (`box:<owner>`), apart from
    CI's. A run waits for the box's slot, never taking a clean machine, for at most 5 minutes
    (`fly::SLOT_LIMIT`, [machines.md](machines.md)); past that it has no machine and says no slot came.
 3. On the machine, `mek job` fetches the base commit's tarball from GitHub, writes the overlay over
@@ -107,11 +107,10 @@ through the daemon's blob routes, scanned with erk as the daemon's are; a box to
 ## Setting up
 
 `MEK_BOXES=owner/name=gb` names the repositories with a box and the size of each volume;
-`MEK_BOX_BUDGETS=owner=cents` is each tenant's monthly box limit, a cap unless the entry ends in `:warn` ([hosting.md](hosting.md)). A
+each tenant's monthly box limit is in mek's database ([hosting.md](hosting.md#monthly-limits)). A
 volume is booked every month whether or not it is used: 100 GB is $15.
 
-Not yet: a box per developer (today a repository's developers share its box, one run at a time), a tenant setting its
-own cap (today `MEK_BOX_BUDGETS`), remote execution for Bazel (#264), stopping a run with Ctrl-C, and a run that outlives a mek restart (#387): runs are followed in mek's memory, so a deploy while one runs loses its log (the command line says so; run it again).
+Not yet: a box per developer (today a repository's developers share its box, one run at a time), remote execution for Bazel (#264), stopping a run with Ctrl-C, and a run that outlives a mek restart (#387): runs are followed in mek's memory, so a deploy while one runs loses its log (the command line says so; run it again).
 
 ## Measured
 

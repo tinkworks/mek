@@ -1,4 +1,4 @@
--- Machines' bookings (crates/mek-machines, docs/design.md "The $25 limit" and "No machine lost or doubled"):
+-- Machines' bookings (crates/mek-machines, docs/design.md "The monthly limit" and "No machine lost or doubled"):
 -- written before a machine is asked for, its id the machine's label. New tables the version before never reads.
 CREATE TABLE mek_machine_budget (
     tenant        text   PRIMARY KEY,
