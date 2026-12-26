@@ -1438,6 +1438,22 @@ async fn run_job(server: &Server, scratch: &mek_testkit::Scratch, id: &str, toke
     run_job_on(server, scratch, id, token, None).await
 }
 
+/// The built `mek job` as a machine starts it, working in `dir`.
+fn job_command(server: &Server, dir: &std::path::Path, id: &str, token: &str, slot: Option<&std::path::Path>) -> std::process::Command {
+    #[expect(clippy::disallowed_methods, reason = "runs the built `mek job` as a machine would")]
+    let mut command = std::process::Command::new(mek_bin());
+    command
+        .args(["job", "--host-network", "--server", &server.url("http", ""), "--dir"])
+        .arg(dir)
+        .arg("--scratch")
+        .arg(dir.with_extension("scratch"))
+        .env("MEK_JOB", id)
+        .env("MEK_JOB_TOKEN", token)
+        .env("MEK_NOT_FOR_THE_JOB", "secret")
+        .envs(slot.map(|s| ("MEK_JOB_CACHE", s)));
+    command
+}
+
 /// [`run_job`], on a warm slot whose volume is `slot` when there is one.
 async fn run_job_on(
     server: &Server,
@@ -1446,22 +1462,8 @@ async fn run_job_on(
     token: &str,
     slot: Option<&std::path::Path>,
 ) -> std::process::Output {
-    let (url, dir, id, token) = (server.url("http", ""), scratch.join(format!("work-{id}")), id.to_owned(), token.to_owned());
-    let slot = slot.map(std::path::Path::to_path_buf);
-    #[expect(clippy::disallowed_methods, reason = "runs the built `mek job` as a machine would")]
-    let run = move || {
-        std::process::Command::new(mek_bin())
-            .args(["job", "--host-network", "--server", &url, "--dir"])
-            .arg(&dir)
-            .arg("--scratch")
-            .arg(dir.with_extension("scratch"))
-            .env("MEK_JOB", &id)
-            .env("MEK_JOB_TOKEN", &token)
-            .env("MEK_NOT_FOR_THE_JOB", "secret")
-            .envs(slot.as_ref().map(|s| ("MEK_JOB_CACHE", s)))
-            .output()
-            .expect("mek job")
-    };
+    let mut command = job_command(server, &scratch.join(format!("work-{id}")), id, token, slot);
+    let run = move || command.output().expect("mek job");
     tokio::task::spawn_blocking(run).await.expect("join")
 }
 
@@ -1522,6 +1524,95 @@ async fn mek_job_keeps_a_slots_cranelift_output_for_one_backend_only() {
     assert_eq!(seen[3], seen[4], "behind an `env` too");
     assert_eq!(dir(5), "brrrlift-unnamed");
     assert_eq!(seen[5].1, ["debug"], "a backend with no name keeps nothing");
+    server.shutdown().await;
+}
+
+/// A job stopped as rustc was compiling leaves its slot to the next job (#576), which passes there. So does one that finds
+/// a crate's object files from two builds, which a stopped job can leave: `mek job` drops the kept state and builds once
+/// more. cargo and rustc are the real ones. The linker is a stand-in that stops at the moment rustc has written the
+/// crate's object files and not yet its binary, and that fails as `rust-lld` did while the state it is told is torn is there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_passes_on_a_slot_whose_last_job_was_stopped_as_it_compiled() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("mek-job-stopped");
+    let (server, board) = job_server(&scratch).await;
+    let (cache, stop, linking) = (scratch.join("cache"), scratch.join("stop"), scratch.join("linking"));
+    let torn = cache.join("target/debug/incremental/torn");
+    let linker = scratch.join("cc");
+    let script = format!(
+        "#!/bin/sh\nif [ -e '{}' ]; then touch '{}'; exec sleep 600; fi\n\
+         if [ -e '{}' ]; then printf '%s\\n' 'rust-lld: error: undefined hidden symbol: anon.0a.1.llvm.7214951705558513283' \
+         '>>>   /target/debug/deps/slow-0123456789abcdef.a.b.rcgu.o' >&2; exit 1; fi\n\
+         exec cc \"$@\"\n",
+        stop.display(),
+        linking.display(),
+        torn.display()
+    );
+    std::fs::write(&linker, script).expect("the linker");
+    std::fs::set_permissions(&linker, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    // The toolchain's own programs: a slot's `RUSTUP_HOME` is empty here, so rustup's would find no toolchain.
+    #[expect(clippy::disallowed_methods, reason = "asks rustc where its toolchain is")]
+    let sysroot = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    assert!(sysroot.status.success(), "{}", String::from_utf8_lossy(&sysroot.stderr));
+    let sysroot = String::from_utf8(sysroot.stdout).expect("a path");
+    let path = format!("{}/bin:{}", sysroot.trim(), std::env::var("PATH").expect("PATH"));
+    let post = |id: &str| {
+        let mut spec = job_spec(&server, id, &["cargo", "run", "--offline"], 120);
+        let source = "mkdir -p src && printf '[package]\\nname = \"slow\"\\nedition = \"2024\"\\n[workspace]\\n' >Cargo.toml && \
+                      printf 'mod part;\\nfn main() { println!(\"built for {}\", part::ID); }\\n' >src/main.rs && \
+                      printf 'pub const ID: &str = \"%s\";\\n' \"$1\" >src/part.rs";
+        spec.prepare = vec![["sh", "-c", source, "sh", id].map(str::to_owned).to_vec()];
+        spec.env.insert("PATH".to_owned(), path.clone());
+        spec.env.insert("RUSTFLAGS".to_owned(), format!("-Clinker={}", linker.display()));
+        board.post(spec)
+    };
+    // One directory for them all, as on a machine: cargo names a crate's files by where its source is.
+    let command = |id: &str, token: &str| {
+        let mut command = job_command(&server, &scratch.join("work"), id, token, Some(&cache));
+        command.arg("--clean");
+        command
+    };
+    for (id, stopped_before, tear) in
+        [("dddddd01", None, false), ("dddddd03", Some("dddddd02"), false), ("dddddd05", Some("dddddd04"), true)]
+    {
+        if let Some(before) = stopped_before {
+            std::fs::write(&stop, "").expect("stop");
+            let posted = post(before);
+            let mut stopped = command(before, &posted.token);
+            let job =
+                mek_testkit::spawn_group(stopped.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())).expect("mek job");
+            mek_core::wait::until(
+                &mek_core::clock::System,
+                &mek_client::TokioSleeper,
+                "rustc to link",
+                mek_core::wait::Budget::TEST,
+                || linking.exists().then_some(()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&board.log(before).expect("log").0)));
+            job.kill().expect("stopped");
+            for file in [&stop, &linking] {
+                std::fs::remove_file(file).expect("removed");
+            }
+        }
+        if tear {
+            std::fs::create_dir_all(&torn).expect("torn");
+        }
+        let posted = post(id);
+        let mut next = command(id, &posted.token);
+        let out = tokio::task::spawn_blocking(move || next.output().expect("mek job")).await.expect("join");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{id}: {report:?}\n{log}");
+        assert!(log.contains(&format!("built for {id}\n")), "{id} runs its own code: {log}");
+        assert_eq!(
+            log.contains("object files are from two builds: dropped the incremental state, running it once more"),
+            tear,
+            "{id}: {log}"
+        );
+    }
     server.shutdown().await;
 }
 

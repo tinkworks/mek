@@ -53,11 +53,12 @@ rust_test(
 rust_test(
     name = "e2e",
     size = "medium",
-    # The license test reads git's file list, and the rustdoc and archive tests run cargo, which a remote machine
-    # doesn't have. `cargo t` runs them.
+    # The license test reads git's file list, and the rustdoc, archive and stopped-job tests run cargo, which a remote
+    # machine doesn't have. `cargo t` runs them.
     args = [
         "--skip=cargo_metadata_agrees_",
         "--skip=license_is_one_choice_",
+        "--skip=mek_job_passes_on_a_slot_whose_last_job_was_stopped_",
         "--skip=mek_tool_rustdoc_",
         "--skip=the_shares_of_an_archive_",
     ],
