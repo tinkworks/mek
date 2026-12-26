@@ -10,8 +10,9 @@ back (`crates/mek-machines/src/job.rs`, `apps/mek/src/cmd/job.rs`). The machine 
 `rustup show` and `cargo fetch --locked` with the network (offline first, which answers on a warm slot), then `cargo nextest run --workspace --locked
 --offline --no-fail-fast` with none, for at most 30 minutes. The machine starts when the call is made, so a
 pipeline's calls run at once; the check is the report, with the log's end. Without machines (the variables in
-[hosting.md](hosting.md)) it answers "no machine", and mek is red. The worker looks at up to 16 pull requests
-at once, so one waiting on a machine holds up no other.
+[hosting.md](hosting.md)) it answers "no machine", and mek is red. The worker looks at up to 24 pull requests
+at once, at most 16 of them one repository's, so one waiting on a machine holds up no other and a busy repository
+leaves places for the rest.
 
 Every machine check says where its time went, from dispatch to answer, in one line: `start` (booking and the
 provider's calls), `boot and report` (what the machine's own phases leave: its boot and the report's way back),

@@ -27,7 +27,11 @@ mod rerun;
 /// The two halves of the App: what takes deliveries, and what acts on them. Runs are kept in memory until
 /// [`Worker::with_runs`] gives them a database.
 /// The most jobs the worker looks at at once.
-const MAX_LOOKING: usize = 16;
+const MAX_LOOKING: usize = 24;
+/// The most of those that are one repository's. A run keeps its place while it waits for its machines, so with no such limit a
+/// busy repository takes every place, and each other's checks wait for its machines: on 2026-12-25 from 02:00 to 06:00 UTC
+/// 40 to 74 runs of simee were open, and checks that need no machine took 6 to 20 minutes for 2 seconds' work.
+const MAX_LOOKING_FOR_ONE: usize = 16;
 /// How long a stopping worker lets the jobs it is looking at end ([`Worker::run`]).
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
@@ -321,7 +325,7 @@ impl<S: Sleeper> Worker<S> {
         let mut sweeps = std::pin::pin!(me.sweeping.run(me.machines.as_deref(), &*me.runs, &me.retry));
         loop {
             if busy.len() < MAX_LOOKING
-                && let Some(job) = self.queue.take_except(stopping, &busy)
+                && let Some(job) = self.queue.take_except(stopping, &busy, MAX_LOOKING_FOR_ONE)
             {
                 let (handle, registration) = futures_util::future::AbortHandle::new_pair();
                 busy.push(job.clone());
