@@ -205,6 +205,25 @@ pub(super) fn drop_all(target: &Path) -> std::io::Result<bool> {
     Ok(!states.is_empty())
 }
 
+/// Drops the pages rustdoc wrote under the kept `target` (`doc/`, and a `<triple>/doc/`). Whether there were any. rustdoc
+/// merges each crate into files that all crates share, under one lock, so on what earlier commits left each `cargo doc`
+/// takes longer than the last; nobody reads a check's pages.
+pub(super) fn drop_docs(target: &Path) -> std::io::Result<bool> {
+    // A symlink in the target directory's own place leads out of it.
+    if !is_directory(target) {
+        return Ok(false);
+    }
+    let mut any = false;
+    for dir in std::iter::once(target.to_path_buf()).chain(directories(target).into_iter().map(|(path, _)| path)) {
+        let doc = dir.join("doc");
+        if is_directory(&doc) {
+            discard(&doc, &doc)?;
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
 /// Deletes `path`, an `incremental/` directory (`state`) or a crate's in it, so that it is there whole or not at all
 /// whenever this is cut off. What an earlier one left goes first.
 fn discard(path: &Path, state: &Path) -> std::io::Result<()> {
@@ -535,6 +554,28 @@ mod tests {
         drop_unnamed(&scratch.path().join("link")).expect("dropped");
         assert!(outside.join("brrrlift-a-b/x").exists() && outside.join(UNNAMED).join("x").exists());
         assert!(outside.join("incremental/a-1/x").exists());
+    }
+
+    /// Each kept `docs()` starts with no pages: the host's and a target's go, a crate's own output and what a symlink
+    /// leads to stay.
+    #[test]
+    fn a_docs_job_starts_without_the_pages_earlier_ones_left() {
+        let scratch = Scratch::new("incremental-docs");
+        let (target, outside) = (scratch.path().join("target"), scratch.path().join("outside"));
+        for page in ["doc/a/index.html", "aarch64-apple-darwin/doc/trait.impl/x.js", "ci/deps/doc/x", "ci/.fingerprint/a-1/doc-lib-a"] {
+            file(&target.join(page), 1);
+        }
+        file(&outside.join("doc/x"), 1);
+        std::os::unix::fs::symlink(&outside, target.join("wasm32-unknown-unknown")).expect("a link");
+        std::os::unix::fs::symlink(outside.join("doc"), target.join("ci/doc")).expect("a link");
+        assert!(drop_docs(&target).expect("dropped"));
+        assert!(!target.join("doc").exists() && !target.join("aarch64-apple-darwin/doc").exists());
+        assert!(target.join("ci/deps/doc/x").exists() && target.join("ci/.fingerprint/a-1/doc-lib-a").exists());
+        assert!(outside.join("doc/x").exists());
+        assert!(!drop_docs(&target).expect("nothing left"));
+        std::os::unix::fs::symlink(&outside, scratch.path().join("link")).expect("a link");
+        assert!(!drop_docs(&scratch.path().join("link")).expect("not followed"));
+        assert!(!drop_docs(&scratch.path().join("none")).expect("no target"));
     }
 
     #[test]

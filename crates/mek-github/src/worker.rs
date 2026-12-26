@@ -2641,6 +2641,39 @@ pub(crate) mod tests {
         assert_eq!(run.about.head.as_ref().map(mek_runs::Commit::as_str), Some(sha(3).as_str()));
     }
 
+    /// #493: when main's level holds the cache already, main's run starts no machine for it, and a store that has none or
+    /// can't say means the job runs. A pull request's job runs whatever main's level has.
+    #[tokio::test]
+    async fn a_push_to_main_starts_nothing_when_its_cache_is_there() {
+        struct Asked(Result<bool, String>, std::sync::Mutex<Vec<String>>);
+        impl crate::archive::Presence for Asked {
+            fn present(&self, url: String) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
+                mek_core::clock::lock(&self.1).push(url.split('?').next().unwrap_or_default().to_owned());
+                let answer = self.0.clone();
+                Box::pin(async move { answer })
+            }
+        }
+        for (answer, ran, outcome) in [(Ok(true), 0, "skipped"), (Ok(false), 1, "passed"), (Err("no answer".to_owned()), 1, "passed")] {
+            let machines = passing();
+            let (mut app, store) = main_app(&machines);
+            let asked = Arc::new(Asked(answer, std::sync::Mutex::default()));
+            app.worker.presence = Some(asked.clone());
+            app.deliver_push("refs/heads/trunk");
+            app.work().await;
+            assert_eq!(mek_core::clock::lock(&machines.specs).len(), ran, "{outcome}");
+            assert_eq!(main_jobs(&store).await[1], format!("main bazel {outcome}"));
+            assert_eq!(store.recent(None).await.expect("runs")[0].run.outcome, Some(mek_runs::Outcome::Passed));
+            let urls = mek_core::clock::lock(&asked.1).clone();
+            assert!(urls.iter().all(|url| url.contains("/fetch/octo/repo/main/")), "{urls:?}");
+            assert!(urls[0].ends_with(".manifest"), "{urls:?}");
+            assert_eq!(urls.len(), if ran == 0 { 2 } else { 1 }, "the first part too, when the manifest is there: {urls:?}");
+            app.deliver("opened");
+            app.work().await;
+            let functions: Vec<String> = mek_core::clock::lock(&machines.specs).iter().map(|(_, s)| s.function.clone()).collect();
+            assert_eq!(functions.iter().filter(|f| *f == "bazel").count(), ran + 1, "the pull request's own: {functions:?}");
+        }
+    }
+
     /// A program as the re-run rounds' main has it, with `test()` and `lint()` that a pull request starts machines for: on
     /// a push to main neither starts one, nothing is posted on main's commit, and the run is main's push, not a round.
     #[tokio::test]

@@ -284,6 +284,13 @@ pub fn cache(bucket: &Bucket, repository: &str, level: Level, key: &str, paths: 
     }
 }
 
+/// URLs that let their holder ask whether `level` holds a whole cache under `key` (`HEAD`), and nothing else: its
+/// manifest, which a save writes last, and its first part.
+pub fn cache_heads(bucket: &Bucket, repository: &str, level: Level, key: &str, now: Duration, life: Duration) -> [String; 2] {
+    let name = object(repository, level, key);
+    [format!("{name}.manifest"), format!("{name}.tar.zst.0")].map(|object| bucket.presign("HEAD", &object, now, life))
+}
+
 /// The object a run's handoff `key` of `repository` is stored under: the commit is in its name, so only the jobs of one
 /// run (one merge, one pull request head) ever name it, and no run's reads another's. It is not main's cache.
 pub fn handoff_object(repository: &str, commit: &str, key: &str) -> String {

@@ -123,6 +123,10 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   time. Before the command, the oldest crates' state goes until `incremental/` is at most 10 GiB (a choice, not a
   measurement). sccache refuses to run with it: a repository whose cargo config has sccache as its `rustc-wrapper`
   says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it (`brrrlift cargo ...` too).
+- **Docs:** `docs()` on a slot starts without the pages earlier ones left (`target/doc`, `target/<triple>/doc`). rustdoc
+  merges each crate into files that all crates share, under one lock, so on a kept directory each run took longer than
+  the last: on simee a slot's `cargo doc` took 218 s at the median and up to 900 s, a clean machine's 80 s (162 and 68
+  jobs, 2026-12-25 16:16 to 2026-12-26 13:40 UTC, from the jobs' `Time:` lines). The dependencies' builds stay.
 - **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, and a `bazel` job
   16 GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`). Short of it, it drops one rung at a time and
   stops when there is room: a cargo job drops `target/`'s incremental state, then Bazel's output base
@@ -461,7 +465,8 @@ On a host that has an earlier `machine-<sha>` image, a newer one pulls only the 
 median about 1.0 s, over 8 updates of simee's slot machines the same day.
 
 So mek keeps `MEK_MACHINE_SPARES` spare machines: slots with no volume, stopped between jobs, made at start and
-moved to each new image then by running `/bin/true` on them (`FlyProvider::prewarm`). A job with no free slot
+moved to each new image then by running `/bin/true` on them (`FlyProvider::prewarm`), four at a time and each free for a
+job as soon as it is ready; at most 32. A job with no free slot
 takes a free spare (an update of its config, then a start, as a slot's), and only when every spare is busy gets
 a new machine. A spare's root filesystem is the image's again at each start: nothing of one job is left for the
 next. A stopped spare costs only its root filesystem.

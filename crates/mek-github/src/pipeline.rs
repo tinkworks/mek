@@ -1295,6 +1295,8 @@ struct Ran {
     answered: BTreeSet<JobId>,
     /// The jobs that were asked to run again, by one of their `report` names.
     named: BTreeSet<JobId>,
+    /// The jobs of main's own run whose fetch cache main's level holds already: no machine starts for them.
+    kept: BTreeSet<JobId>,
 }
 
 impl Context<'_> {
@@ -1441,6 +1443,30 @@ impl Context<'_> {
     /// file as changed, so that what it gates (a `when` on a job that writes) opens.
     fn left_out(&self, function: &str, arguments: &Value) -> bool {
         self.push && function != "plan" && !writes_for_pulls(function, arguments)
+    }
+
+    /// Whether main's own run has nothing to do for `job`: all it would write is a fetch cache that main's level holds
+    /// already, so its machine would restore it, build and save nothing (#493). `spec` is the job's when it was made at
+    /// the call. A store that can't say is no answer: the job runs. When #269 or #405 has main's run write more than
+    /// the fetch cache, a job that does so isn't skipped here.
+    async fn already_kept(&self, job: &Job, spec: Option<&Spec>) -> bool {
+        let Some(bucket) = self.fetch_cache.as_deref().filter(|_| self.push) else { return false };
+        let made = || {
+            let command = commands::command(&job.function, options_of(&job.arguments)).ok()?;
+            Some(self.spec(&job.function, &job.arguments, command))
+        };
+        let Some(cache) = spec.cloned().or_else(made).and_then(|spec| spec.fetch.cache) else { return false };
+        for url in fetch::cache_heads(bucket, &self.repository, fetch::Level::Main, &cache.key, self.clock.unix(), HEAD_LIFE) {
+            match self.presence.present(url).await {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(why) => {
+                    tracing::warn!(why, function = job.function, "asking whether main's level has the fetch cache");
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Whether `job` does no work in this run: its `when` is false, or main's run leaves it out.
@@ -1743,11 +1769,15 @@ impl Context<'_> {
                     ran.answered.insert(id);
                 }
                 if job.answer.is_none() && job.machine && !self.idle(&job) && !ran.machines.contains_key(&id) {
-                    if let Some(spec) = &prepared {
-                        ran.prepared.insert(id, spec.clone());
+                    if self.already_kept(&job, prepared.as_ref()).await {
+                        ran.kept.insert(id);
+                    } else {
+                        if let Some(spec) = &prepared {
+                            ran.prepared.insert(id, spec.clone());
+                        }
+                        let running = self.dispatch(&job, prepared, &mut ran.builds);
+                        ran.machines.insert(id, running);
                     }
-                    let running = self.dispatch(&job, prepared, &mut ran.builds);
-                    ran.machines.insert(id, running);
                 }
                 if let Some(name) = report {
                     if ran.reports.get(&name).is_some_and(|other| *other != id) {
@@ -1802,12 +1832,15 @@ impl Context<'_> {
             self.report_ended(&job, ran).await;
             return Ok(value);
         }
-        let answer = if self.idle(&job) {
+        let kept = ran.kept.contains(&job.id);
+        let answer = if kept || self.idle(&job) {
             // Generically, for every function but `plan` (which takes no `when`): no work, and no reads. The value is
             // the same when main's run leaves a call out, so a pipeline written for pull requests goes on.
             let value = json!({"skipped": true, "conclusion": "neutral", "title": "Skipped"});
             let why = if when_false(&job) {
                 "`when` is false, so mek did no work for this call."
+            } else if kept {
+                "Main's cache already holds what this call would write for pull requests, so mek did no work for it."
             } else {
                 "Main's run only does what writes something a pull request reads, so mek did no work for this call."
             };
