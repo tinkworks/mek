@@ -62,6 +62,10 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   fetched with the job's token in git's environment, hooks off. On simee, 30 commits and 293 files apart, the move
   took 2.0 s against 5.2 s for the tarball (2026-12-19, a cloud dev container); a slot's first checkout 6.7 s. The
   job gets a `.git`. When git fails, the tarball.
+- **A download that crawls** is dropped after 10 s under 1 MB/s and tried on a new connection: the tarball, git's
+  fetches and `cargo fetch`; the last try has no limit. In 15 of simee's runs (2026-12-25 12:00 to 2026-12-26 16:00
+  UTC, mek's own job times) one machine took 155 to 308 s for the 63 MB the run's others had in 2 to 6 s, and one
+  311 MB git dependency took 1,000 s, not 40.
 - **Between jobs** the machine is stopped, not removed, and its config names no job: only mek's address and the
   machine's own token (`MEK_MACHINE_TOKEN`, an HMAC of its id). The next job is noted on mek's board for that
   machine, its label goes on with Fly's metadata call, and the machine is started as it is; `mek job` asks

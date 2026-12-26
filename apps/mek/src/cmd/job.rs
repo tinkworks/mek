@@ -538,7 +538,7 @@ async fn fetch(source: &Source, dir: &Path) -> anyhow::Result<()> {
         anyhow::ensure!(to.starts_with("https://"), "a redirect off https");
         let streamed = {
             let (to, dir, commit) = (to.clone(), dir.to_path_buf(), commit.clone());
-            tokio::task::spawn_blocking(move || stream_unpack(&to, &dir, &commit)).await?
+            tokio::task::spawn_blocking(move || stream_tries(&to, &dir, &commit, CRAWLING_SECS)).await?
         };
         match streamed {
             Ok(()) => return Ok(()),
@@ -553,17 +553,44 @@ async fn fetch(source: &Source, dir: &Path) -> anyhow::Result<()> {
     unpack(&r.body, dir, commit)
 }
 
+/// A download from GitHub that stays under [`CRAWLING`] bytes a second for this long is dropped, and tried on a new
+/// connection.
+pub(super) const CRAWLING_SECS: u32 = 10;
+
+/// See [`CRAWLING_SECS`]. In 15 of simee's runs between 2026-12-25 12:00 and 2026-12-26 16:00 one machine took 155 to 308 s
+/// for the 63 MB that the run's 9 or 10 other machines had in 2 to 6 s: about 300 kB/s against 10 MB/s and more.
+pub(super) const CRAWLING: u32 = 1_000_000;
+
+/// How often the tarball is streamed before it is downloaded whole, with no limit on its speed.
+const STREAMS: u32 = 2;
+
+/// [`stream_unpack`], again from the start in an empty `dir` when a try fails or crawls.
+fn stream_tries(url: &str, dir: &Path, commit: &str, crawling_secs: u32) -> anyhow::Result<()> {
+    let mut tried = 1;
+    loop {
+        match stream_unpack(url, dir, commit, crawling_secs) {
+            Err(e) if tried < STREAMS => {
+                tracing::warn!(error = %format!("{e:#}"), tried, "streaming the tarball failed: again");
+                remove_any(dir)?;
+                tried += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Downloads the gzipped tarball at `url` with curl into tar, which unpacks it into `dir` as it arrives, dropping
 /// its first directory. The link goes to curl on its standard input, not its arguments: codeload's link carries a
-/// token. At most [`MAX_TARBALL`] bytes.
+/// token. At most [`MAX_TARBALL`] bytes, and not at a crawl ([`CRAWLING_SECS`]).
 #[expect(clippy::disallowed_methods, reason = "once per job: curl and tar move the source, which no library here streams")]
-fn stream_unpack(url: &str, dir: &Path, commit: &str) -> anyhow::Result<()> {
+fn stream_unpack(url: &str, dir: &Path, commit: &str, crawling_secs: u32) -> anyhow::Result<()> {
     anyhow::ensure!(!url.contains(['"', '\\', '\n', '\r']), "a tarball link curl's config can't quote");
     std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
     anyhow::ensure!(std::fs::read_dir(dir)?.next().is_none(), "{} isn't empty", dir.display());
     let mut curl = Command::new("curl")
         .args(["--fail", "--silent", "--show-error", "--max-time", "300", "--max-filesize"])
         .arg(MAX_TARBALL.to_string())
+        .args(["--connect-timeout", "10", "--speed-limit", &CRAWLING.to_string(), "--speed-time", &crawling_secs.to_string()])
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1886,6 +1913,41 @@ mod tests {
         assert!(unpack(&out.stdout, &dir, "abc").is_err(), "a second unpack into a full dir is refused");
     }
 
+    /// A server whose first connection sends a few bytes and then nothing, and whose others send all of `body`.
+    fn crawls_once(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Read as _;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/t.tgz", server.local_addr().expect("addr"));
+        let served = std::thread::spawn(move || {
+            for first in [true, false] {
+                let (mut to, _) = server.accept().expect("accept");
+                let _ = to.read(&mut [0; 4096]).expect("the request");
+                write!(to, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).expect("head");
+                to.write_all(if first { &body[..10] } else { &body }).expect("body");
+                if first {
+                    // Until curl hangs up.
+                    let _ = to.read(&mut [0; 1]);
+                }
+            }
+        });
+        (url, served)
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "tar makes the tarball the test streams")]
+    fn a_tarball_that_crawls_is_streamed_again_on_a_new_connection() {
+        let scratch = mek_testkit::Scratch::new("job-crawl");
+        std::fs::create_dir_all(scratch.path().join("repo-abc")).expect("dirs");
+        std::fs::write(scratch.path().join("repo-abc/a.rs"), "fn main() {}").expect("file");
+        let out = Command::new("tar").args(["-czf", "-", "-C"]).arg(scratch.path()).arg("repo-abc").output().expect("tar");
+        assert!(out.status.success());
+        let (url, served) = crawls_once(out.stdout);
+        let dir = scratch.path().join("work");
+        stream_tries(&url, &dir, "abc", 1).expect("the second connection");
+        assert_eq!(std::fs::read_to_string(dir.join("a.rs")).expect("read"), "fn main() {}");
+        served.join().expect("both connections were used");
+    }
+
     #[test]
     #[expect(clippy::disallowed_methods, reason = "tar makes the tarball the test streams")]
     fn a_tarball_streams_from_curl_into_tar() {
@@ -1898,11 +1960,11 @@ mod tests {
         assert!(status.success());
         let url = format!("file://{}", tarball.display());
         let dir = scratch.path().join("work");
-        stream_unpack(&url, &dir, "abc").expect("stream");
+        stream_unpack(&url, &dir, "abc", CRAWLING_SECS).expect("stream");
         assert_eq!(std::fs::read_to_string(dir.join("crates/a.rs")).expect("read"), "fn main() {}");
-        assert!(stream_unpack(&url, &dir, "abc").is_err(), "a second unpack into a full dir is refused");
+        assert!(stream_unpack(&url, &dir, "abc", CRAWLING_SECS).is_err(), "a second unpack into a full dir is refused");
         let missing = format!("file://{}", scratch.path().join("missing.tgz").display());
-        assert!(stream_unpack(&missing, &scratch.path().join("other"), "abc").is_err(), "curl's failure is the answer");
-        assert!(stream_unpack("https://x/\"y", &scratch.path().join("q"), "abc").is_err(), "a link with a quote is refused");
+        assert!(stream_unpack(&missing, &scratch.path().join("other"), "abc", CRAWLING_SECS).is_err(), "curl's failure is the answer");
+        assert!(stream_unpack("https://x/\"y", &scratch.path().join("q"), "abc", CRAWLING_SECS).is_err(), "a link with a quote is refused");
     }
 }
