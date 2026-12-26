@@ -190,6 +190,9 @@ async fn execute_in_target(spec: &mut Spec, dir: &Path, home: &Path, host: &Host
     if let Some(target) = &target {
         prune(target, host);
     }
+    if let Some(cache) = slot.as_deref().filter(|_| spec.function == "docs") {
+        drop_docs(&cache.join("target"), host, mek);
+    }
     let ran = execute_kept(spec, target.as_deref(), dir, home, host, mek).await;
     if let Some(target) = cranelift.as_deref().and_then(Path::parent) {
         host.end_job_processes();
@@ -255,6 +258,21 @@ fn prune(target: &Path, host: &Host) {
         Ok(0) => {}
         Ok(bytes) => tracing::info!(bytes, "dropped the oldest incremental state"),
         Err(e) => tracing::warn!(error = %e, "pruning the incremental state"),
+    }
+}
+
+/// Drops the pages earlier `docs()` jobs rendered in the kept `target` ([`incremental::drop_docs`]); a failure is only
+/// logged, as rustdoc then merges into what is there.
+fn drop_docs(target: &Path, host: &Host, mek: &Mek) {
+    host.end_job_processes();
+    let began = Instant::now();
+    match incremental::drop_docs(target) {
+        Ok(false) => {}
+        Ok(true) => {
+            let line = format!("mek job: dropped the pages earlier docs jobs left, in {} ms\n", began.elapsed().as_millis());
+            mek_core::clock::lock(&mek.held).extend_from_slice(line.as_bytes());
+        }
+        Err(e) => tracing::warn!(error = %e, "dropping the pages rustdoc left"),
     }
 }
 

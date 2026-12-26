@@ -40,9 +40,14 @@ pub(crate) type Build = Shared<BoxFuture<'static, Result<Option<Done>, String>>>
 /// A new source token for a share, made as it is dispatched. The error never holds a token.
 pub(crate) type Mint = Arc<dyn Fn() -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
 
-/// Whether an archive is in the store: a signed `HEAD`, which is a secret and is in no log or error.
+/// What is in the store. The signed URLs are secrets, in no log or error.
 pub(crate) trait Presence: Send + Sync {
+    /// Whether an archive or a cache's part is there, by its signed `HEAD`.
     fn present(&self, url: String) -> BoxFuture<'static, Result<bool, String>>;
+    /// A small text object, by its signed `GET`; `None` when there is none, as in a store that holds no text.
+    fn text(&self, _url: String) -> BoxFuture<'static, Result<Option<String>, String>> {
+        std::future::ready(Ok(None)).boxed()
+    }
 }
 
 /// [`Presence`] over mek's HTTP client.
@@ -55,6 +60,19 @@ impl Presence for HttpPresence {
             // The client's error can quote the URL: it is not passed on.
             let answer = http.send(http::Method::HEAD, &url, &[], None).await.map_err(|_| "the store did not answer".to_owned())?;
             whole(answer.status, answer.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()))
+        }
+        .boxed()
+    }
+
+    fn text(&self, url: String) -> BoxFuture<'static, Result<Option<String>, String>> {
+        let http = self.0.clone();
+        async move {
+            let answer = http.send(http::Method::GET, &url, &[], None).await.map_err(|_| "the store did not answer".to_owned())?;
+            match answer.status {
+                http::StatusCode::OK => Ok(Some(String::from_utf8_lossy(&answer.body).into_owned())),
+                http::StatusCode::NOT_FOUND => Ok(None),
+                status => Err(format!("the store answered {}", status.as_u16())),
+            }
         }
         .boxed()
     }

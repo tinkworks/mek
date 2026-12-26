@@ -284,6 +284,15 @@ pub fn cache(bucket: &Bucket, repository: &str, level: Level, key: &str, paths: 
     }
 }
 
+/// What tells its holder whether `level` holds a whole cache under `key`, and nothing else: a URL that gets its
+/// manifest, which a save writes last, and one for each part a manifest may name that asks whether it is there
+/// (`HEAD`).
+pub fn cache_looks(bucket: &Bucket, repository: &str, level: Level, key: &str, now: Duration, life: Duration) -> (String, Vec<String>) {
+    let name = object(repository, level, key);
+    let heads = (0..MAX_PARTS).map(|n| bucket.presign("HEAD", &format!("{name}.tar.zst.{n}"), now, life)).collect();
+    (bucket.presign("GET", &format!("{name}.manifest"), now, life), heads)
+}
+
 /// The object a run's handoff `key` of `repository` is stored under: the commit is in its name, so only the jobs of one
 /// run (one merge, one pull request head) ever name it, and no run's reads another's. It is not main's cache.
 pub fn handoff_object(repository: &str, commit: &str, key: &str) -> String {

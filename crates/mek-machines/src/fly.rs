@@ -141,6 +141,9 @@ const END_WAIT_SECS: u32 = 20;
 /// How long a prewarm waits for the same; nothing waits on a prewarm.
 const PREWARM_WAIT_SECS: u32 = 60;
 
+/// The most spare machines mek keeps: a choice, about three runs of simee's pipeline with no slot free.
+const MAX_SPARES: u8 = 32;
+
 /// What a prewarm runs: nothing. Starting it pulls the image onto the spare's host, and it stops at once.
 const PREWARM: &str = "/bin/true";
 
@@ -192,7 +195,7 @@ impl<H: Http> FlyProvider<H> {
     #[must_use]
     pub fn with_spares(mut self, count: u8) -> Self {
         if count > 0 {
-            let plan = slots::Plan { count: count.min(slots::MAX_COUNT), gb: 0 };
+            let plan = slots::Plan { count: count.min(MAX_SPARES), gb: 0 };
             self.spares = Some(Slots::new(std::iter::once((SPARE_POOL.to_owned(), plan)).collect()));
         }
         self
@@ -200,28 +203,34 @@ impl<H: Http> FlyProvider<H> {
 
     /// Makes the spares Fly doesn't have yet and moves the stopped ones to the template's image, each by starting
     /// it on a command that does nothing: its host pulls the image now, not when a job is waiting. Best effort,
-    /// once at start: a spare that can't be made or moved is left, and a job takes it or a clean machine. Holds
-    /// every spare while it runs, so a job meanwhile gets a clean machine. Gives how many it warmed and what failed.
+    /// once at start: a spare that can't be made or moved is left, and a job takes it or a clean machine. It holds
+    /// every spare it hasn't come to and frees each as it is done, three at a time (Fly takes bursts of three calls
+    /// that change a machine), so jobs get the first ones while the last still pull. Gives how many it warmed and what failed.
     pub async fn prewarm(&self) -> (u32, Vec<(String, ProviderError)>) {
         let Some(spares) = &self.spares else { return (0, Vec::new()) };
-        let (mut warmed, mut failed) = (0_u32, Vec::new());
-        let mut held = Vec::new();
-        while let Some(taken) = spares.take(SPARE_POOL) {
-            let name = taken.name();
-            match self.prewarm_one(&name).await {
-                Ok(Some(id)) => {
+        // All of them first: one that is freed below isn't taken again.
+        let held: Vec<slots::Taken> = std::iter::from_fn(|| spares.take(SPARE_POOL)).collect();
+        let left = std::sync::Mutex::new(held.into_iter());
+        let ended = std::sync::Mutex::new((0_u32, Vec::new()));
+        let work = || async {
+            loop {
+                let Some(taken) = mek_core::clock::lock(&left).next() else { break };
+                let name = taken.name();
+                let one = self.prewarm_one(&name).await;
+                if let Ok(Some(id)) = &one {
                     spares.placed(&taken, &id.0);
-                    warmed = warmed.saturating_add(1);
                 }
-                Ok(None) => {}
-                Err(e) => failed.push((name, e)),
+                spares.release(&taken, false);
+                let mut ended = mek_core::clock::lock(&ended);
+                match one {
+                    Ok(Some(_)) => ended.0 = ended.0.saturating_add(1),
+                    Ok(None) => {}
+                    Err(e) => ended.1.push((name, e)),
+                }
             }
-            held.push(taken);
-        }
-        for taken in &held {
-            spares.release(taken, false);
-        }
-        (warmed, failed)
+        };
+        tokio::join!(work(), work(), work());
+        ended.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Prewarms spare `name`: `Some` with its machine when it was made or moved, `None` when it is already on the
@@ -237,7 +246,19 @@ impl<H: Http> FlyProvider<H> {
         let mut config = self.config(&job, Some((name, None)))?;
         config["init"] = json!({ "entrypoint": [PREWARM], "cmd": [] });
         match self.slot_machine(name).await? {
-            None => self.create(json!({ "region": self.template.region, "config": config })).await.map(Some),
+            None => {
+                let id = self.create(json!({ "region": self.template.region, "config": config })).await?;
+                // Fly may answer before the image is there: a job that took the spare now would only wait for it.
+                if let Ok(Some(m)) = self.slot_machine(name).await
+                    && !m.instance_id.is_empty()
+                    && m.instance_id.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    let wait = format!("/{id}/wait?state=stopped&timeout={PREWARM_WAIT_SECS}&instance_id={}", m.instance_id);
+                    // It is made either way: a job that finds it busy takes another machine.
+                    let _ = self.call(Method::GET, &wait, None).await;
+                }
+                Ok(Some(id))
+            }
             // With seats, the spare gets a job's config now, so its first job needs no update: started for no job,
             // `mek job` finds no seat and ends.
             Some(m) if m.state() == State::Stopped && self.seats.is_some() => {
@@ -1555,6 +1576,10 @@ mod tests {
         // Spare 0 is missing; 1 is stopped on an older image; 2 is on the image already.
         fly.answer(200, json!([]));
         fly.answer(200, json!({ "id": "4d891de2f66580", "state": "created" }));
+        let mut made = spare(0, "starting", image);
+        made["instance_id"] = json!("01HNEW");
+        fly.answer(200, json!([made]));
+        fly.answer(200, json!({ "ok": true }));
         fly.answer(200, json!([spare(1, "stopped", "old")]));
         fly.answer(200, json!({}));
         fly.answer(200, json!({}));
@@ -1562,15 +1587,47 @@ mod tests {
         let (warmed, failed) = ready(p.prewarm());
         assert_eq!((warmed, failed.len()), (2, 0));
         let sent = lock(&fly.sent).clone();
-        assert_eq!(sent.len(), 6, "{:?}", sent.iter().map(|s| &s.1).collect::<Vec<_>>());
+        assert_eq!(sent.len(), 8, "{:?}", sent.iter().map(|s| &s.1).collect::<Vec<_>>());
+        assert!(
+            sent[3].1.ends_with("/4d891de2f66580/wait?state=stopped&timeout=60&instance_id=01HNEW"),
+            "a new one is free once it is ready"
+        );
         let made = &body(&sent[1])["config"];
         assert_eq!(made["init"], json!({ "entrypoint": ["/bin/true"], "cmd": [] }), "it does nothing but pull");
         assert_eq!(made["image"], json!(image));
-        assert_eq!(body(&sent[3])["skip_launch"], json!(true));
-        assert_eq!(sent[4].1, "https://api.machines.dev/v1/apps/simee-runners/machines/4d891de2f66581/start");
+        assert_eq!(body(&sent[5])["skip_launch"], json!(true));
+        assert_eq!(sent[6].1, "https://api.machines.dev/v1/apps/simee-runners/machines/4d891de2f66581/start");
         // All free again for jobs.
         let spares = p.spares.as_ref().expect("spares");
         assert!((0..3).all(|_| spares.take(SPARE_POOL).is_some()));
+    }
+
+    /// Fly with every spare on the image, but for the first, about which it never answers.
+    struct SlowFirst;
+
+    impl Http for SlowFirst {
+        async fn send(&self, _: Method, url: &str, _: &[(HeaderName, HeaderValue)], _: Option<Bytes>) -> Result<Answer, String> {
+            let n = (0..MAX_SPARES).find(|n| url.ends_with(&format!("={}", slots::name(SPARE_POOL, *n))));
+            let n = n.ok_or("not a look at a spare")?;
+            if n == 0 {
+                std::future::pending::<()>().await;
+            }
+            let body = json!([spare(n, "stopped", "registry.fly.io/simee-runners@sha256:ab")]).to_string();
+            Ok(Answer { status: 200, body: Bytes::from(body) })
+        }
+    }
+
+    /// A spare is a job's as soon as it is ready: one that Fly is slow with holds up only itself. There may be more
+    /// spares than a repository may have slots.
+    #[test]
+    fn a_spare_that_is_ready_serves_a_job_while_another_still_warms() {
+        let (_, clock, p) = provider();
+        let p = FlyProvider::new(SlowFirst, clock, "simee-runners", "FlyV1 fm2_secret", p.template).expect("config").with_spares(20);
+        let mut warming = std::pin::pin!(p.prewarm());
+        assert!(futures_now(warming.as_mut()).is_none(), "the first is on its way");
+        let spares = p.spares.as_ref().expect("spares");
+        let free: Vec<u8> = std::iter::from_fn(|| spares.take(SPARE_POOL)).map(|t| t.n).collect();
+        assert_eq!(free, (1..20).collect::<Vec<_>>());
     }
 
     #[test]
