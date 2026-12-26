@@ -1541,7 +1541,8 @@ async fn mek_job_passes_on_a_slot_whose_last_job_was_stopped_as_it_compiled() {
     let linker = scratch.join("cc");
     let script = format!(
         "#!/bin/sh\nif [ -e '{}' ]; then touch '{}'; exec sleep 600; fi\n\
-         if [ -e '{}' ]; then echo 'rust-lld: error: undefined hidden symbol: anon.0a.1.llvm.7214951705558513283' >&2; exit 1; fi\n\
+         if [ -e '{}' ]; then printf '%s\\n' 'rust-lld: error: undefined hidden symbol: anon.0a.1.llvm.7214951705558513283' \
+         '>>>   /target/debug/deps/slow-0123456789abcdef.a.b.rcgu.o' >&2; exit 1; fi\n\
          exec cc \"$@\"\n",
         stop.display(),
         linking.display(),
@@ -1552,6 +1553,7 @@ async fn mek_job_passes_on_a_slot_whose_last_job_was_stopped_as_it_compiled() {
     // The toolchain's own programs: a slot's `RUSTUP_HOME` is empty here, so rustup's would find no toolchain.
     #[expect(clippy::disallowed_methods, reason = "asks rustc where its toolchain is")]
     let sysroot = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    assert!(sysroot.status.success(), "{}", String::from_utf8_lossy(&sysroot.stderr));
     let sysroot = String::from_utf8(sysroot.stdout).expect("a path");
     let path = format!("{}/bin:{}", sysroot.trim(), std::env::var("PATH").expect("PATH"));
     let post = |id: &str| {
@@ -1587,7 +1589,7 @@ async fn mek_job_passes_on_a_slot_whose_last_job_was_stopped_as_it_compiled() {
                 || linking.exists().then_some(()),
             )
             .await
-            .expect("rustc links");
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&board.log(before).expect("log").0)));
             job.kill().expect("stopped");
             for file in [&stop, &linking] {
                 std::fs::remove_file(file).expect("removed");

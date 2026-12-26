@@ -24,6 +24,12 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 filter = 'test(=runs_survive_crashes_on_test_backend)'
 slow-timeout = { period = "30s", terminate-after = 6 }
 
+# Five `mek job`s in a row, each with a real cargo build: some seconds alone, more on a busy host. Its own wait is
+# capped at 30 s, and must end first to say what it waited for.
+[[profile.default.overrides]]
+filter = 'test(=mek_job_passes_on_a_slot_whose_last_job_was_stopped_as_it_compiled)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 fail-fast = false
 # No retries: a retry hides a test that fails under load, which is often a real bug in time-based
