@@ -43,6 +43,18 @@ jobs:
             printf 'build:rbe --remote_executor=grpcs://%s.fly.dev\n' "$GROTZ_APP"
           } > user.bazelrc
           echo "config=--config=rbe" >> "$GITHUB_OUTPUT"
+      # What Bazel fetches before it can start: the rules, the crates' sources and the Rust toolchain, unpacked, and
+      # MODULE.bazel.lock, which says what each needs (git ignores it). A toolchain with no `sha256s` in MODULE.bazel
+      # isn't kept.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/bazel-repos/contents
+            MODULE.bazel.lock
+          key: bazel-repos-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'Cargo.lock', 'bazel/*.patch') }}
       - env:
           CONFIG: ${{ steps.grotz.outputs.config }}
-        run: bazel test ${CONFIG:+"$CONFIG"} --config=clippy //...
+        run: |
+          # rules_swift, which nothing here builds with, asks the runner's Swift compiler what it can do: 23 s.
+          sudo rm -f /usr/local/bin/swiftc
+          bazel test --repository_cache="$HOME/.cache/bazel-repos" ${CONFIG:+"$CONFIG"} --config=clippy //...
