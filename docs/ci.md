@@ -104,8 +104,9 @@ what it did, and retries once. Locally: `scripts/ci/ci-setup.sh recover -- cargo
 
 Anything else, an ordinary compile error or a failing test, fails as it would have.
 
-`mek job` does the same for the first two rows where it builds incrementally in a target directory it keeps
-([machines.md](machines.md#warm-slots)): either way it deletes every `incremental/`, for stale metadata also the
+`mek job` does the same for the first two rows, and for a link that misses a symbol named `<name>.llvm.<number>` (a
+crate's object files are from two builds, which a job cancelled as it compiled can leave), where it builds incrementally in a target directory it keeps
+([machines.md](machines.md#warm-slots)): it deletes every `incremental/` and the
 fingerprints of the crates named, and runs the command once more.
 
 This repository's `ci.yml` sets `CARGO_INCREMENTAL=0`: its jobs all run on GitHub's hosted runners, from a restored
