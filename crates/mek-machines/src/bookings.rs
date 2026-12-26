@@ -427,11 +427,25 @@ pub mod conformance {
         assert_eq!(log, vec![second.clone(), first], "newest first, and nobody else's");
         assert_eq!(store.limit_log("t11", 1).await.expect("log"), vec![second]);
         assert_eq!(store.limit_log("nobody", 10).await, Ok(Vec::new()));
+
+        // Two at once, and a tenant's first: each is logged, and the second says what the first left.
+        let [one, two] = [("user:ana", 1_100), ("user:ben", 1_200)].map(|(actor, limit)| SetLimit {
+            tenant: "t12".into(),
+            limit: Cents(limit),
+            warns: false,
+            actor: actor.into(),
+            at_ms: 8,
+        });
+        let (a, b) = tokio::join!(store.set_limit(&one), store.set_limit(&two));
+        assert!(a.is_ok_and(|e| e.is_some()) && b.is_ok_and(|e| e.is_some()), "both changed it");
+        let log = store.limit_log("t12", 10).await.expect("log");
+        assert_eq!((log.len(), log[1].old, log[0].old), (2, None, Some(log[1].new)), "{log:?}");
+        assert_eq!(store.month("t12", Month::of(NOW)).await.expect("month").limit, log[0].new.0, "the last one logged stands");
     }
 
     async fn every_tenants_open_bookings_are_listed(store: &dyn Bookings) {
         for tenant in ["t8", "t9"] {
-            store.set_budget(tenant, Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+            store.set_budget(tenant, Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         }
         for (id, tenant) in [("hhhhhhh1", "t8"), ("hhhhhhh2", "t9"), ("hhhhhhh3", "t9"), ("hhhhhhh4", "t9")] {
             store.book(&ask(id, tenant, 1)).await.expect("book");
@@ -449,7 +463,7 @@ pub mod conformance {
     }
 
     async fn of_two_that_close_a_booking_the_first_sets_the_cost(store: &dyn Bookings) {
-        store.set_budget("t10", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t10", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("iiiiiii1", "t10", 1)).await.expect("book");
         store.settle("iiiiiii1", Cents(4)).await.expect("settle");
         store.settle("iiiiiii1", Cents(9)).await.expect("settle again");
@@ -466,7 +480,7 @@ pub mod conformance {
     }
 
     async fn a_booking_counts_its_most_until_settled(store: &dyn Bookings) {
-        store.set_budget("t1", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t1", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         let b = store.book(&ask("aaaaaaa1", "t1", 1)).await.expect("book");
         assert_eq!((b.most, b.closed, b.machine.as_deref()), (Cents(37), false, None));
         store.placed("aaaaaaa1", "148e21ea7e5089").await.expect("placed");
@@ -508,7 +522,7 @@ pub mod conformance {
     }
 
     async fn a_release_costs_nothing_and_closing_twice_changes_nothing(store: &dyn Bookings) {
-        store.set_budget("t3", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t3", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("ccccccc1", "t3", 1)).await.expect("book");
         store.release("ccccccc1").await.expect("release");
         store.settle("ccccccc1", Cents(9)).await.expect("settle after release");
@@ -520,7 +534,7 @@ pub mod conformance {
     }
 
     async fn ids_are_checked_and_unique(store: &dyn Bookings) {
-        store.set_budget("t4", Budget { limit: Cents(2_500), server: Cents(0), warns: false }).await.expect("budget");
+        store.set_budget("t4", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         store.book(&ask("ddddddd1", "t4", 1)).await.expect("book");
         assert_eq!(store.book(&ask("ddddddd1", "t4", 1)).await, Err(BookingError::BadId("ddddddd1".to_owned())));
         assert_eq!(store.book(&ask("a-b", "t4", 1)).await, Err(BookingError::BadId("a-b".to_owned())));

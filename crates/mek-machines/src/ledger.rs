@@ -285,7 +285,7 @@ mod tests {
     const HOUR: Duration = Duration::from_hours(1);
 
     /// A made-up limit: the sums below are worked out for it.
-    const TEST_LIMIT: Cents = Cents(2_500);
+    const TEST_LIMIT: Cents = Cents(2_600);
 
     fn ledger(clock: &Fake) -> Ledger {
         Ledger::new(Arc::new(clock.clone()), Budget { limit: TEST_LIMIT, ..Budget::default() })
@@ -321,22 +321,22 @@ mod tests {
     fn a_budget_that_warns_books_past_its_limit_but_never_an_overflow() {
         let budget = Budget { warns: true, limit: TEST_LIMIT, ..Budget::default() };
         let l = Ledger::new(Arc::new(Fake::at_unix(NEW_YEARS_EVE)), budget);
-        let _ = l.book(Cents(1_807), HOUR).expect("at the limit");
+        let _ = l.book(Cents(1_907), HOUR).expect("at the limit");
         let _ = l.book(Cents(500), HOUR).expect("past it");
-        assert_eq!(l.spending().committed(), Cents(3_000), "the sum still counts it");
+        assert_eq!(l.spending().committed(), Cents(3_100), "the sum still counts it");
         assert_eq!(l.book(Cents(u64::MAX), HOUR), Err(Refusal::Overflow));
     }
 
     #[test]
     fn books_up_to_the_limit_and_refuses_past_it() {
         let l = ledger(&Fake::at_unix(NEW_YEARS_EVE));
-        let a = l.book(Cents(1_807), HOUR).expect("ok");
-        assert_eq!(l.spending().committed(), Cents(2_500));
-        assert_eq!(l.book(Cents(0), HOUR), Err(Refusal::AtLimit { committed: Cents(2_500), asked: Cents(0), limit: Cents(2_500) }));
+        let a = l.book(Cents(1_907), HOUR).expect("ok");
+        assert_eq!(l.spending().committed(), Cents(2_600));
+        assert_eq!(l.book(Cents(0), HOUR), Err(Refusal::AtLimit { committed: Cents(2_600), asked: Cents(0), limit: Cents(2_600) }));
         l.settle(a, Cents(807));
         assert_eq!(l.spending().committed(), Cents(1_500));
-        assert!(matches!(l.book(Cents(1_001), HOUR), Err(Refusal::AtLimit { .. })));
-        let _ = l.book(Cents(1_000), HOUR).expect("ok");
+        assert!(matches!(l.book(Cents(1_101), HOUR), Err(Refusal::AtLimit { .. })));
+        let _ = l.book(Cents(1_100), HOUR).expect("ok");
     }
 
     #[test]
@@ -366,13 +366,13 @@ mod tests {
     fn the_next_month_starts_from_its_server_when_nothing_runs() {
         let clock = Fake::at_unix(NEW_YEARS_EVE);
         let l = ledger(&clock);
-        let old = l.book(Cents(1_807), Duration::from_mins(30)).expect("ok");
+        let old = l.book(Cents(1_907), Duration::from_mins(30)).expect("ok");
         assert!(l.book(Cents(1), HOUR).is_err());
         clock.advance(HOUR);
         let s = l.spending();
         assert_eq!(s.month, Month { year: 2027, month: 1 });
         assert_eq!((s.committed(), s.carried), (Cents(693), Cents::ZERO));
-        l.settle(old, Cents(1_807));
+        l.settle(old, Cents(1_907));
         assert_eq!(l.spending().committed(), Cents(693));
         let _ = l.book(Cents(1), HOUR).expect("ok");
     }
@@ -384,18 +384,18 @@ mod tests {
         let clock = Fake::at_unix(NEW_YEARS_EVE);
         let l = ledger(&clock);
         // 49 hours of performance-8x from 23:00: one hour in December, 48 in January.
-        let held = l.book(Cents(1_807), Duration::from_hours(49)).expect("ok");
+        let held = l.book(Cents(1_907), Duration::from_hours(49)).expect("ok");
         clock.advance(HOUR);
         let s = l.spending();
-        // 1,807 × 48 / 49 = 1,770.1, rounded up.
-        assert_eq!((s.booked, s.carried, s.committed()), (Cents(1_771), Cents(1_771), Cents(2_464)));
-        assert!(matches!(l.book(Cents(37), HOUR), Err(Refusal::AtLimit { .. })));
-        let _ = l.book(Cents(36), HOUR).expect("ok");
-        // It ran the whole 49 hours and cost 1,813: January counts it less December's 36.
+        // 1,907 × 48 / 49 = 1,868.1, rounded up.
+        assert_eq!((s.booked, s.carried, s.committed()), (Cents(1_869), Cents(1_869), Cents(2_562)));
+        assert!(matches!(l.book(Cents(39), HOUR), Err(Refusal::AtLimit { .. })));
+        let _ = l.book(Cents(38), HOUR).expect("ok");
+        // It ran the whole 49 hours and cost 1,813: January counts it less December's 38.
         clock.advance(Duration::from_hours(48));
         l.settle(held, Cents(1_813));
         let s = l.spending();
-        assert_eq!((s.settled, s.booked), (Cents(1_777), Cents(36)));
+        assert_eq!((s.settled, s.booked), (Cents(1_775), Cents(38)));
     }
 
     #[test]

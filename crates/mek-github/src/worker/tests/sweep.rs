@@ -53,7 +53,7 @@ impl Outside {
     fn mek(&self, mut app: App, machines: Arc<dyn crate::Machines>, until: impl Future<Output = ()>) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().expect("a runtime");
         runtime.block_on(async {
-            let budget = Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false };
+            let budget = Budget { limit: Cents(2_600), server: Cents::ZERO, warns: false };
             self.bookings.set_budget("octo", budget).await.expect("a budget");
             app.worker.runs = self.runs.clone();
             app.worker.clock = self.clock.clone();

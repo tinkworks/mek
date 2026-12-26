@@ -1506,7 +1506,7 @@ impl Context<'_> {
         };
         // A runner is the tenant's own: it costs mek nothing.
         let size = if place.is_some() { Size::OWN } else { Size::PERFORMANCE_8X };
-        let tenant = self.repository.split('/').next().unwrap_or_default().to_owned();
+        let tenant = self.repository.split('/').next().unwrap_or_default().to_ascii_lowercase();
         // A partitioned `test()` builds once for its shares, where mek has a store to hand the archive through (#407).
         if place.is_none()
             && let Some(plan) = self.archive_plan(job)

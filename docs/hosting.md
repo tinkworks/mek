@@ -61,7 +61,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_PROVENANCE_KEY` | the provenance log's signing key, base64 PKCS#8 Ed25519 (`mek hook keygen --key <file>` writes one); a secret, no default | the provenance routes are off, and the boot log names `MEK_PROVENANCE_KEY` |
 | `MEK_LOCAL_SIGNERS` | `name=key` entries separated by commas: the Ed25519 public keys (64 hex digits) of the owner and of each of their agents, whose reseetz check receipts count; a bare key is named `owner`, and the name (`a-z`, `0-9`, `-`) is shown in the job's row of the `mek` check as a job's answer from the owner's machine ([design.md](design.md#answers-from-the-owners-machine)); not a secret. Needs `MEK_DAEMON_TOKEN` and `DATABASE_URL` | `/daemon/local/*` is off; a malformed list, or one without the other two, is named in the boot log |
 | `MEK_PROVENANCE_NOTARIES` | comma-separated hex public keys of the notaries whose provider proofs count | none: every record is logged as unproven |
-| `MEK_API_TOKENS` | the bearer tokens of the settings, trust ladder and vouches, requests, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
+| `MEK_API_TOKENS` | the bearer tokens of the settings, [monthly limits](#monthly-limits), trust ladder and vouches, requests, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
 | `MEK_ACCOUNTS` | `on` serves sign-up and sign-in ([accounts.md](accounts.md)); not a secret. Leave it unset until the `MEK_MAIL_*` variables below are set | the `/api/account*` routes are off, and the boot log names `MEK_ACCOUNTS` |
 | `MEK_APP_DIR` | the app's web build, served under `/app/`; ci/Dockerfile builds it into the image and sets `/app` | `/app/` is a 404 |
 | `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD`, `MEK_ADMIN_EMAILS` | Cloudflare Access in front of the pages ([access.md](access.md)) | the pages are public, `/admin/` is off, and the boot log says so |
@@ -134,12 +134,16 @@ gets no machine, and no box run.
 
 - **Who changed one:** `GET /api/owners/{owner}/limits/machines/log`.
 
+Whoever holds a tenant's `admin` token can raise its limit, so that token is for who pays. Without `DATABASE_URL` a limit
+is in memory and gone at the next start.
+
 The volumes of warm slots and boxes are booked when mek starts: a tenant that gets its first limit has them booked from
 the next start.
 
 Versions before this read the limits from `MEK_MACHINE_BUDGETS` and `MEK_BOX_BUDGETS` at each start and stored them,
 so the first start after the change finds them in the database. mek no longer reads either variable. A rollback to such
-a version sets the limits those variables hold, and starts no machine without the first one.
+a version sets the limits those variables hold, and starts no machine without the first one; the next version keeps what
+it set, so look at `/limits/` after rolling forward again.
 
 ## One-time setup
 

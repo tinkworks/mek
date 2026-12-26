@@ -1979,7 +1979,7 @@ mod tests {
         fly.no_answer();
         fly.answer(create, json!({ "id": "148e21ea7e5089", "error": "no capacity" }));
         let bookings = Arc::new(crate::bookings::MemBookings::new());
-        let budget = crate::ledger::Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false };
+        let budget = crate::ledger::Budget { limit: Cents(2_600), server: Cents::ZERO, warns: false };
         bookings.set_budget("o", budget).await.expect("budget");
         let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
         let d = crate::dispatch::Dispatcher::new(p, bookings.clone(), board.clone(), clock, ids, "https://mek.example");
@@ -2054,7 +2054,7 @@ mod tests {
             let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
             let p = Arc::new(p.with_seats(board.clone(), "https://mek.example"));
             let bookings = Arc::new(crate::bookings::MemBookings::new());
-            let budget = crate::ledger::Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false };
+            let budget = crate::ledger::Budget { limit: Cents(2_600), server: Cents::ZERO, warns: false };
             bookings.set_budget("o", budget).await.expect("budget");
             let ask = crate::bookings::Ask {
                 id: key.clone(),

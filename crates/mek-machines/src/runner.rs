@@ -94,7 +94,7 @@ pub fn parse_registry(s: &str) -> Result<Vec<(String, String)>, String> {
         .filter(|e| !e.is_empty())
         .map(|e| match e.split_once('=') {
             Some((name, tenant)) if valid_name(name.trim()) && !tenant.trim().is_empty() => {
-                Ok((name.trim().to_owned(), tenant.trim().to_owned()))
+                Ok((name.trim().to_owned(), tenant.trim().to_ascii_lowercase()))
             }
             _ => Err(format!("{e:?} isn't name=tenant with a name of a-z, 0-9 and -")),
         })

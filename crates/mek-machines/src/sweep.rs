@@ -324,7 +324,7 @@ mod tests {
         async fn new() -> World {
             let clock = Arc::new(Fake::at_unix(1_766_000_000));
             let bookings = MemBookings::new();
-            bookings.set_budget("o", Budget { limit: Cents(2_500), server: Cents::ZERO, warns: false }).await.expect("budget");
+            bookings.set_budget("o", Budget { limit: Cents(2_600), server: Cents::ZERO, warns: false }).await.expect("budget");
             let board = Board::new(b"a secret of thirty-two characters".to_vec());
             let (runs, unnamed) = (BTreeMap::new(), std::sync::Mutex::default());
             World { provider: FakeProvider::new(clock.clone()), clock, bookings, board, runs, unnamed }

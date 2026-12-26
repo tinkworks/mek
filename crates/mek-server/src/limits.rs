@@ -462,6 +462,11 @@ mod tests {
             }
             let response = app.oneshot(request.body(Body::empty()).expect("request")).await.expect("response");
             let status = response.status();
+            if status == StatusCode::OK {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let policy = response.headers()[header::CONTENT_SECURITY_POLICY].to_str().expect("text");
+                assert!(policy.starts_with("default-src 'none'") && !policy.contains("script-src"), "{policy}");
+            }
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
             (status, String::from_utf8_lossy(&bytes).into_owned())
         };
