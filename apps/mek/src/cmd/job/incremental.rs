@@ -159,7 +159,7 @@ pub(super) struct Stale {
 }
 
 /// Reads a command's exit code and stderr for a failure that kept state caused: an ICE in `rustc_incremental` or the
-/// dep graph, or a crate's stale metadata (E0460, E0786). rustc's own lines start the line; a failing test's output
+/// dep graph, a crate's stale metadata (E0460, E0786), or a link that misses a name only LLVM gives. rustc's own lines start the line; a failing test's output
 /// is indented by nextest, so a test that prints one of these isn't run again.
 pub(super) fn stale(exit: Option<i32>, stderr: &str) -> Option<Stale> {
     if exit.is_none_or(|code| code == 0) {
@@ -171,11 +171,33 @@ pub(super) fn stale(exit: Option<i32>, stderr: &str) -> Option<Stale> {
         let crates = metadata.iter().flat_map(|l| l.split('`').skip(1).step_by(2)).map(str::to_owned).collect();
         return Some(Stale { why: "a crate's metadata is stale", crates });
     }
+    if stderr.lines().any(|l| l.starts_with("error: linking with")) && stderr.lines().any(misses_llvms_name) {
+        return Some(Stale { why: "a crate's object files are from two builds", crates: stderr.lines().filter_map(linked).collect() });
+    }
     let ice = stderr.lines().any(|l| l.starts_with("error: internal compiler error") || l.starts_with("thread 'rustc'"));
     // The last is a lost `query-cache.bin`: only its backtrace names `rustc_incremental`, and that can be off.
     let incremental = ["rustc_incremental", "dep graph", "dep-graph", "incremental compilation error", "failed to load disk-cached value"];
     (ice && incremental.iter().any(|s| stderr.contains(s)))
         .then(|| Stale { why: "rustc crashed on its incremental state", crates: BTreeSet::new() })
+}
+
+/// Whether a linker's line says that a symbol named `<name>.llvm.<number>` is missing. LLVM gives a crate's private item
+/// that name when it shares it between the crate's object files, so no source can ask for one: the object files are not
+/// from one build. A job that was cancelled as it compiled left a slot of simee's so, and the next five that built there
+/// were red (2026-12-26).
+fn misses_llvms_name(line: &str) -> bool {
+    ["undefined", "isn't defined"].iter().any(|s| line.contains(s))
+        && line.split(".llvm.").skip(1).any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The crate whose object file a linker's line names: `>>>  <target>/deps/<crate>-<hash>.<unit>.rcgu.o:(...)`, or the
+/// `lib<crate>-<hash>.rlib` it is in.
+fn linked(line: &str) -> Option<String> {
+    let (_, file) = line.trim_start().strip_prefix(">>>")?.rsplit_once("/deps/")?;
+    let (name, rest) = file.split_once('-')?;
+    let hash = rest.get(..16).filter(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let library = rest.strip_prefix(hash).is_some_and(|end| end.starts_with(".rlib"));
+    Some(name.strip_prefix("lib").filter(|_| library).unwrap_or(name).to_owned())
 }
 
 /// Drops every `incremental/` under `target`, and the build of each crate `stale` names, so cargo builds it again.
@@ -472,6 +494,20 @@ mod tests {
         let crates = |s: Option<Stale>| s.expect("stale metadata").crates.into_iter().collect::<Vec<_>>();
         assert_eq!(crates(stale(Some(101), newer)), ["mek_core", "mek_db"]);
         assert_eq!(crates(stale(Some(101), "error[E0786]: found invalid metadata files for crate `a`\n")), ["a"]);
+
+        let link = |symbol: &str| {
+            format!(
+                "error: linking with `cc` failed: exit status: 1\n  |\n  = note:  \"cc\" \"-m64\"\n\
+                 \x20         rust-lld: error: undefined hidden symbol: {symbol}\n\
+                 \x20         >>> referenced by eirvlntuc6t5\n\
+                 \x20         >>>               /cache/target/ci/deps/a_b-9a33556c5f7c0b8c.eirvlntuc6t5.0b2y9mj.rcgu.o:(<&T as Debug>::fmt)\n\
+                 \x20         >>>               c.0b2.rcgu.o:(f) in archive /cache/target/ci/deps/libc_d-0123456789abcdef.rlib\n"
+            )
+        };
+        assert_eq!(crates(stale(Some(101), &link("anon.5f2a.6.llvm.15948215714798442390"))), ["a_b", "c_d"]);
+        assert_eq!(stale(Some(101), &link("sqlite3_open")), None, "a library that isn't linked is the change's own");
+        let printed = link("anon.5f2a.6.llvm.15948215714798442390").replace("error: linking", "    error: linking");
+        assert_eq!(stale(Some(101), &printed), None, "in a failing test's output");
 
         for other in [
             "error[E0308]: mismatched types\n",
