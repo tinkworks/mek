@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use tokio::sync::Notify;
 
 /// More than this many waiting deliveries are refused, and GitHub shows those deliveries as failed.
-pub(crate) const MAX_WAITING: usize = 100;
+pub(crate) const MAX_WAITING: usize = 300;
 
 /// What to look at. Nothing here says what it looked like when GitHub sent the event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,14 +133,17 @@ impl Queue {
     /// The next job. With `closing`, an empty queue closes, and takes no more.
     #[cfg(test)]
     pub(crate) fn take(&self, closing: bool) -> Option<Job> {
-        self.take_except(closing, &[])
+        self.take_except(closing, &[], usize::MAX)
     }
 
     /// The first job that isn't the same as one in `busy`, which stays waiting: the worker looks at a pull
-    /// request once at a time, and at different ones at once. With `closing`, an empty queue closes.
-    pub(crate) fn take_except(&self, closing: bool, busy: &[Job]) -> Option<Job> {
+    /// request once at a time, and at different ones at once. A job whose repository has `for_one` in `busy` already
+    /// stays waiting too, and doesn't hold up the ones behind it. With `closing`, an empty queue closes.
+    pub(crate) fn take_except(&self, closing: bool, busy: &[Job], for_one: usize) -> Option<Job> {
         let mut waiting = lock(&self.waiting);
-        let job = waiting.jobs.iter().position(|job| !busy.contains(job)).and_then(|at| waiting.jobs.remove(at));
+        let full = |job: &Job| busy.iter().filter(|b| b.repository == job.repository).count() >= for_one;
+        let next = waiting.jobs.iter().position(|job| !busy.contains(job) && !full(job));
+        let job = next.and_then(|at| waiting.jobs.remove(at));
         waiting.closed |= closing && waiting.jobs.is_empty() && busy.is_empty();
         job
     }
@@ -174,12 +177,33 @@ mod tests {
         assert!(queue.push(push(&repository)));
         assert!(queue.push(push(&repository)), "a newer push replaces the waiting one");
         assert_eq!(queue.len(), 1);
-        let running = queue.take_except(false, &[]).expect("the push");
+        let running = queue.take_except(false, &[], 1).expect("the push");
         assert!(queue.push(push(&repository)));
         assert!(queue.push(push(&repository)));
         assert_eq!(queue.len(), 1, "pushes during the run are one more run");
-        assert!(queue.take_except(false, std::slice::from_ref(&running)).is_none(), "one run at a time for a repository");
-        assert!(queue.take_except(false, &[]).is_some(), "once it has ended, the next");
+        assert!(queue.take_except(false, std::slice::from_ref(&running), 2).is_none(), "one run at a time for a repository");
+        assert!(queue.take_except(false, &[], 1).is_some(), "once it has ended, the next");
+    }
+
+    /// A repository with its share of places taken waits, and the others' jobs behind it don't.
+    #[test]
+    fn a_busy_repository_leaves_places_for_the_others() {
+        let pull = |repository: &str, number| Job {
+            repository: Repository::parse(repository).expect("a repository"),
+            kind: Kind::Pull(PullJob { number, push_time: None, receipt: 0 }),
+            installation: 1,
+        };
+        let queue = Queue::default();
+        for job in [pull("octo/busy", 1), pull("octo/busy", 2), pull("octo/busy", 3), pull("octo/quiet", 1)] {
+            assert!(queue.push(job));
+        }
+        let mut busy: Vec<Job> = std::iter::from_fn(|| queue.take_except(false, &[], 2)).take(2).collect();
+        assert_eq!(busy, [pull("octo/busy", 1), pull("octo/busy", 2)]);
+        busy.push(queue.take_except(false, &busy, 2).expect("the other repository's"));
+        assert_eq!(busy[2], pull("octo/quiet", 1));
+        assert!(queue.take_except(false, &busy, 2).is_none(), "the busy one has its two");
+        busy.remove(0);
+        assert_eq!(queue.take_except(false, &busy, 2), Some(pull("octo/busy", 3)), "once one has ended");
     }
 
     /// Model (tear-pbt): whatever the order of events and work, each accepted event is followed by a
@@ -234,7 +258,7 @@ mod tests {
             let max = u64::try_from(MAX_WAITING).expect("small");
             // 0 takes a job; any other number is an event for a pull request, a run or a merge group.
             let step = gens::u64_range(0..=max.saturating_mul(4));
-            property(gens::vec(step, 0..=400), |_cx, steps: Vec<u64>| {
+            property(gens::vec(step, 0..=1_000), |_cx, steps: Vec<u64>| {
                 let queue = Queue::default();
                 let mut unseen = BTreeSet::new();
                 for step in steps {
