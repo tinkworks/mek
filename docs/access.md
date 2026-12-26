@@ -1,6 +1,6 @@
 # Admin sign-in: Cloudflare Access
 
-mek's pages, `/`, `/app/` and `/admin/`, are only for the owner while mek is being built. Cloudflare
+mek's pages, `/`, `/app/`, `/admin/`, `/limits/` and `/runs/`, are only for the owner while mek is being built. Cloudflare
 Access (Zero Trust) signs the owner in at mek's own domain, and mek checks Access's token on every
 request to those pages itself, so the Fly address shows nothing either.
 
@@ -28,7 +28,7 @@ keep their own secrets ([hosting.md](hosting.md#what-a-stranger-can-reach)) and 
 
 | Variable | What | If unset |
 | --- | --- | --- |
-| `MEK_ACCESS_TEAM` | the Zero Trust team's name, the `<team>` of `<team>.cloudflareaccess.com` | Access is off: `/` and `/app/` are public, `/admin/` is a 404, and the boot log says so |
+| `MEK_ACCESS_TEAM` | the Zero Trust team's name, the `<team>` of `<team>.cloudflareaccess.com` | Access is off: `/` and `/app/` are public, `/admin/`, `/limits/` and `/runs/` are a 404, and the boot log says so |
 | `MEK_ACCESS_AUD` | the Access application's audience tag, hex | the same, and the log names the variable |
 | `MEK_ADMIN_EMAILS` | comma-separated emails that may see the pages | the same |
 

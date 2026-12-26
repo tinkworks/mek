@@ -94,7 +94,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   slot, its machine ran, or the reconcile was off): `start_slot` refuses that slot's machine until the next start,
   and none of the job's tries takes that slot again: it takes another free slot, else what the job would get with
   every slot busy (below): a spare or a clean machine, or for a `bazel` job or a box, a wait for a slot of the plan's size. Before that listing (or when it fails) a slot's existing machine isn't checked; a slot with no machine never
-  gets a volume of another size. Each tenant's budget books
+  gets a volume of another size. Each tenant's month books
   each planned slot at the plan's size or its size on Fly, the larger, and its volumes past the count as Fly has
   them, at $0.15 a GB a month ([design.md](design.md#what-fly-bills)), and `MEK_MACHINE_VOLUME_GB_MAX`
   caps them: a plan over it gives no warm slots, and no new volume passes it.
@@ -147,7 +147,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   does a merge group unless mek knows it is one of the repository's own pull requests alone, with the code that passed
   (docs/design.md, "Who may write the cache"); a group of several is not named yet and gets none.
 - **Paid for:** each job its own run, from its `start` event to the `exit` after it. The volumes every month, run
-  or not: Fly's $0.15 per GB, booked in the owner's budget when mek starts (`auto-mobile-oss/simee=2:100` is
+  or not: Fly's $0.15 per GB, booked against the owner's limit when mek starts (`auto-mobile-oss/simee=2:100` is
   $30 of a month).
 
 Measured on simee's `lint` (`cargo clippy --all-targets -- -D warnings`, 47 crates), 2026-12-19, iad, from the

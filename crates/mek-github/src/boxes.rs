@@ -4,7 +4,7 @@
 //! uncommitted code never warms or poisons a CI build. Its run is a [`Spec`] like a pipeline job's: the base commit's
 //! source from GitHub, then the overlay of the files that differ from it, then the developer's command, with the
 //! network (the owner's decision, 2026-12-19). It is booked against the tenant's box budget, `box:<owner>` in the
-//! ledger, apart from its CI budget (the owner's decision, 2026-12-19: $50 for auto-mobile-oss).
+//! ledger, apart from its CI budget (the owner's decision, 2026-12-19).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

@@ -15,11 +15,10 @@ yet cover the functions that compile or test. [Reference](#reference), the secon
   releasing mek. Rust is the exception: each repository pins it in `rust-toolchain.toml`.
 - A fork never gets a machine. mek answers what needs none, and GitHub's runners are to do the rest
   (planned: today a fork's machine jobs have no answer).
-- The tenants' limits for machines and their volumes add up to $635 a month (owner, 2026-12-25; $250 before); mek's
-  own server, $6.70, comes on top. `MEK_MACHINE_BUDGETS` (`tinkworks=25000`) and `MEK_BOX_BUDGETS` set them, and mek
-  enforces each one, not their sum: a limit is configuration, each tenant's entry, and needs no release to change. The
-  source has no default limit; a tenant that never had an entry gets no machine, and one whose entry is removed keeps
-  its last limit as a cap. At the limit it is to start the repository's `ci.yml` on GitHub's runners instead, so its
+- Each tenant has a monthly limit for machines and their volumes, and one for boxes. They are records in mek's
+  database, read and set over its API and shown at `/limits/` to a signed-in admin, never in a file, a variable or a
+  document (owner, 2026-12-26; [below](#the-monthly-limit)). mek enforces each one, not their sum, and mek's own server
+  comes on top. There is no default limit: a tenant without one gets no machine. At the limit it is to start the repository's `ci.yml` on GitHub's runners instead, so its
   GitHub App may write to Actions (planned: today no machine starts and the job has no answer). A tenant's limit can
   be made a warning instead, which mek books past and starts machines past (owner, 2026-12-20, for simee's alone;
   [below](#the-monthly-limit)).
@@ -359,13 +358,17 @@ file's `ref` input, and GitHub
 [returns the run's id](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event).
 mek follows the id: the run's own commit is the branch's, whatever it tests.
 
-**A limit that only warns** (owner, 2026-12-20, for simee's budget): an entry `owner=cents:warn` in
-`MEK_MACHINE_BUDGETS` books past the limit, with no upper bound. The month's sum counts everything as before;
-a check booked past the limit says that the limit is reached (unless mek restarted while it ran), and mek
-logs a warning with the amounts. Every other entry is a cap. A tenant whose entry is gone or mistyped when mek starts has a cap too,
-at the limit stored last. `MEK_BOX_BUDGETS` takes the word as well; there only the log tells.
+**Where a limit is** (owner, 2026-12-26): in `mek_machine_budget`, one row for a tenant's machines and one, `box:<owner>`,
+for its boxes. `PUT /api/owners/{owner}/limits/machines` (or `boxes`) sets it, by a person with an `admin` token, never an
+agent; the next booking is held to it, with no restart. Each change is in `mek_machine_limit_log` with who made it. The
+amounts are shown to a person who maintains the tenant, over the API, and to mek's admins at `/limits/`. How to set one:
+[hosting.md](hosting.md#monthly-limits).
 
-$635 would pay for about 7,000 hours with 2 CPUs or 1,700 with 8, before the volumes of warm slots and boxes.
+**A limit that only warns** (owner, 2026-12-20): one set with `"warns": true`
+books past the limit, with no upper bound. The month's sum counts everything as before;
+a check booked past the limit says that the limit is reached (unless mek restarted while it ran), and mek
+logs a warning with the amounts. Every other limit is a cap. A box limit may warn as well; there only the log tells.
+
 mek's own server, $6.70 for 30 days, is in no tenant's limit.
 
 **No amount on a check** (owner, 2026-12-22): mek's checks say that the limit is reached and what happens then, never the

@@ -42,7 +42,7 @@ pub mod slots;
 pub mod store;
 pub mod sweep;
 
-pub use bookings::{Ask, Booked, BookingError, Bookings, MemBookings, Over, Spent};
+pub use bookings::{Ask, Booked, BookingError, Bookings, LimitEntry, MemBookings, Over, SetLimit, Spent};
 pub use decide::{Decision, Machines, Origin, Placement, Started, Unplaced, decide};
 pub use fake::FakeProvider;
 pub use fly::{FlyProvider, Template};

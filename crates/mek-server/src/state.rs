@@ -3,6 +3,7 @@ use crate::bodies::Bodies;
 use crate::checks::ChecksApi;
 use crate::daemon::Daemon;
 use crate::health::{Probe, ProbeResult, run_all};
+use crate::limits::LimitsApi;
 use crate::people::PeopleApi;
 use crate::provenance::Provenance;
 use crate::requests::RequestsApi;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub struct Config {
-    /// Cloudflare Access in front of `/`, `/app/` and `/admin/` (`access`). `None`: those pages are
+    /// Cloudflare Access in front of `/`, `/app/`, `/admin/`, `/limits/` and `/runs/` (`access`). `None`: those pages are
     /// public, and `/admin/` is a 404.
     pub access: Option<Arc<crate::access::Access>>,
     pub clock: SharedClock,
@@ -41,6 +42,10 @@ pub struct Config {
     pub local: Option<crate::local::LocalIntake>,
     /// The settings API (`MEK_API_TOKENS` and the store). `None`: its routes are a 404.
     pub settings: Option<SettingsApi>,
+    /// The limits API (`MEK_API_TOKENS` and the bookings). `None`: its routes are a 404.
+    pub limits: Option<LimitsApi>,
+    /// Every tenant's limit and month, listed at `/limits/` for an admin (with Cloudflare Access). `None`: no `/limits/`.
+    pub bookings: Option<Arc<dyn mek_machines::Bookings>>,
     /// The trust ladder and vouches (`MEK_API_TOKENS` and the stores). `None`: their routes are a 404.
     pub people: Option<PeopleApi>,
     /// Strangers' requests (`MEK_API_TOKENS` names the tenants that take them, and their maintainers).
@@ -82,6 +87,8 @@ impl Default for Config {
             provenance: None,
             local: None,
             settings: None,
+            limits: None,
+            bookings: None,
             people: None,
             requests: None,
             sessions: None,
@@ -113,6 +120,8 @@ pub(crate) struct Inner {
     pub provenance: Option<Arc<Provenance>>,
     pub local: Option<crate::local::LocalIntake>,
     pub settings: Option<SettingsApi>,
+    pub limits: Option<LimitsApi>,
+    pub bookings: Option<Arc<dyn mek_machines::Bookings>>,
     pub people: Option<PeopleApi>,
     pub requests: Option<RequestsApi>,
     pub sessions: Option<SessionsApi>,
@@ -143,6 +152,8 @@ impl AppState {
             provenance: cfg.provenance,
             local: cfg.local,
             settings: cfg.settings,
+            limits: cfg.limits,
+            bookings: cfg.bookings,
             people: cfg.people,
             requests: cfg.requests,
             sessions: cfg.sessions,

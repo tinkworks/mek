@@ -1,5 +1,6 @@
 //! Postgres [`Bookings`] (migration `000017_machine_bookings`). A booking locks its tenant's budget row
-//! first, so two bookings for one tenant add the month up one after the other.
+//! first, so two bookings for one tenant add the month up one after the other. A limit's change and its log entry
+//! (migration `000033_limit_log`) go in one transaction.
 
 use std::collections::BTreeSet;
 
@@ -7,7 +8,7 @@ use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::Row;
 
-use super::{Ask, Booked, BookingError, Bookings, Spent, fits, most, valid_id};
+use super::{Ask, Booked, BookingError, Bookings, LimitEntry, MAX_LIMIT_LOG, SetLimit, Spent, fits, most, valid_id};
 use crate::ledger::Budget;
 use crate::money::{Cents, Month};
 
@@ -75,27 +76,102 @@ fn budget(row: &Row) -> Result<Budget, BookingError> {
     Ok(Budget { limit: from_db(row.get("limit_cents"))?, server: from_db(row.get("server_cents"))?, warns: row.get("warns") })
 }
 
+fn limit_entry(row: &Row) -> Result<LimitEntry, BookingError> {
+    let old: Option<i64> = row.get("old_limit_cents");
+    let old_warns: Option<bool> = row.get("old_warns");
+    Ok(LimitEntry {
+        id: u64::try_from(row.get::<_, i64>("id")).map_err(store)?,
+        at_ms: u64::try_from(row.get::<_, i64>("at_ms")).map_err(store)?,
+        actor: row.get("actor"),
+        tenant: row.get("tenant"),
+        old: old.map(from_db).transpose()?.zip(old_warns),
+        new: (from_db(row.get("new_limit_cents"))?, row.get("new_warns")),
+    })
+}
+
 impl Bookings for PgBookings {
-    fn set_budget<'a>(&'a self, tenant: &'a str, b: Budget) -> BoxFut<'a, Result<(), BookingError>> {
+    fn set_limit<'a>(&'a self, change: &'a SetLimit) -> BoxFut<'a, Result<Option<LimitEntry>, BookingError>> {
+        Box::pin(async move {
+            let (limit, at_ms) = (to_db(change.limit)?, i64::try_from(change.at_ms).map_err(store)?);
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            // A first limit has no row to lock: the insert makes it, and of two at once the second waits for the first.
+            let made = tx
+                .execute(
+                    "INSERT INTO mek_machine_budget (tenant, limit_cents, server_cents, warns) VALUES ($1, $2, 0, $3) \
+                     ON CONFLICT (tenant) DO NOTHING",
+                    &[&change.tenant, &limit, &change.warns],
+                )
+                .await
+                .map_err(store)?;
+            let old = if made == 1 {
+                None
+            } else {
+                let row = tx
+                    .query_one(
+                        "SELECT limit_cents, server_cents, warns FROM mek_machine_budget WHERE tenant = $1 FOR UPDATE",
+                        &[&change.tenant],
+                    )
+                    .await
+                    .map_err(store)?;
+                let old = budget(&row)?;
+                if (old.limit, old.warns) == (change.limit, change.warns) {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "UPDATE mek_machine_budget SET limit_cents = $2, warns = $3 WHERE tenant = $1",
+                    &[&change.tenant, &limit, &change.warns],
+                )
+                .await
+                .map_err(store)?;
+                Some(old)
+            };
+            let old_limit = old.map(|b| to_db(b.limit)).transpose()?;
+            let row = tx
+                .query_one(
+                    "INSERT INTO mek_machine_limit_log (at_ms, actor, tenant, old_limit_cents, old_warns, new_limit_cents, new_warns) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+                    &[&at_ms, &change.actor, &change.tenant, &old_limit, &old.map(|b| b.warns), &limit, &change.warns],
+                )
+                .await
+                .map_err(store)?;
+            let entry = limit_entry(&row)?;
+            tx.commit().await.map_err(store)?;
+            Ok(Some(entry))
+        })
+    }
+
+    fn set_server<'a>(&'a self, tenant: &'a str, server: Cents) -> BoxFut<'a, Result<(), BookingError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
             client
-                .execute(
-                    "INSERT INTO mek_machine_budget (tenant, limit_cents, server_cents, warns) VALUES ($1, $2, $3, $4) \
-                     ON CONFLICT (tenant) DO UPDATE SET limit_cents = $2, server_cents = $3, warns = $4",
-                    &[&tenant, &to_db(b.limit)?, &to_db(b.server)?, &b.warns],
-                )
+                .execute("UPDATE mek_machine_budget SET server_cents = $2 WHERE tenant = $1", &[&tenant, &to_db(server)?])
                 .await
                 .map_err(store)?;
             Ok(())
         })
     }
 
-    fn caps(&self) -> BoxFut<'_, Result<(), BookingError>> {
+    fn budgets(&self) -> BoxFut<'_, Result<Vec<(String, Budget)>, BookingError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
-            client.execute("UPDATE mek_machine_budget SET warns = false WHERE warns", &[]).await.map_err(store)?;
-            Ok(())
+            let rows = client
+                .query("SELECT tenant, limit_cents, server_cents, warns FROM mek_machine_budget ORDER BY tenant", &[])
+                .await
+                .map_err(store)?;
+            rows.iter().map(|row| Ok((row.get("tenant"), budget(row)?))).collect()
+        })
+    }
+
+    fn limit_log<'a>(&'a self, tenant: &'a str, most: usize) -> BoxFut<'a, Result<Vec<LimitEntry>, BookingError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let most = i64::try_from(most.min(MAX_LIMIT_LOG)).map_err(store)?;
+            let rows = client
+                .query("SELECT * FROM mek_machine_limit_log WHERE tenant = $1 ORDER BY id DESC LIMIT $2", &[&tenant, &most])
+                .await
+                .map_err(store)?;
+            rows.iter().map(limit_entry).collect()
         })
     }
 

@@ -214,7 +214,7 @@ mod tests {
     fn at_the_limit_the_job_runs_ci_yml_on_githubs_runners() {
         let clock = january();
         let m = machines(&clock);
-        // With a limit of $25, $18.07 is left after January's server: 48 hours of performance-8x is $17.76, 49 would be $18.13.
+        // The test's limit leaves $18.07 after January's server: 48 hours of performance-8x is $17.76, 49 would be $18.13.
         assert!(matches!(ready(m.place(Origin::Repository, &job(49))), Ok(Placement::CiYml(Refusal::AtLimit { .. }))));
         let Ok(Placement::Machine(_held)) = ready(m.place(Origin::Repository, &job(48))) else { panic!("no machine") };
         assert!(matches!(ready(m.place(Origin::Repository, &job(1))), Ok(Placement::CiYml(Refusal::AtLimit { .. }))));

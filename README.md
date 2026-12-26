@@ -27,7 +27,7 @@ The live service at <https://mek.fly.dev> does this for this repository's pull r
 
 - Jobs on machines, such as `lint`, `test` and `format`. mek starts Fly Machines, behind an
   interface that another provider can implement. It needs a monthly spending limit for the
-  repository's owner; without one no machine starts. At the limit no more start, unless the limit is
+  repository's owner, kept in mek's database; without one no machine starts. At the limit no more start, unless the limit is
   set to only warn.
 - `actions`, which starts one of the repository's GitHub Actions workflows. The GitHub App needs
   permission to do that.
@@ -116,6 +116,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | --- | --- | --- |
 | `GET /` | public | a static page that says what this is; with Cloudflare Access configured, only for an admin signed in through it ([docs/access.md](docs/access.md)) |
 | `GET /admin/` | public | which admin is signed in through Cloudflare Access; a 404 until `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD` and `MEK_ADMIN_EMAILS` are set |
+| `GET /limits/` | public | every tenant's monthly spending limit and what of it is spent or booked, for an admin signed in through Cloudflare Access; a 404 without Access |
 | `GET /runs/` | public | mek's newest runs (`?repo=owner/name` for one repository) with their jobs, verdicts and times, for an admin signed in through Cloudflare Access; a 404 without Access or without `DATABASE_URL` |
 | `GET /healthz` | public | the process answers; it never asks the database |
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
@@ -142,6 +143,9 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/repos/{owner}/{repo}/settings` | public | every setting of a repository, as for a tenant |
 | `GET /api/repos/{owner}/{repo}/settings/log` | public | the repository's audit log, newest first |
 | `GET, PUT, DELETE /api/repos/{owner}/{repo}/settings/{key}` | public | one setting of the repository; set and remove as for a tenant |
+| `GET /api/owners/{owner}/limits` | public | a tenant's monthly spending limits, for machines and for boxes, and this month's sums; a person's token from `MEK_API_TOKENS` with `maintain` or `admin`, never an agent's |
+| `PUT /api/owners/{owner}/limits/{of}` | public | `{"limit_cents": N, "warns": false}` sets the limit of `machines` or `boxes`; a person's token with `admin`, never an agent's ([docs/hosting.md](docs/hosting.md#monthly-limits)) |
+| `GET /api/owners/{owner}/limits/{of}/log` | public | who changed that limit, when, from what to what, newest first; as for reading it |
 | `GET /api/owners/{owner}/people` | public | everyone with a level in the tenant, agents' own levels included ([docs/platform.md](docs/platform.md)); a bearer token from `MEK_API_TOKENS` whose holder is a maintainer or an owner, else a 403 that says nothing more; a 404 until it is set |
 | `GET, PUT /api/owners/{owner}/people/{who}` | public | one person's level and their agents'; `PUT {"level": "vetted"}` changes it, by a maintainer or the owner above both the old and the new level, never their own (nobody is made the owner this way: the first is who installed the App, and a transfer moves it), the change in the action log; a person sets their own agent's level up to their own |
 | `PUT /api/owners/{owner}/people/{who}/agents/{agent}` | public | an agent's own level, `{"level": "..."}`, never above its person's; the same rules and log; lowering a person lowers their agents |

@@ -4,6 +4,7 @@ use crate::bodies::Unread;
 use crate::checks;
 use crate::daemon;
 use crate::error::ApiError;
+use crate::limits;
 use crate::people;
 use crate::provenance;
 use crate::requests;
@@ -52,6 +53,13 @@ fn people_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/repos/{owner}/{repo}/statements/{id}/hide", post(hide))
         .route("/api/repos/{owner}/{repo}/statements/{id}/unhide", post(show))
         .route("/api/repos/{owner}/{repo}/statements/{id}/log", get(statement_log))
+}
+
+/// The monthly spending limits (`limits`), only with `MEK_API_TOKENS`.
+fn limit_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/api/owners/{owner}/limits", get(limits::list))
+        .route("/api/owners/{owner}/limits/{of}", put(limits::put))
+        .route("/api/owners/{owner}/limits/{of}/log", get(limits::log))
 }
 
 /// People's accounts (`accounts`), only with `MEK_ACCOUNTS=on`.
@@ -110,6 +118,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   signed check receipt, only when `MEK_DAEMON_TOKEN` and `MEK_LOCAL_SIGNERS` are set and there is a run store
 /// - `/api/owners/{owner}/settings...` and `/api/repos/{owner}/{repo}/settings...` read and change
 ///   the settings stored for a tenant and a repository, only when `MEK_API_TOKENS` is set
+/// - `/api/owners/{owner}/limits...` read and change a tenant's monthly spending limits, for a person who maintains
+///   it, only when `MEK_API_TOKENS` is set (`limits`)
 /// - `/api/owners/{owner}/people...`, `/api/owners/{owner}/actions/{id}/undo`, `/api/owners/{owner}/transfer...` and
 ///   `/api/repos/{owner}/{repo}/vouches`, `reports`, `queue`, `people/{who}/statements`, `statements/{id}/...` are
 ///   the trust ladder and vouches, only when `MEK_API_TOKENS` is set (`people`)
@@ -128,9 +138,10 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   GitHub's shapes, from mek's runs, only when `MEK_API_TOKENS` is set and there is a run store
 /// - `GET /app/` and `GET /app/{*path}` serve the app's web build, only with `mek serve --app-dir`
 /// - `GET /admin/` says which admin is signed in, only when Cloudflare Access is configured
+/// - `GET /limits/` lists every tenant's spending limit and month, only with Access
 /// - `GET /runs/` lists mek's newest runs with their jobs and times, only with Access and a run store
 ///
-/// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/` and `/runs/` answer only a request
+/// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/` and `/runs/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`).
 ///
 /// A route that needs a secret checks it before anything else, and refuses when the secret isn't
@@ -146,6 +157,9 @@ pub fn router(state: AppState) -> Router {
     }
     if state.0.access.is_some() {
         pages = pages.route("/admin/", get(admin));
+        if state.0.bookings.is_some() {
+            pages = pages.route("/limits/", get(limits::page));
+        }
         if state.0.runs.is_some() {
             pages = pages.route("/runs/", get(crate::runs::page));
         }
@@ -204,6 +218,9 @@ pub fn router(state: AppState) -> Router {
             .route("/api/repos/{owner}/{repo}/settings", get(repo_list))
             .route("/api/repos/{owner}/{repo}/settings/log", get(repo_log))
             .route("/api/repos/{owner}/{repo}/settings/{key}", get(repo_get).put(repo_put).delete(repo_delete));
+    }
+    if state.0.limits.is_some() {
+        app = limit_routes(app);
     }
     if state.0.people.is_some() {
         app = people_routes(app);
