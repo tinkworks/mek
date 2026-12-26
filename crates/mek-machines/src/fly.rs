@@ -204,7 +204,7 @@ impl<H: Http> FlyProvider<H> {
     /// Makes the spares Fly doesn't have yet and moves the stopped ones to the template's image, each by starting
     /// it on a command that does nothing: its host pulls the image now, not when a job is waiting. Best effort,
     /// once at start: a spare that can't be made or moved is left, and a job takes it or a clean machine. It holds
-    /// every spare it hasn't come to and frees each as it is done, four at a time (a choice, for Fly's limit on calls
+    /// every spare it hasn't come to and frees each as it is done, three at a time (Fly takes bursts of three calls
     /// that change a machine), so jobs get the first ones while the last still pull. Gives how many it warmed and what failed.
     pub async fn prewarm(&self) -> (u32, Vec<(String, ProviderError)>) {
         let Some(spares) = &self.spares else { return (0, Vec::new()) };
@@ -229,7 +229,7 @@ impl<H: Http> FlyProvider<H> {
                 }
             }
         };
-        tokio::join!(work(), work(), work(), work());
+        tokio::join!(work(), work(), work());
         ended.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -246,7 +246,19 @@ impl<H: Http> FlyProvider<H> {
         let mut config = self.config(&job, Some((name, None)))?;
         config["init"] = json!({ "entrypoint": [PREWARM], "cmd": [] });
         match self.slot_machine(name).await? {
-            None => self.create(json!({ "region": self.template.region, "config": config })).await.map(Some),
+            None => {
+                let id = self.create(json!({ "region": self.template.region, "config": config })).await?;
+                // Fly may answer before the image is there: a job that took the spare now would only wait for it.
+                if let Ok(Some(m)) = self.slot_machine(name).await
+                    && !m.instance_id.is_empty()
+                    && m.instance_id.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    let wait = format!("/{id}/wait?state=stopped&timeout={PREWARM_WAIT_SECS}&instance_id={}", m.instance_id);
+                    // It is made either way: a job that finds it busy takes another machine.
+                    let _ = self.call(Method::GET, &wait, None).await;
+                }
+                Ok(Some(id))
+            }
             // With seats, the spare gets a job's config now, so its first job needs no update: started for no job,
             // `mek job` finds no seat and ends.
             Some(m) if m.state() == State::Stopped && self.seats.is_some() => {
@@ -1564,6 +1576,10 @@ mod tests {
         // Spare 0 is missing; 1 is stopped on an older image; 2 is on the image already.
         fly.answer(200, json!([]));
         fly.answer(200, json!({ "id": "4d891de2f66580", "state": "created" }));
+        let mut made = spare(0, "starting", image);
+        made["instance_id"] = json!("01HNEW");
+        fly.answer(200, json!([made]));
+        fly.answer(200, json!({ "ok": true }));
         fly.answer(200, json!([spare(1, "stopped", "old")]));
         fly.answer(200, json!({}));
         fly.answer(200, json!({}));
@@ -1571,12 +1587,16 @@ mod tests {
         let (warmed, failed) = ready(p.prewarm());
         assert_eq!((warmed, failed.len()), (2, 0));
         let sent = lock(&fly.sent).clone();
-        assert_eq!(sent.len(), 6, "{:?}", sent.iter().map(|s| &s.1).collect::<Vec<_>>());
+        assert_eq!(sent.len(), 8, "{:?}", sent.iter().map(|s| &s.1).collect::<Vec<_>>());
+        assert!(
+            sent[3].1.ends_with("/4d891de2f66580/wait?state=stopped&timeout=60&instance_id=01HNEW"),
+            "a new one is free once it is ready"
+        );
         let made = &body(&sent[1])["config"];
         assert_eq!(made["init"], json!({ "entrypoint": ["/bin/true"], "cmd": [] }), "it does nothing but pull");
         assert_eq!(made["image"], json!(image));
-        assert_eq!(body(&sent[3])["skip_launch"], json!(true));
-        assert_eq!(sent[4].1, "https://api.machines.dev/v1/apps/simee-runners/machines/4d891de2f66581/start");
+        assert_eq!(body(&sent[5])["skip_launch"], json!(true));
+        assert_eq!(sent[6].1, "https://api.machines.dev/v1/apps/simee-runners/machines/4d891de2f66581/start");
         // All free again for jobs.
         let spares = p.spares.as_ref().expect("spares");
         assert!((0..3).all(|_| spares.take(SPARE_POOL).is_some()));

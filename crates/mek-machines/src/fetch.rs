@@ -284,11 +284,13 @@ pub fn cache(bucket: &Bucket, repository: &str, level: Level, key: &str, paths: 
     }
 }
 
-/// URLs that let their holder ask whether `level` holds a whole cache under `key` (`HEAD`), and nothing else: its
-/// manifest, which a save writes last, and its first part.
-pub fn cache_heads(bucket: &Bucket, repository: &str, level: Level, key: &str, now: Duration, life: Duration) -> [String; 2] {
+/// What tells its holder whether `level` holds a whole cache under `key`, and nothing else: a URL that gets its
+/// manifest, which a save writes last, and one for each part a manifest may name that asks whether it is there
+/// (`HEAD`).
+pub fn cache_looks(bucket: &Bucket, repository: &str, level: Level, key: &str, now: Duration, life: Duration) -> (String, Vec<String>) {
     let name = object(repository, level, key);
-    [format!("{name}.manifest"), format!("{name}.tar.zst.0")].map(|object| bucket.presign("HEAD", &object, now, life))
+    let heads = (0..MAX_PARTS).map(|n| bucket.presign("HEAD", &format!("{name}.tar.zst.{n}"), now, life)).collect();
+    (bucket.presign("GET", &format!("{name}.manifest"), now, life), heads)
 }
 
 /// The object a run's handoff `key` of `repository` is stored under: the commit is in its name, so only the jobs of one

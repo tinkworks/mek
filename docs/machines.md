@@ -465,7 +465,7 @@ On a host that has an earlier `machine-<sha>` image, a newer one pulls only the 
 median about 1.0 s, over 8 updates of simee's slot machines the same day.
 
 So mek keeps `MEK_MACHINE_SPARES` spare machines: slots with no volume, stopped between jobs, made at start and
-moved to each new image then by running `/bin/true` on them (`FlyProvider::prewarm`), four at a time and each free for a
+moved to each new image then by running `/bin/true` on them (`FlyProvider::prewarm`), three at a time and each free for a
 job as soon as it is ready; at most 32. A job with no free slot
 takes a free spare (an update of its config, then a start, as a slot's), and only when every spare is busy gets
 a new machine. A spare's root filesystem is the image's again at each start: nothing of one job is left for the

@@ -2641,19 +2641,39 @@ pub(crate) mod tests {
         assert_eq!(run.about.head.as_ref().map(mek_runs::Commit::as_str), Some(sha(3).as_str()));
     }
 
-    /// #493: when main's level holds the cache already, main's run starts no machine for it, and a store that has none or
-    /// can't say means the job runs. A pull request's job runs whatever main's level has.
+    /// #493: when main's level holds the cache already, main's run starts no machine for it, and a store that has none, lacks a
+    /// part or can't say means the job runs. A pull request's job runs whatever main's level has.
     #[tokio::test]
     async fn a_push_to_main_starts_nothing_when_its_cache_is_there() {
-        struct Asked(Result<bool, String>, std::sync::Mutex<Vec<String>>);
+        struct Asked(Result<Option<String>, String>, std::sync::Mutex<Vec<String>>);
+        impl Asked {
+            fn name(&self, url: &str) -> String {
+                let name = url.split('?').next().unwrap_or_default().to_owned();
+                mek_core::clock::lock(&self.1).push(name.clone());
+                name
+            }
+        }
         impl crate::archive::Presence for Asked {
             fn present(&self, url: String) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
-                mek_core::clock::lock(&self.1).push(url.split('?').next().unwrap_or_default().to_owned());
+                // The store has two parts.
+                let name = self.name(&url);
+                Box::pin(async move { Ok(name.ends_with(".0") || name.ends_with(".1")) })
+            }
+
+            fn text(&self, url: String) -> futures_util::future::BoxFuture<'static, Result<Option<String>, String>> {
+                self.name(&url);
                 let answer = self.0.clone();
                 Box::pin(async move { answer })
             }
         }
-        for (answer, ran, outcome) in [(Ok(true), 0, "skipped"), (Ok(false), 1, "passed"), (Err("no answer".to_owned()), 1, "passed")] {
+        let manifest = |parts: &[u64]| Ok(Some(mek_machines::fetch::manifest(parts)));
+        for (answer, ran, outcome, looks) in [
+            (manifest(&[5, 6]), 0, "skipped", 3),
+            (manifest(&[5, 6, 7]), 1, "passed", 4),
+            (Ok(Some("not a manifest".to_owned())), 1, "passed", 1),
+            (Ok(None), 1, "passed", 1),
+            (Err("no answer".to_owned()), 1, "passed", 1),
+        ] {
             let machines = passing();
             let (mut app, store) = main_app(&machines);
             let asked = Arc::new(Asked(answer, std::sync::Mutex::default()));
@@ -2666,7 +2686,7 @@ pub(crate) mod tests {
             let urls = mek_core::clock::lock(&asked.1).clone();
             assert!(urls.iter().all(|url| url.contains("/fetch/octo/repo/main/")), "{urls:?}");
             assert!(urls[0].ends_with(".manifest"), "{urls:?}");
-            assert_eq!(urls.len(), if ran == 0 { 2 } else { 1 }, "the first part too, when the manifest is there: {urls:?}");
+            assert_eq!(urls.len(), looks, "each part the manifest names, up to one that is gone: {urls:?}");
             app.deliver("opened");
             app.work().await;
             let functions: Vec<String> = mek_core::clock::lock(&machines.specs).iter().map(|(_, s)| s.function.clone()).collect();

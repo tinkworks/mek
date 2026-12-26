@@ -1456,17 +1456,22 @@ impl Context<'_> {
             Some(self.spec(&job.function, &job.arguments, command))
         };
         let Some(cache) = spec.cloned().or_else(made).and_then(|spec| spec.fetch.cache) else { return false };
-        for url in fetch::cache_heads(bucket, &self.repository, fetch::Level::Main, &cache.key, self.clock.unix(), HEAD_LIFE) {
-            match self.presence.present(url).await {
-                Ok(true) => {}
-                Ok(false) => return false,
-                Err(why) => {
-                    tracing::warn!(why, function = job.function, "asking whether main's level has the fetch cache");
-                    return false;
+        let (manifest, parts) = fetch::cache_looks(bucket, &self.repository, fetch::Level::Main, &cache.key, self.clock.unix(), HEAD_LIFE);
+        let whole = async {
+            let Some(manifest) = self.presence.text(manifest).await? else { return Ok(false) };
+            // One that doesn't read, or a part that is gone, is a cache no job can restore: the job writes it again.
+            let Ok(lengths) = fetch::parse_manifest(&manifest, cache.part_bytes) else { return Ok(false) };
+            for part in parts.into_iter().take(lengths.len()) {
+                if !self.presence.present(part).await? {
+                    return Ok(false);
                 }
             }
-        }
-        true
+            Ok::<_, String>(true)
+        };
+        whole.await.unwrap_or_else(|why| {
+            tracing::warn!(why, function = job.function, "asking whether main's level has the fetch cache");
+            false
+        })
     }
 
     /// Whether `job` does no work in this run: its `when` is false, or main's run leaves it out.

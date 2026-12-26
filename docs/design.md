@@ -835,8 +835,8 @@ only as the rule above says, and writes nothing to main's level.
   downloads the SDK (1,064 s). Objects the `shared` level left in the bucket are never read now, and are kept
   (`fetch/<repository>/shared/`; owner, 2026-12-20).
   When main's level has the key already the call is answered as skipped and no machine starts (#493): mek asks the
-  store for the cache's manifest, which a save writes last, and for its first part, with signed `HEAD`s. A store that
-  can't say means the job runs. On simee 136 of these jobs in 21 hours restored the same SDK, linted for
+  store for the cache's manifest, which a save writes last, and whether each part it names is there. A part that is
+  gone, or a store that can't say, means the job runs. On simee 136 of these jobs in 21 hours restored the same SDK, linted for
   about 85 s and saved nothing (mek's database, 2026-12-26).
 - **The checks API.** `/commits/{sha}/check-runs` and `/status` leave out a run of main's push, so they never say
   `mek: success` for a commit from a run that skipped the tests, nor hide a merge group's verdict on the same
