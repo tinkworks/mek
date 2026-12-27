@@ -1049,7 +1049,7 @@ impl<S: Sleeper> Worker<S> {
         }
     }
 
-    /// Makes a source token for `job`'s repository whenever it is called: a share's, as its machine is dispatched.
+    /// Makes a source token for `job`'s repository whenever it is called: a machine job's, as it is dispatched.
     fn mint_for(&self, job: &Job) -> crate::archive::Mint {
         let (github, installation, repository) = (self.github.clone(), job.installation, job.repository.clone());
         Arc::new(move || {

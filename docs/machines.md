@@ -121,10 +121,12 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
   machine and no second try, whatever its `Wait`. The log's `the slot's machine was still running` line has the
   machine's state and how long it waited.
-- **Fly's machine limit:** Fly refuses a new machine when the organization has as many as it may ("Your organization has
-  reached its machine limit"; 40 jobs of simee in a minute on 2026-12-27). The job then waits up to 2 minutes
-  (`fly::LIMIT_WAIT`, a choice) for the first of its repository's slots or the spares to come free, and asks for a new
-  machine every 30 s. Past it the job has no machine and its check says what Fly said.
+- **Fly makes no machine for now:** it refuses a new one when the organization has as many as it may ("Your organization
+  has reached its machine limit"; 40 jobs of simee in a minute on 2026-12-27), or when too many are asked for at once
+  (429). The job then waits up to 2 minutes (`fly::LIMIT_WAIT`, a choice) for the first of its repository's slots or the
+  spares to come free, and asks for a new machine every 30 s, each job at a moment of its own. Past it the job has no
+  machine and its check says what Fly said. Slots have no queue: while this lasts, these jobs take slots that a job which
+  must have one is waiting for too.
 - **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
   (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
   kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state
@@ -302,8 +304,8 @@ Which is more is a measurement after a deploy: a build's `command` plus `publish
 the share's check, on the same pull request (the `Time:` line of each check).
 
 **Known limits (each an issue):** a share's source token is made when its machine is dispatched
-([#477](https://github.com/tinkworks/mek/issues/477)), not when the call is made: it has at least the 5 minutes mek's token
-cache keeps in hand, and a machine that waits for a start longer than that, or a retry of the same machine long after, can
+([#477](https://github.com/tinkworks/mek/issues/477)), not when the call is made: it has at least 20 minutes
+left (`Tokens::MACHINE_MS`), as every job's has, and a machine that waits for a start longer than that, or a retry of the same machine long after, can
 still find it expired. After a mek restart the first share asks the store with a signed `HEAD` (good for 5 minutes, used
 once per key and run) whether the archive's object is there, and builds only when it isn't or the store can't say
 ([#478](https://github.com/tinkworks/mek/issues/478)). The object counts as whole when the store answers 200 with a length

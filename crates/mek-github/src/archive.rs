@@ -37,7 +37,7 @@ use crate::pipeline::time_line;
 /// the store already.
 pub(crate) type Build = Shared<BoxFuture<'static, Result<Option<Done>, String>>>;
 
-/// A new source token for a share, made as it is dispatched. The error never holds a token.
+/// A new source token for a machine's job, made as it is dispatched. The error never holds a token.
 pub(crate) type Mint = Arc<dyn Fn() -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
 
 /// What is in the store. The signed URLs are secrets, in no log or error.
@@ -122,7 +122,7 @@ pub(crate) struct Plan {
     pub fallback_pool: Option<Pool>,
     /// A signed `HEAD` of the archive's object (a secret).
     pub head: String,
-    /// Makes a share's source token as it starts.
+    /// Makes the build's and the share's source tokens as each starts.
     pub mint: Mint,
 }
 
