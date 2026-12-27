@@ -1056,7 +1056,7 @@ impl<S: Sleeper> Worker<S> {
             let (github, repository) = (github.clone(), repository.clone());
             Box::pin(async move {
                 let api = github.installation(installation, &repository).await.map_err(|e| e.to_string())?;
-                Ok(api.token())
+                api.machine_token().await.map_err(|e| e.to_string())
             })
         })
     }

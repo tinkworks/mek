@@ -121,6 +121,10 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
   machine and no second try, whatever its `Wait`. The log's `the slot's machine was still running` line has the
   machine's state and how long it waited.
+- **Fly's machine limit:** Fly refuses a new machine when the organization has as many as it may ("Your organization has
+  reached its machine limit"; 40 jobs of simee in a minute on 2026-12-27). The job then waits up to 2 minutes
+  (`fly::LIMIT_WAIT`, a choice) for the first of its repository's slots or the spares to come free, and asks for a new
+  machine every 30 s. Past it the job has no machine and its check says what Fly said.
 - **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
   (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
   kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state
