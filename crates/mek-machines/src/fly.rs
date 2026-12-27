@@ -1945,7 +1945,8 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(20)).await;
             slots.release(&held, false);
         };
-        let (started, ()) = tokio::join!(p.start(&pooled("job1")), free);
+        let job = pooled("job1");
+        let (started, ()) = tokio::join!(p.start(&job), free);
         assert_eq!(started, Ok(MachineId("5683d920b1e08e".to_owned())));
         assert_eq!((began.elapsed(), creates(&fly)), (Duration::from_secs(20), 1), "as soon as it was free");
         assert!(slots.take("o/r").is_none(), "the job holds the slot");
@@ -1965,7 +1966,8 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(5)).await;
             spares.release(&held, false);
         };
-        let (started, ()) = tokio::join!(p.start(&job()), free);
+        let job = job();
+        let (started, ()) = tokio::join!(p.start(&job), free);
         started.expect("the spare");
         assert_eq!(creates(&fly), 1);
         assert!(spares.take(SPARE_POOL).is_none(), "the job holds the spare");
@@ -1979,7 +1981,7 @@ mod tests {
         fly.answer(200, json!({ "id": "148e21ea7e5089" }));
         let began = tokio::time::Instant::now();
         assert_eq!(p.start(&job()).await, Ok(MachineId("148e21ea7e5089".to_owned())));
-        assert_eq!(began.elapsed(), LIMIT_RETRY * 2);
+        assert_eq!(began.elapsed(), LIMIT_RETRY.saturating_mul(2));
     }
 
     /// A free spare that never starts is tried once between two asks for a new machine, and the wait still ends.
@@ -2022,9 +2024,10 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
             drop(sweep);
         };
-        let (started, ()) = tokio::join!(p.start(&pooled("job1")), free);
+        let job = pooled("job1");
+        let (started, ()) = tokio::join!(p.start(&job), free);
         assert_eq!(started, Ok(MachineId("5683d920b1e08e".to_owned())));
-        assert_eq!(began.elapsed(), LIMIT_WAIT + Duration::from_secs(5));
+        assert_eq!(began.elapsed(), LIMIT_WAIT.saturating_add(Duration::from_secs(5)));
     }
 
     /// Any other refusal is no wait: the job hears at once.

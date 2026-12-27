@@ -1449,14 +1449,15 @@ mod tests {
                 if self.down.load(Ordering::Relaxed) {
                     (StatusCode::BAD_GATEWAY, json!({}))
                 } else {
+                    let name = format!("ghs_{}", made.len());
                     made.push(now);
-                    let expires = crate::time::rfc3339(now + HOUR_MS).expect("a time");
-                    (StatusCode::CREATED, json!({"token": format!("ghs_{}", made.len() - 1), "expires_at": expires}))
+                    let expires = crate::time::rfc3339(now.saturating_add(HOUR_MS)).expect("a time");
+                    (StatusCode::CREATED, json!({"token": name, "expires_at": expires}))
                 }
             } else {
                 let bearer = headers.iter().find(|(k, _)| k == header::AUTHORIZATION).map(|(_, v)| v.to_str().expect("ascii"));
                 let n = bearer.and_then(|b| b.strip_prefix("Bearer ghs_")).and_then(|n| n.parse::<usize>().ok());
-                let valid = n.and_then(|n| made.get(n)).is_some_and(|made| now < made + HOUR_MS);
+                let valid = n.and_then(|n| made.get(n)).is_some_and(|made| now < made.saturating_add(HOUR_MS));
                 (if valid { StatusCode::OK } else { StatusCode::UNAUTHORIZED }, json!({"id": 7}))
             };
             let body = Bytes::from(body.to_string());
