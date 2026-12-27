@@ -126,16 +126,10 @@ pub(crate) struct Plan {
     pub mint: Mint,
 }
 
-/// `spec` with a token made now: what the call's token has left is unknown by the time a machine is asked for. If none
-/// can be made, the call's token stays: it may well still work.
-pub(crate) async fn minted(spec: Spec, mint: &Mint) -> Spec {
-    match mint().await {
-        Ok(token) => with_token(spec, token),
-        Err(error) => {
-            tracing::warn!(function = spec.function, error, "no new source token for a job; it gets the call's");
-            spec
-        }
-    }
+/// `spec` with a token made now: what the call's token has left is unknown by the time a machine is asked for. An error
+/// when none can be made: a machine that may not get the source isn't started.
+pub(crate) async fn minted(spec: Spec, mint: &Mint) -> Result<Spec, String> {
+    Ok(with_token(spec, mint().await?))
 }
 
 /// `spec` with `token` to fetch its source with.
@@ -223,7 +217,7 @@ pub(crate) fn dispatch(
                     settle_earlier(&settle.0, &settle.1, settle.2, &settle.3, &settle.4);
                     return Ok(None);
                 }
-                machines.run(tenant, None, job, size, minted(build_spec, &mint).await).await.map(Some)
+                machines.run(tenant, None, job, size, minted(build_spec, &mint).await?).await.map(Some)
             });
             let build: Build =
                 async move { running.await.unwrap_or_else(|e| Err(format!("the build's task ended: {e}"))) }.boxed().shared();
@@ -242,7 +236,7 @@ pub(crate) fn dispatch(
         // The token is from now, not from the call: a build can take 30 minutes and a token lasts an hour.
         let own = |spec: Spec, pool: Option<Pool>| {
             let (machines, mint, tenant, job) = (machines.clone(), mint.clone(), tenant.clone(), job.clone());
-            async move { machines.run(tenant, pool, job, size, minted(spec, &mint).await).await }
+            async move { machines.run(tenant, pool, job, size, minted(spec, &mint).await?).await }
         };
         // A build that failed, or ran out of time, is the share's answer too; it starts no machine.
         let built = match built {

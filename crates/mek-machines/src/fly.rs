@@ -135,7 +135,7 @@ const BUSY_WAIT_SECS: u32 = 15;
 /// What a job that must have a slot waits before it tries again after a refusal, so Fly isn't asked in a loop.
 const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
-/// The longest a job waits for a slot or a spare when Fly makes no more machines ([`at_machine_limit`]). Past it the job
+/// The longest a job waits for a slot or a spare when Fly makes no more machines, for the organization's limit. Past it the job
 /// gets no machine, and its repository's check runs it elsewhere. A choice, not a measurement: a job with no answer is
 /// tried once more, and both tries together must end well before the 900 s simee's own check waits.
 pub const LIMIT_WAIT: Duration = Duration::from_mins(2);

@@ -1519,7 +1519,7 @@ impl Context<'_> {
         let pool = pool_for(&self.repository, &job.function, &job.arguments);
         let (mint, id) = (self.mint.clone(), job.id.to_string());
         // A token made now: the run's own may be near its end, and a second attempt's spec is the first's.
-        tokio::spawn(async move { machines.run(tenant, pool, id, size, archive::minted(spec, &mint).await).await })
+        tokio::spawn(async move { machines.run(tenant, pool, id, size, archive::minted(spec, &mint).await?).await })
     }
 
     /// A partitioned `test()` call as a build its shares take between them and its own run from the archive; `None`
