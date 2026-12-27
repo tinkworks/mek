@@ -320,29 +320,41 @@ impl Answers {
     }
 }
 
-/// Installation tokens by installation, repository and permissions, each with when it stops being used: 5
-/// minutes before GitHub's `expires_at`, an hour after it was made. A 401 for a token forgets it.
+/// Installation tokens by installation, repository and permissions, each with GitHub's `expires_at`, an hour after it
+/// was made. A 401 for a token forgets it.
 #[derive(Default)]
 pub(crate) struct Tokens(std::sync::Mutex<std::collections::HashMap<String, (String, i64)>>);
 
 impl Tokens {
-    /// How long before GitHub's `expires_at` a token is no longer handed out, so no call starts with one about to end.
+    /// What a token must have left when a call to GitHub starts with it, so no call starts with one about to end.
     const MARGIN_MS: i64 = 5 * 60 * 1000;
 
-    fn get(&self, key: &str, now_ms: i64) -> Option<Secret> {
+    /// What a token must have left when a machine is asked for with it: the machine may be waited for
+    /// ([`mek_machines::fly::SLOT_LIMIT`]), and boots before it fetches the source. A choice, not a measurement.
+    const MACHINE_MS: i64 = 20 * 60 * 1000;
+
+    /// The token kept for `key`, with its `expires_at`, if it has more than `left_ms` left.
+    fn get(&self, key: &str, now_ms: i64, left_ms: i64) -> Option<(Secret, i64)> {
         let tokens = mek_core::clock::lock(&self.0);
-        tokens.get(key).filter(|(_, until)| now_ms < *until).map(|(token, _)| Secret::new(token.clone()))
+        let (token, expires) = tokens.get(key).filter(|(_, expires)| lasts(*expires, now_ms, left_ms))?;
+        Some((Secret::new(token.clone()), *expires))
     }
 
-    fn keep(&self, key: String, token: &str, expires_at: Option<&str>) {
-        let Some(until) = expires_at.and_then(crate::time::rfc3339_ms).map(|ms| ms.saturating_sub(Self::MARGIN_MS)) else { return };
-        let mut tokens = mek_core::clock::lock(&self.0);
-        tokens.insert(key, (token.to_owned(), until));
+    /// Keeps `token` until its `expires_at`, which it gives; one without is not kept.
+    fn keep(&self, key: String, token: &str, expires_at: Option<&str>) -> Option<i64> {
+        let expires = expires_at.and_then(crate::time::rfc3339_ms)?;
+        mek_core::clock::lock(&self.0).insert(key, (token.to_owned(), expires));
+        Some(expires)
     }
 
     fn forget(&self, token: &str) {
         mek_core::clock::lock(&self.0).retain(|_, (kept, _)| kept != token);
     }
+}
+
+/// Whether what expires at `expires` has more than `left_ms` left at `now_ms`.
+fn lasts(expires: i64, now_ms: i64, left_ms: i64) -> bool {
+    now_ms < expires.saturating_sub(left_ms)
 }
 
 impl Github {
@@ -522,7 +534,7 @@ impl Github {
         let permissions: serde_json::Map<_, _> = Self::MEMBERS.iter().map(|(name, level)| ((*name).to_owned(), json!(level))).collect();
         let key = format!("{id} organization {}", serde_json::Value::Object(permissions.clone()));
         let now_ms = crate::time::unix_ms(&*self.clock);
-        let token = if let Some(token) = self.tokens.get(&key, now_ms) {
+        let token = if let Some((token, _)) = self.tokens.get(&key, now_ms, Tokens::MARGIN_MS) {
             token
         } else {
             let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
@@ -570,6 +582,22 @@ impl Github {
         repository: &'a Repository,
         permissions: &[(&str, &str)],
     ) -> Result<InstallationApi<'a>, Error> {
+        let permissions: serde_json::Map<_, _> = permissions.iter().map(|(name, level)| ((*name).to_owned(), json!(level))).collect();
+        let (token, new) = self.installation_token(id, repository, &permissions, Tokens::MARGIN_MS).await?;
+        // The token's own request is one of the look's.
+        let calls = AtomicU64::new(u64::from(new));
+        Ok(InstallationApi { github: self, repository, id, permissions, token: std::sync::Mutex::new(token), calls })
+    }
+
+    /// A token for `repository` that may do exactly `permissions` and has more than `left_ms` left: a kept one, or a
+    /// new one; and whether GitHub was asked for it.
+    async fn installation_token(
+        &self,
+        id: u64,
+        repository: &Repository,
+        permissions: &serde_json::Map<String, serde_json::Value>,
+        left_ms: i64,
+    ) -> Result<(Held, bool), Error> {
         #[derive(Deserialize)]
         struct Token {
             token: String,
@@ -577,20 +605,24 @@ impl Github {
             expires_at: Option<String>,
         }
         let what = "asking for a token";
-        let permissions: serde_json::Map<_, _> = permissions.iter().map(|(name, level)| ((*name).to_owned(), json!(level))).collect();
         let key = format!("{id} {repository} {}", serde_json::Value::Object(permissions.clone()));
         let now_ms = crate::time::unix_ms(&*self.clock);
-        if let Some(token) = self.tokens.get(&key, now_ms) {
-            return Ok(InstallationApi { github: self, repository, token, calls: AtomicU64::new(0) });
+        if let Some((secret, expires)) = self.tokens.get(&key, now_ms, left_ms) {
+            return Ok((Held { secret, expires: Some(expires) }, false));
         }
         let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
         let body = json!({"repositories": [repository.name()], "permissions": permissions});
         let answer = self.call(what, Method::POST, &format!("/app/installations/{id}/access_tokens"), &app, false, Some(body)).await?;
         let token: Token = read(what, &answer)?;
-        self.tokens.keep(key, &token.token, token.expires_at.as_deref());
-        // The token's own request is one of the look's.
-        Ok(InstallationApi { github: self, repository, token: Secret::new(token.token), calls: AtomicU64::new(1) })
+        let expires = self.tokens.keep(key, &token.token, token.expires_at.as_deref());
+        Ok((Held { secret: Secret::new(token.token), expires }, true))
     }
+}
+
+/// An installation token and its `expires_at`, if GitHub gave one.
+struct Held {
+    secret: Secret,
+    expires: Option<i64>,
 }
 
 /// Whether a status is GitHub saying no, for good: a client error, but not for the App's own token (401), too
@@ -614,7 +646,11 @@ pub(crate) enum Installer {
 pub(crate) struct InstallationApi<'a> {
     github: &'a Github,
     repository: &'a Repository,
-    token: Secret,
+    /// The installation and what its token may do, to ask for the next token with.
+    id: u64,
+    permissions: serde_json::Map<String, serde_json::Value>,
+    /// The token of the last call: a run can outlast it, so each call asks [`InstallationApi::fresh`] for it.
+    token: std::sync::Mutex<Held>,
     /// Requests made through it, the token's included when it wasn't kept from an earlier look.
     calls: AtomicU64,
 }
@@ -631,20 +667,51 @@ impl InstallationApi<'_> {
         self.github
     }
 
-    /// The installation token, for a machine to fetch the repository's tarball: it reads only this
-    /// repository, and expires within the hour.
+    /// The token, replaced first when it has no more than `left_ms` left. If GitHub gives no new one, the old one serves
+    /// until it expires.
+    async fn fresh(&self, left_ms: i64) -> Result<Secret, Error> {
+        let (held, expires) = {
+            let held = mek_core::clock::lock(&self.token);
+            (Secret::new(held.secret.expose().to_owned()), held.expires)
+        };
+        let now_ms = crate::time::unix_ms(&*self.github.clock);
+        // One with no `expires_at` is used as it is: asking for another at each call would not tell more.
+        let Some(expires) = expires.filter(|expires| !lasts(*expires, now_ms, left_ms)) else { return Ok(held) };
+        match self.github.installation_token(self.id, self.repository, &self.permissions, left_ms).await {
+            Ok((next, new)) => {
+                self.calls.fetch_add(u64::from(new), Ordering::Relaxed);
+                let secret = Secret::new(next.secret.expose().to_owned());
+                *mek_core::clock::lock(&self.token) = next;
+                Ok(secret)
+            }
+            Err(error) if lasts(expires, now_ms, 0) => {
+                tracing::warn!(repository = %self.repository, %error, "no new token; the old one has not expired yet");
+                Ok(held)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The installation token as the last call used it, for a machine to fetch the repository's tarball: it reads only
+    /// this repository. It may be about to expire: a job gets [`InstallationApi::machine_token`] as it is dispatched.
     pub(crate) fn token(&self) -> String {
-        self.token.expose().to_owned()
+        mek_core::clock::lock(&self.token).secret.expose().to_owned()
+    }
+
+    /// The installation token, with enough left for a machine that still has to be found and to boot.
+    pub(crate) async fn machine_token(&self) -> Result<String, Error> {
+        Ok(self.fresh(Tokens::MACHINE_MS).await?.expose().to_owned())
     }
 
     /// The installation token, for git: it reads the repository with [`PERMISSIONS`]' `contents: read`.
     pub(crate) fn git_token(&self) -> mek_git::Token {
-        mek_git::Token::new(self.token.expose().to_owned())
+        mek_git::Token::new(self.token())
     }
 
     async fn get<T: DeserializeOwned>(&self, what: &'static str, path: &str) -> Result<T, Error> {
         let path = format!("/repos/{}{path}", self.repository);
-        read(what, &self.counted().call(what, Method::GET, &path, &self.token, false, None).await?)
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        read(what, &self.counted().call(what, Method::GET, &path, &token, false, None).await?)
     }
 
     pub(crate) async fn pull(&self, number: u64) -> Result<Pull, Error> {
@@ -977,7 +1044,8 @@ impl InstallationApi<'_> {
         let what = "starting a workflow";
         let path = format!("/repos/{}/actions/workflows/{}/dispatches", self.repository, encoded(workflow).replace('/', "%2F"));
         let body = json!({"ref": branch, "inputs": inputs});
-        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
     }
 
     /// Starts `workflow` from `branch`'s copy of it, with these inputs, and answers the run it started: its id
@@ -997,7 +1065,8 @@ impl InstallationApi<'_> {
         let what = "starting a workflow";
         let path = format!("/repos/{}/actions/workflows/{}/dispatches", self.repository, encoded(workflow).replace('/', "%2F"));
         let body = json!({"ref": branch, "inputs": inputs, "return_run_details": true});
-        let answer: Answer = read(what, &self.github.call(what, Method::POST, &path, &self.token, false, Some(body)).await?)?;
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        let answer: Answer = read(what, &self.github.call(what, Method::POST, &path, &token, false, Some(body)).await?)?;
         Ok((answer.workflow_run_id, answer.html_url))
     }
 
@@ -1079,7 +1148,8 @@ impl InstallationApi<'_> {
         let what = "making a label";
         let path = format!("/repos/{}/labels", self.repository);
         let body = json!({"name": name, "color": color, "description": description});
-        let answer = self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?;
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?;
         // GitHub answers 422 for a label it has already.
         if answer.status == StatusCode::UNPROCESSABLE_ENTITY { Ok(()) } else { success(what, &answer) }
     }
@@ -1093,7 +1163,8 @@ impl InstallationApi<'_> {
         let what = "opening an issue";
         let path = format!("/repos/{}/issues", self.repository);
         let body = json!({"title": title, "body": body, "labels": labels});
-        let answer: Answer = read(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)?;
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        let answer: Answer = read(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)?;
         Ok(answer.number)
     }
 
@@ -1101,14 +1172,16 @@ impl InstallationApi<'_> {
     pub(crate) async fn edit_issue_body(&self, issue: u64, body: &str) -> Result<(), Error> {
         let what = "editing an issue";
         let path = format!("/repos/{}/issues/{issue}", self.repository);
-        success(what, &self.counted().call(what, Method::PATCH, &path, &self.token, false, Some(json!({"body": body}))).await?)
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        success(what, &self.counted().call(what, Method::PATCH, &path, &token, false, Some(json!({"body": body}))).await?)
     }
 
     /// Comments on issue `issue`. It needs a token that may write to Issues.
     pub(crate) async fn comment(&self, issue: u64, body: &str) -> Result<(), Error> {
         let what = "commenting on an issue";
         let path = format!("/repos/{}/issues/{issue}/comments", self.repository);
-        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(json!({"body": body}))).await?)
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(json!({"body": body}))).await?)
     }
 
     /// Every entry in the tree of `at` that has a kind and a blob id, without reading any contents:
@@ -1133,7 +1206,8 @@ impl InstallationApi<'_> {
         }
         let what = "listing the commit's files";
         let path = format!("/repos/{}/git/trees/{at}?recursive=1", self.repository);
-        let answer: Answer = read(what, &self.counted().call_up_to(what, Method::GET, &path, &self.token, false, None, MAX_TREE).await?)?;
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        let answer: Answer = read(what, &self.counted().call_up_to(what, Method::GET, &path, &token, false, None, MAX_TREE).await?)?;
         if answer.truncated || answer.tree.len() > 100_000 {
             return Err(Error::Answer { what });
         }
@@ -1156,7 +1230,8 @@ impl InstallationApi<'_> {
     /// or a pipeline named and mek validated, never raw text from a stranger: it is percent-encoded here.
     pub(crate) async fn file(&self, what: &'static str, at: &Sha, path: &str, max: usize) -> Result<File, Error> {
         let path = format!("/repos/{}/contents/{}?ref={at}", self.repository, encoded(path));
-        match self.counted().call_up_to(what, Method::GET, &path, &self.token, true, None, max.saturating_add(1).min(MAX_TREE)).await {
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        match self.counted().call_up_to(what, Method::GET, &path, &token, true, None, max.saturating_add(1).min(MAX_TREE)).await {
             Ok(answer) if answer.status == StatusCode::NOT_FOUND => Ok(File::Missing),
             Ok(answer) if answer.body.len() > max => Ok(File::TooLarge),
             Ok(answer) => success(what, &answer).map(|()| File::Bytes(answer.body)),
@@ -1229,7 +1304,8 @@ impl InstallationApi<'_> {
             body["started_at"] = json!(started);
         }
         let path = format!("/repos/{}/check-runs", self.repository);
-        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
     }
 
     /// Posts a finished check. With `started_ms`, when its work began (milliseconds since the Unix epoch), it
@@ -1252,13 +1328,15 @@ impl InstallationApi<'_> {
         if let Some(started) = started {
             let mut timed = body.clone();
             timed["started_at"] = json!(started);
-            let answer = self.counted().call(what, Method::POST, &path, &self.token, false, Some(timed)).await?;
+            let token = self.fresh(Tokens::MARGIN_MS).await?;
+            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(timed)).await?;
             // GitHub refuses a start after its own now. The check matters more than its time: post it without.
             if answer.status != StatusCode::UNPROCESSABLE_ENTITY {
                 return success(what, &answer);
             }
         }
-        success(what, &self.counted().call(what, Method::POST, &path, &self.token, false, Some(body)).await?)
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
     }
 }
 
@@ -1336,12 +1414,114 @@ mod tests {
         let at = crate::time::rfc3339_ms(expires).expect("a time");
         tokens.keep("k".to_owned(), "ghs_a", Some(expires));
         tokens.keep("never".to_owned(), "ghs_b", None);
-        assert_eq!(tokens.get("k", at - Tokens::MARGIN_MS - 1).map(|t| t.expose().to_owned()), Some("ghs_a".to_owned()));
-        assert!(tokens.get("k", at - Tokens::MARGIN_MS).is_none(), "5 minutes before it expires");
-        assert!(tokens.get("never", 0).is_none(), "no expiry, not kept");
-        assert!(tokens.get("other", 0).is_none());
+        let left = Tokens::MARGIN_MS;
+        assert_eq!(tokens.get("k", at - left - 1, left).map(|(t, _)| t.expose().to_owned()), Some("ghs_a".to_owned()));
+        assert!(tokens.get("k", at - left, left).is_none(), "5 minutes before it expires");
+        assert!(tokens.get("k", at - left - 1, Tokens::MACHINE_MS).is_none(), "too little for a machine's job");
+        assert!(tokens.get("never", 0, left).is_none(), "no expiry, not kept");
+        assert!(tokens.get("other", 0, left).is_none());
         tokens.forget("ghs_a");
-        assert!(tokens.get("k", 0).is_none(), "a 401 forgets it");
+        assert!(tokens.get("k", 0, left).is_none(), "a 401 forgets it");
+    }
+
+    /// GitHub's tokens as they are: each lasts an hour, and a call with one that has expired is a 401.
+    struct Hourly {
+        clock: Arc<mek_core::clock::Fake>,
+        /// When each token was made, in Unix ms.
+        made: std::sync::Mutex<Vec<i64>>,
+        /// GitHub gives no token.
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+
+    impl Http for Hourly {
+        fn send<'a>(
+            &'a self,
+            _method: Method,
+            url: &'a str,
+            headers: &'a [(HeaderName, HeaderValue)],
+            _body: Option<Bytes>,
+        ) -> BoxFut<'a, Result<Response, mek_client::Error>> {
+            let now = crate::time::unix_ms(&*self.clock);
+            let mut made = mek_core::clock::lock(&self.made);
+            let (status, body) = if url.ends_with("/access_tokens") {
+                if self.down.load(Ordering::Relaxed) {
+                    (StatusCode::BAD_GATEWAY, json!({}))
+                } else {
+                    let name = format!("ghs_{}", made.len());
+                    made.push(now);
+                    let expires = crate::time::rfc3339(now.saturating_add(HOUR_MS)).expect("a time");
+                    (StatusCode::CREATED, json!({"token": name, "expires_at": expires}))
+                }
+            } else {
+                let bearer = headers.iter().find(|(k, _)| k == header::AUTHORIZATION).map(|(_, v)| v.to_str().expect("ascii"));
+                let n = bearer.and_then(|b| b.strip_prefix("Bearer ghs_")).and_then(|n| n.parse::<usize>().ok());
+                let valid = n.and_then(|n| made.get(n)).is_some_and(|made| now < made.saturating_add(HOUR_MS));
+                (if valid { StatusCode::OK } else { StatusCode::UNAUTHORIZED }, json!({"id": 7}))
+            };
+            let body = Bytes::from(body.to_string());
+            Box::pin(std::future::ready(Ok(Response { status, version: http::Version::HTTP_2, headers: http::HeaderMap::new(), body })))
+        }
+    }
+
+    fn hourly() -> (Arc<Hourly>, Arc<mek_core::clock::Fake>, Github) {
+        let clock = Arc::new(mek_core::clock::Fake::default());
+        let http = Arc::new(Hourly { clock: clock.clone(), made: std::sync::Mutex::default(), down: false.into() });
+        let github = Github {
+            http: http.clone(),
+            api: "https://api.github.test".to_owned(),
+            app_id: 1,
+            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key"),
+            clock: clock.clone(),
+            tokens: Tokens::default(),
+            answers: Answers::default(),
+        };
+        (http, clock, github)
+    }
+
+    /// A run that begins with a kept token of 6 minutes and lasts 12 ends with a token that works: on 2026-12-27 two
+    /// such runs of simee ended "Not judged" for GitHub's 401.
+    #[tokio::test]
+    async fn a_run_that_outlasts_its_token_gets_the_next_one() {
+        let (http, clock, github) = hourly();
+        let repository = Repository::parse("o/r").expect("a name");
+        github.installation(1, &repository).await.expect("a token");
+        clock.advance(std::time::Duration::from_mins(54));
+        let run = github.installation(1, &repository).await.expect("the kept token");
+        run.get::<serde_json::Value>("reading", "/pulls/1").await.expect("6 minutes left");
+        assert_eq!((run.token().as_str(), run.calls()), ("ghs_0", 1));
+        clock.advance(std::time::Duration::from_mins(12));
+        run.get::<serde_json::Value>("reading", "/pulls/1").await.expect("a new token, not a 401");
+        assert_eq!((run.token().as_str(), run.calls()), ("ghs_1", 3), "the new token's request is counted");
+        run.get::<serde_json::Value>("reading", "/pulls/1").await.expect("the same token");
+        assert_eq!(mek_core::clock::lock(&http.made).len(), 2, "one new token, not one a call");
+    }
+
+    /// A machine that is still to be found and to boot gets a token with 20 minutes left, and a call then uses it too.
+    #[tokio::test]
+    async fn a_machines_token_has_time_left_for_the_machine_to_come() {
+        let (_, clock, github) = hourly();
+        let repository = Repository::parse("o/r").expect("a name");
+        let run = github.installation(1, &repository).await.expect("a token");
+        clock.advance(std::time::Duration::from_mins(39));
+        assert_eq!(run.machine_token().await.expect("a token"), "ghs_0", "21 minutes left");
+        clock.advance(std::time::Duration::from_mins(1));
+        assert_eq!(run.machine_token().await.expect("a token"), "ghs_1", "20 minutes left");
+        assert_eq!(run.token(), "ghs_1");
+    }
+
+    /// While GitHub gives no new token the old one serves, until it expires.
+    #[tokio::test]
+    async fn an_old_token_serves_while_github_gives_no_new_one() {
+        let (http, clock, github) = hourly();
+        let repository = Repository::parse("o/r").expect("a name");
+        let run = github.installation(1, &repository).await.expect("a token");
+        http.down.store(true, Ordering::Relaxed);
+        clock.advance(std::time::Duration::from_mins(57));
+        run.get::<serde_json::Value>("reading", "/pulls/1").await.expect("3 minutes left");
+        clock.advance(std::time::Duration::from_mins(4));
+        run.get::<serde_json::Value>("reading", "/pulls/1").await.expect_err("expired, and no new one");
     }
 
     /// Answers 200 with an `ETag` the first time, then 304 to a request that names it; records each request's

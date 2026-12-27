@@ -37,7 +37,7 @@ use crate::pipeline::time_line;
 /// the store already.
 pub(crate) type Build = Shared<BoxFuture<'static, Result<Option<Done>, String>>>;
 
-/// A new source token for a share, made as it is dispatched. The error never holds a token.
+/// A new source token for a machine's job, made as it is dispatched. The error never holds a token.
 pub(crate) type Mint = Arc<dyn Fn() -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
 
 /// What is in the store. The signed URLs are secrets, in no log or error.
@@ -122,8 +122,14 @@ pub(crate) struct Plan {
     pub fallback_pool: Option<Pool>,
     /// A signed `HEAD` of the archive's object (a secret).
     pub head: String,
-    /// Makes a share's source token as it starts.
+    /// Makes the build's and the share's source tokens as each starts.
     pub mint: Mint,
+}
+
+/// `spec` with a token made now: what the call's token has left is unknown by the time a machine is asked for. An error
+/// when none can be made: a machine that may not get the source isn't started.
+pub(crate) async fn minted(spec: Spec, mint: &Mint) -> Result<Spec, String> {
+    Ok(with_token(spec, mint().await?))
 }
 
 /// `spec` with `token` to fetch its source with.
@@ -201,7 +207,7 @@ pub(crate) fn dispatch(
             let settle = (machines.clone(), tenant.clone(), size, plan.build.clone(), settled);
             // On a clean machine, as the shares: both must see the source and `target/` where the build did.
             let (machines, presence, head, tenant, job) = (machines.clone(), presence.clone(), plan.head, tenant.clone(), job.clone());
-            let build_spec = plan.build;
+            let (build_spec, mint) = (plan.build, plan.mint.clone());
             let running = tokio::spawn(async move {
                 // A restart in the middle of a run finds the archive its earlier start put. A store that can't say is
                 // no store that has it: the build runs.
@@ -211,7 +217,7 @@ pub(crate) fn dispatch(
                     settle_earlier(&settle.0, &settle.1, settle.2, &settle.3, &settle.4);
                     return Ok(None);
                 }
-                machines.run(tenant, None, job, size, build_spec).await.map(Some)
+                machines.run(tenant, None, job, size, minted(build_spec, &mint).await?).await.map(Some)
             });
             let build: Build =
                 async move { running.await.unwrap_or_else(|e| Err(format!("the build's task ended: {e}"))) }.boxed().shared();
@@ -230,10 +236,7 @@ pub(crate) fn dispatch(
         // The token is from now, not from the call: a build can take 30 minutes and a token lasts an hour.
         let own = |spec: Spec, pool: Option<Pool>| {
             let (machines, mint, tenant, job) = (machines.clone(), mint.clone(), tenant.clone(), job.clone());
-            async move {
-                let spec = with_token(spec, mint().await?);
-                machines.run(tenant, pool, job, size, spec).await
-            }
+            async move { machines.run(tenant, pool, job, size, minted(spec, &mint).await?).await }
         };
         // A build that failed, or ran out of time, is the share's answer too; it starts no machine.
         let built = match built {
@@ -482,7 +485,7 @@ mod tests {
         held.gate.notify_one();
         share.await.expect("the task ends").expect("the share ran");
         let tokens = held.tokens.lock().expect("lock").clone();
-        assert_eq!(tokens[0], "t", "the build starts at the call, with the call's token");
+        assert_eq!(tokens[0], format!("minted-at-{started}"), "the build's token is from its start too");
         assert_eq!(tokens[1], format!("minted-at-{}", started + 50 * 60), "the share's token is from its own start: {tokens:?}");
     }
 

@@ -1517,7 +1517,9 @@ impl Context<'_> {
         // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
         // commit with a `.git`, `Spec::git`), takes a spare or a clean machine and leaves the slots free.
         let pool = pool_for(&self.repository, &job.function, &job.arguments);
-        tokio::spawn(machines.run(tenant, pool, job.id.to_string(), size, spec))
+        let (mint, id) = (self.mint.clone(), job.id.to_string());
+        // A token made now: the run's own may be near its end, and a second attempt's spec is the first's.
+        tokio::spawn(async move { machines.run(tenant, pool, id, size, archive::minted(spec, &mint).await?).await })
     }
 
     /// A partitioned `test()` call as a build its shares take between them and its own run from the archive; `None`

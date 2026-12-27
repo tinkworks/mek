@@ -169,7 +169,8 @@ impl Boxes {
         let repository = Repository::parse(&request.repository).ok_or_else(|| Refused::NoBox(request.repository.clone()))?;
         let github_error = |e: crate::api::Error| Refused::Github(request.repository.clone(), e.to_string());
         let installation = self.github.installation_of(&repository).await.map_err(github_error)?;
-        let token = self.github.installation(installation, &repository).await.map_err(github_error)?.token();
+        let api = self.github.installation(installation, &repository).await.map_err(github_error)?;
+        let token = api.machine_token().await.map_err(github_error)?;
         let mut spec = spec(&request, token);
         spec.fetch.remote_cache = match self.grotz.as_deref() {
             Some(grotz) => grotz.remote_cache(&request.repository.to_ascii_lowercase(), false).await,
