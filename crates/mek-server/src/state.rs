@@ -58,7 +58,7 @@ pub struct Config {
     pub checks: Option<ChecksApi>,
     /// mek's runs, listed at `/runs/` for an admin (a run store and Cloudflare Access). `None`: no `/runs/`.
     pub runs: Option<Arc<dyn mek_runs::Store>>,
-    /// People's accounts and their sessions (`MEK_ACCOUNTS=on`). `None`: their routes are a 404.
+    /// People's accounts and their sessions (`MEK_ACCOUNTS`). `None`: their routes are a 404.
     pub accounts: Option<AccountsApi>,
     /// The app's web build, served under `/app/`. `None`: those paths are a 404 (`mek serve --app-dir`).
     pub app: Option<std::path::PathBuf>,

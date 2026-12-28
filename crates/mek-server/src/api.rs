@@ -597,20 +597,31 @@ mod tests {
         };
         let gate = || Some(Arc::new(access(mek_core::clock::Fake::at_unix(crate::access::tests::NOW)).0));
         let send = |app: Router, method: String, path: String, headers: Vec<(&'static str, String)>| async move {
-            let mut req = Request::builder().method(method.as_str()).uri(path).header("content-type", "application/json");
+            // From mek's own origin: without the gate, every `POST` would reach its own handler.
+            let own = [("content-type", "application/json"), ("host", "mek.example"), ("origin", "https://mek.example")];
+            let mut req = Request::builder().method(method.as_str()).uri(path);
+            for (name, value) in own {
+                req = req.header(name, value);
+            }
             for (name, value) in headers {
                 req = req.header(name, value);
             }
-            app.oneshot(req.body(Body::from("{}")).expect("request")).await.expect("response").status()
+            let resp = app.oneshot(req.body(Body::from("{}")).expect("request")).await.expect("response");
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+            let gated = status == StatusCode::FORBIDDEN && String::from_utf8_lossy(&body).contains("Cloudflare Access");
+            (status, gated)
         };
         // The routes as `account_routes` lists them, so a new one is checked too.
         let source = include_str!("api.rs");
         let body = source.split("fn account_routes(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("account_routes");
         let routes: Vec<(String, String)> = body
-            .split(".route(\"")
+            .split(".route(")
             .skip(1)
             .map(|r| {
-                let (path, handler) = r.split_once("\", ").expect("a path and its handler");
+                let (path, handler) = r.trim_start().trim_start_matches('"').split_once('"').expect("a path and its handler");
+                let handler = handler.trim_start_matches([',', ' ', '\n']);
+                assert!(!handler.contains(").post(") && !handler.contains(").get("), "one method a route, so each is checked: {handler}");
                 let method = handler.split('(').next().expect("a method").to_uppercase();
                 (method, path.replace("{*page}", "signin"))
             })
@@ -626,16 +637,18 @@ mod tests {
             let owner = (crate::access::HEADER, token("owner@example.com"));
             let session = ("cookie", format!("{}=x", crate::accounts::COOKIE));
             let bearer = ("authorization", "Bearer x".to_owned());
-            assert_eq!(ask(&private, vec![]).await, StatusCode::FORBIDDEN, "{method} {path} with nothing");
-            assert_eq!(ask(&private, vec![session, bearer]).await, StatusCode::FORBIDDEN, "{method} {path} with a session only");
-            assert_eq!(ask(&private, vec![stranger]).await, StatusCode::FORBIDDEN, "{method} {path} for a non-admin");
-            assert_eq!(ask(&without_access, vec![]).await, StatusCode::NOT_FOUND, "{method} {path} without Access");
+            assert!(ask(&private, vec![]).await.1, "{method} {path} with nothing");
+            assert!(ask(&private, vec![session, bearer]).await.1, "{method} {path} with a session only");
+            assert!(ask(&private, vec![stranger]).await.1, "{method} {path} for a non-admin");
+            assert_eq!(ask(&without_access, vec![]).await.0, StatusCode::NOT_FOUND, "{method} {path} without Access");
             // Past the gate each route answers as it does with `open`: the pages, or its own refusal.
-            assert_eq!(ask(&private, vec![owner]).await, ask(&open, vec![]).await, "{method} {path} for the admin");
+            let admin = ask(&private, vec![owner]).await;
+            assert!(!admin.1, "{method} {path} for the admin");
+            assert_eq!(admin, ask(&open, vec![]).await, "{method} {path} for the admin, as when open");
         }
         let page = send(private, "GET".to_owned(), "/account/".to_owned(), vec![(crate::access::HEADER, token("owner@example.com"))]);
-        assert_eq!(page.await, StatusCode::OK, "the admin sees the page");
-        assert_eq!(send(open, "GET".to_owned(), "/account/".to_owned(), vec![]).await, StatusCode::OK, "`open` shows it to anyone");
+        assert_eq!(page.await.0, StatusCode::OK, "the admin sees the page");
+        assert_eq!(send(open, "GET".to_owned(), "/account/".to_owned(), vec![]).await.0, StatusCode::OK, "`open` shows it to anyone");
     }
 
     /// `/runs/` is there only with Access and a run store, and only for an admin.

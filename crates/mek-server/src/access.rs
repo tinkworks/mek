@@ -12,7 +12,7 @@
 use crate::error::ApiError;
 use crate::state::AppState;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -327,7 +327,8 @@ pub(crate) async fn gate(State(state): State<AppState>, mut req: Request, next: 
         }
         Err(denied) => {
             tracing::info!(reason = denied.reason(), "refused a page without a valid Cloudflare Access sign-in");
-            ApiError::new(StatusCode::FORBIDDEN, "forbidden", "sign in through mek's Cloudflare Access").into_response()
+            let no_store = [(header::CACHE_CONTROL, "no-store")];
+            (no_store, ApiError::new(StatusCode::FORBIDDEN, "forbidden", "sign in through mek's Cloudflare Access")).into_response()
         }
     }
 }

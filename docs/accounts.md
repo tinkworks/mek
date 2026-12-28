@@ -137,7 +137,9 @@ The owner's decision (2026-12-28): accounts are private while mek is being built
 - **`MEK_ACCOUNTS=on`**: every page under `/account` and every route under `/api/account` asks for an admin's
   Cloudflare Access token first, as mek's other pages do ([access.md](access.md)), and answers 403 without
   one. A session, a cookie or a command line's token doesn't replace it. With Access not configured, or a
-  variable of it malformed, accounts are off (404) and the boot log says so.
+  variable of it malformed, accounts are off (404) and the boot log says so. Use mek's own domain, which
+  Access covers, with no Zero Trust application of their own for these paths: a **Bypass** there adds no
+  token, so the admin would get the 403 too.
 - **`MEK_ACCOUNTS=open`**: anyone may sign up and sign in; mek's own checks above are the only ones. On a
   domain that Access covers, also add in Zero Trust an application for the paths `/account` and
   `/api/account` with a **Bypass** policy for **Everyone**; `/`, `/app/` and `/admin/` stay the admins'.
@@ -145,7 +147,8 @@ The owner's decision (2026-12-28): accounts are private while mek is being built
 ## Command line
 
 Only with `MEK_ACCOUNTS=open`: a command line has no Access token, so with `on` its routes answer it 403 and
-`mek auth` says that the server keeps accounts private.
+`mek auth` says that the server keeps accounts private; `logout` then only forgets the token, and the account page
+ends the session.
 
 `mek auth login` signs the command line in without a password or a code ever going through it (RFC 8628's
 device flow):
