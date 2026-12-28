@@ -122,6 +122,8 @@ struct Errors {
 impl Errors {
     /// Keeps `line`, which begins at `at`, when it is an error's and there is room.
     fn see(&mut self, at: usize, line: &str) {
+        // Bazel redraws a line after a carriage return.
+        let line = line.trim_start_matches('\r');
         if !ERRORS.iter().any(|start| line.starts_with(start)) {
             return;
         }
@@ -1060,7 +1062,7 @@ mod tests {
 
     #[test]
     fn the_end_starts_with_a_whole_line_when_there_is_one() {
-        let (_, _, errors) = scrub_tail_and_errors(b"ERROR: a\nx\nerror[E1]: b\n x ERROR: no\nERROR: end\n", 12, 100);
+        let (_, _, errors) = scrub_tail_and_errors(b"\rERROR: a\nx\nerror[E1]: b\n x ERROR: no\nERROR: end\n", 12, 100);
         assert_eq!(errors, "ERROR: a\nerror[E1]: b\n", "what the end has isn't said twice");
         assert_eq!(scrub_tail_and_errors(b"ERROR: a\nERROR: long\nERROR: b\nend\n", 4, 20).2, "ERROR: a\n", "the first ones, no gap");
         let many = "ERROR: x\n".repeat(1_000);

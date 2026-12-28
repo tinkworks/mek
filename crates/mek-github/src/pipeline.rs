@@ -98,8 +98,8 @@ fn options_for(function: &str) -> Vec<&'static str> {
 /// The most of a machine's log an answer keeps: its end, where the failure is.
 const LOG_TAIL: usize = 48 << 10;
 
-/// The most an answer keeps of the first errors in the part of a log that it leaves out: with [`LOG_TAIL`] it fits what
-/// `mek-runs` stores of a summary.
+/// The most an answer keeps of the first errors in the part of a log that it leaves out: with [`LOG_TAIL`] it leaves
+/// some 4,700 characters of what `mek-runs` stores of a summary to the report's own words, usually one line.
 const LOG_ERRORS: usize = 6 << 10;
 
 /// In a machine job's value: its summary was masked before it was stored ([`scrub`]). An answer without it is from a
@@ -1014,7 +1014,7 @@ fn mask_done(done: &Done) -> Masked {
     let errors = if errors.is_empty() {
         String::new()
     } else {
-        format!("The first errors in the part that isn't here:\n\n{}\n", summary::fenced(&errors))
+        format!("The first errors from before the part below:\n\n{}\n", summary::fenced(&errors))
     };
     Masked { said, log: format!("{cut}{errors}{}", summary::fenced(&tail)) }
 }
@@ -3064,7 +3064,7 @@ mod tests {
         let summary = answered(&printed(many.into_bytes(), 0)).expect("an answer").summary;
         assert!(summary.chars().count() < 60_000 && summary.trim_end().ends_with("```"), "all of it is stored");
         let short = answered(&printed(b"error: no\n".to_vec(), 0)).expect("an answer").summary;
-        assert!(!short.contains("The first errors"), "{short}");
+        assert!(!short.contains("The first errors from"), "{short}");
     }
 
     /// Wherever the cut to the log's end goes through a token, no part of the token is shown (#550).
