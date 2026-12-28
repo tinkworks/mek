@@ -4,9 +4,9 @@
 //! - **Each check stays a job of its own:** its name, `report`, `when`, `advisory`, log and answer are what they would be
 //!   if the program had called the function itself, and so is what it may reuse. One with an earlier answer isn't on the
 //!   machine, and when all have one, no machine starts.
-//! - **One machine:** those without an answer are the [`Part`]s of one [`Spec`]. `mek job` runs the ones that only read
-//!   the source first, side by side, then the ones that run the repository's code, so no code of a pull request is on
-//!   the machine before the first ones have their answers.
+//! - **One machine:** those without an answer are the [`Part`]s of one [`Spec`]. `mek job` runs them in stages
+//!   ([`commands::stage`]), side by side within one: the checks whose answers a later run may reuse end before anything
+//!   that can run code of the repository's starts.
 //! - **One that got no answer** is tried once more, as any machine job is: the ones of a call that got none go together
 //!   again.
 //! - **The cost** is the first check's; the machine's times are the same on each, and each says how long its own took.
@@ -40,12 +40,13 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// The jobs the first machine gave no answer, once it ended.
+    /// The jobs the first machine gave no answer, once it ended; none while it runs.
     pub(crate) fn unanswered(&self) -> Vec<JobId> {
-        let answered = |at: usize| match self.machine.peek() {
-            Some(Ok(done)) => answer_of(done, at, self.jobs.len())
+        let Some(ended) = self.machine.peek() else { return Vec::new() };
+        let answered = |at: usize| match ended {
+            Ok(done) => answer_of(done, at, self.jobs.len())
                 .is_ok_and(|done| done.report.is_some_and(|r| matches!(r.ending, Ending::Passed | Ending::Failed | Ending::TimedOut))),
-            _ => false,
+            Err(_) => false,
         };
         self.jobs.iter().enumerate().filter(|(at, _)| !answered(*at)).map(|(_, id)| *id).collect()
     }

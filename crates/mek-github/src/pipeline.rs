@@ -1789,8 +1789,16 @@ impl Context<'_> {
     /// answer yet. Every check is looked at before a job is made of any.
     async fn together(&self, given: Option<&Value>, ran: &mut Ran) -> Result<Vec<JobId>, String> {
         let checked = together::checks(given).and_then(|checks| {
+            let mut named = BTreeMap::new();
             for (function, args) in &checks {
-                arguments(function, &options_for(function), Some(args.clone())).and_then(|args| validate_call(function, &args))?;
+                let args = arguments(function, &options_for(function), Some(args.clone()))?;
+                validate_call(function, &args)?;
+                let (args, report) = take_report(args);
+                if let Some(name) = report
+                    && named.insert(name.clone(), (*function, args.clone())).is_some_and(|other| other != (*function, args))
+                {
+                    return Err(format!("{}: `report: \"{name}\"` names two different checks", together::NAME));
+                }
             }
             Ok(checks)
         });
@@ -1843,7 +1851,7 @@ impl Context<'_> {
                 prepare: command.prepare,
                 argv: command.argv,
                 env: command.env,
-                runs_code: commands::runs_code(&job.function),
+                stage: commands::stage(&job.function),
             });
         }
         // What a `mek job` that knows no parts would run: it answers for none of them.

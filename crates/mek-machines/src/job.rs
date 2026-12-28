@@ -114,9 +114,10 @@ pub struct Part {
     /// The command, with no network.
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
-    /// Whether the command runs the repository's own code. Such parts start after the others ended, so what they do to
-    /// the source or to other processes can't change the answer of one that only reads.
-    pub runs_code: bool,
+    /// When it runs: the parts of a lower stage have ended, and their processes are stopped, before the `prepare` of a
+    /// higher one starts. So a part can't change the answer of one of a lower stage, whatever code of the repository's
+    /// it runs.
+    pub stage: u8,
 }
 
 /// How the [`Spec::parts`] of a job ended.

@@ -115,7 +115,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
     // it ends, so the two can't give the same bytes.
     if !parts.is_empty() {
         hash.list(parts, |h, part| {
-            let Part { function, workspace, prepare, argv, env, runs_code } = part;
+            let Part { function, workspace, prepare, argv, env, stage } = part;
             h.str(function);
             h.str(workspace);
             h.list(prepare, |h, command| h.strs(command));
@@ -124,7 +124,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
                 h.str(name);
                 h.str(value);
             });
-            h.flag(*runs_code);
+            h.u64(u64::from(*stage));
         });
     }
     format!("v2:{}", hash.finish())
@@ -271,7 +271,7 @@ mod tests {
             prepare: Vec::new(),
             argv: Vec::new(),
             env: BTreeMap::new(),
-            runs_code: false,
+            stage: 0,
         }
     }
 
@@ -339,7 +339,7 @@ mod tests {
             ("part prepare", with(&|s| s.parts = vec![Part { prepare: vec![vec!["a".to_owned()]], ..part() }])),
             ("part argv", with(&|s| s.parts = vec![Part { argv: vec!["a".to_owned()], ..part() }])),
             ("part env", with(&|s| s.parts = vec![Part { env: BTreeMap::from([("A".to_owned(), "1".to_owned())]), ..part() }])),
-            ("part code", with(&|s| s.parts = vec![Part { runs_code: true, ..part() }])),
+            ("part stage", with(&|s| s.parts = vec![Part { stage: 1, ..part() }])),
         ]
     }
 

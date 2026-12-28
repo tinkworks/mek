@@ -101,8 +101,8 @@ async fn checks_share_one_machine_and_each_has_its_own_answer() {
     assert!(named.iter().any(|n| n.starts_with("mek / shellLint") && n.ends_with("failure")), "{named:?}");
     assert_eq!(named.last().map(String::as_str), Some("mek success"), "the one that failed is advisory: {named:?}");
     let specs = lock(&machines.specs);
-    let code: Vec<bool> = specs[0].parts.iter().map(|part| part.runs_code).collect();
-    assert_eq!(code, [false, false, true], "only the Python tests are the repository's code");
+    let stages: Vec<u8> = specs[0].parts.iter().map(|part| part.stage).collect();
+    assert_eq!(stages, [0, 0, 3], "the linters end before the repository's code starts");
 }
 
 #[tokio::test]
@@ -114,6 +114,19 @@ async fn a_failed_check_makes_mek_red_and_its_log_is_its_own() {
     let summary = app.summary("mek / textLint");
     assert!(summary.contains("textLint said Failed") && summary.contains("the log of textLint"), "{summary}");
     assert!(!summary.contains("the log of shellLint"), "{summary}");
+}
+
+#[tokio::test]
+async fn a_lockfile_check_takes_a_report_beside_others() {
+    let program = r#"await together({ checks: [
+        { function: "check", locked: true, report: "lock" }, { function: "format", report: "form" }, { function: "features", runs: [{ function: "test" }, { function: "lint" }] },
+    ] });"#;
+    let (app, machines) = grouped(program, |_, _| Some(Ending::Passed));
+    app.deliver("opened");
+    app.work().await;
+    assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?} {}", app.named(), app.summary("mek"));
+    let stages: Vec<u8> = lock(&machines.specs)[0].parts.iter().map(|part| part.stage).collect();
+    assert_eq!(stages, [2, 1, 2], "cargo runs what the repository configures, so `format`'s reusable answer comes first");
 }
 
 /// The second machine has only the checks the first gave no answer.
@@ -158,8 +171,12 @@ async fn a_check_left_out_or_asked_for_twice_is_on_no_machine_of_its_own() {
 
 #[tokio::test]
 async fn a_refused_call_starts_nothing_and_is_red() {
-    for check in [r#"{ function: "test" }"#, r#"{ function: "textLint", tools: ["none-such"] }"#, r#"{ function: "textLint", colour: 1 }"#]
-    {
+    for check in [
+        r#"{ function: "textLint", report: "a" }, { function: "shellLint", report: "a" }"#,
+        r#"{ function: "test" }"#,
+        r#"{ function: "textLint", tools: ["none-such"] }"#,
+        r#"{ function: "textLint", colour: 1 }"#,
+    ] {
         let program = format!("try {{ await together({{ checks: [{{ function: \"format\" }}, {check}] }}); }} catch {{}}");
         let (app, machines) = grouped(&program, |_, _| Some(Ending::Passed));
         app.deliver("opened");

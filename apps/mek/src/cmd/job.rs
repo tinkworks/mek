@@ -529,7 +529,9 @@ impl Mek {
         // the report below: the log's end is what says how the job ended.
         let flushing = Instant::now();
         loop {
-            let _ = tokio::time::timeout(FLUSH_WAIT, send(&self.held, self)).await;
+            // Not cut off sooner: a log only sent now, as the parts' is, can be megabytes, and what a cut-off send
+            // holds is lost. Each piece has the client's own time limit.
+            let _ = tokio::time::timeout(GONE_AFTER, send(&self.held, self)).await;
             if mek_core::clock::lock(&self.held).is_empty() || flushing.elapsed() >= GONE_AFTER {
                 break;
             }

@@ -1,10 +1,10 @@
 //! The checks one machine runs for several jobs (a pipeline's `together`, `Spec::parts`): first what each fetches, one
-//! after another, then the commands side by side, those that run the repository's own code after the others.
+//! after another, then the commands side by side, a stage at a time ([`Part::stage`]).
 //!
 //! Each part's output is kept apart and goes to the log whole, after a line only `mek job` can write
 //! ([`part_line`]), so mek gives each job its own log. A part that fails, or can't start, says nothing of the others.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mek_machines::job::{ALL_PARTS, MAX_PART_LOG, Part, PartReport, Parts, part_line};
 
@@ -26,6 +26,17 @@ impl Output {
         let take = MAX_PART_LOG.saturating_sub(self.kept.len()).min(bytes.len());
         self.kept.extend_from_slice(bytes.get(..take).unwrap_or_default());
         self.dropped = self.dropped.saturating_add(u64::try_from(bytes.len().saturating_sub(take)).unwrap_or(u64::MAX));
+    }
+
+    /// Whole lines: a cut output's last line may end within a secret, where what masks secrets doesn't know it, and
+    /// nothing shows that it was cut once more text follows.
+    fn lines(mut self) -> Self {
+        if self.dropped > 0 {
+            let whole = self.kept.iter().rposition(|b| *b == b'\n').map_or(0, |at| at.saturating_add(1));
+            self.dropped = self.dropped.saturating_add(u64::try_from(self.kept.len().saturating_sub(whole)).unwrap_or(u64::MAX));
+            self.kept.truncate(whole);
+        }
+        self
     }
 }
 
@@ -53,12 +64,15 @@ pub(super) async fn run(spec: &Spec, src: &Path, home: &Path, host: &Host, mek: 
     let now = Instant::now();
     let with = With { src, home, host, slot: slot_for(spec), deadline: now.checked_add(limit).unwrap_or(now) };
     let mut outputs: Vec<Output> = spec.parts.iter().map(|_| Output::default()).collect();
-    let mut reports: Vec<Option<PartReport>> = prepare(&spec.parts, &with, &mut outputs).await;
-    for runs_code in [false, true] {
-        let running = spec.parts.iter().zip(&mut outputs).zip(&mut reports).filter(|((part, _), report)| {
-            // A part that couldn't be prepared has its report already.
-            part.runs_code == runs_code && report.is_none()
-        });
+    let mut reports: Vec<Option<PartReport>> = spec.parts.iter().map(|_| None).collect();
+    let mut prepared = BTreeMap::new();
+    for stage in spec.parts.iter().map(|part| part.stage).collect::<BTreeSet<u8>>() {
+        for ((part, output), report) in spec.parts.iter().zip(&mut outputs).zip(&mut reports).filter(|((part, _), _)| part.stage == stage) {
+            *report = prepare(part, &with, output, &mut prepared).await;
+        }
+        // One that couldn't be prepared has its report already.
+        let running =
+            spec.parts.iter().zip(&mut outputs).zip(&mut reports).filter(|((part, _), report)| part.stage == stage && report.is_none());
         futures_util::future::join_all(running.map(|((part, output), report)| async {
             *report = Some(command(part, &with, output).await);
         }))
@@ -68,7 +82,7 @@ pub(super) async fn run(spec: &Spec, src: &Path, home: &Path, host: &Host, mek: 
     }
     let mut held = mek_core::clock::lock(&mek.held);
     let mut ended = Vec::new();
-    for (at, (output, report)) in outputs.into_iter().zip(reports).enumerate() {
+    for (at, (output, report)) in outputs.into_iter().map(Output::lines).zip(reports).enumerate() {
         held.extend_from_slice(part_line(&mark, &at.to_string()).as_bytes());
         held.extend_from_slice(&output.kept);
         if !held.ends_with(b"\n") {
@@ -98,38 +112,32 @@ fn mark() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Runs what each part fetches, with the network, one after another: cargo's and rustup's downloads lock their homes
-/// anyway. What several parts of a workspace name runs once, with the first one's variables (no download depends on
-/// them), and one that fails fails each part that needs it.
-async fn prepare(parts: &[Part], with: &With<'_>, outputs: &mut [Output]) -> Vec<Option<PartReport>> {
-    let mut ran: BTreeMap<(&str, &[String]), Option<String>> = BTreeMap::new();
-    let mut reports = Vec::new();
-    for (part, output) in parts.iter().zip(outputs) {
-        let mut failed = None;
-        for argv in &part.prepare {
-            let key = (part.workspace.as_str(), argv.as_slice());
-            let why = if let Some(known) = ran.get(&key) {
-                known.clone()
-            } else {
-                let why = match one(&with.host.as_job(argv), argv, part, with, output).await {
-                    Ok(Ended { exit: Some(0), .. }) => None,
-                    Ok(Ended { timed_out: true, .. }) => Some("the time ran out".to_owned()),
-                    Ok(Ended { exit, .. }) => {
-                        Some(exit.map_or_else(|| "it ended by a signal".to_owned(), |code| format!("exit code {code}")))
-                    }
-                    Err(e) => Some(format!("{e:#}")),
-                };
-                ran.insert(key, why.clone());
-                why
+/// The `prepare` commands that ran, by workspace and command, and why one failed.
+type Prepared<'a> = BTreeMap<(&'a str, &'a [String]), Option<String>>;
+
+/// Runs what `part` fetches, with the network. What several parts of a workspace name runs once, with the first one's
+/// variables (no download depends on them), and one that fails fails each part that needs it: the report it then has.
+async fn prepare<'a>(part: &'a Part, with: &With<'_>, output: &mut Output, ran: &mut Prepared<'a>) -> Option<PartReport> {
+    for argv in &part.prepare {
+        let key = (part.workspace.as_str(), argv.as_slice());
+        let why = if let Some(known) = ran.get(&key) {
+            known.clone()
+        } else {
+            let why = match one(&with.host.as_job(argv), argv, part, with, output).await {
+                Ok(Ended { exit: Some(0), .. }) => None,
+                Ok(Ended { timed_out: true, .. }) => Some("the time ran out".to_owned()),
+                Ok(Ended { exit, .. }) => Some(exit.map_or_else(|| "it ended by a signal".to_owned(), |code| format!("exit code {code}"))),
+                Err(e) => Some(format!("{e:#}")),
             };
-            if let Some(why) = why {
-                failed = Some(format!("preparing with `{}` failed: {why}", argv.join(" ")));
-                break;
-            }
+            ran.insert(key, why.clone());
+            why
+        };
+        if let Some(why) = why {
+            let summary = format!("preparing with `{}` failed: {why}", argv.join(" "));
+            return Some(PartReport { ending: Ending::Broken, exit: None, summary, run_ms: 0, dropped: 0 });
         }
-        reports.push(failed.map(|summary| PartReport { ending: Ending::Broken, exit: None, summary, run_ms: 0, dropped: 0 }));
     }
-    reports
+    None
 }
 
 /// Runs a part's command, cut off from the network as a job's is.
@@ -177,6 +185,8 @@ async fn one(argv: &[String], shown: &[String], part: &Part, with: &With<'_>, ou
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
+            // Another part that saw the deadline first may have stopped this one's processes.
+            timed_out |= !status.success() && Instant::now() >= with.deadline;
             break status;
         }
         if Instant::now() >= with.deadline && !timed_out {
@@ -219,5 +229,17 @@ mod tests {
         assert_eq!((output.kept.len(), output.kept.last(), output.dropped), (MAX_PART_LOG, Some(&b'b'), 2));
         output.add(b"e");
         assert_eq!((output.kept.len(), output.dropped), (MAX_PART_LOG, 3));
+    }
+
+    #[test]
+    fn a_cut_output_ends_with_its_last_whole_line() {
+        let mut output = Output::default();
+        output.add(b"whole\n");
+        output.add(&vec![b'k'; MAX_PART_LOG]);
+        let output = output.lines();
+        assert_eq!((output.kept.as_slice(), output.dropped), (&b"whole\n"[..], u64::try_from(MAX_PART_LOG).expect("small")));
+        let mut whole = Output::default();
+        whole.add(b"no line's end");
+        assert_eq!(whole.lines().kept, b"no line's end", "nothing was cut");
     }
 }

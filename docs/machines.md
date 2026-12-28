@@ -355,14 +355,24 @@ with no fallback to building per share. `workspace` must be the Cargo workspace'
 `together({ checks: [...] })` ([design.md](design.md#several-checks-on-one-machine-together)) gives one machine a `Spec` with
 `parts`, one for each check without an answer (`crates/mek-github/src/together.rs`, `apps/mek/src/cmd/job/parts.rs`).
 
-1. **`prepare`,** with the network, one part after another. A command that several parts of a workspace name runs once.
-   One that fails (`cargo fetch --locked` on a stale lockfile) gives the parts that name it no answer, and no other.
-2. **The checks that only read the source,** all at once, each with no network.
-3. **The checks that run the repository's own code** (`pythonTest`), all at once, after every process of the job user
-   was stopped. So code of a pull request can't change an answer that a later run may reuse.
+The checks run in stages, by how much of the repository's code they can run (`commands::stage`):
+
+| Stage | Checks | What of the repository can run |
+| --- | --- | --- |
+| 0 | `textLint`, `shellLint` | nothing: mek's tools read the files |
+| 1 | `format` | a toolchain that `rust-toolchain.toml` names by `path` |
+| 2 | `check` with `locked: true`, `features` | what `.cargo/config.toml` names, such as a `rustc-wrapper`, in their `prepare` too |
+| 3 | `pythonTest` | its tests |
+
+In each stage first `prepare` runs, with the network, one check after another (a command that several checks of a
+workspace name runs once), then the commands, all at once, each with no network. Every process of the job user is stopped
+before the next stage, its `prepare` included, starts. So a check can't change the answer of one in an earlier stage, and
+the answers a later run may reuse, `textLint`'s, `shellLint`'s and `format`'s, come first. `format` can be fooled by the
+repository's own toolchain, as it can on a machine of its own. A `prepare` that fails (`cargo fetch --locked` on a stale
+lockfile) gives the checks that name it no answer, and no other.
 
 The parts share the longest of their time limits. One still running at its end is stopped and fails; one that ended
-keeps its answer. Each part's output is kept apart, up to 481 KiB of it, and goes to mek when all have ended, so
+keeps its answer. Each part's output is kept apart, up to 481 KiB of it in whole lines, and goes to mek when all have ended, so
 nothing of it shows before that. mek cuts the job's log at lines that hold a random mark, which only `mek job` and mek
 know.
 

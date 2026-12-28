@@ -2236,30 +2236,32 @@ async fn mek_job_kills_a_command_past_its_limit() {
 }
 
 /// Several checks on one machine: each has its own report and log, what two of them fetch runs once, one that can't be
-/// prepared or fails says nothing of the others, and the repository's own code starts after the checks that only read.
+/// prepared or fails says nothing of the others, and a stage starts, its `prepare` too, after the one before ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mek_job_runs_several_checks_side_by_side_and_reports_each() {
     use mek_machines::job::{ALL_PARTS, Ending, Part, part_line};
     let scratch = mek_testkit::Scratch::new("mek-job-parts");
     let (server, board) = job_server(&scratch).await;
     let sh = |script: &str| vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()];
-    let part = |function: &str, prepare: &str, script: &str, runs_code: bool| Part {
+    let part = |function: &str, prepare: &str, script: &str, stage: u8| Part {
         function: function.to_owned(),
         workspace: String::new(),
         prepare: vec![sh(prepare)],
         argv: sh(script),
         env: std::collections::BTreeMap::from([("NAME".to_owned(), function.to_owned())]),
-        runs_code,
+        stage,
     };
     let once = "echo x >> prepared-once";
     // The first two end only if they run at the same time: each waits for the other's file.
-    let meet = |mine: &str, other: &str| format!("touch {mine}; until [ -f {other} ]; do sleep 0.01; done; cat hello.txt; echo \" $NAME\"");
+    let meet = |mine: &str, other: &str| {
+        format!("touch {mine}; until [ -f {other} ]; do sleep 0.01; done; test ! -f early || exit 5; cat hello.txt; echo \" $NAME\"")
+    };
     let mut spec = job_spec(&server, "aaaaaaa7", &["false"], 60);
     spec.parts = vec![
-        part("code", once, "test ! -f late || exit 9; echo changed > hello.txt; echo mek part guess 1; exit 3", true),
-        part("one", once, &meet("a", "b"), false),
-        part("two", once, &meet("b", "a"), false),
-        part("unready", "echo no such thing; exit 7", "touch late", false),
+        part("code", once, "test -f early || exit 9; echo changed > hello.txt; echo mek part guess 1; exit 3", 3),
+        part("one", once, &meet("a", "b"), 0),
+        part("two", once, &meet("b", "a"), 0),
+        part("unready", "touch early; echo no such thing; exit 7", "false", 2),
     ];
     let posted = board.post(spec);
     let token = posted.token.clone();
@@ -2299,7 +2301,7 @@ async fn mek_job_stops_checks_past_the_time_they_share() {
         prepare: Vec::new(),
         argv: argv.iter().map(|s| (*s).to_owned()).collect(),
         env: std::collections::BTreeMap::new(),
-        runs_code: false,
+        stage: 0,
     };
     let mut spec = job_spec(&server, "aaaaaaa8", &["false"], 1);
     spec.parts = vec![part(&["sleep", "600"]), part(&["true"])];

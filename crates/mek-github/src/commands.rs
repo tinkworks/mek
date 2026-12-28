@@ -293,9 +293,18 @@ pub(crate) fn runs_together(function: &str, options: &Map<String, Value>) -> Opt
     MACHINE.iter().map(|(name, _)| *name).find(|name| quick && *name == function)
 }
 
-/// Whether `function`'s command runs code of the repository's, not only mek's tools on its files.
-pub(crate) fn runs_code(function: &str) -> bool {
-    function == "pythonTest"
+/// When a check of a `together()` runs ([`mek_machines::job::Part::stage`]): the less of the repository's code it can
+/// run, the earlier, so that code can't reach the answers a later run may reuse ([`NEUTRAL`]).
+pub(crate) fn stage(function: &str) -> u8 {
+    match function {
+        // mek's own tools, which only read the files.
+        "shellLint" | "textLint" => 0,
+        // The toolchain `rust-toolchain.toml` names, which can be one in the repository (`path`).
+        "format" => 1,
+        // Cargo, which runs what `.cargo/config.toml` names, such as a `rustc-wrapper`: its `prepare` does, too.
+        "check" | "features" => 2,
+        _ => 3,
+    }
 }
 
 /// Whether `function` needs a machine.
@@ -965,7 +974,9 @@ impl Options<'_> {
     /// `lint`, `check` and `docs`: prepare, argv and limit.
     fn build_command(&self, env: &mut BTreeMap<String, String>) -> Result<Steps, String> {
         if self.function == "check" && self.flag("locked")? {
-            if let Some(key) = self.fields.keys().find(|k| !matches!(k.as_str(), "advisory" | "locked" | "workspace" | "when" | "on")) {
+            if let Some(key) =
+                self.fields.keys().find(|k| !matches!(k.as_str(), "advisory" | "locked" | "report" | "workspace" | "when" | "on"))
+            {
                 return Err(self.refuse(&format!("`locked: true` checks only the lockfile, so it takes no `{key}`")));
             }
             // The fetch may rewrite `Cargo.lock` to download what a stale one lacks; `keep-lock` puts the
