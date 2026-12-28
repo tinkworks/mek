@@ -130,22 +130,32 @@ fn user_bazelrc(start: &Path) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(top).join(FILE))
 }
 
-/// Puts `block` in the file at `path`, for this user alone.
+/// Puts `block` in the file at `path`, for this user alone. Where `path` is a link, that is the file it leads to: several
+/// checkouts may share one.
 fn write(path: &Path, block: &str) -> anyhow::Result<()> {
+    let target = if path.is_symlink() {
+        path.canonicalize().with_context(|| format!("{} is a link that leads nowhere", path.display()))?
+    } else {
+        path.to_owned()
+    };
+    let path = target.as_path();
     let name = path.file_name().and_then(|n| n.to_str()).context("the file to write has no name")?;
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     private_dir(dir).with_context(|| format!("making {}", dir.display()))?;
-    let beside = match git(dir, &["rev-parse", "--absolute-git-dir"]) {
-        Some(git_dir) => {
-            // A tracked file counts as not ignored, whatever .gitignore says.
-            ensure!(
-                git(dir, &["check-ignore", "--quiet", "--", name]).is_some(),
-                "git doesn't ignore {name} here, so the key could be committed: add it to .gitignore first"
-            );
-            // Git never commits its own directory, so what a killed run leaves there isn't in the checkout.
-            PathBuf::from(git_dir)
-        }
-        None => dir.to_owned(),
+    let beside = if let Some(git_dir) = git(dir, &["rev-parse", "--absolute-git-dir"]) {
+        // A tracked file counts as not ignored, whatever .gitignore says.
+        ensure!(
+            git(dir, &["check-ignore", "--quiet", "--", name]).is_some(),
+            "git doesn't ignore {name} here, so the key could be committed: add it to .gitignore first"
+        );
+        // Git never commits its own directory, so what a killed run leaves there isn't in the checkout.
+        PathBuf::from(git_dir)
+    } else {
+        // Git also fails in a checkout it doesn't trust or can't read, and then nothing says what it ignores.
+        let dir = dir.canonicalize().with_context(|| format!("reading {}", dir.display()))?;
+        let checkout = dir.ancestors().find(|d| d.join(".git").exists());
+        ensure!(checkout.is_none(), "git can't say what it ignores in {}, so the key could be committed", dir.display());
+        dir
     };
     let old = read(path)?.unwrap_or_default();
     let new = with_block(&old, block).with_context(|| path.display().to_string())?;
@@ -209,10 +219,15 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// What `git` says in `dir`, or `None` if it fails.
+/// What `git` says in `dir`, or `None` if it fails. Of the repository `dir` is in, also when a hook runs this with
+/// another one in its environment.
 #[expect(clippy::disallowed_methods, reason = "only git knows what it ignores; a few calls in a command a person runs")]
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null()).output().ok()?;
+    let mut command = std::process::Command::new("git");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+        command.env_remove(name);
+    }
+    let out = command.arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
 }
 
@@ -245,6 +260,8 @@ mod tests {
         let folder = top.join("a folder");
         std::fs::create_dir_all(&folder).expect("folder");
         git(&top, &["init", "--quiet"]).expect("git init");
+        // Not what this computer's user ignores everywhere.
+        git(&top, &["config", "core.excludesFile", "none"]).expect("git config");
         std::fs::write(top.join(".gitignore"), ignored).expect("ignore");
         (top, folder)
     }
@@ -378,5 +395,39 @@ mod tests {
         let error = write(&path, "x").expect_err("refused").to_string();
         assert!(error.contains("could be committed"), "{error}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_checkout_git_cannot_read_gets_no_key() {
+        let scratch = Scratch::new("grotz-broken");
+        let (top, folder) = checkout(&scratch, "/user.bazelrc\n");
+        std::fs::write(top.join(".git/config"), "[broken").expect("break");
+        let path = folder.join("grotz.bazelrc");
+        let error = write(&path, "x").expect_err("refused").to_string();
+        assert!(error.contains("can't say what it ignores"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_and_the_file_it_leads_to_gets_the_key() {
+        let scratch = Scratch::new("grotz-link");
+        let (top, folder) = checkout(&scratch, "/user.bazelrc\n");
+        let shared = scratch.path().join("shared.bazelrc");
+        std::os::unix::fs::symlink(&shared, top.join(FILE)).expect("link");
+        assert!(login(&folder).expect_err("nothing there").to_string().contains("leads nowhere"));
+        std::fs::write(&shared, "build --jobs=4\n").expect("shared");
+        login(&folder).expect("login");
+        assert!(top.join(FILE).is_symlink());
+        let text = std::fs::read_to_string(&shared).expect("read");
+        assert!(text.starts_with("build --jobs=4\n") && text.contains(KEY), "{text}");
+
+        // The file it leads to is one git would commit.
+        let open = top.join("open.bazelrc");
+        std::fs::write(&open, "").expect("open");
+        std::fs::remove_file(top.join(FILE)).expect("unlink");
+        std::os::unix::fs::symlink(&open, top.join(FILE)).expect("link");
+        assert!(login(&folder).expect_err("refused").to_string().contains("could be committed"));
+        assert_eq!(std::fs::read_to_string(&open).expect("read"), "");
     }
 }
