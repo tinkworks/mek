@@ -35,6 +35,38 @@ pub(super) const RESTORING: &str = "mek-restore";
 /// be 32 GiB.
 const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry-max-time", "30"];
 
+/// Has curl end what it says on stderr with the last answer's HTTP status, for [`curl_ended`].
+pub(super) const STATUS: [&str; 2] = ["--write-out", "%{stderr}\nmek-http %{http_code}"];
+
+/// The start of the line [`STATUS`] adds.
+const STATUS_LINE: &str = "\nmek-http ";
+
+/// Why curl moved nothing.
+#[derive(Debug)]
+pub(super) struct CurlFailed {
+    /// The last answer's status; 0 when there was none.
+    http: u16,
+    said: String,
+}
+
+impl std::fmt::Display for CurlFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.said.is_empty() { write!(f, "curl failed: HTTP status {}", self.http) } else { write!(f, "curl failed: {}", self.said) }
+    }
+}
+
+impl std::error::Error for CurlFailed {}
+
+/// Whether a curl started with [`STATUS`] did what it was asked: it exited 0 and the last answer was a 2xx. Its exit
+/// alone doesn't say: with `--fail` and `--retry`, macOS's 8.14.1 exits 0 on a 404 or a 403 (2026-12-28, Darwin 27), so
+/// a refused upload would count as saved. Nor does `--fail` mind a redirect that isn't followed.
+pub(super) fn curl_ended(status: std::process::ExitStatus, stderr: &[u8]) -> Result<(), CurlFailed> {
+    let stderr = String::from_utf8_lossy(stderr);
+    let (said, http) = stderr.rsplit_once(STATUS_LINE).unwrap_or((&stderr, ""));
+    let http = http.trim().parse().unwrap_or(0);
+    if status.success() && (200..300).contains(&http) { Ok(()) } else { Err(CurlFailed { http, said: said.trim().to_owned() }) }
+}
+
 /// The most of a tool's messages that is kept, for the job's log.
 const SAID: usize = 2 << 10;
 
@@ -157,19 +189,15 @@ fn read_manifest(url: &str, scratch: &Path) -> Result<String, Missed> {
     let out = Command::new("curl")
         .args(["-fsS", "--retry", "2", "--max-filesize", "4096"])
         .args(STALLED)
+        .args(STATUS)
         .arg("-K")
         .arg(&config)
         .stdin(Stdio::null())
         .output();
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl").map_err(Missed::Broken)?;
-    // curl -f exits 22 on an HTTP error, a missing object's 404 among them.
-    if out.status.code() == Some(22) {
-        return Err(Missed::Missing);
-    }
-    if !out.status.success() {
-        return Err(Missed::Broken(anyhow::anyhow!("curl failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
-    }
+    // A refusal is a missing object's: a 404, or a store's 403 to whoever may not list what is there.
+    curl_ended(out.status, &out.stderr).map_err(|e| if e.http >= 400 { Missed::Missing } else { Missed::Broken(e.into()) })?;
     String::from_utf8(out.stdout).map_err(|_| Missed::Broken(anyhow::anyhow!("the manifest isn't text")))
 }
 
@@ -251,6 +279,7 @@ fn copy_part(config: &Path, to: &mut impl std::io::Write) -> anyhow::Result<u64>
     let mut curl = Command::new("curl")
         .args(["-fsS", "--retry", "2"])
         .args(STALLED)
+        .args(STATUS)
         .arg("-K")
         .arg(config)
         .stdin(Stdio::null())
@@ -275,7 +304,7 @@ fn copy_part(config: &Path, to: &mut impl std::io::Write) -> anyhow::Result<u64>
     };
     drop(from);
     let curl = curl.wait_with_output().context("waiting for curl")?;
-    anyhow::ensure!(curl.status.success(), "curl failed: {}", String::from_utf8_lossy(&curl.stderr).trim());
+    curl_ended(curl.status, &curl.stderr)?;
     copied?;
     Ok(bytes)
 }
@@ -417,11 +446,11 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
 #[expect(clippy::disallowed_methods, reason = "once per cache part: curl puts it")]
 fn put(url: &str, file: &Path, scratch: &Path) -> anyhow::Result<()> {
     let config = config(scratch, "save", url)?;
-    let out = Command::new("curl").args(["-fsS", "--retry", "2", "-K"]).arg(&config).arg("-T").arg(file).stdin(Stdio::null()).output();
+    let mut curl = Command::new("curl");
+    let out = curl.args(["-fsS", "--retry", "2"]).args(STATUS).arg("-K").arg(&config).arg("-T").arg(file).stdin(Stdio::null()).output();
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl")?;
-    anyhow::ensure!(out.status.success(), "curl failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(())
+    Ok(curl_ended(out.status, &out.stderr)?)
 }
 
 /// Writes a curl config naming `url` into `scratch`, readable only by this program's user, so the
@@ -445,9 +474,9 @@ pub(super) fn config(scratch: &Path, name: &str, url: &str) -> anyhow::Result<Pa
 #[expect(clippy::disallowed_methods, reason = "once per download: curl fetches a pinned file to disk")]
 fn get(url: &str, to: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(url.starts_with("https://") || url.starts_with("http://"), "`{url}` isn't http");
-    let out = Command::new("curl").args(["-fsSL", "--retry", "2", "-o"]).arg(to).arg("--").arg(url).stdin(Stdio::null()).output()?;
-    anyhow::ensure!(out.status.success(), "curl failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(())
+    let mut curl = Command::new("curl");
+    let out = curl.args(["-fsSL", "--retry", "2"]).args(STATUS).arg("-o").arg(to).arg("--").arg(url).stdin(Stdio::null()).output()?;
+    Ok(curl_ended(out.status, &out.stderr)?)
 }
 
 #[expect(clippy::disallowed_methods, reason = "once per zip download: unzip unpacks an SDK package")]
@@ -595,5 +624,63 @@ mod tests {
         let (sha, n) = sha256(&path).expect("sha");
         assert_eq!(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(n, 3);
+    }
+
+    /// The exit of macOS's curl 8.14.1 after a refusal it was told to retry on is 0: the status it says decides, on every
+    /// system.
+    #[test]
+    fn an_exit_of_0_is_a_success_only_with_a_2xx() {
+        let ok = std::process::ExitStatus::default();
+        let ended = |said: &str| curl_ended(ok, said.as_bytes()).map_err(|e| (e.http, e.to_string()));
+        assert_eq!(ended("\nmek-http 200"), Ok(()));
+        assert_eq!(ended("curl: (22) error: 503\n\nmek-http 206"), Ok(()), "a retry that worked");
+        let refused = "curl: (22) The requested URL returned error: 404";
+        assert_eq!(ended(&format!("{refused}\n\nmek-http 404")), Err((404, format!("curl failed: {refused}"))));
+        assert_eq!(ended("\nmek-http 302"), Err((302, "curl failed: HTTP status 302".to_owned())));
+        for silent in ["", "\nmek-http 000", "\nmek-http ", "mek-http 200"] {
+            assert_eq!(ended(silent).map_err(|(http, _)| http), Err(0), "{silent:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_curl_is_a_failure_whatever_the_status() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let cut_off = std::process::ExitStatus::from_raw(18 << 8);
+        let e = curl_ended(cut_off, b"curl: (18) end of response\n\nmek-http 200").expect_err("cut off");
+        assert_eq!((e.http, e.to_string().as_str()), (200, "curl failed: curl: (18) end of response"));
+    }
+
+    /// This system's curl against a store that refuses: nothing it was asked for counts as fetched, and nothing as saved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_download_or_upload_is_never_a_success() {
+        use mek_cli::fake::{FakeServer, Reply};
+        let scratch = mek_testkit::Scratch::new("job-curl-refused");
+        let server = FakeServer::start(|r, _| match r.path.trim_start_matches('/').parse() {
+            Ok(200) => Reply::text("moved"),
+            Ok(status) => Reply::status(status),
+            Err(_) => Reply::status(500),
+        })
+        .await;
+        let file = scratch.path().join("part");
+        std::fs::write(&file, "saved").expect("a file");
+        let all = |status: u16| {
+            let url = format!("http://{}/{status}", server.address);
+            let mut copied = Vec::new();
+            let part = config(scratch.path(), "part", &url).and_then(|c| copy_part(&c, &mut copied));
+            (read_manifest(&url, scratch.path()), part, put(&url, &file, scratch.path()), get(&url, &scratch.path().join("got")))
+        };
+        let (manifest, part, saved, got) = all(200);
+        assert_eq!((manifest.expect("read"), part.expect("copied")), ("moved".to_owned(), 5));
+        saved.expect("saved");
+        got.expect("fetched");
+        assert_eq!(std::fs::read_to_string(scratch.path().join("got")).expect("there"), "moved");
+        assert!(server.requests().iter().any(|r| r.method == "PUT" && r.body == b"saved"));
+        for status in [302, 403, 404] {
+            let (manifest, part, saved, got) = all(status);
+            assert_eq!(matches!(manifest, Err(Missed::Missing)), status >= 400, "{status}: {manifest:?}");
+            assert!(manifest.is_err() && part.is_err() && got.is_err(), "{status}: {manifest:?} {part:?} {got:?}");
+            assert!(saved.is_err(), "{status}: a refused upload counts as saved");
+        }
     }
 }

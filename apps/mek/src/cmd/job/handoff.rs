@@ -15,7 +15,7 @@ use mek_machines::fetch::inside;
 use mek_machines::job::{Ending, HANDOFF_FAILED, Handoff, MAX_HANDOFF, Phases, Spec};
 
 use super::Tools;
-use super::fetching::{config, say};
+use super::fetching::{STATUS, config, curl_ended, say};
 
 /// Where the handoff's file is in the job's home, or why its path is no good. Not on a warm slot: the archive holds
 /// the build's `target/`, which the shares put back where the build had it, in a source at the same path, and a slot's
@@ -54,11 +54,11 @@ pub(super) async fn restore(h: &Handoff, t: &Tools<'_>) -> anyhow::Result<()> {
 #[expect(clippy::disallowed_methods, reason = "once per handoff: curl fetches the file to disk")]
 fn fetch(url: &str, to: &Path, scratch: &Path) -> anyhow::Result<()> {
     let config = config(scratch, "handoff-get", url)?;
-    let out = Command::new("curl").args(["-fsS", "--retry", "2", "-K"]).arg(&config).arg("-o").arg(to).stdin(Stdio::null()).output();
+    let mut curl = Command::new("curl");
+    let out = curl.args(["-fsS", "--retry", "2"]).args(STATUS).arg("-K").arg(&config).arg("-o").arg(to).stdin(Stdio::null()).output();
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl")?;
-    anyhow::ensure!(out.status.success(), "curl failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(())
+    Ok(curl_ended(out.status, &out.stderr)?)
 }
 
 /// After the command: puts its handoff when it passed, and says in the report when that failed, since the run's other jobs
@@ -108,7 +108,9 @@ fn written(_: &Handoff, _: &Path) -> anyhow::Result<(std::fs::File, u64)> {
 fn upload(url: &str, file: std::fs::File, bytes: u64, scratch: &Path) -> anyhow::Result<()> {
     let config = config(scratch, "handoff-put", url)?;
     let out = Command::new("curl")
-        .args(["-fsS", "--retry", "0", "-K"])
+        .args(["-fsS", "--retry", "0"])
+        .args(STATUS)
+        .arg("-K")
         .arg(&config)
         .args(["-T", "-", "-H", "Transfer-Encoding:", "-H", "Expect:", "-H"])
         .arg(format!("Content-Length: {bytes}"))
@@ -116,8 +118,7 @@ fn upload(url: &str, file: std::fs::File, bytes: u64, scratch: &Path) -> anyhow:
         .output();
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl")?;
-    anyhow::ensure!(out.status.success(), "curl failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(())
+    Ok(curl_ended(out.status, &out.stderr)?)
 }
 
 /// Puts the file the command wrote to the store, after the command passed. An error is the job's: the others would
@@ -133,4 +134,32 @@ async fn publish(h: &Handoff, t: &Tools<'_>) -> anyhow::Result<()> {
     upload(url, opened, bytes, t.scratch).with_context(|| format!("putting {}", h.path))?;
     say(t, format!("mek job: put {}: {bytes} bytes in {} ms\n", h.path, began.elapsed().as_millis())).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_that_refuses_hands_nothing_over() {
+        use mek_cli::fake::{FakeServer, Reply};
+        let scratch = mek_testkit::Scratch::new("job-handoff-refused");
+        let server = FakeServer::start(|r, _| if r.path == "/there" { Reply::text("tests") } else { Reply::status(404) }).await;
+        let (from, to) = (scratch.path().join("from"), scratch.path().join("to"));
+        std::fs::write(&from, "archive").expect("a file");
+        let both = |path: &str| {
+            let url = format!("http://{}{path}", server.address);
+            let file = std::fs::File::open(&from).expect("open");
+            (fetch(&url, &to, scratch.path()), upload(&url, file, 7, scratch.path()))
+        };
+        let (got, handed) = both("/there");
+        got.expect("fetched");
+        handed.expect("handed over");
+        assert_eq!(std::fs::read_to_string(&to).expect("there"), "tests");
+        assert!(server.requests().iter().any(|r| r.method == "PUT" && r.body == b"archive"));
+        let (got, handed) = both("/gone");
+        for refused in [got, handed] {
+            assert!(refused.expect_err("refused").to_string().starts_with("curl failed: "));
+        }
+    }
 }
