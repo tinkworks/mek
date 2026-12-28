@@ -107,25 +107,78 @@ pub(crate) fn scrub(log: &str) -> String {
     scrub_tail(log.as_bytes(), usize::MAX).0
 }
 
+/// How the lines start that say why a tool failed: Bazel's, cargo's and rustc's.
+const ERRORS: &[&str] = &["ERROR:", "FAILED:", "FATAL:", "error:", "error["];
+
+/// The longest piece of an error's line that [`Errors`] keeps.
+const MAX_ERROR: usize = 1_000;
+
+/// The first lines of a log that start as an error does ([`ERRORS`]), masked, with where each began in the masked text.
+struct Errors {
+    room: usize,
+    lines: Vec<(usize, String)>,
+}
+
+impl Errors {
+    /// Keeps `line`, which begins at `at`, when it is an error's and there is room.
+    fn see(&mut self, at: usize, line: &str) {
+        if !ERRORS.iter().any(|start| line.starts_with(start)) {
+            return;
+        }
+        let line = line.trim_end();
+        let end = (0..=line.len().min(MAX_ERROR)).rev().find(|end| line.is_char_boundary(*end)).unwrap_or(0);
+        let mut line = line.get(..end).unwrap_or_default().to_owned();
+        line.push('\n');
+        // The first that doesn't fit ends it: what is kept has no gap.
+        self.room = self.room.checked_sub(line.len()).map_or(0, |room| {
+            self.lines.push((at, line));
+            room
+        });
+    }
+}
+
+/// [`scrub_tail`], and the first lines of what was left out that start as an error does, at most `errors` bytes of them.
+pub(crate) fn scrub_tail_and_errors(log: &[u8], max: usize, errors: usize) -> (String, bool, String) {
+    let mut seen = Errors { room: errors, lines: Vec::new() };
+    let (tail, cut, from) = scrub_seeing(log, max, &mut |at, line| seen.see(at, line));
+    let first = seen.lines.into_iter().take_while(|(at, _)| *at < from).map(|(_, line)| line).collect();
+    (tail, cut, first)
+}
+
 /// The end of `log`, at most `max` bytes, with what looks like a secret replaced with [`MASK`], and whether
 /// something before it was left out. All of `log` is masked and only then cut, so a secret at the cut, or in a key
 /// block that began before it, is masked too. The cut is after a line's end if there is one to cut at.
 pub(crate) fn scrub_tail(log: &[u8], max: usize) -> (String, bool) {
+    let (tail, cut, _) = scrub_seeing(log, max, &mut |_, _| {});
+    (tail, cut)
+}
+
+/// [`scrub_tail`], and where in the masked text its end begins. `see` gets what each line became, masked, and where that
+/// begins.
+fn scrub_seeing(log: &[u8], max: usize, see: &mut dyn FnMut(usize, &str)) -> (String, bool, usize) {
     let mut masker = Masker::default();
     let mut out = String::new();
     let mut cut = false;
+    // The masked bytes that `out` no longer has.
+    let mut gone = 0usize;
     for line in log.split_inclusive(|b| *b == b'\n') {
+        let before = out.len();
         masker.line(&readable(line), &mut out);
+        see(gone.saturating_add(before), out.get(before..).unwrap_or_default());
         // Now and then, so that what is kept stays small and is moved seldom.
         if out.len() > max.saturating_mul(4) {
+            let held = out.len();
             cut |= keep_end(&mut out, max);
+            gone = gone.saturating_add(held.saturating_sub(out.len()));
         }
     }
     if masker.hidden {
         out.push_str(UNENDED);
     }
+    let held = out.len();
     cut |= keep_end(&mut out, max);
-    (out, cut)
+    gone = gone.saturating_add(held.saturating_sub(out.len()));
+    (out, cut, gone)
 }
 
 /// Cuts `out` to its last `max` bytes or a little fewer, and says whether it did.
@@ -1007,6 +1060,15 @@ mod tests {
 
     #[test]
     fn the_end_starts_with_a_whole_line_when_there_is_one() {
+        let (_, _, errors) = scrub_tail_and_errors(b"ERROR: a\nx\nerror[E1]: b\n x ERROR: no\nERROR: end\n", 12, 100);
+        assert_eq!(errors, "ERROR: a\nerror[E1]: b\n", "what the end has isn't said twice");
+        assert_eq!(scrub_tail_and_errors(b"ERROR: a\nERROR: long\nERROR: b\nend\n", 4, 20).2, "ERROR: a\n", "the first ones, no gap");
+        let many = "ERROR: x\n".repeat(1_000);
+        assert_eq!(scrub_tail_and_errors(many.as_bytes(), 90, 9 * 995).2.len(), 9 * 990, "each once, however often it was cut");
+        let long = format!("ERROR: {}\nend\n", "é".repeat(MAX_ERROR));
+        assert!(scrub_tail_and_errors(long.as_bytes(), 4, 9_000).2.len() <= MAX_ERROR + 1);
+        let secret = "ERROR: API_TOKEN=hunter2hunter2 refused\nend\n";
+        assert_eq!(scrub_tail_and_errors(secret.as_bytes(), 4, 9_000).2, format!("ERROR: API_TOKEN={MASK} refused\n"));
         assert_eq!(scrub_tail(b"one\ntwo\nthree\n", 9), ("three\n".to_owned(), true));
         assert_eq!(scrub_tail(b"one\ntwo\nthree\n", 10), ("two\nthree\n".to_owned(), true));
         assert_eq!(scrub_tail("ééé".as_bytes(), 3), ("é".to_owned(), true));

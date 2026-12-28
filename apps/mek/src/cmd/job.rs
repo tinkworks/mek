@@ -34,6 +34,7 @@ mod egress;
 mod fetching;
 mod handoff;
 mod incremental;
+mod memory;
 mod overlay;
 mod packages;
 mod proxy;
@@ -169,7 +170,11 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     box_bazel_rc(&spec, &home, &host, &mek).await;
     let running = Instant::now();
     let workdir = src.join(&spec.workspace);
+    let killed = memory::kills();
     let executed = execute_in_target(&mut spec, &workdir, &home, &host, &mek).await;
+    if let Some(line) = memory::line(killed, memory::kills()) {
+        mek_core::clock::lock(&mek.held).extend_from_slice(line.as_bytes());
+    }
     drop(proxy);
     let (ending, exit, summary) = ended(executed, &spec);
     phases.run_ms = ms(running.elapsed());

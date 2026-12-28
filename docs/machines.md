@@ -21,7 +21,7 @@ provider's calls), `boot and report` (what the machine's own phases leave: its b
 the same numbers as `phases` and `timing`.
 
 What looks like a secret in a job's log or in its report's summary shows as `[masked]`: mek masks both before it
-stores the answer, and cuts the log to its last 48 KiB after that (`crates/mek-github/src/scrub.rs` lists what it
+stores the answer, and cuts the log to its last 48 KiB after that, with the first lines before them that start as an error does (`ERROR:`, `error[`), at most 6 KiB (`crates/mek-github/src/scrub.rs` lists what it
 looks for, and what stays though it looks alike). A private key's first line without its last hides the rest of the
 log, and the log then ends with a line that says so. It is no guarantee, so a job shouldn't print a secret. An answer
 stored by a mek before this is masked each time its summary is shown. A check already posted on GitHub stays as it was.
