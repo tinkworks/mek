@@ -197,6 +197,12 @@ pub(super) fn drop_target(cache: &Path, said: bool, space: &mut dyn FnMut() -> O
     Ok(Some(Made { before, after: space().unwrap_or(before), dropped: vec![Rung::Target] }))
 }
 
+/// Drops Bazel's output base after a build that failed on what it remembers (`super::bazel`); the repository cache, which
+/// is addressed by content, stays. Whether there was one.
+pub(super) fn drop_output_base(cache: &Path) -> anyhow::Result<bool> {
+    Rung::BazelOutput.drop_from(cache).context("dropping Bazel's output base")
+}
+
 /// What [`make_room`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Made {

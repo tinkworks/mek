@@ -109,6 +109,8 @@ crate's object files are from two builds, which a job cancelled as it compiled c
 ([machines.md](machines.md#warm-slots)): it deletes every `incremental/` and the
 fingerprints of the crates named, and runs the command once more. When a build filled its slot's volume
 ([machines.md](machines.md#warm-slots)) it deletes all of `target/`, and runs the command once more from cold.
+For a `bazel` job that lost a file its slot's output base remembers, it deletes the output base, fetches again and runs
+the command once more.
 
 This repository's `ci.yml` sets `CARGO_INCREMENTAL=0`: its jobs all run on GitHub's hosted runners, from a restored
 cache.

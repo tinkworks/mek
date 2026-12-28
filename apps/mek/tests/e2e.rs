@@ -1670,6 +1670,72 @@ async fn mek_job_builds_again_when_the_last_builds_output_left_too_little_room()
     server.shutdown().await;
 }
 
+/// A Bazel build that lost a file its slot's output base remembers is run once more without the output base, after its
+/// fetch, which the output base held; the repository cache stays. Any other failure is the code's, and what fails again
+/// has failed. `bazel` is a stand-in.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_builds_again_without_an_output_base_that_lost_a_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("mek-job-lost-input");
+    let (server, board) = job_server(&scratch).await;
+    let (cache, bin) = (scratch.join("cache"), scratch.join("bin"));
+    std::fs::create_dir_all(&bin).expect("bin");
+    // `fetch` fills the output base; a build needs what it fetched, and fails while the old output base is there.
+    let script = "#!/bin/sh\nbase=~/.cache/bazel\ncase $1 in\n\
+                  fetch) [ -e \"$NO_FETCH\" ] && [ ! -e $base/old ] && exit 7; mkdir -p $base && touch $base/fetched && echo fetched;;\n\
+                  *) [ -e $base/fetched ] || { echo 'nothing fetched' >&2; exit 2; }\n\
+                  if [ -e $base/old ] || [ -n \"$ALWAYS\" ]; then\n\
+                  echo 'ERROR: /src/BUILD.bazel:4:19: Merge a jar failed: (Exit 1): singlejar failed' >&2; echo \"$SAYS\" >&2; exit 1; fi\n\
+                  echo built;;\nesac\n";
+    std::fs::write(bin.join("bazel"), script).expect("a stand-in");
+    std::fs::set_permissions(bin.join("bazel"), std::fs::Permissions::from_mode(0o755)).expect("executable");
+    // The fetch phase's room is asked of `df`: enough, whatever this host has.
+    std::fs::write(bin.join("df"), "#!/bin/sh\necho Filesystem\necho '/dev/vdb 104857600 20971520 83886080 20% /cache'\n").expect("df");
+    std::fs::set_permissions(bin.join("df"), std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let base = cache.join("home-cache/bazel");
+    let lost = "singlejar: open bazel-out/k8-fastbuild/bin/a.jar:: No such file or directory";
+    let retried = "dropped Bazel's output base, running it once more";
+    for (id, function, says, always, no_fetch, fetches, passes) in [
+        ("ffffff01", "bazel", lost, "", false, 2, true),
+        ("ffffff02", "bazel", "a.kt:1:1: error: unresolved reference", "", false, 1, false),
+        ("ffffff03", "bazel", lost, "yes", false, 2, false),
+        ("ffffff04", "bazel", lost, "", true, 1, false),
+        ("ffffff05", "test", lost, "", false, 1, false),
+    ] {
+        std::fs::create_dir_all(cache.join("home-cache/bazel-repo")).expect("the repository cache");
+        std::fs::write(cache.join("home-cache/bazel-repo/kept"), "").expect("a fetched file");
+        std::fs::create_dir_all(&base).expect("the output base");
+        std::fs::write(base.join("old"), "").expect("an earlier job's");
+        let mut spec = job_spec(&server, id, &["bazel", "build"], 60);
+        spec.function = function.to_owned();
+        spec.prepare = vec![vec!["bazel".to_owned(), "fetch".to_owned()]];
+        let no_fetch = if no_fetch { bin.display().to_string() } else { String::new() };
+        for (name, value) in [("PATH", path.as_str()), ("SAYS", says), ("ALWAYS", always), ("NO_FETCH", no_fetch.as_str())] {
+            spec.env.insert(name.to_owned(), value.to_owned());
+        }
+        let posted = board.post(spec);
+        let mut command = job_command(&server, &scratch.join(id), id, &posted.token, Some(&cache));
+        command.env("PATH", &path);
+        let out = tokio::task::spawn_blocking(move || command.output().expect("mek job")).await.expect("join");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
+        let ending = if passes { mek_machines::job::Ending::Passed } else { mek_machines::job::Ending::Failed };
+        assert_eq!(report.ending, ending, "{id}: {report:?}\n{log}");
+        assert_eq!(report.exit, Some(i32::from(!passes)), "{id}: the build's own exit code");
+        let again = function == "bazel" && says == lost;
+        assert_eq!(log.contains(retried), again, "{id}: {log}");
+        assert_eq!(log.lines().filter(|l| *l == "fetched").count(), fetches, "{id}: {log}");
+        assert_eq!(log.contains("not run again: preparing with `bazel fetch` failed"), !no_fetch.is_empty(), "{id}: {log}");
+        assert_eq!(log.matches("singlejar failed").count(), if passes { 1 } else { fetches }, "{id}: {log}");
+        assert_eq!(base.join("old").exists(), !again, "{id}");
+        assert!(cache.join("home-cache/bazel-repo/kept").exists(), "{id}: the repository cache stays");
+    }
+    server.shutdown().await;
+}
+
 /// `mek job` reads its spec, unpacks the source, runs the command with only the spec's environment,
 /// sends its output and reports how it ended, with each phase's time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

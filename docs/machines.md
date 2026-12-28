@@ -166,6 +166,16 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   cargo's or the linker's error, or with a linker killed by a bus error, which is how lld can end when its output file
   finds no room. The log has the retry. Only stderr is read, so a `clippy()` job's rustc errors, which go to stdout,
   count only through the free space.
+- **A Bazel build that lost a file:** a slot's output base outlives the remote cache's files it refers to: after that
+  cache was emptied, a build of simee's failed on a jar that wasn't there (2026-12-28 14:16 UTC; that the emptied cache
+  did it is likely, not shown). So `mek job` drops the output base of a `bazel` job on a slot (the repository cache
+  stays), runs `prepare` again and the command once more, in what is left of its time, when the command exits with
+  Bazel's 39 (the remote cache lost a file), with 36 and a missing digest, or with 1 where Bazel gave up on a lost file or
+  a failed action's tool didn't find a file of `bazel-out/` or `external/`. The log says so. An action that doesn't
+  declare such a file fails with the same words: it costs one more build, from cold, and stays red.
+  Here alone `prepare` runs after a command: with the network, on what the pull request's command left in the home and
+  the source. That is no more than its repository rules may do in the fetch phase: no secret is on the machine, every
+  process of the command is ended first, and nothing is saved to the bucket afterwards.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine: a machine function in its pull request has no answer, so `mek` is red. Nor
   does a merge group unless mek knows it is one of the repository's own pull requests alone, with the code that passed

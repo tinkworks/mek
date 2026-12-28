@@ -7,7 +7,8 @@
 //!   ([`crate::store`]) under a key from the files that declare it ([`key`]). Only a run of main writes
 //!   main's level; a pull request reads it and writes a level of its own (docs/design.md, "Who may write
 //!   the cache"). `mek job` restores before `prepare` and saves after it, before the command runs, so
-//!   the command, offline, can never write the cache.
+//!   the command, offline, can never write the cache. (A `bazel` job that lost a file runs `prepare` once more after its
+//!   command, docs/machines.md, and saves nothing then.)
 //! - [`bazel()`]: the job for a Bazel build or test: downloads, `bazel fetch`, `bazel shutdown` (so the
 //!   build's server doesn't keep the fetch phase's network), then the build with no network.
 //!
