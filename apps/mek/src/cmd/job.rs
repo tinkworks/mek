@@ -306,7 +306,7 @@ async fn execute_kept(
     let (why, dropped) = if let (Some(target), Some(stale)) = (target, &ran.stale) {
         host.end_job_processes();
         (stale.why, incremental::drop_state(target, stale).map(|()| "the incremental state".to_owned()).map_err(anyhow::Error::new))
-    } else if let Some(cache) = slot.filter(|_| ran.out_of_room && incremental::builds(&spec.argv)) {
+    } else if let Some(cache) = slot.filter(|_| ran.out_of_room && incremental::fills_target(&spec.argv)) {
         host.end_job_processes();
         let made = match room::drop_target(cache, &mut || room::space(cache)) {
             Ok(None) => return Ok(ran),

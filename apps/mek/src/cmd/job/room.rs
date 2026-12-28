@@ -110,16 +110,17 @@ pub(super) fn ladder(works_in_home_cache: bool) -> Vec<Rung> {
     }
 }
 
-/// Deletes `dir` whole or not at all when this is cut off: renamed beside itself first. Whether it was there.
+/// Deletes `dir` whole or not at all when this is cut off: renamed beside itself first. What an earlier one left goes
+/// too, with `dir` there or not. Whether it was there.
 fn discard(dir: &Path) -> std::io::Result<bool> {
-    if std::fs::symlink_metadata(dir).is_err() {
-        return Ok(false);
-    }
     let name = dir.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
     let dropped = dir.with_file_name(format!("{name}.dropped"));
     match std::fs::remove_dir_all(&dropped) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
+    }
+    if std::fs::symlink_metadata(dir).is_err() {
+        return Ok(false);
     }
     std::fs::rename(dir, &dropped)?;
     std::fs::remove_dir_all(dropped)?;
@@ -184,8 +185,9 @@ pub(super) fn make_room(
         }
         if rung.drop_from(cache).with_context(|| format!("dropping {}", rung.name()))? {
             dropped.push(*rung);
-            now = space().unwrap_or(now);
         }
+        // Whatever it said: what a delete that was cut off left goes too, and is room.
+        now = space().unwrap_or(now);
     }
     let made = Made { before, after: now, dropped };
     anyhow::ensure!(
@@ -324,6 +326,18 @@ mod tests {
     }
 
     #[test]
+    fn what_a_delete_that_was_cut_off_left_is_the_room_that_was_missing() {
+        let scratch = Scratch::new("room-leftover");
+        let cache = scratch.path();
+        file(&cache.join(HOME_CACHE).join("bazel.dropped/output"), 60 * GIB);
+        file(&cache.join(HOME_CACHE).join("bazel-repo/content_addressable/x"), 10 * GIB);
+        file(&cache.join("target/debug/deps/liba.rlib"), 5 * GIB);
+        let made = make_room(cache, &ladder(false), 0, &mut volume(cache, 80 * GIB)).expect("no need").expect("measured");
+        assert!(made.dropped.is_empty() && made.after.free == 65 * GIB, "{made:?}");
+        assert!(cache.join(HOME_CACHE).join("bazel-repo").exists() && cache.join("target").exists(), "what is in use stays");
+    }
+
+    #[test]
     fn a_build_that_filled_the_volume_loses_target_and_one_that_did_not_keeps_it() {
         let scratch = Scratch::new("room-filled");
         let cache = scratch.path();
@@ -334,8 +348,11 @@ mod tests {
         let made = drop_target(cache, &mut volume(cache, 72 * GIB)).expect("dropped").expect("short");
         assert_eq!((made.dropped, made.after.free / GIB), (vec![Rung::Target], 31));
         assert!(!cache.join("target").exists() && cache.join(HOME_CACHE).join("bazel").is_dir());
+        // A delete that was cut off: `target/` is gone, and what it held isn't.
+        file(&cache.join("target.dropped/debug/deps/liba.rlib"), GIB);
         file(&cache.join("git/pack"), 40 * GIB);
         assert_eq!(drop_target(cache, &mut volume(cache, 72 * GIB)).expect("measured"), None, "nothing left to drop");
+        assert!(!cache.join("target.dropped").exists());
         assert_eq!(drop_target(cache, &mut || None).expect("not measured"), None);
     }
 
