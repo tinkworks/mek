@@ -1664,7 +1664,7 @@ async fn mek_job_builds_again_when_the_last_builds_output_left_too_little_room()
         assert_eq!(report.ending, ending, "{id}: {report:?}\n{log}");
         let retried = format!("dropped target/ ({free_beside_it}.0 GiB free then, 80.0 GiB now), running it once more");
         assert_eq!(log.contains(&retried), builds_again, "{id}: {log}");
-        assert!(log.contains("mek job: disk after the failed build: "), "{id}: {log}");
+        assert!(log.contains("mek job: disk after the command: "), "{id}: {log}");
         assert_eq!(old.exists(), !builds_again, "{id}");
     }
     server.shutdown().await;

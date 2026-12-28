@@ -193,7 +193,8 @@ pub(super) fn fills_target(argv: &[String]) -> bool {
 /// nor a failing test's output, which nextest indents.
 ///
 /// A linker killed by a bus error counts: lld maps its output file, which has holes until it is written, so on a full
-/// volume the kernel sends it SIGBUS and nobody says "No space left on device" (simee's `test()`, 2026-12-28 19:19 UTC).
+/// volume the kernel can send it SIGBUS and nobody says "No space left on device" (probably so in simee's `test()`,
+/// 2026-12-28 19:19 UTC: 10.6 GiB free at the start of a build that writes about 13).
 /// The volume's free space is asked too (`super::room::drop_target`).
 pub(super) fn out_of_room(exit: Option<i32>, stderr: &str) -> bool {
     const FULL: &str = "No space left on device";
@@ -202,7 +203,8 @@ pub(super) fn out_of_room(exit: Option<i32>, stderr: &str) -> bool {
         && stderr.lines().any(|line| {
             let error = line.starts_with("error") || line.starts_with("rustc-LLVM ERROR");
             linking |= line.starts_with("error: linking with");
-            let bus_error = linking && line.contains("terminated with signal 7 [");
+            // As gcc's driver says it, or rustc of a linker it started itself.
+            let bus_error = linking && ["terminated with signal 7 [", "failed: signal: 7 ("].iter().any(|s| line.contains(s));
             let said = bus_error || line.contains(FULL) && (error || cause || linking);
             cause = line == "Caused by:";
             said
@@ -556,6 +558,7 @@ mod tests {
             "error: could not compile `a` (lib test)\n\nCaused by:\n  No space left on device (os error 28)\n",
             "error: linking with `cc` failed: exit status: 1\n  |\n  = note: ld.lld: error: failed to write output: No space left on device\n",
             "error: linking with `cc` failed: exit status: 1\n  |\n  = note: collect2: fatal error: ld terminated with signal 7 [Bus error]\n",
+            "error: linking with `rust-lld` failed: signal: 7 (SIGBUS) (core dumped)\n",
         ] {
             assert!(out_of_room(Some(101), full), "{full}");
             assert!(!out_of_room(Some(0), full) && !out_of_room(None, full), "it passed, or was killed");

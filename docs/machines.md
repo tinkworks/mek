@@ -81,7 +81,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   `shellTest` too: it reads git, which [every machine has](#git-on-every-machine).
 - **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
   that change what cargo compiles, so test shards over different packages are one kind), else one that has run
-  none, else any.
+  none, else any. Of equal ones a `bazel` job takes the last and any other the first, so that Bazel's cache and cargo's
+  builds share a slot only when the slots are busy.
 - **What stays, and what it costs** ([#541](https://github.com/tinkworks/mek/issues/541)): a slot's volume costs its
   size every day, its machine stopped or not, and Fly can't shrink one. So when mek starts it reconciles the slots on Fly
   with the plan (`FlyProvider::reconcile`, before the spares are prewarmed): a slot the plan dropped (`n` past the
@@ -138,24 +139,28 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   merges each crate into files that all crates share, under one lock, so on a kept directory each run took longer than
   the last: on simee a slot's `cargo doc` took 218 s at the median and up to 900 s, a clean machine's 80 s (162 and 68
   jobs, 2026-12-25 16:16 to 2026-12-26 13:40 UTC, from the jobs' `Time:` lines). The dependencies' builds stay.
-- **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, and a `bazel` job
-  16 GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`). Short of it, it drops one rung at a time and
-  stops when there is room: a cargo job drops `target/`'s incremental state, then Bazel's output base
-  (`~/.cache/bazel`), then all of `~/.cache`, then `target/`; a `bazel` job drops the incremental state, then
-  `target/`, then Bazel's output base, then `~/.cache`: what the job reads goes last, the cheapest to build again
-  first. Before #456 the rule counted a percentage only and dropped `target/` and all of `~/.cache` together at 80%.
-  A `bazel` job with less than 16 GiB free after every rung doesn't start: its report, `Broken`, names mek's limit,
-  the free and total bytes and what was dropped, and says a larger volume is the owner's decision. The job's log has
-  `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` (root file system and volume,
-  used and free), and a fetch phase that fails with either under 1 GiB free says the disk filled.
-  A fifth is not always enough: a version bump builds every crate again beside its old output, and one filled a 48.8 GiB
-  volume that had 10.7 GiB free (simee's `test()`, 2026-12-28 15:56 UTC, from its log). So a cargo build that
-  fails has `target/` dropped and is run once more, from cold, in what is left of its time, in two cases: it said that
-  it had no room, on a volume with less than a fifth free, or it failed in any words with less than 1 GiB free. It says so
-  with "No space left on device" as rustc's, cargo's or the linker's error, or with a linker killed by a bus error, which
-  is how lld ends when its output file finds no room. The log has the retry, and
-  `mek job: disk after the failed build:` for each failed cargo build on a slot. Only stderr is read, so a `clippy()`
-  job's rustc errors, which go to stdout, count only through the free space.
+- **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, a `bazel` job
+  16 GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`) and a cargo build 16 GiB or a third of the
+  volume, the smaller. Short of it, it drops one rung at a time and stops when there is room. A cargo job drops Bazel's
+  output base (`~/.cache/bazel`), then its repository cache (`~/.cache/bazel-repo`, with the record that the slot holds
+  it), then `target/`'s incremental state, then all of `~/.cache`, then `target/`; the last two only for a fifth. A
+  `bazel` job drops the incremental state, then `target/`, then Bazel's output base, then `~/.cache`: what the job
+  reads goes last. A `bazel` job with less than 16 GiB free after every rung doesn't start: its report, `Broken`, names
+  mek's limit, the free and total bytes and what was dropped, and says a larger volume is the owner's decision.
+  The job's log has `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` and
+  `after the command:` (root file system and volume, used and free), and a fetch phase that fails with either under
+  1 GiB free says the disk filled.
+- **Why 16 GiB:** simee's whole `test()` build is 6.8 GB on a clean machine (`target before the trim` in its `linux` job
+  of 2026-12-28 19:04 UTC on GitHub, no incremental state), and a slot's `target/ci/incremental` was 5.6 and 5.8 GiB after
+  one (`du` on two slots, 2026-12-28 about 19:35 UTC): about 13 GiB when a version bump builds every crate again beside
+  its old output. Two such builds failed that day with 10.7 and 10.6 GiB free of 48.8. On five slots measured then,
+  `target/` held 6 to 12 GiB and Bazel's caches with cargo-xwin's 15 to 22, as Bazel's jobs had run on every slot.
+- **A build that fills it all the same:** a cargo command that fails has `target/` dropped and is run once more, from
+  cold, in what is left of its time, in two cases: it said that it had no room, on a volume with less than a fifth
+  free, or it failed in any words with less than 1 GiB free. It says so with "No space left on device" as rustc's,
+  cargo's or the linker's error, or with a linker killed by a bus error, which is how lld can end when its output file
+  finds no room. The log has the retry. Only stderr is read, so a `clippy()` job's rustc errors, which go to stdout,
+  count only through the free space.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine: a machine function in its pull request has no answer, so `mek` is red. Nor
   does a merge group unless mek knows it is one of the repository's own pull requests alone, with the code that passed
