@@ -1724,6 +1724,7 @@ async fn mek_job_builds_again_without_an_output_base_that_lost_a_file() {
         let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
         let ending = if passes { mek_machines::job::Ending::Passed } else { mek_machines::job::Ending::Failed };
         assert_eq!(report.ending, ending, "{id}: {report:?}\n{log}");
+        assert_eq!(report.exit, Some(if passes { 0 } else { 1 }), "{id}: the build's own exit code");
         let again = function == "bazel" && says == lost;
         assert_eq!(log.contains(retried), again, "{id}: {log}");
         assert_eq!(log.lines().filter(|l| *l == "fetched").count(), fetches, "{id}: {log}");

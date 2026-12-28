@@ -7,43 +7,53 @@
 /// Bazel's exit code when the remote cache lost a file the build needed, after Bazel's own retries.
 const REMOTE_CACHE_EVICTED: i32 = 39;
 
+/// Bazel's exit code when an action failed on reading or writing a file, among others one the remote cache lost.
+const EXEC_IO_EXCEPTION: i32 = 36;
+
 /// Bazel's exit code for a build that failed; 3 is a test's.
 const BUILD_FAILED: i32 = 1;
 
-/// How Bazel names a file the remote cache no longer has.
-const LOST: [&str; 3] = ["CacheNotFoundException", "Missing digest", "no longer available remotely"];
-
-/// How a tool names a file that isn't there: libc's words, and Java's.
-const NO_FILE: [&str; 2] = ["No such file or directory", "NoSuchFileException"];
+/// How Bazel 9.3.3 says, with [`BUILD_FAILED`], that it lost a file and that building it again (`--rewind_lost_inputs`)
+/// didn't help or was off.
+const LOST: [&str; 4] = ["lost input too many times", "rewinding was ineffective", "Unexpected lost inputs", "Unexpected lost outputs"];
 
 /// Whether a command's exit code and stderr say that a file Bazel counted on is gone: Bazel's own words, or a failed action
-/// whose tool found no file below `bazel-out/` or `external/`, which Bazel makes or fetches and the repository doesn't
-/// hold. So it was in simee's build after its remote cache was emptied: `singlejar_local: ... open <a jar>: No such file or
-/// directory`, exit code 1 (2026-12-28 14:16 UTC). An action that asks for such a file and doesn't declare it reads the
-/// same: that costs one cold build, and the answer is still the code's.
+/// whose tool didn't find a file of `bazel-out/` or `external/`, which Bazel makes or fetches and the repository doesn't
+/// hold. So it probably was in simee's build after its remote cache was emptied: `singlejar_local: ... open <a jar>:: No
+/// such file or directory`, exit code 1 (2026-12-28 14:16 UTC; the posted log hides the path). An action that asks for such
+/// a file and doesn't declare it reads the same: that costs one cold build, and the answer is still the code's.
 pub(super) fn lost_input(exit: Option<i32>, stderr: &str) -> bool {
     match exit {
         Some(REMOTE_CACHE_EVICTED) => true,
+        Some(EXEC_IO_EXCEPTION) => stderr.contains("Missing digest: "),
         Some(BUILD_FAILED) => {
             let mut action_failed = false;
             stderr.lines().any(|line| {
                 let error = line.starts_with("ERROR: ");
                 action_failed |= error && line.contains(" failed: ");
-                let lost = error && LOST.iter().any(|s| line.contains(s));
-                lost || action_failed && NO_FILE.iter().any(|s| line.contains(s)) && names_an_output(line)
+                error && LOST.iter().any(|s| line.contains(s)) || action_failed && missing(line).is_some_and(is_output)
             })
         }
         _ => false,
     }
 }
 
-/// Whether a word of `line` is a path in `bazel-out/` or `external/`, from the execution root or below another directory.
-fn names_an_output(line: &str) -> bool {
-    line.split(|c: char| c.is_whitespace() || "'\"`()[]<>,;:=".contains(c)).any(|word| {
-        ["bazel-out/", "external/"].iter().any(|dir| {
-            word.match_indices(dir).any(|(at, _)| word.get(..at).is_some_and(|before| before.is_empty() || before.ends_with('/')))
-        })
-    })
+/// The file a tool's line says isn't there: what stands right before libc's words, or right after Java's. Another path on
+/// the line, as of the file that includes the missing one, isn't it.
+fn missing(line: &str) -> Option<&str> {
+    let quoted = |c: char| c.is_whitespace() || "'\"`()".contains(c);
+    if let Some((_, after)) = line.split_once("NoSuchFileException: ") {
+        return after.split(quoted).find(|word| !word.is_empty());
+    }
+    let (before, _) = line.split_once("No such file or directory")?;
+    before.trim_end_matches(|c: char| quoted(c) || c == ':').rsplit(quoted).next()
+}
+
+/// Whether `path` is in `bazel-out/` or `external/`, from the execution root or below another directory.
+fn is_output(path: &str) -> bool {
+    ["bazel-out/", "external/"]
+        .iter()
+        .any(|dir| path.match_indices(dir).any(|(at, _)| path.get(..at).is_some_and(|before| before.is_empty() || before.ends_with('/'))))
 }
 
 #[cfg(test)]
@@ -68,7 +78,17 @@ mod tests {
             assert!(!lost_input(Some(0), &format!("{ACTION}{lost}")) && !lost_input(None, &format!("{ACTION}{lost}")), "{lost}");
         }
         assert!(lost_input(Some(39), ""), "Bazel's own exit code for it");
-        assert!(lost_input(Some(1), "ERROR: app/BUILD:1:1: Exec failed due to IOException: Missing digest: 0a1b/12 for a.jar\n"));
+        let digest =
+            "ERROR: app/BUILD:1:1: Exec failed due to IOException: Multiple errors during bulk transfer:\nMissing digest: 0a1b/12\n";
+        assert!(lost_input(Some(36), digest) && !lost_input(Some(36), "ERROR: app/BUILD:1:1: Exec failed due to IOException: no\n"));
+        for given_up in [
+            "lost input too many times (#21) for the same action. lostInput: a.jar",
+            "Lost output a.jar (digest 0a1b/12), and rewinding was ineffective after 20 attempts.",
+            "Unexpected lost inputs (pass --rewind_lost_inputs to enable recovery): a.jar",
+        ] {
+            assert!(lost_input(Some(1), &format!("ERROR: app/BUILD:1:1: {given_up}\n")), "{given_up}");
+            assert!(!lost_input(Some(1), given_up), "a program's own words: {given_up}");
+        }
     }
 
     #[test]
@@ -79,6 +99,9 @@ mod tests {
             "cc1: fatal error: app/missing.h: No such file or directory\n",
             "cat: my-external/a.txt: No such file or directory\n",
             "app/a.cc:1: note: bazel-out/k8-fastbuild/bin/a.h is generated\n",
+            "bazel-out/k8-fastbuild/bin/app/gen.h:3:10: fatal error: missing.h: No such file or directory\n",
+            "external/foo/a.cc:3:10: fatal error: x.h: No such file or directory\n",
+            "bazel-out/k8-opt/bin/gen.sh: line 3: foo: No such file or directory\n",
             "java failed: (Killed): external/rules_java/bin/java -Xmx8G\n",
             "    printed by a program: Missing digest\n",
         ] {
