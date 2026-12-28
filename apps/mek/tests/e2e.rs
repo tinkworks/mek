@@ -4263,10 +4263,11 @@ async fn accounts_on_test_backend() {
     }
 }
 
-/// With `MEK_ACCOUNTS=on`, a person signs up, signs in and reads their account through `mek serve`, with
-/// the session in its cookie; without it, the routes are a 404 and the boot log says why.
+/// With `MEK_ACCOUNTS=open`, a person signs up, signs in and reads their account through `mek serve`, with
+/// the session in its cookie. Without it, or with `on` and no Cloudflare Access, the routes are a 404 and the
+/// boot log says why; with `on` and Access, a request without Access's token is a 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mek_serve_signs_a_person_in_only_with_accounts_on() {
+async fn mek_serve_signs_anyone_in_only_with_accounts_open() {
     let http = client(ClientOptions::default());
     let (off, log) = serve_with(&[]);
     assert!(log.contains("MEK_ACCOUNTS is not set"), "{log}");
@@ -4274,7 +4275,19 @@ async fn mek_serve_signs_a_person_in_only_with_accounts_on() {
     assert_eq!(http.send(http::Method::GET, &format!("{public}/api/account"), &[], None).await.expect("an answer").status, 404);
     drop(off);
 
-    let (on, log) = serve_with(&[("MEK_ACCOUNTS", "on")]);
+    let access = [("MEK_ACCESS_TEAM", "example"), ("MEK_ACCESS_AUD", "0123456789abcdef"), ("MEK_ADMIN_EMAILS", "owner@example.com")];
+    let malformed = [("MEK_ACCESS_TEAM", "example"), ("MEK_ACCESS_AUD", "not hex"), ("MEK_ADMIN_EMAILS", "owner@example.com")];
+    for (settings, status) in [(&[][..], 404), (&malformed[..], 404), (&access[..], 403)] {
+        let (private, log) = serve_with(&[&[("MEK_ACCOUNTS", "on")], settings].concat());
+        assert_eq!(log.contains("MEK_ACCOUNTS=on needs Cloudflare Access"), status == 404, "{log}");
+        let public = logged_url(&log, "listening on ").unwrap_or_else(|| panic!("never listened:\n{log}"));
+        for path in ["/account/", "/api/account"] {
+            assert_eq!(http.get(&format!("{public}{path}")).await.expect("an answer").status, status, "{path}: {log}");
+        }
+        drop(private);
+    }
+
+    let (on, log) = serve_with(&[("MEK_ACCOUNTS", "open")]);
     let public = logged_url(&log, "listening on ").unwrap_or_else(|| panic!("never listened:\n{log}"));
     let origin = http::HeaderValue::try_from(public.trim_end_matches('/')).expect("origin");
     let json = http::HeaderValue::from_static("application/json");

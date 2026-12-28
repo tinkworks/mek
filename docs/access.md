@@ -1,6 +1,6 @@
 # Admin sign-in: Cloudflare Access
 
-mek's pages, `/`, `/app/`, `/admin/`, `/limits/` and `/runs/`, are only for the owner while mek is being built. Cloudflare
+mek's pages, `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/account/`, are only for the owner while mek is being built. Cloudflare
 Access (Zero Trust) signs the owner in at mek's own domain, and mek checks Access's token on every
 request to those pages itself, so the Fly address shows nothing either.
 
@@ -22,13 +22,14 @@ The keys are fetched when a request needs them, never on a timer: once a day, or
 names a key mek hasn't seen, at most once every 30 s. If the fetch fails mek keeps the keys it has
 (Cloudflare keeps an old key valid for a week after rotating).
 
-The machines' routes aren't behind it: `/healthz`, `/github/webhook`, `/daemon/*`, `/api/*` and `/repos/*`
-keep their own secrets ([hosting.md](hosting.md#what-a-stranger-can-reach)) and are used at
+`/api/account*`, which the account pages use, is behind it too, unless `MEK_ACCOUNTS=open`
+([accounts.md](accounts.md#who-can-reach-them)). The machines' routes aren't: `/healthz`, `/github/webhook`,
+`/daemon/*`, the rest of `/api/*` and `/repos/*` keep their own secrets ([hosting.md](hosting.md#what-a-stranger-can-reach)) and are used at
 `https://mek.fly.dev`.
 
 | Variable | What | If unset |
 | --- | --- | --- |
-| `MEK_ACCESS_TEAM` | the Zero Trust team's name, the `<team>` of `<team>.cloudflareaccess.com` | Access is off: `/` and `/app/` are public, `/admin/`, `/limits/` and `/runs/` are a 404, and the boot log says so |
+| `MEK_ACCESS_TEAM` | the Zero Trust team's name, the `<team>` of `<team>.cloudflareaccess.com` | Access is off: `/` and `/app/` are public, `/admin/`, `/limits/`, `/runs/` and, with `MEK_ACCOUNTS=on`, the accounts are a 404, and the boot log says so |
 | `MEK_ACCESS_AUD` | the Access application's audience tag, hex | the same, and the log names the variable |
 | `MEK_ADMIN_EMAILS` | comma-separated emails that may see the pages | the same |
 

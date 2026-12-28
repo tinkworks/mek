@@ -167,7 +167,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/sessions` | public | your app sessions, newest first ([docs/sessions.md](docs/sessions.md)): what each window showed, to pick up where you left off; a person's token from `MEK_API_TOKENS`, never an agent's, a 404 until it is set |
 | `GET, PUT /api/sessions/{id}` | public | one session; `PUT {"client": "web", "session": "..."}` keeps a window as it is now, checked strictly; the same token |
 | `GET /account` | public | the account pages, as `/account/` |
-| `GET /account/` | public | mek's account pages ([docs/accounts.md](docs/accounts.md#pages)): the security settings when signed in, else sign-in. One page and its own script and style, over `/api/account`; a strict Content Security Policy and no `Referer`. A 404 until `MEK_ACCOUNTS=on` |
+| `GET /account/` | public | mek's account pages ([docs/accounts.md](docs/accounts.md#pages)): the security settings when signed in, else sign-in. One page and its own script and style, over `/api/account`; a strict Content Security Policy and no `Referer`. With `MEK_ACCOUNTS=on`, these pages and every `/api/account` route answer only an admin signed in through Cloudflare Access (403 to anyone else); with `open`, anyone. A 404 until `MEK_ACCOUNTS` is set |
 | `GET /account/{*page}` | public | the same page, which draws `signin`, `signup`, `forgot`, and the mailed links' `verify` and `reset` |
 | `GET /account/account.css` | public | the account pages' style sheet |
 | `GET /account/account.js` | public | the account pages' script: no library, nothing from another origin |

@@ -103,6 +103,7 @@ async fn login(mek: &Mek, sleeper: &impl Sleeper, out: &mut impl std::io::Write)
     match r.status {
         StatusCode::OK => {}
         StatusCode::NOT_FOUND => bail!("{} has no accounts: its MEK_ACCOUNTS isn't on", mek.server),
+        StatusCode::FORBIDDEN => bail!("{}", mek.private()),
         StatusCode::TOO_MANY_REQUESTS => {
             bail!("{} allows no more sign-ins from this network for now; try again in a few minutes", mek.server)
         }
@@ -156,6 +157,11 @@ impl Mek {
         Ok(Mek { http, server: server.trim_end_matches('/').to_owned() })
     }
 
+    /// What a 403 means: the server keeps accounts behind Cloudflare Access, which a command line can't pass.
+    fn private(&self) -> String {
+        format!("{} keeps accounts private: they are only for its admins in a browser, so `mek auth` can't use them", self.server)
+    }
+
     /// `mek/VERSION (OS)`: the account pages show the person which device asks.
     fn agent() -> HeaderValue {
         let agent = format!("mek/{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
@@ -186,6 +192,7 @@ impl Mek {
             StatusCode::OK => {}
             StatusCode::UNAUTHORIZED => return Ok(None),
             StatusCode::NOT_FOUND => bail!("{} has no accounts: its MEK_ACCOUNTS isn't on", self.server),
+            StatusCode::FORBIDDEN => bail!("{}", self.private()),
             status => bail!("{} answered {status} when asked who is signed in", self.server),
         }
         Ok(Some(field(&r.body, "email").context("the server's account isn't what mek expects")?))
@@ -286,5 +293,15 @@ mod tests {
         let mek = Mek::new(&format!("http://{}", fake.address)).expect("client");
         let error = login(&mek, &mek_core::retry::Instant::default(), &mut Vec::new()).await.expect_err("off").to_string();
         assert!(error.contains("MEK_ACCOUNTS isn't on"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_server_with_private_accounts_says_so() {
+        let fake = FakeServer::start(|_, _| Reply::status(403)).await;
+        let mek = Mek::new(&format!("http://{}", fake.address)).expect("client");
+        let error = login(&mek, &mek_core::retry::Instant::default(), &mut Vec::new()).await.expect_err("private").to_string();
+        assert!(error.contains("keeps accounts private"), "{error}");
+        let error = mek.who(&MekToken::new("t".to_owned())).await.expect_err("private").to_string();
+        assert!(error.contains("keeps accounts private"), "{error}");
     }
 }

@@ -62,7 +62,7 @@ fn limit_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/owners/{owner}/limits/{of}/log", get(limits::log))
 }
 
-/// People's accounts (`accounts`), only with `MEK_ACCOUNTS=on`.
+/// People's accounts (`accounts`), only with `MEK_ACCOUNTS` set; `router` puts Access in front of them.
 fn account_routes(app: Router<AppState>) -> Router<AppState> {
     app.route("/account", get(account_pages::page))
         .route("/account/", get(account_pages::page))
@@ -131,9 +131,9 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   routes under `/api/account/2fa/`, the mailed links' `/verify`, `/verify/resend`, `/reset/start`
 ///   and `/reset`, `/term`, `/delete`, `/events`, the sessions under `/api/account/sessions`, the
 ///   passkey routes under `/api/account/passkey/` and `/api/account/passkeys`, and `GET /api/account`:
-///   people's accounts and their session cookie, only with `MEK_ACCOUNTS=on` (`accounts`)
+///   people's accounts and their session cookie, only with `MEK_ACCOUNTS` set (`accounts`)
 /// - `GET /account/` and the pages under it: sign-up, sign-in and the security settings, over those
-///   routes, only with `MEK_ACCOUNTS=on` (`account_pages`)
+///   routes, only with `MEK_ACCOUNTS` set (`account_pages`)
 /// - `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` and `.../status` answer a commit's checks in
 ///   GitHub's shapes, from mek's runs, only when `MEK_API_TOKENS` is set and there is a run store
 /// - `GET /app/` and `GET /app/{*path}` serve the app's web build, only with `mek serve --app-dir`
@@ -142,7 +142,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 /// - `GET /runs/` lists mek's newest runs with their jobs and times, only with Access and a run store
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/` and `/runs/` answer only a request
-/// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`).
+/// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the
+/// account pages and `/api/account`, which aren't served at all without Access, unless `MEK_ACCOUNTS=open`.
 ///
 /// A route that needs a secret checks it before anything else, and refuses when the secret isn't
 /// configured. Metrics and probes go on [`internal_router`]. Unserved GitHub API shapes answer
@@ -231,8 +232,13 @@ pub fn router(state: AppState) -> Router {
     if state.0.sessions.is_some() {
         app = app.route("/api/sessions", get(sessions::list)).route("/api/sessions/{id}", get(sessions::get).put(sessions::put));
     }
-    if state.0.accounts.is_some() {
-        app = account_routes(app);
+    if let Some(accounts) = &state.0.accounts {
+        let routes = account_routes(Router::new());
+        if accounts.is_open() {
+            app = app.merge(routes);
+        } else if state.0.access.is_some() {
+            app = app.merge(routes.route_layer(middleware::from_fn_with_state(state.clone(), crate::access::gate)));
+        }
     }
     app.layer(
         ServiceBuilder::new()
@@ -570,6 +576,60 @@ mod tests {
         assert!(page.contains("Signed in as owner@example.com"), "{page}");
         assert_eq!(send(app.clone(), "/healthz", None).await.0, StatusCode::OK, "Fly's health check needs no sign-in");
         assert_eq!(send(app, "/nowhere", None).await.0, StatusCode::NOT_FOUND, "an unknown path is still a 404, not a 403");
+    }
+
+    /// Every account page and account route answers only an admin's token: none is left out, the ones a
+    /// command line uses included. Without Access they aren't served, and `open` serves them to anyone.
+    #[tokio::test]
+    async fn accounts_answer_only_an_admin_unless_open() {
+        use crate::access::tests::{access, token};
+        use crate::accounts::AccountsApi;
+        use mek_accounts::{Accounts, MemStore, Policy};
+        let accounts = || {
+            let clock = Arc::new(mek_core::clock::Fake::at_unix(crate::access::tests::NOW));
+            AccountsApi::new(Arc::new(Accounts::new(Arc::new(MemStore::new()), clock, Policy::default()).expect("accounts")))
+        };
+        let gate = || Some(Arc::new(access(mek_core::clock::Fake::at_unix(crate::access::tests::NOW)).0));
+        let send = |app: Router, method: String, path: String, headers: Vec<(&'static str, String)>| async move {
+            let mut req = Request::builder().method(method.as_str()).uri(path).header("content-type", "application/json");
+            for (name, value) in headers {
+                req = req.header(name, value);
+            }
+            app.oneshot(req.body(Body::from("{}")).expect("request")).await.expect("response").status()
+        };
+        // The routes as `account_routes` lists them, so a new one is checked too.
+        let source = include_str!("api.rs");
+        let body = source.split("fn account_routes(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("account_routes");
+        let routes: Vec<(String, String)> = body
+            .split(".route(\"")
+            .skip(1)
+            .map(|r| {
+                let (path, handler) = r.split_once("\", ").expect("a path and its handler");
+                let method = handler.split('(').next().expect("a method").to_uppercase();
+                (method, path.replace("{*page}", "signin"))
+            })
+            .collect();
+        assert!(routes.len() > 30 && routes.iter().all(|(m, _)| m == "GET" || m == "POST"), "{routes:?}");
+
+        let private = router(AppState::new(Config { accounts: Some(accounts()), access: gate(), ..Config::default() }));
+        let without_access = router(AppState::new(Config { accounts: Some(accounts()), ..Config::default() }));
+        let open = router(AppState::new(Config { accounts: Some(accounts().open()), access: gate(), ..Config::default() }));
+        for (method, path) in routes {
+            let ask = |app: &Router, headers| send(app.clone(), method.clone(), path.clone(), headers);
+            let stranger = (crate::access::HEADER, token("stranger@example.com"));
+            let owner = (crate::access::HEADER, token("owner@example.com"));
+            let session = ("cookie", format!("{}=x", crate::accounts::COOKIE));
+            let bearer = ("authorization", "Bearer x".to_owned());
+            assert_eq!(ask(&private, vec![]).await, StatusCode::FORBIDDEN, "{method} {path} with nothing");
+            assert_eq!(ask(&private, vec![session, bearer]).await, StatusCode::FORBIDDEN, "{method} {path} with a session only");
+            assert_eq!(ask(&private, vec![stranger]).await, StatusCode::FORBIDDEN, "{method} {path} for a non-admin");
+            assert_eq!(ask(&without_access, vec![]).await, StatusCode::NOT_FOUND, "{method} {path} without Access");
+            // Past the gate each route answers as it does with `open`: the pages, or its own refusal.
+            assert_eq!(ask(&private, vec![owner]).await, ask(&open, vec![]).await, "{method} {path} for the admin");
+        }
+        let page = send(private, "GET".to_owned(), "/account/".to_owned(), vec![(crate::access::HEADER, token("owner@example.com"))]);
+        assert_eq!(page.await, StatusCode::OK, "the admin sees the page");
+        assert_eq!(send(open, "GET".to_owned(), "/account/".to_owned(), vec![]).await, StatusCode::OK, "`open` shows it to anyone");
     }
 
     /// `/runs/` is there only with Access and a run store, and only for an admin.
