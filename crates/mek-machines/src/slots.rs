@@ -261,7 +261,7 @@ impl Slots {
     /// A free slot of `repo` for a job of `kind`, now held: the one that last took a job of that kind when it is
     /// free (its build is warm for the same target and features), else one that has taken none, else any. Of equal ones a
     /// `bazel` job gets the last and any other job the first: Bazel's cache is larger than a cargo build, so the two
-    /// stay on slots of their own while there are enough.
+    /// tend to slots of their own.
     pub fn take_for(&self, repo: &str, kind: &str) -> Option<Taken> {
         self.take_for_except(repo, kind, &BTreeSet::new())
     }

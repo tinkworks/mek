@@ -1095,8 +1095,13 @@ impl Host {
         std::fs::create_dir_all(cache).with_context(|| format!("making {}", cache.display()))?;
         let works_in_home_cache = spec.fetch.cache.as_ref().is_some_and(|c| c.paths.iter().any(|p| p.starts_with(".cache")));
         let need = if spec.function == "bazel" { room::BAZEL_FREE } else { 0 };
-        let build = if incremental::fills_target(&spec.argv) { room::BUILD_FREE } else { 0 };
-        let made = room::make_room(cache, &room::ladder(works_in_home_cache), need, build, &mut || room::space(cache))?;
+        let (reads, build) = match (incremental::fills_target(&spec.argv), works_in_home_cache) {
+            (true, false) => (room::Reads::Target, room::BUILD_FREE),
+            (true, true) => (room::Reads::TargetAndCache, room::BUILD_FREE),
+            (false, true) => (room::Reads::Bazel, 0),
+            (false, false) => (room::Reads::Target, 0),
+        };
+        let made = room::make_room(cache, &room::ladder(reads), need, build, &mut || room::space(cache))?;
         let note = made.map_or_default(|m| m.line());
         let rustup = cache.join("rustup");
         let seeded = match std::env::var_os("RUSTUP_HOME").map(PathBuf::from) {
