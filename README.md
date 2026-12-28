@@ -84,7 +84,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek issue list\|view\|create\|claim\|close\|import`, `mek milestone list`, `mek alert list\|view\|delegate\|dismiss`, `mek advisory list\|view\|report\|publish` | issues, milestones, security alerts, private advisories: designed, not served yet |
 | `mek repo view\|add\|archive\|restore\|export`, `mek code view\|refs`, `mek search code\|repos` | repositories and code: designed, not served yet |
 | `mek billing view\|limit\|request`, `mek access list\|grant\|revoke` | money and who may do what: designed, not served yet. Each is an action in the app too ([crates/mek-ux](crates/mek-ux/README.md)) |
-| `mek auth login\|status\|logout` | sign this command line in to your mek account by approving a code on the account pages, in a browser where you are signed in; the token is kept in a file only you can read (`~/.config/mek/hosts.toml`), and `MEK_TOKEN` wins when set ([docs/accounts.md](docs/accounts.md#command-line)) |
+| `mek auth login\|status\|logout` | sign this command line in to your mek account by approving a code on the account pages, in a browser where you are signed in; the token is kept in a file only you can read (`~/.config/mek/hosts.toml`), and `MEK_TOKEN` wins when set; needs a server with `MEK_ACCOUNTS=open` ([docs/accounts.md](docs/accounts.md#command-line)) |
 | `mek mcp` | the same as tools for an agent, over stdin and stdout |
 | `mek serve` | the server (`--database-url`, `--migrate`, `--jobs`, `--internal-addr`, `--app-dir`) |
 | `mek migrate status\|up\|up-one\|down\|force\|list` | schema migrations (`--fake` needs no database) |
@@ -167,7 +167,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/sessions` | public | your app sessions, newest first ([docs/sessions.md](docs/sessions.md)): what each window showed, to pick up where you left off; a person's token from `MEK_API_TOKENS`, never an agent's, a 404 until it is set |
 | `GET, PUT /api/sessions/{id}` | public | one session; `PUT {"client": "web", "session": "..."}` keeps a window as it is now, checked strictly; the same token |
 | `GET /account` | public | the account pages, as `/account/` |
-| `GET /account/` | public | mek's account pages ([docs/accounts.md](docs/accounts.md#pages)): the security settings when signed in, else sign-in. One page and its own script and style, over `/api/account`; a strict Content Security Policy and no `Referer`. A 404 until `MEK_ACCOUNTS=on` |
+| `GET /account/` | public | mek's account pages ([docs/accounts.md](docs/accounts.md#pages)): the security settings when signed in, else sign-in. One page and its own script and style, over `/api/account`; a strict Content Security Policy and no `Referer`. With `MEK_ACCOUNTS=on`, these pages and every `/api/account` route answer only an admin signed in through Cloudflare Access (403 to anyone else), and are a 404 without Access; with `open` they answer anyone. A 404 until `MEK_ACCOUNTS` is set |
 | `GET /account/{*page}` | public | the same page, which draws `signin`, `signup`, `forgot`, and the mailed links' `verify` and `reset` |
 | `GET /account/account.css` | public | the account pages' style sheet |
 | `GET /account/account.js` | public | the account pages' script: no library, nothing from another origin |

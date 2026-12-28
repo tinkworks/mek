@@ -204,7 +204,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         Some(tokens) => Some(mek_server::sessions::SessionsApi::new(tokens.clone(), crate::backend::sessions_store(&a.db)?)),
         None => None,
     };
-    let accounts = accounts(&a.db, &clock)?;
+    let access = access(&clock);
+    let accounts = accounts(&a.db, &clock, access.is_some())?;
     let local = local_intake(daemon.is_some(), runs.as_ref());
     let runs_page = runs.clone();
     let checks = match (&tokens, runs) {
@@ -221,7 +222,6 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         (None, _) => None,
     };
-    let access = access(&clock);
     let state = mek_server::AppState::new(mek_server::Config {
         access,
         clock: clock.clone(),
@@ -686,23 +686,30 @@ fn api_tokens() -> Option<Arc<mek_server::settings::ApiTokens>> {
     }
 }
 
-/// People's accounts, with `MEK_ACCOUNTS=on`; off by default (docs/accounts.md): any other value leaves
-/// them off and says so.
+/// People's accounts, off by default (docs/accounts.md): `MEK_ACCOUNTS=on` serves them to admins signed in
+/// through Cloudflare Access, and to nobody without Access; `open` serves them to anyone. Any other value
+/// leaves them off and says so.
 fn accounts(
     db: &crate::backend::DbArgs,
     clock: &mek_core::clock::SharedClock,
+    has_access: bool,
 ) -> anyhow::Result<Option<mek_server::accounts::AccountsApi>> {
-    match std::env::var("MEK_ACCOUNTS").ok().as_deref().map(str::trim) {
+    let open = match std::env::var("MEK_ACCOUNTS").ok().as_deref().map(str::trim) {
         None | Some("") => {
             tracing::info!("MEK_ACCOUNTS is not set: sign-up and sign-in are off, and /api/account* answers 404");
             return Ok(None);
         }
-        Some("on") => {}
-        Some(_) => {
-            tracing::warn!("MEK_ACCOUNTS is neither `on` nor empty: sign-up and sign-in are off");
+        Some("on") if has_access => false,
+        Some("on") => {
+            tracing::warn!("MEK_ACCOUNTS=on needs Cloudflare Access (MEK_ACCESS_TEAM): sign-up and sign-in are off, and answer 404");
             return Ok(None);
         }
-    }
+        Some("open") => true,
+        Some(_) => {
+            tracing::warn!("MEK_ACCOUNTS is neither `on`, `open` nor empty: sign-up and sign-in are off");
+            return Ok(None);
+        }
+    };
     let mut accounts = mek_accounts::Accounts::new(crate::backend::accounts_store(db)?, clock.clone(), mek_accounts::Policy::default())
         .map_err(|e| anyhow::anyhow!("accounts: {e}"))?;
     // Seals authenticator apps' secrets. Without it, or with a malformed one, two-factor can't be turned
@@ -723,8 +730,13 @@ fn accounts(
     } else {
         tracing::warn!("MEK_PUBLIC_URL is not an https:// host: passkeys are off");
     }
-    tracing::info!("sign-up and sign-in on /api/account*, with MEK_ACCOUNTS=on");
-    let api = mek_server::accounts::AccountsApi::new(Arc::new(accounts));
+    let mut api = mek_server::accounts::AccountsApi::new(Arc::new(accounts));
+    if open {
+        tracing::info!("sign-up and sign-in on /api/account* for anyone, with MEK_ACCOUNTS=open");
+        api = api.open();
+    } else {
+        tracing::info!("sign-up and sign-in on /api/account* only for an admin signed in through Cloudflare Access");
+    }
     // Fly's proxy names the client in `X-Forwarded-For`, as for strangers' requests.
     Ok(Some(if std::env::var_os("FLY_APP_NAME").is_some() { api.behind_proxy() } else { api }))
 }

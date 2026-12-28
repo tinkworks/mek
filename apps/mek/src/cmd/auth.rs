@@ -57,9 +57,13 @@ pub(crate) async fn run(command: Command) -> anyhow::Result<()> {
                 bail!("not signed in to {server} from this command line, so there is nothing to sign out");
             };
             // Ended on the server first: a token forgotten here but alive there could still be used.
-            mek.sign_out(&token).await?;
+            let ended = mek.sign_out(&token).await?;
             hosts.forget(&server)?;
-            eprintln!("Signed out of {server}.");
+            if ended {
+                eprintln!("Signed out of {server}.");
+            } else {
+                eprintln!("Forgot the token for {server}. {}. End the session from your account page there.", mek.private());
+            }
         }
     }
     Ok(())
@@ -102,7 +106,10 @@ async fn login(mek: &Mek, sleeper: &impl Sleeper, out: &mut impl std::io::Write)
     let r = mek.post("/api/account/device/code", None, &serde_json::json!({})).await?;
     match r.status {
         StatusCode::OK => {}
-        StatusCode::NOT_FOUND => bail!("{} has no accounts: its MEK_ACCOUNTS isn't on", mek.server),
+        StatusCode::NOT_FOUND => {
+            bail!("{} serves no accounts: its MEK_ACCOUNTS isn't on, or its Cloudflare Access isn't set up", mek.server)
+        }
+        StatusCode::FORBIDDEN => bail!("{}", mek.private()),
         StatusCode::TOO_MANY_REQUESTS => {
             bail!("{} allows no more sign-ins from this network for now; try again in a few minutes", mek.server)
         }
@@ -156,6 +163,11 @@ impl Mek {
         Ok(Mek { http, server: server.trim_end_matches('/').to_owned() })
     }
 
+    /// What a 403 means: the server keeps accounts behind Cloudflare Access, which a command line can't pass.
+    fn private(&self) -> String {
+        format!("{} keeps accounts private: they are only for its admins in a browser, so `mek auth` can't use them", self.server)
+    }
+
     /// `mek/VERSION (OS)`: the account pages show the person which device asks.
     fn agent() -> HeaderValue {
         let agent = format!("mek/{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
@@ -185,14 +197,22 @@ impl Mek {
         match r.status {
             StatusCode::OK => {}
             StatusCode::UNAUTHORIZED => return Ok(None),
-            StatusCode::NOT_FOUND => bail!("{} has no accounts: its MEK_ACCOUNTS isn't on", self.server),
+            StatusCode::NOT_FOUND => {
+                bail!("{} serves no accounts: its MEK_ACCOUNTS isn't on, or its Cloudflare Access isn't set up", self.server)
+            }
+            StatusCode::FORBIDDEN => bail!("{}", self.private()),
             status => bail!("{} answered {status} when asked who is signed in", self.server),
         }
         Ok(Some(field(&r.body, "email").context("the server's account isn't what mek expects")?))
     }
 
-    async fn sign_out(&self, token: &MekToken) -> anyhow::Result<()> {
+    /// Ends the token's session. `false`: the server keeps accounts private, so it is still there, and only
+    /// the account page can end it.
+    async fn sign_out(&self, token: &MekToken) -> anyhow::Result<bool> {
         let r = self.post("/api/account/device/signout", Some(token), &serde_json::json!({})).await?;
+        if r.status == StatusCode::FORBIDDEN {
+            return Ok(false);
+        }
         // A session that already ended is signed out too.
         anyhow::ensure!(
             r.status.is_success() || r.status == StatusCode::UNAUTHORIZED,
@@ -200,7 +220,7 @@ impl Mek {
             self.server,
             r.status
         );
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -286,5 +306,17 @@ mod tests {
         let mek = Mek::new(&format!("http://{}", fake.address)).expect("client");
         let error = login(&mek, &mek_core::retry::Instant::default(), &mut Vec::new()).await.expect_err("off").to_string();
         assert!(error.contains("MEK_ACCOUNTS isn't on"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_server_with_private_accounts_says_so() {
+        let fake = FakeServer::start(|_, _| Reply::status(403)).await;
+        let mek = Mek::new(&format!("http://{}", fake.address)).expect("client");
+        let error = login(&mek, &mek_core::retry::Instant::default(), &mut Vec::new()).await.expect_err("private").to_string();
+        assert!(error.contains("keeps accounts private"), "{error}");
+        let token = MekToken::new("t".to_owned());
+        let error = mek.who(&token).await.expect_err("private").to_string();
+        assert!(error.contains("keeps accounts private"), "{error}");
+        assert!(!mek.sign_out(&token).await.expect("an answer"), "the session isn't ended, and `logout` says so");
     }
 }

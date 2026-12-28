@@ -7,8 +7,8 @@ through Cloudflare Zero Trust is separate work.
 
 ## Steps
 
-One pull request each, in this order. `mek serve` serves accounts only with `MEK_ACCOUNTS=on`, to be set once
-mail is set up ([Mail](#mail)).
+One pull request each, in this order. `mek serve` serves accounts only with `MEK_ACCOUNTS` set, once mail is
+set up ([Mail](#mail)): `on` for admins only, `open` for anyone ([Who can reach them](#who-can-reach-them)).
 
 1. **Accounts and password sign-in** (`crates/mek-accounts`, migration `000014_accounts`). Built.
 2. **Email** through Cloudflare Email (the owner's choice): the verification link, password reset, and
@@ -130,12 +130,25 @@ anyone is signed in, and a passkey needs the browser's `navigator.credentials`, 
   (`mek_accounts::qr`, checked against Project Nayuki's encoder): `POST /api/account/2fa/totp` answers
   its rows of `0` and `1` as `"qr"`, and the page draws them as SVG.
 
-**Opening them to others.** With Cloudflare Access set up as in [access.md](access.md), the application
-covers the whole domain, so only the owner reaches these pages. To let others sign up, add in Zero Trust an
-application for the paths `/account` and `/api/account` on mek's domain with a **Bypass** policy for
-**Everyone**: mek's own checks then apply, and `/`, `/app/` and `/admin/` stay the owner's.
+## Who can reach them
+
+The owner's decision (2026-12-28): accounts are private while mek is being built.
+
+- **`MEK_ACCOUNTS=on`**: every page under `/account` and every route under `/api/account` asks for an admin's
+  Cloudflare Access token first, as mek's other pages do ([access.md](access.md)), and answers 403 without
+  one. A session, a cookie or a command line's token doesn't replace it. With Access not configured, or a
+  variable of it malformed, accounts are off (404) and the boot log says so. Use mek's own domain, which
+  Access covers, with no Zero Trust application of their own for these paths: a **Bypass** there adds no
+  token, so the admin would get the 403 too.
+- **`MEK_ACCOUNTS=open`**: anyone may sign up and sign in; mek's own checks above are the only ones. On a
+  domain that Access covers, also add in Zero Trust an application for the paths `/account` and
+  `/api/account` with a **Bypass** policy for **Everyone**; `/`, `/app/` and `/admin/` stay the admins'.
 
 ## Command line
+
+Only with `MEK_ACCOUNTS=open`: a command line has no Access token, so with `on` its routes answer it 403 and
+`mek auth` says that the server keeps accounts private; `logout` then only forgets the token, and the account page
+ends the session.
 
 `mek auth login` signs the command line in without a password or a code ever going through it (RFC 8628's
 device flow):
@@ -198,7 +211,7 @@ the status and Cloudflare's error codes, never the mail or the address. Setting 
 2. Create an API token that may send email for the account.
 3. Set the Fly secrets `MEK_MAIL_ACCOUNT_ID`, `MEK_MAIL_TOKEN` and `MEK_MAIL_FROM` (an address on that
    domain), and `MEK_PUBLIC_URL` if mek is reached at another address than `https://<app>.fly.dev`
-   ([hosting.md](hosting.md)). Then `MEK_ACCOUNTS=on`. Every answer is `Cache-Control: no-store`.
+   ([hosting.md](hosting.md)). Then `MEK_ACCOUNTS=on`, or `open`. Every answer is `Cache-Control: no-store`.
 
 ## Not yet
 

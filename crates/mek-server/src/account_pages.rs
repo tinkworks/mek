@@ -3,8 +3,8 @@
 //! a script and a style sheet of its own, over `/api/account`.
 //!
 //! They are mek's own pages, not the app's: they work before anyone is signed in, need the browser's
-//! passkeys (`navigator.credentials`), and are outside Cloudflare Access's `/app/`, so a person who isn't
-//! the owner can reach them. Like the API, they are there only with `MEK_ACCOUNTS=on`.
+//! passkeys (`navigator.credentials`), and are for whoever the account API is for: with `MEK_ACCOUNTS=on`
+//! an admin signed in through Cloudflare Access, with `open` anyone (`accounts`).
 //!
 //! The policy lets the page run only its own script and style, talk only to its own origin, and be framed
 //! by nobody. The page sends no `Referer`, so a mailed link's token, after `#`, never reaches a log.
@@ -75,7 +75,7 @@ mod tests {
         use tower::ServiceExt as _;
         let accounts =
             Accounts::new(Arc::new(MemStore::new()), Arc::new(mek_core::clock::Fake::default()), Policy::default()).expect("accounts");
-        let state = AppState::new(Config { accounts: Some(AccountsApi::new(Arc::new(accounts))), ..Config::default() });
+        let state = AppState::new(Config { accounts: Some(AccountsApi::new(Arc::new(accounts)).open()), ..Config::default() });
         let app = crate::router(state);
         for (path, kind) in [
             ("/account", "text/html; charset=utf-8"),

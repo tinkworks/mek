@@ -20,7 +20,8 @@
 //! reads it and no other site sends it with a change. Every `POST` needs `Content-Type:
 //! application/json` and an `Origin` that is this server's own; nothing here answers another site's
 //! preflight, so the browser stops a cross-site one first. Every answer is `Cache-Control: no-store`.
-//! The routes are there only with `MEK_ACCOUNTS=on` (apps/mek `serve`).
+//! The routes and the pages over them are there only with `MEK_ACCOUNTS` set (apps/mek `serve`): `on` for
+//! admins signed in through Cloudflare Access (`access`), and not at all without Access; `open` for anyone.
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::error::ApiError;
@@ -50,11 +51,24 @@ const MAX_JSON: usize = 16 * 1024;
 pub struct AccountsApi {
     accounts: Arc<Accounts>,
     behind_proxy: bool,
+    open: bool,
 }
 
 impl AccountsApi {
+    /// Accounts only for admins signed in through Cloudflare Access; without Access they are not served.
     pub fn new(accounts: Arc<Accounts>) -> Self {
-        AccountsApi { accounts, behind_proxy: false }
+        AccountsApi { accounts, behind_proxy: false, open: false }
+    }
+
+    /// Serves accounts to anyone, whether Access is configured or not (`MEK_ACCOUNTS=open`).
+    #[must_use]
+    pub fn open(mut self) -> Self {
+        self.open = true;
+        self
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
     }
 
     /// Tells networks apart by Fly's `X-Forwarded-For`, as strangers' requests do
@@ -946,7 +960,7 @@ mod tests {
     fn app_with(edit: impl FnOnce(Accounts) -> Accounts) -> axum::Router {
         let policy = Policy { cost: Cost { memory_kib: 64, passes: 1, lanes: 1 }, ..Policy::default() };
         let accounts = edit(Accounts::new(Arc::new(MemStore::new()), Arc::new(Fake::default()), policy).expect("accounts"));
-        let state = AppState::new(Config { accounts: Some(AccountsApi::new(Arc::new(accounts))), ..Config::default() });
+        let state = AppState::new(Config { accounts: Some(AccountsApi::new(Arc::new(accounts)).open()), ..Config::default() });
         crate::router(state)
     }
 
@@ -1249,7 +1263,7 @@ mod tests {
         let policy =
             Policy { cost: Cost { memory_kib: 64, passes: 1, lanes: 1 }, device_interval: std::time::Duration::ZERO, ..Policy::default() };
         let accounts = Accounts::new(Arc::new(MemStore::new()), Arc::new(Fake::default()), policy).expect("accounts");
-        let app = crate::router(AppState::new(Config { accounts: Some(AccountsApi::new(Arc::new(accounts))), ..Config::default() }));
+        let app = crate::router(AppState::new(Config { accounts: Some(AccountsApi::new(Arc::new(accounts)).open()), ..Config::default() }));
         send(&app, "/api/account/signup", Some(ADA), browser).await;
         let cookie = cookie_of(&send(&app, "/api/account/signin", Some(ADA), browser).await);
         let cli =
