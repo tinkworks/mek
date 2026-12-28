@@ -306,9 +306,11 @@ async fn execute_kept(
     let (why, dropped) = if let (Some(target), Some(stale)) = (target, &ran.stale) {
         host.end_job_processes();
         (stale.why, incremental::drop_state(target, stale).map(|()| "the incremental state".to_owned()).map_err(anyhow::Error::new))
-    } else if let Some(cache) = slot.filter(|_| ran.out_of_room && incremental::fills_target(&spec.argv)) {
+    } else if let Some(cache) = slot.filter(|_| ran.exit.is_some_and(|code| code != 0) && incremental::fills_target(&spec.argv)) {
         host.end_job_processes();
-        let made = match room::drop_target(cache, &mut || room::space(cache)) {
+        let after = room::figures("after the failed build", Some(cache));
+        mek_core::clock::lock(&mek.held).extend_from_slice(after.as_bytes());
+        let made = match room::drop_target(cache, ran.out_of_room, &mut || room::space(cache)) {
             Ok(None) => return Ok(ran),
             Ok(Some(made)) => Ok(made.filled()),
             Err(e) => Err(e),

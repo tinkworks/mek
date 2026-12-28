@@ -23,8 +23,8 @@ const KEEP_FREE_PERCENT: u64 = 20;
 /// (docs/machines.md): the real figure is in the job's log, `mek job: disk: ...`, before and after the fetch phase.
 pub(super) const BAZEL_FREE: u64 = 16 << 30;
 
-/// Below this much free on a file system a failing fetch phase is taken for a full disk: mek's limit, not the
-/// repository's.
+/// Below this much free on a file system a failing fetch phase, or a failing build, is taken for a full disk: mek's
+/// limit, not the repository's.
 const FULL_BELOW: u64 = 1 << 30;
 
 /// A file system's size and use, from `df -Pk`.
@@ -132,11 +132,14 @@ fn discard(dir: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Drops the whole `target/` when the volume has less than a fifth free: after a build that ended for want of room,
-/// which [`make_room`] can't foresee (a version bump builds every crate again beside its old output). `None` when the
-/// volume has room, so it was another file system that filled, or when there was nothing to drop.
-pub(super) fn drop_target(cache: &Path, space: &mut dyn FnMut() -> Option<Space>) -> anyhow::Result<Option<Made>> {
-    let Some(before) = space().filter(|s| s.free < s.wanted(0)) else { return Ok(None) };
+/// Drops the whole `target/` after a build that failed for want of room, which [`make_room`] can't foresee (a version
+/// bump builds every crate again beside its old output). A build that `said` so needs less than a fifth free, or it was
+/// another file system that filled. One that failed in other words needs less than [`FULL_BELOW`]: tools report a full
+/// disk in many ways, but what they had half written is deleted by now, so a little is free again. `None` when the
+/// volume has room, or when there was nothing to drop.
+pub(super) fn drop_target(cache: &Path, said: bool, space: &mut dyn FnMut() -> Option<Space>) -> anyhow::Result<Option<Made>> {
+    let short = |s: &Space| s.free < if said { s.wanted(0) } else { FULL_BELOW };
+    let Some(before) = space().filter(short) else { return Ok(None) };
     if !Rung::Target.drop_from(cache).context("dropping target/")? {
         return Ok(None);
     }
@@ -358,17 +361,29 @@ mod tests {
         let cache = scratch.path();
         kept(cache);
         // 71 GiB used: of 100, 29 are free, so it was not this volume that filled.
-        assert_eq!(drop_target(cache, &mut volume(cache, 100 * GIB)).expect("measured"), None);
+        assert_eq!(drop_target(cache, true, &mut volume(cache, 100 * GIB)).expect("measured"), None);
+        // One GiB free of 72 isn't under one: a build that didn't say why it failed keeps `target/`.
+        assert_eq!(drop_target(cache, false, &mut volume(cache, 72 * GIB)).expect("measured"), None);
         assert!(cache.join("target/debug/deps/liba.rlib").is_file());
-        let made = drop_target(cache, &mut volume(cache, 72 * GIB)).expect("dropped").expect("short");
+        let made = drop_target(cache, true, &mut volume(cache, 72 * GIB)).expect("dropped").expect("short");
         assert_eq!((made.dropped, made.after.free / GIB), (vec![Rung::Target], 31));
         assert!(!cache.join("target").exists() && cache.join(HOME_CACHE).join("bazel").is_dir());
         // A delete that was cut off: `target/` is gone, and what it held isn't.
         file(&cache.join("target.dropped/debug/deps/liba.rlib"), GIB);
         file(&cache.join("git/pack"), 40 * GIB);
-        assert_eq!(drop_target(cache, &mut volume(cache, 72 * GIB)).expect("measured"), None, "nothing left to drop");
+        assert_eq!(drop_target(cache, true, &mut volume(cache, 72 * GIB)).expect("measured"), None, "nothing left to drop");
         assert!(!cache.join("target.dropped").exists());
-        assert_eq!(drop_target(cache, &mut || None).expect("not measured"), None);
+        assert_eq!(drop_target(cache, true, &mut || None).expect("not measured"), None);
+    }
+
+    #[test]
+    fn a_failed_build_that_did_not_say_why_loses_target_on_an_almost_full_volume() {
+        let scratch = Scratch::new("room-unsaid");
+        let cache = scratch.path();
+        kept(cache);
+        let made = drop_target(cache, false, &mut volume(cache, 72 * GIB - 1)).expect("dropped").expect("short");
+        assert_eq!(made.dropped, [Rung::Target]);
+        assert!(!cache.join("target").exists());
     }
 
     #[test]

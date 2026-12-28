@@ -150,9 +150,12 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   used and free), and a fetch phase that fails with either under 1 GiB free says the disk filled.
   A fifth is not always enough: a version bump builds every crate again beside its old output, and one filled a 48.8 GiB
   volume that had 10.7 GiB free (simee's `test()`, 2026-12-28 15:56 UTC, from its log). So a cargo build that
-  fails with "No space left on device" as rustc's, cargo's or the linker's error, on a volume with less than a fifth free, has `target/` dropped and is run once
-  more, from cold, in what is left of its time; the log says so. Only stderr is read, so a `clippy()` job, whose rustc
-  errors go to stdout, is run again only when cargo itself or LLVM says it.
+  fails has `target/` dropped and is run once more, from cold, in what is left of its time, in two cases: it said that
+  it had no room, on a volume with less than a fifth free, or it failed in any words with less than 1 GiB free. It says so
+  with "No space left on device" as rustc's, cargo's or the linker's error, or with a linker killed by a bus error, which
+  is how lld ends when its output file finds no room. The log has the retry, and
+  `mek job: disk after the failed build:` for each failed cargo build on a slot. Only stderr is read, so a `clippy()`
+  job's rustc errors, which go to stdout, count only through the free space.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine: a machine function in its pull request has no answer, so `mek` is red. Nor
   does a merge group unless mek knows it is one of the repository's own pull requests alone, with the code that passed
