@@ -50,6 +50,7 @@ mod stages;
 mod summary;
 mod sweep;
 mod time;
+mod together;
 pub mod trust;
 mod webhook;
 mod worker;

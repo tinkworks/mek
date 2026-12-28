@@ -1791,6 +1791,7 @@ mod tests {
             network: crate::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         };
 
         // Its config names an older job: one update, to a config with no job in it.
@@ -1855,6 +1856,7 @@ mod tests {
             network: crate::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         };
 
         // Its config names an older job: one update, to a config with no job in it.
@@ -2232,6 +2234,7 @@ mod tests {
             network: crate::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         };
         let request = crate::dispatch::Request {
             tenant: "o".to_owned(),
@@ -2360,6 +2363,7 @@ mod tests {
             network: crate::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         }
     }
 }

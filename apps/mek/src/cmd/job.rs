@@ -38,6 +38,7 @@ mod incremental;
 mod memory;
 mod overlay;
 mod packages;
+mod parts;
 mod proxy;
 mod room;
 
@@ -138,7 +139,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            let report = Report { ending: Ending::Broken, exit: None, summary: format!("{e:#}"), phases };
+            let report = Report { ending: Ending::Broken, exit: None, summary: format!("{e:#}"), phases, parts: None };
             return mek.report(&report).await;
         }
     };
@@ -163,25 +164,39 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             Ok(proxy) => Some(proxy),
             Err(e) => {
                 let summary = format!("the remote cache's proxy didn't start: {e:#}");
-                return mek.report(&Report { ending: Ending::Broken, exit: None, summary, phases }).await;
+                return mek.report(&Report { ending: Ending::Broken, exit: None, summary, phases, parts: None }).await;
             }
         },
         None => None,
     };
     box_bazel_rc(&spec, &home, &host, &mek).await;
     let running = Instant::now();
-    let workdir = src.join(&spec.workspace);
     let killed = memory::kills();
-    let executed = execute_in_target(&mut spec, &workdir, &home, &host, &mek).await;
+    let ((ending, exit, summary), parts) = asked(&mut spec, &src, &home, &host, &mek).await;
     if let Some(line) = memory::line(killed, memory::kills()) {
         mek_core::clock::lock(&mek.held).extend_from_slice(line.as_bytes());
     }
     drop(proxy);
-    let (ending, exit, summary) = ended(executed, &spec);
     phases.run_ms = ms(running.elapsed());
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
-    mek.report(&Report { ending, exit, summary, phases }).await
+    mek.report(&Report { ending, exit, summary, phases, parts }).await
+}
+
+/// Runs what the job asks for, its command or its [`parts`]: how it ended, and how each part did.
+async fn asked(
+    spec: &mut Spec,
+    src: &Path,
+    home: &Path,
+    host: &Host,
+    mek: &Mek,
+) -> ((Ending, Option<i32>, String), Option<mek_machines::job::Parts>) {
+    if !spec.parts.is_empty() {
+        return parts::ended(parts::run(spec, src, home, host, mek).await);
+    }
+    let dir = src.join(&spec.workspace);
+    let ran = execute_in_target(spec, &dir, home, host, mek).await;
+    (ended(ran, spec), None)
 }
 
 /// [`execute_kept`] in the target directory this build gets where one is kept ([`incremental::where_kept`]), readied first.

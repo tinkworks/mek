@@ -484,12 +484,13 @@ mod tests {
             network: crate::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         };
         Request { tenant: "tinkworks".to_owned(), job: "run1-test".to_owned(), size: Size::PERFORMANCE_2X, spec, pool: None, key: None }
     }
 
     fn passed() -> Report {
-        Report { ending: Ending::Passed, exit: Some(0), summary: "ok".to_owned(), phases: Phases::default() }
+        Report { ending: Ending::Passed, exit: Some(0), summary: "ok".to_owned(), phases: Phases::default(), parts: None }
     }
 
     /// The machine: once it is running, it reads its spec, logs, waits `took` and reports.

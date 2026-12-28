@@ -1313,6 +1313,7 @@ pub(crate) mod tests {
     mod rerun;
     mod shared_level;
     mod sweep;
+    mod together;
 
     #[test]
     fn git_reads_from_the_host_the_api_belongs_to() {
@@ -2082,6 +2083,7 @@ pub(crate) mod tests {
                 exit: Some(if ending == mek_machines::job::Ending::Passed { 0 } else { 101 }),
                 summary: "nextest ran".to_owned(),
                 phases: mek_machines::job::Phases::default(),
+                parts: None,
             });
             let done = mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),
@@ -2152,6 +2154,7 @@ pub(crate) mod tests {
                     "nextest ran".to_owned()
                 },
                 phases: mek_machines::job::Phases::default(),
+                parts: None,
             });
             let done = mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),

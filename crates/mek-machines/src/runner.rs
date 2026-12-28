@@ -637,6 +637,7 @@ mod tests {
             exit: Some(0),
             summary: "test passed".to_owned(),
             phases: crate::job::Phases::default(),
+            parts: None,
         };
         assert!(board.finish(&got.id, report.clone()));
         let done = running.await.expect("join").expect("done");
@@ -660,6 +661,7 @@ mod tests {
             network: crate::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         }
     }
 
@@ -686,6 +688,7 @@ mod tests {
             exit: Some(0),
             summary: "test passed".to_owned(),
             phases: crate::job::Phases::default(),
+            parts: None,
         };
         board.finish(&got.id, report.clone());
         let done = running.await.expect("join").expect("done");

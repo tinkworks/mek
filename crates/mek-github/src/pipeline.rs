@@ -19,6 +19,7 @@ use crate::rerun::{Again, KEPT, with_round, without_round};
 use crate::scrub::{scrub, scrub_tail_and_errors};
 use crate::summary;
 use crate::time;
+use crate::together;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use mek_core::clock::{Clock, lock};
@@ -467,8 +468,20 @@ pub(crate) fn section_end(failed: bool) -> &'static str {
 
 /// A call of the program, for the worker.
 enum Request {
-    Start { function: &'static str, arguments: Option<Value>, reply: oneshot::Sender<Result<JobId, String>> },
-    Wait { job: Option<JobId>, reply: oneshot::Sender<Result<Value, String>> },
+    Start {
+        function: &'static str,
+        arguments: Option<Value>,
+        reply: oneshot::Sender<Result<JobId, String>>,
+    },
+    Wait {
+        job: Option<JobId>,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    /// `together()`'s checks: a job for each.
+    Together {
+        arguments: Option<Value>,
+        reply: oneshot::Sender<Result<Vec<JobId>, String>>,
+    },
 }
 
 fn refuse(message: String) -> HostValue {
@@ -505,6 +518,45 @@ fn function(name: &'static str, requests: &mpsc::UnboundedSender<Request>) -> Du
             }
         },
         // A job that the program doesn't wait for has no answer when the run ends, so the run is red.
+        |_, _| async {},
+    )
+}
+
+/// `together()`: starts a job for each check, and waits for them all. Its value is the list of theirs, in order.
+fn together_function(requests: &mpsc::UnboundedSender<Request>) -> DurableFunction {
+    let (start, wait) = (requests.clone(), requests.clone());
+    DurableFunction::new(
+        move |args, _| {
+            let arguments = HostValue::array(args).to_json();
+            let (reply, answer) = oneshot::channel();
+            let sent = start.send(Request::Together { arguments, reply });
+            async move {
+                sent.map_err(|_| refuse(MEK_FAILED.to_owned()))?;
+                let jobs = answer.await.map_err(|_| refuse(MEK_FAILED.to_owned()))?.map_err(refuse)?;
+                Ok(Data::from(json!(jobs)))
+            }
+        },
+        move |data, _| {
+            // Every wait is asked for at once, so each check is posted as its job ends; a check named twice is one job,
+            // waited for once.
+            let jobs = data.to_json().as_array().cloned().unwrap_or_default();
+            let mut answers: Vec<(Option<JobId>, _)> = Vec::new();
+            for job in jobs.iter().map(Value::as_i64) {
+                if answers.iter().all(|(asked, _)| *asked != job) {
+                    let (reply, answer) = oneshot::channel();
+                    answers.push((job, wait.send(Request::Wait { job, reply }).map(|()| answer)));
+                }
+            }
+            async move {
+                let mut values = BTreeMap::new();
+                for (job, answer) in answers {
+                    let answer = answer.map_err(|_| refuse(MEK_FAILED.to_owned()))?;
+                    values.insert(job, answer.await.map_err(|_| refuse(MEK_FAILED.to_owned()))?.map_err(refuse)?);
+                }
+                let list = jobs.iter().map(|job| values.get(&job.as_i64()).cloned().unwrap_or_default()).collect();
+                Ok(HostValue::from_json(&Value::Array(list)))
+            }
+        },
         |_, _| async {},
     )
 }
@@ -1286,6 +1338,8 @@ struct Ran {
     failure: Option<Error>,
     /// Machine jobs on their way, by job: started when the call is made, so a program's calls run at once.
     machines: BTreeMap<JobId, tokio::task::JoinHandle<Result<Done, String>>>,
+    /// The machines `together()`'s checks share.
+    groups: Vec<together::Group>,
     /// The builds a partitioned `test()`'s shares wait for, by [`archive::key`] (#407).
     builds: archive::Builds,
     /// The specs computed at the call (`bazel()`'s, with its fetch phase), by job: a second attempt runs the same.
@@ -1314,7 +1368,8 @@ impl Context<'_> {
         let (requests, mut calls) = mpsc::unbounded_channel();
         let runtime = Runtime::make().limits(limits()).globals(move |_| {
             let names = FUNCTIONS.iter().chain(commands::MACHINE).map(|(name, _)| *name);
-            names.map(|name| (name, HostValue::from(function(name, &requests)))).collect::<Vec<_>>()
+            let own = [(together::NAME, HostValue::from(together_function(&requests)))];
+            names.map(|name| (name, HostValue::from(function(name, &requests)))).chain(own).collect::<Vec<_>>()
         });
         let options = ProgramOptions::new().run_id(self.held.run().to_string()).bindings([("change", self.change.clone())]);
         let program = runtime.program(source, &options);
@@ -1607,6 +1662,7 @@ impl Context<'_> {
             network: mek_machines::job::Network::None,
             handoff: None,
             round: self.round,
+            parts: Vec::new(),
         }
     }
 
@@ -1683,7 +1739,10 @@ impl Context<'_> {
     ) {
         match call {
             Request::Start { function, arguments, reply } => {
-                let _ = reply.send(self.start(function, arguments, ran).await);
+                let _ = reply.send(self.start(function, arguments, None, ran).await);
+            }
+            Request::Together { arguments, reply } => {
+                let _ = reply.send(self.together(arguments.as_ref(), ran).await);
             }
             Request::Wait { job: Some(id), reply }
                 if ran.jobs.get(&id).is_some_and(|job| job.function == "actions" && job.answer.is_none() && !self.idle(job)) =>
@@ -1726,7 +1785,90 @@ impl Context<'_> {
         ran.computed_ms = ran.computed_ms.saturating_add(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX));
     }
 
-    async fn start(&self, function: &str, given: Option<Value>, ran: &mut Ran) -> Result<JobId, String> {
+    /// `together()`'s call: a job for each check, as if the program had called it, and one machine for those with no
+    /// answer yet. Every check is looked at before a job is made of any.
+    async fn together(&self, given: Option<&Value>, ran: &mut Ran) -> Result<Vec<JobId>, String> {
+        let checked = together::checks(given).and_then(|checks| {
+            for (function, args) in &checks {
+                arguments(function, &options_for(function), Some(args.clone())).and_then(|args| validate_call(function, &args))?;
+            }
+            Ok(checks)
+        });
+        let checks = checked.inspect_err(|refused| ran.refused.push(refused.clone()))?;
+        let (mut ids, mut asked) = (Vec::new(), Vec::new());
+        for (function, args) in checks {
+            ids.push(self.start(function, Some(args), Some(&mut asked), ran).await?);
+        }
+        if !asked.is_empty() {
+            let (machine, waits) = self.dispatch_together(&asked);
+            let jobs = asked.iter().map(|job| job.id).collect();
+            ran.machines.extend(waits);
+            ran.groups.push(together::Group { jobs, machine, again: None });
+        }
+        Ok(ids)
+    }
+
+    /// One machine for `jobs`' checks, and what each job waits on.
+    fn dispatch_together(&self, jobs: &[Job]) -> (together::Machine, BTreeMap<JobId, tokio::task::JoinHandle<Result<Done, String>>>) {
+        let running = match (self.own, self.machines.clone()) {
+            // Before anything else, as in [`Self::dispatch`].
+            (false, _) => tokio::spawn(async { Err(NOT_FOR_A_FORK.to_owned()) }),
+            (true, None) => tokio::spawn(async { Err("this mek has no machines".to_owned()) }),
+            (true, Some(machines)) => match self.parts(jobs) {
+                Ok(spec) => {
+                    let tenant = self.repository.split('/').next().unwrap_or_default().to_ascii_lowercase();
+                    let (mint, id) = (self.mint.clone(), jobs.first().map_or_default(|job| job.id.to_string()));
+                    tokio::spawn(
+                        async move { machines.run(tenant, None, id, Size::PERFORMANCE_8X, archive::minted(spec, &mint).await?).await },
+                    )
+                }
+                Err(why) => tokio::spawn(async move { Err(why) }),
+            },
+        };
+        let machine = together::shared(running);
+        let waits = jobs.iter().enumerate().map(|(at, job)| (job.id, together::wait_for(machine.clone(), at, jobs.len()))).collect();
+        (machine, waits)
+    }
+
+    /// The spec of one machine that runs `jobs`' checks.
+    fn parts(&self, jobs: &[Job]) -> Result<Spec, String> {
+        let mut parts = Vec::new();
+        let mut limit_secs = 0;
+        for job in jobs {
+            let command = commands::command(&job.function, options_of(&job.arguments))?;
+            limit_secs = command.limit_secs.max(limit_secs);
+            parts.push(machine::Part {
+                function: job.function.clone(),
+                workspace: workspace(&job.arguments)?,
+                prepare: command.prepare,
+                argv: command.argv,
+                env: command.env,
+                runs_code: commands::runs_code(&job.function),
+            });
+        }
+        // What a `mek job` that knows no parts would run: it answers for none of them.
+        let none = commands::Command { prepare: Vec::new(), argv: vec!["false".to_owned()], env: BTreeMap::new(), limit_secs };
+        Ok(Spec { parts, ..self.spec(together::NAME, &json!([]), none) })
+    }
+
+    /// The second attempt at a machine job. The checks of a `together()` that got no answer go to one machine again.
+    fn dispatch_again(&self, job: &Job, ran: &mut Ran) -> tokio::task::JoinHandle<Result<Done, String>> {
+        if let Some(at) = ran.groups.iter().position(|group| group.jobs.contains(&job.id)) {
+            let jobs: Vec<Job> = ran.groups[at].unanswered().iter().filter_map(|id| ran.jobs.get(id).cloned()).collect();
+            if jobs.iter().any(|other| other.id == job.id) {
+                let waits = ran.groups[at].again.get_or_insert_with(|| self.dispatch_together(&jobs).1);
+                if let Some(running) = waits.remove(&job.id) {
+                    return running;
+                }
+            }
+        }
+        // The same spec as the first: `bazel()`'s fetch phase isn't rebuilt from the command alone.
+        let prepared = ran.prepared.get(&job.id).cloned();
+        self.dispatch(job, prepared, &mut ran.builds)
+    }
+
+    /// Makes the job of a call and starts its machine, unless `gather` takes the job to start with others.
+    async fn start(&self, function: &str, given: Option<Value>, gather: Option<&mut Vec<Job>>, ran: &mut Ran) -> Result<JobId, String> {
         let options = options_for(function);
         let checked = arguments(function, &options, given).and_then(|a| validate_call(function, &a).map(|()| a));
         let (checked, report) = match checked {
@@ -1787,6 +1929,10 @@ impl Context<'_> {
                 if job.answer.is_none() && job.machine && !self.idle(&job) && !ran.machines.contains_key(&id) {
                     if self.already_kept(&job, prepared.as_ref()).await {
                         ran.kept.insert(id);
+                    } else if let Some(gather) = gather {
+                        if gather.iter().all(|other| other.id != id) {
+                            gather.push(job.clone());
+                        }
                     } else {
                         if let Some(spec) = &prepared {
                             ran.prepared.insert(id, spec.clone());
@@ -1896,9 +2042,7 @@ impl Context<'_> {
             // with the job open, and the why of the first is lost. The store keeps the second's answer, whatever it is.
             Ok(again) if again.answer.is_none() && again.attempt > job.attempt => {
                 if again.machine {
-                    // The same spec as the first: `bazel()`'s fetch phase isn't rebuilt from the command alone.
-                    let prepared = ran.prepared.get(&job.id).cloned();
-                    let running = self.dispatch(&again, prepared, &mut ran.builds);
+                    let running = self.dispatch_again(&again, ran);
                     ran.machines.insert(again.id, running);
                 }
                 ran.jobs.insert(again.id, again);

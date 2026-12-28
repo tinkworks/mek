@@ -279,6 +279,25 @@ pub(crate) fn is_neutral(function: &str) -> bool {
     NEUTRAL.contains(&function)
 }
 
+/// What `together()` takes, for its refusals.
+pub(crate) const TOGETHER_TEXT: &str = "`check` with `locked: true`, `features`, `format`, `pythonTest`, `shellLint` and `textLint`";
+
+/// `function`'s name, if one machine may run it beside other checks (`together()`): a quick one that needs no slot, no
+/// `.git` and no target directory of its own.
+pub(crate) fn runs_together(function: &str, options: &Map<String, Value>) -> Option<&'static str> {
+    let quick = match function {
+        "check" => options.get("locked") == Some(&Value::Bool(true)),
+        "features" | "format" | "pythonTest" | "shellLint" | "textLint" => true,
+        _ => false,
+    };
+    MACHINE.iter().map(|(name, _)| *name).find(|name| quick && *name == function)
+}
+
+/// Whether `function`'s command runs code of the repository's, not only mek's tools on its files.
+pub(crate) fn runs_code(function: &str) -> bool {
+    function == "pythonTest"
+}
+
 /// Whether `function` needs a machine.
 pub(crate) fn is_machine(function: &str) -> bool {
     MACHINE.iter().any(|(name, _)| *name == function)
