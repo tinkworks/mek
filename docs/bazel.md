@@ -15,7 +15,25 @@ bazel test //crates/mek-core:unit    # one crate
 
 ## Using grotz
 
-Put grotz's address, key and name in `user.bazelrc` at the repository root. Git ignores that file; never
+On the computer that made the tenant with grotz's `tenant.sh`, which keeps its address and key in
+`~/.config/grotz/tenants` (or `$GROTZ_TENANT_DIR`), run this once in each checkout, worktrees included:
+
+```bash
+mek grotz login --tenant <tenant>                  # your own checkout
+mek grotz login --tenant <tenant> --client lane    # an agent's: reads the cache, uploads nothing it built itself
+```
+
+A repository whose scripts give Bazel one file for every checkout on the computer names it with `--output FILE`; then
+one login does for all of them.
+
+It works in any repository whose `.bazelrc` has the `cache` and `rbe` configs below and imports `user.bazelrc`. It
+asks no server, prints neither the address nor the key, and refuses where git doesn't ignore the file. Run it again
+after `tenant.sh rotate-key`. A tenant whose key mek derives (its `grotz` setting, [hosting.md](hosting.md)) has another
+key than `tenant.sh` made: the command can't know, and `rotate-key` there would shut mek's own jobs out. A lane's read-only cache is a convention, not enforced: the key is the same, and
+what runs on grotz with `--config=rbe` is stored there. Read-only tokens are
+[#272](https://github.com/tinkworks/mek/issues/272)'s second phase.
+
+Anywhere else, put grotz's address, key and name in `user.bazelrc` at the repository root by hand. Git ignores that file; never
 commit any of them: whoever knows the address can wake the machine, and the key lets them build on it.
 The last `<...>` says who is calling, so grotz's history shows it: `laptop`, `ci`, `lane` or `mek`.
 

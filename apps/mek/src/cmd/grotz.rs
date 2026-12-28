@@ -1,0 +1,433 @@
+//! `mek grotz login`: lets this checkout's Bazel use the tenant's grotz (docs/bazel.md, #272).
+//!
+//! It copies the address and the key grotz's `tenant.sh` keeps on this computer (`~/.config/grotz/tenants/TENANT`, or
+//! in `$GROTZ_TENANT_DIR`) into `user.bazelrc` at the top of the checkout, between two marks, and leaves every other
+//! line of that file alone; or into the file `--output` names, for a repository whose scripts give Bazel one file for
+//! every checkout on the computer. It asks no server, and says neither the address nor the key: whoever knows the address
+//! can wake the machine, and the key runs programs on it. So in a checkout it writes only what git
+//! ignores.
+
+use anyhow::{Context as _, bail, ensure};
+use std::fs::File;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+/// The file Bazel's `try-import %workspace%/user.bazelrc` reads.
+const FILE: &str = "user.bazelrc";
+
+const BEGIN: &str = "# mek grotz login: begin. Written again by each login; never commit it.";
+const END: &str = "# mek grotz login: end";
+
+/// Far more than a tenant's file or a `user.bazelrc` holds.
+const MAX_FILE: u64 = 1 << 20;
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Command {
+    /// Write the grotz address and key this computer keeps for a tenant to this checkout's `user.bazelrc`.
+    Login(LoginArgs),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct LoginArgs {
+    /// The tenant, as grotz's `tenant.sh` names it.
+    #[arg(long)]
+    tenant: String,
+    /// Who builds here. A lane (an agent's checkout) reads the cache and doesn't upload what it built itself.
+    #[arg(long, value_enum, default_value_t = Client::Laptop)]
+    client: Client,
+    /// The repository, OWNER/NAME, for grotz's history. Default: the git remote.
+    #[arg(long)]
+    repo: Option<String>,
+    /// The checkout. Default: the current directory's.
+    #[arg(long)]
+    worktree: Option<PathBuf>,
+    /// Write to this file instead of the checkout's `user.bazelrc`.
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+
+/// The last part of `x-grotz-client`, of those a computer of yours may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Client {
+    Laptop,
+    Lane,
+}
+
+pub(crate) fn run(command: Command) -> anyhow::Result<()> {
+    let Command::Login(a) = command;
+    let start = a.worktree.unwrap_or_else(|| PathBuf::from("."));
+    let repository = match a.repo {
+        Some(repo) => repo,
+        None => mek_cli::daemon::remote_repo(&start)?,
+    };
+    let repository = mek_cli::Repository::parse(&repository).context("the repository isn't OWNER/NAME: name it with --repo")?;
+    let access = Access::read(&tenants_dir()?, &a.tenant)?;
+    let path = match a.output {
+        Some(path) => path,
+        None => user_bazelrc(&start)?,
+    };
+    write(&path, &access.block(&repository, a.client))?;
+    eprintln!("{} has grotz's address and key for tenant {}, for Bazel's configs `cache` and `rbe`.", path.display(), a.tenant);
+    Ok(())
+}
+
+/// Where `tenant.sh` keeps its tenants.
+fn tenants_dir() -> anyhow::Result<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("GROTZ_TENANT_DIR")
+        .or_else(|| Some(var("HOME")?.join(".config/grotz/tenants")))
+        .context("no home directory is set: set GROTZ_TENANT_DIR to where grotz's tenant.sh keeps its tenants")
+}
+
+/// What opens a tenant's grotz. It has no `Debug`: neither part is for a log.
+struct Access {
+    app: String,
+    key: String,
+}
+
+impl Access {
+    /// Reads `tenant`'s file in `dir`. No error quotes the file.
+    fn read(dir: &Path, tenant: &str) -> anyhow::Result<Access> {
+        // tenant.sh's own rule. It also keeps the name inside `dir`.
+        let named = tenant.len() <= 64
+            && tenant.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && tenant.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+        ensure!(named, "a tenant's name is lowercase letters, digits, `-` and `_`, at most 64");
+        let path = dir.join(tenant);
+        let Some(text) = read(&path)? else {
+            bail!("this computer keeps no grotz tenant named {tenant}: {} isn't there", path.display());
+        };
+        let value = |name: &str| text.lines().filter_map(|l| l.strip_prefix(name)?.strip_prefix('=')).next_back().unwrap_or_default();
+        let (app, key) = (value("app"), value("key"));
+        // Both go into a file Bazel splits as a shell does, so nothing in them may mean anything there.
+        let ok = mek_core::grotz::valid_app(app) && !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric());
+        ensure!(ok, "{} has no grotz app and key that mek can read", path.display());
+        Ok(Access { app: app.to_owned(), key: key.to_owned() })
+    }
+
+    /// The lines between the marks, and the marks. `rbe` includes `cache` in each repository's `.bazelrc`.
+    fn block(&self, repository: &mek_cli::Repository, client: Client) -> String {
+        let Access { app, key } = self;
+        let (kind, reads_only) = match client {
+            Client::Laptop => ("laptop", ""),
+            Client::Lane => ("lane", "build:cache --noremote_upload_local_results\n"),
+        };
+        format!(
+            "{BEGIN}\n\
+             build:cache --remote_cache=grpcs://{app}.fly.dev\n\
+             build:cache --remote_header=x-grotz-key={key}\n\
+             build:cache --remote_header=x-grotz-client={repository}/{kind}\n\
+             {reads_only}\
+             build:rbe --remote_executor=grpcs://{app}.fly.dev\n\
+             {END}\n"
+        )
+    }
+}
+
+/// The `user.bazelrc` of the checkout `start` is in.
+fn user_bazelrc(start: &Path) -> anyhow::Result<PathBuf> {
+    let top = git(start, &["rev-parse", "--show-toplevel"]).context("not in a git checkout: name one with --worktree")?;
+    Ok(PathBuf::from(top).join(FILE))
+}
+
+/// Puts `block` in the file at `path`, for this user alone. Where `path` is a link, that is the file it leads to: several
+/// checkouts may share one.
+fn write(path: &Path, block: &str) -> anyhow::Result<()> {
+    let target = if path.is_symlink() {
+        path.canonicalize().with_context(|| format!("{} is a link that leads nowhere", path.display()))?
+    } else {
+        path.to_owned()
+    };
+    let path = target.as_path();
+    let name = path.file_name().and_then(|n| n.to_str()).context("the file to write has no name")?;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    private_dir(dir).with_context(|| format!("making {}", dir.display()))?;
+    let beside = if let Some(git_dir) = git(dir, &["rev-parse", "--absolute-git-dir"]) {
+        // A tracked file counts as not ignored, whatever .gitignore says.
+        ensure!(
+            git(dir, &["check-ignore", "--quiet", "--", name]).is_some(),
+            "git doesn't ignore {name} here, so the key could be committed: add it to .gitignore first"
+        );
+        // Git never commits its own directory, so what a killed run leaves there isn't in the checkout.
+        PathBuf::from(git_dir)
+    } else {
+        // Git also fails in a checkout it doesn't trust or can't read, and then nothing says what it ignores.
+        let dir = dir.canonicalize().with_context(|| format!("reading {}", dir.display()))?;
+        let checkout = dir.ancestors().find(|d| d.join(".git").exists());
+        ensure!(checkout.is_none(), "git can't say what it ignores in {}, so the key could be committed", dir.display());
+        dir
+    };
+    let old = read(path)?.unwrap_or_default();
+    let new = with_block(&old, block).with_context(|| path.display().to_string())?;
+    let beside = beside.join(format!("mek-{name}.{}", std::process::id()));
+    let done = write_private(&beside, new.as_bytes()).and_then(|()| std::fs::rename(&beside, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    done.with_context(|| format!("writing {}", path.display()))
+}
+
+/// Makes the folder `dir` if it isn't there, for this user alone. One that is there stays as it is.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// `old` with `block` in place of the one an earlier login wrote, else after its last line.
+fn with_block(old: &str, block: &str) -> anyhow::Result<String> {
+    let (before, after) = match old.split_once(BEGIN) {
+        None => (old, ""),
+        Some((before, rest)) => {
+            let (_, after) =
+                rest.split_once(END).context("the end of what an earlier `mek grotz login` wrote is missing: remove its lines")?;
+            (before, after.strip_prefix('\n').unwrap_or(after))
+        }
+    };
+    // Bazel sends a header once for each line that sets it, and grotz's proxy would see two keys.
+    ensure!(
+        ![before, after].iter().any(|part| part.contains("x-grotz-") || part.contains(BEGIN)),
+        "it already has grotz lines that `mek grotz login` didn't write: remove them, then run it again"
+    );
+    let newline = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+    Ok(format!("{before}{newline}{block}{after}"))
+}
+
+/// The text of the file at `path`, or `None` if there is none.
+fn read(path: &Path) -> anyhow::Result<Option<String>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut text = String::new();
+    file.take(MAX_FILE.saturating_add(1)).read_to_string(&mut text).with_context(|| format!("reading {}", path.display()))?;
+    ensure!(u64::try_from(text.len()).is_ok_and(|len| len <= MAX_FILE), "{} is too large", path.display());
+    Ok(Some(text))
+}
+
+/// Makes the file at `path`, which isn't there yet, for this user alone.
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+/// What `git` says in `dir`, or `None` if it fails. Of the repository `dir` is in, also when a hook runs this with
+/// another one in its environment.
+#[expect(clippy::disallowed_methods, reason = "only git knows what it ignores; a few calls in a command a person runs")]
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut command = std::process::Command::new("git");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+        command.env_remove(name);
+    }
+    let out = command.arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mek_testkit::Scratch;
+
+    const APP: &str = "grotz-0123456789ab";
+    const KEY: &str = "00aa11bb22cc33dd";
+
+    fn repository() -> mek_cli::Repository {
+        mek_cli::Repository::parse("acme/widgets").expect("a repository")
+    }
+
+    fn access(key: &str) -> Access {
+        Access { app: APP.to_owned(), key: key.to_owned() }
+    }
+
+    /// `mek grotz login` in `start`.
+    fn login(start: &Path) -> anyhow::Result<PathBuf> {
+        let path = user_bazelrc(start)?;
+        write(&path, &access(KEY).block(&repository(), Client::Laptop))?;
+        Ok(path)
+    }
+
+    /// A checkout whose `.gitignore` is `ignored`, and a folder in it.
+    fn checkout(scratch: &Scratch, ignored: &str) -> (PathBuf, PathBuf) {
+        let top = scratch.path().join("checkout");
+        let folder = top.join("a folder");
+        std::fs::create_dir_all(&folder).expect("folder");
+        git(&top, &["init", "--quiet"]).expect("git init");
+        // Not what this computer's user ignores everywhere.
+        git(&top, &["config", "core.excludesFile", "none"]).expect("git config");
+        std::fs::write(top.join(".gitignore"), ignored).expect("ignore");
+        (top, folder)
+    }
+
+    #[test]
+    fn a_tenants_file_is_read_as_tenant_sh_writes_it() {
+        let scratch = Scratch::new("grotz-tenants");
+        let write = |text: &str| std::fs::write(scratch.path().join("acme"), text).expect("write");
+        write(&format!("app={APP}\nkey={KEY}\nexecutors=grotz-exec-1,grotz-exec-2\n"));
+        let Ok(read) = Access::read(scratch.path(), "acme") else { panic!("not read") };
+        assert_eq!((read.app.as_str(), read.key.as_str()), (APP, KEY));
+
+        let refused = |tenant: &str| Access::read(scratch.path(), tenant).err().expect("refused").to_string();
+        assert!(refused("other").contains("no grotz tenant named other"));
+        for name in ["", "../acme", "Acme", "a/b", "-a", ".", &"a".repeat(65)] {
+            assert!(refused(name).starts_with("a tenant's name is"), "{name:?}");
+        }
+        for text in [
+            String::new(),
+            format!("app={APP}\n"),
+            format!("key={KEY}\n"),
+            format!("app=elsewhere\nkey={KEY}\n"),
+            format!("app={APP}\nkey={KEY} --config=evil\n"),
+            format!("app={APP}\nkey={KEY}#\n"),
+        ] {
+            write(&text);
+            let error = refused("acme");
+            assert!(error.contains("no grotz app and key") && !error.contains(APP) && !error.contains(KEY), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_laptop_uploads_what_it_builds_and_a_lane_does_not() {
+        let laptop = access(KEY).block(&repository(), Client::Laptop);
+        assert_eq!(
+            laptop,
+            format!(
+                "{BEGIN}\nbuild:cache --remote_cache=grpcs://{APP}.fly.dev\nbuild:cache --remote_header=x-grotz-key={KEY}\n\
+                 build:cache --remote_header=x-grotz-client=acme/widgets/laptop\nbuild:rbe --remote_executor=grpcs://{APP}.fly.dev\n{END}\n"
+            )
+        );
+        let lane = access(KEY).block(&repository(), Client::Lane);
+        assert!(lane.contains("x-grotz-client=acme/widgets/lane\nbuild:cache --noremote_upload_local_results\n"), "{lane}");
+    }
+
+    #[test]
+    fn a_login_changes_its_own_lines_only() {
+        let (one, two) = (access("one").block(&repository(), Client::Laptop), access("two").block(&repository(), Client::Lane));
+        assert_eq!(with_block("", &one).expect("new"), one);
+        assert_eq!(with_block("build --jobs=4", &one).expect("added"), format!("build --jobs=4\n{one}"));
+        let around = |block: &str| format!("build --jobs=4\n{block}test --test_output=all\n");
+        assert_eq!(with_block(&around(&one), &two).expect("replaced"), around(&two));
+        assert_eq!(with_block(&around(&two), &two).expect("again"), around(&two));
+    }
+
+    #[test]
+    fn lines_a_login_did_not_write_are_never_doubled_or_guessed_at() {
+        let block = access(KEY).block(&repository(), Client::Laptop);
+        let by_hand = "build:cache --remote_header=x-grotz-key=older\n";
+        for old in [by_hand.to_owned(), format!("{by_hand}{block}"), format!("{block}{by_hand}"), format!("{block}{block}")] {
+            let error = with_block(&old, &block).expect_err("two keys").to_string();
+            assert!(error.contains("didn't write") && !error.contains("older"), "{error}");
+        }
+        let cut = block.split_once(END).expect("an end").0;
+        assert!(with_block(cut, &block).expect_err("cut").to_string().contains("is missing"));
+    }
+
+    #[test]
+    fn the_file_is_at_the_top_for_this_user_alone_and_nothing_is_left_beside_it() {
+        let scratch = Scratch::new("grotz-login");
+        let (top, folder) = checkout(&scratch, "/user.bazelrc\n");
+        std::fs::write(top.join(FILE), "build --jobs=4\n").expect("older");
+        let path = login(&folder).expect("login");
+        assert_eq!(path.canonicalize().expect("path"), top.join(FILE).canonicalize().expect("path"));
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.starts_with("build --jobs=4\n") && text.contains(KEY), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777, 0o600);
+        }
+        login(&folder).expect("again");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
+        assert_eq!(git(&top, &["status", "--porcelain"]).as_deref(), Some("?? .gitignore"), "git sees no key");
+        let left = std::fs::read_dir(top.join(".git"))
+            .expect("list")
+            .filter(|e| e.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().starts_with("mek-")));
+        assert_eq!(left.count(), 0);
+    }
+
+    #[test]
+    fn a_checkout_that_could_commit_the_key_gets_none() {
+        let scratch = Scratch::new("grotz-tracked");
+        let (top, folder) = checkout(&scratch, "/other\n");
+        let refused = || login(&folder).expect_err("refused").to_string();
+        assert!(refused().contains("could be committed"));
+        assert!(!top.join(FILE).exists());
+        // Ignored, but tracked already.
+        std::fs::write(top.join(FILE), "build --jobs=4\n").expect("write");
+        git(&top, &["add", FILE]).expect("git add");
+        std::fs::write(top.join(".gitignore"), "/user.bazelrc\n").expect("ignore");
+        assert!(refused().contains("could be committed"));
+        assert_eq!(std::fs::read_to_string(top.join(FILE)).expect("read"), "build --jobs=4\n");
+    }
+
+    #[test]
+    fn an_output_outside_a_checkout_is_this_users_alone_in_a_folder_made_for_it() {
+        let scratch = Scratch::new("grotz-output");
+        assert_eq!(git(scratch.path(), &["rev-parse", "--git-dir"]), None, "scratch is outside every checkout");
+        let path = scratch.path().join("config/acme/grotz.bazelrc");
+        let block = access(KEY).block(&repository(), Client::Laptop);
+        for _ in 0..2 {
+            write(&path, &block).expect("write");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), block);
+        }
+        let folder = path.parent().expect("a folder");
+        assert_eq!(std::fs::read_dir(folder).expect("list").count(), 1, "nothing is left beside it");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |p: &Path| std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!((mode(folder), mode(&path)), (0o700, 0o600));
+        }
+    }
+
+    #[test]
+    fn an_output_in_a_checkout_must_be_ignored_too() {
+        let scratch = Scratch::new("grotz-output-in");
+        let (_, folder) = checkout(&scratch, "/user.bazelrc\n");
+        let path = folder.join("grotz.bazelrc");
+        let error = write(&path, "x").expect_err("refused").to_string();
+        assert!(error.contains("could be committed"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_checkout_git_cannot_read_gets_no_key() {
+        let scratch = Scratch::new("grotz-broken");
+        let (top, folder) = checkout(&scratch, "/user.bazelrc\n");
+        std::fs::write(top.join(".git/config"), "[broken").expect("break");
+        let path = folder.join("grotz.bazelrc");
+        let error = write(&path, "x").expect_err("refused").to_string();
+        assert!(error.contains("can't say what it ignores"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_and_the_file_it_leads_to_gets_the_key() {
+        let scratch = Scratch::new("grotz-link");
+        let (top, folder) = checkout(&scratch, "/user.bazelrc\n");
+        let shared = scratch.path().join("shared.bazelrc");
+        std::os::unix::fs::symlink(&shared, top.join(FILE)).expect("link");
+        assert!(login(&folder).expect_err("nothing there").to_string().contains("leads nowhere"));
+        std::fs::write(&shared, "build --jobs=4\n").expect("shared");
+        login(&folder).expect("login");
+        assert!(top.join(FILE).is_symlink());
+        let text = std::fs::read_to_string(&shared).expect("read");
+        assert!(text.starts_with("build --jobs=4\n") && text.contains(KEY), "{text}");
+
+        // The file it leads to is one git would commit.
+        let open = top.join("open.bazelrc");
+        std::fs::write(&open, "").expect("open");
+        std::fs::remove_file(top.join(FILE)).expect("unlink");
+        std::os::unix::fs::symlink(&open, top.join(FILE)).expect("link");
+        assert!(login(&folder).expect_err("refused").to_string().contains("could be committed"));
+        assert_eq!(std::fs::read_to_string(&open).expect("read"), "");
+    }
+}
