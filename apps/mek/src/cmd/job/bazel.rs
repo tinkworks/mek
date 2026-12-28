@@ -38,11 +38,12 @@ pub(super) fn lost_input(exit: Option<i32>, stderr: &str) -> bool {
     }
 }
 
-/// The file a tool's line says isn't there: what stands right before libc's words, or right after Java's. Another path on
-/// the line, as of the file that includes the missing one, isn't it.
+/// The file a tool's line says isn't there: what stands right before libc's words, or right after Java's, and after
+/// libc's as Python prints them. Another path on the line, as of the file that includes the missing one, isn't it.
 fn missing(line: &str) -> Option<&str> {
     let quoted = |c: char| c.is_whitespace() || "'\"`()".contains(c);
-    if let Some((_, after)) = line.split_once("NoSuchFileException: ") {
+    let after = ["NoSuchFileException: ", "No such file or directory: "].iter().find_map(|words| line.split_once(words));
+    if let Some((_, after)) = after {
         return after.split(quoted).find(|word| !word.is_empty());
     }
     let (before, _) = line.split_once("No such file or directory")?;
@@ -70,6 +71,7 @@ mod tests {
             "singlejar_local: mapped_file_posix.inc:42: open external/maven/a.jar:: No such file or directory\n",
             "cat: /home/job/.cache/bazel/_bazel_job/0a/execroot/_main/bazel-out/k8-opt/bin/a.txt: No such file or directory\n",
             "Exception in thread \"main\" java.nio.file.NoSuchFileException: bazel-out/k8-fastbuild/bin/a.dex\n",
+            "FileNotFoundError: [Errno 2] No such file or directory: 'bazel-out/k8-fastbuild/bin/a.txt'\n",
             "java.io.FileNotFoundException: external/maven/a.jar (No such file or directory)\n",
         ] {
             assert!(lost_input(Some(1), &format!("{ACTION}{lost}")), "{lost}");
