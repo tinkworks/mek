@@ -14,6 +14,9 @@ pipeline's calls run at once; the check is the report, with the log's end. Witho
 at once, at most 16 of them one repository's, so one waiting on a machine holds up no other and a busy repository
 leaves places for the rest.
 
+When the kernel killed processes for want of memory while the command ran, the log says how many
+(`apps/mek/src/cmd/job/memory.rs`).
+
 Every machine check says where its time went, from dispatch to answer, in one line: `start` (booking and the
 provider's calls), `boot and report` (what the machine's own phases leave: its boot and the report's way back),
 `spec`, `source` (a slot's checkout or the tarball), `ready` (handing the files to `job`, a slot's cache), the
@@ -22,7 +25,8 @@ the same numbers as `phases` and `timing`.
 
 What looks like a secret in a job's log or in its report's summary shows as `[masked]`: mek masks both before it
 stores the answer, and cuts the log to its last 48 KiB after that (`crates/mek-github/src/scrub.rs` lists what it
-looks for, and what stays though it looks alike). A private key's first line without its last hides the rest of the
+looks for, and what stays though it looks alike). When it cuts, the check also has the first lines before the cut that
+start with `ERROR:`, `FAILED:`, `FATAL:`, `error:` or `error[`: at most 6 KiB, 1,000 bytes of each. A private key's first line without its last hides the rest of the
 log, and the log then ends with a line that says so. It is no guarantee, so a job shouldn't print a secret. An answer
 stored by a mek before this is masked each time its summary is shown. A check already posted on GitHub stays as it was.
 

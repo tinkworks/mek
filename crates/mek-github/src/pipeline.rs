@@ -16,7 +16,7 @@ use crate::commands;
 use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
 use crate::rerun::{Again, KEPT, with_round, without_round};
-use crate::scrub::{scrub, scrub_tail};
+use crate::scrub::{scrub, scrub_tail_and_errors};
 use crate::summary;
 use crate::time;
 use futures_util::StreamExt;
@@ -97,6 +97,10 @@ fn options_for(function: &str) -> Vec<&'static str> {
 
 /// The most of a machine's log an answer keeps: its end, where the failure is.
 const LOG_TAIL: usize = 48 << 10;
+
+/// The most an answer keeps of the first errors in the part of a log that it leaves out: with [`LOG_TAIL`] it leaves
+/// some 4,700 characters of what `mek-runs` stores of a summary to the report's own words, usually one line.
+const LOG_ERRORS: usize = 6 << 10;
 
 /// In a machine job's value: its summary was masked before it was stored ([`scrub`]). An answer without it is from a
 /// mek before #550, or has no log.
@@ -1000,14 +1004,19 @@ fn mask_done(done: &Done) -> Masked {
     // Past its cap a log's last line ends anywhere, in the middle of a token too: it isn't shown.
     let whole =
         if done.dropped > 0 { done.log.iter().rposition(|b| *b == b'\n').map_or(0, |at| at.saturating_add(1)) } else { done.log.len() };
-    let (tail, cut) = scrub_tail(done.log.get(..whole).unwrap_or_default(), LOG_TAIL);
+    let (tail, cut, errors) = scrub_tail_and_errors(done.log.get(..whole).unwrap_or_default(), LOG_TAIL, LOG_ERRORS);
     let cut = match (done.dropped > 0, cut) {
         (true, _) => "The job wrote more than mek keeps, so the log's last lines aren't here.\n\n",
         (false, true) => "Only the end of the log is here.\n\n",
         (false, false) => "",
     };
     let said = done.report.as_ref().map_or_else(String::new, |r| scrub(&r.summary));
-    Masked { said, log: format!("{cut}{}", summary::fenced(&tail)) }
+    let errors = if errors.is_empty() {
+        String::new()
+    } else {
+        format!("The first errors from before the part below:\n\n{}\n", summary::fenced(&errors))
+    };
+    Masked { said, log: format!("{cut}{errors}{}", summary::fenced(&tail)) }
 }
 
 /// [`machine_answer`] with what the machine wrote masked off the async threads: a log is up to 8 MiB
@@ -3040,6 +3049,22 @@ mod tests {
             over: None,
             timing: mek_machines::dispatch::Timing::default(),
         }
+    }
+
+    /// simee's `bazel()` of 2026-12-28 19:26 UTC: one tool's notes filled the log's end, and the error was before them.
+    #[test]
+    fn the_first_errors_are_shown_when_the_logs_end_has_none_of_them() {
+        let notes = "Info in a.jar: defined twice\n".repeat(LOG_TAIL / 10);
+        let log = format!("ERROR: BUILD:3:1: Shrinking failed: (Exit 1)\n{notes}ERROR: Build did NOT complete successfully\n");
+        let summary = answered(&printed(log.into_bytes(), 0)).expect("an answer").summary;
+        let shown = summary.find("ERROR: BUILD:3:1: Shrinking failed: (Exit 1)\n").expect("the first error");
+        assert!(shown < summary.find("Info in a.jar").expect("the log's end"), "{summary:.300}");
+        assert!(summary.trim_end().trim_end_matches('`').trim_end().ends_with("ERROR: Build did NOT complete successfully"));
+        let many = "error: no\n".repeat(LOG_TAIL);
+        let summary = answered(&printed(many.into_bytes(), 0)).expect("an answer").summary;
+        assert!(summary.chars().count() < 60_000 && summary.trim_end().ends_with("```"), "all of it is stored");
+        let short = answered(&printed(b"error: no\n".to_vec(), 0)).expect("an answer").summary;
+        assert!(!short.contains("The first errors from"), "{short}");
     }
 
     /// Wherever the cut to the log's end goes through a token, no part of the token is shown (#550).
