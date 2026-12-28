@@ -62,7 +62,20 @@ fn limit_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/owners/{owner}/limits/{of}/log", get(limits::log))
 }
 
-/// People's accounts (`accounts`), only with `MEK_ACCOUNTS` set; `router` puts Access in front of them.
+/// Adds the account pages and routes: behind Access, and not at all without it, unless they are open.
+fn with_accounts(app: Router<AppState>, state: &AppState) -> Router<AppState> {
+    let Some(accounts) = &state.0.accounts else { return app };
+    let routes = account_routes(Router::new());
+    if accounts.is_open() {
+        app.merge(routes)
+    } else if state.0.access.is_some() {
+        app.merge(routes.route_layer(middleware::from_fn_with_state(state.clone(), crate::access::gate)))
+    } else {
+        app
+    }
+}
+
+/// People's accounts (`accounts`), only with `MEK_ACCOUNTS` set; `with_accounts` puts Access in front of them.
 fn account_routes(app: Router<AppState>) -> Router<AppState> {
     app.route("/account", get(account_pages::page))
         .route("/account/", get(account_pages::page))
@@ -232,14 +245,7 @@ pub fn router(state: AppState) -> Router {
     if state.0.sessions.is_some() {
         app = app.route("/api/sessions", get(sessions::list)).route("/api/sessions/{id}", get(sessions::get).put(sessions::put));
     }
-    if let Some(accounts) = &state.0.accounts {
-        let routes = account_routes(Router::new());
-        if accounts.is_open() {
-            app = app.merge(routes);
-        } else if state.0.access.is_some() {
-            app = app.merge(routes.route_layer(middleware::from_fn_with_state(state.clone(), crate::access::gate)));
-        }
-    }
+    app = with_accounts(app, &state);
     app.layer(
         ServiceBuilder::new()
             .layer(SetRequestIdLayer::new(REQUEST_ID, ids))
