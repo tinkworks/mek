@@ -35,13 +35,14 @@ pub(super) const RESTORING: &str = "mek-restore";
 /// be 32 GiB.
 const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry-max-time", "30"];
 
-/// Has curl end what it says on stderr with the last answer's HTTP status, for [`curl_ended`].
-pub(super) const STATUS: [&str; 2] = ["--write-out", "%{stderr}\nmek-http %{http_code}"];
+/// Has curl end what it says on stderr with the last answer's HTTP status, the bytes of it that came, and the bytes its
+/// `Content-Length` said, for [`curl_ended`].
+pub(super) const STATUS: [&str; 2] = ["--write-out", "%{stderr}\nmek-http %{http_code} %{size_download} %header{content-length}"];
 
 /// The start of the line [`STATUS`] adds.
 const STATUS_LINE: &str = "\nmek-http ";
 
-/// Why curl moved nothing.
+/// Why what curl was asked for isn't done.
 #[derive(Debug)]
 pub(super) struct CurlFailed {
     /// The last answer's status; 0 when there was none.
@@ -57,14 +58,20 @@ impl std::fmt::Display for CurlFailed {
 
 impl std::error::Error for CurlFailed {}
 
-/// Whether a curl started with [`STATUS`] did what it was asked: it exited 0 and the last answer was a 2xx. Its exit
-/// alone doesn't say: with `--fail` and `--retry`, macOS's 8.14.1 exits 0 on a 404 or a 403 (2026-12-28, Darwin 27), so
-/// a refused upload would count as saved. Nor does `--fail` mind a redirect that isn't followed.
+/// Whether a curl started with [`STATUS`] did what it was asked: it exited 0, the last answer was a 2xx, and all of it
+/// came. Its exit alone doesn't say: with `--retry`, macOS's 8.14.1 exits 0 after any failure it doesn't try again, such
+/// as a 404, a 403 or an answer cut off partway (2026-12-28, Darwin 27). A refused upload would count as saved, and half
+/// a file as fetched. Nor does `--fail` mind a redirect that isn't followed.
 pub(super) fn curl_ended(status: std::process::ExitStatus, stderr: &[u8]) -> Result<(), CurlFailed> {
     let stderr = String::from_utf8_lossy(stderr);
-    let (said, http) = stderr.rsplit_once(STATUS_LINE).unwrap_or((&stderr, ""));
-    let http = http.trim().parse().unwrap_or(0);
-    if status.success() && (200..300).contains(&http) { Ok(()) } else { Err(CurlFailed { http, said: said.trim().to_owned() }) }
+    let (said, answer) = stderr.rsplit_once(STATUS_LINE).unwrap_or((&stderr, ""));
+    let mut answer = answer.split_whitespace();
+    let http = answer.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let came = answer.next().and_then(|n| n.parse::<u64>().ok());
+    // None where the answer didn't say, or curl is older than 7.84 and can't.
+    let length = answer.next().and_then(|n| n.parse::<u64>().ok());
+    let whole = length.is_none() || length == came;
+    if status.success() && (200..300).contains(&http) && whole { Ok(()) } else { Err(CurlFailed { http, said: said.trim().to_owned() }) }
 }
 
 /// The most of a tool's messages that is kept, for the job's log.
@@ -626,29 +633,30 @@ mod tests {
         assert_eq!(n, 3);
     }
 
-    /// The exit of macOS's curl 8.14.1 after a refusal it was told to retry on is 0: the status it says decides, on every
-    /// system.
+    /// The exit of macOS's curl 8.14.1 is 0 after a failure it was told it may try again and didn't: what it says of the
+    /// answer decides, on every system.
     #[test]
-    fn an_exit_of_0_is_a_success_only_with_a_2xx() {
+    fn an_exit_of_0_is_a_success_only_with_all_of_a_2xx() {
         let ok = std::process::ExitStatus::default();
         let ended = |said: &str| curl_ended(ok, said.as_bytes()).map_err(|e| (e.http, e.to_string()));
-        assert_eq!(ended("\nmek-http 200"), Ok(()));
-        assert_eq!(ended("curl: (22) error: 503\n\nmek-http 206"), Ok(()), "a retry that worked");
+        for whole in ["200 7 7", "201 0 0", "200 7", "200 7 %header{content-length}", "204 0"] {
+            assert_eq!(ended(&format!("\nmek-http {whole}")), Ok(()), "{whole}");
+        }
+        assert_eq!(ended("curl: (22) error: 503\n\nmek-http 206 7 7"), Ok(()), "a retry that worked");
         let refused = "curl: (22) The requested URL returned error: 404";
-        assert_eq!(ended(&format!("{refused}\n\nmek-http 404")), Err((404, format!("curl failed: {refused}"))));
-        assert_eq!(ended("\nmek-http 302"), Err((302, "curl failed: HTTP status 302".to_owned())));
-        for silent in ["", "\nmek-http 000", "\nmek-http ", "mek-http 200"] {
+        assert_eq!(ended(&format!("{refused}\n\nmek-http 404 0 9")), Err((404, format!("curl failed: {refused}"))));
+        let cut_off = "curl: (18) end of response with 995 bytes missing";
+        assert_eq!(ended(&format!("{cut_off}\n\nmek-http 200 5 1000")), Err((200, format!("curl failed: {cut_off}"))));
+        assert_eq!(ended("\nmek-http 302 0 0"), Err((302, "curl failed: HTTP status 302".to_owned())));
+        for silent in ["", "\nmek-http 000 0 ", "\nmek-http ", "mek-http 200 0 0"] {
             assert_eq!(ended(silent).map_err(|(http, _)| http), Err(0), "{silent:?}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_curl_is_a_failure_whatever_the_status() {
-        use std::os::unix::process::ExitStatusExt as _;
-        let cut_off = std::process::ExitStatus::from_raw(18 << 8);
-        let e = curl_ended(cut_off, b"curl: (18) end of response\n\nmek-http 200").expect_err("cut off");
-        assert_eq!((e.http, e.to_string().as_str()), (200, "curl failed: curl: (18) end of response"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            let failed = std::process::ExitStatus::from_raw(23 << 8);
+            assert!(curl_ended(failed, b"\nmek-http 200 7 7").is_err(), "it couldn't write what came");
+        }
     }
 
     /// This system's curl against a store that refuses: nothing it was asked for counts as fetched, and nothing as saved.

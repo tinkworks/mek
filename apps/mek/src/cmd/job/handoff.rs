@@ -162,4 +162,26 @@ mod tests {
             assert!(refused.expect_err("refused").to_string().starts_with("curl failed: "));
         }
     }
+
+    /// Half an archive is not one: its command would fail as the repository's fault.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_cut_off_partway_is_not_fetched() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let scratch = mek_testkit::Scratch::new("job-handoff-cut");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let url = format!("http://{}/archive", listener.local_addr().expect("an address"));
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.expect("a request"));
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\nhalf").await.expect("sent");
+                stream.shutdown().await.expect("closed");
+            }
+        });
+        let cut_off = fetch(&url, &scratch.path().join("to"), scratch.path()).expect_err("4 of 1000 bytes");
+        server.abort();
+        assert!(cut_off.to_string().starts_with("curl failed: curl: (18)"), "{cut_off}");
+    }
 }
