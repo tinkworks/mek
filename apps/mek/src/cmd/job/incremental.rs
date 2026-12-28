@@ -50,9 +50,10 @@ fn read(argv: &[String]) -> (Vec<(&str, &str)>, &[String]) {
     if program.first().is_some_and(|p| p.starts_with('-')) { (Vec::new(), argv) } else { (set, program) }
 }
 
-/// Whether `argv`, with no `env` before it, builds with cargo: cargo itself, or mek's tool for the functions that run
-/// it more than once.
-fn builds(argv: &[String]) -> bool {
+/// Whether `argv` builds with cargo: cargo itself, or mek's tool for the functions that run
+/// it more than once. An `env NAME=VALUE...` before it is read past.
+pub(super) fn builds(argv: &[String]) -> bool {
+    let (_, argv) = read(argv);
     let argv: Vec<&str> = argv.iter().take(3).map(String::as_str).collect();
     matches!(argv.as_slice(), ["cargo", ..] | ["brrrlift", "cargo", ..] | ["mek", "tool", "coverage" | "features" | "rustdoc" | "with-cfg"])
 }
@@ -134,8 +135,8 @@ pub(super) fn drop_unnamed(target: &Path) -> std::io::Result<()> {
 /// Only the command itself is read, after an `env NAME=VALUE...`: a script that runs brrrlift gets `target`, as LLVM does.
 pub(super) fn where_kept(spec: &mut Spec, cache: Option<&Path>, cranelift: Option<&Path>) -> Option<PathBuf> {
     let cache = cache?;
-    let (set, program) = read(&spec.argv);
-    if !builds(program) || spec.env.contains_key(TARGET_DIR) || set.iter().any(|(name, _)| *name == TARGET_DIR) {
+    let (set, _) = read(&spec.argv);
+    if !builds(&spec.argv) || spec.env.contains_key(TARGET_DIR) || set.iter().any(|(name, _)| *name == TARGET_DIR) {
         return None;
     }
     let said = set.iter().rev().find(|(name, _)| *name == VARIABLE).map(|(_, value)| (*value).to_owned());
@@ -179,6 +180,20 @@ pub(super) fn stale(exit: Option<i32>, stderr: &str) -> Option<Stale> {
     let incremental = ["rustc_incremental", "dep graph", "dep-graph", "incremental compilation error", "failed to load disk-cached value"];
     (ice && incremental.iter().any(|s| stderr.contains(s)))
         .then(|| Stale { why: "rustc crashed on its incremental state", crates: BTreeSet::new() })
+}
+
+/// Whether a command's exit code and stderr say that a build ended for want of room. rustc's and cargo's own lines start
+/// the line, or are the cause cargo gives below them; a failing test's output is indented by nextest, so a test that
+/// prints one isn't run again.
+pub(super) fn out_of_room(exit: Option<i32>, stderr: &str) -> bool {
+    const FULL: &str = "No space left on device";
+    let mut cause = false;
+    exit.is_some_and(|code| code != 0)
+        && stderr.lines().any(|line| {
+            let said = line.contains(FULL) && (cause || !line.starts_with(char::is_whitespace));
+            cause = line == "Caused by:";
+            said
+        })
 }
 
 /// Whether a linker's line says that a symbol named `<name>.llvm.<number>` is missing. LLVM gives a crate's private item
@@ -517,6 +532,21 @@ mod tests {
             "",
         ] {
             assert_eq!(stale(Some(101), other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_the_builds_own_want_of_room_counts() {
+        for full in [
+            "rustc-LLVM ERROR: IO failure on output stream: No space left on device\nerror: could not compile `a`\n",
+            "error: failed to write /cache/target/a.rmeta: No space left on device (os error 28)\n",
+            "error: could not compile `a` (lib test)\n\nCaused by:\n  No space left on device (os error 28)\n",
+        ] {
+            assert!(out_of_room(Some(101), full), "{full}");
+            assert!(!out_of_room(Some(0), full) && !out_of_room(None, full), "it passed, or was killed");
+        }
+        for other in ["", "error[E0308]: mismatched types\n", "  stderr ───\n    write: No space left on device (os error 28)\n"] {
+            assert!(!out_of_room(Some(100), other), "{other}");
         }
     }
 

@@ -1616,6 +1616,58 @@ async fn mek_job_passes_on_a_slot_whose_last_job_was_stopped_as_it_compiled() {
     server.shutdown().await;
 }
 
+/// A build that fills its slot's volume beside what earlier builds left is run once more without that, and only when the
+/// volume is what filled. `df` and `cargo` are stand-ins: the volume has too little room while the old build is there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_builds_again_when_the_last_builds_output_left_too_little_room() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("mek-job-full");
+    let (server, board) = job_server(&scratch).await;
+    let (cache, bin) = (scratch.join("cache"), scratch.join("bin"));
+    let old = cache.join("target/ci/deps/old.rlib");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let write = |name: &str, script: String| {
+        std::fs::write(bin.join(name), script).expect("a stand-in");
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("executable");
+    };
+    write(
+        "cargo",
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then echo 'rustc-LLVM ERROR: IO failure on output stream: No space left on device' >&2; exit 101; fi\n\
+             echo built\n",
+            old.display()
+        ),
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    for (id, free_beside_it, builds_again) in [("eeeeee01", 1, true), ("eeeeee02", 50, false)] {
+        write(
+            "df",
+            format!(
+                "#!/bin/sh\nfree=80; [ -e '{}' ] && free={free_beside_it}\necho Filesystem\n\
+                 echo \"/dev/vdb 104857600 $(((100 - free) * 1048576)) $((free * 1048576)) 1% /cache\"\n",
+                old.display()
+            ),
+        );
+        std::fs::create_dir_all(old.parent().expect("a parent")).expect("target");
+        std::fs::write(&old, "an earlier build's").expect("the old build");
+        let mut spec = job_spec(&server, id, &["cargo", "build"], 60);
+        spec.env.insert("PATH".to_owned(), path.clone());
+        let posted = board.post(spec);
+        let mut command = job_command(&server, &scratch.join(id), id, &posted.token, Some(&cache));
+        command.env("PATH", &path);
+        let out = tokio::task::spawn_blocking(move || command.output().expect("mek job")).await.expect("join");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
+        let ending = if builds_again { mek_machines::job::Ending::Passed } else { mek_machines::job::Ending::Failed };
+        assert_eq!(report.ending, ending, "{id}: {report:?}\n{log}");
+        assert_eq!(log.contains("dropped target/ (1.0 GiB free then, 80.0 GiB now), running it once more"), builds_again, "{id}: {log}");
+        assert_eq!(old.exists(), !builds_again, "{id}");
+    }
+    server.shutdown().await;
+}
+
 /// `mek job` reads its spec, unpacks the source, runs the command with only the spec's environment,
 /// sends its output and reports how it ended, with each phase's time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

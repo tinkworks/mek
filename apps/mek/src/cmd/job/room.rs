@@ -126,6 +126,17 @@ fn discard(dir: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Drops the whole `target/` when the volume has less than a fifth free: after a build that ended for want of room,
+/// which [`make_room`] can't foresee (a version bump builds every crate again beside its old output). `None` when the
+/// volume has room, so it was another file system that filled, or when there was nothing to drop.
+pub(super) fn drop_target(cache: &Path, space: &mut dyn FnMut() -> Option<Space>) -> anyhow::Result<Option<Made>> {
+    let Some(before) = space().filter(|s| s.free < s.wanted(0)) else { return Ok(None) };
+    if !Rung::Target.drop_from(cache).context("dropping target/")? {
+        return Ok(None);
+    }
+    Ok(Some(Made { before, after: space().unwrap_or(before), dropped: vec![Rung::Target] }))
+}
+
 /// What [`make_room`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Made {
@@ -135,6 +146,11 @@ pub(super) struct Made {
 }
 
 impl Made {
+    /// What went for a build that filled the volume, and the room it made.
+    pub(super) fn filled(&self) -> String {
+        format!("{} ({} free then, {} now)", names(&self.dropped), gib(self.before.free), gib(self.after.free))
+    }
+
     /// A line for the job's log: nothing when nothing was needed.
     pub(super) fn line(&self) -> String {
         if self.dropped.is_empty() {
@@ -305,6 +321,22 @@ mod tests {
         assert!(!cache.join(HOME_CACHE).join("bazel").exists());
         assert!(cache.join(HOME_CACHE).join("bazel-repo").exists(), "the repository cache is dearer: still there");
         assert!(!cache.join(HOME_CACHE).join("bazel.dropped").exists(), "nothing half-deleted is left");
+    }
+
+    #[test]
+    fn a_build_that_filled_the_volume_loses_target_and_one_that_did_not_keeps_it() {
+        let scratch = Scratch::new("room-filled");
+        let cache = scratch.path();
+        kept(cache);
+        // 71 GiB used: of 100, 29 are free, so it was not this volume that filled.
+        assert_eq!(drop_target(cache, &mut volume(cache, 100 * GIB)).expect("measured"), None);
+        assert!(cache.join("target/debug/deps/liba.rlib").is_file());
+        let made = drop_target(cache, &mut volume(cache, 72 * GIB)).expect("dropped").expect("short");
+        assert_eq!((made.dropped, made.after.free / GIB), (vec![Rung::Target], 31));
+        assert!(!cache.join("target").exists() && cache.join(HOME_CACHE).join("bazel").is_dir());
+        file(&cache.join("git/pack"), 40 * GIB);
+        assert_eq!(drop_target(cache, &mut volume(cache, 72 * GIB)).expect("measured"), None, "nothing left to drop");
+        assert_eq!(drop_target(cache, &mut || None).expect("not measured"), None);
     }
 
     #[test]
