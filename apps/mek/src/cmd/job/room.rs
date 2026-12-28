@@ -110,20 +110,37 @@ pub(super) fn ladder(works_in_home_cache: bool) -> Vec<Rung> {
     }
 }
 
-/// Deletes `dir` whole or not at all when this is cut off: renamed beside itself first. Whether it was there.
-fn discard(dir: &Path) -> std::io::Result<bool> {
-    if std::fs::symlink_metadata(dir).is_err() {
-        return Ok(false);
-    }
+/// Deletes what a [`discard`] of `dir` that was cut off left, and gives the name it has.
+fn clear_leftover(dir: &Path) -> std::io::Result<PathBuf> {
     let name = dir.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
     let dropped = dir.with_file_name(format!("{name}.dropped"));
     match std::fs::remove_dir_all(&dropped) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(dropped),
+    }
+}
+
+/// Deletes `dir` whole or not at all when this is cut off: renamed beside itself first. What an earlier one left goes
+/// too, with `dir` there or not. Whether it was there.
+fn discard(dir: &Path) -> std::io::Result<bool> {
+    let dropped = clear_leftover(dir)?;
+    if std::fs::symlink_metadata(dir).is_err() {
+        return Ok(false);
     }
     std::fs::rename(dir, &dropped)?;
     std::fs::remove_dir_all(dropped)?;
     Ok(true)
+}
+
+/// Drops the whole `target/` when the volume has less than a fifth free: after a build that ended for want of room,
+/// which [`make_room`] can't foresee (a version bump builds every crate again beside its old output). `None` when the
+/// volume has room, so it was another file system that filled, or when there was nothing to drop.
+pub(super) fn drop_target(cache: &Path, space: &mut dyn FnMut() -> Option<Space>) -> anyhow::Result<Option<Made>> {
+    let Some(before) = space().filter(|s| s.free < s.wanted(0)) else { return Ok(None) };
+    if !Rung::Target.drop_from(cache).context("dropping target/")? {
+        return Ok(None);
+    }
+    Ok(Some(Made { before, after: space().unwrap_or(before), dropped: vec![Rung::Target] }))
 }
 
 /// What [`make_room`] did.
@@ -135,10 +152,15 @@ pub(super) struct Made {
 }
 
 impl Made {
+    /// What went for a build that filled the volume, and the room it made.
+    pub(super) fn filled(&self) -> String {
+        format!("{} ({} free then, {} now)", names(&self.dropped), gib(self.before.free), gib(self.after.free))
+    }
+
     /// A line for the job's log: nothing when nothing was needed.
     pub(super) fn line(&self) -> String {
         if self.dropped.is_empty() {
-            return format!("mek job: room: {} free on the volume: nothing dropped\n", gib(self.before.free));
+            return format!("mek job: room: {} free on the volume: nothing dropped\n", gib(self.after.free));
         }
         let names: Vec<&str> = self.dropped.iter().map(|r| r.name()).collect();
         format!(
@@ -162,6 +184,13 @@ pub(super) fn make_room(
 ) -> anyhow::Result<Option<Made>> {
     let Some(before) = space() else { return Ok(None) };
     let (mut now, mut dropped) = (before, Vec::new());
+    if now.free < now.wanted(need) {
+        // Of every rung, before the first: what nobody can use goes before what the next job can.
+        for rung in ladder {
+            clear_leftover(&rung.path(cache)).with_context(|| format!("clearing what was left of {}", rung.name()))?;
+        }
+        now = space().unwrap_or(now);
+    }
     for rung in ladder {
         if now.free >= now.wanted(need) {
             break;
@@ -305,6 +334,41 @@ mod tests {
         assert!(!cache.join(HOME_CACHE).join("bazel").exists());
         assert!(cache.join(HOME_CACHE).join("bazel-repo").exists(), "the repository cache is dearer: still there");
         assert!(!cache.join(HOME_CACHE).join("bazel.dropped").exists(), "nothing half-deleted is left");
+    }
+
+    #[test]
+    fn what_a_delete_that_was_cut_off_left_is_the_room_that_was_missing() {
+        // `target/`'s is the last rung's for a cargo job, and the output base's for a Bazel one is late too.
+        for (cargo, left) in [(true, "target.dropped/x"), (false, "home-cache/bazel.dropped/x"), (true, "home-cache.dropped/x")] {
+            let scratch = Scratch::new("room-leftover");
+            let cache = scratch.path();
+            file(&cache.join(left), 60 * GIB);
+            file(&cache.join(HOME_CACHE).join("bazel/_bazel_job/output"), 10 * GIB);
+            file(&cache.join("target/debug/incremental/a-1/data"), 5 * GIB);
+            let made = make_room(cache, &ladder(!cargo), 0, &mut volume(cache, 80 * GIB)).expect("no need").expect("measured");
+            assert!(made.dropped.is_empty() && made.after.free == 65 * GIB, "{left}: {made:?}");
+            assert!(!cache.join(left).exists() && cache.join(HOME_CACHE).join("bazel").exists(), "{left}");
+            assert!(cache.join("target/debug/incremental").exists(), "{left}: what is in use stays");
+        }
+    }
+
+    #[test]
+    fn a_build_that_filled_the_volume_loses_target_and_one_that_did_not_keeps_it() {
+        let scratch = Scratch::new("room-filled");
+        let cache = scratch.path();
+        kept(cache);
+        // 71 GiB used: of 100, 29 are free, so it was not this volume that filled.
+        assert_eq!(drop_target(cache, &mut volume(cache, 100 * GIB)).expect("measured"), None);
+        assert!(cache.join("target/debug/deps/liba.rlib").is_file());
+        let made = drop_target(cache, &mut volume(cache, 72 * GIB)).expect("dropped").expect("short");
+        assert_eq!((made.dropped, made.after.free / GIB), (vec![Rung::Target], 31));
+        assert!(!cache.join("target").exists() && cache.join(HOME_CACHE).join("bazel").is_dir());
+        // A delete that was cut off: `target/` is gone, and what it held isn't.
+        file(&cache.join("target.dropped/debug/deps/liba.rlib"), GIB);
+        file(&cache.join("git/pack"), 40 * GIB);
+        assert_eq!(drop_target(cache, &mut volume(cache, 72 * GIB)).expect("measured"), None, "nothing left to drop");
+        assert!(!cache.join("target.dropped").exists());
+        assert_eq!(drop_target(cache, &mut || None).expect("not measured"), None);
     }
 
     #[test]

@@ -193,7 +193,7 @@ async fn execute_in_target(spec: &mut Spec, dir: &Path, home: &Path, host: &Host
     if let Some(cache) = slot.as_deref().filter(|_| spec.function == "docs") {
         drop_docs(&cache.join("target"), host, mek);
     }
-    let ran = execute_kept(spec, target.as_deref(), dir, home, host, mek).await;
+    let ran = execute_kept(spec, target.as_deref(), slot.as_deref(), dir, home, host, mek).await;
     if let Some(target) = cranelift.as_deref().and_then(Path::parent) {
         host.end_job_processes();
         // The next Cranelift build drops it too.
@@ -289,21 +289,41 @@ fn ended(executed: anyhow::Result<Ran>, spec: &Spec) -> (Ending, Option<i32>, St
     }
 }
 
-/// [`execute`], and once more in what is left of the job's time when it failed on the state in `target`, the kept
-/// target directory of an incremental build, which is dropped first.
-async fn execute_kept(spec: &Spec, target: Option<&Path>, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<Ran> {
+/// [`execute`], and once more in what is left of the job's time when what a slot keeps failed it and not the code:
+/// the state in `target`, the kept target directory of an incremental build, or a build that filled the volume of
+/// `slot` beside what earlier ones left. What failed it is dropped first.
+async fn execute_kept(
+    spec: &Spec,
+    target: Option<&Path>,
+    slot: Option<&Path>,
+    dir: &Path,
+    home: &Path,
+    host: &Host,
+    mek: &Mek,
+) -> anyhow::Result<Ran> {
     let began = Instant::now();
     let ran = execute(spec, dir, home, host, mek).await?;
-    let (Some(target), Some(stale)) = (target, &ran.stale) else { return Ok(ran) };
-    host.end_job_processes();
-    let dropped = incremental::drop_state(target, stale);
+    let (why, dropped) = if let (Some(target), Some(stale)) = (target, &ran.stale) {
+        host.end_job_processes();
+        (stale.why, incremental::drop_state(target, stale).map(|()| "the incremental state".to_owned()).map_err(anyhow::Error::new))
+    } else if let Some(cache) = slot.filter(|_| ran.out_of_room && incremental::fills_target(&spec.argv)) {
+        host.end_job_processes();
+        let made = match room::drop_target(cache, &mut || room::space(cache)) {
+            Ok(None) => return Ok(ran),
+            Ok(Some(made)) => Ok(made.filled()),
+            Err(e) => Err(e),
+        };
+        ("the build filled the slot's volume (mek's limit, not the repository's)", made)
+    } else {
+        return Ok(ran);
+    };
     let left = spec.time_limit_secs.saturating_sub(began.elapsed().as_secs());
     let next = match &dropped {
-        Ok(()) if left > 0 => "dropped the incremental state, running it once more".to_owned(),
-        Ok(()) => "dropped the incremental state, but the job's time is up".to_owned(),
-        Err(e) => format!("dropping the incremental state failed: {e}"),
+        Ok(what) if left > 0 => format!("dropped {what}, running it once more"),
+        Ok(what) => format!("dropped {what}, but the job's time is up"),
+        Err(e) => format!("dropping what was kept failed: {e:#}"),
     };
-    mek_core::clock::lock(&mek.held).extend_from_slice(format!("mek job: {}: {next}\n", stale.why).as_bytes());
+    mek_core::clock::lock(&mek.held).extend_from_slice(format!("mek job: {why}: {next}\n").as_bytes());
     if dropped.is_err() || left == 0 {
         return Ok(ran);
     }
@@ -891,6 +911,8 @@ struct Ran {
     timed_out: bool,
     /// It failed on a kept target directory's state, as its stderr says, not on the code.
     stale: Option<incremental::Stale>,
+    /// The build in it ended for want of room.
+    out_of_room: bool,
 }
 
 /// What this host lets `mek job` do to keep a command in: who it is, and which tools it has.
@@ -1390,7 +1412,8 @@ async fn run_logged(
         let _ = r.join();
     }
     let exit = if timed_out { None } else { status.code() };
-    let stale = incremental::stale(exit, &String::from_utf8_lossy(&mek_core::clock::lock(&stderr)));
+    let said = String::from_utf8_lossy(&mek_core::clock::lock(&stderr)).into_owned();
+    let (stale, out_of_room) = (incremental::stale(exit, &said), incremental::out_of_room(exit, &said));
     let line = format!("mek job: `{}` took {:.2} s\n", shown.join(" "), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
     if flush == Flush::Later {
@@ -1401,7 +1424,7 @@ async fn run_logged(
         }
         let rest = std::mem::take(&mut *mek_core::clock::lock(&log));
         mek_core::clock::lock(&mek.held).extend_from_slice(&rest);
-        return Ok(Ran { exit, timed_out, stale });
+        return Ok(Ran { exit, timed_out, stale, out_of_room });
     }
     // The rest of the log, waited for a little: a mek that is restarting doesn't hold up the next command (a piece
     // it can't take is dropped either way, as the report still counts).
@@ -1420,7 +1443,7 @@ async fn run_logged(
         let over = held.len().saturating_sub(MAX_LOG);
         held.drain(..over);
     }
-    Ok(Ran { exit, timed_out, stale })
+    Ok(Ran { exit, timed_out, stale, out_of_room })
 }
 
 /// Reads `pipe` to its end into `log`, and its last [`incremental::MAX_STDERR`] bytes into `end`.
