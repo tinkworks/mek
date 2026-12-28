@@ -302,18 +302,18 @@ async fn execute_kept(
     mek: &Mek,
 ) -> anyhow::Result<Ran> {
     let began = Instant::now();
-    let ran = execute(spec, dir, home, host, mek).await?;
+    let ran = execute_measured(spec, slot, dir, home, host, mek).await?;
     let (why, dropped) = if let (Some(target), Some(stale)) = (target, &ran.stale) {
         host.end_job_processes();
         (stale.why, incremental::drop_state(target, stale).map(|()| "the incremental state".to_owned()).map_err(anyhow::Error::new))
-    } else if let Some(cache) = slot.filter(|_| ran.out_of_room && incremental::fills_target(&spec.argv)) {
+    } else if let Some(cache) = slot.filter(|_| ran.exit.is_some_and(|code| code != 0) && incremental::fills_target(&spec.argv)) {
         host.end_job_processes();
-        let made = match room::drop_target(cache, &mut || room::space(cache)) {
+        let made = match room::drop_target(cache, ran.out_of_room, &mut || room::space(cache)) {
             Ok(None) => return Ok(ran),
             Ok(Some(made)) => Ok(made.filled()),
             Err(e) => Err(e),
         };
-        ("the build filled the slot's volume (mek's limit, not the repository's)", made)
+        ("the slot's volume was too full for the build (mek's limit, not the repository's)", made)
     } else {
         return Ok(ran);
     };
@@ -327,7 +327,17 @@ async fn execute_kept(
     if dropped.is_err() || left == 0 {
         return Ok(ran);
     }
-    execute(&Spec { time_limit_secs: left, ..spec.clone() }, dir, home, host, mek).await
+    execute_measured(&Spec { time_limit_secs: left, ..spec.clone() }, slot, dir, home, host, mek).await
+}
+
+/// [`execute`], and on a slot a line in the log of the disk it left, passed or failed: with the figures before the fetch
+/// phase, what the build wrote.
+async fn execute_measured(spec: &Spec, slot: Option<&Path>, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<Ran> {
+    let ran = execute(spec, dir, home, host, mek).await;
+    if slot.is_some() {
+        mek_core::clock::lock(&mek.held).extend_from_slice(room::figures("after the command", slot).as_bytes());
+    }
+    ran
 }
 
 /// [`bazel_rc`] for a box run with a remote cache; a failure is a line in the log, and the run goes on without it.
@@ -845,6 +855,9 @@ enum Kept {
 /// cargo-xwin job on Bazel's slot take Bazel's key for an earlier cache of its own, and restore nothing.
 const KEPT: &str = ".cache/mek-fetch-keys";
 
+/// [`KEPT`] in the slot's [`HOME_CACHE`], which is what `~/.cache` links to.
+const KEPT_NAME: &str = "mek-fetch-keys";
+
 /// The file that records which key of `cache`'s directories the slot holds.
 fn kept_file(cache: &mek_machines::fetch::Cache, home: &Path) -> PathBuf {
     let name: String = cache.paths.join(",").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
@@ -1082,7 +1095,13 @@ impl Host {
         std::fs::create_dir_all(cache).with_context(|| format!("making {}", cache.display()))?;
         let works_in_home_cache = spec.fetch.cache.as_ref().is_some_and(|c| c.paths.iter().any(|p| p.starts_with(".cache")));
         let need = if spec.function == "bazel" { room::BAZEL_FREE } else { 0 };
-        let made = room::make_room(cache, &room::ladder(works_in_home_cache), need, &mut || room::space(cache))?;
+        let (reads, build) = match (incremental::fills_target(&spec.argv), works_in_home_cache) {
+            (true, false) => (room::Reads::Target, room::BUILD_FREE),
+            (true, true) => (room::Reads::TargetAndCache, room::BUILD_FREE),
+            (false, true) => (room::Reads::Bazel, 0),
+            (false, false) => (room::Reads::Target, 0),
+        };
+        let made = room::make_room(cache, &room::ladder(reads), need, build, &mut || room::space(cache))?;
         let note = made.map_or_default(|m| m.line());
         let rustup = cache.join("rustup");
         let seeded = match std::env::var_os("RUSTUP_HOME").map(PathBuf::from) {

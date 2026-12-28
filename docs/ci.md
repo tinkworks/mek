@@ -107,8 +107,8 @@ Anything else, an ordinary compile error or a failing test, fails as it would ha
 `mek job` does the same for the first two rows, and for a link that misses a symbol named `<name>.llvm.<number>` (a
 crate's object files are from two builds, which a job cancelled as it compiled can leave), where it builds incrementally in a target directory it keeps
 ([machines.md](machines.md#warm-slots)): it deletes every `incremental/` and the
-fingerprints of the crates named, and runs the command once more. For "No space left on device" on a slot's volume with
-less than a fifth free it deletes all of `target/`, and runs the command once more from cold.
+fingerprints of the crates named, and runs the command once more. When a build filled its slot's volume
+([machines.md](machines.md#warm-slots)) it deletes all of `target/`, and runs the command once more from cold.
 
 This repository's `ci.yml` sets `CARGO_INCREMENTAL=0`: its jobs all run on GitHub's hosted runners, from a restored
 cache.

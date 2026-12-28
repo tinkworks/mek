@@ -259,7 +259,9 @@ impl Slots {
     }
 
     /// A free slot of `repo` for a job of `kind`, now held: the one that last took a job of that kind when it is
-    /// free (its build is warm for the same target and features), else one that has taken none, else any.
+    /// free (its build is warm for the same target and features), else one that has taken none, else any. Of equal ones a
+    /// `bazel` job gets the last and any other job the first: Bazel's cache is larger than a cargo build, so the two
+    /// tend to slots of their own.
     pub fn take_for(&self, repo: &str, kind: &str) -> Option<Taken> {
         self.take_for_except(repo, kind, &BTreeSet::new())
     }
@@ -279,7 +281,7 @@ impl Slots {
             .iter_mut()
             .enumerate()
             .filter(|(n, s)| !s.busy && u8::try_from(*n).is_ok_and(|n| !skip.contains(&n)))
-            .min_by_key(|(n, s)| (rank(s), *n))?;
+            .min_by_key(|(n, s)| (rank(s), if kind.split(' ').next() == Some("bazel") { usize::MAX.saturating_sub(*n) } else { *n }))?;
         slot.busy = true;
         if !kind.is_empty() {
             slot.last = Some(kind.to_owned());
@@ -527,6 +529,21 @@ mod tests {
         assert_eq!(slots.take_for("o/r", "check").map(|t| t.n), Some(2), "a fresh one before another kind's");
         assert_eq!(slots.take_for("o/r", "lint").map(|t| t.n), Some(0));
         assert_eq!(slots.take_for("o/r", "lint"), None, "all busy");
+    }
+
+    #[test]
+    fn bazel_jobs_fill_the_slots_from_the_other_end() {
+        let slots = Slots::new(parse("o/r=4:10").expect("parse"));
+        let taken = |kind: &str| slots.take_for("o/r", kind).expect("a free slot");
+        let (a, b, c) = (taken("bazel {\"config\":\"ci\"}"), taken("test"), taken("bazel"));
+        assert_eq!((a.n, b.n, c.n), (3, 0, 2));
+        for t in [&a, &b, &c] {
+            slots.release(t, false);
+        }
+        assert_eq!(taken("bazel").n, 2, "the slot warm for it comes first");
+        assert_eq!(taken("lint").n, 1, "a fresh one");
+        assert_eq!(taken("lint --all").n, 0);
+        assert_eq!(taken("lint --all").n, 3, "any slot when no other is free");
     }
 
     #[test]

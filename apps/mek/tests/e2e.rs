@@ -1631,16 +1631,15 @@ async fn mek_job_builds_again_when_the_last_builds_output_left_too_little_room()
         std::fs::write(bin.join(name), script).expect("a stand-in");
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("executable");
     };
-    write(
-        "cargo",
-        format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then echo 'rustc-LLVM ERROR: IO failure on output stream: No space left on device' >&2; exit 101; fi\n\
-             echo built\n",
-            old.display()
-        ),
-    );
+    write("cargo", format!("#!/bin/sh\nif [ -e '{}' ]; then echo \"$SAYS\" >&2; exit 101; fi\necho built\n", old.display()));
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
-    for (id, free_beside_it, builds_again) in [("eeeeee01", 1, true), ("eeeeee02", 50, false)] {
+    let full = "rustc-LLVM ERROR: IO failure on output stream: No space left on device";
+    for (id, says, free_beside_it, builds_again) in [
+        ("eeeeee01", full, 1, true),
+        ("eeeeee02", full, 50, false),
+        ("eeeeee03", "error: could not compile `a`", 0, true),
+        ("eeeeee04", "error: could not compile `a`", 1, false),
+    ] {
         write(
             "df",
             format!(
@@ -1653,6 +1652,7 @@ async fn mek_job_builds_again_when_the_last_builds_output_left_too_little_room()
         std::fs::write(&old, "an earlier build's").expect("the old build");
         let mut spec = job_spec(&server, id, &["cargo", "build"], 60);
         spec.env.insert("PATH".to_owned(), path.clone());
+        spec.env.insert("SAYS".to_owned(), says.to_owned());
         let posted = board.post(spec);
         let mut command = job_command(&server, &scratch.join(id), id, &posted.token, Some(&cache));
         command.env("PATH", &path);
@@ -1662,7 +1662,9 @@ async fn mek_job_builds_again_when_the_last_builds_output_left_too_little_room()
         let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
         let ending = if builds_again { mek_machines::job::Ending::Passed } else { mek_machines::job::Ending::Failed };
         assert_eq!(report.ending, ending, "{id}: {report:?}\n{log}");
-        assert_eq!(log.contains("dropped target/ (1.0 GiB free then, 80.0 GiB now), running it once more"), builds_again, "{id}: {log}");
+        let retried = format!("dropped target/ ({free_beside_it}.0 GiB free then, 80.0 GiB now), running it once more");
+        assert_eq!(log.contains(&retried), builds_again, "{id}: {log}");
+        assert!(log.contains("mek job: disk after the command: "), "{id}: {log}");
         assert_eq!(old.exists(), !builds_again, "{id}");
     }
     server.shutdown().await;
