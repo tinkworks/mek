@@ -1588,15 +1588,23 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slots_cranelift_target_is_the_backends_that_brrrlift_path_names() {
-        use std::os::unix::fs::PermissionsExt as _;
         let scratch = mek_testkit::Scratch::new("cranelift-target");
         let (cache, home, bin) = (scratch.join("cache"), scratch.join("home"), scratch.join("bin"));
         for dir in [&cache.join("target/debug"), &home, &bin] {
             std::fs::create_dir_all(dir).expect("dirs");
         }
         let write = |name: &str, text: &str| std::fs::write(bin.join(name), text).expect("written");
-        write("brrrlift", "#!/bin/sh\nb=\"${0%/*}/backend\"\n[ \"$1\" = path ] && [ -s \"$b\" ] && echo \"$b\"\n");
-        std::fs::set_permissions(bin.join("brrrlift"), std::fs::Permissions::from_mode(0o755)).expect("executable");
+        // A shell writes it: were it open for writing here, another test's new child could still hold it so, and starting
+        // it would fail with `ETXTBSY` (docs/timing-tests.md, "Descriptors and forks").
+        let brrrlift = "#!/bin/sh\nb=\"${0%/*}/backend\"\n[ \"$1\" = path ] && [ -s \"$b\" ] && echo \"$b\"\n";
+        #[expect(clippy::disallowed_methods, reason = "writes the stand-in outside this process")]
+        let written = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" >\"$0\" && chmod 755 \"$0\""])
+            .arg(bin.join("brrrlift"))
+            .arg(brrrlift)
+            .status()
+            .expect("sh");
+        assert!(written.success(), "{written}");
         let host = plain_host();
         let mek = Mek::new("http://127.0.0.1:1", "a", "t").expect("a client nothing is sent with");
         let spec = |argv: &[&str]| -> Spec {
