@@ -110,15 +110,20 @@ pub(super) fn ladder(works_in_home_cache: bool) -> Vec<Rung> {
     }
 }
 
-/// Deletes `dir` whole or not at all when this is cut off: renamed beside itself first. What an earlier one left goes
-/// too, with `dir` there or not. Whether it was there.
-fn discard(dir: &Path) -> std::io::Result<bool> {
+/// Deletes what a [`discard`] of `dir` that was cut off left, and gives the name it has.
+fn clear_leftover(dir: &Path) -> std::io::Result<PathBuf> {
     let name = dir.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
     let dropped = dir.with_file_name(format!("{name}.dropped"));
     match std::fs::remove_dir_all(&dropped) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(dropped),
     }
+}
+
+/// Deletes `dir` whole or not at all when this is cut off: renamed beside itself first. What an earlier one left goes
+/// too, with `dir` there or not. Whether it was there.
+fn discard(dir: &Path) -> std::io::Result<bool> {
+    let dropped = clear_leftover(dir)?;
     if std::fs::symlink_metadata(dir).is_err() {
         return Ok(false);
     }
@@ -155,7 +160,7 @@ impl Made {
     /// A line for the job's log: nothing when nothing was needed.
     pub(super) fn line(&self) -> String {
         if self.dropped.is_empty() {
-            return format!("mek job: room: {} free on the volume: nothing dropped\n", gib(self.before.free));
+            return format!("mek job: room: {} free on the volume: nothing dropped\n", gib(self.after.free));
         }
         let names: Vec<&str> = self.dropped.iter().map(|r| r.name()).collect();
         format!(
@@ -179,15 +184,21 @@ pub(super) fn make_room(
 ) -> anyhow::Result<Option<Made>> {
     let Some(before) = space() else { return Ok(None) };
     let (mut now, mut dropped) = (before, Vec::new());
+    if now.free < now.wanted(need) {
+        // Of every rung, before the first: what nobody can use goes before what the next job can.
+        for rung in ladder {
+            clear_leftover(&rung.path(cache)).with_context(|| format!("clearing what was left of {}", rung.name()))?;
+        }
+        now = space().unwrap_or(now);
+    }
     for rung in ladder {
         if now.free >= now.wanted(need) {
             break;
         }
         if rung.drop_from(cache).with_context(|| format!("dropping {}", rung.name()))? {
             dropped.push(*rung);
+            now = space().unwrap_or(now);
         }
-        // Whatever it said: what a delete that was cut off left goes too, and is room.
-        now = space().unwrap_or(now);
     }
     let made = Made { before, after: now, dropped };
     anyhow::ensure!(
@@ -327,14 +338,18 @@ mod tests {
 
     #[test]
     fn what_a_delete_that_was_cut_off_left_is_the_room_that_was_missing() {
-        let scratch = Scratch::new("room-leftover");
-        let cache = scratch.path();
-        file(&cache.join(HOME_CACHE).join("bazel.dropped/output"), 60 * GIB);
-        file(&cache.join(HOME_CACHE).join("bazel-repo/content_addressable/x"), 10 * GIB);
-        file(&cache.join("target/debug/deps/liba.rlib"), 5 * GIB);
-        let made = make_room(cache, &ladder(false), 0, &mut volume(cache, 80 * GIB)).expect("no need").expect("measured");
-        assert!(made.dropped.is_empty() && made.after.free == 65 * GIB, "{made:?}");
-        assert!(cache.join(HOME_CACHE).join("bazel-repo").exists() && cache.join("target").exists(), "what is in use stays");
+        // `target/`'s is the last rung's for a cargo job, and the output base's for a Bazel one is late too.
+        for (cargo, left) in [(true, "target.dropped/x"), (false, "home-cache/bazel.dropped/x"), (true, "home-cache.dropped/x")] {
+            let scratch = Scratch::new("room-leftover");
+            let cache = scratch.path();
+            file(&cache.join(left), 60 * GIB);
+            file(&cache.join(HOME_CACHE).join("bazel/_bazel_job/output"), 10 * GIB);
+            file(&cache.join("target/debug/incremental/a-1/data"), 5 * GIB);
+            let made = make_room(cache, &ladder(!cargo), 0, &mut volume(cache, 80 * GIB)).expect("no need").expect("measured");
+            assert!(made.dropped.is_empty() && made.after.free == 65 * GIB, "{left}: {made:?}");
+            assert!(!cache.join(left).exists() && cache.join(HOME_CACHE).join("bazel").exists(), "{left}");
+            assert!(cache.join("target/debug/incremental").exists(), "{left}: what is in use stays");
+        }
     }
 
     #[test]
