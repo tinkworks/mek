@@ -382,6 +382,15 @@ The checks run in stages, by how much of the repository's code they can run (`co
 | 2 | `check` with `locked: true`, `features` | what `.cargo/config.toml` names, such as a `rustc-wrapper`, in their `prepare` too |
 | 3 | `goTest`, `pythonLint`, `pythonTest` | their tests. `go vet`, part of `goTest`, runs none of it, but gives C in a package to gcc with the flags its `#cgo` lines ask for. `pythonLint` runs the programs `uv.lock` names, from where it says, and mypy the plugins its configuration names; in its `prepare`, uv may run the project's build backend |
 
+`mek tool shell-lint` starts its longest calls first and gives shellcheck one script a call, as many at once as there are
+processors; the log keeps the scripts' order. It cut them into one equal number for each processor before, and the scripts that
+source a long one, neighbors by name, shared a call. On simee's 361 scripts (d31b6bf) shellcheck 0.12.0 takes 75.3 s of
+processor time, 75 s in one call as in 361. On 8 processors the longest of the old calls was 30.5 s of it, and all of them
+end after 9.4 s with a call each: the processor time of each script on an M-series Mac, 2026-12-29 (`shellcheck <script>`
+under `wait4`), laid out on 8 processors by calculation, not timed on a machine. Without `external-sources=true` in the root's
+`.shellcheckrc`, or with another configuration that may differ, the calls stay as they were: shellcheck then reports
+SC1091 for a source that isn't in its own call.
+
 In each stage first `prepare` runs, with the network, one check after another (a command that several checks of a
 workspace name runs once), then the commands, all at once, each with no network. Every process of the job user is stopped
 before the next stage, its `prepare` included, starts. So a check can't change the answer of one in an earlier stage, and

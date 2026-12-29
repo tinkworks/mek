@@ -12,6 +12,8 @@ mek_library(
         "machine/go.rs",
         "machine/listed-packages.txt",
         "machine/packages.txt",
+        "machine/shell_inputs.rs",
+        "machine/shell_lint.rs",
         "machine/tool.rs",
         "machine/toolchains.txt",
         "machine/tools.sha256",
