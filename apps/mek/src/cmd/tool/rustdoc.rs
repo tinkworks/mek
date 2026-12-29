@@ -35,7 +35,8 @@ use serde_json::Value;
 
 use super::{exit_of, process};
 
-/// The environment variable that makes `mek` act as `rustdoc` for cargo, set only on the cargo `mek tool rustdoc` runs.
+/// The environment variable that makes `mek` act as `rustdoc` for cargo, set only on the command of each `mek tool
+/// rustdoc` run. With a `cfg` that command is `mek tool with-cfg`, which hands it on to cargo ([`wrapper`]).
 pub(crate) const WRAP_ENV: &str = "MEK_RUSTDOC_WRAPPER";
 
 /// The start of the flag that differs in each run, `--cfg=mek_rustdoc_run="<id>"`, so cargo asks the wrapper about
@@ -92,10 +93,14 @@ fn strings(value: Option<&Value>) -> Option<Vec<String>> {
     value?.as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect()
 }
 
-/// What `mek` does when cargo runs it as `rustdoc`; `None` when it isn't (no [`WRAP_ENV`]).
+/// What `mek` does when cargo runs it as `rustdoc`; `None` when it isn't: no [`WRAP_ENV`], or a command of mek's own
+/// with it (`mek tool with-cfg`), told apart by `tool`, which cargo never gives `rustdoc`.
 pub(crate) fn wrapper() -> Option<u8> {
     std::env::var_os(WRAP_ENV)?;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "tool") {
+        return None;
+    }
     let code = match asked(&args) {
         Asked::Crate(args) => wrap(&args),
         Asked::Version => real(&args).status().map(exit_of).map_err(anyhow::Error::from),
