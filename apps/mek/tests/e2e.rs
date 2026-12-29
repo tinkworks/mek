@@ -5297,8 +5297,7 @@ fn mek_tool_rustdoc_with_a_cfg_lints_through_with_cfg() {
     let scratch = mek_testkit::Scratch::new("rustdoc-with-cfg");
     let root = rustdoc_fixture(&scratch);
     let lib = root.join("crates/clean/src/lib.rs");
-    let bin = std::path::PathBuf::from(mek_bin());
-    let bin = bin.parent().expect("mek's directory").to_path_buf();
+    let bin = mek_bin().parent().expect("mek's directory").to_path_buf();
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH")))).expect("PATH");
     let argv = ["mek", "tool", "with-cfg", "--cfg", "flag", "--", "cargo", "doc", "--locked", "--offline", "--no-deps", "-p", "clean"];
