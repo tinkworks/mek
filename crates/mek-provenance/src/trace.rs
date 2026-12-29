@@ -320,7 +320,7 @@ fn acts() -> Gen<Vec<Act>> {
     gens::vec(act, 10..=40)
 }
 
-/// Needs the `tlala` that `TLALA` names, so it is ignored: `scripts/verify.sh trace` runs it.
+/// Needs the `tlala` that `TLALA` names, so it is ignored: `scripts/verify.sh trace` and a step of CI run it.
 #[test]
 #[ignore = "needs tlala: scripts/verify.sh trace"]
 fn the_logs_runs_keep_to_the_spec() {

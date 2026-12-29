@@ -10,7 +10,7 @@
 #   scripts/verify.sh [--require] kani [crate...]   Kani harnesses (default: every crate with one)
 #   scripts/verify.sh [--require] aeneas            matching.rs translated again, and its proofs
 #
-# trace needs tlala (https://github.com/tinkworks/tlala) with `tlala trace`: $TLALA, or on PATH.
+# trace downloads the pinned tlala (ci/tools.txt, https://github.com/tinkworks/tlala), or set TLALA to one.
 # TLC needs java; the pinned tla2tools.jar (ci/tools.txt, SHA-256 in ci/tools.sha256) is
 # downloaded to target/tools/ on first use, or set TLA2TOOLS to a jar. Kani: `cargo install
 # --locked kani-verifier@<ci/tools.txt version> && cargo kani setup`. Everything they write goes
@@ -137,9 +137,12 @@ case "$cmd" in
     if [[ "$cmd" == tla-all ]]; then tla true; else tla false; fi
     ;;
   trace)
-    TLALA=${TLALA:-$(command -v tlala)} || missing trace tlala
+    if [[ -z "${TLALA:-}" ]]; then
+      TLALA=$(scripts/ci/pinned-binary.sh tinkworks/tlala) || { echo "trace: no tlala" >&2; exit 1; }
+      # Tests run in their crate's directory.
+      TLALA="$PWD/$TLALA"
+    fi
     export TLALA
-    "$TLALA" trace --help >/dev/null 2>&1 || { echo "trace: $TLALA has no \`trace\` command" >&2; exit 1; }
     mkdir -p target
     cargo test --locked -p mek-provenance --lib -- --ignored --exact trace::the_logs_runs_keep_to_the_spec --nocapture | tee target/trace.log
     # A test that was renamed or lost its `ignore` would run nothing and pass.

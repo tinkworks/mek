@@ -6,4 +6,3 @@ crates/              # e2e walks every Rust source for compile-time manifest dir
 ci/Dockerfile        # e2e checks that fly.toml's dockerfile exists and builds the app
 clippy.toml          # e2e checks its msrv
 ci/runtime-reads.txt # mek-classify reads these declarations
-!docs/verification/Provenance.tla # its reader, mek-provenance's trace test, is ignored in CI: `scripts/verify.sh trace` runs it

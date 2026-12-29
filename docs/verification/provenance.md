@@ -191,7 +191,8 @@ Where the code and the spec differ:
 - The server around the log (`mek-server`'s `provenance.rs`, its store, two meks at once) isn't in these runs, and in them each
   response has one tool call.
 
-It needs a tlala with `trace`, which no release has yet, so it is run by hand: `TLALA=<path> scripts/verify.sh trace`.
+CI runs it on every change to Rust code or to the spec, at a fixed seed, with the tlala that `ci/tools.txt` pins. By hand:
+`scripts/verify.sh trace`, at a random seed, or `PBT_MAX_RUNS=4000 scripts/verify.sh trace` for more runs.
 
 ## Lean: `provenance-lean/Provenance.lean`
 
