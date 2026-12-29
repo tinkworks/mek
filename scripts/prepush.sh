@@ -32,7 +32,7 @@ step_cmd() {
     unsafe) echo "scripts/check-unsafe.sh" ;;
     deny) echo "cargo deny --locked check" ;;
     shear) echo "cargo shear" ;;
-    # The pinned release (ci/tools.txt); compiles nothing. Its findings are a part of clippy's.
+    # The pinned release (ci/tools.txt); compiles nothing. It has fewer lints than clippy, and can report what clippy accepts.
     nagz) echo "nagz=\$(scripts/ci/pinned-binary.sh tinkworks/nagz) && \"\$nagz\" . --base \"\${PREPUSH_BASE:-origin/main}\" -D warnings" ;;
     clippy) echo "cargo clippy --locked --all-targets --profile ci -- -D warnings" ;;
     clippy-all-features) echo "cargo clippy --locked --all-targets --all-features --profile ci -- -D warnings" ;;
