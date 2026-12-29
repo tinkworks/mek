@@ -90,7 +90,7 @@ aeneas() {
 
 # tlala on each config; its exit status is non-zero on a violation, a deadlock or a spec it can't check.
 tla() {
-  local all=$1 cfg base spec failed=0
+  local all=$1 cfg base spec failed=0 checked=0
   find_tlala
   for cfg in docs/verification/*.cfg; do
     base=$(basename "$cfg" .cfg)
@@ -99,9 +99,11 @@ tla() {
     [[ "$base" == *.trace ]] && continue
     [[ "$base" == "$spec" || "$all" == true ]] || continue
     echo "== tlala check $cfg"
+    checked=$((checked + 1))
     # On a violation it prints the counterexample.
     "$TLALA" check "docs/verification/$spec.tla" --config "$cfg" 2>&1 || failed=1
   done
+  ((checked)) || { echo "tla: no config to check in docs/verification/" >&2; return 1; }
   return $failed
 }
 
