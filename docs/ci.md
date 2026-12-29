@@ -65,21 +65,27 @@ migrations itself, and pgmig is no dependency. It fails when:
 - the up or the down doesn't apply, or the down doesn't give back the schema from before the up: it
   prints what is still missing. The tests' round trip only sees that everything is gone at the end;
 - the up can break the version before it (AGENTS.md): it drops or renames a table, a column, a view, a
-  function or a sequence, changes a column's type, makes a column required, or adds a required one without a default. Where
-  that is safe, say why in the up: `-- breaks the version before: <why it is safe>`;
+  function or a sequence, changes a column's type, makes a column required, or adds a required one
+  without a default. It also may not drop a primary key or a unique index or constraint, which
+  `ON CONFLICT` needs, nor an identity or a default, even of a column that can be null: the version before
+  would write a null there. Where that is safe, say why in the up:
+  `-- breaks the version before: <why it is safe>`;
+- a new migration's number isn't above every merged one's: databases past it would skip it;
 - a merged up makes another schema than it did: databases already past it never run it again.
   Rewording its comments is fine.
 
 What it doesn't see, with pgmig 0.2.1:
 
-- triggers, policies, row security, grants and rows: a down that leaves one passes;
+- triggers, policies, row security, grants and rows: a down that leaves one passes, and so does a merged
+  up edited to change only those;
 - a lock that blocks a busy table, such as a plain `CREATE INDEX`: pgmig has no lock rules yet;
 - `CREATE INDEX CONCURRENTLY` beside another statement: Postgres refuses it, as mek sends a file in one
   go, so the `rust` job's tests on Postgres catch it. pgmig's `migrate validate` would refuse it in a file of
   its own too, where it works;
 - a new `CHECK` or unique index that the version before, or the rows already there, don't meet.
 
-`migrate lint` isn't used: of the rules above it has only `destructive/drop-table`, and it took 26 s for one
+`migrate lint` isn't used: of the rules above it has only the dropped table, the
+number and the edited up, where it refuses a reworded comment too, and it took 26 s for one
 new migration where `schema diff` took 3 s. The whole script took 6 s for one migration, and 100 s of CPU time for all 32
 (`scripts/ci/migrations.sh --all`), which all pass: on an Apple silicon Mac, 2026-12-29, pgmig 0.2.1.
 

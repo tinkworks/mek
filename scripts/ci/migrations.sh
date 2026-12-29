@@ -9,10 +9,12 @@
 #
 # - The up and the down apply, and the down gives back the schema from before the up.
 # - The up leaves the version before it working (AGENTS.md): it drops or renames no table, column,
-#   view, function or sequence, changes no column's type and makes no column required. Where that is
-#   safe, the up says why, on a line of its own: `-- breaks the version before: <why it is safe>`.
+#   view, function or sequence, drops no default, identity, primary key or unique index (`ON CONFLICT`
+#   needs it), changes no column's type and makes no column required. Where that is safe, the up says
+#   why, on a line of its own: `-- breaks the version before: <why it is safe>`.
+# - A new migration's number is above every merged one's: databases past it would skip it.
 # - A merged up still makes the same schema: a database already past it never runs it again. Its
-#   comments may change.
+#   comments may change; so may its rows and triggers, which pgmig doesn't see.
 #
 # pgmig 0.2.1 doesn't see triggers, policies, grants or rows, so a down that leaves one passes
 # (docs/ci.md, "Migrations"). Nothing else checks this, so a failed download fails the job. Rerun it.
@@ -58,13 +60,18 @@ diff_schemas() {
 }
 
 breaking='.changes[] | .data as $d
-  | (($d.table.name? | objects) // $d.table? // $d.name? // $d.function?) as $on
+  | (($d.table.name? | objects) // $d.table? // $d.name? // $d.function? // $d.from?) as $on
   | select((.kind | IN("drop_table", "drop_column", "drop_view", "drop_materialized_view", "drop_function",
-      "drop_procedure", "drop_sequence", "drop_schema", "alter_column_type", "set_not_null"))
+      "drop_procedure", "drop_sequence", "drop_schema", "alter_column_type", "set_not_null",
+      "drop_default", "drop_identity", "rename_table", "rename_column", "rename_sequence"))
+    or (.kind == "drop_index" and $d.index.unique)
+    or (.kind == "drop_constraint" and ($d.constraint.kind | IN("unique", "primary_key")))
     or (.kind == "add_column" and $d.column.not_null and $d.column.default == null and $d.column.identity == null
       and $d.column.generated == null))
   | if .kind == "add_column" then "add a required column \($d.column.name) without a default" else .kind end
-    + (($on | objects | " on \(.name)") // "") + (($d.column | strings | " \(.)") // "")'
+    + (($on | objects | " on \(.name)") // "") + (($d.column | strings | " \(.)") // "")
+    + ((($d.index.name? // $d.constraint.name?) | strings | " \(.)") // "")
+    + (if .kind | startswith("rename_") then (($d.from | strings | " \(.)") // "") + " to \($d.to)" else "" end)'
 
 check() {
   local name=$1 up="$dir/$1.up.sql" down="$dir/$1.down.sql" rc=0 found
@@ -101,11 +108,21 @@ check() {
 
 ups=("$dir"/*.up.sql)
 newest=$(basename "${ups[${#ups[@]} - 1]}")
+# The newest merged number, in base 10 whatever its zeros.
+last=0
+for was in "$old"/*.up.sql; do
+  number=$(basename "$was")
+  number=$((10#${number%%_*}))
+  ((number <= last)) || last=$number
+done
 changed=()
 for up in "${ups[@]}"; do
   file=$(basename "$up")
   name=${file%.up.sql}
   if ! cmp -s "$up" "$old/$file" || ! cmp -s "$dir/$name.down.sql" "$old/$name.down.sql"; then changed+=("$name"); fi
+  if [[ ! -f "$old/$file" ]] && ((10#${name%%_*} <= last)); then
+    fail "$up" "its number isn't above the newest merged one, $last: databases past it would skip it"
+  fi
 done
 [[ ${#changed[@]} -gt 0 ]] || changed=("${newest%.up.sql}")
 

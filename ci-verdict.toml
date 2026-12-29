@@ -94,6 +94,7 @@ paths = [
     "crates/mek-db/migrations/**",
     "scripts/ci/migrations.sh",
     "scripts/ci/pinned-binary.sh",
+    "scripts/ci/tools.sh",
 ]
 
 # The loom model tests, a step of `rust`. A path names each file with `cfg(loom)` tests and its

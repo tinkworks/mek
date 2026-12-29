@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # migrations.sh against a fake `curl` and a fake pgmig, whose SQL is one word to a line: `+x` makes the
-# table x, `-x` drops it and `oops` fails. Which migrations a change checks, and what fails. No network.
+# table x, `-x` drops it, `oops` fails, and a line of JSON is a change that its plan has. Which migrations a change checks, and what fails. No network.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -39,6 +39,12 @@ to=$(schema "$7") || exit 1
 gone=$(comm -23 <(echo "$from") <(echo "$to") | sed '/^$/d')
 new=$(comm -13 <(echo "$from") <(echo "$to") | sed '/^$/d')
 if [[ "${9:-}" == json ]]; then
+  # The changes that only the files to come to have.
+  planned=$(cat "$7"/*.sql | grep '^{' || true)
+  if [[ -n "$planned" ]]; then
+    jq -s '{changes: .}' <<<"$planned"
+    exit 3
+  fi
   { sed 's/^/drop_table /' <<<"$gone"; sed 's/^/create_table /' <<<"$new"; } |
     jq -Rn '{changes: [inputs | split(" ") | select(.[1] != "") | {kind: .[0], data: {table: {name: {name: .[1]}}}}]}'
 else
@@ -108,6 +114,45 @@ migration 000003_c "-a" "+a"
 echo "-- breaks the version before: nothing reads it" >>"$m/000003_c.up.sql"
 out=$(check HEAD) || fail "a drop that says why: $out"
 git clean -fdq "$m"
+
+# What pgmig 0.2.1 prints for a change, less what the check doesn't read; and how it is named, if refused.
+table='"table":{"schema":"public","name":"t"}'
+column() { echo '{"kind":"add_column","data":{'"$table"',"column":{"name":"c","not_null":'"$1"',"default":'"$2"',"identity":'"$3"'}}}'; }
+while IFS='|' read -r change named; do
+  migration 000003_c "$change" "-c"
+  if [[ -n "$named" ]]; then
+    refused "$change" "$named"
+  else
+    out=$(check HEAD) || fail "$change was refused: $out"
+    git clean -fdq "$m"
+  fi
+done <<EOS
+{"kind":"drop_column","data":{$table,"column":"c"}}|drop_column on t c
+{"kind":"alter_column_type","data":{$table,"column":"c"}}|alter_column_type on t c
+{"kind":"set_not_null","data":{$table,"column":"c"}}|set_not_null on t c
+{"kind":"drop_not_null","data":{$table,"column":"c"}}|
+{"kind":"drop_default","data":{$table,"column":"c"}}|drop_default on t c
+{"kind":"set_default","data":{$table,"column":"c"}}|
+{"kind":"drop_identity","data":{$table,"column":"c"}}|drop_identity on t c
+{"kind":"rename_table","data":{"from":{"name":"t"},"to":"u"}}|rename_table on t to u
+{"kind":"rename_column","data":{$table,"from":"c","to":"d"}}|rename_column on t c to d
+{"kind":"rename_sequence","data":{"from":{"name":"s"},"to":"r"}}|rename_sequence on s to r
+{"kind":"rename_index","data":{$table,"from":"i","to":"j"}}|
+{"kind":"drop_index","data":{$table,"index":{"name":"i","unique":true}}}|drop_index on t i
+{"kind":"drop_index","data":{$table,"index":{"name":"i","unique":false}}}|
+{"kind":"drop_constraint","data":{$table,"constraint":{"name":"k","kind":"unique"}}}|drop_constraint on t k
+{"kind":"drop_constraint","data":{$table,"constraint":{"name":"k","kind":"primary_key"}}}|drop_constraint on t k
+{"kind":"drop_constraint","data":{$table,"constraint":{"name":"k","kind":"check"}}}|
+$(column true null null)|add a required column c without a default on t
+$(column true '"0"' null)|
+$(column true null '{"always":true}')|
+$(column false null null)|
+EOS
+
+migration 000000_c "+c" "-c"
+refused "a number below the merged ones" "its number isn't above the newest merged one, 2"
+migration 000002_c "+c" "-c"
+refused "a merged one's number" "its number isn't above the newest merged one, 2"
 
 echo "+z" >>"$m/000001_a.up.sql"
 echo "-z" >>"$m/000001_a.down.sql"
