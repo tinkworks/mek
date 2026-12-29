@@ -98,6 +98,12 @@ fn git_host(api: &str) -> String {
     api.strip_suffix("/api/v3").unwrap_or(api).to_owned()
 }
 
+/// [`mek_git::Store::exists`], which runs git, off the async runtime.
+async fn mirrored(store: &Arc<mek_git::Store>, name: &mek_git::Name) -> bool {
+    let (store, name) = (store.clone(), name.clone());
+    tokio::task::spawn_blocking(move || store.exists(&name)).await.unwrap_or(false)
+}
+
 /// How often one look compares again because the pull request moved meanwhile.
 const MAX_ROUNDS: usize = 3;
 
@@ -307,6 +313,7 @@ impl<S: Sleeper> Worker<S> {
     pub async fn run(self, stop: impl Future<Output = ()>) {
         self.resume().await;
         self.redeliver_missed().await;
+        self.seed_mirrors().await;
         let mut stop = std::pin::pin!(stop);
         let mut stopping = false;
         // Once stopping, how long the jobs being looked at have to end. A run waiting on a machine may take minutes,
@@ -406,6 +413,25 @@ impl<S: Sleeper> Worker<S> {
             let kind = if number == PUSH { Kind::Push } else { Kind::Pull(PullJob { number, push_time: None, receipt }) };
             let queued = self.queue.push(Job { repository: repository.clone(), kind, installation });
             tracing::info!(%repository, number, run = run.id, queued, "resuming a run an earlier start left open");
+        }
+    }
+
+    /// Queues one look at the mirror of each repository that has none yet, so that the first pull request after a new
+    /// volume doesn't wait for a push to make it. Once, at start; a mirror that is there asks GitHub nothing.
+    async fn seed_mirrors(&self) {
+        let Some(store) = &self.mirror else { return };
+        for repository in &self.repositories {
+            let Some(name) = mek_git::Name::parse(&repository.to_string()) else { continue };
+            if mirrored(store, &name).await {
+                continue;
+            }
+            match self.github.installation_of(repository).await {
+                Ok(installation) => {
+                    let queued = self.queue.push(Job { repository: repository.clone(), kind: Kind::Mirror, installation });
+                    tracing::info!(%repository, queued, "no mirror yet: fetching one");
+                }
+                Err(error) => tracing::warn!(%repository, %error, "couldn't find the App's installation to make a mirror"),
+            }
         }
     }
 
@@ -723,7 +749,7 @@ impl<S: Sleeper> Worker<S> {
     async fn run_mirror(&self, github: &InstallationApi<'_>, job: &Job, files: &Pipeline) -> Option<crate::mirrored::Mirror> {
         let store = self.mirror.clone()?;
         let name = mek_git::Name::parse(&job.repository.to_string())?;
-        if !store.exists(&name) {
+        if !mirrored(&store, &name).await {
             return None;
         }
         let started = self.clock.now();

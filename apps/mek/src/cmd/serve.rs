@@ -1,4 +1,5 @@
 use crate::backend::DbArgs;
+use crate::handover::{Gate, Place};
 use crate::tlsargs::ServerTls;
 use anyhow::Context as _;
 use std::future::Future;
@@ -55,6 +56,13 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         tracing::info!(?applied, "migrations applied");
     }
     let metrics = Arc::new(mek_telemetry::metrics::Metrics::new("mek", env!("CARGO_PKG_VERSION")));
+    // Closed while another mek still holds (docs/hosting.md, "Handover"): what acts on shared state waits on it.
+    let (open, gate) = Gate::closed();
+    // Says when this mek stops acting on machines, before it releases.
+    let (machines_stop, machines_stopping) = tokio::sync::watch::channel(false);
+    let stoppable = |machines: Arc<dyn mek_github::Machines>| -> Arc<dyn mek_github::Machines> {
+        Arc::new(mek_github::Stoppable::new(machines, machines_stopping.clone()))
+    };
     // One store for the worker that writes the runs and the routes that read them.
     let runs = crate::backend::run_store(&a.db)?;
     // One settings store for the worker that reads `trust` and the routes that write it.
@@ -110,9 +118,14 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let boxes = boxes_env();
     // One store for the dispatcher that books and the routes that read and set the limits.
     let bookings = crate::backend::bookings_store(&a.db)?;
+    // What the machines do once this mek holds: book the volumes, then make Fly match the plan.
+    let mut machines_start: Option<MachinesStart> = None;
     let github_worker = match (github_worker, &machine_jobs) {
         (Some(worker), Some(board)) => match machines(bookings.clone(), board.clone(), &clock, &boxes).await? {
-            Some(machines) => Some(worker.with_machines(machines)),
+            Some((machines, start)) => {
+                machines_start = Some(start);
+                Some(worker.with_machines(stoppable(machines)))
+            }
             None => Some(worker),
         },
         (worker, _) => worker,
@@ -124,7 +137,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             let ids: Arc<dyn mek_core::idgen::IdGen> = Arc::new(mek_core::idgen::Random::default());
             let dispatcher = mek_machines::RunnerDispatcher::new(runners.clone(), board.clone(), ids, &server);
             tracing::info!(server, "runners for pipelines' test({{ on: \"mac\" }})");
-            Some(worker.with_machines_on("mac", Arc::new(Arc::new(dispatcher))))
+            Some(worker.with_machines_on("mac", stoppable(Arc::new(Arc::new(dispatcher)))))
         }
         (worker, _, _, _) => worker,
     };
@@ -163,7 +176,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             } else {
                 tracing::info!(repositories = ?boxes.keys().collect::<Vec<_>>(), "box runs on /api/v1/box/*, authorized by MEK_DAEMON_TOKEN");
             }
-            made.map(|made| Arc::new(box_api(made, board.clone(), settings_store.clone(), &clock)))
+            made.map(|made| {
+                let gate = gate.clone();
+                Arc::new(box_api(made, board.clone(), settings_store.clone(), &clock).held_until(Arc::new(move || gate.is_open())))
+            })
         }
         (_, _, _, false) => {
             tracing::info!("MEK_BOXES is set but the GitHub App, MEK_MACHINE_SECRET or MEK_DAEMON_TOKEN isn't: the box routes are off");
@@ -233,7 +249,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         jobs: jobs.as_ref().map(|(client, _)| client.clone()),
         daemon,
         local,
-        provenance,
+        provenance: provenance.clone(),
         settings,
         limits,
         bookings: Some(bookings),
@@ -262,13 +278,22 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     };
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    // Whether it has been told to stop, for what asks rather than waits.
+    let signaled = stop_rx.clone();
     let stopped = move || {
         let mut rx = stop_rx.clone();
         async move {
             let _ = rx.wait_for(|s| *s).await;
         }
     };
-    let worker = jobs.map(|(_, runner)| tokio::spawn(runner.run(stopped())));
+    let worker = jobs.map(|(_, runner)| {
+        let (gate, stop) = (gate.clone(), stopped());
+        tokio::spawn(async move {
+            if gate.opened().await {
+                runner.run(stop).await;
+            }
+        })
+    });
     let internal = match internal {
         Some(listener) => {
             tracing::info!("metrics and readiness at http://{}", listener.local_addr()?);
@@ -279,10 +304,46 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
 
     // Stopped after the listener, so that what the last requests queued is still done.
     let (github_stop, github_stopped) = tokio::sync::oneshot::channel::<()>();
+    let (book, warm) = machines_start.map(|start| (start.book, start.warm)).unzip();
     let github_worker = github_worker.map(|w| {
-        tokio::spawn(w.run(async {
-            let _ = github_stopped.await;
-        }))
+        let (gate, signaled) = (gate.clone(), signaled);
+        tokio::spawn(async move {
+            // Told to stop while it waited, or as its turn came: it starts nothing, and takes over no run.
+            if !gate.opened().await || *signaled.borrow() {
+                return;
+            }
+            let looks = w.run(async {
+                let _ = github_stopped.await;
+            });
+            let machines = async {
+                if let Some(warm) = warm {
+                    warm.await;
+                }
+                std::future::pending::<()>().await;
+            };
+            // The machines' reconcile and prewarm end with the worker, so nothing of them is left once it is done.
+            tokio::select! {
+                () = looks => {}
+                () = machines => {}
+            }
+        })
+    });
+    let place = Arc::new(Place::new(crate::backend::holder(&a.db)?, std::env::var("FLY_MACHINE_ID").ok()));
+    let taking = tokio::spawn({
+        let (place, stop) = (place.clone(), stopped());
+        async move {
+            // Before anything acts: the mek before has stopped appending by now, and no job is booked before the
+            // volumes are.
+            let before = async {
+                if let Some(provenance) = &provenance {
+                    provenance.forget().await;
+                }
+                if let Some(book) = book {
+                    book.await;
+                }
+            };
+            place.take(open, stop, before).await
+        }
     });
 
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -304,13 +365,21 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let opts = mek_server::ServeOptions { tls, shutdown_timeout: a.shutdown_timeout, ..Default::default() };
     mek_server::serve(listener, app, opts, shutdown).await?;
     let _ = github_stop.send(());
-    if let Some(w) = github_worker
-        && tokio::time::timeout(a.shutdown_timeout, w).await.is_err()
+    if let Some(mut w) = github_worker
+        && tokio::time::timeout(a.shutdown_timeout, &mut w).await.is_err()
     {
         tracing::warn!(waiting = state.github_waiting(), "stopping with pull requests not looked at");
+        w.abort();
+        let _ = w.await;
     }
+    // A job's task outlives the worker: it stops writing here.
+    let _ = machines_stop.send(true);
     if let Some(w) = worker {
         let _ = w.await;
+    }
+    // Last, once nothing of this mek acts: the next one starts.
+    if taking.await.unwrap_or(false) {
+        place.release().await;
     }
     if let Some(i) = internal {
         let _ = i.await;
@@ -349,6 +418,14 @@ fn github_worker(
     Ok((receiver, worker))
 }
 
+/// What the machines do once this mek holds, and not while another does.
+struct MachinesStart {
+    /// Writes the volumes' monthly cost: before anything is booked.
+    book: mek_core::cache::BoxFut<'static, ()>,
+    /// Makes the slots match the plan and prewarms the spares: beside the worker, as Fly may be slow.
+    warm: mek_core::cache::BoxFut<'static, ()>,
+}
+
 /// Machines on Fly for a pipeline's machine functions, when `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN` and
 /// `MEK_MACHINE_IMAGE` are set (docs/machines.md). Who may spend what is in `bookings` alone: a tenant with no limit
 /// there gets no machine. Each limit's warm slots' volumes (`MEK_MACHINE_SLOTS`) are booked as a monthly cost: from the
@@ -359,7 +436,7 @@ async fn machines(
     board: Arc<mek_machines::board::Board>,
     clock: &mek_core::clock::SharedClock,
     boxes: &std::collections::BTreeMap<String, u32>,
-) -> anyhow::Result<Option<Arc<dyn mek_github::Machines>>> {
+) -> anyhow::Result<Option<(Arc<dyn mek_github::Machines>, MachinesStart)>> {
     let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let (Some(app), Some(token), Some(image)) = (var("MEK_MACHINE_APP"), var("MEK_FLY_API_TOKEN"), var("MEK_MACHINE_IMAGE")) else {
         let missing: Vec<&str> =
@@ -384,9 +461,8 @@ async fn machines(
     plans.extend(mek_machines::slots::box_plans(boxes));
     let destroys = reconcile_destroys(var("MEK_MACHINE_SLOTS").as_deref(), var("MEK_BOXES").as_deref());
     let (plans, gb_max, reconcile) = volume_cap(plans, var("MEK_MACHINE_VOLUME_GB_MAX"), slots_read && destroys);
-    // A tenant's warm slots cost their volumes every month, run or not: booked from the plan until the volumes on Fly
-    // are read.
-    match book_volumes(bookings.as_ref(), |tenant| mek_machines::slots::monthly(&plans, tenant)).await {
+    // Read only: nothing is written until this mek holds (docs/hosting.md, "Handover").
+    match bookings.budgets().await.map(|budgets| budgets.len()) {
         Ok(0) => tracing::warn!("no tenant has a monthly limit: no machine starts until one is set (docs/hosting.md)"),
         Ok(tenants) => tracing::info!(tenants, "monthly limits read from the database"),
         Err(error) => {
@@ -425,8 +501,17 @@ async fn machines(
     tracing::info!(app, server, ?slotted, spares, "machines on Fly for pipelines' test()");
     let dispatcher = Arc::new(dispatcher);
     let warming = dispatcher.clone();
-    // Off the boot path: Fly may be slow, and nothing waits on either.
-    tokio::spawn(async move {
+    // A tenant's warm slots cost their volumes every month, run or not: booked from the plan until the volumes on Fly
+    // are read.
+    let book = {
+        let (bookings, plans) = (bookings.clone(), plans.clone());
+        Box::pin(async move {
+            if let Err(error) = book_volumes(bookings.as_ref(), |tenant| mek_machines::slots::monthly(&plans, tenant)).await {
+                tracing::error!(%error, "couldn't book the warm slots' volumes: they stay booked as the mek before left them");
+            }
+        })
+    };
+    let warm = Box::pin(async move {
         if !reconcile {
             tracing::warn!("the warm slots' volumes on Fly aren't reconciled with the plan: none is destroyed, they are only booked");
         }
@@ -439,7 +524,7 @@ async fn machines(
             tracing::info!(warmed, "spare machines prewarmed");
         }
     });
-    Ok(Some(Arc::new(dispatcher)))
+    Ok(Some((Arc::new(dispatcher), MachinesStart { book, warm })))
 }
 
 /// Whether the reconcile at start may destroy anything: only when `MEK_MACHINE_SLOTS` (`slots`) and `MEK_BOXES` (`boxes`)

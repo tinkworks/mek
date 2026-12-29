@@ -5686,3 +5686,124 @@ fn cargo_metadata_agrees_with_reach_on_which_packages_a_workspace_excludes() {
     }
     assert!(asked >= 24, "cargo answered {asked} of the cases: the fixture is wrong");
 }
+
+/// The handover's row (`mek_runs::handover`) on the in-memory holder and, on a test database, on `PgHolder`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handover_on_test_backend() {
+    handover(None).await;
+    if let Some(db) = test_database().await {
+        handover(Some(&db)).await;
+    }
+}
+
+async fn handover(db: Option<&TestDb>) {
+    use mek_runs::handover::{Holder, MemHolder, Took, acquire};
+    use mek_runs::{Commit, Ending, NewRun, Opened, Repository, Scope, Store};
+
+    let (holder, store): (Arc<dyn Holder>, Arc<dyn Store>) = match db {
+        None => (Arc::new(MemHolder::default()), Arc::new(mek_runs::MemStore::default())),
+        #[cfg(feature = "postgres")]
+        Some(db) => {
+            test_migrator(Some(db)).up_all().await.expect("migrate");
+            let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+            (Arc::new(mek_runs::PgHolder::new(pool.clone())), Arc::new(mek_runs::PgStore::new(pool)))
+        }
+        #[cfg(not(feature = "postgres"))]
+        Some(db) => match *db {},
+    };
+    // The seeded row has no holder: what runs beside a version that never writes it takes at once.
+    assert_eq!(holder.take("old").await, Ok(true));
+    assert_eq!(holder.take("new").await, Ok(false), "held");
+    assert_eq!(holder.take("old").await, Ok(true), "the same machine again");
+    assert_eq!(holder.release("new").await, Ok(false), "only the holder releases");
+
+    // The old mek has a run open when the new one boots.
+    let boot = store.boot().await.expect("boot");
+    let repository = Repository { id: 1, name: "a/b".to_owned() };
+    let files = Commit::new(&"ab".repeat(20)).expect("a commit");
+    let run = NewRun { repository, scope: Scope::Pull(1), files, head: None, round: 1 };
+    let Opened::New(held) = store.open(boot, &run).await.expect("open") else { panic!("a new run") };
+
+    let clock = mek_core::clock::Fake::at_unix(0);
+    let polls = Polls { clock: clock.clone(), polled: tokio::sync::Semaphore::new(0), go: tokio::sync::Semaphore::new(0) };
+    let polls = Arc::new(polls);
+    let new = tokio::spawn({
+        let (holder, store, polls) = (holder.clone(), store.clone(), polls.clone());
+        async move {
+            let took = acquire(holder.as_ref(), "new", &polls.clock, &*polls, std::future::pending()).await;
+            // What `mek serve` does only behind the gate.
+            let found = store.take_over(store.boot().await.expect("boot")).await.expect("take over");
+            (took, found.runs.len())
+        }
+    });
+    for _ in 0..3 {
+        polls.polled.acquire().await.expect("polled").forget();
+        polls.go.add_permits(1);
+    }
+    polls.polled.acquire().await.expect("polled").forget();
+    // Still the old mek's run: its write is taken, not refused as lost.
+    store.end(held, Ending::Done, "done").await.expect("the old mek's last write");
+    assert_eq!(holder.release("old").await, Ok(true));
+    polls.go.add_permits(1);
+    assert_eq!(new.await.expect("joined"), (Some(Took::Free), 0), "nothing was left to take over");
+    assert_eq!(holder.take("old").await, Ok(false), "the new mek holds");
+
+    // A holder that crashed releases nothing: the next one takes at the deadline, and at once on the same machine.
+    let polls = Polls { clock, polled: tokio::sync::Semaphore::new(0), go: tokio::sync::Semaphore::new(1000) };
+    assert_eq!(acquire(holder.as_ref(), "third", &polls.clock, &polls, std::future::pending()).await, Some(Took::Deadline));
+    assert_eq!(holder.take("third").await, Ok(true));
+}
+
+/// A sleeper that says it was asked to sleep, waits to be let go, and moves the fake clock.
+struct Polls {
+    clock: mek_core::clock::Fake,
+    polled: tokio::sync::Semaphore,
+    go: tokio::sync::Semaphore,
+}
+
+impl mek_core::retry::Sleeper for Polls {
+    async fn sleep(&self, d: Duration) {
+        self.polled.add_permits(1);
+        self.go.acquire().await.expect("let go").forget();
+        self.clock.advance(d);
+    }
+}
+
+/// Two `mek serve` on one database, as while a deploy has both: the new one answers its health check at once and
+/// runs no job until the old one has stopped and released. Without the gate the new one runs the job at once.
+#[cfg(all(unix, feature = "postgres"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_hands_over_on_test_backend() {
+    let Some(db) = test_database().await else { return };
+    let url = db.url().to_owned();
+    let settings = |machine: &'static str| {
+        [("DATABASE_URL", url.clone()), ("MEK_MIGRATE_ON_BOOT", "true".to_owned()), ("FLY_MACHINE_ID", machine.to_owned())]
+    };
+    let old = settings("old");
+    let old: Vec<(&str, &str)> = old.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (mut first, first_log) = serve_logged(&old);
+    wait_for_log(&first_log, "handover: this mek holds");
+
+    let new = settings("new");
+    let mut new: Vec<(&str, &str)> = new.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    new.extend([("MEK_JOBS", "true"), ("MEK_INTERNAL_ADDR", "127.0.0.1:0")]);
+    let (_second, second_log) = serve_logged(&new);
+    wait_for_log(&second_log, "handover: waiting");
+    let started = wait_for_log(&second_log, "listening on ");
+    let public = logged_url(&started, "listening on ").expect("an address");
+    let public = if public.starts_with("http") { public } else { format!("http://{public}") };
+    let health = client(ClientOptions::default()).get(&format!("{public}/healthz")).await.expect("healthz");
+    assert_eq!(health.status, 200, "healthy while it waits");
+    let internal = logged_url(&started, "metrics and readiness at ").expect("an internal address");
+    let ping = mek_cli(vec!["jobs".into(), "ping".into(), "across".into(), "--server".into(), internal]).await;
+    stdout_ok(&ping, "jobs ping");
+
+    let pid = first.child().id().to_string();
+    #[expect(clippy::disallowed_methods, reason = "SIGTERM, as Fly sends, without `unsafe` or a new dependency")]
+    let killed = std::process::Command::new("kill").args(["-TERM", &pid]).status().expect("kill");
+    assert!(killed.success());
+    let log = tokio::task::spawn_blocking(move || wait_for_log(&second_log, "jobs.ping")).await.expect("join");
+    let held = log.find("handover: this mek holds").unwrap_or_else(|| panic!("never held:\n{log}"));
+    assert!(held < log.find("jobs.ping").expect("ran"), "the job ran before this mek held:\n{log}");
+    wait_for_log(&first_log, "handover: released");
+}
