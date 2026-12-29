@@ -8,7 +8,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | Image | [ci/Dockerfile](../ci/Dockerfile) with the `postgres` feature, built on Fly's builder |
 | Machine image | [ci/machine/Dockerfile](../ci/machine/Dockerfile): what `mek job` runs a job on ([machines.md](machines.md)); built on Fly's builder by each deploy and pushed to the app's registry as `machine-<commit>` |
 | Database | Neon Postgres in AWS us-east-1, next to `iad`. No Fly Postgres |
-| Git mirrors | one 10 GB Fly volume `mek_git` at `/data`, bare repositories under `MEK_GIT_DIR` ([below](#git-mirrors)); with `MEK_GIT_BUCKET`, also [in object storage](#the-mirrors-in-object-storage) |
+| Git mirrors | bare repositories under `MEK_GIT_DIR` on the machine's own disk, a cache of [what is kept in object storage](#the-mirrors-in-object-storage) (`MEK_GIT_BUCKET`) ([below](#git-mirrors)); no volume |
 | Health | Fly asks `/healthz` every 15 s. It answers without asking the database |
 | Deploys | [deploy.yml](../.github/workflows/deploy.yml), after CI passes on a push to main |
 
@@ -76,9 +76,8 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 - **Without `DATABASE_URL`** it logs a warning and answers the health check, so the first deploy can
   come before the database.
 - **With it**, it applies pending migrations, asks the database once, then listens. A failed
-  migration or an unreachable database stops the boot, so the deploy fails. Fly has then already replaced
-  the version before: its default, `rolling`, updates the one machine in place and doesn't go back. mek is
-  down until you roll back (below) or correct the URL.
+  migration or an unreachable database stops the boot: the new machine never becomes healthy, the deploy
+  fails and the version before keeps serving.
 - Migrations hold a session lock, which Neon's pooler doesn't keep. That is why they need the
   direct URL.
 
@@ -97,15 +96,13 @@ and no wait.
   database without the table (no `MEK_MIGRATE_ON_BOOT`, no `mek migrate up`) keeps it waiting; its log says why.
 - **A takeover at the deadline fences nothing.** A new machine that runs for 3 minutes and never passes Fly's
   check takes over while the old one still acts, and the old one never reads the row again. So a deploy that waits
-  for health must give up within 3 minutes (`--wait-timeout`).
+  for health gives up within 2 minutes (`wait_timeout` in fly.toml).
 - **A version from before the handover never writes the row.** A new machine beside it takes at once and both act,
   so this has to be live before the deploy strategy changes, and again after a rollback past it.
 - A `mek job` asks for its seat and spec for up to 3 minutes, as it does for its report.
 
 Before it asks to hold, a new machine fills its git mirrors from object storage, for at most 3 minutes, when
 [they are kept there](#the-mirrors-in-object-storage): that writes only its own disk.
-
-The strategy is still `rolling` ([fly.toml](../fly.toml)).
 
 ## Settings
 
@@ -514,13 +511,12 @@ repository whose `trust` is `local`, and only a platform-neutral one, takes it. 
 mek keeps a bare copy of each repository of `MEK_GITHUB_REPOSITORIES` under `MEK_GIT_DIR` (`/data/git`),
 fetched on every `push` delivery with the App's installation token (#51; epic #183). The owner chose
 bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smallest useful size
-(2026-12-18, #184). So the image is Debian slim with `git`, not distroless, and its entrypoint
-([ci/entrypoint.sh](../ci/entrypoint.sh)) gives the volume to user 65532 before it runs `mek serve` as that user.
+(2026-12-18, #184); the volume went when deploys became `bluegreen`. So the image is Debian slim with `git`, not distroless, and its entrypoint
+([ci/entrypoint.sh](../ci/entrypoint.sh)) gives `/data` to user 65532 before it runs `mek serve` as that user.
 
-- **The volume.** `fly.toml`'s `[mounts]` asks for `mek_git`, 10 GB, at `/data`; `fly deploy` creates it
-  in the machine's region the first time. If a deploy says the machine has no volume, create it once by
-  hand: `fly volumes create mek_git --size 10 --region iad --app mek`. GitHub has every ref too, so a lost
-  volume is fetched again on the next push.
+- **No volume.** A machine's own disk starts empty after a deploy, and Fly resets it at a restart. It fills
+  from `MEK_GIT_BUCKET` ([below](#the-mirrors-in-object-storage)); without the bucket every start fetches
+  everything from GitHub again.
 - **Main's run.** The same `push` delivery, when it is for the default branch, also queues a run of the pipeline's jobs that
   write the fetch cache ([design.md](design.md#mains-own-run)). It is in memory like the rest of the queue, so a push lost in a
   restart is made up by the next one; a run left open is continued or ended at start. Nothing asks the database while idle.
@@ -583,6 +579,16 @@ overwritten, with an R2 bucket lock rule, is the owner's option; mek works with 
 
 A push to main runs CI; when it passes, `deploy.yml` deploys that commit, waits for Fly's health
 check, then asks the public address. Without `FLY_API_TOKEN` it says it deployed nothing and passes.
+
+A deploy takes nothing down (`strategy = "bluegreen"` in fly.toml): Fly starts a second machine with the new
+image, waits for its health check, sends it the traffic, and only then stops and destroys the old one
+([Handover](#handover)). `scripts/ci/watch-public.sh` asks `/healthz` on the app's `fly.dev` address every
+half second while the deploy runs and for 20 s after it, and the run fails if one request fails.
+
+- A migration must leave the running version working, as for a rollback.
+- Nothing may live only on a machine's disk or in its memory.
+- A deploy that is interrupted can leave two machines with two images, and later deploys then refuse to run.
+  `fly machines list --app mek` shows them; find which one serves (`fly logs`) and destroy the other.
 
 A pull request, from a fork or not, can't deploy or read the token: CI has no secret, `deploy.yml`
 runs only after a push to this repository's main, and the `production` environment refuses every

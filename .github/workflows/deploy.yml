@@ -108,7 +108,12 @@ jobs:
             timeout 75m flyctl deploy --app "$FLY_APP" --remote-only --ha=false -e MEK_GITHUB_REPOSITORIES="$REPOSITORIES" \
               -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" "${appkey[@]}" "${reuse[@]}" "$@"
           }
-          deploy --depot=false || deploy --depot=true
+          # watch-public.sh asks the public address for as long as this runs and fails on any failed request: a
+          # deploy must take nothing down. Fly's own address: MEK_URL may be behind a sign-in page.
+          scripts/ci/watch-public.sh "https://$FLY_APP.fly.dev/healthz" bash -c "set -e
+            $(declare -p FLY_APP REPOSITORIES SHA appkey reuse)
+            $(declare -f deploy)
+            deploy --depot=false || deploy --depot=true"
       - name: The public address answers
         if: steps.token.outputs.set == 'true'
         env:

@@ -1111,6 +1111,9 @@ fn hosting_files_agree() {
     );
     assert!(fly.contains("MEK_ADDR = \"0.0.0.0:8080\"") && fly.contains("internal_port = 8080"), "Fly routes to the port mek listens on");
     assert!(fly.contains("path = \"/healthz\""), "the check Fly polls leaves the database alone");
+    // No downtime: the new machine is healthy before the old one stops. Fly rules this out with a volume.
+    assert!(fly.contains("strategy = \"bluegreen\"") && !fly.contains("\n[mounts]"), "a deploy takes nothing down");
+    assert!(deploy.contains("scripts/ci/watch-public.sh \"https://$FLY_APP.fly.dev/healthz\""), "a deploy is watched");
     // The internal listener is reachable only inside Fly's network: no service maps its port.
     assert!(fly.contains("MEK_INTERNAL_ADDR = \"[::]:9091\"") && fly.contains("[metrics]\nport = 9091\npath = \"/metrics\""), "metrics");
     assert_eq!((fly.matches("internal_port").count(), fly.matches("[[services").count()), (1, 0), "one public port");
