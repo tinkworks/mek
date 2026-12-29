@@ -37,6 +37,9 @@ if [[ -e $anchor || -e $daemon ]]; then
   echo "removed the pf rule of an earlier setup"
 fi
 
+# The job users may not enter the folder you run this from: what runs as them starts in /.
+cd /
+
 # The job users have a group of their own.
 group=_mekjob
 dscl . -read "/Groups/$group" >/dev/null 2>&1 || sudo dseditgroup -o create "$group"

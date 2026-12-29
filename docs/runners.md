@@ -71,7 +71,8 @@ scripts/mac-runner-setup.sh 1   # the number of slots
 user an earlier setup made), its directory `/var/mek/<n>` (mode
 700), and in its cache its own rustup (no toolchain yet: a job's `rustup show` installs the one the
 repository pins, once per slot) and cargo-nextest. Once for all slots: a sudoers line, checked with
-`visudo`, that lets you run `/usr/local/bin/mek job` as those users and nothing else. Running it again
+`visudo`, that lets you run `/usr/local/bin/mek job` as those users and nothing else. Job users are not developers to macOS
+(`_developer`), so a test that attaches a debugger to a process may fail there. Running it again
 changes nothing that is already set, and takes away the pf rule and the launch daemon `dev.mek.pf` of an
 earlier setup.
 
