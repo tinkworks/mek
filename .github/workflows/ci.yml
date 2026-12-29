@@ -119,7 +119,7 @@ jobs:
         run: |
           cargo clean --workspace --profile ci
           cargo clean --workspace --target-dir target/loom
-          rm -rf target/doc target/tmp target/nextest target/tlc target/loom/tmp
+          rm -rf target/doc target/tmp target/nextest target/loom/tmp
           du -sh target
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

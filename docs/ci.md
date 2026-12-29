@@ -6,7 +6,7 @@ compiles the workspace once; more of them would each compile it again.
 | Job | What |
 | --- | --- |
 | `rust` | rustfmt, clippy (default and all features), docs, every test, the data-layer tests on Postgres 17 and Valkey 8 |
-| `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, `cargo deny` (with RustSec advisories), `cargo shear`, TLC |
+| `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, `cargo deny` (with RustSec advisories), `cargo shear`, tlala on the TLA+ specs |
 | `ci` | red unless each check the plan needs passed (`ci-verdict result`). The one check to require |
 
 `deploy.yml` adds one job after CI passes on main ([hosting.md](hosting.md)). `bazel.yml` runs tests and clippy

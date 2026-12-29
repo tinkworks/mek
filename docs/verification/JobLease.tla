@@ -118,7 +118,7 @@ Rescue ==
 
 Finish(w) == Complete(w) \/ Fail(w) \/ Snooze(w) \/ Crash(w)
 
-\* Nothing left to do. Spelled out so that TLC's deadlock check still flags any other stuck state.
+\* Nothing left to do. Spelled out so that the deadlock check still flags any other stuck state.
 Quiet == state \in Terminal /\ \A w \in Workers : ~Holding(w)
 
 Next ==
@@ -158,7 +158,7 @@ Finishes == <>(state \in Terminal)
 (* whose run was rescued and claimed again decides the newer run: a stale  *)
 (* complete ends it while it still runs, a stale fail discards it or makes *)
 (* it available beside it, a stale snooze refunds its attempt. With        *)
-(* Fence = "none" TLC finds the counterexample in a few steps; with a      *)
+(* Fence = "none" tlala finds the counterexample in a few steps; with a    *)
 (* fence (JobLease.fenced.cfg) it holds.                                   *)
 OnlyTheCurrentRunDecides ==
     [][\A w \in Workers :
