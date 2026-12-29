@@ -48,12 +48,15 @@ pub(crate) async fn spec(State(state): State<AppState>, Path(id): Path<String>, 
 }
 
 /// `GET /machine/seats/{machine}`: which job reused machine `machine` was started for, with that job's token and
-/// spec, for the machine's own token ([`Board::seated`]). Anything else is refused as an unknown job is.
+/// spec, for the machine's own token ([`Board::seated`]). A machine this mek started for no job is told so with a
+/// 410. Anything else is refused as an unknown job is: a machine then asks again, as this mek may not know its job
+/// yet (`mek_runs::handover`).
 pub(crate) async fn seat(State(state): State<AppState>, Path(machine): Path<String>, headers: HeaderMap) -> Response {
     let Some(board) = board(&state) else { return refused() };
     let presented = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     match presented.and_then(|presented| board.seated(&machine, presented)) {
         Some(seat) => Json(seat).into_response(),
+        None if presented.is_some_and(|presented| board.is_spare(&machine, presented)) => StatusCode::GONE.into_response(),
         None => refused(),
     }
 }
@@ -206,8 +209,18 @@ mod tests {
             assert_eq!(r.status(), StatusCode::NOT_FOUND, "{token:?}");
         }
         board.forget("aaaaaaa1");
-        let r = app.oneshot(req("GET", "/machine/seats/148e21ea7e5089", Some(&mine), Body::empty())).await.expect("call");
+        let r = app.clone().oneshot(req("GET", "/machine/seats/148e21ea7e5089", Some(&mine), Body::empty())).await.expect("call");
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "the job is over");
+
+        // A spare started to pull an image is told there is nothing to wait for; a stranger learns nothing.
+        board.spare("148e21ea7e5089");
+        for (token, status) in [(mine.as_str(), StatusCode::GONE), (other.as_str(), StatusCode::NOT_FOUND)] {
+            let r = app.clone().oneshot(req("GET", "/machine/seats/148e21ea7e5089", Some(token), Body::empty())).await.expect("call");
+            assert_eq!(r.status(), status);
+        }
+        board.seat("148e21ea7e5089", "aaaaaaa2");
+        let r = app.oneshot(req("GET", "/machine/seats/148e21ea7e5089", Some(&mine), Body::empty())).await.expect("call");
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "a spare that was given a job is no spare");
     }
 
     #[tokio::test]

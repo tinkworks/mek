@@ -226,10 +226,16 @@ impl Store {
 }
 
 impl Store {
-    /// Whether `name` has a repository here, which [`Store::fetch`] made.
+    /// Whether `name` has a mirror here to read from: a repository whose first fetch brought its objects in. `git init`
+    /// makes `HEAD` before that fetch, and git writes a ref only once its objects are here, so this asks for a branch
+    /// or a tag. A mirror an earlier version of mek made has them, so it needs no marker. A remote with neither is
+    /// never a mirror. One `git for-each-ref`: call it off the async runtime.
     #[must_use]
     pub fn exists(&self, name: &Name) -> bool {
-        self.path(name).join("HEAD").is_file()
+        let path = self.path(name);
+        path.join("HEAD").is_file()
+            && run("for-each-ref", git(&path).args(["for-each-ref", "--count=1", "--format=%(refname)", "refs/heads", "refs/tags"]))
+                .is_ok_and(|output| !output.stdout.is_empty())
     }
 
     /// Whether every one of `objects` (hex ids) is in `name`'s repository. One `git cat-file`.
@@ -649,6 +655,27 @@ mod tests {
         assert!(matches!(err, Error::Git { what: "fetch", .. }), "{err}");
         assert!(!err.to_string().contains("ghs_secret"));
         assert_eq!(store.refs(&name).expect("refs"), before);
+    }
+
+    /// `git init` alone, as while the first fetch runs or after it was cut off, is no mirror to read from: a run that
+    /// took it for one fetched the pull request's whole history itself.
+    #[test]
+    fn a_repository_exists_once_its_first_fetch_completed() {
+        let scratch = Scratch::new("git-mirror-first");
+        let source = scratch.join("remote");
+        std::fs::create_dir(&source).expect("dir");
+        let url = remote(&source);
+        let store = Store::new(scratch.join("mirror"));
+        let name = Name::parse("o/r").expect("a name");
+        let path = store.path(&name);
+        std::fs::create_dir_all(&path).expect("dir");
+        run("init", git(&path).args(["init", "--bare", "--quiet"])).expect("init");
+        assert!(!store.exists(&name), "initialised, nothing fetched");
+        let missing = scratch.join("nothing-here");
+        store.fetch(&System, &name, missing.to_str().expect("UTF-8"), None).expect_err("no remote");
+        assert!(!store.exists(&name), "the first fetch failed");
+        store.fetch(&System, &name, &url, None).expect("fetch");
+        assert!(store.exists(&name));
     }
 
     #[test]

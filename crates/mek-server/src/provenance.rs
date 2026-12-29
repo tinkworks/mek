@@ -136,6 +136,12 @@ impl Provenance {
         Provenance { config, store, log: tokio::sync::Mutex::new(None) }
     }
 
+    /// Drops the loaded log, so the next request reads the rows again: what the mek that held before appended since
+    /// this one loaded it isn't in it (`mek_runs::handover`).
+    pub async fn forget(&self) {
+        *self.log.lock().await = None;
+    }
+
     /// The log, rebuilt from the store when it isn't loaded.
     async fn loaded<'a>(&self, slot: &'a mut Option<Log>) -> Result<&'a mut Log, StoreError> {
         if slot.is_none() {
@@ -361,6 +367,21 @@ mod tests {
         b.append(record(&user, "t0"), 0).await.expect("b loads first");
         assert_eq!(a.append(record(&user, "t2"), 2).await.expect("a reloads").0, 2);
         assert_eq!(store.all().await.expect("rows").len(), 3);
+    }
+
+    /// Loaded while the old mek still appended: after the handover what is read has its last entries too.
+    #[tokio::test]
+    async fn a_log_loaded_before_the_handover_is_read_again_after_it() {
+        use mek_github::ProvenanceLog as _;
+        let store: Arc<dyn Records> = Arc::new(MemRecords::new());
+        let user = SigningKey::generate().expect("key").0;
+        let (old, new) = (Provenance::new(config(), store.clone()), Provenance::new(config(), store));
+        let read = async || new.records("tinkworks/mek", "src/lib.rs").await.expect("read").len();
+        assert_eq!(read().await, 0);
+        old.append(record(&user, "t1"), 1).await.expect("appended");
+        assert_eq!(read().await, 0, "the loaded log is stale");
+        new.forget().await;
+        assert_eq!(read().await, 1);
     }
 
     #[test]
