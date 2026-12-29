@@ -314,13 +314,7 @@ async fn execute_kept(
     let (why, dropped) = if let (Some(target), Some(stale)) = (target, &ran.stale) {
         host.end_job_processes();
         (stale.why, incremental::drop_state(target, stale).map(|()| "the incremental state".to_owned()).map_err(anyhow::Error::new))
-    } else if let Some(cache) = slot.filter(|_| ran.exit.is_some_and(|code| code != 0) && incremental::fills_target(&spec.argv)) {
-        host.end_job_processes();
-        let made = match room::drop_target(cache, ran.out_of_room, &mut || room::space(cache)) {
-            Ok(None) => return Ok(ran),
-            Ok(Some(made)) => Ok(made.filled()),
-            Err(e) => Err(e),
-        };
+    } else if let Some(made) = slot.and_then(|cache| room_again(spec, &ran, cache, host)) {
         ("the slot's volume was too full for the build (mek's limit, not the repository's)", made)
     } else if let Some(cache) = slot.filter(|_| ran.lost_input && spec.function == "bazel") {
         host.end_job_processes();
@@ -356,6 +350,18 @@ async fn execute_kept(
         }
     }
     execute_measured(&again, slot, dir, home, host, mek).await
+}
+
+/// What went to make room for another run of a build that failed for want of it ([`room::drop_for_build`]); `None` when
+/// that isn't why it failed, or there was nothing to drop.
+fn room_again(spec: &Spec, ran: &Ran, cache: &Path, host: &Host) -> Option<anyhow::Result<String>> {
+    let bazel = spec.function == "bazel";
+    if ran.exit.is_none_or(|code| code == 0) || !(bazel || incremental::fills_target(&spec.argv)) {
+        return None;
+    }
+    host.end_job_processes();
+    let made = room::drop_for_build(cache, ran.out_of_room, bazel, &mut || room::space(cache)).transpose()?;
+    Some(made.map(|made| made.filled()))
 }
 
 /// [`execute`], and on a slot a line in the log of the disk it left, passed or failed: with the figures before the fetch
@@ -1128,7 +1134,7 @@ impl Host {
         let (reads, build) = match (incremental::fills_target(&spec.argv), works_in_home_cache) {
             (true, false) => (room::Reads::Target, room::BUILD_FREE),
             (true, true) => (room::Reads::TargetAndCache, room::BUILD_FREE),
-            (false, true) => (room::Reads::Bazel, 0),
+            (false, true) => (room::Reads::Bazel, if need > 0 { room::bazel_build(cache) } else { 0 }),
             (false, false) => (room::Reads::Target, 0),
         };
         let made = room::make_room(cache, &room::ladder(reads), need, build, &mut || room::space(cache))?;

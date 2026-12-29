@@ -150,7 +150,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   it), then `target/`'s incremental state, then all of `~/.cache`, then `target/`; one that keeps a cache of its own
   there (cargo-xwin's) drops `target/` before `~/.cache`. Only Bazel's go for the 16 GiB, the rest for a fifth. A
   `bazel` job drops the incremental state, then `target/`, then Bazel's output base, then `~/.cache`: what the job
-  reads goes last. A `bazel` job with less than 16 GiB free after every rung doesn't start: its report, `Broken`, names
+  reads goes last. The first two go for more room than the rest: what a whole build takes, 30 GiB or two thirds of the
+  volume, the smaller, less what Bazel's caches on the slot already hold. A `bazel` job with less than 16 GiB free after every rung doesn't start: its report, `Broken`, names
   mek's limit, the free and total bytes and what was dropped, and says a larger volume is the owner's decision.
   The job's log has `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` and
   `after the command:` (root file system and volume, used and free), and a fetch phase that fails with either under
@@ -160,7 +161,13 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   one (`du` on two slots, 2026-12-28 about 19:35 UTC): about 12 GiB when a version bump builds every crate again beside
   its old output. Two such builds failed that day with 10.7 and 10.6 GiB free of 48.8. On five slots measured then,
   `target/` held 6 to 12 GiB and Bazel's caches with cargo-xwin's 15 to 22, as Bazel's jobs had run on every slot.
-- **A build that fills it all the same:** a cargo command that fails has `target/` dropped and is run once more, from
+- **Why 30 GiB for Bazel:** a slot of 48.8 GiB held 33.7 after simee's whole Android build (2026-12-28 23:34 UTC, a run
+  that passed): about 5 of rustup, cargo, cargo-xwin and the source, 6.8 of repository cache, and so at most about 22 of output
+  base. Slots with a cargo build kept 17 to 21 GiB in `target/` (`du` on seven of them, 2026-12-29 about 00:30 UTC), and
+  the two don't fit on one: of the five Android jobs begun from 22:39 to 00:07 UTC, two filled the volume, and one ended with
+  1.8 GiB free. So on a volume of this size the next cargo build on that slot is a cold one.
+- **A build that fills it all the same:** a `bazel` job that fails with less than 1 GiB free has `target/` dropped, or
+  else its output base, runs `prepare` again and is run once more, in what is left of its time. A cargo command that fails has `target/` dropped and is run once more, from
   cold, in what is left of its time, in two cases: it said that it had no room, on a volume with less than a fifth
   free, or it failed in any words with less than 1 GiB free. It says so with "No space left on device" as rustc's,
   cargo's or the linker's error, or with a linker killed by a bus error, which is how lld can end when its output file
