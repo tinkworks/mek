@@ -13,7 +13,10 @@ use std::collections::BTreeMap;
 /// The functions that need a machine, and the options each takes besides `when` and `on`.
 pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("bazel", &["command", "configs", "sdk", "targets", "workspace"]),
-    ("check", &["cfg", "env", "features", "incremental", "locked", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
+    (
+        "check",
+        &["cfg", "env", "features", "incremental", "locked", "noDefaultFeatures", "packages", "profile", "target", "workspace", "xwin"],
+    ),
     ("clippy", &["packages", "sets"]),
     (
         "coverage",
@@ -32,12 +35,12 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
             "workspace",
         ],
     ),
-    ("docs", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
+    ("docs", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace", "xwin"]),
     ("features", &["incremental", "runs", "workspace"]),
     ("format", &["files", "workspace"]),
     ("goFormat", &["workspace"]),
     ("goTest", &["workspace"]),
-    ("lint", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
+    ("lint", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace", "xwin"]),
     ("pythonLint", &["tools", "workspace"]),
     ("pythonTest", &["paths"]),
     ("rustdoc", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "runs", "target", "workspace"]),
@@ -86,7 +89,8 @@ pub(crate) const TARGETS: &[&str] =
 /// The target cargo-xwin builds for: its cargo commands are `cargo xwin <command>`, and `prepare` downloads the
 /// MSVC CRT and Windows SDK it links against (`cargo xwin cache xwin`, into `~/.cache/cargo-xwin`, which a warm
 /// slot keeps) with the network. Choosing the target accepts Microsoft's license for them, as a repository's own
-/// CI does with `XWIN_ACCEPT_LICENSE`.
+/// CI does with `XWIN_ACCEPT_LICENSE`. `xwin: false` is plain cargo with none of it, for a workspace whose build for
+/// this target compiles no C ([`Options::xwin`]).
 const XWIN: &str = "x86_64-pc-windows-msvc";
 
 /// What cargo-xwin keeps of the MSVC CRT and Windows SDK, relative to the job's home: `cargo xwin cache xwin` took
@@ -195,7 +199,8 @@ const MAX_CRATES: usize = 512;
 
 /// The most sets `clippy({ sets })` takes, and the options of one.
 const MAX_SETS: usize = 8;
-const SET_OPTIONS: &[&str] = &["cfg", "env", "exhaustive", "features", "name", "noDefaultFeatures", "profile", "target", "workspace"];
+const SET_OPTIONS: &[&str] =
+    &["cfg", "env", "exhaustive", "features", "name", "noDefaultFeatures", "profile", "target", "workspace", "xwin"];
 
 /// What a machine runs for one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,7 +252,7 @@ pub(crate) const WARM_PATIENCE: std::time::Duration = std::time::Duration::from_
 /// The options that change what a build compiles; the rest (`packages`, `filter`, `threads`, `ignored`, `when`)
 /// pick what it runs from the same build.
 const KIND_OPTIONS: &[&str] =
-    &["cfg", "codegen", "env", "features", "incremental", "noDefaultFeatures", "profile", "sets", "target", "workspace"];
+    &["cfg", "codegen", "env", "features", "incremental", "noDefaultFeatures", "profile", "sets", "target", "workspace", "xwin"];
 
 /// Whether an option is `codegen: "llvm"`, which is the same build as a call that says nothing.
 fn is_llvm(option: &str, value: &Value) -> bool {
@@ -759,6 +764,19 @@ impl Options<'_> {
         }
     }
 
+    /// Whether the call builds through cargo-xwin, with Microsoft's CRT and SDK: for Windows' target, unless it says
+    /// `xwin: false`. A check links nothing, so only a dependency that compiles C needs those files.
+    fn xwin(&self) -> Result<bool, String> {
+        let windows = self.target()? == Some(XWIN);
+        if !self.fields.contains_key("xwin") {
+            return Ok(windows);
+        }
+        if !windows {
+            return Err(self.refuse(&format!("`xwin` goes with `target: \"{XWIN}\"`")));
+        }
+        self.flag("xwin")
+    }
+
     /// `env`: an object of names to values, added to the command's environment.
     fn env(&self, env: &mut BTreeMap<String, String>) -> Result<(), String> {
         let Some(given) = self.fields.get("env") else { return Ok(()) };
@@ -855,6 +873,7 @@ impl Options<'_> {
         let mut prepare = vec![rustup_show(), fetch_locked()];
         let mut seen: Vec<&str> = Vec::new();
         let mut targets: Vec<&'static str> = Vec::new();
+        let mut xwin = false;
         let mut workspaces: Vec<String> = Vec::new();
         for set in sets {
             let fields = set.as_object().ok_or_else(|| self.refuse("each of `sets` is an object"))?;
@@ -876,7 +895,8 @@ impl Options<'_> {
                     targets.push(target);
                 }
             }
-            if target == Some(XWIN) {
+            if inner.xwin()? {
+                xwin = true;
                 one.insert("program".to_owned(), Value::from(words(&["cargo", "xwin"])));
                 env.insert("XWIN_ACCEPT_LICENSE".to_owned(), "1".to_owned());
             }
@@ -928,7 +948,7 @@ impl Options<'_> {
         for (n, target) in targets.iter().enumerate() {
             prepare.insert(n.saturating_add(1), words(&["rustup", "target", "add", target]));
         }
-        if targets.contains(&XWIN) {
+        if xwin {
             prepare.push(words(&["cargo", "xwin", "cache", "xwin"]));
         }
         for workspace in &workspaces {
@@ -953,7 +973,7 @@ impl Options<'_> {
             }
             argv.extend(words(&["--target", target]));
         }
-        if target == Some(XWIN) {
+        if self.xwin()? {
             argv.insert(1, "xwin".to_owned());
             let cache = words(&["cargo", "xwin", "cache", "xwin"]);
             if !prepare.contains(&cache) {
@@ -1311,6 +1331,35 @@ mod tests {
         let arm = run("lint", json!({"target": "aarch64-unknown-linux-gnu"})).expect("arm");
         assert!(arm.argv.starts_with(&words(&["cargo", "clippy"])));
         assert!(!arm.env.contains_key("XWIN_ACCEPT_LICENSE"));
+    }
+
+    #[test]
+    fn windows_without_xwin_is_plain_cargo_with_none_of_microsofts_files() {
+        let options = json!({"target": "x86_64-pc-windows-msvc", "noDefaultFeatures": true, "cfg": ["no_c"], "xwin": false});
+        let cmd = run("lint", options).expect("lint");
+        assert_eq!(
+            cmd.argv.join(" "),
+            "mek tool with-cfg --cfg no_c --target x86_64-pc-windows-msvc -- cargo clippy --locked --offline --all-targets --workspace --no-default-features --target x86_64-pc-windows-msvc -- -D warnings"
+        );
+        assert_eq!(cmd.prepare[1], words(&["rustup", "target", "add", "x86_64-pc-windows-msvc"]));
+        assert!(!cmd.prepare.iter().flatten().any(|word| word == "xwin"), "{:?}", cmd.prepare);
+        assert_eq!(kept(&cmd.prepare), None);
+        assert!(!cmd.env.contains_key("XWIN_ACCEPT_LICENSE"));
+
+        let set = json!({"sets": [{"name": "windows", "target": "x86_64-pc-windows-msvc", "xwin": false}]});
+        let cmd = clippy(set);
+        assert!(!cmd.prepare.iter().chain([&cmd.argv]).flatten().any(|word| word.contains("xwin")), "{cmd:?}");
+        assert!(!cmd.env.contains_key("XWIN_ACCEPT_LICENSE"));
+
+        let on = json!({"target": "x86_64-pc-windows-msvc", "xwin": true});
+        assert_eq!(run("lint", on), run("lint", json!({"target": "x86_64-pc-windows-msvc"})), "true is the default");
+        for refused in [
+            json!({"xwin": false}),
+            json!({"target": "aarch64-apple-darwin", "xwin": false}),
+            json!({"target": "x86_64-pc-windows-msvc", "xwin": "no"}),
+        ] {
+            assert!(run("lint", refused.clone()).is_err(), "{refused}");
+        }
     }
 
     #[test]
@@ -1720,6 +1769,7 @@ mod tests {
             ("textTools", json!(["typos"])),
             ("pythonTools", json!(["mypy"])),
             ("workspace", json!("w")),
+            ("xwin", json!(false)),
         ];
         for (function, options) in MACHINE {
             for option in *options {
@@ -1746,6 +1796,8 @@ mod tests {
                 let base = match *function {
                     "features" => json!({"runs": [{"function": "lint"}, {"function": "check"}]}),
                     "clippy" => json!({"sets": [{"name": "a"}]}),
+                    // Of Windows' target only.
+                    _ if *option == "xwin" => json!({"target": XWIN}),
                     _ => base,
                 };
                 let (_, sample) = samples.iter().find(|(name, _)| *name == sample_name).expect("a sample for every option");
