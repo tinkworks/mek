@@ -70,12 +70,13 @@ migrations itself, and pgmig is no dependency. It fails when:
 - a merged up makes another schema than it did: databases already past it never run it again.
   Rewording its comments is fine.
 
-It doesn't see, in pgmig 0.2.1:
+What it doesn't see, with pgmig 0.2.1:
 
 - triggers, policies, row security, grants and rows: a down that leaves one passes;
 - a lock that blocks a busy table, such as a plain `CREATE INDEX`: pgmig has no lock rules yet;
-- `CREATE INDEX CONCURRENTLY` beside another statement, which Postgres refuses because mek sends a
-  file in one go: the `rust` job's Postgres does;
+- `CREATE INDEX CONCURRENTLY` beside another statement: Postgres refuses it, as mek sends a file in one
+  go, so the `rust` job's tests on Postgres catch it. pgmig's `migrate validate` would refuse it in a file of
+  its own too, where it works;
 - a new `CHECK` or unique index that the version before, or the rows already there, don't meet.
 
 `migrate lint` isn't used: of the rules above it has only `destructive/drop-table`, and it took 26 s for one
