@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The formal checks (docs/verification.md): TLC on the TLA+ specs in docs/verification/, loom on
+# The formal checks (docs/verification.md): tlala on the TLA+ specs in docs/verification/, loom on
 # the modules with `cfg(loom)` tests, Kani on the crates with `cfg(kani)` harnesses. CI runs
 # `--require`; locally a missing tool prints what was skipped.
 #
@@ -10,11 +10,10 @@
 #   scripts/verify.sh [--require] kani [crate...]   Kani harnesses (default: every crate with one)
 #   scripts/verify.sh [--require] aeneas            matching.rs translated again, and its proofs
 #
-# trace downloads the pinned tlala (ci/tools.txt, https://github.com/tinkworks/tlala), or set TLALA to one.
-# TLC needs java; the pinned tla2tools.jar (ci/tools.txt, SHA-256 in ci/tools.sha256) is
-# downloaded to target/tools/ on first use, or set TLA2TOOLS to a jar. Kani: `cargo install
+# tla, tla-all and trace download the pinned tlala (ci/tools.txt, https://github.com/tinkworks/tlala) on
+# first use, or set TLALA to one. Kani: `cargo install
 # --locked kani-verifier@<ci/tools.txt version> && cargo kani setup`. Everything they write goes
-# under target/: TLC's state in target/tlc, builds in target/loom and target/kani. Aeneas: the pinned
+# under target/: builds in target/loom and target/kani. Aeneas: the pinned
 # release (ci/tools.txt, SHA-256 in ci/tools.sha256) is downloaded to target/tools/aeneas, or set
 # AENEAS_DIR to an unpacked one; Charon needs its rust-toolchain, which rustup installs. The
 # proofs need lake (elan), and lake fetches the Aeneas library and Mathlib's cache.
@@ -38,23 +37,14 @@ missing() {
   exit 0
 }
 
-# The pinned tla2tools.jar: $TLA2TOOLS, or a checked download into target/tools/.
-tla_jar() {
-  local v jar want got
-  [[ -n "${TLA2TOOLS:-}" ]] && { echo "$TLA2TOOLS"; return; }
-  v=$(scripts/ci/tools.sh version tla2tools) || return 1
-  jar="target/tools/tla2tools-$v.jar"
-  if [[ ! -f "$jar" ]]; then
-    want=$(awk -v n="tla2tools-$v.jar" '$2 == n { print $1 }' ci/tools.sha256)
-    [[ -n "$want" ]] || { echo "no SHA-256 for tla2tools-$v.jar in ci/tools.sha256" >&2; return 1; }
-    mkdir -p target/tools
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$jar.part" \
-      "https://github.com/tlaplus/tlaplus/releases/download/v$v/tla2tools.jar" || return 1
-    got=$(sha256sum "$jar.part" | cut -d' ' -f1)
-    [[ "$got" == "$want" ]] || { echo "tla2tools-$v.jar: SHA-256 $got, expected $want" >&2; rm -f "$jar.part"; return 1; }
-    mv "$jar.part" "$jar"
+# Sets TLALA to the pinned tlala, unless it names one already.
+find_tlala() {
+  if [[ -z "${TLALA:-}" ]]; then
+    TLALA=$(scripts/ci/pinned-binary.sh tinkworks/tlala) || { echo "$cmd: no tlala" >&2; exit 1; }
+    # Tests run in their crate's directory. The path is absolute already when PINNED_DIR is.
+    [[ "$TLALA" == /* ]] || TLALA="$PWD/$TLALA"
   fi
-  echo "$jar"
+  export TLALA
 }
 
 # The pinned Aeneas release, unpacked: $AENEAS_DIR, or a checked download into target/tools/aeneas.
@@ -98,26 +88,19 @@ aeneas() {
   (cd "$lean" && lake exe cache get >/dev/null && lake build)
 }
 
-# TLC on each config; its exit status is non-zero on a violation, a deadlock or a bad spec.
+# tlala on each config; its exit status is non-zero on a violation, a deadlock or a spec it can't check.
 tla() {
-  local all=$1 jar cfg base spec failed=0
-  command -v java >/dev/null || missing tla java
-  jar=$(tla_jar) || { echo "tla: no tla2tools.jar" >&2; exit 1; }
+  local all=$1 cfg base spec failed=0
+  find_tlala
   for cfg in docs/verification/*.cfg; do
     base=$(basename "$cfg" .cfg)
     spec=${base%%.*}
-    # For `tlala trace`: too large for TLC to search.
+    # For `tlala trace`: too large to search.
     [[ "$base" == *.trace ]] && continue
     [[ "$base" == "$spec" || "$all" == true ]] || continue
-    echo "== TLC $cfg"
-    if java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto \
-      -metadir "target/tlc/$base" -config "$cfg" "docs/verification/$spec.tla" >"target/tlc/$base.log" 2>&1; then
-      grep -E 'No error has been found|distinct states found, 0|^Finished in' "target/tlc/$base.log"
-    else
-      # The whole log: on a violation it ends in the counterexample trace.
-      grep -v '^Picked up' "target/tlc/$base.log"
-      failed=1
-    fi
+    echo "== tlala check $cfg"
+    # On a violation it prints the counterexample.
+    "$TLALA" check "docs/verification/$spec.tla" --config "$cfg" 2>&1 || failed=1
   done
   return $failed
 }
@@ -133,16 +116,10 @@ crates_with() {
 
 case "$cmd" in
   tla | tla-all)
-    mkdir -p target/tlc
     if [[ "$cmd" == tla-all ]]; then tla true; else tla false; fi
     ;;
   trace)
-    if [[ -z "${TLALA:-}" ]]; then
-      TLALA=$(scripts/ci/pinned-binary.sh tinkworks/tlala) || { echo "trace: no tlala" >&2; exit 1; }
-      # Tests run in their crate's directory. The path is absolute already when PINNED_DIR is.
-      [[ "$TLALA" == /* ]] || TLALA="$PWD/$TLALA"
-    fi
-    export TLALA
+    find_tlala
     mkdir -p target
     cargo test --locked -p mek-provenance --lib -- --ignored --exact trace::the_logs_runs_keep_to_the_spec --nocapture | tee target/trace.log
     # A test that was renamed or lost its `ignore` would run nothing and pass.

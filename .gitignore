@@ -13,7 +13,7 @@ lcov.info
 # tear-pbt saves local failures here and replays them first; a real bug becomes a named test.
 .tear-failures/
 __pycache__/
-# TLC run by hand, not through scripts/verify.sh (which keeps its state under target/).
+# TLC run by hand: scripts/verify.sh runs tlala, which writes no files.
 /docs/verification/states/
 /docs/verification/*_TTrace_*
 /docs/verification/*.out

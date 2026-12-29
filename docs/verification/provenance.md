@@ -144,17 +144,17 @@ a response the provider sent, a cosignature can't be forged.
 Measured 2026-12-16 on an Apple M3 Max, OpenJDK 21.0.13.1, TLC 1.7.4, with
 `scripts/verify.sh tla-all`.
 
-**Each safeguard has teeth.** With one switch set to `FALSE` in a copy of `Provenance.cfg`, TLC
+**Each safeguard has teeth.** With one switch set to `FALSE` in a copy of `Provenance.cfg`, tlala
 finds, in 0 s each:
 
 | Switch off | Invariant broken | Trace |
 | --- | --- | --- |
-| `RequireProof` | `AgentOnlyIfProven` | the provider sends r2 writing `a`; the adversary sends a record naming r1 writing `a`; the line is the agent's with no proof of r1 (3 states) |
-| `ProofOnce` | `NoResponseCountsTwice` | one sent response backs records for two changes (5 states) |
-| `Witnessed` | `ReceiptKeptOrRewriteShows` | mek issues a receipt for an entry the witness never cosigned, deletes the entry, and nothing shows it (5 states) |
+| `RequireProof` | `AgentOnlyIfProven` | the adversary sends a record naming r1 writing `a`; the line is the agent's with no proof of r1 (2 states) |
+| `ProofOnce` | `NoResponseCountsTwice` | one sent response backs two records (4 states) |
+| `Witnessed` | `ReceiptKeptOrRewriteShows` | mek issues a receipt for an entry the witness never cosigned, deletes the entry, and nothing shows it (4 states) |
 
 To reproduce one: `sed 's/RequireProof = TRUE/RequireProof = FALSE/' docs/verification/Provenance.cfg
-> target/tlc/no-proof.cfg`, then run TLC on it as `scripts/verify.sh` does.
+> target/no-proof.cfg`, then run `tlala check docs/verification/Provenance.tla --config target/no-proof.cfg`.
 
 ## The code's runs: `tlala trace`
 
@@ -166,7 +166,7 @@ each it writes all five variables of the spec as the code has them, and
 [`tlala trace`](https://github.com/tinkworks/tlala#trace) checks that each state is a step of `Next` from the one before,
 or no change, and that every invariant and `WitnessOnlyExtends` hold. The spec says what may happen, not what must, so the
 test itself asserts that a good unused proof counts, an honest log is cosigned and a cosigned entry gets its receipt. A run that strays is shrunk to a short one.
-[`Provenance.trace.cfg`](Provenance.trace.cfg) has the bounds, which TLC could not search, so `verify.sh tla-all` leaves it out.
+[`Provenance.trace.cfg`](Provenance.trace.cfg) has the bounds, too large to search, so `verify.sh tla-all` leaves it out.
 
 | Broken on purpose in the code | What says so |
 | --- | --- |

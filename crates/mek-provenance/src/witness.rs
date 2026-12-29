@@ -1,7 +1,7 @@
 //! A witness: it cosigns a log's checkpoint only when the checkpoint extends the last one it cosigned
 //! (a consistency proof, RFC 9162). A log that deletes or rewrites an entry can sign a new checkpoint,
 //! but no honest witness cosigns it, and a receipt that asks for cosignatures shows the rewrite. This is
-//! `Cosign` in `docs/verification/Provenance.tla`; turning it off there lets TLC find a rewrite nobody
+//! `Cosign` in `docs/verification/Provenance.tla`; turning it off there lets tlala find a rewrite nobody
 //! sees.
 
 use crate::Hash;
