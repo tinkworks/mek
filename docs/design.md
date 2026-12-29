@@ -765,6 +765,25 @@ and must reach none.
 Fly's [network policies](https://docs.fly.io/machines/guides-examples/network-policies.md) can't do this: a
 changed one works only after a restart, which resets the disk, and they choose ports, not addresses.
 
+### What `shellLint` reads
+
+`shellLint`'s inputs are the merge's files but those with an ending on a closed list (`LEFT_OUT` in
+`crates/mek-core/src/shell_inputs.rs`: `rs`, `md`, `json`, `png` and other code, data and documents). Any other ending,
+and none, is an input, so a kind of file nobody thought of runs the lint again. On simee's last 200 merges into main
+(d31b6bf, 2026-12-29, `git diff --name-only` of each against the list), 119 changed no input.
+
+A pass can't have come from a file on that list, because the tools don't have it: `mek tool shell-lint` runs them in a copy of
+the tree without those files, and mek and the tool take the list from the same code. That covers what no list of file
+names could: shellcheck opens what a script sources (`external-sources=true`, and in actionlint always), whatever its
+name. A script that sources, say, a `.json` file fails with SC1091 (in a workflow's `run:` actionlint hides that one).
+
+Every file is an input, and the tools get the whole tree, where the repository's configuration may send a tool to a file on
+the list: yamllint's sets `yaml-files`, extends a file, names one with such an ending or has a backslash, or a link has a
+name that a tool opens by itself (`*.yml`, `*.yaml`, one that starts with a dot, `shellcheckrc`). With `on` every file is
+an input too: a runner's `mek job` can be of another version.
+
+Not covered: a script or a link that spells out the path of the machine's checkout (`/work/src/...`) reads past the copy.
+
 ## Who may write the cache
 
 A machine runs dependencies that nobody here wrote, and they could leave a bad file in a cache.
@@ -821,8 +840,12 @@ only as the rule above says, and writes nothing to main's level.
   is still at its commit, and ends it if the branch has moved on, in which case the newest commit is run.
   Nothing asks the database on a timer for this.
 - **What runs.** Only the calls that write something a pull request reads: today `bazel()`, whose fetch cache
-  goes to main's level, and a function whose command keeps files in the fetch cache (cargo-xwin's SDK in `lint` for
-  Windows, whose files go to main's level like `bazel()`'s). The action results `bazel()` would upload to grotz (#269) and a copy of
+  goes to main's level, a function whose command keeps files in the fetch cache (cargo-xwin's SDK in `lint` for
+  Windows, whose files go to main's level like `bazel()`'s), and `shellLint()`, also inside `together`, whose answer
+  every pull request with the same [inputs](#what-shelllint-reads) takes. The rule above is as it was: that answer is
+  main's own, from a machine that took no warm slot and ran nothing of the repository's code, a pull request's answer
+  still reaches no other, and main's run doesn't take one. It starts a machine only when no run of main has passed with
+  these inputs. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
   main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
   is where each is added, and `bazel()`'s remote cache is where #269 turns on uploads for a run of main.
 - **What every other call returns there.** The answer of a call whose `when` is false: `{ skipped: true, conclusion:
@@ -1005,8 +1028,8 @@ runs a pull request's jobs there, computes each job's inputs as mek does, and se
 mek answers the others faster itself, and only one called after the answer came: one already waiting keeps its
 machine. Its check says "reported from a local run". From a Mac, only functions whose answer is the same on every
 system may count for a Linux job (owner, 2026-12-19); the pipeline marks which calls trust local answers by that rule
-(`commands::NEUTRAL`). Those functions are named by every file of the merge and mek's version, with no machine as a
-fact, so the owner's machine computes the same inputs as mek does: `format` and the text and shell lints, not
+(`commands::NEUTRAL`). Those functions are named by every file of the merge (`shellLint` by
+[fewer](#what-shelllint-reads)) and mek's version, with no machine as a fact, so the owner's machine computes the same inputs as mek does: `format` and the text and shell lints, not
 `clippy`, tests or builds, whose Bazel actions are reused through grotz instead. The worker reads `trust` for each
 pull request from the repository itself (`mek_github::trust`); a CR's own `Mek-Trust` trailer is not read there yet.
 Receipts arrive on `POST /daemon/local/{owner}/{repo}/pulls/{number}` (`mek_server::local`), and count only when

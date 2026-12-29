@@ -16,6 +16,7 @@ mod clippy;
 mod go;
 mod python_lint;
 mod rustdoc;
+mod shell_lint;
 mod shell_test;
 
 pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
@@ -148,7 +149,7 @@ pub(crate) enum Command {
 
 pub(crate) fn run(command: Command) -> anyhow::Result<()> {
     let code = match command {
-        Command::ShellLint { tools } => shell_lint(Path::new("."), &tools)?,
+        Command::ShellLint { tools } => shell_lint::run(Path::new("."), &tools)?,
         Command::TextLint { tools } => text_lint(Path::new("."), &tools)?,
         Command::ShellTest { patterns, exclude, exclude_file, first_file } => shell_test::run(&shell_test::Scripts {
             root: Path::new("."),
@@ -199,102 +200,8 @@ fn exit_of(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-/// The shell tools, in the order they run, and whether each applies when not named.
-const SHELL_TOOLS: &[&str] = &["shellcheck", "shfmt", "actionlint", "zizmor", "yamllint"];
-
 /// The text tools, in the order they run.
 const TEXT_TOOLS: &[&str] = &["typos", "lychee"];
-
-const YAMLLINT_CONFIGS: &[&str] = &[".yamllint", ".yamllint.yml", ".yamllint.yaml"];
-
-/// The most files one shellcheck or shfmt call gets.
-const CHUNK: usize = 200;
-
-fn shell_lint(root: &Path, named: &[String]) -> anyhow::Result<i32> {
-    if let Some(unknown) = named.iter().find(|t| !SHELL_TOOLS.contains(&t.as_str())) {
-        bail!("mek tool shell-lint: no tool {unknown}");
-    }
-    let workflows = root.join(".github/workflows").is_dir();
-    let yaml_config = YAMLLINT_CONFIGS.iter().any(|c| root.join(c).is_file());
-    let tools: Vec<&str> = if named.is_empty() {
-        SHELL_TOOLS
-            .iter()
-            .copied()
-            .filter(|t| match *t {
-                "actionlint" | "zizmor" => workflows,
-                "yamllint" => yaml_config,
-                _ => true,
-            })
-            .collect()
-    } else {
-        named.iter().map(String::as_str).collect()
-    };
-    let scripts = if tools.iter().any(|t| matches!(*t, "shellcheck" | "shfmt")) { shell_files(root)? } else { Vec::new() };
-    // Every tool, and every chunk of scripts, at once: each is single-threaded, and they share nothing.
-    let mut jobs: Vec<(&str, Vec<String>)> = Vec::new();
-    let chunk = scripts.len().div_ceil(parallelism()).clamp(1, CHUNK);
-    for tool in &tools {
-        let owned = |w: &[&str]| -> Vec<String> { w.iter().map(|w| (*w).to_owned()).collect() };
-        let words: Vec<String> = match *tool {
-            "shellcheck" => owned(&["shellcheck"]),
-            "shfmt" => owned(&["shfmt", "-d"]),
-            "actionlint" => actionlint_argv(root)?,
-            "zizmor" => owned(&["zizmor", "--offline", "--no-progress", ".github/workflows"]),
-            _ => owned(&["yamllint", "--strict", "."]),
-        };
-        if matches!(*tool, "shellcheck" | "shfmt") {
-            for files in scripts.chunks(chunk) {
-                let mut argv = words.clone();
-                argv.extend(files.iter().cloned());
-                jobs.push((tool, argv));
-            }
-        } else {
-            jobs.push((tool, words));
-        }
-    }
-    let ran = parallel(root, jobs.iter().map(|(_, argv)| argv.clone()).collect())?;
-    let mut failed: Vec<&str> = Vec::new();
-    let mut said = std::collections::BTreeSet::new();
-    for ((tool, _), (ok, out)) in jobs.iter().zip(&ran) {
-        if said.insert(*tool) {
-            println!("== {tool}");
-        }
-        print!("{out}");
-        if !ok && !failed.contains(tool) {
-            failed.push(tool);
-        }
-    }
-    for tool in &tools {
-        if matches!(*tool, "shellcheck" | "shfmt") && scripts.is_empty() {
-            println!("== {tool}\nno shell scripts");
-        }
-    }
-    if failed.is_empty() {
-        Ok(0)
-    } else {
-        println!("failed: {}", failed.join(", "));
-        Ok(1)
-    }
-}
-
-/// actionlint over the workflow files by name, with the repository's config when it has one: given no files,
-/// actionlint looks for the project through `.git`, which a source unpacked from a tarball doesn't have.
-fn actionlint_argv(root: &Path) -> anyhow::Result<Vec<String>> {
-    let mut argv = vec!["actionlint".to_owned()];
-    if let Some(config) = [".github/actionlint.yaml", ".github/actionlint.yml"].into_iter().find(|c| root.join(c).is_file()) {
-        argv.extend(["-config-file".to_owned(), config.to_owned()]);
-    }
-    let mut files: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(root.join(".github/workflows")).context("reading .github/workflows")? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if Path::new(&name).extension().is_some_and(|e| e == "yml" || e == "yaml") {
-            files.push(format!(".github/workflows/{name}"));
-        }
-    }
-    files.sort();
-    argv.extend(files);
-    Ok(argv)
-}
 
 fn text_lint(root: &Path, named: &[String]) -> anyhow::Result<i32> {
     if let Some(unknown) = named.iter().find(|t| !TEXT_TOOLS.contains(&t.as_str())) {
@@ -543,28 +450,6 @@ fn source_bytes(dir: &Path) -> u64 {
         total = total.saturating_add(bytes);
     }
     total
-}
-
-/// The shell scripts as shfmt finds them (by extension and shebang), less what `.editorconfig` ignores.
-fn shell_files(root: &Path) -> anyhow::Result<Vec<String>> {
-    let out = process("shfmt")
-        .args(["--apply-ignore", "-f", "."])
-        .current_dir(root)
-        .stderr(Stdio::inherit())
-        .output()
-        .context("running shfmt -f")?;
-    if !out.status.success() {
-        bail!("shfmt -f failed: {}", out.status);
-    }
-    Ok(script_names(&String::from_utf8_lossy(&out.stdout)))
-}
-
-/// The files `shfmt -f` listed, each from `./`: a script may be named `-w` or `--version`, which the tools would take
-/// as an option.
-fn script_names(listed: &str) -> Vec<String> {
-    let mut files: Vec<String> = listed.lines().filter(|l| !l.is_empty()).map(|l| format!("./{l}")).collect();
-    files.sort();
-    files
 }
 
 fn status(root: &Path, argv: &[&str]) -> anyhow::Result<bool> {
@@ -887,11 +772,6 @@ mod tests {
     }
 
     #[test]
-    fn a_scripts_name_is_never_an_option() {
-        assert_eq!(script_names("b.sh\n--version\n\na/-w\n"), ["./--version", "./a/-w", "./b.sh"]);
-    }
-
-    #[test]
     fn text_lint_runs_lychee_offline_on_the_markdown_without_a_config() {
         let scratch = mek_testkit::Scratch::new("tool-text-lint");
         let root = scratch.path();
@@ -913,19 +793,6 @@ mod tests {
             assert_eq!(text_lint(root, &["lychee".to_owned()]).expect("it says so"), 1, "{refused}");
         }
         assert!(text_lint(root, &["spell".to_owned()]).is_err());
-    }
-
-    #[test]
-    fn actionlint_names_the_workflows_and_the_config_without_git() {
-        let scratch = mek_testkit::Scratch::new("tool-actionlint");
-        let root = scratch.path();
-        std::fs::create_dir_all(root.join(".github/workflows")).expect("dirs");
-        std::fs::write(root.join(".github/workflows/ci.yml"), "on: push\n").expect("write");
-        std::fs::write(root.join(".github/workflows/a.yaml"), "on: push\n").expect("write");
-        std::fs::write(root.join(".github/workflows/README.md"), "").expect("write");
-        assert_eq!(actionlint_argv(root).expect("argv"), ["actionlint", ".github/workflows/a.yaml", ".github/workflows/ci.yml"]);
-        std::fs::write(root.join(".github/actionlint.yaml"), "").expect("write");
-        assert_eq!(actionlint_argv(root).expect("argv")[1..3], ["-config-file", ".github/actionlint.yaml"]);
     }
 
     #[test]
@@ -1017,10 +884,5 @@ mod tests {
         }
         assert_eq!(source_bytes(root), 5);
         assert_eq!(source_bytes(&root.join("missing")), 0);
-    }
-
-    #[test]
-    fn shell_lint_refuses_a_tool_it_doesnt_have() {
-        assert!(shell_lint(Path::new("."), &["bash".to_owned()]).is_err());
     }
 }

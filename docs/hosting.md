@@ -23,7 +23,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/github/webhook` | takes a delivery, once [the GitHub App](#the-first-check) is set up; a 404 before | whoever has the webhook secret: GitHub. Others get a 401 |
 | `https://mek.fly.dev/daemon/*` | takes a local `mek daemon`'s blobs and change manifests; a 404 before `MEK_DAEMON_TOKEN` is set | whoever has the daemon token. Others get a 401 |
 | `https://mek.fly.dev/machine/jobs/*` | a machine's `mek job` reads its spec and sends its log and report; a 404 before `MEK_MACHINE_SECRET` is set | the job's own token, an HMAC of its id; anything else gets the same 404 as an unknown job |
-| `https://mek.fly.dev/machine/seats/*` | a reused machine's `mek job` asks which job it was started for; a 404 before `MEK_MACHINE_SECRET` is set | the machine's own token, an HMAC of its id; anything else gets the same 404 |
+| `https://mek.fly.dev/machine/seats/*` | a reused machine's `mek job` asks which job it was started for; a 404 before `MEK_MACHINE_SECRET` is set | the machine's own token, an HMAC of its id (a spare started for no job is told so with a 410); anything else gets the same 404 |
 | `https://mek.fly.dev/api/owners/*`, `/api/repos/*` | the settings stored for a tenant or a repository, and their audit log ([settings.md](settings.md)); a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant; changing needs `maintain`, `admin` or an agent's `settings:write`. Others get a 401 or a 403. The trust ladder and vouches ([platform.md](platform.md), [vouching.md](vouching.md)) are on these paths too, with the lower of the token's role and the person's level: a level changes with `maintain` or `admin`, a statement with `triage` or more |
 | `https://mek.fly.dev/api/owners/*/limits` | a tenant's [monthly limits](#monthly-limits) and spending; a 404 before `MEK_API_TOKENS` is set | a person whose token has `maintain` or `admin` in that tenant; changing needs `admin`. Never an agent. Others get a 401 or 403 that names no amount |
 | `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for 30 days, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers only `received`. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
@@ -80,6 +80,28 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
   down until you roll back (below) or correct the URL.
 - Migrations hold a session lock, which Neon's pooler doesn't keep. That is why they need the
   direct URL.
+
+## Handover
+
+While a deploy has a new machine serving beside the old one, one row of the database (`mek_holder`) says which
+of the two acts. The new one listens, passes `/healthz` and queues deliveries at once, and starts the GitHub worker,
+the machines' reconcile and prewarm, box runs (a 503 until then) and background jobs only once the old one has released:
+after `SIGTERM`, when its worker, machine dispatch and jobs have stopped writing. Without a database there is no row
+and no wait.
+
+- A machine that restarts takes its own row at once (`FLY_MACHINE_ID`), as a `rolling` deploy and a crash do.
+- A holder that crashed releases nothing: a new machine asks every second for 3 minutes, then takes over and warns.
+  Only a waiting mek asks; there is no heartbeat, so Neon can sleep.
+- When the database fails, the waiting mek acts on nothing and keeps asking, every 10 s past the 3 minutes. A
+  database without the table (no `MEK_MIGRATE_ON_BOOT`, no `mek migrate up`) keeps it waiting; its log says why.
+- **A takeover at the deadline fences nothing.** A new machine that runs for 3 minutes and never passes Fly's
+  check takes over while the old one still acts, and the old one never reads the row again. So a deploy that waits
+  for health must give up within 3 minutes (`--wait-timeout`).
+- **A version from before the handover never writes the row.** A new machine beside it takes at once and both act,
+  so this has to be live before the deploy strategy changes, and again after a rollback past it.
+- A `mek job` asks for its seat and spec for up to 3 minutes, as it does for its report.
+
+The strategy is still `rolling` ([fly.toml](../fly.toml)).
 
 ## Settings
 

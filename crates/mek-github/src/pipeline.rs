@@ -24,6 +24,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use mek_core::clock::{Clock, lock};
 use mek_core::packages::Package;
+use mek_core::shell_inputs;
 use mek_machines::Size;
 use mek_machines::dispatch::Done;
 use mek_machines::fetch;
@@ -1163,12 +1164,15 @@ fn when_false_args(arguments: &Value) -> bool {
 }
 
 /// Whether a call writes something a pull request reads, which is all that main's own run does: the fetch cache of
-/// `bazel()`, and of a function whose command keeps files in it (`commands::kept`). What is still to come goes here:
-/// the action results `bazel()` uploads to grotz (#269) and a copy of main's target directory for a slot (#405).
-/// A call with an `on` other than `fly` is none: main's level is written from mek's own machines only.
+/// `bazel()`, and of a function whose command keeps files in it (`commands::kept`), and the answer of `shellLint()`, which
+/// every pull request with the same inputs then takes. No other answer so far: `shellLint`'s inputs are few enough
+/// ([`Context::shell_inputs`]) that most changes leave them as main has them, it runs none of the repository's code, and it
+/// takes no warm slot, so what it runs on never held a pull request's files. What is still to come goes here: the action
+/// results `bazel()` uploads to grotz (#269) and a copy of main's target directory for a slot (#405).
+/// A call with an `on` other than `fly` is none: what main's run writes comes from mek's own machines only.
 fn writes_for_pulls(function: &str, arguments: &Value) -> bool {
     let keeps = || commands::command(function, options_of(arguments)).is_ok_and(|command| commands::kept(&command.prepare).is_some());
-    matches!(place(arguments), Ok(None)) && (function == "bazel" || keeps())
+    matches!(place(arguments), Ok(None)) && (matches!(function, "bazel" | "shellLint") || keeps())
 }
 
 /// `repo-rules.toml` as fetched once for a run: naming a job's inputs takes the same read its check does.
@@ -1214,6 +1218,8 @@ pub(crate) fn machine_tools() -> String {
             include_bytes!("../machine/go.rs"),
             include_bytes!("../machine/listed-packages.txt"),
             include_bytes!("../machine/packages.txt"),
+            include_bytes!("../machine/shell_inputs.rs"),
+            include_bytes!("../machine/shell_lint.rs"),
             include_bytes!("../machine/toolchains.txt"),
             include_bytes!("../machine/tool.rs"),
             include_bytes!("../machine/unnamed-package.sh"),
@@ -2132,13 +2138,19 @@ impl Context<'_> {
             "actions" => Ok(Some(digest(function, arguments, &[("merge".to_owned(), self.merge.as_str().to_owned())], &[]))),
             // A neutral function reads at most the merge's files, with the machine's tools ([`machine_tools`]) and
             // Rust's through `rust-toolchain.toml` (a channel such as `stable` moves by itself: pin a version to be
-            // reused). Every file of the tree is a superset of what it reads; the machine is no fact, since the
-            // answer is the same on every one. A tree too large to list has no inputs: the job runs, as before.
+            // reused). Every file of the tree is a superset of what it reads, and `shellLint`'s are fewer
+            // ([`Self::shell_inputs`]); the machine is no fact, since the answer is the same on every one. A tree too large to list has no inputs: the job runs, as before.
             function if commands::is_neutral(function) => {
                 let entries = match self.tree_entries(self.merge).await {
                     Ok(entries) => entries,
                     Err(Error::Answer { .. }) => return Ok(None),
                     Err(error) => return Err(error),
+                };
+                // A runner's `mek job` can be older than this mek, and lint the whole tree.
+                let entries = if function == "shellLint" && matches!(place(arguments), Ok(None)) {
+                    self.shell_inputs(entries).await?
+                } else {
+                    entries
                 };
                 let files: Vec<(String, Kind, String)> = entries.iter().map(|e| (e.path.clone(), e.kind, e.sha.clone())).collect();
                 let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
@@ -2152,6 +2164,25 @@ impl Context<'_> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// `shellLint`'s inputs of the merge's tree: all but the files `mek_core::shell_inputs` leaves out, which `mek tool
+    /// shell-lint` keeps from its tools. All of them where a link or yamllint's configuration may send a tool to one:
+    /// there the tools have the whole tree.
+    async fn shell_inputs(&self, entries: Vec<TreeEntry>) -> Result<Vec<TreeEntry>, Error> {
+        if entries.iter().any(|entry| entry.kind == Kind::Link && shell_inputs::link_widens(&entry.path)) {
+            return Ok(entries);
+        }
+        for config in shell_inputs::YAMLLINT_CONFIGS {
+            if entries.iter().any(|entry| entry.path == *config) {
+                match self.file("reading yamllint's configuration", self.merge, config, shell_inputs::MAX_CONFIG).await? {
+                    File::Bytes(text) if !shell_inputs::config_widens(&text) => {}
+                    File::Bytes(_) | File::Missing | File::TooLarge => return Ok(entries),
+                }
+            }
+        }
+        let input = |entry: &TreeEntry| !matches!(entry.kind, Kind::File | Kind::Executable) || !shell_inputs::is_left_out(&entry.path);
+        Ok(entries.into_iter().filter(input).collect())
     }
 
     /// `lockRules` inputs: each judged lockfile at the target's commit and at the merge, by slot, path,

@@ -17,7 +17,7 @@ doctest = false
 workspace = true
 
 [features]
-postgres = ["mek-db/postgres"]
+postgres = ["mek-db/postgres", "tokio/time"]
 # `mek_runs::conformance`: the Store contract suite and its model, for running against other stores (e2e).
 conformance = []
 
@@ -28,10 +28,12 @@ ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+tracing.workspace = true
 
 [dev-dependencies]
 tear-pbt.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 # docs.rs: document every feature, with feature badges on gated items.
 [package.metadata.docs.rs]

@@ -50,13 +50,13 @@ expect_plan "test" normal fly.toml
 expect_plan "test" normal CONTRIBUTING.md
 expect_plan "test" normal .github/workflows/deploy.yml
 
-# A Rust change: fmt, both clippy passes, docs, tests; no deny.
-expect_plan "fmt unsafe shear clippy clippy-all-features doc test" normal crates/mek-tls/src/lib.rs
-expect_plan "fmt unsafe shear clippy clippy-all-features doc test" normal apps/mek/src/cmd/serve.rs
+# A Rust change: fmt, nagz, both clippy passes, docs, tests; no deny.
+expect_plan "fmt unsafe shear nagz clippy clippy-all-features doc test" normal crates/mek-tls/src/lib.rs
+expect_plan "fmt unsafe shear nagz clippy clippy-all-features doc test" normal apps/mek/src/cmd/serve.rs
 
 # Dependency changes add the dependency policy.
-expect_plan "fmt unsafe deny shear clippy clippy-all-features doc test" normal Cargo.lock
-expect_plan "fmt unsafe deny shear clippy clippy-all-features doc test" normal crates/mek-tls/Cargo.toml
+expect_plan "fmt unsafe deny shear nagz clippy clippy-all-features doc test" normal Cargo.lock
+expect_plan "fmt unsafe deny shear nagz clippy clippy-all-features doc test" normal crates/mek-tls/Cargo.toml
 expect_plan "deny shear test" normal deny.toml
 
 # The unsafe-boundary list (AGENTS.md) and its checker plan the unsafe check.
@@ -64,7 +64,7 @@ expect_plan "unsafe test" normal AGENTS.md
 expect_plan "unsafe test" normal scripts/check-unsafe.sh
 
 # A migration is code too: it plans pgmig's check beside the Rust steps.
-expect_plan "fmt unsafe migrations shear clippy clippy-all-features doc test" normal crates/mek-db/migrations/000099_x.up.sql
+expect_plan "fmt unsafe migrations shear nagz clippy clippy-all-features doc test" normal crates/mek-db/migrations/000099_x.up.sql
 expect_plan "migrations test" normal scripts/ci/migrations.sh
 
 # The gate tests itself when it changes.
@@ -122,6 +122,21 @@ grep -q '^prepush: slowest: ' <<<"$out" || fail "no slowest summary: $out"
 step_missing() { [[ "$1" == one ]] && echo "tool not installed"; return 0; }
 out="$(run_plan "one")" || fail "a skipped step failed the gate"
 grep -q '^prepush: one skipped (tool not installed)$' <<<"$out" || fail "no skip line: $out"
+
+# An advisory step shows its output whether it passes or fails, and the steps after it run.
+step_missing() { return 0; }
+step_cmd() {
+  case "$1" in
+    nagz) echo "echo a-finding; exit $nagz_exit" ;;
+    after) echo "true" ;;
+  esac
+}
+for nagz_exit in 0 1 4 127; do
+  out="$(run_plan "nagz after")" || fail "nagz exit $nagz_exit stopped the push: $out"
+  grep -q '^a-finding$' <<<"$out" || fail "nagz exit $nagz_exit: its output wasn't printed: $out"
+  grep -q '^prepush: after ok ' <<<"$out" || fail "nagz exit $nagz_exit: the next step didn't run: $out"
+done
+grep -q "^prepush: nagz advisory, exit 127, doesn't stop the push [0-9.]*s$" <<<"$out" || fail "no advisory line: $out"
 
 # End to end: a change no step covers exits at once with nothing run.
 out="$(PREPUSH_CHANGED=docs/logo.svg bash "$here/prepush.sh")" || fail "nothing-to-check run failed"

@@ -16,6 +16,7 @@ pub mod quota;
 pub mod random;
 pub mod ratelimit;
 pub mod retry;
+pub mod shell_inputs;
 pub mod stats;
 pub mod text;
 pub mod wait;
