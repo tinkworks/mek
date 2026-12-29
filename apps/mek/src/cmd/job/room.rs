@@ -53,15 +53,17 @@ impl Space {
 
     /// The free bytes `rung` of `ladder` is dropped for. Only what the job doesn't read goes for the room it would like
     /// (`build`): Bazel's caches for a cargo build, whose own incremental state would be written again by the job and be
-    /// gone again before the next, and `target/` for a Bazel one.
-    fn wanted_of(self, rung: Rung, ladder: &[Rung], need: u64, build: u64) -> u64 {
+    /// gone again before the next, and `target/` for a Bazel one. What Bazel's caches there `held` counts towards a Bazel
+    /// job's figures, but `target/` goes for the whole `need`: they may be of another commit, and built again beside it.
+    fn wanted_of(self, rung: Rung, ladder: &[Rung], need: u64, build: u64, held: u64) -> u64 {
         let cargo = ladder.contains(&Rung::BazelRepository);
-        let most = match rung {
-            Rung::BazelOutput | Rung::BazelRepository if cargo => self.total / 3,
-            Rung::Incremental | Rung::Target if !cargo => (self.total / 3).saturating_mul(2),
-            _ => return self.wanted(need),
-        };
-        self.wanted(need).max(build.min(most))
+        match rung {
+            Rung::BazelOutput | Rung::BazelRepository if cargo => self.wanted(need.saturating_sub(held)).max(build.min(self.total / 3)),
+            Rung::Incremental | Rung::Target if !cargo => {
+                self.wanted(need).max(build.min((self.total / 3).saturating_mul(2)).saturating_sub(held))
+            }
+            _ => self.wanted(need.saturating_sub(held)),
+        }
     }
 }
 
@@ -268,11 +270,10 @@ impl Made {
 /// Drops what `ladder` names, in its order, until the volume has a fifth free and `need` bytes: each rung only while
 /// short, after measuring (`space`) again. For a build that would like `build` bytes ([`BUILD_FREE`], [`BAZEL_BUILD`]) the
 /// rungs it loses least by are dropped for that too ([`Space::wanted_of`]); it starts with less. For a job that `need`s
-/// room, a Bazel one, both figures are less by what Bazel's caches hold as long as they stay, so a slot with a whole build
-/// of its own keeps it; they are only measured on a volume short of the figures. With too little after every rung it is
+/// room, a Bazel one, what Bazel's caches hold counts as long as they stay ([`Space::wanted_of`]), so a slot with a whole
+/// build of its own keeps it; they are only measured on a volume short of the figures. With too little after every rung it is
 /// refused, with the numbers: the volume is too small or holds what mek can't drop, and that is mek's limit, not the
-/// repository's.
-/// `None` when the volume can't be measured: nothing is dropped.
+/// repository's. `None` when the volume can't be measured: nothing is dropped.
 pub(super) fn make_room(
     cache: &Path,
     ladder: &[Rung],
@@ -283,8 +284,7 @@ pub(super) fn make_room(
     let Some(before) = space() else { return Ok(None) };
     let (mut now, mut dropped) = (before, Vec::new());
     let mut held = if need > 0 && now.free < need.max(build) { bazel_holds(cache) } else { 0 };
-    let short =
-        |now: Space, held: u64, rung: Rung| now.free < now.wanted_of(rung, ladder, need.saturating_sub(held), build.saturating_sub(held));
+    let short = |now: Space, held: u64, rung: Rung| now.free < now.wanted_of(rung, ladder, need, build, held);
     if ladder.iter().any(|rung| short(now, held, *rung)) {
         // Of every rung there is, before the first: what nobody can use goes before what the next job can.
         for rung in [Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache] {
@@ -299,7 +299,7 @@ pub(super) fn make_room(
         if rung.drop_from(cache).with_context(|| format!("dropping {}", rung.name()))? {
             dropped.push(*rung);
             now = space().unwrap_or(now);
-            if held > 0 {
+            if held > 0 && !matches!(rung, Rung::Incremental | Rung::Target) {
                 held = bazel_holds(cache);
             }
         }
@@ -509,9 +509,13 @@ mod tests {
         // A slot of 48 with a whole build and no `target/`: 14 free is under 16, and the build that is there stays.
         std::fs::remove_dir_all(cache.join("target")).expect("no target");
         assert_eq!(dropped(48), []);
-        // A small volume wants two thirds at most, and never its own caches for the room it would like.
-        fresh(3, 2);
-        assert_eq!(dropped(33), [Rung::Incremental, Rung::Target]);
+        // Caches of another commit may be built again beside them: 11 free is over a fifth, and `target/` goes for the 16.
+        fresh(13, 12);
+        assert_eq!(dropped(48), [Rung::Incremental, Rung::Target]);
+        assert!(cache.join(HOME_CACHE).join("bazel/_bazel_job/output").is_file(), "they stay");
+        // A small volume wants two thirds at most, 22 with the 10 that are there: 16 free is enough.
+        fresh(3, 3);
+        assert_eq!(dropped(33), [Rung::Incremental]);
         // What Bazel's caches held of the need has to be free once they went: 38 of 49 stay, and 11 is under 16.
         fresh(2, 1);
         file(&cache.join("git/pack"), 33 * GIB);

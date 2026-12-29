@@ -360,7 +360,7 @@ fn room_again(spec: &Spec, ran: &Ran, cache: &Path, host: &Host) -> Option<anyho
         return None;
     }
     host.end_job_processes();
-    let failed = room::Failed { said: ran.out_of_room, bazel, lost_input: ran.lost_input };
+    let failed = room::Failed { said: if bazel { ran.bazel_out_of_room } else { ran.out_of_room }, bazel, lost_input: ran.lost_input };
     let made = room::drop_for_build(cache, failed, &mut || room::space(cache)).transpose()?;
     Some(made.map(|made| made.filled()))
 }
@@ -961,6 +961,8 @@ struct Ran {
     stale: Option<incremental::Stale>,
     /// The build in it ended for want of room.
     out_of_room: bool,
+    /// If it is Bazel, it said so ([`bazel::out_of_room`]).
+    bazel_out_of_room: bool,
     /// If it is Bazel, a file it counted on is gone ([`bazel::lost_input`]).
     lost_input: bool,
 }
@@ -1469,8 +1471,14 @@ async fn run_logged(
     }
     let exit = if timed_out { None } else { status.code() };
     let said = String::from_utf8_lossy(&mek_core::clock::lock(&stderr)).into_owned();
-    let (stale, out_of_room) = (incremental::stale(exit, &said), incremental::out_of_room(exit, &said));
-    let ran = Ran { exit, timed_out, stale, out_of_room, lost_input: bazel::lost_input(exit, &said) };
+    let ran = Ran {
+        exit,
+        timed_out,
+        stale: incremental::stale(exit, &said),
+        out_of_room: incremental::out_of_room(exit, &said),
+        bazel_out_of_room: bazel::out_of_room(exit, &said),
+        lost_input: bazel::lost_input(exit, &said),
+    };
     let line = format!("mek job: `{}` took {:.2} s\n", shown.join(" "), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
     if flush == Flush::Later {
