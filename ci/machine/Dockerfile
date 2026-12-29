@@ -151,17 +151,6 @@ RUN cd /opt/mek && apt-get update \
     done \
     && rm -rf /var/lib/apt/lists/* listed-packages.txt unnamed-package.sh
 
-# A JDK for repositories' shell script tests (simee's scripts/host-art/test-dex-names.sh), Ubuntu's newest 17 at the
-# build. Only `mek tool shell-test` puts it on a script's PATH, so its programs' links leave /usr/bin: a JDK there is
-# one that Bazel or Gradle could take for a build. Its own layer near the end, so a warm machine pulls only this one.
-RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jdk-headless && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/mek/shell-test-tools \
-    && for program in /usr/lib/jvm/java-17-openjdk-amd64/bin/*; do \
-        name="$(basename "$program")" && ln -s "$program" "/opt/mek/shell-test-tools/$name" \
-        && if [ -L "/usr/bin/$name" ]; then rm "/usr/bin/$name"; fi || exit 1; \
-    done \
-    && /opt/mek/shell-test-tools/javac -version && ! command -v java && ! command -v javac
-
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work
 WORKDIR /work

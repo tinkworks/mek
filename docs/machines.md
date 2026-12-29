@@ -229,9 +229,6 @@ now almost all before the command: the push reaching mek, the machine's start an
   `scripts/ci`, which `shellTest` runs).
 - repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
   repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
-- Ubuntu's `openjdk-17-jdk-headless` in a layer of its own near the end, off the `PATH`
-  ([for shell script tests](#shell-script-tests)): 120 MB to download and 266 MB unpacked without its dependencies, by
-  Ubuntu 24.04's package index on 2026-12-28; the layer itself isn't measured.
 - [brrrlift](https://github.com/tinkworks/brrrlift) at `ci/tools.txt`'s commit, and upstream's Cranelift backend for each
   toolchain in toolchains.txt (about 16 MB each) in `BRRRLIFT_HOME=/opt/brrrlift`: `test({ codegen: "cranelift" })`
   runs `brrrlift cargo nextest run` with no network. Each backend is one build, pinned in `ci/tools.sha256` by its
@@ -497,19 +494,21 @@ The test that failed reads `git ls-files`: a tarball has no `.git`. A job that r
 ## Shell script tests
 
 `shellTest` runs a repository's scripts as many at once as the machine has processors (`mek tool shell-test`). The log
-has each one's output with its time, the failed ones last, then the five slowest.
+has each one's output with its time, the failed ones last with their exit code or signal, then the five slowest.
 
-- **Lists are files of the repository's.** `excludeFile` and `firstFile` each name a file with a path a line; `#` starts
-  a comment, and what follows a `|` is for people (why, or where the script runs instead). They are files, and not lists
-  in the pipeline, because a repository's own runner can read the same ones (simee's
-  `scripts/script-tests-exceptions.txt` and `scripts/script-tests-slow.txt`): two copies would drift apart. An entry for a
-  script that is gone fails the job. `exclude` still takes globs.
+- **Lists are files of the repository's.** `excludeFile` and `firstFile` each name a file with a path a line, from the
+  repository's root (`scripts/test-x.sh`; not `./`, `..` or an absolute path); `#` starts a comment, and what follows a
+  `|` is for people (why, or where the script runs instead). They are files, and not lists in the pipeline, because a
+  repository's own runner can read the same ones (simee's `scripts/script-tests-exceptions.txt` and
+  `scripts/script-tests-slow.txt`): two copies would drift apart. A list that is missing, or has an entry of another form
+  or for a script that is gone, fails the job, and no script runs. `exclude` still takes globs.
+- **What didn't run is in the log:** the scripts `exclude` and `excludeFile` left out, and each entry of `firstFile` that
+  is left out or that no glob of `paths` matches.
 - **`firstFile`** is for the slowest scripts: one that starts last sets the time of the whole job.
-- **A missing tool fails.** When the comment at a script's top says `# needs: jq python3` (apart by spaces or commas) and
-  the machine lacks one, the script doesn't run, and the job fails and names the tool. A script that skips a part by
-  itself without saying so still passes: declare what it needs.
-- **A JDK 17 for these scripts only:** `javac`, `java` and the others are in `/opt/mek/shell-test-tools`, which only
-  `shell-test` adds, at the end of a script's `PATH`. On every job's `PATH`, Bazel or Gradle could take it for a build.
+- **A missing tool fails.** When a comment above a script's first command says `# needs: jq python3` (apart by spaces or
+  commas) and the machine lacks one, the script doesn't run, and the job fails and names the tool. A program of
+  [mek's list](settings.md#packages) that the repository's `packages` setting doesn't name is missing too. A script that
+  skips a part by itself without saying so still passes: declare what it needs.
 
 ## Git on every machine
 

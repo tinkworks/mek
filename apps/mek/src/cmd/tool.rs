@@ -5,7 +5,6 @@
 //! Exit codes, as every check of mek's: 0 passed, 1 failed, 2 couldn't check (a tool is missing, nothing
 //! matched). A tool's own output goes to the log as it comes.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -35,8 +34,8 @@ pub(crate) enum Command {
         tools: Vec<String>,
     },
     /// Run each script the globs match with `bash`, from the repository's root (default `scripts/*.test.sh`),
-    /// except those an `--exclude` glob matches or the `--exclude-file` lists. A script whose comment at the top says
-    /// `# needs: TOOL` fails where that tool isn't installed.
+    /// except those an `--exclude` glob matches or the `--exclude-file` lists. A script with
+    /// `# needs: TOOL` above its first command fails where that tool isn't installed.
     ShellTest {
         patterns: Vec<String>,
         #[arg(long = "exclude")]
@@ -145,7 +144,6 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             exclude: &exclude,
             exclude_file: exclude_file.as_deref(),
             first_file: first_file.as_deref(),
-            tools: Path::new(shell_test::TOOLS),
         })?,
         Command::PythonTest { dirs } => python_test(&dirs)?,
         Command::Coverage { floor, runs } => coverage(floor, &runs)?,
@@ -401,9 +399,9 @@ fn text_argv(root: &Path, tool: &str) -> anyhow::Result<Vec<String>> {
     Ok(argv.iter().map(|arg| (*arg).to_owned()).collect())
 }
 
-/// One command's end: whether it passed, what it printed, and how long it ran.
+/// One command's end: its exit code or signal, what it printed, and how long it ran.
 struct Ran {
-    passed: bool,
+    status: ExitStatus,
     said: String,
     took: Duration,
 }
@@ -416,11 +414,11 @@ fn parallelism() -> usize {
 /// Runs each command in `root`, [`parallelism`] at a time, each one's stdout and stderr kept apart from the
 /// others' so the log reads in order: whether it passed, and what it printed.
 fn parallel(root: &Path, commands: Vec<Vec<String>>) -> anyhow::Result<Vec<(bool, String)>> {
-    Ok(parallel_on(root, commands, None)?.into_iter().map(|ran| (ran.passed, ran.said)).collect())
+    Ok(timed(root, commands)?.into_iter().map(|ran| (ran.status.success(), ran.said)).collect())
 }
 
-/// [`parallel`], started in the commands' order, with `path` as the children's `PATH`.
-fn parallel_on(root: &Path, commands: Vec<Vec<String>>, path: Option<&OsStr>) -> anyhow::Result<Vec<Ran>> {
+/// [`parallel`], with how each command ended and its time. They start in the commands' order.
+fn timed(root: &Path, commands: Vec<Vec<String>>) -> anyhow::Result<Vec<Ran>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<std::sync::Mutex<Option<anyhow::Result<Ran>>>> = commands.iter().map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
@@ -431,16 +429,16 @@ fn parallel_on(root: &Path, commands: Vec<Vec<String>>, path: Option<&OsStr>) ->
                     let Some(argv) = commands.get(i) else { break };
                     let ran = (|| {
                         let (program, args) = argv.split_first().context("an empty command")?;
-                        let mut child = process(program);
-                        child.args(args).current_dir(root).stdin(Stdio::null());
-                        if let Some(path) = path {
-                            child.env("PATH", path);
-                        }
                         let began = Instant::now();
-                        let out = child.output().with_context(|| format!("running {program}"))?;
+                        let out = process(program)
+                            .args(args)
+                            .current_dir(root)
+                            .stdin(Stdio::null())
+                            .output()
+                            .with_context(|| format!("running {program}"))?;
                         let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
                         said.push_str(&String::from_utf8_lossy(&out.stderr));
-                        Ok(Ran { passed: out.status.success(), said, took: began.elapsed() })
+                        Ok(Ran { status: out.status, said, took: began.elapsed() })
                     })();
                     if let Some(slot) = results.get(i) {
                         *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ran);
