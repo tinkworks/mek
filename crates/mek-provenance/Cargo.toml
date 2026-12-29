@@ -21,7 +21,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+mek-testkit.workspace = true
 tear-pbt.workspace = true
+tlala-trace.workspace = true
 
 [lints]
 workspace = true

@@ -120,6 +120,9 @@ webpki-roots = "1"
 # replay tokens (docs/development.md#property-and-model-tests). Not on crates.io: pinned to a
 # commit, and Dependabot bumps the rev. Dev-dependencies without a version are dropped on publish.
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "74fd1de97271b8ad097bddf847905281b6650e6b" }
+# Writes the runs that `scripts/verify.sh trace` checks against a TLA+ spec (dev-dependency only). From git: tlala
+# publishes no crate for it yet. No dependencies.
+tlala-trace = { git = "https://github.com/tinkworks/tlala", rev = "08793a52cfd5cea7e5f0fdabdccfaf2c8e67209a" }
 # Model checking of the few lock-free protocols (docs/verification.md): a dev-dependency only under
 # RUSTFLAGS="--cfg loom", so ordinary builds never compile it.
 loom = { version = "0.7", default-features = false }

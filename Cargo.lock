@@ -1633,11 +1633,13 @@ name = "mek-provenance"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "mek-testkit",
  "ring",
  "serde",
  "serde_json",
  "tear-pbt",
  "thiserror",
+ "tlala-trace",
 ]
 
 [[package]]
@@ -3515,6 +3517,11 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "tlala-trace"
+version = "0.1.0"
+source = "git+https://github.com/tinkworks/tlala?rev=08793a52cfd5cea7e5f0fdabdccfaf2c8e67209a#08793a52cfd5cea7e5f0fdabdccfaf2c8e67209a"
 
 [[package]]
 name = "tokio"

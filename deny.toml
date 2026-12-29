@@ -93,8 +93,10 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # tear (property and model tests, dev-dependency only) is published from git, not crates.io.
 # reseetz's check receipts (mek-server) come from git until reseetz publishes them.
 # nagz (`nagz()`, #367) comes from git until its first release is on crates.io.
+# tlala-trace (dev-dependency only) comes from git: tlala publishes no crate for it yet.
 allow-git = [
     "https://github.com/anomalyco/tear",
     "https://github.com/tinkworks/nagz",
     "https://github.com/tinkworks/reseetz",
+    "https://github.com/tinkworks/tlala",
 ]

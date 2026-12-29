@@ -11,6 +11,7 @@ either don't finish or need a proof project nobody maintains.
 | --- | --- | --- | --- | --- |
 | Unit, property and model tests (tear) | every parser, codec and state machine | `props`/`model` modules ([development.md](development.md#property-and-model-tests)) | every Rust change, fixed seed | 50,000 cases, random seed |
 | TLA+ (TLC) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): mek-jobs' claim, rescue and finish; [`Provenance.tla`](verification/Provenance.tla): which lines an agent wrote | safety config, when a spec changes | every config, liveness included |
+| `tlala trace` | whether the code keeps to a TLA+ spec, on the runs of a model test | [`trace.rs`](../crates/mek-provenance/src/trace.rs): the provenance log against [`Provenance.tla`](verification/Provenance.tla) ([provenance.md](verification/provenance.md#the-codes-runs-tlala-trace)) | every Rust change, fixed seed | `scripts/verify.sh trace` |
 | Lean 4 | one small lemma a design's soundness rests on, in a single file with no dependencies | [`Provenance.lean`](verification/provenance-lean/Provenance.lean): replaying proven edits | not run | `lean <file>` |
 | Aeneas (Rust to Lean) | a pure core of shipped code, written in the subset Aeneas translates | [`matching.rs`](../crates/mek-provenance/src/matching.rs): the line matching under provenance labels ([provenance.md](verification/provenance.md#aeneas-the-code-that-ships-proved)) | an e2e test fails if the code changed without a new translation | `scripts/verify.sh aeneas` |
 | loom | a lock-free protocol's atomic steps, in one dependency-free module | `mek_core::quota`: `mek loadgen`'s request budget | when that module changes | every loom test |
@@ -44,6 +45,7 @@ own line in the `loom` check of `ci-verdict.toml`.
 | --- | --- | --- | --- | --- |
 | TLC, `<Spec>.cfg` | `policy` | `docs/verification/`, `scripts/verify.sh`, `ci.yml` or the tool pins change | yes | every `*.cfg` |
 | loom | `rust` | a file with `cfg(loom)` tests, its crate's manifest, the lockfile, `scripts/verify.sh` or `ci.yml` changes | yes | |
+| `tlala trace` | `rust` | the Rust tests run, or the spec changes | yes | `scripts/verify.sh trace` |
 | Kani | none: no crate has harnesses yet, and `ci-verdict.toml` has no check for it | | | every harness |
 
 The same commands run locally. A missing tool prints what was skipped (CI passes `--require`):
@@ -51,6 +53,7 @@ The same commands run locally. A missing tool prints what was skipped (CI passes
 ```bash
 scripts/verify.sh tla                # TLC on each <Spec>.cfg (needs java; fetches the pinned jar)
 scripts/verify.sh tla-all            # every config, liveness included
+scripts/verify.sh trace              # runs of the provenance log against its spec (fetches the pinned tlala)
 scripts/verify.sh loom               # each crate's loom_tests, under --cfg loom
 scripts/verify.sh kani [crate...]    # Kani harnesses (default: every crate with one)
 "$(scripts/ci/pinned-binary.sh tinkworks/ci-verdict)" plan --base origin/main   # which of them it touches
@@ -76,7 +79,7 @@ jobs.
 | [`JobLease.fenced.cfg`](verification/JobLease.fenced.cfg) | the fix for the known gap below | by hand |
 
 Conventions: `<Spec>.cfg` is the safety config PRs run and stays at seconds; `<Spec>.<name>.cfg`
-runs by hand. Bound an unbounded model with a `CONSTRAINT`, and spell out the final state (`Quiet`
+runs by hand; `<Spec>.trace.cfg` is for `tlala trace` alone, and TLC never gets it. Bound an unbounded model with a `CONSTRAINT`, and spell out the final state (`Quiet`
 in `JobLease.tla`) so that TLC's deadlock check still flags any other stuck state. Check that a
 property has teeth: drop the fairness it relies on, or the guard it protects, and watch it fail
 (without `WF_vars(Rescue)`, a crashed worker's job never finishes).

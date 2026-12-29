@@ -36,3 +36,6 @@ e8f8c7e55ef2dfb0b57faba265faeb5049e30b9065a38e2a4fef89d6f6a492d0  uv-0.5.0-x86_6
 fc394a5b3be980a4062607b8fdddc0843f4fa394152b6da21722f5d59013c220  yamllint-1.38.0-py3-none-any.whl
 a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189  pathspec-1.1.1-py3-none-any.whl
 16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426  pyyaml-6.0.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+c5d2e2b509133bc2e1c9d8cba92dde25836727260bb2d67351c93ac744e06497  tlala-aarch64-apple-darwin-v0.1.7.tar.gz
+caaadebbe0bfe94e720dcfca873862673394b1b32e97afcb7d489aff2b35e179  tlala-aarch64-unknown-linux-musl-v0.1.7.tar.gz
+d2947fc8391197030e66657dc12096b543a857760f8909dee770aac89974d981  tlala-x86_64-unknown-linux-musl-v0.1.7.tar.gz
