@@ -13,6 +13,7 @@ use anyhow::{Context as _, bail};
 mod cfgflags;
 mod clippy;
 mod go;
+mod python_lint;
 mod rustdoc;
 
 pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
@@ -43,6 +44,12 @@ pub(crate) enum Command {
     PythonTest {
         #[arg(required = true)]
         dirs: Vec<String>,
+    },
+    /// ruff, `ruff format --check` and mypy over the project in the current directory, each from its `.venv`. `--tool`
+    /// picks some.
+    PythonLint {
+        #[arg(long = "tool")]
+        tools: Vec<String>,
     },
     /// `gofmt` over every Go file below the current directory: fails with the diff of each one it would change.
     GoFormat,
@@ -135,6 +142,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
         Command::TextLint { tools } => text_lint(Path::new("."), &tools)?,
         Command::ShellTest { patterns, exclude } => shell_test(Path::new("."), &patterns, &exclude)?,
         Command::PythonTest { dirs } => python_test(&dirs)?,
+        Command::PythonLint { tools } => python_lint::run(Path::new("."), &tools)?,
         Command::GoFormat => go::format(Path::new("."))?,
         Command::GoTest => go::test(Path::new("."))?,
         Command::Coverage { floor, runs } => coverage(floor, &runs)?,

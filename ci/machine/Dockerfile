@@ -161,6 +161,15 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && tar xzf "$f" -C /usr/local --exclude=go/api --exclude=go/doc --exclude=go/misc --exclude=go/test && rm "$f" \
     && ln -s ../go/bin/go ../go/bin/gofmt /usr/local/bin/ && GOTOOLCHAIN=local go version
 
+# uv, for `pythonLint`: it installs the linters a repository's uv.lock pins. Its release names no version in its file
+# name; tools.sha256 does.
+ARG UV=0.5.0
+RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
+    && f="uv-x86_64-unknown-linux-gnu.tar.gz" \
+    && curl -fsSL -o "$f" "https://github.com/astral-sh/uv/releases/download/${UV}/$f" \
+    && sum="$(grep "^[0-9a-f]*  uv-${UV}-x86_64-unknown-linux-gnu.tar.gz\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
+    && tar xzf "$f" -C /usr/local/bin --strip-components=1 uv-x86_64-unknown-linux-gnu/uv && rm "$f"
+
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work
 WORKDIR /work
