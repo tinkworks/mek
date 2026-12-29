@@ -5289,6 +5289,37 @@ fn mek_tool_rustdoc_reads_the_items_behind_a_cfg_and_keeps_a_record_for_each_set
     assert!(!docs.status.success() && text_of(&docs).contains("broken_intra_doc_links"), "{}", text_of(&docs));
 }
 
+/// `rustdoc()` with a `cfg` makes each run `mek tool with-cfg -- cargo doc`, with the wrapper's variable set on that
+/// mek too: it runs as itself, and cargo's own call of `RUSTDOC` still reaches the wrapper.
+#[cfg(unix)]
+#[test]
+fn mek_tool_rustdoc_with_a_cfg_lints_through_with_cfg() {
+    let scratch = mek_testkit::Scratch::new("rustdoc-with-cfg");
+    let root = rustdoc_fixture(&scratch);
+    let lib = root.join("crates/clean/src/lib.rs");
+    let bin = std::path::PathBuf::from(mek_bin());
+    let bin = bin.parent().expect("mek's directory").to_path_buf();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH")))).expect("PATH");
+    let argv = ["mek", "tool", "with-cfg", "--cfg", "flag", "--", "cargo", "doc", "--locked", "--offline", "--no-deps", "-p", "clean"];
+    let run = serde_json::json!({"label": "host", "argv": argv, "env": {}, "cfg": ["flag"]});
+    let lint = |link: &str| {
+        let source = format!("//! Crate.\n#![allow(unexpected_cfgs)]\n\n#[cfg(flag)]\n/// See [`{link}`].\npub fn f() {{}}\n");
+        std::fs::write(&lib, source).expect("source");
+        #[expect(clippy::disallowed_methods, reason = "runs the built `mek tool rustdoc`, which runs mek and cargo, as a machine would")]
+        let mut mek = std::process::Command::new(mek_bin());
+        mek.args(["tool", "rustdoc", "--run"]).arg(run.to_string()).env("PATH", &path);
+        in_fixture(&mut mek, &root).output().expect("mek tool rustdoc")
+    };
+
+    let out = lint("nothing");
+    let text = text_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("could not document `clean`") && text.contains("rustdoc::broken_intra_doc_links"), "{text}");
+    let out = lint("f");
+    assert!(out.status.success(), "{}", text_of(&out));
+}
+
 /// A proc macro that reads a file without declaring it leaves it out of rustdoc's dep-info. Every file of the
 /// package is in the record's state, so a change to one is linted again, and a file of a package nested in it is
 /// that package's.
