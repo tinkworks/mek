@@ -502,6 +502,28 @@ On 2026-12-19, in a cloud dev container (x86_64), built with `docker build -f ci
 The test that failed reads `git ls-files`: a tarball has no `.git`. A job that reads git gets one on any machine
 ([Git on every machine](#git-on-every-machine)).
 
+## Shell script tests
+
+`shellTest` runs a repository's scripts as many at once as the machine has processors (`mek tool shell-test`). The log
+has each one's output with its time, the failed ones last with their exit code or signal, then the five slowest.
+
+- **Lists are files of the repository's.** `excludeFile` and `firstFile` each name a file with a path a line, from the
+  repository's root (`scripts/test-x.sh`; not `./`, `..` or an absolute path); `#` starts a comment, and what follows a
+  `|` is for people (why, or where the script runs instead). They are files, and not lists in the pipeline, because a
+  repository's own runner can read the same ones (simee's `scripts/script-tests-exceptions.txt` and
+  `scripts/script-tests-slow.txt`): two copies would drift apart. A list that is missing, or has an entry of another form
+  or for a script that is gone, fails the job, and no script runs. `exclude` still takes globs.
+- **What didn't run is in the log:** the scripts `exclude` and `excludeFile` left out, and each entry of `firstFile` that
+  is left out or that no glob of `paths` matches. They are named at its start; the total at its end, which a check shows,
+  has how many were left out.
+- **Long output is cut at its start,** at 64 KiB for a script that passed and 512 KiB for one that failed: mek keeps the
+  first 8 MiB of a job's log, and the failures are its last lines.
+- **`firstFile`** is for the slowest scripts: one that starts last sets the time of the whole job.
+- **A missing tool fails.** When a comment above a script's first command says `# needs: jq python3` (apart by spaces or
+  commas) and the machine lacks one, the script doesn't run, and the job fails and names the tool. A program of
+  [mek's list](settings.md#packages) that the repository's `packages` setting doesn't name is missing too. A script that
+  skips a part by itself without saying so still passes: declare what it needs.
+
 ## Git on every machine
 
 `shellTest` runs scripts that read git (`git ls-files`, `git archive HEAD`, `git check-attr`). A tarball has no
