@@ -63,6 +63,10 @@ expect_plan "deny shear test" normal deny.toml
 expect_plan "unsafe test" normal AGENTS.md
 expect_plan "unsafe test" normal scripts/check-unsafe.sh
 
+# A migration is code too: it plans pgmig's check beside the Rust steps.
+expect_plan "fmt unsafe migrations shear clippy clippy-all-features doc test" normal crates/mek-db/migrations/000099_x.up.sql
+expect_plan "migrations test" normal scripts/ci/migrations.sh
+
 # The gate tests itself when it changes.
 expect_plan "script-tests test" normal scripts/prepush.sh
 expect_plan "script-tests test" normal .githooks/pre-push

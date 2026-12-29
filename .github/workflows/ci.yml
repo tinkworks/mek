@@ -140,7 +140,7 @@ jobs:
       - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - run: ci-verdict workflows
       - id: plan
-        run: scripts/ci/verdict.sh plan --check tla
+        run: scripts/ci/verdict.sh plan --check tla --check migrations
         env:
           EVENT: ${{ github.event_name }}
       - id: tools
@@ -154,6 +154,10 @@ jobs:
       - run: scripts/check-unsafe.sh
       - run: scripts/ci/repo-rules.sh
       - run: scripts/ci/lock-rules.sh
+      # Each new migration's up and down, on pgmig's embedded Postgres model (docs/ci.md, "Migrations").
+      - name: Migrations
+        if: steps.plan.outputs.migrations == 'true'
+        run: scripts/ci/migrations.sh
       # One version per crate, licenses, sources and RustSec advisories. These two only read the
       # manifests, so GitHub's preinstalled Rust does.
       - run: cargo deny --locked check

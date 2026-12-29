@@ -18,7 +18,7 @@ set -euo pipefail
 PREPUSH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Steps in run order: cheapest first, so the common failure (formatting) costs seconds.
-ALL_STEPS="fmt script-tests unsafe lint-scripts deny shear clippy clippy-all-features doc test"
+ALL_STEPS="fmt script-tests unsafe migrations lint-scripts deny shear clippy clippy-all-features doc test"
 QUICK_STEPS="fmt clippy test"
 
 # The command for a step: CI's. (CI also runs the tests under leak-check.sh with a fixed PBT_SEED.)
@@ -29,6 +29,7 @@ step_cmd() {
     # --all only: its findings depend on the installed tools' versions (pins: ci/tools.txt).
     lint-scripts) echo "scripts/lint.sh" ;;
     unsafe) echo "scripts/check-unsafe.sh" ;;
+    migrations) echo "scripts/ci/migrations.sh ${PREPUSH_BASE:-origin/main}" ;;
     deny) echo "cargo deny --locked check" ;;
     shear) echo "cargo shear" ;;
     clippy) echo "cargo clippy --locked --all-targets --profile ci -- -D warnings" ;;
@@ -50,6 +51,8 @@ step_missing() {
     deny) command -v cargo-deny >/dev/null 2>&1 || echo "cargo-deny not installed: make tools" ;;
     unsafe)
       bash -c '((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404))' || echo "needs bash 4.4 or newer on PATH" ;;
+    migrations)
+      git merge-base HEAD "${PREPUSH_BASE:-origin/main}" >/dev/null 2>&1 || echo "no merge-base to compare with" ;;
     shear) command -v cargo-shear >/dev/null 2>&1 || echo "cargo-shear not installed: cargo binstall cargo-shear" ;;
   esac
   return 0
@@ -94,7 +97,7 @@ ci_verdict_rust() {
 
 # The steps to run, one per line, for MODE (normal|quick|all) and the changed paths on stdin.
 plan_steps() {
-  local mode="$1" path paths rust=0 unsafe=0 deny=0 self=0 test=0 all=0 steps step
+  local mode="$1" path paths rust=0 unsafe=0 migrations=0 deny=0 self=0 test=0 all=0 steps step
   paths="$(cat)"
   # Tests read files outside the crates too (README.md, AGENTS.md, scripts/): run them for
   # every change CI runs them for (ci-verdict.toml). In doubt they run.
@@ -105,10 +108,12 @@ plan_steps() {
       "*") all=1 ;;
       Cargo.toml | Cargo.lock) rust=1; deny=1 ;;
       crates/*/Cargo.toml | apps/*/Cargo.toml) rust=1; deny=1 ;;
+      crates/mek-db/migrations/*) rust=1; migrations=1 ;;
       crates/* | apps/*) rust=1 ;;
       deny.toml) deny=1 ;;
       rust-toolchain.toml | rustfmt.toml | clippy.toml | .cargo/* | .config/nextest.toml) rust=1 ;;
       *.rs) rust=1 ;;
+      scripts/ci/migrations.sh) migrations=1 ;;
       # The unsafe-boundary list lives in AGENTS.md.
       AGENTS.md | scripts/check-unsafe.sh) unsafe=1 ;;
       scripts/prepush.sh | scripts/prepush.test.sh | scripts/install-hooks.sh | .githooks/*) self=1 ;;
@@ -124,6 +129,7 @@ plan_steps() {
       fmt | clippy | clippy-all-features | doc) [[ "$rust" == 1 ]] && echo "$step" ;;
       script-tests) [[ "$self" == 1 ]] && echo "$step" ;;
       unsafe) [[ "$rust" == 1 || "$unsafe" == 1 ]] && echo "$step" ;;
+      migrations) [[ "$migrations" == 1 ]] && echo "$step" ;;
       deny) [[ "$deny" == 1 ]] && echo "$step" ;;
       # A source edit can drop a dependency's last use.
       shear) [[ "$rust" == 1 || "$deny" == 1 ]] && echo "$step" ;;
