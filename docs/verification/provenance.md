@@ -138,14 +138,14 @@ a response the provider sent, a cosignature can't be forged.
 
 | Config | Bounds | Result | Runs |
 | --- | --- | --- | --- |
-| [`Provenance.cfg`](Provenance.cfg) | lines {a, b}, responses {r1, r2}, changes {c1, c2}, log of 2, one rewrite | no error, 68,642 distinct states, 2 s | PRs |
-| [`Provenance.deep.cfg`](Provenance.deep.cfg) | the same, log of 3 | no error, 1,728,546 distinct states, 42 s | by hand |
+| [`Provenance.cfg`](Provenance.cfg) | lines {a, b}, responses {r1, r2}, changes {c1, c2}, log of 2, one rewrite | no error, 68,642 distinct states, 0.07 s | PRs |
+| [`Provenance.deep.cfg`](Provenance.deep.cfg) | the same, log of 3 | no error, 1,728,546 distinct states, 0.92 s | by hand |
 
-Measured 2026-12-16 on an Apple M3 Max, OpenJDK 21.0.13.1, TLC 1.7.4, with
-`scripts/verify.sh tla-all`.
+Measured 2026-12-29 on an Apple M3 Max, tlala 0.1.7 on 16 threads, with
+`scripts/verify.sh tla-all` (the times are the ones it prints).
 
 **Each safeguard has teeth.** With one switch set to `FALSE` in a copy of `Provenance.cfg`, tlala
-finds, in 0 s each:
+finds, in under 1 s each:
 
 | Switch off | Invariant broken | Trace |
 | --- | --- | --- |
