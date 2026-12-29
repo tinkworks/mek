@@ -298,8 +298,8 @@ fn ended(executed: anyhow::Result<Ran>, spec: &Spec) -> (Ending, Option<i32>, St
 /// [`execute`], and once more in what is left of the job's time when what a slot keeps failed it and not the code:
 /// the state in `target`, the kept target directory of an incremental build, or a build that filled the volume of
 /// `slot` beside what earlier ones left, or a file that Bazel's output base there only remembers. What failed it is
-/// dropped first. Without the output base Bazel lacks what `prepare` fetched into it, so a `bazel` job's runs again too, with the
-/// network as before; it is what the slot's next job would run, and nothing of it is saved to the bucket.
+/// dropped first. Without the output base Bazel lacks what `prepare` fetched into it, so a `bazel` job's runs again too,
+/// with the network as before; it is what the slot's next job would run, and nothing of it is saved to the bucket.
 async fn execute_kept(
     spec: &Spec,
     target: Option<&Path>,
