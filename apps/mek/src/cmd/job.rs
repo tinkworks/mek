@@ -313,8 +313,8 @@ fn ended(executed: anyhow::Result<Ran>, spec: &Spec) -> (Ending, Option<i32>, St
 /// [`execute`], and once more in what is left of the job's time when what a slot keeps failed it and not the code:
 /// the state in `target`, the kept target directory of an incremental build, or a build that filled the volume of
 /// `slot` beside what earlier ones left, or a file that Bazel's output base there only remembers. What failed it is
-/// dropped first. Without the output base Bazel lacks what `prepare` fetched into it, so that runs again too, with the
-/// network as before; it is what the slot's next job would run, and nothing of it is saved to the bucket.
+/// dropped first. Without the output base Bazel lacks what `prepare` fetched into it, so a `bazel` job's runs again too,
+/// with the network as before; it is what the slot's next job would run, and nothing of it is saved to the bucket.
 async fn execute_kept(
     spec: &Spec,
     target: Option<&Path>,
@@ -329,13 +329,7 @@ async fn execute_kept(
     let (why, dropped) = if let (Some(target), Some(stale)) = (target, &ran.stale) {
         host.end_job_processes();
         (stale.why, incremental::drop_state(target, stale).map(|()| "the incremental state".to_owned()).map_err(anyhow::Error::new))
-    } else if let Some(cache) = slot.filter(|_| ran.exit.is_some_and(|code| code != 0) && incremental::fills_target(&spec.argv)) {
-        host.end_job_processes();
-        let made = match room::drop_target(cache, ran.out_of_room, &mut || room::space(cache)) {
-            Ok(None) => return Ok(ran),
-            Ok(Some(made)) => Ok(made.filled()),
-            Err(e) => Err(e),
-        };
+    } else if let Some(made) = slot.and_then(|cache| room_again(spec, &ran, cache, host)) {
         ("the slot's volume was too full for the build (mek's limit, not the repository's)", made)
     } else if let Some(cache) = slot.filter(|_| ran.lost_input && spec.function == "bazel") {
         host.end_job_processes();
@@ -371,6 +365,19 @@ async fn execute_kept(
         }
     }
     execute_measured(&again, slot, dir, home, host, mek).await
+}
+
+/// What went to make room for another run of a build that failed for want of it ([`room::drop_for_build`]); `None` when
+/// that isn't why it failed, or there was nothing to drop.
+fn room_again(spec: &Spec, ran: &Ran, cache: &Path, host: &Host) -> Option<anyhow::Result<String>> {
+    let bazel = spec.function == "bazel";
+    if ran.exit.is_none_or(|code| code == 0) || !(bazel || incremental::fills_target(&spec.argv)) {
+        return None;
+    }
+    host.end_job_processes();
+    let failed = room::Failed { said: if bazel { ran.bazel_out_of_room } else { ran.out_of_room }, bazel, lost_input: ran.lost_input };
+    let made = room::drop_for_build(cache, failed, &mut || room::space(cache)).transpose()?;
+    Some(made.map(|made| made.filled()))
 }
 
 /// [`execute`], and on a slot a line in the log of the disk it left, passed or failed: with the figures before the fetch
@@ -971,6 +978,8 @@ struct Ran {
     stale: Option<incremental::Stale>,
     /// The build in it ended for want of room.
     out_of_room: bool,
+    /// If it is Bazel, it said so ([`bazel::out_of_room`]).
+    bazel_out_of_room: bool,
     /// If it is Bazel, a file it counted on is gone ([`bazel::lost_input`]).
     lost_input: bool,
 }
@@ -1141,11 +1150,11 @@ impl Host {
         }
         std::fs::create_dir_all(cache).with_context(|| format!("making {}", cache.display()))?;
         let works_in_home_cache = spec.fetch.cache.as_ref().is_some_and(|c| c.paths.iter().any(|p| p.starts_with(".cache")));
-        let need = if spec.function == "bazel" { room::BAZEL_FREE } else { 0 };
+        let (need, bazel) = if spec.function == "bazel" { (room::BAZEL_FREE, room::BAZEL_BUILD) } else { (0, 0) };
         let (reads, build) = match (incremental::fills_target(&spec.argv), works_in_home_cache) {
             (true, false) => (room::Reads::Target, room::BUILD_FREE),
             (true, true) => (room::Reads::TargetAndCache, room::BUILD_FREE),
-            (false, true) => (room::Reads::Bazel, 0),
+            (false, true) => (room::Reads::Bazel, bazel),
             (false, false) => (room::Reads::Target, 0),
         };
         let made = room::make_room(cache, &room::ladder(reads), need, build, &mut || room::space(cache))?;
@@ -1479,8 +1488,14 @@ async fn run_logged(
     }
     let exit = if timed_out { None } else { status.code() };
     let said = String::from_utf8_lossy(&mek_core::clock::lock(&stderr)).into_owned();
-    let (stale, out_of_room) = (incremental::stale(exit, &said), incremental::out_of_room(exit, &said));
-    let ran = Ran { exit, timed_out, stale, out_of_room, lost_input: bazel::lost_input(exit, &said) };
+    let ran = Ran {
+        exit,
+        timed_out,
+        stale: incremental::stale(exit, &said),
+        out_of_room: incremental::out_of_room(exit, &said),
+        bazel_out_of_room: bazel::out_of_room(exit, &said),
+        lost_input: bazel::lost_input(exit, &said),
+    };
     let line = format!("mek job: `{}` took {:.2} s\n", shown.join(" "), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
     if flush == Flush::Later {
