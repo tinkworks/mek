@@ -224,13 +224,16 @@ now almost all before the command: the push reaching mek, the machine's start an
 - cargo-nextest at the version `ci/tools.txt` pins, checked against `ci/tools.sha256`.
 - The tools the machine functions run (docs/design.md, "What a pipeline can call"), each in a layer of its own after
   the toolchains': shellcheck, shfmt, actionlint, zizmor and cargo-llvm-cov at `ci/tools.txt`'s versions, checked
-  against `ci/tools.sha256`, and Ubuntu's yamllint.
+  against `ci/tools.sha256`.
+- yamllint at `ci/tools.txt`'s version, from PyPI's wheels (its own, pathspec's and PyYAML's, each in
+  `ci/tools.sha256`), in `/opt/yamllint`: 2 MB. Ubuntu's older one is still in `/usr/bin`, hidden by it on `PATH`.
 - Ubuntu's jq, in a layer of its own after those: shell scripts and their tests read JSON with it (simee's
   `scripts/ci`, which `shellTest` runs).
 - repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
   repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
 - Go at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own near the end, for `goFormat`
-  and `goTest`. `go` is on every job's `PATH`.
+  and `goTest`: 195 MB without its own tests and documentation (276 MB with; 70 MB to download; unpacked on a Mac,
+  2026-12-28, `du -sh`). `go` is on every job's `PATH`.
 - uv, likewise (33 MB unpacked), for `pythonLint`. ruff and mypy aren't in the image: each repository's `uv.lock` pins
   its own, downloaded in the fetch phase (92 MB unpacked for simee's, on a Mac, 2026-12-28, `du -sh .venv`).
 - [brrrlift](https://github.com/tinkworks/brrrlift) at `ci/tools.txt`'s commit, and upstream's Cranelift backend for each

@@ -88,7 +88,8 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && curl -fsSL -o "$f" "https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE}/$f" \
     && sum="$(grep "^[0-9a-f]*  lychee-${LYCHEE}-x86_64-unknown-linux-gnu.tar.gz\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
     && tar xzf "$f" -C /usr/local/bin --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee && rm "$f"
-# yamllint from Ubuntu, as packages.txt's are, but in a layer of its own so adding it kept the toolchains' layer.
+# Ubuntu's yamllint, which the pinned one below hides on PATH. It stays for python3-yaml, which it brings and jobs may
+# import, and because a change here makes every warm machine pull the cross toolchains below again.
 RUN apt-get update && apt-get install -y --no-install-recommends yamllint && rm -rf /var/lib/apt/lists/*
 
 # The cross targets' C toolchains: gcc for aarch64-unknown-linux-gnu, and llvm (llvm-ar, clang-cl's tools) and lld for
@@ -158,7 +159,8 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && f="go${GO}.linux-amd64.tar.gz" \
     && curl -fsSL -o "$f" "https://go.dev/dl/$f" \
     && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
-    && tar xzf "$f" -C /usr/local --exclude=go/api --exclude=go/doc --exclude=go/misc --exclude=go/test && rm "$f" \
+    && tar xzf "$f" -C /usr/local --exclude=go/api --exclude=go/doc --exclude=go/misc --exclude=go/test \
+        --exclude='*_test.go' --exclude=testdata && rm "$f" \
     && ln -s ../go/bin/go ../go/bin/gofmt /usr/local/bin/ && GOTOOLCHAIN=local go version
 
 # uv, for `pythonLint`: it installs the linters a repository's uv.lock pins. Its release names no version in its file
@@ -169,6 +171,18 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && curl -fsSL -o "$f" "https://github.com/astral-sh/uv/releases/download/${UV}/$f" \
     && sum="$(grep "^[0-9a-f]*  uv-${UV}-x86_64-unknown-linux-gnu.tar.gz\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
     && tar xzf "$f" -C /usr/local/bin --strip-components=1 uv-x86_64-unknown-linux-gnu/uv && rm "$f"
+
+# yamllint for `shellLint`, from PyPI with the two packages it needs, in an environment of its own.
+ARG YAMLLINT=1.38.0
+RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 mkdir /tmp/wheels && cd /tmp/wheels \
+    && for f in "py3/y/yamllint/yamllint-${YAMLLINT}-py3-none-any.whl" py3/p/pathspec/pathspec-1.1.1-py3-none-any.whl \
+        cp312/p/pyyaml/pyyaml-6.0.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl; do \
+        curl -fsSLO "https://files.pythonhosted.org/packages/$f" \
+        && sum="$(grep " ${f##*/}\$" ../tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  ${f##*/}" | sha256sum -c - || exit 1; \
+    done \
+    && uv venv --python /usr/bin/python3 /opt/yamllint && uv pip install --python /opt/yamllint --offline --no-deps ./*.whl \
+    && ln -s /opt/yamllint/bin/yamllint /usr/local/bin/yamllint && [ "$(yamllint --version)" = "yamllint ${YAMLLINT}" ] \
+    && rm -rf /tmp/wheels /root/.cache/uv
 
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work

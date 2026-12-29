@@ -867,6 +867,7 @@ fn tool_pins_have_their_checksums() {
     };
     in_the_image("go", "GO", "go{}.linux-amd64.tar.gz");
     in_the_image("uv", "UV", "uv-{}-x86_64-unknown-linux-gnu.tar.gz");
+    in_the_image("yamllint", "YAMLLINT", "yamllint-{}-py3-none-any.whl");
     for want in &wants {
         assert!(names.contains(&want.as_str()), "ci/tools.sha256 has no {want}: add its SHA-256");
     }
