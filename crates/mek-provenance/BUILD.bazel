@@ -4,4 +4,5 @@ exports_files(["Cargo.toml"])
 
 mek_library(
     name = "mek-provenance",
+    dev_deps = ["//crates/mek-testkit"],
 )

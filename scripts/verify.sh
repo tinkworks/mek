@@ -5,10 +5,12 @@
 #
 #   scripts/verify.sh [--require] tla               each <Spec>.cfg: the safety configs PRs run
 #   scripts/verify.sh [--require] tla-all           every config, the slow <Spec>.<name>.cfg too
+#   scripts/verify.sh [--require] trace             runs of the provenance log against its spec
 #   scripts/verify.sh [--require] loom              each crate's `loom_tests`, under --cfg loom
 #   scripts/verify.sh [--require] kani [crate...]   Kani harnesses (default: every crate with one)
 #   scripts/verify.sh [--require] aeneas            matching.rs translated again, and its proofs
 #
+# trace needs tlala (https://github.com/tinkworks/tlala) with `tlala trace`: $TLALA, or on PATH.
 # TLC needs java; the pinned tla2tools.jar (ci/tools.txt, SHA-256 in ci/tools.sha256) is
 # downloaded to target/tools/ on first use, or set TLA2TOOLS to a jar. Kani: `cargo install
 # --locked kani-verifier@<ci/tools.txt version> && cargo kani setup`. Everything they write goes
@@ -104,6 +106,8 @@ tla() {
   for cfg in docs/verification/*.cfg; do
     base=$(basename "$cfg" .cfg)
     spec=${base%%.*}
+    # For `tlala trace`: too large for TLC to search.
+    [[ "$base" == *.trace ]] && continue
     [[ "$base" == "$spec" || "$all" == true ]] || continue
     echo "== TLC $cfg"
     if java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto \
@@ -132,6 +136,15 @@ case "$cmd" in
     mkdir -p target/tlc
     if [[ "$cmd" == tla-all ]]; then tla true; else tla false; fi
     ;;
+  trace)
+    TLALA=${TLALA:-$(command -v tlala)} || missing trace tlala
+    export TLALA
+    "$TLALA" trace --help >/dev/null 2>&1 || { echo "trace: $TLALA has no \`trace\` command" >&2; exit 1; }
+    mkdir -p target
+    cargo test --locked -p mek-provenance --lib -- --ignored --exact trace::the_logs_runs_keep_to_the_spec --nocapture | tee target/trace.log
+    # A test that was renamed or lost its `ignore` would run nothing and pass.
+    grep -q '^test result: ok. 1 passed' target/trace.log
+    ;;
   loom)
     # The loom dev-dependency, not the workspace-wide `check-cfg` line every crate may repeat.
     mapfile -t crates < <(crates_with "^\\[target\\.'cfg\\(loom\\)'\\.dev-dependencies\\]" Cargo.toml)
@@ -154,7 +167,7 @@ case "$cmd" in
     aeneas
     ;;
   *)
-    sed -n '2,18s/^# \{0,1\}//p' "$0" >&2
+    sed -n '2,20s/^# \{0,1\}//p' "$0" >&2
     exit 2
     ;;
 esac

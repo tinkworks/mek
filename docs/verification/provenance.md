@@ -156,6 +156,38 @@ finds, in 0 s each:
 To reproduce one: `sed 's/RequireProof = TRUE/RequireProof = FALSE/' docs/verification/Provenance.cfg
 > target/tlc/no-proof.cfg`, then run TLC on it as `scripts/verify.sh` does.
 
+## The code's runs: `tlala trace`
+
+`Provenance.tla` is about a design. `scripts/verify.sh trace` checks that the log that ships keeps to it, on runs
+([`trace.rs`](../../crates/mek-provenance/src/trace.rs)). A property test drives the real `Log`, `Witness`, `Receipt`
+and `Notarized` through random acts: the provider sends, the user submits (with a proof, another call's, a forged one or
+none), the witness is asked to cosign, a receipt is asked for, mek restarts, or a dishonest mek deletes an entry. After
+each it writes all five variables of the spec as the code has them, and
+[`tlala trace`](https://github.com/tinkworks/tlala#trace) checks that each state is a step of `Next` from the one before,
+or no change, and that every invariant and `WitnessOnlyExtends` hold. A run that strays is shrunk to a short one.
+[`Provenance.trace.cfg`](Provenance.trace.cfg) has the bounds, which TLC could not search, so `verify.sh tla-all` leaves it out.
+
+| Broken on purpose in the code | What says so |
+| --- | --- |
+| a proof backs a second entry | the spec allows no such step |
+| any key may notarize | the spec allows no such step |
+| a proof for another tool call counts (both checks removed) | the spec allows no such step |
+| a receipt before a cosignature | the receipt doesn't verify; without that check, the spec allows no such step |
+| the witness cosigns a log that doesn't extend its last | the spec allows no such step |
+| the log puts entries in another order | the spec allows no such step |
+
+Where the code and the spec differ:
+
+- **Which entry is proven isn't stored.** `Log` works it out again from the records, in order. If a dishonest mek deletes
+  the entry that a proof backed, a later record with the same proof, logged as unproven, is proven in the log made again.
+  The spec's `Rewrite` leaves the other entries as they are, so the test leaves such rewrites out. The proof still
+  backs one entry only, and a witness that cosigned the deleted entry refuses the new log.
+- **A proven record may lie about its hashes.** The log takes it and its proof is spent; the entry's line here is the one the
+  proof says the provider wrote. That `label.rs` gives no line of such a record to the agent is that file's own tests' to check.
+- The server around the log (`mek-server`'s `provenance.rs`, its store, two meks at once) isn't in these runs.
+
+It needs a tlala with `trace`, which no release has yet, so it is run by hand: `TLALA=<path> scripts/verify.sh trace`.
+
 ## Lean: `provenance-lean/Provenance.lean`
 
 [`Provenance.lean`](provenance-lean/Provenance.lean) models a file as a list of tagged lines, an

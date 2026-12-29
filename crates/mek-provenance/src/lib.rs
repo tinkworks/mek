@@ -26,6 +26,8 @@ pub mod matching;
 pub mod merkle;
 pub mod proof;
 pub mod record;
+#[cfg(test)]
+mod trace;
 pub mod witness;
 
 /// A SHA-256 digest.
