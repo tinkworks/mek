@@ -27,7 +27,8 @@ address first, which Cloudflare Access answers with a redirect to its sign-in).
 - **Whose code.** `--repo OWNER/NAME`, repeated. The runner reads the spec before it starts anything
   and reports a job from any other repository as broken. mek already never gives a fork a machine.
 - **Which user.** With `--user-prefix _mekjob`, slot `n` runs as the user `_mekjob<n>` through
-  `sudo -n`, so a job can't read your files or another slot's.
+  `sudo -n`, in the group `_mekjob` and not `staff`: a job can't read another slot's files, nor yours except
+  what you let everyone read.
 - **No network: not on a Mac yet.** A pipeline job's command must have no network, and nothing we know
   cuts it off safely on macOS. So `mek runner run` takes no jobs on a Mac, and `mek job` refuses one that
   must have no network, unless `--host-network` lets jobs have the Mac's. Two ways were tried:
@@ -66,7 +67,8 @@ scripts/mac-runner-setup.sh 1   # the number of slots
 ```
 
 [scripts/mac-runner-setup.sh](../scripts/mac-runner-setup.sh) makes, per slot `n`, a hidden user
-`_mekjob<n>` with no login shell and a random password nobody keeps, its directory `/var/mek/<n>` (mode
+`_mekjob<n>` with no login shell, a random password nobody keeps and the primary group `_mekjob` (also a
+user an earlier setup made), its directory `/var/mek/<n>` (mode
 700), and in its cache its own rustup (no toolchain yet: a job's `rustup show` installs the one the
 repository pins, once per slot) and cargo-nextest. Once for all slots: a sudoers line, checked with
 `visudo`, that lets you run `/usr/local/bin/mek job` as those users and nothing else. Running it again

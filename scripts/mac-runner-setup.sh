@@ -37,6 +37,11 @@ if [[ -e $anchor || -e $daemon ]]; then
   echo "removed the pf rule of an earlier setup"
 fi
 
+# The job users have a group of their own.
+group=_mekjob
+dscl . -read "/Groups/$group" >/dev/null 2>&1 || sudo dseditgroup -o create "$group"
+gid=$(dscl . -read "/Groups/$group" PrimaryGroupID | awk '{print $2}')
+
 users=()
 for n in $(seq 1 "$slots"); do
   user="_mekjob$n"
@@ -46,8 +51,14 @@ for n in $(seq 1 "$slots"); do
     sudo sysadminctl -addUser "$user" -fullName "mek job $n" -shell /usr/bin/false -home "$dir" -password "$(openssl rand -hex 24)"
     sudo dscl . create "/Users/$user" IsHidden 1
   fi
+  # Also for a user an earlier setup made.
+  sudo dscl . create "/Users/$user" PrimaryGroupID "$gid"
+  if [[ " $(id -Gn "$user") " == *" staff "* ]]; then
+    echo "$user is still in the group staff: remove it from that group and run this again" >&2
+    exit 1
+  fi
   sudo mkdir -p "$dir/cache"
-  sudo chown -R "$user" "$dir"
+  sudo chown -R "$user:$group" "$dir"
   sudo chmod 700 "$dir"
   # rustup with no toolchain (a job's `rustup show` installs what the repository pins, once per slot),
   # and cargo-nextest, as the slot's user.
