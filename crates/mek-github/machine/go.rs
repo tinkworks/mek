@@ -1,0 +1,1 @@
+../../../apps/mek/src/cmd/tool/go.rs

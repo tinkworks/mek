@@ -12,6 +12,7 @@ use anyhow::{Context as _, bail};
 
 mod cfgflags;
 mod clippy;
+mod go;
 mod rustdoc;
 
 pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
@@ -43,6 +44,10 @@ pub(crate) enum Command {
         #[arg(required = true)]
         dirs: Vec<String>,
     },
+    /// `gofmt` over every Go file below the current directory: fails with the diff of each one it would change.
+    GoFormat,
+    /// `go vet ./...`, then `go test ./...`, in the module of the current directory. The tests run whatever vet says.
+    GoTest,
     /// `cargo llvm-cov nextest --no-report` for each `--run` (a JSON list of nextest's arguments), then one
     /// report that fails under `--floor` percent of lines.
     Coverage {
@@ -130,6 +135,8 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
         Command::TextLint { tools } => text_lint(Path::new("."), &tools)?,
         Command::ShellTest { patterns, exclude } => shell_test(Path::new("."), &patterns, &exclude)?,
         Command::PythonTest { dirs } => python_test(&dirs)?,
+        Command::GoFormat => go::format(Path::new("."))?,
+        Command::GoTest => go::test(Path::new("."))?,
         Command::Coverage { floor, runs } => coverage(floor, &runs)?,
         Command::Features { runs } => features(&runs)?,
         Command::Clippy { sets, packages, stamp } => {

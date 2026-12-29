@@ -229,6 +229,8 @@ now almost all before the command: the push reaching mek, the machine's start an
   `scripts/ci`, which `shellTest` runs).
 - repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
   repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
+- Go at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own near the end, for `goFormat`
+  and `goTest`. `go` is on every job's `PATH`.
 - [brrrlift](https://github.com/tinkworks/brrrlift) at `ci/tools.txt`'s commit, and upstream's Cranelift backend for each
   toolchain in toolchains.txt (about 16 MB each) in `BRRRLIFT_HOME=/opt/brrrlift`: `test({ codegen: "cranelift" })`
   runs `brrrlift cargo nextest run` with no network. Each backend is one build, pinned in `ci/tools.sha256` by its
@@ -359,15 +361,15 @@ The checks run in stages, by how much of the repository's code they can run (`co
 
 | Stage | Checks | What of the repository can run |
 | --- | --- | --- |
-| 0 | `textLint`, `shellLint` | nothing: the tools read the files; `mek tool text-lint` takes only the keys of `lychee.toml` that run no program and write no file (`LYCHEE_KEYS`), and lychee keeps no cache |
+| 0 | `goFormat`, `shellLint`, `textLint` | nothing: the tools read the files; `mek tool text-lint` takes only the keys of `lychee.toml` that run no program and write no file (`LYCHEE_KEYS`), and lychee keeps no cache |
 | 1 | `format` | a toolchain that `rust-toolchain.toml` names by `path` |
 | 2 | `check` with `locked: true`, `features` | what `.cargo/config.toml` names, such as a `rustc-wrapper`, in their `prepare` too |
-| 3 | `pythonTest` | its tests |
+| 3 | `goTest`, `pythonTest` | their tests. `go vet`, part of `goTest`, runs none of it, but gives C in a package to gcc with the flags its `#cgo` lines ask for |
 
 In each stage first `prepare` runs, with the network, one check after another (a command that several checks of a
 workspace name runs once), then the commands, all at once, each with no network. Every process of the job user is stopped
 before the next stage, its `prepare` included, starts. So a check can't change the answer of one in an earlier stage, and
-the answers a later run may reuse, `textLint`'s, `shellLint`'s and `format`'s, come first. `format` can be fooled by the
+the answers a later run may reuse, `textLint`'s, `shellLint`'s, `goFormat`'s and `format`'s, come first. `format` can be fooled by the
 repository's own toolchain, as it can on a machine of its own. A `prepare` that fails (`cargo fetch --locked` on a stale
 lockfile) gives the checks that name it no answer, and no other.
 

@@ -35,6 +35,8 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("docs", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
     ("features", &["incremental", "runs", "workspace"]),
     ("format", &["files", "workspace"]),
+    ("goFormat", &["workspace"]),
+    ("goTest", &["workspace"]),
     ("lint", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace"]),
     ("pythonTest", &["paths"]),
     ("rustdoc", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "runs", "target", "workspace"]),
@@ -272,7 +274,7 @@ pub(crate) fn kind(function: &str, options: Option<&Map<String, Value>>) -> Stri
 /// Machine functions whose answer is the same on every system and every machine (owner, 2026-12-19): an answer
 /// from the owner's Mac counts for them when the change trusts local answers. Not `lint` (clippy reads the
 /// platform's `cfg`), tests or builds.
-const NEUTRAL: &[&str] = &["format", "shellLint", "textLint"];
+const NEUTRAL: &[&str] = &["format", "goFormat", "shellLint", "textLint"];
 
 /// Whether `function`'s answer is the same wherever it runs.
 pub(crate) fn is_neutral(function: &str) -> bool {
@@ -280,14 +282,15 @@ pub(crate) fn is_neutral(function: &str) -> bool {
 }
 
 /// What `together()` takes, for its refusals.
-pub(crate) const TOGETHER_TEXT: &str = "`check` with `locked: true`, `features`, `format`, `pythonTest`, `shellLint` and `textLint`";
+pub(crate) const TOGETHER_TEXT: &str =
+    "`check` with `locked: true`, `features`, `format`, `goFormat`, `goTest`, `pythonTest`, `shellLint` and `textLint`";
 
 /// `function`'s name, if one machine may run it beside other checks (`together()`): a quick one that needs no slot, no
 /// `.git` and no target directory of its own.
 pub(crate) fn runs_together(function: &str, options: &Map<String, Value>) -> Option<&'static str> {
     let quick = match function {
         "check" => options.get("locked") == Some(&Value::Bool(true)),
-        "features" | "format" | "pythonTest" | "shellLint" | "textLint" => true,
+        "features" | "format" | "goFormat" | "goTest" | "pythonTest" | "shellLint" | "textLint" => true,
         _ => false,
     };
     MACHINE.iter().map(|(name, _)| *name).find(|name| quick && *name == function)
@@ -297,12 +300,14 @@ pub(crate) fn runs_together(function: &str, options: &Map<String, Value>) -> Opt
 /// run, the earlier, so that code can't reach the answers a later run may reuse ([`NEUTRAL`]).
 pub(crate) fn stage(function: &str) -> u8 {
     match function {
-        // mek's own tools, which only read the files.
-        "shellLint" | "textLint" => 0,
+        // mek's own tools, which only read the files. gofmt has no configuration at all.
+        "goFormat" | "shellLint" | "textLint" => 0,
         // The toolchain `rust-toolchain.toml` names, which can be one in the repository (`path`).
         "format" => 1,
         // Cargo, which runs what `.cargo/config.toml` names, such as a `rustc-wrapper`: its `prepare` does, too.
         "check" | "features" => 2,
+        // What runs the repository's code by design. `goTest` is here with its `go vet`, which runs none but hands a
+        // package's C to gcc with the flags its `#cgo` lines ask for.
         _ => 3,
     }
 }
@@ -389,6 +394,11 @@ fn in_workspace(dir: &str) -> Vec<Vec<String>> {
     ]
 }
 
+/// What `go` runs with. The image's Go, never the one `go.mod`'s `toolchain` line names, which it would download. And
+/// modules from the proxy alone: a module it doesn't have fails, where `direct`, Go's own second choice, would run git
+/// on an address the repository chose. `go.sum` and Go's checksum database say what each module is.
+const GO_ENV: &[(&str, &str)] = &[("GOPROXY", "https://proxy.golang.org"), ("GOTOOLCHAIN", "local")];
+
 /// The command for a call of `function` with `options` (its one object, or none), or why it is refused.
 pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> Result<Command, String> {
     let empty = Map::new();
@@ -442,6 +452,11 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
                 argv.extend(files);
             }
             (vec![rustup_show()], argv, LIMIT_SECS)
+        }
+        "goFormat" => (Vec::new(), words(&["mek", "tool", "go-format"]), LIMIT_SECS),
+        "goTest" => {
+            env.extend(GO_ENV.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+            (vec![words(&["go", "mod", "download"])], words(&["mek", "tool", "go-test"]), LIMIT_SECS)
         }
         "shellLint" => {
             let mut argv = words(&["mek", "tool", "shell-lint"]);
@@ -1443,6 +1458,8 @@ mod tests {
         assert_eq!(argv("shellTest", json!({"paths": ["scripts/**/test-*.sh"]})), "mek tool shell-test scripts/**/test-*.sh");
         assert_eq!(argv("pythonTest", json!({"paths": ["clients/python/tests"]})), "mek tool python-test clients/python/tests");
         assert_eq!(argv("format", json!({})), "mek tool fmt");
+        assert_eq!(argv("goFormat", json!({"workspace": "clients/go"})), "mek tool go-format");
+        assert_eq!(argv("goTest", json!({"workspace": "clients/go"})), "mek tool go-test");
         assert_eq!(kind("test", &json!({"packages": ["a"], "filter": "x"})), "test");
         assert_eq!(kind("test", &json!({"packages": ["b"]})), kind("test", &json!({"packages": ["a"]})), "shards are one kind");
         assert_eq!(kind("lint", &json!({"target": "wasm32-unknown-unknown", "when": true})), r#"lint {"target":"wasm32-unknown-unknown"}"#);
@@ -1569,11 +1586,36 @@ mod tests {
     }
 
     #[test]
+    fn go_never_downloads_another_go_or_asks_a_server_the_repository_names() {
+        let go = command("goTest", None).expect("a command");
+        assert_eq!(go.prepare, [words(&["go", "mod", "download"])]);
+        assert_eq!(go.env.get("GOTOOLCHAIN").map(String::as_str), Some("local"));
+        assert_eq!(go.env.get("GOPROXY").map(String::as_str), Some("https://proxy.golang.org"), "no `direct`");
+        for refused in [json!({"env": {"GOFLAGS": "-x"}}), json!({"packages": ["./..."]})] {
+            assert!(options_refused("goTest", &refused), "{refused}");
+        }
+    }
+
+    /// Whether `function` has no such option: `MACHINE` is what a call's options are checked against.
+    fn options_refused(function: &str, options: &Value) -> bool {
+        let known = MACHINE.iter().find(|(name, _)| *name == function).map_or(&[][..], |(_, options)| *options);
+        options.as_object().is_some_and(|o| o.keys().all(|key| !known.contains(&key.as_str())))
+    }
+
+    #[test]
+    fn a_check_with_an_answer_to_reuse_ends_before_any_that_runs_the_repositorys_code() {
+        let last = NEUTRAL.iter().map(|f| stage(f)).max().expect("some");
+        for f in ["check", "features", "goTest", "pythonTest"] {
+            assert!(stage(f) > last && !is_neutral(f), "{f}");
+        }
+    }
+
+    #[test]
     fn only_builds_take_a_warm_slot() {
         for f in WARM {
             assert!(is_machine(f), "{f}");
         }
-        for f in ["format", "shellLint", "pythonTest", "plan"] {
+        for f in ["format", "goFormat", "goTest", "shellLint", "pythonTest", "plan"] {
             assert!(!warms(f), "{f}");
         }
         assert!(warms("lint") && warms("test") && warms("bazel"));

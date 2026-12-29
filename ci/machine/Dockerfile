@@ -151,6 +151,16 @@ RUN cd /opt/mek && apt-get update \
     done \
     && rm -rf /var/lib/apt/lists/* listed-packages.txt unnamed-package.sh
 
+# Go, for `goFormat` and `goTest`, without its own tests and documentation. Its layer, and those after it, are near the
+# end so a machine that has the image before pulls only them.
+ARG GO=1.27.5
+RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
+    && f="go${GO}.linux-amd64.tar.gz" \
+    && curl -fsSL -o "$f" "https://go.dev/dl/$f" \
+    && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
+    && tar xzf "$f" -C /usr/local --exclude=go/api --exclude=go/doc --exclude=go/misc --exclude=go/test && rm "$f" \
+    && ln -s ../go/bin/go ../go/bin/gofmt /usr/local/bin/ && GOTOOLCHAIN=local go version
+
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work
 WORKDIR /work

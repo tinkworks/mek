@@ -858,6 +858,14 @@ fn tool_pins_have_their_checksums() {
         wants.push(format!("cargo-binstall-{binstall}-{arch}-unknown-linux-musl.tgz"));
         wants.push(format!("shellcheck-v{shellcheck}.linux.{arch}.tar.xz"));
     }
+    // What the machine image downloads for `goTest` and the checks after it: the image's version is the pinned one.
+    let dockerfile = repo_file("ci/machine/Dockerfile");
+    let mut in_the_image = |tool: &str, arg: &str, file: &str| {
+        let pinned = version(tool);
+        assert!(dockerfile.lines().any(|l| l == format!("ARG {arg}={pinned}")), "ci/machine/Dockerfile has another {tool}");
+        wants.push(file.replace("{}", &pinned));
+    };
+    in_the_image("go", "GO", "go{}.linux-amd64.tar.gz");
     for want in &wants {
         assert!(names.contains(&want.as_str()), "ci/tools.sha256 has no {want}: add its SHA-256");
     }

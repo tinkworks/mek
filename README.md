@@ -19,7 +19,7 @@ The live service at <https://mek.fly.dev> does this for this repository's pull r
 - Functions that need no extra machine: `plan` (which checks the change needs), `lockRules`
   ([lock-rules](https://github.com/tinkworks/lock-rules)), `repoRules` and `nagz` (a Rust linter).
 - Reusing a passed result when the inputs are the same, for `plan`, `lockRules`, `repoRules`,
-  `nagz`, `actions`, `format`, `shellLint` and `textLint`. mek doesn't yet name the inputs of
+  `nagz`, `actions`, `format`, `goFormat`, `shellLint` and `textLint`. mek doesn't yet name the inputs of
   compiling, Clippy or tests, so it doesn't reuse their results this way. On a machine, `clippy`
   skips a crate that passed before with the same key.
 
@@ -100,7 +100,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek session list\|view` | your app sessions on mek's server: where each window was, and the address that opens it, to pick up where you left off; the token is `MEK_TOKEN` |
 | `mek daemon` | watch a worktree and send each tracked change to mek, before the push (`--once`, `--poll`, `--server`, `--repo`, `--send-redacted`, `--erk-state-dir`) |
 | `mek job` | run the job a machine was started for (`MEK_JOB`, `MEK_JOB_TOKEN`): fetch its source, run its command with no shell and no network where the host allows, send the log and the report to mek (`--server`, `--dir`) |
-| `mek tool shell-lint\|shell-test\|python-test\|clippy\|coverage\|features\|fmt\|keep-lock\|with-cfg\|locked\|once\|bridge\|rustdoc` | on a machine: what a pipeline function runs when one command isn't enough, with only the tools mek's image pins (docs/design.md) |
+| `mek tool shell-lint\|shell-test\|python-test\|go-format\|go-test\|clippy\|coverage\|features\|fmt\|keep-lock\|with-cfg\|locked\|once\|bridge\|rustdoc` | on a machine: what a pipeline function runs when one command isn't enough, with only the tools mek's image pins (docs/design.md) |
 | `mek box run\|login\|logout` | run a command on a box, a Fly machine of up to 16 CPUs kept for you with its cache: send the worktree's unpushed files, then follow the log (`--size`, `--limit`, `--base`, `--net`, `--trace`); sign in for boxes with your GitHub account ([docs/boxes.md](docs/boxes.md)) |
 | `mek runner run\|token` | a machine you keep yourself, such as your Mac: ask mek for jobs over an outgoing connection and run each with `mek job`, as each slot's own user, only for the repositories named (`--name`, `--repo`, `--slots`, `--root`, `--user-prefix`, `--max-load`, and `--host-network`, without which a Mac takes no jobs; [docs/runners.md](docs/runners.md)); print a runner's token from `MEK_RUNNER_SECRET` |
 | `mek devup up\|down\|ps\|logs\|restart\|env` | the local stack in [docker-compose.yml](docker-compose.yml) |

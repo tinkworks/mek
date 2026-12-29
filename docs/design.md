@@ -463,6 +463,8 @@ Of the table's functions, `release`, `checkUnsafe`, `verify`, `dependencyPolicy`
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
+| `goFormat({ workspace })` | `gofmt -d` over every Go file below `workspace`: one it would change fails, with the diff; vendored and generated files count | pinned in mek's image |
+| `goTest({ workspace })` | `go vet ./...`, then `go test ./...` in the module at `workspace`, whatever vet says. `go mod download` first, from proxy.golang.org only, checked against `go.sum`; the tests have no network. The image's Go: a `go.mod` that asks for a newer one fails | pinned in mek's image |
 | `pythonTest({ paths })` | `python3 -I -m unittest discover -s` each directory `paths` names | Ubuntu's python3 |
 | `textLint({ tools })` | spelling and links: `typos`, and `lychee --offline` (links within the repository, as its `lychee.toml` says, or else in the Markdown; no other file configures lychee, it keeps no cache, and a key that would run a program, write a file or skip the check, such as `preprocess` or `output`, fails); `tools` picks some | pinned in mek's image |
 | `shellLint({ tools })` | shell scripts and workflows: shellcheck and `shfmt -d` over the scripts `shfmt -f` finds (less what `.editorconfig` ignores), actionlint and zizmor over `.github/workflows`, `yamllint --strict` where the repository has a yamllint config; `tools` picks some, in that order | pinned in mek's image |
@@ -488,8 +490,8 @@ const [text, shell] = await together({ checks: [
 ] });
 ```
 
-- **What it takes:** `check` with `locked: true`, `features`, `format`, `pythonTest`, `shellLint` and `textLint`, with the
-  options each has, but `on`. A build or a test of the workspace needs a machine, and often a slot, of its own.
+- **What it takes:** `check` with `locked: true`, `features`, `format`, `goFormat`, `goTest`, `pythonTest`, `shellLint` and
+  `textLint`, with the options each has, but `on`. A build or a test of the workspace needs a machine, and often a slot, of its own.
 - **Each check is a job,** the same one as if the program had called the function: its name, `report`, `when`,
   `advisory`, log and verdict, and what it reuses. One with an earlier answer isn't on the machine, and when all have
   one, no machine starts. The call's value is the list of the checks' values, in order.
