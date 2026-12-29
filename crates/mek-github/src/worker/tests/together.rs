@@ -196,3 +196,23 @@ async fn a_forks_checks_get_no_machine() {
     assert!(app.summary("mek / textLint").contains("no machine for this change"), "{}", app.summary("mek / textLint"));
     assert_eq!(app.named().last().map(String::as_str), Some("mek failure"));
 }
+
+/// Main's run starts a machine for `shellLint` alone, whose answer the pull requests with the same inputs then take: their
+/// machine runs the other checks.
+#[tokio::test]
+async fn mains_run_takes_only_shell_lint_and_a_pull_request_the_rest() {
+    let program = r#"await together({ checks: [
+        { function: "textLint" }, { function: "shellLint" }, { function: "format" }, { function: "pythonTest", paths: ["scripts"] },
+    ] });"#;
+    let (app, machines) = grouped(program, |_, _| Some(Ending::Passed));
+    app.github.lock_at(&sha(3), &lockfile("three"));
+    app.github.file_at(&sha(9), "src/lib.rs", "changed");
+    app.deliver_push("refs/heads/trunk");
+    app.work().await;
+    assert_eq!(ran(&machines), [["shellLint"]]);
+    assert_eq!(app.checks(), Vec::<String>::new(), "nothing is posted on main's commit");
+    app.deliver("opened");
+    app.work().await;
+    assert_eq!(ran(&machines)[1..], [["textLint", "format", "pythonTest"]]);
+    assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
+}

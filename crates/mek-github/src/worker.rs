@@ -1312,6 +1312,7 @@ pub(crate) mod tests {
     mod mask;
     mod rerun;
     mod shared_level;
+    mod shell_inputs;
     mod sweep;
     mod together;
 
