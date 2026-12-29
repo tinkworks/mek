@@ -670,7 +670,7 @@ mod tests {
         let path = store.path(&name);
         std::fs::create_dir_all(&path).expect("dir");
         run("init", git(&path).args(["init", "--bare", "--quiet"])).expect("init");
-        assert!(!store.exists(&name), "initialised, nothing fetched");
+        assert!(!store.exists(&name), "initialized, nothing fetched");
         let missing = scratch.join("nothing-here");
         store.fetch(&System, &name, missing.to_str().expect("UTF-8"), None).expect_err("no remote");
         assert!(!store.exists(&name), "the first fetch failed");

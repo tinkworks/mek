@@ -279,7 +279,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     // Whether it has been told to stop, for what asks rather than waits.
-    let signalled = stop_rx.clone();
+    let signaled = stop_rx.clone();
     let stopped = move || {
         let mut rx = stop_rx.clone();
         async move {
@@ -306,10 +306,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let (github_stop, github_stopped) = tokio::sync::oneshot::channel::<()>();
     let (book, warm) = machines_start.map(|start| (start.book, start.warm)).unzip();
     let github_worker = github_worker.map(|w| {
-        let (gate, signalled) = (gate.clone(), signalled);
+        let (gate, signaled) = (gate.clone(), signaled);
         tokio::spawn(async move {
             // Told to stop while it waited, or as its turn came: it starts nothing, and takes over no run.
-            if !gate.opened().await || *signalled.borrow() {
+            if !gate.opened().await || *signaled.borrow() {
                 return;
             }
             let looks = w.run(async {

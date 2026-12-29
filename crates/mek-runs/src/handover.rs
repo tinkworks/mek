@@ -148,6 +148,10 @@ mod pg {
     use super::{BoxFut, Error, Holder};
     use mek_db::pg::Pool;
     use mek_db::pg::tokio_postgres::types::ToSql;
+    use std::time::Duration;
+
+    /// How long one statement of the handover may take.
+    const STATEMENT: Duration = Duration::from_secs(10);
 
     /// [`Holder`] in Postgres, in the table `mek_holder`.
     pub struct PgHolder {
@@ -164,7 +168,12 @@ mod pg {
             let failed = |e: &dyn std::fmt::Display| Error::Store(e.to_string());
             let client = self.pool.get().await.map_err(|e| failed(&e))?;
             let params: [&(dyn ToSql + Sync); 1] = [&me];
-            client.execute(statement, &params).await.map_err(|e| failed(&e))
+            // A stalled statement has no timeout of its own, and would keep the gate shut behind a passing health
+            // check. Each statement can run again, so one that the database applied after all does no harm.
+            match tokio::time::timeout(STATEMENT, client.execute(statement, &params)).await {
+                Ok(written) => written.map_err(|e| failed(&e)),
+                Err(elapsed) => Err(failed(&elapsed)),
+            }
         }
     }
 

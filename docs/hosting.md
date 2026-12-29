@@ -94,6 +94,9 @@ and no wait.
   Only a waiting mek asks; there is no heartbeat, so Neon can sleep.
 - When the database fails, the waiting mek acts on nothing and keeps asking, every 10 s past the 3 minutes. A
   database without the table (no `MEK_MIGRATE_ON_BOOT`, no `mek migrate up`) keeps it waiting; its log says why.
+- **A takeover at the deadline fences nothing.** A new machine that runs for 3 minutes and never passes Fly's
+  check takes over while the old one still acts, and the old one never reads the row again. So a deploy that waits
+  for health must give up within 3 minutes (`--wait-timeout`).
 - **A version from before the handover never writes the row.** A new machine beside it takes at once and both act,
   so this has to be live before the deploy strategy changes, and again after a rollback past it.
 - A `mek job` asks for its seat and spec for up to 3 minutes, as it does for its report.

@@ -17,7 +17,7 @@ doctest = false
 workspace = true
 
 [features]
-postgres = ["mek-db/postgres"]
+postgres = ["mek-db/postgres", "tokio/time"]
 # `mek_runs::conformance`: the Store contract suite and its model, for running against other stores (e2e).
 conformance = []
 
