@@ -398,6 +398,16 @@ the answers a later run may reuse, `textLint`'s, `shellLint`'s, `goFormat`'s and
 repository's own toolchain, as it can on a machine of its own. A `prepare` that fails (`cargo fetch --locked` on a stale
 lockfile) gives the checks that name it no answer, and no other.
 
+`check` with `locked: true` reads a dependency's manifest at one commit, and stable cargo clones a git dependency's whole
+history for it: with simee's one, that was most of its `prepare`. So in `together`, `mek tool shallow-fetch` first clones
+them without history, with cargo's unstable `-Zgit=shallow-deps`, and puts the clones where stable cargo looks. The
+ordinary `cargo fetch` then runs as before and checks and completes them, and stable cargo alone gives the answer. If the
+shallow fetch fails (a toolchain without the flag, a stale lockfile), what it left is removed, and the ordinary fetch clones all of it. On
+an M-series Mac, 2026-12-29, `cargo +1.99.1 fetch --locked` of a crate with only that dependency, into a new `CARGO_HOME`,
+took 41 s and 69 s with the flag and 116 s and 150 s without, in turn, on a slow network; the clone is 132 MB instead of
+318 MB (`du -sk`). It isn't timed on a machine yet. A `together` with `features` clones whole: a dependency's build script
+could tell the difference. So does a check on a machine of its own, whose warm slot keeps its clones.
+
 The parts share the longest of their time limits. One still running at its end is stopped and fails; one that ended
 keeps its answer. Each part's output is kept apart, up to 481 KiB of it in whole lines, and goes to mek when all have ended, so
 nothing of it shows before that. mek cuts the job's log at lines that hold a random mark, which only `mek job` and mek
