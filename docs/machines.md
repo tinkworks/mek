@@ -151,7 +151,8 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   there (cargo-xwin's) drops `target/` before `~/.cache`. Only Bazel's go for the 16 GiB, the rest for a fifth. A
   `bazel` job drops the incremental state, then `target/`, then Bazel's output base, then `~/.cache`: what the job
   reads goes last. The first two go for more room than the rest: what a whole build takes, 30 GiB or two thirds of the
-  volume, the smaller, less what Bazel's caches on the slot already hold. A `bazel` job with less than 16 GiB free after every rung doesn't start: its report, `Broken`, names
+  volume, the smaller. What Bazel's caches on the slot already hold counts towards both figures, so a slot with a whole
+  build of Bazel's keeps it. A `bazel` job with less than 16 GiB after every rung doesn't start: its report, `Broken`, names
   mek's limit, the free and total bytes and what was dropped, and says a larger volume is the owner's decision.
   The job's log has `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` and
   `after the command:` (root file system and volume, used and free), and a fetch phase that fails with either under
@@ -166,8 +167,9 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   base. Slots with a cargo build kept 17 to 21 GiB in `target/` (`du` on seven of them, 2026-12-29 about 00:30 UTC), and
   the two don't fit on one: of the five Android jobs begun from 22:39 to 00:07 UTC, two filled the volume, and one ended with
   1.8 GiB free. So on a volume of this size the next cargo build on that slot is a cold one.
-- **A build that fills it all the same:** a `bazel` job that fails with less than 1 GiB free has `target/` dropped, or
-  else its output base, runs `prepare` again and is run once more, in what is left of its time. A cargo command that fails has `target/` dropped and is run once more, from
+- **A build that fills it all the same:** a `bazel` job that fails with less than 1 GiB free has `target/` dropped, and
+  its output base too when less than 16 GiB are free then or it also lost a file (below); it runs `prepare` again and
+  its command once more, in what is left of its time. A cargo command that fails has `target/` dropped and is run once more, from
   cold, in what is left of its time, in two cases: it said that it had no room, on a volume with less than a fifth
   free, or it failed in any words with less than 1 GiB free. It says so with "No space left on device" as rustc's,
   cargo's or the linker's error, or with a linker killed by a bus error, which is how lld can end when its output file
@@ -180,7 +182,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   Bazel's 39 (the remote cache lost a file), with 36 and a missing digest, or with 1 where Bazel gave up on a lost file or
   a failed action's tool didn't find a file of `bazel-out/` or `external/`. The log says so. An action that doesn't
   declare such a file fails with the same words: it costs one more build, from cold, and stays red.
-  Here alone `prepare` runs after a command: with the network, on what the pull request's command left in the home and
+  Only in a `bazel` job's second run, this one or a full volume's, does `prepare` run after a command: with the network, on what the pull request's command left in the home and
   the source. That is no more than its repository rules may do in the fetch phase: no secret is on the machine, every
   process of the command is ended first, and nothing is saved to the bucket afterwards.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
