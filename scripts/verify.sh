@@ -139,8 +139,8 @@ case "$cmd" in
   trace)
     if [[ -z "${TLALA:-}" ]]; then
       TLALA=$(scripts/ci/pinned-binary.sh tinkworks/tlala) || { echo "trace: no tlala" >&2; exit 1; }
-      # Tests run in their crate's directory.
-      TLALA="$PWD/$TLALA"
+      # Tests run in their crate's directory. The path is absolute already when PINNED_DIR is.
+      [[ "$TLALA" == /* ]] || TLALA="$PWD/$TLALA"
     fi
     export TLALA
     mkdir -p target
