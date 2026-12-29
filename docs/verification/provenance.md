@@ -164,17 +164,19 @@ and `Notarized` through random acts: the provider sends, the user submits (with 
 none), the witness is asked to cosign, a receipt is asked for, mek restarts, or a dishonest mek deletes an entry. After
 each it writes all five variables of the spec as the code has them, and
 [`tlala trace`](https://github.com/tinkworks/tlala#trace) checks that each state is a step of `Next` from the one before,
-or no change, and that every invariant and `WitnessOnlyExtends` hold. A run that strays is shrunk to a short one.
+or no change, and that every invariant and `WitnessOnlyExtends` hold. The spec says what may happen, not what must, so the
+test itself asserts that a good unused proof counts, an honest log is cosigned and a cosigned entry gets its receipt. A run that strays is shrunk to a short one.
 [`Provenance.trace.cfg`](Provenance.trace.cfg) has the bounds, which TLC could not search, so `verify.sh tla-all` leaves it out.
 
 | Broken on purpose in the code | What says so |
 | --- | --- |
 | a proof backs a second entry | the spec allows no such step |
-| any key may notarize | the spec allows no such step |
+| any key may notarize, or the notary's signature isn't checked | the spec allows no such step |
 | a proof for another tool call counts (both checks removed) | the spec allows no such step |
 | a receipt before a cosignature | the receipt doesn't verify; without that check, the spec allows no such step |
 | the witness cosigns a log that doesn't extend its last | the spec allows no such step |
 | the log puts entries in another order | the spec allows no such step |
+| a good proof, an honest log or a cosigned entry is turned away | the test itself |
 
 Where the code and the spec differ:
 
@@ -184,7 +186,10 @@ Where the code and the spec differ:
   backs one entry only, and a witness that cosigned the deleted entry refuses the new log.
 - **A proven record may lie about its hashes.** The log takes it and its proof is spent; the entry's line here is the one the
   proof says the provider wrote. That `label.rs` gives no line of such a record to the agent is that file's own tests' to check.
-- The server around the log (`mek-server`'s `provenance.rs`, its store, two meks at once) isn't in these runs.
+- **The server has no witness yet.** These runs have one and need its cosignature (`Witnessed = TRUE`). The server makes its log
+  with none, which is `Witnessed = FALSE`: there `ReceiptKeptOrRewriteShows` doesn't hold.
+- The server around the log (`mek-server`'s `provenance.rs`, its store, two meks at once) isn't in these runs, and in them each
+  response has one tool call.
 
 It needs a tlala with `trace`, which no release has yet, so it is run by hand: `TLALA=<path> scripts/verify.sh trace`.
 

@@ -33,7 +33,9 @@ enum Proof {
     None,
     /// The notary's, of the response with this number, if the provider sent it.
     Of(u8),
-    /// For the record's own call, signed by the user.
+    /// For the record's own call, signed by the user as a notary of their own.
+    Stranger,
+    /// The same with the notary's key on it.
     Forged,
 }
 
@@ -63,6 +65,8 @@ struct World {
     sent: BTreeMap<u8, (u8, String)>,
     /// The entries of the log that the witness last cosigned: it keeps their root alone.
     cosigned: Vec<Entry>,
+    /// How many entries the log has a cosigned checkpoint of: none after it was made again.
+    receipts_for: usize,
     /// The entry of each receipt given, by its index from 0.
     receipts: Vec<(u64, Entry)>,
     rewrites: i32,
@@ -119,6 +123,7 @@ impl World {
             witness,
             sent: BTreeMap::new(),
             cosigned: Vec::new(),
+            receipts_for: 0,
             receipts: Vec::new(),
             rewrites: 0,
             clock: 0,
@@ -132,16 +137,25 @@ impl World {
         let key = SigningKey::from_pkcs8(&self.log_key).expect("a key");
         let verifier = Box::new(Notarized { notaries: vec![self.notary.public()] });
         self.log = Log::new("mek.test", key, verifier, vec![self.witness.public()], 1);
+        self.receipts_for = 0;
         for e in entries {
             self.log.append(e.signed.clone(), e.arrived_ms).expect("a stored record");
         }
     }
 
+    /// The spec says what may happen, and doing nothing always may. That a good proof counts, an honest log is
+    /// cosigned and a cosigned entry gets its receipt, `submit`, `cosign` and `receipt` assert themselves.
     fn submit(&mut self, change: u8, named: u8, line: u8, proof: Proof) {
+        let good = proof == Proof::Of(named) && self.sent.contains_key(&named);
+        let used = self.log.entries().iter().any(|e| e.proven.is_some() && e.edit.tool_use_id == call(named));
         let proof = match proof {
             Proof::None => None,
             Proof::Of(n) => self.sent.get(&n).map(|(_, proof)| proof.clone()),
-            Proof::Forged => Some(Notarization::sign(&statement(named, line), &self.user).to_proof()),
+            Proof::Stranger => Some(Notarization::sign(&statement(named, line), &self.user).to_proof()),
+            Proof::Forged => {
+                let signed = Notarization::sign(&statement(named, line), &self.user);
+                Some(Notarization { key: self.notary.public(), ..signed }.to_proof())
+            }
         };
         let edit = Edit {
             repository: repository(change),
@@ -154,7 +168,8 @@ impl World {
             proof,
         };
         self.clock += 1;
-        self.log.append(Signed::sign(&edit, &self.user), self.clock).expect("a well-formed record");
+        let logged = self.log.append(Signed::sign(&edit, &self.user), self.clock).expect("a well-formed record");
+        assert!(logged.proven.is_some() || !good || used, "a good proof that no entry used counts");
     }
 
     fn cosign(&mut self) -> bool {
@@ -162,14 +177,20 @@ impl World {
         let from = self.witness.last().map_or(0, |(size, _)| size);
         // A log shorter than what the witness has can't prove that it extends it.
         let proof = self.log.consistency(from).unwrap_or_default();
-        let Ok(cosignature) = self.witness.cosign(&checkpoint, &proof) else { return false };
+        let extends = self.log.entries().starts_with(&self.cosigned);
+        let cosignature = self.witness.cosign(&checkpoint, &proof);
+        assert!(cosignature.is_ok() || !extends, "a log that extends the last one is cosigned");
+        let Ok(cosignature) = cosignature else { return false };
         self.cosigned = self.log.entries().to_vec();
         assert!(self.log.witnessed(checkpoint, vec![cosignature]), "its own checkpoint, cosigned");
+        self.receipts_for = self.cosigned.len();
         true
     }
 
     fn receipt(&mut self, index: u8) -> bool {
-        let Ok(receipt) = self.log.receipt(u64::from(index)) else { return false };
+        let receipt = self.log.receipt(u64::from(index));
+        assert!(receipt.is_ok() || usize::from(index) >= self.receipts_for, "a cosigned entry has a receipt");
+        let Ok(receipt) = receipt else { return false };
         let entry = self.log.entries()[usize::from(index)].clone();
         assert!(receipt.verify(&entry.signed, &self.log.public(), &[self.witness.public()], 1), "a receipt that doesn't verify");
         assert_eq!(receipt.proven, entry.proven.is_some());
@@ -280,11 +301,12 @@ fn acts() -> Gen<Vec<Act>> {
         (4, gens::tuple((responses(), line())).map(|(response, line)| Act::Send { response, line })),
         (
             8,
-            gens::tuple((gens::u8_range(1..=CHANGES), responses(), line(), gens::u8_range(0..=9))).map(|(change, call, line, p)| {
+            gens::tuple((gens::u8_range(1..=CHANGES), responses(), line(), gens::u8_range(0..=11))).map(|(change, call, line, p)| {
                 let proof = match p {
                     0 => Proof::None,
                     1 => Proof::Forged,
                     2 => Proof::Of(call % RESPONSES + 1),
+                    3 => Proof::Stranger,
                     _ => Proof::Of(call),
                 };
                 Act::Submit { change, call, line, proof }
@@ -303,7 +325,7 @@ fn acts() -> Gen<Vec<Act>> {
 #[ignore = "needs tlala: scripts/verify.sh trace"]
 fn the_logs_runs_keep_to_the_spec() {
     let tlala = std::env::var_os("TLALA").expect("TLALA names the tlala to check with");
-    let spec = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/verification/Provenance.tla");
+    let spec = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("../../docs/verification/Provenance.tla");
     let scratch = Scratch::new("provenance-trace");
     let path = scratch.path().join("run.ndjson");
     property(acts(), |cx, acts: Vec<Act>| {
