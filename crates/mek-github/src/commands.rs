@@ -353,6 +353,26 @@ fn fetch_locked() -> Vec<String> {
     ])
 }
 
+/// The fetch of a check that only looks at the lockfile (`check` with `locked: true`).
+fn fetch_for_lock() -> Vec<String> {
+    words(&["mek", "tool", "keep-lock", "--", "cargo", "fetch"])
+}
+
+/// Has the lockfile checks among the `prepares` of one machine's checks clone git dependencies without their history
+/// first (`mek tool shallow-fetch`). Not where another check there compiles the crates: a build script could tell the
+/// difference (`git describe`). And only for `together()`, which takes no warm slot: a slot would keep the shallow clones.
+pub(crate) fn clone_shallow<'a>(prepares: impl Iterator<Item = &'a mut Vec<Vec<String>>>) {
+    let mut prepares: Vec<_> = prepares.collect();
+    if prepares.iter().any(|prepare| prepare.contains(&fetch_locked())) {
+        return;
+    }
+    for prepare in &mut prepares {
+        if let Some(at) = prepare.iter().position(|argv| *argv == fetch_for_lock()) {
+            prepare.insert(at, words(&["mek", "tool", "shallow-fetch"]));
+        }
+    }
+}
+
 /// `rustup show`, which installs the toolchain the repository pins, once per pin on a warm slot (its stamp in
 /// `RUSTUP_HOME`): 0.25 s of simee's warm lint (2026-12-19).
 fn rustup_show() -> Vec<String> {
@@ -1020,7 +1040,7 @@ impl Options<'_> {
             }
             // The fetch may rewrite `Cargo.lock` to download what a stale one lacks; `keep-lock` puts the
             // committed one back, so the offline `cargo metadata --locked` judges the lockfile as committed.
-            let prepare = vec![rustup_show(), words(&["mek", "tool", "keep-lock", "--", "cargo", "fetch"])];
+            let prepare = vec![rustup_show(), fetch_for_lock()];
             return Ok((prepare, words(&["mek", "tool", "locked"]), LIMIT_SECS));
         }
         let mut prepare = vec![rustup_show(), fetch_locked()];

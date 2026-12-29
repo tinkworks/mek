@@ -1861,6 +1861,7 @@ impl Context<'_> {
                 stage: commands::stage(&job.function),
             });
         }
+        commands::clone_shallow(parts.iter_mut().map(|part| &mut part.prepare));
         // What a `mek job` that knows no parts would run: it answers for none of them.
         let none = commands::Command { prepare: Vec::new(), argv: vec!["false".to_owned()], env: BTreeMap::new(), limit_secs };
         Ok(Spec { parts, ..self.spec(together::NAME, &json!([]), none) })

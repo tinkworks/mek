@@ -127,6 +127,28 @@ async fn a_lockfile_check_takes_a_report_beside_others() {
     assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?} {}", app.named(), app.summary("mek"));
     let stages: Vec<u8> = lock(&machines.specs)[0].parts.iter().map(|part| part.stage).collect();
     assert_eq!(stages, [2, 1, 2], "cargo runs what the repository configures, so `format`'s reusable answer comes first");
+    let shallow = lock(&machines.specs)[0].parts.iter().any(|part| part.prepare.iter().any(|argv| argv[2..] == ["shallow-fetch"]));
+    assert!(!shallow, "`features` builds with the same cargo home");
+}
+
+/// Two workspaces' lockfile checks, with nothing that compiles: each clones its git dependencies without their history, then
+/// has the ordinary fetch check and complete that.
+#[tokio::test]
+async fn lockfile_checks_clone_git_dependencies_without_history() {
+    let program = r#"await together({ checks: [
+        { function: "check", locked: true, report: "a", workspace: "desktop" },
+        { function: "check", locked: true, report: "b", workspace: "website" },
+        { function: "format" },
+    ] });"#;
+    let (app, machines) = grouped(program, |_, _| Some(Ending::Passed));
+    app.deliver("opened");
+    app.work().await;
+    let specs = lock(&machines.specs);
+    for part in specs[0].parts.iter().filter(|part| part.function == "check") {
+        let commands: Vec<String> = part.prepare.iter().map(|argv| argv.join(" ")).collect();
+        assert_eq!(commands[1..], ["mek tool shallow-fetch", "mek tool keep-lock -- cargo fetch"]);
+    }
+    assert!(specs[0].parts[2].prepare.iter().all(|argv| argv.last().is_none_or(|last| last != "shallow-fetch")));
 }
 
 /// The second machine has only the checks the first gave no answer.

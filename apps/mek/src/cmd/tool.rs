@@ -16,6 +16,7 @@ mod clippy;
 mod go;
 mod python_lint;
 mod rustdoc;
+mod shallow_fetch;
 mod shell_lint;
 mod shell_test;
 
@@ -116,6 +117,9 @@ pub(crate) enum Command {
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
+    /// Clone the git dependencies `Cargo.lock` names without their history, for the `cargo fetch` that comes next. Never
+    /// fails: what it didn't get, that fetch does.
+    ShallowFetch,
     /// `cargo fmt --check`, one `rustfmt --check` per workspace package at once, the largest first: cargo fmt
     /// runs them one after another, which on a large workspace is most of the time.
     Fmt,
@@ -175,6 +179,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             let dir = std::env::var_os(&stamp).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-once"));
             once(Path::new("."), dir.as_deref(), &keys, &argv)?
         }
+        Command::ShallowFetch => shallow_fetch::run(),
         Command::Fmt => fmt(Path::new("."))?,
         Command::Bridge { socket, port, ready } => bridge(&socket, port, &ready)?,
         Command::Locked => {
