@@ -147,12 +147,9 @@ async fn command(part: &Part, with: &With<'_>, output: &mut Output) -> PartRepor
     let function = &part.function;
     let (ending, exit, summary, took) = match one(&argv, &part.argv, part, with, output).await {
         Ok(Ended { exit: Some(0), took, .. }) => (Ending::Passed, Some(0), format!("{function} passed"), took),
-        Ok(Ended { timed_out: true, took, .. }) => (
-            Ending::TimedOut,
-            None,
-            format!("{function} was still running at the end of the time these checks share, and was killed"),
-            took,
-        ),
+        Ok(Ended { timed_out: true, took, .. }) => {
+            (Ending::TimedOut, None, format!("{function} hadn't ended when the time these checks share was over: it was killed"), took)
+        }
         Ok(Ended { exit: Some(code), took, .. }) => (Ending::Failed, Some(code), format!("{function} failed with exit code {code}"), took),
         Ok(Ended { exit: None, took, .. }) => (Ending::Failed, None, format!("{function} ended by a signal"), took),
         Err(e) => (Ending::Broken, None, format!("{function} didn't start: {e:#}"), Duration::ZERO),
