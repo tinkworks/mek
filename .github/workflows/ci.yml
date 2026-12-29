@@ -98,9 +98,11 @@ jobs:
         if: steps.plan.outputs.rust == 'true'
         run: |
           tlala=$(scripts/ci/pinned-binary.sh tinkworks/tlala)
-          TLALA="$PWD/$tlala" cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci \
+          TLALA="$tlala" cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci \
             --run-ignored only -E 'package(mek-provenance) & test(=trace::the_logs_runs_keep_to_the_spec)'
         env:
+          # Outside target/, as the plan's ci-verdict. An absolute path, as tests run in their crate's directory.
+          PINNED_DIR: ${{ runner.temp }}/tools
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
       - name: loom

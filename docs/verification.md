@@ -48,7 +48,8 @@ own line in the `loom` check of `ci-verdict.toml`.
 | `tlala trace` | `rust` | the Rust tests run, or the spec changes | yes | `scripts/verify.sh trace` |
 | Kani | none: no crate has harnesses yet, and `ci-verdict.toml` has no check for it | | | every harness |
 
-The same commands run locally. A missing tool prints what was skipped (CI passes `--require`):
+The same commands run locally. A missing tool prints what was skipped (CI passes `--require`),
+but for `trace`, which downloads its own and fails without it:
 
 ```bash
 scripts/verify.sh tla                # TLC on each <Spec>.cfg (needs java; fetches the pinned jar)
