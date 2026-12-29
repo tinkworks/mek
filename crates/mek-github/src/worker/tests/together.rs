@@ -175,7 +175,7 @@ async fn a_refused_call_starts_nothing_and_is_red() {
         r#"{ function: "textLint", report: "a" }, { function: "shellLint", report: "a" }"#,
         r#"{ function: "test" }"#,
         r#"{ function: "textLint", tools: ["none-such"] }"#,
-        r#"{ function: "textLint", colour: 1 }"#,
+        r#"{ function: "textLint", nonsense: 1 }"#,
     ] {
         let program = format!("try {{ await together({{ checks: [{{ function: \"format\" }}, {check}] }}); }} catch {{}}");
         let (app, machines) = grouped(&program, |_, _| Some(Ending::Passed));
