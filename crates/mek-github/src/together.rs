@@ -231,6 +231,10 @@ mod tests {
             ask(json!([{"function": "textLint"}, {"function": "check", "locked": true, "workspace": "website", "report": "lock"}])),
             Ok(vec![("textLint", json!([])), ("check", json!([{"locked": true, "workspace": "website", "report": "lock"}]))])
         );
+        for (function, options) in [("goFormat", "workspace"), ("goTest", "workspace"), ("pythonLint", "workspace")] {
+            let given = json!([{ "function": function, options: "clients/x" }]);
+            assert_eq!(ask(given), Ok(vec![(function, json!([{ options: "clients/x" }]))]));
+        }
         for (bad, says) in [
             (json!([]), "1 to 16"),
             (Value::Array(vec![json!({"function": "textLint"}); 17]), "1 to 16"),

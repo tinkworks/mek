@@ -1616,7 +1616,7 @@ mod tests {
     }
 
     #[test]
-    fn a_check_with_an_answer_to_reuse_ends_before_any_that_runs_the_repositorys_code() {
+    fn a_check_with_an_answer_to_reuse_ends_before_any_that_runs_code_of_the_repository() {
         let last = NEUTRAL.iter().map(|f| stage(f)).max().expect("some");
         for f in ["check", "features", "goTest", "pythonLint", "pythonTest"] {
             assert!(stage(f) > last && !is_neutral(f), "{f}");
