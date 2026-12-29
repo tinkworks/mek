@@ -143,39 +143,50 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   merges each crate into files that all crates share, under one lock, so on a kept directory each run took longer than
   the last: on simee a slot's `cargo doc` took 218 s at the median and up to 900 s, a clean machine's 80 s (162 and 68
   jobs, 2026-12-25 16:16 to 2026-12-26 13:40 UTC, from the jobs' `Time:` lines). The dependencies' builds stay.
-- **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, a `bazel` job
-  16 GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`) and a cargo build 16 GiB or a third of the
-  volume, the smaller. Short of it, it drops one rung at a time and stops when there is room. A cargo job drops Bazel's
-  output base (`~/.cache/bazel`), then its repository cache (`~/.cache/bazel-repo`, with the record that the slot holds
-  it), then `target/`'s incremental state, then all of `~/.cache`, then `target/`; one that keeps a cache of its own
-  there (cargo-xwin's) drops `target/` before `~/.cache`. Only Bazel's go for the 16 GiB, the rest for a fifth. A
-  `bazel` job drops the incremental state, then `target/`, then Bazel's output base, then `~/.cache`: what the job
-  reads goes last. A `bazel` job with less than 16 GiB free after every rung doesn't start: its report, `Broken`, names
-  mek's limit, the free and total bytes and what was dropped, and says a larger volume is the owner's decision.
-  The job's log has `mek job: room:` (what was dropped) and `mek job: disk before/after the fetch phase:` and
-  `after the command:` (root file system and volume, used and free), and a fetch phase that fails with either under
-  1 GiB free says the disk filled.
+- **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, a `bazel` job 16
+  GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`) and a cargo build 16 GiB or a third of the volume,
+  the smaller. Short of it, it drops one rung at a time and stops when there is room. A cargo job drops Bazel's output
+  base (`~/.cache/bazel`), then its repository cache (`~/.cache/bazel-repo`, with the record that the slot holds it),
+  then `target/`'s incremental state, then all of `~/.cache`, then `target/`; one that keeps a cache of its own there
+  (cargo-xwin's) drops `target/` before `~/.cache`. Only Bazel's go for the 16 GiB, the rest for a fifth. A `bazel`
+  job drops the incremental state, then `target/`, then Bazel's output base, then `~/.cache`: what the job reads goes
+  last. The first two go for more room than the rest: what a whole build takes, 30 GiB or two thirds of the volume,
+  the smaller. What Bazel's caches on the slot already hold counts towards that figure, and towards the 16 GiB before
+  those caches themselves go, so a slot with a whole build of Bazel's keeps it. A `bazel` job with less than 16 GiB
+  free after every rung doesn't start: its report, `Broken`, names mek's limit, the free and total bytes and what was
+  dropped, and says a larger volume is the owner's decision. The job's log has `mek job: room:` (what was dropped) and
+  `mek job: disk before/after the fetch phase:` and `after the command:` (root file system and volume, used and free),
+  and a fetch phase that fails with either under 1 GiB free says the disk filled.
 - **Why 16 GiB:** simee's whole `test()` build is 6.7 GiB on a clean machine (`target before the trim` in its `linux` job
   of 2026-12-28 19:04 UTC on GitHub, no incremental state), and a slot's `target/ci/incremental` was 5.6 and 5.8 GiB after
   one (`du` on two slots, 2026-12-28 about 19:35 UTC): about 12 GiB when a version bump builds every crate again beside
   its old output. Two such builds failed that day with 10.7 and 10.6 GiB free of 48.8. On five slots measured then,
   `target/` held 6 to 12 GiB and Bazel's caches with cargo-xwin's 15 to 22, as Bazel's jobs had run on every slot.
-- **A build that fills it all the same:** a cargo command that fails has `target/` dropped and is run once more, from
-  cold, in what is left of its time, in two cases: it said that it had no room, on a volume with less than a fifth
-  free, or it failed in any words with less than 1 GiB free. It says so with "No space left on device" as rustc's,
-  cargo's or the linker's error, or with a linker killed by a bus error, which is how lld can end when its output file
-  finds no room. The log has the retry. Only stderr is read, so a `clippy()` job's rustc errors, which go to stdout,
-  count only through the free space.
+- **Why 30 GiB for Bazel:** a slot of 48.8 GiB held 33.7 after simee's whole Android build (2026-12-28 23:34 UTC, a
+  run that passed): about 5 of rustup, cargo, cargo-xwin and the source, 6.8 of repository cache, and so at most about
+  22 of output base. Slots with a cargo build kept 17 to 21 GiB in `target/` (`du` on seven of them, 2026-12-29 about
+  00:30 UTC), and the two don't fit on one: of the ten Android jobs begun from 22:39 to 00:07 UTC, three ended with
+  less than 1 GiB free and one with 1.8. So on a volume of this size the next cargo build on that slot is a cold one.
+- **A build that fills it all the same:** a `bazel` job that fails with less than 1 GiB free, or with less than a
+  fifth when its stderr has "No space left on device", has `target/` dropped, and its output base too when less than
+  16 GiB are free then or it also lost a file (below); it runs `prepare` again and its command once more, in what is
+  left of its time. A cargo command that fails has `target/` dropped and is run once more, from cold, in what is left
+  of its time, in two cases: it said that it had no room, on a volume with less than a fifth free, or it failed in any
+  words with less than 1 GiB free. It says so with "No space left on device" as rustc's, cargo's or the linker's
+  error, or with a linker killed by a bus error, which is how lld can end when its output file finds no room. The log
+  has the retry. Only stderr is read, so a `clippy()` job's rustc errors, which go to stdout, count only through the
+  free space.
 - **A Bazel build that lost a file:** a slot's output base outlives the remote cache's files it refers to: after that
-  cache was emptied, a build of simee's failed on a jar that wasn't there (2026-12-28 14:16 UTC; that the emptied cache
-  did it is likely, not shown). So `mek job` drops the output base of a `bazel` job on a slot (the repository cache
-  stays), runs `prepare` again and the command once more, in what is left of its time, when the command exits with
-  Bazel's 39 (the remote cache lost a file), with 36 and a missing digest, or with 1 where Bazel gave up on a lost file or
-  a failed action's tool didn't find a file of `bazel-out/` or `external/`. The log says so. An action that doesn't
-  declare such a file fails with the same words: it costs one more build, from cold, and stays red.
-  Here alone `prepare` runs after a command: with the network, on what the pull request's command left in the home and
-  the source. That is no more than its repository rules may do in the fetch phase: no secret is on the machine, every
-  process of the command is ended first, and nothing is saved to the bucket afterwards.
+  cache was emptied, a build of simee's failed on a jar that wasn't there (2026-12-28 14:16 UTC; that the emptied
+  cache did it is likely, not shown). So `mek job` drops the output base of a `bazel` job on a slot (the repository
+  cache stays), runs `prepare` again and the command once more, in what is left of its time, when the command exits
+  with Bazel's 39 (the remote cache lost a file), with 36 and a missing digest, or with 1 where Bazel gave up on a
+  lost file or a failed action's tool didn't find a file of `bazel-out/` or `external/`. The log says so. An action
+  that doesn't declare such a file fails with the same words: it costs one more build, from cold, and stays red. Only
+  in a `bazel` job's second run, this one or a full volume's, does `prepare` run after a command: with the network, on
+  what the pull request's command left in the home and the source. That is no more than its repository rules may do in
+  the fetch phase: no secret is on the machine, every process of the command is ended first, and nothing is saved to
+  the bucket afterwards.
 - **Whose:** only the named repository's jobs use its slots, so what one job leaves is read by the next of the same
   repository. A fork never gets a machine: a machine function in its pull request has no answer, so `mek` is red. Nor
   does a merge group unless mek knows it is one of the repository's own pull requests alone, with the code that passed
@@ -497,6 +508,28 @@ On 2026-12-19, in a cloud dev container (x86_64), built with `docker build -f ci
 
 The test that failed reads `git ls-files`: a tarball has no `.git`. A job that reads git gets one on any machine
 ([Git on every machine](#git-on-every-machine)).
+
+## Shell script tests
+
+`shellTest` runs a repository's scripts as many at once as the machine has processors (`mek tool shell-test`). The log
+has each one's output with its time, the failed ones last with their exit code or signal, then the five slowest.
+
+- **Lists are files of the repository's.** `excludeFile` and `firstFile` each name a file with a path a line, from the
+  repository's root (`scripts/test-x.sh`; not `./`, `..` or an absolute path); `#` starts a comment, and what follows a
+  `|` is for people (why, or where the script runs instead). They are files, and not lists in the pipeline, because a
+  repository's own runner can read the same ones (simee's `scripts/script-tests-exceptions.txt` and
+  `scripts/script-tests-slow.txt`): two copies would drift apart. A list that is missing, or has an entry of another form
+  or for a script that is gone, fails the job, and no script runs. `exclude` still takes globs.
+- **What didn't run is in the log:** the scripts `exclude` and `excludeFile` left out, and each entry of `firstFile` that
+  is left out or that no glob of `paths` matches. They are named at its start; the total at its end, which a check shows,
+  has how many were left out.
+- **Long output is cut at its start,** at 64 KiB for a script that passed and 512 KiB for one that failed: mek keeps the
+  first 8 MiB of a job's log, and the failures are its last lines.
+- **`firstFile`** is for the slowest scripts: one that starts last sets the time of the whole job.
+- **A missing tool fails.** When a comment above a script's first command says `# needs: jq python3` (apart by spaces or
+  commas) and the machine lacks one, the script doesn't run, and the job fails and names the tool. A program of
+  [mek's list](settings.md#packages) that the repository's `packages` setting doesn't name is missing too. A script that
+  skips a part by itself without saying so still passes: declare what it needs.
 
 ## Git on every machine
 

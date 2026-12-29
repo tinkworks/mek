@@ -38,6 +38,13 @@ pub(super) fn lost_input(exit: Option<i32>, stderr: &str) -> bool {
     }
 }
 
+/// Whether a failed Bazel command says that a file system is full: itself (`ERROR: ... (No space left on device)`) or the
+/// tool of an action. A test may print the words as well, so the volume's free space is asked too
+/// (`super::room::drop_for_build`).
+pub(super) fn out_of_room(exit: Option<i32>, stderr: &str) -> bool {
+    exit.is_some_and(|code| code != 0) && stderr.contains("No space left on device")
+}
+
 /// The file a tool's line says isn't there: what stands right before libc's words, or right after Java's, and after
 /// libc's as Python prints them. Another path on the line, as of the file that includes the missing one, isn't it.
 fn missing(line: &str) -> Option<&str> {
@@ -63,6 +70,18 @@ mod tests {
 
     const ACTION: &str = "ERROR: /cache/src/app/BUILD.bazel:4:19: Merge into a single jar. failed: (Exit 1): singlejar_local failed: error \
                           executing JavaDeployJar command (from android_local_test rule target //app:tests_jvm)\n";
+
+    #[test]
+    fn a_full_disk_is_heard_from_bazel_and_from_an_actions_tool() {
+        for full in [
+            "ERROR: app/BUILD:1:1: Dexing failed: I/O exception during sandboxed execution: /cache/a (No space left on device)\n",
+            "singlejar_local: output_jar.cc:9: write: No space left on device\n",
+        ] {
+            assert!(out_of_room(Some(1), full) && out_of_room(Some(36), full), "{full}");
+            assert!(!out_of_room(Some(0), full) && !out_of_room(None, full), "{full}");
+        }
+        assert!(!out_of_room(Some(1), ACTION));
+    }
 
     #[test]
     fn a_file_bazel_counted_on_and_lost_is_told_from_the_codes_own_failures() {

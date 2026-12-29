@@ -42,7 +42,7 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("pythonTest", &["paths"]),
     ("rustdoc", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "runs", "target", "workspace"]),
     ("shellLint", &["tools"]),
-    ("shellTest", &["exclude", "paths"]),
+    ("shellTest", &["exclude", "excludeFile", "firstFile", "paths"]),
     (
         "test",
         &[
@@ -477,6 +477,11 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
             for exclude in o.paths("exclude")? {
                 argv.extend(["--exclude".to_owned(), exclude]);
             }
+            for (option, flag) in [("excludeFile", "--exclude-file"), ("firstFile", "--first-file")] {
+                if let Some(file) = o.path(option)? {
+                    argv.extend([flag.to_owned(), file]);
+                }
+            }
             argv.extend(o.paths("paths")?);
             (Vec::new(), argv, LIMIT_SECS)
         }
@@ -618,6 +623,15 @@ impl Options<'_> {
             argv.extend(["--tool".to_owned(), tool]);
         }
         Ok(argv)
+    }
+
+    /// One file of the repository's, by its path from the root.
+    fn path(&self, key: &str) -> Result<Option<String>, String> {
+        match self.fields.get(key) {
+            None => Ok(None),
+            Some(Value::String(path)) if relative_path(path) => Ok(Some(path.clone())),
+            Some(_) => Err(self.refuse(&format!("`{key}` is the path of a file in the repository"))),
+        }
     }
 
     /// `features`, `noDefaultFeatures`, `packages` and `profile` of `fields`, as cargo's arguments. `profile_flag`
@@ -1466,6 +1480,10 @@ mod tests {
     fn shell_and_python_functions_run_mek_tools() {
         assert_eq!(argv("shellLint", json!({"tools": ["shfmt", "yamllint"]})), "mek tool shell-lint --tool shfmt --tool yamllint");
         assert_eq!(argv("shellTest", json!({"paths": ["scripts/**/test-*.sh"]})), "mek tool shell-test scripts/**/test-*.sh");
+        assert_eq!(
+            argv("shellTest", json!({"paths": ["t/*.sh"], "exclude": ["t/a.sh"], "excludeFile": "t/out.txt", "firstFile": "t/slow.txt"})),
+            "mek tool shell-test --exclude t/a.sh --exclude-file t/out.txt --first-file t/slow.txt t/*.sh"
+        );
         assert_eq!(argv("pythonTest", json!({"paths": ["clients/python/tests"]})), "mek tool python-test clients/python/tests");
         assert_eq!(argv("pythonLint", json!({"workspace": "clients/python"})), "mek tool python-lint");
         assert_eq!(argv("pythonLint", json!({"tools": ["ruff", "mypy"]})), "mek tool python-lint --tool ruff --tool mypy");
@@ -1589,6 +1607,9 @@ mod tests {
             ("shellTest", json!({"paths": ["../x.sh"]})),
             ("shellTest", json!({"paths": ["/etc/x"]})),
             ("shellTest", json!({"paths": ["a/./b"]})),
+            ("shellTest", json!({"firstFile": "../slow.txt"})),
+            ("shellTest", json!({"firstFile": "--exclude"})),
+            ("shellTest", json!({"excludeFile": ["out.txt"]})),
             ("pythonTest", json!({"paths": ["-c"]})),
             ("format", json!({"files": ["a b.rs"]})),
             ("nope", json!({})),
@@ -1655,9 +1676,11 @@ mod tests {
             ("configs", json!(["ci"])),
             ("env", json!({"X": "1"})),
             ("exclude", json!(["t/skip.sh"])),
+            ("excludeFile", json!("t/out.txt")),
             ("features", json!(["f"])),
             ("files", json!(["a.rs"])),
             ("filter", json!("test(a)")),
+            ("firstFile", json!("t/slow.txt")),
             ("ignored", json!("only")),
             ("incremental", json!(true)),
             ("locked", json!(true)),

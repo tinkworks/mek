@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 
@@ -15,6 +16,7 @@ mod clippy;
 mod go;
 mod python_lint;
 mod rustdoc;
+mod shell_test;
 
 pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
 
@@ -34,11 +36,19 @@ pub(crate) enum Command {
         tools: Vec<String>,
     },
     /// Run each script the globs match with `bash`, from the repository's root (default `scripts/*.test.sh`),
-    /// except those an `--exclude` glob matches.
+    /// except those an `--exclude` glob matches or the `--exclude-file` lists. A script with
+    /// `# needs: TOOL` above its first command fails where that tool isn't installed.
     ShellTest {
         patterns: Vec<String>,
         #[arg(long = "exclude")]
         exclude: Vec<String>,
+        /// A file of the repository's that lists scripts not to run: a path a line, `#` starts a comment, and what
+        /// follows a `|` says why.
+        #[arg(long)]
+        exclude_file: Option<String>,
+        /// A file of the same form: the scripts that start first, in its order.
+        #[arg(long)]
+        first_file: Option<String>,
     },
     /// `python3 -I -m unittest discover -s <dir>` for each directory.
     PythonTest {
@@ -140,7 +150,13 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
     let code = match command {
         Command::ShellLint { tools } => shell_lint(Path::new("."), &tools)?,
         Command::TextLint { tools } => text_lint(Path::new("."), &tools)?,
-        Command::ShellTest { patterns, exclude } => shell_test(Path::new("."), &patterns, &exclude)?,
+        Command::ShellTest { patterns, exclude, exclude_file, first_file } => shell_test::run(&shell_test::Scripts {
+            root: Path::new("."),
+            patterns: &patterns,
+            exclude: &exclude,
+            exclude_file: exclude_file.as_deref(),
+            first_file: first_file.as_deref(),
+        })?,
         Command::PythonTest { dirs } => python_test(&dirs)?,
         Command::PythonLint { tools } => python_lint::run(Path::new("."), &tools)?,
         Command::GoFormat => go::Module { root: Path::new("."), env: &[] }.format()?,
@@ -398,8 +414,12 @@ fn text_argv(root: &Path, tool: &str) -> anyhow::Result<Vec<String>> {
     Ok(argv.iter().map(|arg| (*arg).to_owned()).collect())
 }
 
-/// One command's end: whether it passed, and what it printed.
-type Ran = anyhow::Result<(bool, String)>;
+/// One command's end: its exit code or signal, what it printed, and how long it ran.
+struct Ran {
+    status: ExitStatus,
+    said: String,
+    took: Duration,
+}
 
 /// How many commands run at once: the machine's processors.
 fn parallelism() -> usize {
@@ -409,8 +429,13 @@ fn parallelism() -> usize {
 /// Runs each command in `root`, [`parallelism`] at a time, each one's stdout and stderr kept apart from the
 /// others' so the log reads in order: whether it passed, and what it printed.
 fn parallel(root: &Path, commands: Vec<Vec<String>>) -> anyhow::Result<Vec<(bool, String)>> {
+    Ok(timed(root, commands)?.into_iter().map(|ran| (ran.status.success(), ran.said)).collect())
+}
+
+/// [`parallel`], with how each command ended and its time. They start in the commands' order.
+fn timed(root: &Path, commands: Vec<Vec<String>>) -> anyhow::Result<Vec<Ran>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<Ran>>> = commands.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let results: Vec<std::sync::Mutex<Option<anyhow::Result<Ran>>>> = commands.iter().map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..parallelism().min(commands.len()) {
             scope.spawn(|| {
@@ -419,15 +444,16 @@ fn parallel(root: &Path, commands: Vec<Vec<String>>) -> anyhow::Result<Vec<(bool
                     let Some(argv) = commands.get(i) else { break };
                     let ran = (|| {
                         let (program, args) = argv.split_first().context("an empty command")?;
+                        let began = Instant::now();
                         let out = process(program)
                             .args(args)
                             .current_dir(root)
                             .stdin(Stdio::null())
                             .output()
                             .with_context(|| format!("running {program}"))?;
-                        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                        text.push_str(&String::from_utf8_lossy(&out.stderr));
-                        Ok((out.status.success(), text))
+                        let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
+                        said.push_str(&String::from_utf8_lossy(&out.stderr));
+                        Ok(Ran { status: out.status, said, took: began.elapsed() })
                     })();
                     if let Some(slot) = results.get(i) {
                         *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ran);
@@ -549,39 +575,6 @@ fn status(root: &Path, argv: &[&str]) -> anyhow::Result<bool> {
 
 /// Directories no test lives in, and that can be large.
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
-
-fn shell_test(root: &Path, patterns: &[String], exclude: &[String]) -> anyhow::Result<i32> {
-    let default = ["scripts/*.test.sh".to_owned()];
-    let patterns = if patterns.is_empty() { &default[..] } else { patterns };
-    let mut files = Vec::new();
-    walk(root, root, &mut |path| {
-        if patterns.iter().any(|p| glob(p, path)) && !exclude.iter().any(|p| glob(p, path)) {
-            files.push(path.to_owned());
-        }
-    })?;
-    files.sort();
-    if files.is_empty() {
-        println!("mek tool shell-test: no file matches {}", patterns.join(" "));
-        return Ok(2);
-    }
-    // Several at once, as a repository's own runner does: each test makes its own scratch.
-    let ran = parallel(root, files.iter().map(|f| vec!["bash".to_owned(), f.clone()]).collect())?;
-    let mut failed = Vec::new();
-    for (file, (ok, out)) in files.iter().zip(&ran) {
-        println!("== {file}");
-        print!("{out}");
-        if !ok {
-            failed.push(file.as_str());
-        }
-    }
-    println!("{} of {} passed", files.len().saturating_sub(failed.len()), files.len());
-    if failed.is_empty() {
-        Ok(0)
-    } else {
-        println!("failed: {}", failed.join(", "));
-        Ok(1)
-    }
-}
 
 /// Every file below `dir`, by its path relative to `root` with `/`.
 fn walk(root: &Path, dir: &Path, found: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
@@ -933,22 +926,6 @@ mod tests {
         assert_eq!(actionlint_argv(root).expect("argv"), ["actionlint", ".github/workflows/a.yaml", ".github/workflows/ci.yml"]);
         std::fs::write(root.join(".github/actionlint.yaml"), "").expect("write");
         assert_eq!(actionlint_argv(root).expect("argv")[1..3], ["-config-file", ".github/actionlint.yaml"]);
-    }
-
-    #[test]
-    fn shell_test_runs_each_match_and_says_when_one_fails() {
-        let scratch = mek_testkit::Scratch::new("tool-shell-test");
-        let root = scratch.path();
-        std::fs::create_dir_all(root.join("scripts/ci")).expect("dirs");
-        std::fs::create_dir_all(root.join("target/scripts")).expect("dirs");
-        std::fs::write(root.join("scripts/ci/test-ok.sh"), "exit 0\n").expect("write");
-        std::fs::write(root.join("target/scripts/test-skipped.sh"), "exit 1\n").expect("write");
-        let all = ["scripts/**/test-*.sh".to_owned()];
-        assert_eq!(shell_test(root, &all, &[]).expect("ran"), 0);
-        std::fs::write(root.join("scripts/test-bad.sh"), "exit 3\n").expect("write");
-        assert_eq!(shell_test(root, &all, &[]).expect("ran"), 1);
-        assert_eq!(shell_test(root, &all, &["scripts/test-bad.sh".to_owned()]).expect("ran"), 0);
-        assert_eq!(shell_test(root, &["nothing/*.sh".to_owned()], &[]).expect("ran"), 2);
     }
 
     #[test]

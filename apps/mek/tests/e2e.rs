@@ -1692,6 +1692,51 @@ async fn mek_job_builds_again_when_the_last_builds_output_left_too_little_room()
     server.shutdown().await;
 }
 
+/// A Bazel build that fills its slot's volume beside an old cargo build, whatever it says, is run once more without that,
+/// after its fetch. `df` and `bazel` are stand-ins: nothing is free while the old build is there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_builds_again_when_a_bazel_build_filled_the_volume() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("mek-job-bazel-full");
+    let (server, board) = job_server(&scratch).await;
+    let (cache, bin) = (scratch.join("cache"), scratch.join("bin"));
+    let old = cache.join("target/ci/deps/old.rlib");
+    std::fs::create_dir_all(&bin).expect("bin");
+    std::fs::create_dir_all(old.parent().expect("a parent")).expect("target");
+    std::fs::write(&old, "an earlier build's").expect("the old build");
+    let (old_build, began) = (old.display(), scratch.join("began").display().to_string());
+    // The volume has room until the build starts.
+    let df = format!(
+        "#!/bin/sh\nfree=60; [ -e '{old_build}' ] && [ -e '{began}' ] && free=0\necho Filesystem\n\
+         echo \"/dev/vdb 104857600 $(((100 - free) * 1048576)) $((free * 1048576)) 1% /cache\"\n"
+    );
+    let bazel = format!(
+        "#!/bin/sh\n[ $1 = fetch ] && {{ echo fetched; exit 0; }}\ntouch '{began}'\n\
+         if [ -e '{old_build}' ]; then echo 'ERROR: Merge into a single jar. failed: (Exit 1): singlejar_local failed' >&2; exit 1; fi\necho built\n"
+    );
+    for (name, script) in [("df", df), ("bazel", bazel)] {
+        std::fs::write(bin.join(name), script).expect("a stand-in");
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let mut spec = job_spec(&server, "eeeeee05", &["bazel", "build"], 60);
+    spec.function = "bazel".to_owned();
+    spec.prepare = vec![vec!["bazel".to_owned(), "fetch".to_owned()]];
+    spec.env.insert("PATH".to_owned(), path.clone());
+    let posted = board.post(spec);
+    let mut command = job_command(&server, &scratch.join("eeeeee05"), "eeeeee05", &posted.token, Some(&cache));
+    command.env("PATH", &path);
+    let out = tokio::task::spawn_blocking(move || command.output().expect("mek job")).await.expect("join");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    let log = String::from_utf8_lossy(&board.log("eeeeee05").expect("log").0).into_owned();
+    assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+    assert!(log.contains("dropped target/ (0.0 GiB free then, 60.0 GiB now), running it once more"), "{log}");
+    assert_eq!(log.lines().filter(|l| *l == "fetched").count(), 2, "{log}");
+    server.shutdown().await;
+}
+
 /// A Bazel build that lost a file its slot's output base remembers is run once more without the output base, after its
 /// fetch, which the output base held; the repository cache stays. Any other failure is the code's, and what fails again
 /// has failed. `bazel` is a stand-in.

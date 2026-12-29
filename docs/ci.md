@@ -108,7 +108,8 @@ Anything else, an ordinary compile error or a failing test, fails as it would ha
 crate's object files are from two builds, which a job cancelled as it compiled can leave), where it builds incrementally in a target directory it keeps
 ([machines.md](machines.md#warm-slots)): it deletes every `incremental/` and the
 fingerprints of the crates named, and runs the command once more. When a build filled its slot's volume
-([machines.md](machines.md#warm-slots)) it deletes all of `target/`, and runs the command once more from cold.
+([machines.md](machines.md#warm-slots)) it deletes all of `target/`, for a `bazel` job the output base too when that isn't
+room enough, and runs the command once more from cold.
 For a `bazel` job that lost a file its slot's output base remembers, it deletes the output base, fetches again and runs
 the command once more.
 
