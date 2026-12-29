@@ -297,26 +297,85 @@ fn text_lint(root: &Path, named: &[String]) -> anyhow::Result<i32> {
     }
 }
 
-/// What a `lychee.toml` may not set: `preprocess` runs a program for each file, and the others write one where they say.
-/// A text lint only reads the repository, and a later run may reuse its answer (docs/machines.md).
-const LYCHEE_REFUSED: &[&str] = &["cookie_jar", "output", "preprocess"];
+/// What a `lychee.toml` may set: every key of lychee 0.24.2 but those that run a program (`preprocess`), write a file
+/// (`output`, `cookie_jar`), take the files from a list (`files_from`) or check nothing (`dump`, `dump_inputs`,
+/// `generate`). A text lint only reads the repository, and a later run may reuse its answer (docs/machines.md), so a key
+/// that a later lychee adds is refused until it is looked at and named here.
+const LYCHEE_KEYS: &[&str] = &[
+    "accept",
+    "accept_timeouts",
+    "archive",
+    "base",
+    "base_url",
+    "basic_auth",
+    "cache",
+    "cache_exclude_status",
+    "default_extension",
+    "exclude",
+    "exclude_all_private",
+    "exclude_file",
+    "exclude_link_local",
+    "exclude_loopback",
+    "exclude_path",
+    "exclude_private",
+    "extensions",
+    "fallback_extensions",
+    "format",
+    "github_token",
+    "glob_ignore_case",
+    "header",
+    "hidden",
+    "host_concurrency",
+    "host_request_interval",
+    "host_stats",
+    "hosts",
+    "include",
+    "include_fragments",
+    "include_mail",
+    "include_verbatim",
+    "include_wikilinks",
+    "index_files",
+    "insecure",
+    "max_cache_age",
+    "max_concurrency",
+    "max_redirects",
+    "max_retries",
+    "method",
+    "min_tls",
+    "mode",
+    "no_ignore",
+    "no_progress",
+    "offline",
+    "remap",
+    "require_https",
+    "retry_wait_time",
+    "root_dir",
+    "scheme",
+    "skip_missing",
+    "suggest",
+    "threads",
+    "timeout",
+    "user_agent",
+    "verbose",
+];
 
 /// One text tool's command. lychee runs offline (the job has no network), so only links within the repository
 /// are checked; the rest of `lychee.toml` applies, and without one it reads the Markdown files. It is always told its
-/// config: on its own it also takes one from `Cargo.toml`, `pyproject.toml` or `package.json`.
+/// config: on its own it also takes one from `Cargo.toml`, `pyproject.toml` or `package.json`. And never to keep a cache,
+/// whatever the config says: `.lycheecache` may be a link to another file, which the cache would overwrite.
 fn text_argv(root: &Path, tool: &str) -> anyhow::Result<Vec<String>> {
     let argv: &[&str] = match tool {
         "typos" => &["typos"],
         _ => match std::fs::read_to_string(root.join("lychee.toml")) {
             Ok(text) => {
                 let config: toml::Table = toml::from_str(&text).context("reading lychee.toml")?;
-                if let Some(key) = LYCHEE_REFUSED.iter().find(|key| config.contains_key(**key)) {
-                    bail!("lychee.toml sets `{key}`, which runs a program or writes a file: mek's text lint only reads");
+                if let Some(key) = config.keys().find(|key| !LYCHEE_KEYS.contains(&key.as_str())) {
+                    bail!("lychee.toml sets `{key}`, which mek's text lint doesn't take: it only reads, and checks every link");
                 }
-                &["lychee", "--offline", "--no-progress", "--config", "lychee.toml", "."]
+                &["lychee", "--offline", "--no-progress", "--cache=false", "--config", "lychee.toml", "."]
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                &["lychee", "--offline", "--no-progress", "--config", "/dev/null", "--extensions", "md", "."]
+                &["lychee", "--offline", "--no-progress", "--cache=false", "--config", "/dev/null", "--extensions", "md", "."]
             }
             Err(e) => return Err(e).context("reading lychee.toml"),
         },
@@ -456,9 +515,15 @@ fn shell_files(root: &Path) -> anyhow::Result<Vec<String>> {
     if !out.status.success() {
         bail!("shfmt -f failed: {}", out.status);
     }
-    let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    Ok(script_names(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The files `shfmt -f` listed, each from `./`: a script may be named `-w` or `--version`, which the tools would take
+/// as an option.
+fn script_names(listed: &str) -> Vec<String> {
+    let mut files: Vec<String> = listed.lines().filter(|l| !l.is_empty()).map(|l| format!("./{l}")).collect();
     files.sort();
-    Ok(files)
+    files
 }
 
 fn status(root: &Path, argv: &[&str]) -> anyhow::Result<bool> {
@@ -814,15 +879,20 @@ mod tests {
     }
 
     #[test]
+    fn a_scripts_name_is_never_an_option() {
+        assert_eq!(script_names("b.sh\n--version\n\na/-w\n"), ["./--version", "./a/-w", "./b.sh"]);
+    }
+
+    #[test]
     fn text_lint_runs_lychee_offline_on_the_markdown_without_a_config() {
         let scratch = mek_testkit::Scratch::new("tool-text-lint");
         let root = scratch.path();
         let argv = |tool| text_argv(root, tool).expect("a command");
         assert_eq!(argv("typos"), ["typos"]);
-        let none = ["lychee", "--offline", "--no-progress", "--config", "/dev/null", "--extensions", "md", "."];
+        let none = ["lychee", "--offline", "--no-progress", "--cache=false", "--config", "/dev/null", "--extensions", "md", "."];
         assert_eq!(argv("lychee"), none, "not what Cargo.toml or package.json may say");
-        std::fs::write(root.join("lychee.toml"), "offline = true\n").expect("write");
-        assert_eq!(argv("lychee"), ["lychee", "--offline", "--no-progress", "--config", "lychee.toml", "."]);
+        std::fs::write(root.join("lychee.toml"), "offline = true\ncache = true\n").expect("write");
+        assert_eq!(argv("lychee"), ["lychee", "--offline", "--no-progress", "--cache=false", "--config", "lychee.toml", "."]);
         for refused in [
             "preprocess = { command = \"./p.sh\" }",
             "\"preprocess\".command = \"./p.sh\"",

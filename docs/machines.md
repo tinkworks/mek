@@ -359,7 +359,7 @@ The checks run in stages, by how much of the repository's code they can run (`co
 
 | Stage | Checks | What of the repository can run |
 | --- | --- | --- |
-| 0 | `textLint`, `shellLint` | nothing: the tools read the files, and `mek tool text-lint` refuses a `lychee.toml` that sets `preprocess` (a program lychee runs), `output` or `cookie_jar` (files it writes) |
+| 0 | `textLint`, `shellLint` | nothing: the tools read the files; `mek tool text-lint` takes only the keys of `lychee.toml` that run no program and write no file (`LYCHEE_KEYS`), and lychee keeps no cache |
 | 1 | `format` | a toolchain that `rust-toolchain.toml` names by `path` |
 | 2 | `check` with `locked: true`, `features` | what `.cargo/config.toml` names, such as a `rustc-wrapper`, in their `prepare` too |
 | 3 | `pythonTest` | its tests |
