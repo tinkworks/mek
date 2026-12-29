@@ -503,7 +503,10 @@ has each one's output with its time, the failed ones last with their exit code o
   `scripts/script-tests-slow.txt`): two copies would drift apart. A list that is missing, or has an entry of another form
   or for a script that is gone, fails the job, and no script runs. `exclude` still takes globs.
 - **What didn't run is in the log:** the scripts `exclude` and `excludeFile` left out, and each entry of `firstFile` that
-  is left out or that no glob of `paths` matches.
+  is left out or that no glob of `paths` matches. They are named at its start; the total at its end, which a check shows,
+  has how many were left out.
+- **Long output is cut at its start,** at 64 KiB for a script that passed and 512 KiB for one that failed: mek keeps the
+  first 8 MiB of a job's log, and the failures are its last lines.
 - **`firstFile`** is for the slowest scripts: one that starts last sets the time of the whole job.
 - **A missing tool fails.** When a comment above a script's first command says `# needs: jq python3` (apart by spaces or
   commas) and the machine lacks one, the script doesn't run, and the job fails and names the tool. A program of

@@ -14,6 +14,11 @@ use super::{Ran, glob, timed, walk};
 /// (ci/machine/unnamed-package.sh): `/usr/bin` links to them, so a link that ends here is no tool.
 const UNNAMED: &str = "/opt/mek/unnamed";
 
+/// The most bytes of a script's output the log keeps, its end: a passed one's, and a failed one's. mek keeps the first 8 MiB
+/// of a job's log, and what failed is at its end.
+const PASSED_OUTPUT: usize = 64 << 10;
+const FAILED_OUTPUT: usize = 512 << 10;
+
 /// What to run.
 pub(super) struct Scripts<'a> {
     pub root: &'a Path,
@@ -71,6 +76,7 @@ fn check(scripts: &Scripts<'_>, log: &mut Vec<String>) -> anyhow::Result<i32> {
     let mut passed = 0_usize;
     for (file, Ran { status, said, took }) in &ran {
         let took = took.as_secs_f64();
+        let most = if status.success() { PASSED_OUTPUT } else { FAILED_OUTPUT };
         if status.success() {
             passed = passed.saturating_add(1);
             log.push(format!("== {file} ({took:.1} s)"));
@@ -79,7 +85,7 @@ fn check(scripts: &Scripts<'_>, log: &mut Vec<String>) -> anyhow::Result<i32> {
             failed.push(format!("{file} ({status})"));
         }
         if !said.is_empty() {
-            log.push(said.strip_suffix('\n').unwrap_or(said).to_owned());
+            log.push(end(said.strip_suffix('\n').unwrap_or(said), most));
         }
     }
     ran.sort_by_key(|(_, ran)| std::cmp::Reverse(ran.took));
@@ -87,12 +93,22 @@ fn check(scripts: &Scripts<'_>, log: &mut Vec<String>) -> anyhow::Result<i32> {
     if !slowest.is_empty() {
         log.push(format!("slowest: {}", slowest.join(", ")));
     }
-    log.push(format!("{passed} of {total} passed"));
+    // The count again: a check shows its log's end, without the names above.
+    let out = if left_out.is_empty() { String::new() } else { format!(", {} left out", left_out.len()) };
+    log.push(format!("{passed} of {total} passed{out}"));
     if failed.is_empty() {
         return Ok(0);
     }
     log.push(format!("failed: {}", failed.join(", ")));
     Ok(1)
+}
+
+/// The last `most` bytes of `said`, from the start of a line where there is one, and a line that says how much is gone.
+fn end(said: &str, most: usize) -> String {
+    let Some(from) = said.len().checked_sub(most).filter(|&from| from > 0) else { return said.to_owned() };
+    let from = said.ceil_char_boundary(from);
+    let from = said[from..].find('\n').map_or(from, |at| from.saturating_add(at).saturating_add(1));
+    format!("[{from} bytes of its output left out]\n{}", &said[from..])
 }
 
 /// Which scripts run, and which don't though a glob or a list names them.
@@ -212,6 +228,18 @@ mod tests {
             format!("slowest: {}", names.join(", "))
         };
         log.iter().map(line).collect()
+    }
+
+    #[test]
+    fn long_output_keeps_its_end() {
+        assert_eq!(end("one\ntwo", 7), "one\ntwo");
+        assert_eq!(end("one\ntwo\nthree", 7), "[8 bytes of its output left out]\nthree", "from the start of a line");
+        assert_eq!(end("aé", 1), "[3 bytes of its output left out]\n");
+        assert_eq!(end("abcdef", 2), "[4 bytes of its output left out]\nef", "one long line");
+        let scratch = mek_testkit::Scratch::new("tool-shell-test-long");
+        write(scratch.path(), "scripts/test-long.sh", "head -c 200000 /dev/zero | tr '\\0' x\necho; echo last\n");
+        let (code, log) = run_in(scratch.path(), &[], None, None);
+        assert!(code == 0 && log[1].len() < PASSED_OUTPUT + 100 && log[1].ends_with("last"), "{}", log[1].len());
     }
 
     #[test]
