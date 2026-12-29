@@ -9,9 +9,9 @@ mek_library(
     compile_data = [
         "ci-verdict.toml",
         "machine/Dockerfile",
+        "machine/go.rs",
         "machine/listed-packages.txt",
         "machine/packages.txt",
-        "machine/go.rs",
         "machine/tool.rs",
         "machine/toolchains.txt",
         "machine/tools.sha256",

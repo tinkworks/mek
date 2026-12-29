@@ -152,16 +152,20 @@ RUN cd /opt/mek && apt-get update \
     done \
     && rm -rf /var/lib/apt/lists/* listed-packages.txt unnamed-package.sh
 
-# Go, for `goFormat` and `goTest`, without its own tests and documentation. Its layer, and those after it, are near the
-# end so a machine that has the image before pulls only them.
+# Go, for `goFormat` and `goTest`, without its own tests and documentation, removed by path: a tar pattern such as
+# `go/doc` also matches the package `go/src/go/doc`. Then every package of the standard library must still build. Its
+# layer, and those after it, are near the end so a machine that has the image before pulls only them.
 ARG GO=1.27.5
 RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && f="go${GO}.linux-amd64.tar.gz" \
     && curl -fsSL -o "$f" "https://go.dev/dl/$f" \
     && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
-    && tar xzf "$f" -C /usr/local --exclude=go/api --exclude=go/doc --exclude=go/misc --exclude=go/test \
-        --exclude='*_test.go' --exclude=testdata && rm "$f" \
-    && ln -s ../go/bin/go ../go/bin/gofmt /usr/local/bin/ && GOTOOLCHAIN=local go version
+    && tar xzf "$f" -C /usr/local && rm "$f" && cd /usr/local/go && rm -r api doc misc test \
+    && find src -type d -name testdata -prune -exec rm -r {} + && find src -type f -name '*_test.go' -delete \
+    && ln -s ../go/bin/go ../go/bin/gofmt /usr/local/bin/ \
+    && export GOTOOLCHAIN=local GOPROXY=off GOCACHE=/tmp/go-build HOME=/tmp/go-home \
+    && go version && go list -deps std > /dev/null && go build std && go vet go/build go/format \
+    && rm -rf /tmp/go-build /tmp/go-home
 
 # uv, for `pythonLint`: it installs the linters a repository's uv.lock pins. Its release names no version in its file
 # name; tools.sha256 does.

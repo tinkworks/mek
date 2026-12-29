@@ -30,6 +30,12 @@ slow-timeout = { period = "30s", terminate-after = 6 }
 filter = 'test(=mek_job_passes_on_a_slot_whose_last_job_was_stopped_as_it_compiled)'
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# `go vet` and `go test` of five small modules with an empty build cache, so Go compiles what `testing` needs: 5 s alone
+# (2026-12-28, an M3 Max), more on a busy host.
+[[profile.default.overrides]]
+filter = 'test(=cmd::tool::go::tests::with_go_vet_and_the_tests_both_count)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 fail-fast = false
 # No retries: a retry hides a test that fails under load, which is often a real bug in time-based

@@ -143,8 +143,8 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
         Command::ShellTest { patterns, exclude } => shell_test(Path::new("."), &patterns, &exclude)?,
         Command::PythonTest { dirs } => python_test(&dirs)?,
         Command::PythonLint { tools } => python_lint::run(Path::new("."), &tools)?,
-        Command::GoFormat => go::format(Path::new("."))?,
-        Command::GoTest => go::test(Path::new("."))?,
+        Command::GoFormat => go::Module { root: Path::new("."), env: &[] }.format()?,
+        Command::GoTest => go::Module { root: Path::new("."), env: &[] }.test()?,
         Command::Coverage { floor, runs } => coverage(floor, &runs)?,
         Command::Features { runs } => features(&runs)?,
         Command::Clippy { sets, packages, stamp } => {

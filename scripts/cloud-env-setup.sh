@@ -78,8 +78,8 @@ trap 'rm -rf "$tmp"' EXIT
 as_root() { if [[ $(id -u) == 0 ]]; then "$@"; else sudo "$@"; fi; }
 
 system_packages() {
-  # A C compiler for ring, git and curl for everything else, xz and unzip for the tarballs.
-  local want=(build-essential pkg-config git curl ca-certificates xz-utils unzip)
+  # A C compiler for ring, git and curl for everything else, xz and unzip for the tarballs, Go for `mek tool go-test`'s tests.
+  local want=(build-essential pkg-config git curl ca-certificates xz-utils unzip golang-go)
   local missing=() p
   for p in "${want[@]}"; do
     grep -q 'install ok installed' <<<"$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null)" || missing+=("$p")
