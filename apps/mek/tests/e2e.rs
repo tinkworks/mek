@@ -5742,7 +5742,7 @@ async fn handover(db: Option<&TestDb>) {
     }
     polls.polled.acquire().await.expect("polled").forget();
     // Still the old mek's run: its write is taken, not refused as lost.
-    store.end(held, Ending::Verdict, "done").await.expect("the old mek's last write");
+    store.end(held, Ending::Done, "done").await.expect("the old mek's last write");
     assert_eq!(holder.release("old").await, Ok(true));
     polls.go.add_permits(1);
     assert_eq!(new.await.expect("joined"), (Some(Took::Free), 0), "nothing was left to take over");
