@@ -22,8 +22,16 @@ sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 
 
 version=$(scripts/ci/tools.sh version "$name")
 archive="$name-$target-v$version.tar.gz"
-want=$(awk -v n="$archive" '$2 == n { print $1 }' ci/tools.sha256)
-[[ -n "$want" ]] || { echo "$name: no SHA-256 for $archive in ci/tools.sha256" >&2; exit 1; }
+member=$name
+hash() { awk -v n="$archive" '$2 == n { print $1 }' ci/tools.sha256; }
+want=$(hash)
+if [[ -z "$want" ]]; then
+  # pgmig names its archive the other way round, and has a folder of that name in it.
+  archive="$name-v$version-$target.tar.gz"
+  member="${archive%.tar.gz}/$name"
+  want=$(hash)
+fi
+[[ -n "$want" ]] || { echo "$name: no SHA-256 for $name-$target-v$version.tar.gz in ci/tools.sha256" >&2; exit 1; }
 
 # The SHA-256 is in the name, so a bump or a corrected hash never reuses an older binary.
 tools=${PINNED_DIR:-target/tools}
@@ -32,12 +40,12 @@ if [[ ! -x "$bin" ]]; then
   mkdir -p "$tools"
   tmp=$(mktemp -d "$tools/$name.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
-  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-max-time 60 --connect-timeout 5 --max-time 20 -o "$tmp/$archive" \
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-max-time 60 --connect-timeout 5 --max-time 60 -o "$tmp/$archive" \
     "https://github.com/$repo/releases/download/v$version/$archive" >&2 ||
     { echo "$name: could not download $archive" >&2; exit 3; }
   got=$(sum "$tmp/$archive" | cut -d' ' -f1)
   [[ "$got" == "$want" ]] || { echo "$archive: SHA-256 $got, expected $want" >&2; exit 1; }
-  tar -xzf "$tmp/$archive" -C "$tmp" "$name"
-  mv "$tmp/$name" "$bin"
+  tar -xzf "$tmp/$archive" -C "$tmp" "$member"
+  mv "$tmp/$member" "$bin"
 fi
 echo "$bin"

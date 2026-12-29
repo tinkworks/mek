@@ -6,7 +6,7 @@ compiles the workspace once; more of them would each compile it again.
 | Job | What |
 | --- | --- |
 | `rust` | rustfmt, clippy (default and all features), docs, every test, the data-layer tests on Postgres 17 and Valkey 8 |
-| `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, `cargo deny` (with RustSec advisories), `cargo shear`, tlala on the TLA+ specs |
+| `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, new migrations ([below](#migrations)), `cargo deny` (with RustSec advisories), `cargo shear`, tlala on the TLA+ specs |
 | `ci` | red unless each check the plan needs passed (`ci-verdict result`). The one check to require |
 
 `deploy.yml` adds one job after CI passes on main ([hosting.md](hosting.md)). `bazel.yml` runs tests and clippy
@@ -17,8 +17,8 @@ only a push to main writes a cache.
 
 A pull request runs only the steps its files can affect: [ci-verdict](https://github.com/tinkworks/ci-verdict)
 decides from `ci-verdict.toml` as each job's first step (`scripts/ci/verdict.sh plan`), so a docs-only
-change still reports green. The job ids are the names of its checks; `tla` and `loom` are steps of
-`policy` and `rust`. The config is strict: a change to a file that no rule covers fails, and names the
+change still reports green. The job ids are the names of its checks; `tla` and `migrations` are steps
+of `policy`, `loom` of `rust`. The config is strict: a change to a file that no rule covers fails, and names the
 file. `mek-classify` reads the same file, and its tests fail when a tracked file has no rule or when a
 test reads a file whose change would skip that test. Main runs everything, and the crash model of the runs (`mek-runs`) on Postgres for
 twelve seeds instead of one, which takes about 12 seconds more (`MEK_TEST_LONG`). Pushes to main coalesce: while a run goes, the newest
@@ -60,6 +60,39 @@ The template runs these; mek doesn't. The right column is how to do it by hand.
 | `Interaction limits` | it needs a token with admin rights | the repository's Settings, Moderation options |
 | Kani | no crate has harnesses, and no job would run them | `scripts/verify.sh kani` |
 | Self-hosted runners | mek has none | |
+
+## Migrations
+
+`scripts/ci/migrations.sh` checks each migration a change adds or edits with
+[pgmig](https://github.com/tinkworks/pgmig), on the Postgres model in its binary; mek still applies its
+migrations itself, and pgmig is no dependency. It fails when:
+
+- the up or the down doesn't apply, or the down doesn't give back the schema from before the up: it
+  prints what is still missing. The tests' round trip only sees that everything is gone at the end;
+- the up can break the version before it (AGENTS.md): it drops or renames a table, a column, a view, a
+  function or a sequence, changes a column's type, makes a column required, or adds a required one
+  without a default. It also may not drop a primary key or a unique index or constraint, which
+  `ON CONFLICT` needs, nor an identity or a default, even of a column that can be null: the version before
+  would write a null there. Where that is safe, say why in the up:
+  `-- breaks the version before: <why it is safe>`;
+- a new migration's number isn't above every merged one's: databases past it would skip it;
+- a merged up makes another schema than it did: databases already past it never run it again.
+  Rewording its comments is fine.
+
+What it doesn't see, with pgmig 0.2.1:
+
+- triggers, policies, row security, grants and rows: a down that leaves one passes, and so does a merged
+  up edited to change only those;
+- a lock that blocks a busy table, such as a plain `CREATE INDEX`: pgmig has no lock rules yet;
+- `CREATE INDEX CONCURRENTLY` beside another statement: Postgres refuses it, as mek sends a file in one
+  go, so the `rust` job's tests on Postgres catch it. pgmig's `migrate validate` would refuse it in a file of
+  its own too, where it works;
+- a new `CHECK` or unique index that the version before, or the rows already there, don't meet.
+
+`migrate lint` isn't used: of the rules above it has only the dropped table, the
+number and the edited up, where it refuses a reworded comment too, and it took 26 s for one
+new migration where `schema diff` took 3 s. The whole script took 6 s for one migration, and 100 s of CPU time for all 32
+(`scripts/ci/migrations.sh --all`), which all pass: on an Apple silicon Mac, 2026-12-29, pgmig 0.2.1.
 
 ## Main is red
 
