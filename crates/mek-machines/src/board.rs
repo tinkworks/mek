@@ -20,6 +20,8 @@ pub struct Board {
     jobs: Mutex<HashMap<String, Entry>>,
     /// Which job each reused machine was started for, by machine id ([`Board::seat`]).
     seats: Mutex<HashMap<String, String>>,
+    /// The reused machines this mek started for no job ([`Board::spare`]).
+    spares: Mutex<std::collections::HashSet<String>>,
     /// Told whenever a job's log grows or its report comes, for a reader that follows a log (a box run, #279).
     changed: tokio::sync::Notify,
 }
@@ -63,7 +65,7 @@ impl Posted {
 impl Board {
     /// A board whose tokens are HMACs under `secret`.
     pub fn new(secret: Vec<u8>) -> Self {
-        Board { secret, jobs: Mutex::default(), seats: Mutex::default(), changed: tokio::sync::Notify::new() }
+        Board { secret, jobs: Mutex::default(), seats: Mutex::default(), spares: Mutex::default(), changed: tokio::sync::Notify::new() }
     }
 
     /// Posts `spec` for a machine to take, replacing a job with the same id.
@@ -152,7 +154,19 @@ impl Board {
     /// Notes that machine `machine` is started for job `job`: what it is told when it asks ([`Board::seated`]).
     /// Before the machine starts, so its first question has the answer.
     pub fn seat(&self, machine: &str, job: &str) {
+        lock(&self.spares).remove(machine);
         lock(&self.seats).insert(machine.to_owned(), job.to_owned());
+    }
+
+    /// Notes that machine `machine` is started for no job, as a spare is to pull a new image, until it is seated. So
+    /// that it is told at once, and doesn't wait as a machine does whose job an earlier mek knows.
+    pub fn spare(&self, machine: &str) {
+        lock(&self.spares).insert(machine.to_owned());
+    }
+
+    /// Whether `presented` is the token of a machine started for no job.
+    pub fn is_spare(&self, machine: &str, presented: &str) -> bool {
+        job::verify_machine(&self.secret, machine, presented) && lock(&self.spares).contains(machine)
     }
 
     /// The job machine `machine` was last started for here, while that job is.

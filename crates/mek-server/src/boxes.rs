@@ -75,6 +75,8 @@ pub struct BoxApi {
     sign_in: Option<SignIn>,
     /// Where the `boxes` setting is read; without it, the server's default, `off`.
     settings: Option<Arc<dyn Store>>,
+    /// Whether this mek may start machines yet; `None`: always (`mek_runs::handover`).
+    may_start: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 struct SignIn {
@@ -87,7 +89,7 @@ struct SignIn {
 impl BoxApi {
     #[must_use]
     pub fn new(boxes: Boxes, board: Arc<Board>) -> Self {
-        BoxApi { boxes: Arc::new(boxes), board, runs: Mutex::default(), sign_in: None, settings: None }
+        BoxApi { boxes: Arc::new(boxes), board, runs: Mutex::default(), sign_in: None, settings: None, may_start: None }
     }
 
     /// Developers sign in with GitHub's device flow for the App whose client id is `client_id` (public), and their
@@ -102,6 +104,14 @@ impl BoxApi {
     #[must_use]
     pub fn with_settings(mut self, store: Arc<dyn Store>) -> Self {
         self.settings = Some(store);
+        self
+    }
+
+    /// Starts no run while `may_start` says no: a mek that takes over from another starts no machine before the other
+    /// has stopped. A run then gets a 503.
+    #[must_use]
+    pub fn held_until(mut self, may_start: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.may_start = Some(may_start);
         self
     }
 
@@ -274,6 +284,10 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
     };
     if !daemon.limiter.allow() {
         return rate_limited();
+    }
+    if api.may_start.as_ref().is_some_and(|may| !may()) {
+        let why = "mek is taking over from the instance before; try again in a moment";
+        return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "handover", why).into_response();
     }
     if content_length(&headers).is_some_and(|length| length > MAX_REQUEST) {
         return too_large("the run request");

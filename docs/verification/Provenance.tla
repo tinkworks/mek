@@ -26,7 +26,7 @@
 (* can't be forged. Line content stands for its hash.                      *)
 (*                                                                         *)
 (* The four switches are the safeguards. Provenance.cfg sets all of them;  *)
-(* provenance.md shows what TLC finds with each one turned off.            *)
+(* provenance.md shows what tlala finds with each one turned off.          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 

@@ -9,6 +9,7 @@
 # "start" line before it runs (a hung step is named) and its wall time after; a failure prints the
 # step's output and a one-line `rerun:` command. Installed as the pre-push hook by
 # scripts/install-hooks.sh; skip it once with `git push --no-verify`.
+# `nagz` is advisory: it prints the clippy findings the change adds, and never stops the push.
 # Left to CI: the data-layer tests on real Postgres and Valkey, and the formal checks
 # (scripts/verify.sh).
 # Portable to macOS's bash 3.2: no associative arrays, no mapfile.
@@ -18,7 +19,7 @@ set -euo pipefail
 PREPUSH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Steps in run order: cheapest first, so the common failure (formatting) costs seconds.
-ALL_STEPS="fmt script-tests unsafe lint-scripts deny shear clippy clippy-all-features doc test"
+ALL_STEPS="fmt script-tests unsafe lint-scripts deny shear nagz clippy clippy-all-features doc test"
 QUICK_STEPS="fmt clippy test"
 
 # The command for a step: CI's. (CI also runs the tests under leak-check.sh with a fixed PBT_SEED.)
@@ -31,6 +32,8 @@ step_cmd() {
     unsafe) echo "scripts/check-unsafe.sh" ;;
     deny) echo "cargo deny --locked check" ;;
     shear) echo "cargo shear" ;;
+    # The pinned release (ci/tools.txt); compiles nothing. It has fewer lints than clippy, and can report what clippy accepts.
+    nagz) echo "nagz=\$(scripts/ci/pinned-binary.sh tinkworks/nagz) && \"\$nagz\" . --base \"\${PREPUSH_BASE:-origin/main}\" -D warnings" ;;
     clippy) echo "cargo clippy --locked --all-targets --profile ci -- -D warnings" ;;
     clippy-all-features) echo "cargo clippy --locked --all-targets --all-features --profile ci -- -D warnings" ;;
     doc) echo "RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --no-deps --all-features --profile ci" ;;
@@ -53,6 +56,11 @@ step_missing() {
     shear) command -v cargo-shear >/dev/null 2>&1 || echo "cargo-shear not installed: cargo binstall cargo-shear" ;;
   esac
   return 0
+}
+
+# Whether a step only informs: its output is always shown, and its failure doesn't stop the push.
+step_advisory() {
+  [[ "$1" == nagz ]]
 }
 
 # Files that differ from the base: committed since the merge-base, uncommitted, untracked.
@@ -121,7 +129,7 @@ plan_steps() {
     if [[ "$all" == 1 ]]; then echo "$step"; continue; fi
     case "$step" in
       test) [[ "$rust" == 1 || "$test" == 1 ]] && echo "$step" ;;
-      fmt | clippy | clippy-all-features | doc) [[ "$rust" == 1 ]] && echo "$step" ;;
+      fmt | nagz | clippy | clippy-all-features | doc) [[ "$rust" == 1 ]] && echo "$step" ;;
       script-tests) [[ "$self" == 1 ]] && echo "$step" ;;
       unsafe) [[ "$rust" == 1 || "$unsafe" == 1 ]] && echo "$step" ;;
       deny) [[ "$deny" == 1 ]] && echo "$step" ;;
@@ -167,7 +175,8 @@ slowest_summary() {
   return 0
 }
 
-# Run one step with its output captured; on failure print the output and how to rerun it.
+# Run one step with its output captured; on failure print the output and how to rerun it. An advisory
+# step prints its output either way and passes.
 run_step() {
   local step="$1" cmd start rc=0 log elapsed
   cmd="$(step_cmd "$step")"
@@ -176,7 +185,16 @@ run_step() {
   start="$(now_ms)"
   bash -c "$cmd" >"$log" 2>&1 || rc=$?
   elapsed=$(($(now_ms) - start))
-  if [[ "$rc" == 0 ]]; then
+  if step_advisory "$step"; then
+    cat "$log"
+    if [[ "$rc" == 0 ]]; then
+      timing_line "$step" ok "$elapsed"
+    else
+      timing_line "$step" "advisory, exit $rc, doesn't stop the push" "$elapsed"
+      echo "rerun: $cmd"
+      rc=0
+    fi
+  elif [[ "$rc" == 0 ]]; then
     timing_line "$step" ok "$elapsed"
   else
     cat "$log"

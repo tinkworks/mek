@@ -6,7 +6,6 @@ ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491  shellcheck-v0.
 325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6  actionlint_1.7.12_linux_arm64.tar.gz
 5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644  actionlint_1.7.12_darwin_amd64.tar.gz
 aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f  actionlint_1.7.12_darwin_arm64.tar.gz
-936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  tla2tools-1.7.4.jar
 eaaaac62b469f3a46f3ceaaac3c157759e1b890a04fffde8d20faee6f6a9714f  repo-rules-x86_64-unknown-linux-musl-v0.5.1.tar.gz
 55395a065a59995d03c0ea567f6e77796bdbace8f2ae8a2860bd7a660bdff223  repo-rules-aarch64-unknown-linux-musl-v0.5.1.tar.gz
 58cbff1e9f3a01da8d3511c49c5f882206f1a9ec32a0c623ce4f3c954caca6b3  repo-rules-aarch64-apple-darwin-v0.5.1.tar.gz
@@ -39,3 +38,6 @@ a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189  pathspec-1.1.1
 c5d2e2b509133bc2e1c9d8cba92dde25836727260bb2d67351c93ac744e06497  tlala-aarch64-apple-darwin-v0.1.7.tar.gz
 caaadebbe0bfe94e720dcfca873862673394b1b32e97afcb7d489aff2b35e179  tlala-aarch64-unknown-linux-musl-v0.1.7.tar.gz
 d2947fc8391197030e66657dc12096b543a857760f8909dee770aac89974d981  tlala-x86_64-unknown-linux-musl-v0.1.7.tar.gz
+e74b77fe365b7050b2198f12481b5b202250891ddcc0dffd4a8c0616be20580f  nagz-aarch64-apple-darwin-v0.1.0.tar.gz
+80a17d556d89291291310c04a43a22e9879efbfc399c8ac0936dbe186d9fa090  nagz-aarch64-unknown-linux-musl-v0.1.0.tar.gz
+3639f230845bba6a4613dbea1ecae376d2bc992128beff930b8c140f6cd6702c  nagz-x86_64-unknown-linux-musl-v0.1.0.tar.gz

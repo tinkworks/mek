@@ -6,7 +6,7 @@ compiles the workspace once; more of them would each compile it again.
 | Job | What |
 | --- | --- |
 | `rust` | rustfmt, clippy (default and all features), docs, every test, the data-layer tests on Postgres 17 and Valkey 8 |
-| `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, `cargo deny` (with RustSec advisories), `cargo shear`, TLC |
+| `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, `cargo deny` (with RustSec advisories), `cargo shear`, tlala on the TLA+ specs |
 | `ci` | red unless each check the plan needs passed (`ci-verdict result`). The one check to require |
 
 `deploy.yml` adds one job after CI passes on main ([hosting.md](hosting.md)). `bazel.yml` runs tests and clippy
@@ -31,6 +31,11 @@ server, so the Postgres stores' SQL runs without Docker; and on a real server wh
 pgmem is a model, not Postgres: its `pg_stat_activity` lists only the asking session, with no wait
 event (tinkworks/pgmem#328), so `two_action_steps_at_once_one_passes_on_test_backend`, which waits
 until both appends show as waiting on a lock, skips there and runs on Postgres 17 only.
+
+[nagz](https://github.com/tinkworks/nagz), the clippy-parity linter, has no step here: the `mek` check already runs
+it on each pull request (`mek/pull-request.js`), and the `rust` job's clippy, on pull requests and on main, covers its lints
+and more. Before a push `scripts/prepush.sh` runs the release that `ci/tools.txt` pins, on what the change adds, right
+before clippy; it is advisory there and never stops the push.
 
 ## What was cut
 

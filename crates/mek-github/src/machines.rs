@@ -13,6 +13,7 @@ use mek_machines::dispatch::{Dispatcher, Done, Earlier, Request};
 use mek_machines::job::Spec;
 use mek_machines::provider::{List, Pool};
 use mek_machines::{RunState, RunnerDispatcher, Size, SweepError, Swept};
+use tokio::sync::watch;
 
 /// A boxed future that owns what it needs: a machine job outlives the call that started it.
 pub type Running = Pin<Box<dyn Future<Output = Result<Done, String>> + Send + 'static>>;
@@ -93,6 +94,60 @@ impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
     fn settle_earlier(&self, tenant: String, size: Size, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
         let (dispatcher, key) = (self.clone(), dispatch_key(spec, PLACE_FLY, size));
         Box::pin(async move { Dispatcher::settle_earlier(&dispatcher, &tenant, &key).await.map(drop).map_err(|e| e.to_string()) })
+    }
+}
+
+/// [`Machines`] that stop acting once `stopping` says so: what a job's task still does there (booking, starting,
+/// stopping a machine) is dropped where it is, and its answer never comes. A job's task outlives the worker that
+/// asked for it, so a mek that hands over to another (`mek_runs::handover`) stops them before it releases. A booking
+/// left open is what a restart leaves: the next mek adopts its machine or sweeps it.
+pub struct Stoppable {
+    inner: Arc<dyn Machines>,
+    stopping: watch::Receiver<bool>,
+}
+
+impl Stoppable {
+    pub fn new(inner: Arc<dyn Machines>, stopping: watch::Receiver<bool>) -> Stoppable {
+        Stoppable { inner, stopping }
+    }
+
+    /// Resolves once `stopping` says to stop; a sender that is gone never does.
+    async fn stopped(mut stopping: watch::Receiver<bool>) {
+        if stopping.wait_for(|stop| *stop).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Machines for Stoppable {
+    fn run(&self, tenant: String, pool: Option<Pool>, job: String, size: Size, spec: Spec) -> Running {
+        let (inner, stopping) = (self.inner.clone(), self.stopping.clone());
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = Stoppable::stopped(stopping) => std::future::pending().await,
+                done = async { inner.run(tenant, pool, job, size, spec).await } => done,
+            }
+        })
+    }
+
+    fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
+        self.inner.sweep(runs)
+    }
+
+    fn unsettled(&self) -> bool {
+        self.inner.unsettled()
+    }
+
+    fn settle_earlier(&self, tenant: String, size: Size, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
+        let (settling, stopping) = (self.inner.settle_earlier(tenant, size, spec), self.stopping.clone());
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = Stoppable::stopped(stopping) => std::future::pending().await,
+                settled = settling => settled,
+            }
+        })
     }
 }
 
@@ -241,5 +296,53 @@ mod tests {
             first.abort();
             second.abort();
         }
+    }
+
+    /// Machines that count what reaches them and never answer.
+    #[derive(Default)]
+    struct Never {
+        started: std::sync::atomic::AtomicU32,
+        dropped: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Machines for Never {
+        fn run(&self, _tenant: String, _pool: Option<Pool>, _job: String, _size: Size, _spec: Spec) -> Running {
+            struct Dropped(Arc<std::sync::atomic::AtomicU32>);
+            impl Drop for Dropped {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            self.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let guard = Dropped(self.dropped.clone());
+            Box::pin(async move {
+                let _guard = guard;
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// A job's task outlives the worker: what it does on a machine ends before mek releases to the next one.
+    #[tokio::test]
+    async fn stopped_machines_drop_the_work_in_hand_and_take_no_more() {
+        use std::sync::atomic::Ordering;
+        let never = Arc::new(Never::default());
+        let (stop, stopping) = watch::channel(false);
+        let machines = Stoppable::new(never.clone(), stopping);
+        let run = |job: &str| machines.run("octo".to_owned(), None, job.to_owned(), Size::PERFORMANCE_8X, spec(&[]));
+        let going = tokio::spawn(run("j1"));
+        while never.started.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        stop.send(true).expect("a receiver");
+        while never.dropped.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let later = tokio::spawn(run("j2"));
+        tokio::task::yield_now().await;
+        assert_eq!(never.started.load(Ordering::Relaxed), 1, "nothing new reaches a machine");
+        assert!(!going.is_finished() && !later.is_finished(), "neither answers: an answer would be written to the run");
+        going.abort();
+        later.abort();
     }
 }

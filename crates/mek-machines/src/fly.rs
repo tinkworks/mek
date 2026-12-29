@@ -281,6 +281,9 @@ impl<H: Http> FlyProvider<H> {
                 if a.status != 200 {
                     return Err(ProviderError::Failed(format!("updating spare {id} answered {}", a.status)));
                 }
+                if let Some((board, _)) = &self.seats {
+                    board.spare(&id.0);
+                }
                 let a = self.start_updated(&id, &a, PREWARM_WAIT_SECS).await?;
                 if a.status != 200 {
                     return Err(ProviderError::Failed(format!("starting spare {id} answered {}", a.status)));

@@ -27,6 +27,8 @@ use anyhow::Context as _;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::{ClientOptions, HttpClient};
+use mek_core::clock::Clock;
+use mek_core::retry::Sleeper;
 use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec};
 
 mod bazel;
@@ -455,28 +457,64 @@ async fn with_overlay(
     Ok(src)
 }
 
-/// How long a reused machine asks again for a job mek doesn't name yet: mek names it before the start, so only a
-/// machine started for no job waits this out.
-const SEAT_WAIT: Duration = Duration::from_secs(3);
+/// How long a machine asks again while mek says nothing for certain, at first often, then once a second.
+const ASK_OFTEN_FOR: Duration = Duration::from_secs(3);
+
+/// Makes `attempt` until it answers, for as long as a deploy takes ([`GONE_AFTER`]): while one mek hands over to the
+/// next (`mek_runs::handover`), nothing answers, or the one that does doesn't know the job until it has resumed its
+/// runs. `Ok(Ok(_))` is the answer, `Ok(Err(why))` the last reason to ask again once the time is up, and `Err` an
+/// answer that asking again won't change.
+async fn across_handover<T, E, S, F>(clock: &dyn Clock, sleeper: &S, mut attempt: impl FnMut() -> F) -> anyhow::Result<Result<T, E>>
+where
+    S: Sleeper,
+    F: Future<Output = anyhow::Result<Result<T, E>>>,
+{
+    let began = clock.now();
+    loop {
+        let again = match attempt().await? {
+            Ok(answer) => return Ok(Ok(answer)),
+            Err(why) => why,
+        };
+        let waited = clock.now().saturating_duration_since(began);
+        if waited >= GONE_AFTER {
+            return Ok(Err(again));
+        }
+        sleeper.sleep(if waited < ASK_OFTEN_FOR { Duration::from_millis(100) } else { Duration::from_secs(1) }).await;
+    }
+}
+
+/// Whether mek may answer otherwise later: it doesn't know the job yet, or it, or what stands before it, fails.
+fn not_yet(status: StatusCode) -> bool {
+    status == StatusCode::NOT_FOUND || status.is_server_error()
+}
 
 /// The job reused machine `machine` was started for, its token and its spec (`GET /machine/seats/{machine}`).
-/// `None` when mek names none within [`SEAT_WAIT`].
+/// `None` when mek says the machine was started for no job, or still names none after [`GONE_AFTER`].
 async fn seat(server: &str, machine: &str, token: &str) -> anyhow::Result<Option<mek_machines::job::Seat>> {
     let http = HttpClient::new(ClientOptions { timeout: Duration::from_secs(30), max_body: Some(1 << 20), ..ClientOptions::default() })?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).context("MEK_MACHINE_TOKEN isn't a header value")?;
     auth.set_sensitive(true);
     let url = format!("{}/machine/seats/{machine}", server.trim_end_matches('/'));
-    let began = Instant::now();
-    loop {
-        let r = http.send(Method::GET, &url, &[(header::AUTHORIZATION, auth.clone())], None).await?;
+    let asked = across_handover(&mek_core::clock::System, &mek_client::TokioSleeper, async || {
+        let r = match http.send(Method::GET, &url, &[(header::AUTHORIZATION, auth.clone())], None).await {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(Some(anyhow::Error::from(e)))),
+        };
         if r.status.is_success() {
-            return Ok(Some(r.json()?));
+            return Ok(Ok(Some(r.json()?)));
         }
-        anyhow::ensure!(r.status == StatusCode::NOT_FOUND, "mek answered {} for the machine's job", r.status);
-        if began.elapsed() >= SEAT_WAIT {
-            return Ok(None);
+        if r.status == StatusCode::GONE {
+            return Ok(Ok(None));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        anyhow::ensure!(not_yet(r.status), "mek answered {} for the machine's job", r.status);
+        let unknown = r.status == StatusCode::NOT_FOUND;
+        Ok(Err((!unknown).then(|| anyhow::anyhow!("mek answered {} for the machine's job", r.status))))
+    })
+    .await?;
+    match asked {
+        Ok(seat) => Ok(seat),
+        Err(None) => Ok(None),
+        Err(Some(error)) => Err(error),
     }
 }
 
@@ -515,9 +553,18 @@ impl Mek {
     }
 
     async fn spec(&self) -> anyhow::Result<Spec> {
-        let r = self.http.send(Method::GET, &self.base, &[(header::AUTHORIZATION, self.auth.clone())], None).await?;
-        anyhow::ensure!(r.status.is_success(), "mek answered {} for the spec", r.status);
-        Ok(r.json()?)
+        let asked = across_handover(&mek_core::clock::System, &mek_client::TokioSleeper, async || {
+            let r = match self.http.send(Method::GET, &self.base, &[(header::AUTHORIZATION, self.auth.clone())], None).await {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(anyhow::Error::from(e))),
+            };
+            if not_yet(r.status) {
+                return Ok(Err(anyhow::anyhow!("mek answered {} for the spec", r.status)));
+            }
+            anyhow::ensure!(r.status.is_success(), "mek answered {} for the spec", r.status);
+            Ok(Ok(r.json()?))
+        });
+        asked.await?
     }
 
     /// Posts a piece of the log. `Ok(false)`: mek doesn't know this job (404), as after a restart that lost it.
@@ -1611,6 +1658,37 @@ impl Gone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sleep that moves the fake clock.
+    struct Moves(mek_core::clock::Fake);
+
+    impl Sleeper for Moves {
+        fn sleep(&self, d: Duration) -> impl Future<Output = ()> + Send {
+            self.0.advance(d);
+            std::future::ready(())
+        }
+    }
+
+    /// The seat and the spec cross a handover: a 404 or no connection is asked again, far longer than the 3 s a
+    /// machine used to wait, and only as long as a deploy takes.
+    #[tokio::test]
+    async fn a_machine_asks_again_for_as_long_as_a_handover_takes() {
+        let clock = mek_core::clock::Fake::at_unix(0);
+        let sleeper = Moves(clock.clone());
+        let answered = across_handover(&clock, &sleeper, async || {
+            Ok(if clock.unix() >= Duration::from_secs(90) { Ok("the job") } else { Err("unknown") })
+        });
+        assert_eq!(answered.await.expect("asked"), Ok("the job"));
+
+        let clock = mek_core::clock::Fake::at_unix(0);
+        let sleeper = Moves(clock.clone());
+        let never = across_handover(&clock, &sleeper, async || Ok(Err::<(), _>("unknown"))).await;
+        assert_eq!(never.expect("asked"), Err("unknown"));
+        assert_eq!(clock.unix().as_secs(), GONE_AFTER.as_secs());
+
+        assert!(not_yet(StatusCode::NOT_FOUND) && not_yet(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!not_yet(StatusCode::UNAUTHORIZED));
+    }
 
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()

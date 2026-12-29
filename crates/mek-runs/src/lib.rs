@@ -14,17 +14,22 @@
 //! that started last, and from then on what the one before still writes is refused ([`Error::Lost`]). No lease has
 //! to be renewed for that, so an idle mek never asks the database.
 //!
+//! Which of two meks acts at all, while a deploy has both running, is [`handover`]'s.
+//!
 //! [`MemStore`] is the store for tests, and `PgStore` (feature `postgres`) the real one.
 
 pub mod bisect;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+pub mod handover;
 pub mod main_runs;
 mod mem;
 #[cfg(feature = "postgres")]
 mod pg;
 pub mod trace;
 
+#[cfg(feature = "postgres")]
+pub use handover::PgHolder;
 #[cfg(feature = "postgres")]
 pub use main_runs::PgMainRuns;
 pub use main_runs::{Coverage, MainRun, MainRuns, MemMainRuns, RunConclusion, RunStatus};
