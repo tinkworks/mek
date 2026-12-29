@@ -195,7 +195,7 @@ pub(super) fn fills_target(argv: &[String]) -> bool {
 /// A linker killed by a bus error counts: lld maps its output file, which has holes until it is written, so on a full
 /// volume the kernel can send it SIGBUS and nobody says "No space left on device" (probably so in simee's `test()`,
 /// 2026-12-28 19:19 UTC: 10.6 GiB free at the start of a build that writes about 13).
-/// The volume's free space is asked too (`super::room::drop_target`).
+/// The volume's free space is asked too (`super::room::drop_for_build`).
 pub(super) fn out_of_room(exit: Option<i32>, stderr: &str) -> bool {
     const FULL: &str = "No space left on device";
     let (mut cause, mut linking) = (false, false);
