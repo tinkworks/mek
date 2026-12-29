@@ -3268,6 +3268,22 @@ mod tests {
         }
     }
 
+    /// The first errors are a second way from the log into the check: masked too, also where their line is cut (#550).
+    #[test]
+    fn a_token_in_the_first_errors_is_masked_also_at_their_cut() {
+        let token = format!("ghs_{}", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+        let start = "error: refused ";
+        // Where the token starts before the 1,000th byte of its line, which is where an error's line is cut.
+        for shown in 0..=token.len() + 1 {
+            let words = "x ".repeat(500);
+            let line = format!("{start}{} {token}", &words[..1_000 - shown - start.len() - 1]);
+            let log = format!("{line}\n{}", "a note\n".repeat(LOG_TAIL / 4));
+            let summary = answered(&printed(log.into_bytes(), 0)).expect("an answer").summary;
+            assert!(summary.contains("The first errors from") && summary.contains(start), "{summary:.300}");
+            assert!(token.as_bytes().windows(4).all(|part| !summary.contains(&String::from_utf8_lossy(part)[..])), "{shown}");
+        }
+    }
+
     /// A test that prints a key's first line hides its own result, and the check says so (#556).
     #[test]
     fn a_check_says_that_an_unfinished_key_hides_the_rest() {
