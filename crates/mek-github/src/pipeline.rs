@@ -1211,6 +1211,7 @@ pub(crate) fn machine_tools() -> String {
             include_bytes!("../machine/tools.txt"),
             include_bytes!("../machine/tools.sha256"),
             include_bytes!("../machine/Dockerfile"),
+            include_bytes!("../machine/go.rs"),
             include_bytes!("../machine/listed-packages.txt"),
             include_bytes!("../machine/packages.txt"),
             include_bytes!("../machine/toolchains.txt"),

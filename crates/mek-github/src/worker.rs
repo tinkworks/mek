@@ -5097,8 +5097,8 @@ pub(crate) mod tests {
     }
 
     /// Every machine function that a test can call with the least it takes, called together.
-    const ALL_MACHINES: &str = "await Promise.all([format(), shellLint(), textLint(), test(), lint(), check(), docs(), \
-        coverage({ floor: 1 }), pythonTest({ paths: [\"t\"] }), features({ runs: [{ function: \"lint\" }, { function: \"test\" }] }), shellTest()]);";
+    const ALL_MACHINES: &str = "await Promise.all([format(), goFormat(), goTest(), shellLint(), textLint(), test(), lint(), check(), docs(), \
+        coverage({ floor: 1 }), pythonLint(), pythonTest({ paths: [\"t\"] }), features({ runs: [{ function: \"lint\" }, { function: \"test\" }] }), shellTest()]);";
 
     /// Pull request 5 judged on `sha(9)` with `program`, on machines that pass it, and the queue's group `sha(0x30)` of it
     /// alone on main at `sha(3)`, which has the tree of the tested merge. Returns what the pull request started.
@@ -5281,13 +5281,27 @@ pub(crate) mod tests {
         let (app, machines) = queued_app(ALL_MACHINES).await;
         let by_the_pull_request = mek_core::clock::lock(&machines.specs).len();
         let started: Vec<String> = mek_core::clock::lock(&machines.specs).iter().map(|s| s.argv.join(" ")).collect();
-        assert_eq!(by_the_pull_request, 11, "the pull request ran every function on a machine: {started:#?}");
+        assert_eq!(by_the_pull_request, 14, "the pull request ran every function on a machine: {started:#?}");
         let by_the_group = app.machines_for_group_of(&machines, 5).await;
         assert_eq!(by_the_group.len(), 1, "only the one that reads git started: {by_the_group:?}");
         assert!(app.named().contains(&format!("mek success on {}", sha(0x30))), "{:?}", app.named());
         let jobs = app.group_jobs(Scope::Group(5)).await.expect("the group's run");
         let first = jobs_of(&app, 5, &sha(9), &sha(2)).await;
-        for function in ["format", "shellLint", "textLint", "test", "lint", "check", "docs", "coverage", "pythonTest", "features"] {
+        for function in [
+            "format",
+            "goFormat",
+            "goTest",
+            "shellLint",
+            "textLint",
+            "test",
+            "lint",
+            "check",
+            "docs",
+            "coverage",
+            "pythonLint",
+            "pythonTest",
+            "features",
+        ] {
             let (group, pull) = (job_of(&jobs, function), job_of(&first, function));
             assert_eq!(group.answer_from, Some(pull.id), "{function}: taken from the pull request's run, inputs or none");
         }

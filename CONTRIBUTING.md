@@ -7,6 +7,7 @@ of a change is described, without repeating it.
 
 - Toolchain: `rust-toolchain.toml` (rustup installs it on first `cargo` use).
 - Tools at CI's versions: `make tools` (versions in `ci/tools.txt`).
+- Go, any version from 1.19: the tests of `goFormat` and `goTest` run it, and fail without it.
 - Several branches at once: `make worktree NAME=<branch>` ([docs/development.md](docs/development.md)).
 
 ## The loop

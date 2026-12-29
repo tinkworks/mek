@@ -13,6 +13,8 @@ use anyhow::{Context as _, bail};
 
 mod cfgflags;
 mod clippy;
+mod go;
+mod python_lint;
 mod rustdoc;
 mod shell_test;
 
@@ -53,6 +55,16 @@ pub(crate) enum Command {
         #[arg(required = true)]
         dirs: Vec<String>,
     },
+    /// ruff, `ruff format --check` and mypy over the project in the current directory, each from its `.venv`. `--tool`
+    /// picks some.
+    PythonLint {
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+    },
+    /// `gofmt` over every Go file below the current directory: fails with the diff of each one it would change.
+    GoFormat,
+    /// `go vet ./...`, then `go test ./...`, in the module of the current directory. The tests run whatever vet says.
+    GoTest,
     /// `cargo llvm-cov nextest --no-report` for each `--run` (a JSON list of nextest's arguments), then one
     /// report that fails under `--floor` percent of lines.
     Coverage {
@@ -146,6 +158,9 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             first_file: first_file.as_deref(),
         })?,
         Command::PythonTest { dirs } => python_test(&dirs)?,
+        Command::PythonLint { tools } => python_lint::run(Path::new("."), &tools)?,
+        Command::GoFormat => go::Module { root: Path::new("."), env: &[] }.format()?,
+        Command::GoTest => go::Module { root: Path::new("."), env: &[] }.test()?,
         Command::Coverage { floor, runs } => coverage(floor, &runs)?,
         Command::Features { runs } => features(&runs)?,
         Command::Clippy { sets, packages, stamp } => {

@@ -34,4 +34,7 @@ repo-rules             0.5.1     -
 lock-rules             0.5.4     -
 ci-verdict             0.4.3     -
 ci-setup               0.3.9     -
+go                     1.27.5    -
+uv                     0.5.0     -
+yamllint               1.38.0    -
 brrrlift               cdb74c39947bf0d7527cb91a1ab37ae8c14c3b97 -
