@@ -231,12 +231,13 @@ mod tests {
     async fn a_new_mek_waits_for_the_holder_to_release_and_writes_nothing_meanwhile() {
         let holder = MemHolder::default();
         holder.seize("old").await.expect("old");
-        let sleeper = moves(&|slept| {
+        let then = |slept| {
             assert_eq!(holder.row(), ("old".to_owned(), false), "waiting writes nothing");
             if slept == 3 {
                 *lock(&holder.row) = ("old".to_owned(), true);
             }
-        });
+        };
+        let sleeper = moves(&then);
         assert_eq!(run(&holder, "new", &sleeper).await, Some(Took::Free));
         assert_eq!(sleeper.slept.load(Ordering::Relaxed), 3);
         assert_eq!(holder.row(), ("new".to_owned(), false));
@@ -259,12 +260,13 @@ mod tests {
         holder.seize("old").await.expect("seize");
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let tx = Mutex::new(Some(tx));
-        let sleeper = moves(&|_| {
+        let then = |_| {
             if let Some(tx) = lock(&tx).take() {
                 let _ = tx.send(());
                 *lock(&holder.row) = ("old".to_owned(), true);
             }
-        });
+        };
+        let sleeper = moves(&then);
         let stop = async {
             let _ = rx.await;
         };
@@ -280,8 +282,9 @@ mod tests {
 
     impl Failing {
         fn fail(&self) -> Result<(), Error> {
-            let left = self.failures.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-            left.map_or(Ok(()), |_| Err(Error::Store("no database".to_owned())))
+            let Some(left) = self.failures.load(Ordering::Relaxed).checked_sub(1) else { return Ok(()) };
+            self.failures.store(left, Ordering::Relaxed);
+            Err(Error::Store("no database".to_owned()))
         }
     }
 
