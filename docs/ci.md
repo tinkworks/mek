@@ -32,6 +32,11 @@ pgmem is a model, not Postgres: its `pg_stat_activity` lists only the asking ses
 event (tinkworks/pgmem#328), so `two_action_steps_at_once_one_passes_on_test_backend`, which waits
 until both appends show as waiting on a lock, skips there and runs on Postgres 17 only.
 
+[nagz](https://github.com/tinkworks/nagz), the clippy-parity linter, has no step here: the `mek` check already runs
+it on each pull request (`mek/pull-request.js`), and the `rust` job's clippy, on pull requests and on main, covers its lints
+and more. Before a push `scripts/prepush.sh` runs the release that `ci/tools.txt` pins, on what the change adds, right
+before clippy; it is advisory there and never stops the push.
+
 ## What was cut
 
 The template runs these; mek doesn't. The right column is how to do it by hand.
