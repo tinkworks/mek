@@ -73,6 +73,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         metrics: None,
         provenance: None,
         mirror: None,
+        mirror_remote: None,
         machines: None,
         places: std::collections::BTreeMap::new(),
         fetch_cache: None,
@@ -103,6 +104,9 @@ async fn mirrored(store: &Arc<mek_git::Store>, name: &mek_git::Name) -> bool {
     let (store, name) = (store.clone(), name.clone());
     tokio::task::spawn_blocking(move || store.exists(&name)).await.unwrap_or(false)
 }
+
+/// How often a mirror is fetched and published again after someone else changed the manifest first.
+const PUBLISH_TRIES: usize = 3;
 
 /// How often one look compares again because the pull request moved meanwhile.
 const MAX_ROUNDS: usize = 3;
@@ -138,6 +142,8 @@ pub struct Worker<S> {
     provenance: Option<Arc<dyn crate::provenance::ProvenanceLog>>,
     /// The git mirrors a push brings up to date, when mek keeps them (#51).
     mirror: Option<Arc<mek_git::Store>>,
+    /// Where the mirrors are kept outside the machine, when they are.
+    mirror_remote: Option<Arc<mek_git::remote::Remote>>,
     /// Where a pipeline's machine functions run, when mek has machines.
     machines: Option<Arc<dyn crate::Machines>>,
     /// Where a machine function with `on` runs, by that name (`mac`).
@@ -251,6 +257,14 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_mirror(mut self, store: mek_git::Store) -> Self {
         self.mirror = Some(Arc::new(store));
+        self
+    }
+
+    /// Keeps the mirrors of `remote`'s store in object storage too: filled from there, published after each fetch.
+    #[must_use]
+    pub fn with_mirror_remote(mut self, remote: Arc<mek_git::remote::Remote>) -> Self {
+        self.mirror = Some(Arc::new(remote.store().clone()));
+        self.mirror_remote = Some(remote);
         self
     }
 
@@ -417,12 +431,14 @@ impl<S: Sleeper> Worker<S> {
     }
 
     /// Queues one look at the mirror of each repository that has none yet, so that the first pull request after a new
-    /// volume doesn't wait for a push to make it. Once, at start; a mirror that is there asks GitHub nothing.
+    /// volume doesn't wait for a push to make it. Once, at start; a mirror that is there asks GitHub nothing. With
+    /// object storage every mirror is looked at: one that was never published is, and one the mek before published
+    /// while this one started is caught up.
     async fn seed_mirrors(&self) {
         let Some(store) = &self.mirror else { return };
         for repository in &self.repositories {
             let Some(name) = mek_git::Name::parse(&repository.to_string()) else { continue };
-            if mirrored(store, &name).await {
+            if self.mirror_remote.is_none() && mirrored(store, &name).await {
                 continue;
             }
             match self.github.installation_of(repository).await {
@@ -705,25 +721,55 @@ impl<S: Sleeper> Worker<S> {
             tracing::error!(repository = %job.repository, "not a name the mirror takes");
             return;
         };
+        for _ in 0..PUBLISH_TRIES {
+            // The manifest's row is read, and the mirror filled from it, before the fetch.
+            let session = match &self.mirror_remote {
+                Some(remote) => Some(remote.begin(&name).await),
+                None => None,
+            };
+            if !self.fetch_mirror(job, &store, &name).await {
+                return;
+            }
+            let Some(session) = session else { return };
+            match session.publish().await {
+                Ok(mek_git::remote::Published::Lost) => {}
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(repository = %job.repository, %error, "couldn't publish the mirror; the next push does");
+                    return;
+                }
+            }
+        }
+        tracing::warn!(repository = %job.repository, "the git manifest kept changing; the next push publishes");
+    }
+
+    /// Fetches the mirror from GitHub, and logs how long each step took. Whether it did.
+    async fn fetch_mirror(&self, job: &Job, store: &Arc<mek_git::Store>, name: &mek_git::Name) -> bool {
         let started = self.clock.now();
         let result = self
             .retry
-            .run(|_| self.mirror_once(job, &store, &name), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
+            .run(|_| self.mirror_once(job, store, name), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
             .await;
         let total_ms = self.clock.now().saturating_duration_since(started).as_millis();
         match result {
-            Ok((token_ms, fetched)) => tracing::info!(
-                repository = %job.repository,
-                created = fetched.created,
-                refs = fetched.after.len(),
-                total_ms,
-                token_ms,
-                init_ms = fetched.init.as_millis(),
-                fetch_ms = fetched.fetch.as_millis(),
-                refs_ms = fetched.refs.as_millis(),
-                "mirrored"
-            ),
-            Err(error) => tracing::error!(repository = %job.repository, total_ms, %error, "could not mirror"),
+            Ok((token_ms, fetched)) => {
+                tracing::info!(
+                    repository = %job.repository,
+                    created = fetched.created,
+                    refs = fetched.after.len(),
+                    total_ms,
+                    token_ms,
+                    init_ms = fetched.init.as_millis(),
+                    fetch_ms = fetched.fetch.as_millis(),
+                    refs_ms = fetched.refs.as_millis(),
+                    "mirrored"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::error!(repository = %job.repository, total_ms, %error, "could not mirror");
+                false
+            }
         }
     }
 

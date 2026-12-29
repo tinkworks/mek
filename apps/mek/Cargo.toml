@@ -23,6 +23,7 @@ otel = ["mek-telemetry/otel", "mek-server/otel", "mek-client/otel"]
 postgres = [
     "mek-accounts/postgres",
     "mek-db/postgres",
+    "mek-git/postgres",
     "mek-jobs/postgres",
     "mek-machines/postgres",
     "mek-runs/postgres",
@@ -83,6 +84,7 @@ mek-cli = { workspace = true, features = ["fake"] }
 # The e2e suite serves the public and the internal router through one helper.
 axum.workspace = true
 # A GitHub in memory.
+mek-git = { workspace = true, features = ["fake"] }
 mek-github = { workspace = true, features = ["fake"] }
 # The Store contract suite, run against PgStore where a test database is set.
 mek-jobs = { workspace = true, features = ["conformance"] }

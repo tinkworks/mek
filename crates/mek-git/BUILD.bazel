@@ -4,6 +4,11 @@ exports_files(["Cargo.toml"])
 
 mek_library(
     name = "mek-git",
-    deps = ["//crates/mek-core"],
+    # The e2e suite runs the Manifest contract suite; Cargo turns this on for every test build too.
+    crate_features = ["fake"],
+    deps = [
+        "//crates/mek-client",
+        "//crates/mek-core",
+    ],
     dev_deps = ["//crates/mek-testkit"],
 )

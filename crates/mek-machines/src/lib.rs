@@ -39,7 +39,7 @@ pub mod net;
 pub mod provider;
 pub mod runner;
 pub mod slots;
-pub mod store;
+pub use mek_client::s3 as store;
 pub mod sweep;
 
 pub use bookings::{Ask, Booked, BookingError, Bookings, LimitEntry, MemBookings, Over, SetLimit, Spent};

@@ -8,7 +8,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | Image | [ci/Dockerfile](../ci/Dockerfile) with the `postgres` feature, built on Fly's builder |
 | Machine image | [ci/machine/Dockerfile](../ci/machine/Dockerfile): what `mek job` runs a job on ([machines.md](machines.md)); built on Fly's builder by each deploy and pushed to the app's registry as `machine-<commit>` |
 | Database | Neon Postgres in AWS us-east-1, next to `iad`. No Fly Postgres |
-| Git mirrors | one 10 GB Fly volume `mek_git` at `/data`, bare repositories under `MEK_GIT_DIR` ([below](#git-mirrors)) |
+| Git mirrors | one 10 GB Fly volume `mek_git` at `/data`, bare repositories under `MEK_GIT_DIR` ([below](#git-mirrors)); with `MEK_GIT_BUCKET`, also [in object storage](#the-mirrors-in-object-storage) |
 | Health | Fly asks `/healthz` every 15 s. It answers without asking the database |
 | Deploys | [deploy.yml](../.github/workflows/deploy.yml), after CI passes on a push to main |
 
@@ -52,6 +52,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_GROTZ_ROOT` | the one secret every tenant's grotz key comes from (32 printable characters or more; no default). A tenant's grotz is its `grotz` setting, the name of a `grotz-*` app in mek's own Fly organization, and its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex, derived when needed and never stored, logged or returned ([machines.md](machines.md#the-remote-cache), [settings.md](settings.md)). Changing it changes every tenant's key: set the new value on each tenant's app too (`GROTZ_KEY` there), so rotate by bumping `v1` or by a planned reset, never by accident | tenants' grotz is off (a tenant that has one gets no remote cache, never the shared one); `mek serve` starts and the boot log names `MEK_GROTZ_ROOT` |
 | `GROTZ_APP`, `GROTZ_KEY` | the fallback grotz, for repositories whose tenant has none: `bazel()`'s remote cache at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | those repositories' `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
 | `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)); the key's secret is a secret, no default | every `bazel()` job downloads everything; the boot log names the first missing variable |
+| `MEK_GIT_BUCKET`, and optionally `MEK_GIT_ENDPOINT`, `MEK_GIT_KEY_ID`, `MEK_GIT_SECRET`, `MEK_GIT_REGION` | a bucket of the [git mirrors'](#the-mirrors-in-object-storage) own; each of the last four defaults to its `MEK_CACHE_*` value (the region, then, to `auto`); the secret is a secret, no default. Needs `MEK_GIT_DIR` and `DATABASE_URL` | the mirrors are kept on the volume only; the boot log names the first missing or malformed variable |
 | `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN` | the Fly app machines start in, and a token that may create machines there (a secret, no default) | no machines start; the boot log names the missing variable |
 | `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked against the owner's box limit every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
 | `MEK_GITHUB_CLIENT_ID` | the GitHub App's client id (public; the App's settings, with "Enable Device Flow" ticked): developers sign in for boxes with `mek box login`, and their tokens are signed under `MEK_MACHINE_SECRET` ([boxes.md](boxes.md#who-may)) | only `MEK_DAEMON_TOKEN` runs boxes |
@@ -100,6 +101,9 @@ and no wait.
 - **A version from before the handover never writes the row.** A new machine beside it takes at once and both act,
   so this has to be live before the deploy strategy changes, and again after a rollback past it.
 - A `mek job` asks for its seat and spec for up to 3 minutes, as it does for its report.
+
+Before it asks to hold, a new machine fills its git mirrors from object storage, for at most 3 minutes, when
+[they are kept there](#the-mirrors-in-object-storage): that writes only its own disk.
 
 The strategy is still `rolling` ([fly.toml](../fly.toml)).
 
@@ -524,8 +528,56 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
   `contents: read` permission is all a fetch needs.
 - **Where the time goes.** Each fetch logs `mirrored` with `token_ms` (asking GitHub for the token),
   `init_ms`, `fetch_ms` and `refs_ms` (mek-git's steps) and `total_ms`, so no part of it is unaccounted.
-- **Later.** Packs in object storage, probably Cloudflare's, for cheap storage with backups and fast
-  reads anywhere (the owner, 2026-12-18); refs in Postgres.
+
+### The mirrors in object storage
+
+With `MEK_GIT_BUCKET` set, each mirror's refs and packs are also kept outside the machine, and the local
+repositories are a cache (`crates/mek-git/src/remote.rs`; the owner's choice of R2 and Postgres). A machine
+without the volume, or behind, fills its mirrors from there instead of fetching everything from GitHub.
+
+**What is stored.**
+
+- In the bucket, `git/<owner>/<name>/<sha256>.pack`: git packs, each named by its content, cut at about 32 MiB
+  (a single object that is larger makes a larger pack). They hold the repositories' files and history.
+- In Postgres, `mek_git_manifest`: one row per repository with its generation, every branch and tag, and the
+  packs' SHA-256 and length. The row is changed only by compare-and-swap on the generation.
+
+**Publishing**, after each fetch: the row is read before the fetch; what its packs don't have is packed and
+uploaded; then the row is swapped. A pack is stored before a row names it. During a deploy two machines may
+publish: the loser reads the row again, fetches again and publishes. Once 32 small packs have gathered, the
+next publish packs the whole repository again. The first publish of a mirror that is already on the volume
+happens at the next start.
+
+**mek never deletes an object**, since a machine that read an older row may still be downloading its packs.
+So each full repack leaves the packs before it behind, and storage grows by about the repository's size every
+32 pushes. Don't expire objects with a lifecycle rule: age doesn't say whether a row still names one.
+
+**Filling** a mirror: the machine downloads the row's packs it lacks, checks each one's length and SHA-256,
+indexes it, checks that everything the refs reach is there, then moves the refs. A mirror that wasn't there is
+built beside its place and renamed into it, so a half-filled one is never read. A machine does this at start,
+before it takes over ([Handover](#handover)), while the one before still serves; after 3 minutes it takes over
+anyway and the rest goes on. A pack that is missing or wrong is logged as a warning, the repository is
+fetched from GitHub, and all its packs are published anew.
+
+**Backups.** GitHub has every branch and tag, so the bucket is a copy. Keeping packs from being deleted or
+overwritten, with an R2 bucket lock rule, is the owner's option; mek works with one.
+
+**Measuring.** `filled the mirror from object storage` logs `cold`, `packs`, `bytes`, `download_ms`,
+`index_ms`, `check_ms` and `total_ms`; `published the mirror to object storage` logs `bytes`, `packs`,
+`pack_ms`, `upload_ms`, `swap_ms` and `total_ms`.
+
+**Setting it up** (the owner):
+
+1. Create a bucket for this and nothing else, not the fetch cache's, which may expire objects:
+   `npx wrangler r2 bucket create mek-git`.
+2. The key needs Object Read and Write on it. Either widen the cache key's token to this bucket too, or make a
+   token for it (R2, "Manage API tokens" in Cloudflare's dashboard).
+3. Set the name, which restarts mek: `fly secrets set MEK_GIT_BUCKET=mek-git --app mek`. For a token of its own,
+   give `MEK_GIT_KEY_ID` and `MEK_GIT_SECRET` on standard input, so they stay out of the shell's history:
+   `fly secrets import --app mek`, then the `NAME=value` lines and Ctrl-D. Without `MEK_CACHE_ENDPOINT`, set
+   `MEK_GIT_ENDPOINT=https://<account>.r2.cloudflarestorage.com` too.
+4. In `fly logs --app mek`, look for `the git mirrors are kept in this bucket too`, then
+   `published the mirror to object storage`.
 
 ## Deploys
 

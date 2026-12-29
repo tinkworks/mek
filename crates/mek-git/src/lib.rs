@@ -11,9 +11,20 @@
 //! **The token stays out of sight.** It reaches git only through its environment, as an HTTP header
 //! that git doesn't print, never in a URL, an argument or an error; [`Token`] has no readable `Debug`.
 //!
+//! **Object storage** ([`remote`]). The mirrors' refs and packs are also kept outside the machine, so a
+//! machine without the volume fills its mirrors from there: packs in an S3-compatible bucket, refs and the
+//! pack list in [`manifest`]. The local repositories are then a cache.
+//!
 //! **One writer per repository.** Two fetches into the same repository at once can fail on git's ref
 //! locks; the caller runs one at a time per repository, as mek's worker does.
 #![deny(clippy::arithmetic_side_effects)]
+
+pub mod manifest;
+pub mod remote;
+mod transfer;
+
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -180,6 +191,12 @@ impl Store {
     #[must_use]
     pub fn path(&self, name: &Name) -> PathBuf {
         self.root.join(name.relative())
+    }
+
+    /// Where a repository that isn't here is filled from object storage before it takes its place. No
+    /// [`Name`] is it: a part never starts with `.`.
+    fn staging(&self, name: &Name) -> PathBuf {
+        self.root.join(&name.owner).join(format!(".hydrating-{}.git", name.repo))
     }
 
     /// Brings `name`'s repository up to date with `remote`, creating it first if there is none. Blocks
@@ -497,11 +514,18 @@ fn run_with_input(what: &'static str, command: &mut Command, input: &[u8]) -> Re
     use std::io::Write as _;
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|source| Error::Start { what, source })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).map_err(|source| Error::Start { what, source })?;
-    }
-    let output = child.wait_with_output().map_err(|source| Error::Start { what, source })?;
+    // Written beside the reads: an answer longer than a pipe holds would otherwise stop both ends.
+    let stdin = child.stdin.take();
+    let (output, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut stdin| stdin.write_all(input)));
+        (child.wait_with_output(), writer.join())
+    });
+    let output = output.map_err(|source| Error::Start { what, source })?;
     if output.status.success() {
+        // A git that ended well without reading everything would have answered less than was asked.
+        written
+            .unwrap_or_else(|_| Err(std::io::Error::other("the writer to git stopped")))
+            .map_err(|source| Error::Start { what, source })?;
         return Ok(output);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);

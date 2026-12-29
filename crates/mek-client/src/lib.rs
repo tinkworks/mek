@@ -7,6 +7,7 @@
 mod error;
 mod http_client;
 pub mod loadgen;
+pub mod s3;
 mod stream;
 
 pub use error::Error;

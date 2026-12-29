@@ -63,6 +63,7 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(32, "trust_github_ids", "000032_trust_github_ids"),
     migration!(33, "limit_log", "000033_limit_log"),
     migration!(34, "holder", "000034_holder"),
+    migration!(35, "git_manifests", "000035_git_manifests"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

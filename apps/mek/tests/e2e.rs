@@ -693,6 +693,23 @@ async fn runs_survive_crashes(db: Option<&TestDb>) {
     }
 }
 
+/// The git manifest's compare-and-swap: the in-memory fake without feature `postgres`, else the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_manifest_on_test_backend() {
+    let db = test_database().await;
+    test_migrator(db.as_ref()).up_all().await.expect("migrate");
+    match &db {
+        None => mek_git::manifest::conformance(&mek_git::manifest::MemManifest::default()).await,
+        #[cfg(feature = "postgres")]
+        Some(db) => {
+            let manifest = mek_git::manifest::PgManifest::new(mek_db::pg::pool(db.url(), 4).expect("pool"));
+            mek_git::manifest::conformance(&manifest).await;
+        }
+        #[cfg(not(feature = "postgres"))]
+        Some(never) => match *never {},
+    }
+}
+
 /// Main's Actions runs: the `MainRuns` contract on the in-memory fake and, on a test database, on
 /// `PgMainRuns`, which is what the worker writes on a `workflow_run` delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
