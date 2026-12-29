@@ -40,6 +40,9 @@ pub(crate) fn pack(dir: &Path, tips: &[&str], have: &[&str], out: &Path, max: u6
         input.push('\n');
     }
     let mut command = git(dir);
+    // The server shares a small machine with everything else: unset, a full repack searches for deltas with a
+    // window of unlimited memory in each of one thread a core.
+    command.args(["-c", "pack.threads=1", "-c", "pack.windowMemory=64m", "-c", "pack.deltaCacheSize=32m"]);
     command.args(["pack-objects", "--quiet", "--revs", "--non-empty"]).arg(format!("--max-pack-size={max}")).arg(out.join("pack"));
     let output = run_with_input("pack-objects", &mut command, input.as_bytes())?;
     String::from_utf8_lossy(&output.stdout).lines().map(|name| Ok(out.join(format!("pack-{}.pack", hex(name.trim())?)))).collect()

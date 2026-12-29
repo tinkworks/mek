@@ -444,7 +444,7 @@ impl<S: Sleeper> Worker<S> {
             match self.github.installation_of(repository).await {
                 Ok(installation) => {
                     let queued = self.queue.push(Job { repository: repository.clone(), kind: Kind::Mirror, installation });
-                    tracing::info!(%repository, queued, "no mirror yet: fetching one");
+                    tracing::info!(%repository, queued, "fetching a mirror: none yet, or one to publish");
                 }
                 Err(error) => tracing::warn!(%repository, %error, "couldn't find the App's installation to make a mirror"),
             }
