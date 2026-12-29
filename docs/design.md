@@ -464,14 +464,38 @@ Of the table's functions, `release`, `checkUnsafe`, `verify`, `dependencyPolicy`
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
 | `pythonTest({ paths })` | `python3 -I -m unittest discover -s` each directory `paths` names | Ubuntu's python3 |
-| `textLint({ tools })` | spelling and links: `typos`, and `lychee --offline` (links within the repository, as its `lychee.toml` says, or else in the Markdown); `tools` picks some | pinned in mek's image |
+| `textLint({ tools })` | spelling and links: `typos`, and `lychee --offline` (links within the repository, as its `lychee.toml` says, or else in the Markdown; no other file configures lychee, it keeps no cache, and a key that would run a program, write a file or skip the check, such as `preprocess` or `output`, fails); `tools` picks some | pinned in mek's image |
 | `shellLint({ tools })` | shell scripts and workflows: shellcheck and `shfmt -d` over the scripts `shfmt -f` finds (less what `.editorconfig` ignores), actionlint and zizmor over `.github/workflows`, `yamllint --strict` where the repository has a yamllint config; `tools` picks some, in that order | pinned in mek's image |
 | `shellTest({ paths, exclude })` | the shell scripts' own tests, each run with `bash` from the root (`scripts/*.test.sh`, or the globs `paths` names, `**` across directories), less those `exclude`'s globs match; none matching fails; the lint is `shellLint`. Its machine, any machine, has the `.git` such tests read (`git ls-files`, `git archive`): the commit fetched with `git fetch --depth=1`, so it takes no slot ([machines.md](machines.md#git-on-every-machine)) | pinned in mek's image |
+| `together({ checks })` | runs 1 to 16 quick checks on one machine, each a job of its own ([below](#several-checks-on-one-machine-together)) | what the checks need |
 | `checkUnsafe()` | `unsafe` only in the crates the repository lists as boundaries | no machine |
 | `verify({ check })` | `check` is `"tla"` (TLC on the specs) or `"loom"` (the `cfg(loom)` tests); nothing else, and no default | Java and the pinned `tla2tools.jar`; the toolchain |
 | `dependencyPolicy()`, `unusedDependencies()`, `publicApi()` | cargo-deny, cargo-shear, cargo-semver-checks | pinned in mek's image |
 
-All but `plan` also take `when`, `report` and `advisory`. `change` is data: the pull request's number, commits and labels.
+All but `plan` and `together` also take `when`, `report` and `advisory`; each of `together`'s checks takes its own. `change` is data: the pull request's number, commits and labels.
+
+### Several checks on one machine: `together`
+
+A machine costs at least a cent and some seconds of boot, which is more than a quick check needs for itself. `together`
+runs up to 16 of them side by side on one:
+
+```js
+const [text, shell] = await together({ checks: [
+  { function: "textLint", report: "text" },
+  { function: "shellLint", tools: ["shellcheck", "shfmt"] },
+  { function: "check", locked: true, workspace: "website" },
+  { function: "pythonTest", paths: ["scripts"], advisory: true },
+] });
+```
+
+- **What it takes:** `check` with `locked: true`, `features`, `format`, `pythonTest`, `shellLint` and `textLint`, with the
+  options each has, but `on`. A build or a test of the workspace needs a machine, and often a slot, of its own.
+- **Each check is a job,** the same one as if the program had called the function: its name, `report`, `when`,
+  `advisory`, log and verdict, and what it reuses. One with an earlier answer isn't on the machine, and when all have
+  one, no machine starts. The call's value is the list of the checks' values, in order.
+- **A check mek can't run** (an unknown option, a function not in the list) refuses the whole call, before any job is made.
+- How the machine runs them, and what a failure does to the others:
+  [machines.md](machines.md#several-checks-on-one-machine).
 
 ### A job's own answer: `report`
 

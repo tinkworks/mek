@@ -90,7 +90,68 @@ pub struct Spec {
     /// dispatches apart (`mek-github`'s `dispatch_key`), and the machine isn't told.
     #[serde(skip)]
     pub round: i32,
+    /// The checks one machine runs for several jobs (a pipeline's `together`), in place of `prepare` and `argv`: the
+    /// report has one [`PartReport`] for each, in this order. At most [`MAX_PARTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
 }
+
+/// The most checks one machine runs together: with it a report stays well under what mek takes of one.
+pub const MAX_PARTS: usize = 16;
+
+/// The most of one part's log that is kept: all of them, and what is said of them all, fit in [`MAX_LOG`].
+pub const MAX_PART_LOG: usize = MAX_LOG / (MAX_PARTS + 1);
+
+/// One check of a [`Spec::parts`]: what a job of its own would be, on the source and with the time that all share.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    /// The function that asked for it, such as `shellLint`.
+    pub function: String,
+    /// The directory to run in, as [`Spec::workspace`].
+    pub workspace: String,
+    /// Run first, with the network. One that several parts of a workspace name runs once.
+    pub prepare: Vec<Vec<String>>,
+    /// The command, with no network.
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// When it runs: the parts of a lower stage have ended, and their processes are stopped, before the `prepare` of a
+    /// higher one starts. So a part can't change the answer of one of a lower stage, whatever code of the repository's
+    /// it runs.
+    pub stage: u8,
+}
+
+/// How the [`Spec::parts`] of a job ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parts {
+    /// What the lines that divide the job's log have in them ([`part_line`]). `mek job` makes it up and no part sees
+    /// it, so none can write such a line.
+    pub mark: String,
+    /// One for each part, in the spec's order.
+    pub ended: Vec<PartReport>,
+}
+
+/// How one part ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartReport {
+    /// [`Ending::Broken`] when its `prepare` failed or its command didn't start.
+    pub ending: Ending,
+    pub exit: Option<i32>,
+    pub summary: String,
+    /// How long its command ran.
+    pub run_ms: u64,
+    /// How many bytes of its log past [`MAX_PART_LOG`] weren't kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u64,
+}
+
+/// The line before part `label`'s log (its place in [`Spec::parts`], or [`ALL_PARTS`]) in the job's.
+#[must_use]
+pub fn part_line(mark: &str, label: &str) -> String {
+    format!("mek part {mark} {label}\n")
+}
+
+/// The label of what the log says of all parts, after the last one's.
+pub const ALL_PARTS: &str = "all";
 
 /// A file handed from one job to others of the same run, through the store ([`crate::fetch::handoff`]): the job that
 /// builds it puts it after its command passed, the jobs that use it get it before theirs. Nothing but the jobs of that
@@ -250,6 +311,9 @@ pub struct Report {
     /// One line on what happened, for the check's title.
     pub summary: String,
     pub phases: Phases,
+    /// How each of [`Spec::parts`] ended, when the job had any and got as far as running them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Parts>,
 }
 
 /// The token for job `id` under `secret`, as lowercase hex.
@@ -333,6 +397,7 @@ mod tests {
             network: crate::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         };
         let json = serde_json::to_string(&spec).expect("json");
         assert!(json.contains(r#""kind":"tarball""#));
@@ -346,7 +411,8 @@ mod tests {
         let json = serde_json::to_string(&handed).expect("json");
         assert!(json.contains(r#""put":"https://x/y""#) && !json.contains(r#""get""#), "{json}");
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), handed);
-        let report = Report { ending: Ending::TimedOut, exit: None, summary: "killed at 30 min".to_owned(), phases: Phases::default() };
+        let report =
+            Report { ending: Ending::TimedOut, exit: None, summary: "killed at 30 min".to_owned(), phases: Phases::default(), parts: None };
         let json = serde_json::to_string(&report).expect("json");
         assert!(json.contains(r#""ending":"timed_out""#));
         assert_eq!(serde_json::from_str::<Report>(&json).expect("back"), report);

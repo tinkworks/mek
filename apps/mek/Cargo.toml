@@ -70,6 +70,7 @@ mek-tls.workspace = true
 mek-telemetry.workspace = true
 ring.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

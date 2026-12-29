@@ -16,7 +16,7 @@
 use mek_machines::Size;
 use mek_machines::fetch::{Cache, Download, Fetch};
 use mek_machines::grotz::RemoteCache;
-use mek_machines::job::{Handoff, OverlayFile, Source, Spec};
+use mek_machines::job::{Handoff, OverlayFile, Part, Source, Spec};
 use ring::digest::{Context, SHA256};
 
 /// Names the layout below. A change to what the key covers changes this, and [`legacy_key`] stays what the version
@@ -56,6 +56,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         network,
         handoff,
         round,
+        parts,
     } = spec;
     let Source::Tarball { url, token: _, commit } = source;
     let Fetch { downloads, cache, remote_cache } = fetch;
@@ -110,6 +111,22 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
     // A later round does the work again: never the machine of an earlier one.
     hash.u64(u64::from(round.unsigned_abs()));
     hash.flag(round.is_negative());
+    // Only when there are any: a job with none keeps the key it had before `together`, and everything above says where
+    // it ends, so the two can't give the same bytes.
+    if !parts.is_empty() {
+        hash.list(parts, |h, part| {
+            let Part { function, workspace, prepare, argv, env, stage } = part;
+            h.str(function);
+            h.str(workspace);
+            h.list(prepare, |h, command| h.strs(command));
+            h.strs(argv);
+            h.list(env, |h, (name, value)| {
+                h.str(name);
+                h.str(value);
+            });
+            h.u64(u64::from(*stage));
+        });
+    }
     format!("v2:{}", hash.finish())
 }
 
@@ -243,6 +260,18 @@ mod tests {
             network: Network::None,
             handoff: None,
             round: 1,
+            parts: Vec::new(),
+        }
+    }
+
+    fn part() -> Part {
+        Part {
+            function: "textLint".to_owned(),
+            workspace: String::new(),
+            prepare: Vec::new(),
+            argv: Vec::new(),
+            env: BTreeMap::new(),
+            stage: 0,
         }
     }
 
@@ -303,6 +332,14 @@ mod tests {
             ("handoff path", with(&|s| s.handoff = Some(handoff("one", "b")))),
             ("round", with(&|s| s.round = 2)),
             ("first round", with(&|s| s.round = 0)),
+            ("parts", with(&|s| s.parts = vec![part()])),
+            ("two parts", with(&|s| s.parts = vec![part(), part()])),
+            ("part function", with(&|s| s.parts = vec![Part { function: "format".to_owned(), ..part() }])),
+            ("part workspace", with(&|s| s.parts = vec![Part { workspace: "sub".to_owned(), ..part() }])),
+            ("part prepare", with(&|s| s.parts = vec![Part { prepare: vec![vec!["a".to_owned()]], ..part() }])),
+            ("part argv", with(&|s| s.parts = vec![Part { argv: vec!["a".to_owned()], ..part() }])),
+            ("part env", with(&|s| s.parts = vec![Part { env: BTreeMap::from([("A".to_owned(), "1".to_owned())]), ..part() }])),
+            ("part stage", with(&|s| s.parts = vec![Part { stage: 1, ..part() }])),
         ]
     }
 
