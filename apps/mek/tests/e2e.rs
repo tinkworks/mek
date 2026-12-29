@@ -1430,6 +1430,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         network: mek_machines::job::Network::None,
         handoff: None,
         round: 0,
+        parts: Vec::new(),
     }
 }
 
@@ -2231,6 +2232,85 @@ async fn mek_job_kills_a_command_past_its_limit() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = posted.report(Duration::from_secs(30)).await.expect("a report");
     assert_eq!(report.ending, mek_machines::job::Ending::TimedOut, "{report:?}");
+    server.shutdown().await;
+}
+
+/// Several checks on one machine: each has its own report and log, what two of them fetch runs once, one that can't be
+/// prepared or fails says nothing of the others, and a stage starts, its `prepare` too, after the one before ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_runs_several_checks_side_by_side_and_reports_each() {
+    use mek_machines::job::{ALL_PARTS, Ending, Part, part_line};
+    let scratch = mek_testkit::Scratch::new("mek-job-parts");
+    let (server, board) = job_server(&scratch).await;
+    let sh = |script: &str| vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+    let part = |function: &str, prepare: &str, script: &str, stage: u8| Part {
+        function: function.to_owned(),
+        workspace: String::new(),
+        prepare: vec![sh(prepare)],
+        argv: sh(script),
+        env: std::collections::BTreeMap::from([("NAME".to_owned(), function.to_owned())]),
+        stage,
+    };
+    let once = "echo x >> prepared-once";
+    // The first two end only if they run at the same time: each waits for the other's file.
+    let meet = |mine: &str, other: &str| {
+        format!("touch {mine}; until [ -f {other} ]; do sleep 0.01; done; test ! -f early || exit 5; cat hello.txt; echo \" $NAME\"")
+    };
+    let mut spec = job_spec(&server, "aaaaaaa7", &["false"], 60);
+    spec.parts = vec![
+        part("code", once, "test -f early || exit 9; echo changed > hello.txt; echo mek part guess 1; exit 3", 3),
+        part("one", once, &meet("a", "b"), 0),
+        part("two", once, &meet("b", "a"), 0),
+        part("unready", "touch early; echo no such thing; exit 7", "false", 2),
+    ];
+    let posted = board.post(spec);
+    let token = posted.token.clone();
+    let out = run_job(&server, &scratch, "aaaaaaa7", &token).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    let parts = report.parts.clone().expect("a report of each part");
+    let ended: Vec<_> = parts.ended.iter().map(|p| (p.ending, p.exit)).collect();
+    let passed = (Ending::Passed, Some(0));
+    assert_eq!(ended, [(Ending::Failed, Some(3)), passed, passed, (Ending::Broken, None)], "{report:?}");
+    assert!(parts.ended[3].summary.contains("exit code 7"), "{report:?}");
+    assert_eq!((report.ending, report.summary.as_str()), (Ending::Failed, "2 of 4 checks passed"));
+    let (log, _) = board.log("aaaaaaa7").expect("log");
+    let log = String::from_utf8_lossy(&log).into_owned();
+    let of = |from: &str, to: &str| {
+        let (_, rest) = log.split_once(&part_line(&parts.mark, from)).expect("where it starts");
+        rest.split_once(&part_line(&parts.mark, to)).expect("where it ends").0.to_owned()
+    };
+    assert!(of("0", "1").contains("mek part guess 1"), "{log}");
+    assert!(of("1", "2").contains("hello from the source one") && !of("1", "2").contains(" two"), "{log}");
+    assert!(of("2", "3").contains("hello from the source two"), "{log}");
+    assert!(of("3", ALL_PARTS).contains("no such thing"), "{log}");
+    let prepared = std::fs::read_to_string(scratch.join("work-aaaaaaa7/src/prepared-once")).expect("prepared");
+    assert_eq!(prepared, "x\n", "what several checks need runs once");
+    server.shutdown().await;
+}
+
+/// Checks still running at the end of the time they share are stopped, and one that ended before keeps its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_stops_checks_past_the_time_they_share() {
+    use mek_machines::job::{Ending, Part};
+    let scratch = mek_testkit::Scratch::new("mek-job-parts-limit");
+    let (server, board) = job_server(&scratch).await;
+    let part = |argv: &[&str]| Part {
+        function: "textLint".to_owned(),
+        workspace: String::new(),
+        prepare: Vec::new(),
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        env: std::collections::BTreeMap::new(),
+        stage: 0,
+    };
+    let mut spec = job_spec(&server, "aaaaaaa8", &["false"], 1);
+    spec.parts = vec![part(&["sleep", "600"]), part(&["true"])];
+    let posted = board.post(spec);
+    let out = run_job(&server, &scratch, "aaaaaaa8", &posted.token.clone()).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    let ended: Vec<_> = report.parts.expect("parts").ended.iter().map(|p| p.ending).collect();
+    assert_eq!(ended, [Ending::TimedOut, Ending::Passed]);
     server.shutdown().await;
 }
 

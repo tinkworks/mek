@@ -55,7 +55,13 @@ async fn ran(limit: Cents, warns: bool) -> App {
             for machine in provider.list().await.expect("a list") {
                 if let (State::Running, Some(job)) = (machine.state, machine.job) {
                     clock.advance(Duration::from_mins(1));
-                    let report = Report { ending: Ending::Passed, exit: Some(0), summary: "it ran".to_owned(), phases: Phases::default() };
+                    let report = Report {
+                        ending: Ending::Passed,
+                        exit: Some(0),
+                        summary: "it ran".to_owned(),
+                        phases: Phases::default(),
+                        parts: None,
+                    };
                     board.finish(&job, report);
                 }
             }

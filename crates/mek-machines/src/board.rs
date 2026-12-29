@@ -202,6 +202,7 @@ mod tests {
             network: crate::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         }
     }
 
@@ -235,7 +236,13 @@ mod tests {
         let woken = board.changes().notified();
         assert!(board.finish(
             "job1",
-            Report { ending: crate::job::Ending::Passed, exit: Some(0), summary: String::new(), phases: crate::job::Phases::default() }
+            Report {
+                ending: crate::job::Ending::Passed,
+                exit: Some(0),
+                summary: String::new(),
+                phases: crate::job::Phases::default(),
+                parts: None
+            }
         ));
         woken.await;
         assert_eq!(board.log_from("job1", 11, 3), Some((Vec::new(), true)), "the report has come");

@@ -213,6 +213,7 @@ fn spec(request: &Request, token: String) -> Spec {
         network: Network::of(request.tier),
         handoff: None,
         round: 0,
+        parts: Vec::new(),
     }
 }
 

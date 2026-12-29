@@ -20,7 +20,7 @@ impl crate::Machines for Printing {
         let done = lock(&self.0).clone().map(|(log, summary)| mek_machines::dispatch::Done {
             id: "job00001".to_owned(),
             machine: mek_machines::MachineId("m1".to_owned()),
-            report: Some(Report { ending: Ending::Failed, exit: Some(1), summary, phases: Phases::default() }),
+            report: Some(Report { ending: Ending::Failed, exit: Some(1), summary, phases: Phases::default(), parts: None }),
             log,
             dropped: 0,
             cost: mek_machines::Cents(3),

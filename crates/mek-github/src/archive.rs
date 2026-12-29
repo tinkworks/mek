@@ -314,7 +314,13 @@ mod tests {
         Done {
             id: "x".to_owned(),
             machine: MachineId("m".to_owned()),
-            report: ending.map(|ending| Report { ending, exit: Some(0), summary: "test ran".to_owned(), phases: Phases::default() }),
+            report: ending.map(|ending| Report {
+                ending,
+                exit: Some(0),
+                summary: "test ran".to_owned(),
+                phases: Phases::default(),
+                parts: None,
+            }),
             log: b"log".to_vec(),
             dropped: 0,
             cost: Cents(cents),
@@ -447,6 +453,7 @@ mod tests {
                 get: (!put).then(|| "https://x/g".to_owned()),
                 put: put.then(|| "https://x/p".to_owned()),
             }),
+            parts: Vec::new(),
         }
     }
 

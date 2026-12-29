@@ -391,6 +391,7 @@ mod tests {
             network: Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         }
     }
 

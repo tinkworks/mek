@@ -142,6 +142,7 @@ mod tests {
             network: mek_machines::job::Network::None,
             handoff: None,
             round: 0,
+            parts: Vec::new(),
         }
     }
 
@@ -175,7 +176,8 @@ mod tests {
         }
         assert_eq!(board.log("aaaaaaa1"), Some((b"compiling\nok\n".to_vec(), 0)));
 
-        let report = Report { ending: Ending::Passed, exit: Some(0), summary: "12 tests".to_owned(), phases: Phases::default() };
+        let report =
+            Report { ending: Ending::Passed, exit: Some(0), summary: "12 tests".to_owned(), phases: Phases::default(), parts: None };
         let later = Report { ending: Ending::Failed, ..report.clone() };
         for r in [&report, &later] {
             let body = serde_json::to_vec(r).expect("json");

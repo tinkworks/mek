@@ -350,6 +350,38 @@ archive is one file, not binaries stored by hash: both are what is left of #407.
 machine, with its 8 GB root disk for `target/` and the archive and never a slot's volume; a full disk there is a red check
 with no fallback to building per share. `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
 
+## Several checks on one machine
+
+`together({ checks: [...] })` ([design.md](design.md#several-checks-on-one-machine-together)) gives one machine a `Spec` with
+`parts`, one for each check without an answer (`crates/mek-github/src/together.rs`, `apps/mek/src/cmd/job/parts.rs`).
+
+The checks run in stages, by how much of the repository's code they can run (`commands::stage`):
+
+| Stage | Checks | What of the repository can run |
+| --- | --- | --- |
+| 0 | `textLint`, `shellLint` | nothing: the tools read the files; `mek tool text-lint` takes only the keys of `lychee.toml` that run no program and write no file (`LYCHEE_KEYS`), and lychee keeps no cache |
+| 1 | `format` | a toolchain that `rust-toolchain.toml` names by `path` |
+| 2 | `check` with `locked: true`, `features` | what `.cargo/config.toml` names, such as a `rustc-wrapper`, in their `prepare` too |
+| 3 | `pythonTest` | its tests |
+
+In each stage first `prepare` runs, with the network, one check after another (a command that several checks of a
+workspace name runs once), then the commands, all at once, each with no network. Every process of the job user is stopped
+before the next stage, its `prepare` included, starts. So a check can't change the answer of one in an earlier stage, and
+the answers a later run may reuse, `textLint`'s, `shellLint`'s and `format`'s, come first. `format` can be fooled by the
+repository's own toolchain, as it can on a machine of its own. A `prepare` that fails (`cargo fetch --locked` on a stale
+lockfile) gives the checks that name it no answer, and no other.
+
+The parts share the longest of their time limits. One still running at its end is stopped and fails; one that ended
+keeps its answer. Each part's output is kept apart, up to 481 KiB of it in whole lines, and goes to mek when all have ended, so
+nothing of it shows before that. mek cuts the job's log at lines that hold a random mark, which only `mek job` and mek
+know.
+
+A part with no answer (its `prepare` failed, its command didn't start, or the machine went away) gets its second
+attempt as any job does; those of one call share the second machine too. The first check of the call carries the
+machine's cost, the others zero; every check shows the machine's times and how long its own command took.
+
+A `together` machine takes no warm slot: a spare or a clean machine.
+
 ## The fetch phase
 
 A job that needs downloads gets them before its command, with the network on, and then runs offline
@@ -523,7 +555,7 @@ that starts again takes the report of a machine an earlier start left running, a
 different answers must never have one key. The key is a SHA-256 over every field of the call's `Spec` that changes what the
 machine does and where it runs: the place (`fly` or a runner: `test()` and `test({ on: "mac" })` are one `Spec` on two dispatchers that share one board) and the machine's size, then function, the repository's tarball URL and commit, workspace, `prepare`, `argv`, `env`, `git`, the time
 limit, the network, packages, the overlay, the downloads, the fetch cache's key, directories and `clean`, whether it
-may save, the handoff's name and path, and the round. Each text is written with its length in front and each list with its
+may save, the handoff's name and path, the round, and each part of a `together`. Each text is written with its length in front and each list with its
 count, so where one field ends is part of what is hashed: `["ab", "c"]` and `["a", "bc"]` differ. What is left out is new
 for each dispatch or is a secret: the booking's id, the source's token, signed URLs, the remote cache's upstream and
 headers. The match on `Spec` names every field, so a new one doesn't build until it is put in the key or named there as
