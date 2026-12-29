@@ -270,9 +270,18 @@ fn text_lint(root: &Path, named: &[String]) -> anyhow::Result<i32> {
         bail!("mek tool text-lint: no tool {unknown}");
     }
     let tools: Vec<&str> = if named.is_empty() { TEXT_TOOLS.to_vec() } else { named.iter().map(String::as_str).collect() };
-    let jobs: Vec<(&str, Vec<String>)> = tools.iter().map(|tool| (*tool, text_argv(root, tool))).collect();
-    let ran = parallel(root, jobs.iter().map(|(_, argv)| argv.clone()).collect())?;
     let mut failed = Vec::new();
+    let mut jobs: Vec<(&str, Vec<String>)> = Vec::new();
+    for tool in tools {
+        match text_argv(root, tool) {
+            Ok(argv) => jobs.push((tool, argv)),
+            Err(e) => {
+                println!("== {tool}\n{e:#}");
+                failed.push(tool);
+            }
+        }
+    }
+    let ran = parallel(root, jobs.iter().map(|(_, argv)| argv.clone()).collect())?;
     for ((tool, _), (ok, out)) in jobs.iter().zip(&ran) {
         println!("== {tool}");
         print!("{out}");
@@ -288,20 +297,31 @@ fn text_lint(root: &Path, named: &[String]) -> anyhow::Result<i32> {
     }
 }
 
+/// What a `lychee.toml` may not set: `preprocess` runs a program for each file, and the others write one where they say.
+/// A text lint only reads the repository, and a later run may reuse its answer (docs/machines.md).
+const LYCHEE_REFUSED: &[&str] = &["cookie_jar", "output", "preprocess"];
+
 /// One text tool's command. lychee runs offline (the job has no network), so only links within the repository
-/// are checked; the rest of `lychee.toml` applies, and without one it reads the Markdown files.
-fn text_argv(root: &Path, tool: &str) -> Vec<String> {
-    let mut argv: Vec<&str> = match tool {
-        "typos" => vec!["typos"],
-        _ => vec!["lychee", "--offline", "--no-progress"],
+/// are checked; the rest of `lychee.toml` applies, and without one it reads the Markdown files. It is always told its
+/// config: on its own it also takes one from `Cargo.toml`, `pyproject.toml` or `package.json`.
+fn text_argv(root: &Path, tool: &str) -> anyhow::Result<Vec<String>> {
+    let argv: &[&str] = match tool {
+        "typos" => &["typos"],
+        _ => match std::fs::read_to_string(root.join("lychee.toml")) {
+            Ok(text) => {
+                let config: toml::Table = toml::from_str(&text).context("reading lychee.toml")?;
+                if let Some(key) = LYCHEE_REFUSED.iter().find(|key| config.contains_key(**key)) {
+                    bail!("lychee.toml sets `{key}`, which runs a program or writes a file: mek's text lint only reads");
+                }
+                &["lychee", "--offline", "--no-progress", "--config", "lychee.toml", "."]
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                &["lychee", "--offline", "--no-progress", "--config", "/dev/null", "--extensions", "md", "."]
+            }
+            Err(e) => return Err(e).context("reading lychee.toml"),
+        },
     };
-    if tool == "lychee" && !root.join("lychee.toml").is_file() {
-        argv.extend(["--extensions", "md"]);
-    }
-    if tool == "lychee" {
-        argv.push(".");
-    }
-    argv.into_iter().map(str::to_owned).collect()
+    Ok(argv.iter().map(|arg| (*arg).to_owned()).collect())
 }
 
 /// One command's end: whether it passed, and what it printed.
@@ -797,10 +817,23 @@ mod tests {
     fn text_lint_runs_lychee_offline_on_the_markdown_without_a_config() {
         let scratch = mek_testkit::Scratch::new("tool-text-lint");
         let root = scratch.path();
-        assert_eq!(text_argv(root, "typos"), ["typos"]);
-        assert_eq!(text_argv(root, "lychee"), ["lychee", "--offline", "--no-progress", "--extensions", "md", "."]);
+        let argv = |tool| text_argv(root, tool).expect("a command");
+        assert_eq!(argv("typos"), ["typos"]);
+        let none = ["lychee", "--offline", "--no-progress", "--config", "/dev/null", "--extensions", "md", "."];
+        assert_eq!(argv("lychee"), none, "not what Cargo.toml or package.json may say");
         std::fs::write(root.join("lychee.toml"), "offline = true\n").expect("write");
-        assert_eq!(text_argv(root, "lychee"), ["lychee", "--offline", "--no-progress", "."]);
+        assert_eq!(argv("lychee"), ["lychee", "--offline", "--no-progress", "--config", "lychee.toml", "."]);
+        for refused in [
+            "preprocess = { command = \"./p.sh\" }",
+            "\"preprocess\".command = \"./p.sh\"",
+            "output = \"x\"",
+            "cookie_jar = \"x\"",
+            "= broken",
+        ] {
+            std::fs::write(root.join("lychee.toml"), refused).expect("write");
+            assert!(text_argv(root, "lychee").is_err(), "{refused}");
+            assert_eq!(text_lint(root, &["lychee".to_owned()]).expect("it says so"), 1, "{refused}");
+        }
         assert!(text_lint(root, &["spell".to_owned()]).is_err());
     }
 
