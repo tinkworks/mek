@@ -86,7 +86,7 @@ pub fn kani_crates(root: &Path) -> Vec<String> {
     out
 }
 
-/// The formal checks a change to `path` reruns: TLC and loom as `ci-verdict.toml` says, and the
+/// The formal checks a change to `path` reruns: tlala and loom as `ci-verdict.toml` says, and the
 /// Kani harnesses of its crate, read from the checkout at `root`.
 pub fn formal(root: &Path, path: &str) -> Vec<Formal> {
     let planned = plan(&[path.to_owned()]);

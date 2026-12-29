@@ -345,7 +345,7 @@ async fn the_example_runs_every_check_for_a_rust_change() {
     let mek = Mek::new(&["rust", "loom"]);
     let run = mek.run(&pipeline(), &[]);
     mek.until("all 19 jobs are known", |jobs| jobs.len() == 19).await;
-    // Every one but TLC, which this change doesn't need: all at once, none waits for another.
+    // Every one but the TLA+ check, which this change doesn't need: all at once, none waits for another.
     let begun = mek.begun();
     assert_eq!(begun.len(), 18, "{begun:#?}");
     for name in [

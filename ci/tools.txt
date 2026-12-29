@@ -5,9 +5,8 @@
 # manifests/<tool>.json); for any other version it falls back to building or binstalling.
 # install-action doesn't ship actionlint: scripts/ci/actionlint.sh downloads its release.
 # A tool our own scripts download as a tarball has its SHA-256 in ci/tools.sha256.
-# The formal checks (scripts/verify.sh, docs/verification.md) install their own: tla2tools.jar is
-# fetched and checked against ci/tools.sha256 (stay on a release: v1.8.0 is a pre-release rebuilt
-# daily, so its checksum changes), and kani-verifier is installed by hand when a crate has harnesses
+# The formal checks (scripts/verify.sh, docs/verification.md) install their own: tlala is
+# fetched and checked against ci/tools.sha256, and kani-verifier is installed by hand when a crate has harnesses
 # (docs/verification.md).
 # brrrlift is a commit; which build of each Cranelift backend the machine image has is in the names in
 # ci/tools.sha256 (docs/machines.md#move-to-a-new-cranelift-backend).
@@ -27,7 +26,6 @@ zizmor                 1.33.1
 typos                  1.53.0    typos-cli
 lychee                 0.24.2    -
 cargo-shear            1.14.1
-tla2tools              1.7.4     -
 kani-verifier          0.68.0    -
 aeneas                 nightly-2026.12.17-ab0f217 -
 repo-rules             0.5.1     -

@@ -75,7 +75,7 @@ paths = [
     "scripts/ci/**",
 ]
 
-# TLC on the TLA+ safety configs, a step of `policy` (docs/verification.md).
+# tlala on the TLA+ safety configs, a step of `policy` (docs/verification.md).
 [check.tla]
 paths = [
     ".github/workflows/ci.yml",
