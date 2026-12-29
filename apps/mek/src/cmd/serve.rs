@@ -71,11 +71,15 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     // One trust store for the receiver that records an installation's first owner and the routes that read it.
     let people_stores =
         if github.is_some() || tokens.is_some() { Some(crate::backend::people_stores(&a.db, clock.clone())?) } else { None };
+    let mirrors = mirror_remote(&a.db, &clock)?;
     let (github, github_worker) = match github {
         Some(settings) => {
             let repositories: Vec<String> = settings.repositories().iter().map(ToString::to_string).collect();
             tracing::info!(?repositories, "GitHub App: taking deliveries at /github/webhook");
-            let (receiver, worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
+            let (receiver, mut worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
+            if let Some(remote) = &mirrors {
+                worker = worker.with_mirror_remote(remote.clone());
+            }
             // Whoever installs the App is the tenant's first owner (docs/platform.md).
             let receiver = match &people_stores {
                 Some((trust, _, _)) => receiver.with_founding(trust.clone(), mek_client::TokioSleeper),
@@ -328,10 +332,16 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             }
         })
     });
+    // The mirrors are filled from object storage before this mek takes over, while the one before still serves:
+    // only the local disk is written.
+    let warm_mirrors = mirrors.filter(|_| !served.is_empty()).map(|remote| (remote, served.clone()));
     let place = Arc::new(Place::new(crate::backend::holder(&a.db)?, std::env::var("FLY_MACHINE_ID").ok()));
     let taking = tokio::spawn({
-        let (place, stop) = (place.clone(), stopped());
+        let (place, stop, warm_stop) = (place.clone(), stopped(), stopped());
         async move {
+            if let Some((remote, repositories)) = warm_mirrors {
+                fill_mirrors(remote, repositories, warm_stop).await;
+            }
             // Before anything acts: the mek before has stopped appending by now, and no job is booked before the
             // volumes are.
             let before = async {
@@ -385,6 +395,47 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         let _ = i.await;
     }
     Ok(())
+}
+
+/// The longest a boot waits for the mirrors to fill from object storage before it takes over anyway.
+const WARM_LIMIT: Duration = Duration::from_mins(3);
+
+/// The mirrors in object storage, when `MEK_GIT_DIR`, `DATABASE_URL` and the bucket's variables are there
+/// (docs/hosting.md). Otherwise `None`, and the log names what is missing.
+fn mirror_remote(db: &DbArgs, clock: &mek_core::clock::SharedClock) -> anyhow::Result<Option<Arc<mek_git::remote::Remote>>> {
+    let Some(dir) = std::env::var_os("MEK_GIT_DIR").filter(|dir| !dir.is_empty()) else { return Ok(None) };
+    let bucket = match mek_git::remote::bucket_from_env(|name| std::env::var(name).ok()) {
+        Ok(bucket) => bucket,
+        Err(variable) => {
+            tracing::info!(variable, "the git mirrors are kept on this disk only: not set or malformed");
+            return Ok(None);
+        }
+    };
+    let Some(manifest) = crate::backend::git_manifest(db)? else {
+        tracing::info!(variable = "DATABASE_URL", "the git mirrors are kept on this disk only: not set");
+        return Ok(None);
+    };
+    tracing::info!(?bucket, "the git mirrors are kept in this bucket too");
+    let http = Arc::new(mek_git::remote::http_client()?);
+    Ok(Some(Arc::new(mek_git::remote::Remote::new(mek_git::Store::new(dir.into()), bucket, http, manifest, clock.clone()))))
+}
+
+/// Fills each repository's mirror from object storage, for at most [`WARM_LIMIT`]. What is still going on then
+/// goes on: the mirror job of that repository waits for it.
+async fn fill_mirrors(remote: Arc<mek_git::remote::Remote>, repositories: Vec<String>, stop: impl Future<Output = ()>) {
+    let filling = tokio::spawn(async move {
+        for name in repositories.iter().filter_map(|r| mek_git::Name::parse(r)) {
+            drop(remote.begin(&name).await);
+        }
+    });
+    tokio::select! {
+        filled = tokio::time::timeout(WARM_LIMIT, filling) => {
+            if filled.is_err() {
+                tracing::warn!(limit_s = WARM_LIMIT.as_secs(), "the mirrors are still filling: taking over without waiting");
+            }
+        }
+        () = stop => {}
+    }
 }
 
 /// The App's receiver and worker, with the database's stores when there is one, and the process

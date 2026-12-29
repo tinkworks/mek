@@ -1,6 +1,6 @@
 [package]
 name = "mek-git"
-description = "The git data mek keeps: one bare repository per repository, fetched from its remote, each step timed."
+description = "The git data mek keeps: one bare repository per repository, fetched from its remote, and kept in object storage."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,13 +13,28 @@ publish.workspace = true
 [lib]
 doctest = false
 
+[features]
+# `PgManifest`, the manifest on Postgres (migration 000035_git_manifests).
+postgres = ["dep:mek-db", "mek-db/postgres", "tokio/time"]
+# `mek_git::fake` (a bucket in memory) and the Manifest contract suite, for other crates' tests.
+fake = []
+
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+mek-client.workspace = true
 mek-core.workspace = true
+mek-db = { workspace = true, optional = true }
+ring.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
 
 [dev-dependencies]
 mek-testkit.workspace = true
+tear-pbt.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

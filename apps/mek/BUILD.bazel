@@ -84,6 +84,7 @@ rust_test(
         "//crates/mek-client",
         "//crates/mek-core",
         "//crates/mek-db",
+        "//crates/mek-git",
         "//crates/mek-github",
         "//crates/mek-jobs",
         "//crates/mek-machines",

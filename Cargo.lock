@@ -1487,6 +1487,7 @@ dependencies = [
  "mek-core",
  "mek-telemetry",
  "mek-tls",
+ "ring",
  "serde",
  "serde_json",
  "thiserror",
@@ -1540,9 +1541,17 @@ name = "mek-git"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bytes",
+ "http",
+ "mek-client",
  "mek-core",
+ "mek-db",
  "mek-testkit",
+ "ring",
+ "tear-pbt",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

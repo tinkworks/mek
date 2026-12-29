@@ -84,6 +84,17 @@ pub(crate) fn holder(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_runs::hand
     Ok(None)
 }
 
+/// Which packs and refs each repository has in object storage, or `None` without a database, where nothing
+/// would outlive the machine to say what is there.
+pub(crate) fn git_manifest(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_git::manifest::Manifest>>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Some(Arc::new(mek_git::manifest::PgManifest::new(p))));
+    }
+    Ok(None)
+}
+
 /// Where main's Actions runs and their coverage are kept: Postgres when `DATABASE_URL` is set,
 /// otherwise in memory, and lost at a restart. It connects only when a `workflow_run` delivery arrives.
 pub(crate) fn main_run_store(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_runs::MainRuns>>> {

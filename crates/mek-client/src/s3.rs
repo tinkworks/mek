@@ -1,9 +1,9 @@
-//! The object store a fetch phase's cache lives in (#230): any S3-compatible bucket, Cloudflare R2 first.
+//! Signed URLs for an S3-compatible object store, Cloudflare R2 first: the fetch phase's cache (#230,
+//! mek-machines) and the git mirrors' packs (mek-git).
 //!
-//! mek never carries the cache's bytes. It signs short-lived URLs (AWS Signature Version 4, query
-//! string form) for one object each, puts them in the job's spec, and the machine talks to the bucket
-//! itself. A URL opens one object for one method until it expires, so a machine can read and write
-//! only the keys its job was given.
+//! mek signs short-lived URLs (AWS Signature Version 4, query string form) for one object each: a machine
+//! given one talks to the bucket itself, and mek sends its own with [`crate::HttpClient`]. A URL opens one
+//! object for one method until it expires. A URL is a password while it lives: never log one.
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::fmt::Write as _;
@@ -50,15 +50,26 @@ impl Bucket {
         let mut values = ENV.iter().map(|name| get(name).filter(|v| !v.is_empty()).ok_or(*name));
         let mut next = || values.next().unwrap_or(Err("MEK_CACHE_ENDPOINT"));
         let (endpoint, bucket, key_id, secret) = (next()?, next()?, next()?, next()?);
-        let host = endpoint.strip_prefix("https://").ok_or("MEK_CACHE_ENDPOINT")?;
-        if host.is_empty() || host.contains(['/', '?', '#', '@', ' ']) {
+        if !Bucket::endpoint_reads(&endpoint) {
             return Err("MEK_CACHE_ENDPOINT");
         }
-        if bucket.is_empty() || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.') {
+        if !Bucket::name_reads(&bucket) {
             return Err("MEK_CACHE_BUCKET");
         }
         let region = get("MEK_CACHE_REGION").filter(|r| !r.is_empty()).unwrap_or_else(|| "auto".to_owned());
         Ok(Bucket { endpoint, bucket, region, key_id, secret })
+    }
+
+    /// Whether `endpoint` is `https://` and a host, with no path, query or user.
+    #[must_use]
+    pub fn endpoint_reads(endpoint: &str) -> bool {
+        endpoint.strip_prefix("https://").is_some_and(|host| !host.is_empty() && !host.contains(['/', '?', '#', '@', ' ']))
+    }
+
+    /// Whether `bucket` is a bucket's name: lower-case letters, digits, `-` and `.`.
+    #[must_use]
+    pub fn name_reads(bucket: &str) -> bool {
+        !bucket.is_empty() && bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
     }
 
     /// A URL that lets its holder `method` (`GET`, `PUT` or `HEAD`) the object `key` until `expires` after

@@ -127,11 +127,11 @@ The only paths that may use `unsafe`; a new one: docs/unsafe-boundaries.md.
 - `crates/mek-accounts` — accounts (docs/accounts.md).
 - `crates/mek-classify` — which CI jobs a change needs (`ci-verdict.toml`), per-job inputs, audit of files tests read (`ci/runtime-reads.txt`).
 - `crates/mek-cli` — `mek run`, `pr`, `mcp` and `hook` (signed edit records for provenance): one table of operations, the GitHub backend, limits on what agents change, tokens, text from strangers.
-- `crates/mek-client` — `HttpClient` (custom TCP+TLS connector, ALPN h2), `loadgen`.
+- `crates/mek-client` — `HttpClient` (own TCP+TLS, ALPN h2), `loadgen`, S3.
 - `crates/mek-core` — clock, idgen, random, retry, circuitbreaker, ratelimit, kv, eventbus, paginator, stats, wait.
 - `crates/mek-db` — Postgres pool + TLS (feature `postgres`), migrations, `ValkeyCache` (feature `valkey`).
 - `crates/mek-fake` — the twin.
-- `crates/mek-git` — git mirrors (#51).
+- `crates/mek-git` — git mirrors (#51), R2.
 - `crates/mek-github` — GitHub App: webhook, API, `Cargo.lock` check, pipelines (`mek/pull-request.js`) and check `mek`, main's Actions runs, fake GitHub.
 - `crates/mek-github-app` — webhook signatures, App key and JWT, also waaagh's.
 - `crates/mek-jobs` — background jobs: `MemStore`, `PgStore` (feature `postgres`), `Runner`, the `Store` contract suite.
