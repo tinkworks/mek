@@ -114,8 +114,10 @@ mod tests {
         fn new(name: &str) -> Self {
             let scratch = mek_testkit::Scratch::new(name);
             let at = |dir: &str| scratch.path().join(dir);
-            let env = vec![
+            let mut env = vec![
                 ("HOME", at("home")),
+                // Go's telemetry goes here on Linux, before it looks at `HOME`.
+                ("XDG_CONFIG_HOME", at("config")),
                 ("GOCACHE", at("cache")),
                 ("GOENV", PathBuf::from("off")),
                 ("GOFLAGS", PathBuf::new()),
@@ -124,6 +126,10 @@ mod tests {
                 ("GOTOOLCHAIN", PathBuf::from("local")),
                 ("GOWORK", PathBuf::from("off")),
             ];
+            // Go takes an empty one for unset.
+            for name in ["CGO_ENABLED", "GO111MODULE", "GOARCH", "GOEXPERIMENT", "GOOS", "GOROOT"] {
+                env.push((name, PathBuf::new()));
+            }
             Fixture { scratch, env }
         }
 
