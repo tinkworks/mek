@@ -11,6 +11,7 @@ use mek_ux::wire;
 use rune::{Cx, El, ScrollSpec, Tx, Waker, col, el, row, text};
 
 use crate::activity::Status;
+use crate::marks::{self, Kind};
 use crate::ui::{self, Btn, Pal, t};
 use crate::{BASE, State};
 
@@ -493,17 +494,26 @@ fn run_page(real: &Real, repo: &str, detail: &wire::RunDetail, p: &Pal) -> El {
         c = c.child(link(format!("job-{}", job.id), &job.conclusion, job.name.clone(), line, to, p));
     }
     if !detail.summary.is_empty() {
-        c = c.child(note("real-summary", detail.summary.clone(), p));
+        c = c.child(written("real-summary", &detail.summary, p));
     }
     c
 }
 
-/// Text as it was written, in the code font, in pieces small enough to lay out.
+/// What a summary says, without its marks ([`marks`]), in pieces small enough to lay out.
 fn written(key: &'static str, what: &str, p: &Pal) -> El {
-    let mut c = col().key(key).w_full();
-    let lines: Vec<&str> = what.lines().collect();
-    for piece in lines.chunks(LINES) {
-        c = c.child(text(piece.join("\n")).font(ui::mono()).color(p.ink).wrap().selectable(true).w_full());
+    let mut c = col().key(key).w_full().gap(ui::sp::X3);
+    for (kind, said) in marks::blocks(what) {
+        let font = match kind {
+            Kind::Heading => ui::strong(),
+            Kind::Plain => ui::body(),
+            Kind::Code => ui::mono(),
+        };
+        let mut block = col().w_full();
+        let lines: Vec<&str> = said.split('\n').collect();
+        for piece in lines.chunks(LINES) {
+            block = block.child(text(piece.join("\n")).font(font).color(p.ink).wrap().selectable(true).w_full());
+        }
+        c = c.child(block);
     }
     c
 }
