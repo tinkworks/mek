@@ -608,13 +608,13 @@ impl<H: Http> FlyProvider<H> {
             // Before the start: the machine's first question has its answer.
             board.seat(&id.0, &job.id);
             if seatable(&m, &config) {
-                // Before the job ends, which may be in a later mek: this start updates no config.
-                let held = config["metadata"][slots::BAZEL_KEY] == label_of(true);
-                if held && m.output_base() != Some(true) {
-                    let ((), started) = tokio::join!(self.record_output_base(&id, true), self.start_seated(&id, &m.instance_id, job));
-                    return started;
+                let started = self.start_seated(&id, &m.instance_id, job).await?;
+                // Before the job ends, which may be in a later mek: this start updates no config. After the job's label,
+                // never beside it: both write the machine's metadata.
+                if config["metadata"][slots::BAZEL_KEY] == label_of(true) && m.output_base() != Some(true) {
+                    self.record_output_base(&id, true).await;
                 }
-                return self.start_seated(&id, &m.instance_id, job).await;
+                return Ok(started);
             }
         }
         let update = json!({ "config": config, "skip_launch": true });
@@ -2002,8 +2002,10 @@ mod tests {
         let before = lock(&fly.sent).len();
         assert_eq!(ready(p.start(&job)), Ok(MachineId(id.to_owned())));
         let sent = lock(&fly.sent).clone();
-        let said = sent[before..].iter().find(|s| s.1.ends_with("/metadata/mek_bazel")).expect("said");
-        assert_eq!(body(said), json!({ "value": "1" }));
+        let calls: Vec<&str> =
+            sent[before..].iter().filter(|s| s.0 == Method::POST).filter_map(|s| s.1.rsplit_once(id)).map(|s| s.1).collect();
+        assert_eq!(calls, ["/metadata/mek_job", "/start", "/metadata/mek_bazel"], "one write of the metadata after the other");
+        assert_eq!(body(sent.last().expect("sent")), json!({ "value": "1" }));
         assert!(sent[before..].iter().all(|s| s.0 != Method::POST || !s.1.ends_with(&format!("/machines/{id}"))), "still no update");
     }
 

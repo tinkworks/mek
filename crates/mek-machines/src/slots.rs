@@ -395,12 +395,14 @@ impl Slots {
     pub fn note(&self, machine: &str, holds: bool) {
         let mut held = mek_core::clock::lock(&self.held);
         if let Some(slot) = held.values_mut().flatten().find(|s| s.busy && s.machine.as_deref() == Some(machine)) {
-            slot.unrecorded |= holds || slot.bazel == Some(true);
+            // Not known reads as not holding one, on the machine as here.
+            slot.unrecorded |= holds != (slot.bazel == Some(true));
             slot.bazel = Some(holds);
         }
     }
 
-    /// What `machine`'s metadata is to say of its slot, once after each [`Slots::note`] that changes what it says.
+    /// What `machine`'s metadata is to say of its slot, once after a [`Slots::note`] that changed whether the slot holds an
+    /// output base; `None` otherwise. A `bazel` job's start writes its own.
     #[must_use]
     pub fn to_record(&self, machine: &str) -> Option<bool> {
         let mut held = mek_core::clock::lock(&self.held);
@@ -694,6 +696,8 @@ mod tests {
         assert_eq!(slots.to_record("m"), None, "nothing to say of a slot that never had one");
         slots.note("m", true);
         assert_eq!((slots.to_record("m"), slots.to_record("m")), (Some(true), None));
+        slots.note("m", true);
+        assert_eq!(slots.to_record("m"), None, "it says so already");
         slots.note("m", false);
         assert_eq!(slots.to_record("m"), Some(false));
         slots.release(&taken, false);
@@ -752,11 +756,10 @@ mod tests {
                         let taken = &running[pick];
                         let machine = format!("m{}", taken.n);
                         slots.placed(taken, &machine);
+                        let held = slots.holds_bazel("o/r", taken.n) == Some(true);
                         slots.note(&machine, flag);
                         model[usize::from(taken.n)] = Some(flag);
-                        if let Some(said) = slots.to_record(&machine) {
-                            assert_eq!(said, flag);
-                        }
+                        assert_eq!(slots.to_record(&machine), (flag != held).then_some(flag), "written only on a change");
                     }
                     3 => {
                         let n = arg % COUNT;
