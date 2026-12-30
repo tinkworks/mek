@@ -141,7 +141,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            let report = Report { ending: Ending::Broken, exit: None, summary: format!("{e:#}"), phases, parts: None };
+            let report = Report { ending: Ending::Broken, exit: None, summary: format!("{e:#}"), phases, parts: None, output_base: output_base() };
             return mek.report(&report).await;
         }
     };
@@ -166,7 +166,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             Ok(proxy) => Some(proxy),
             Err(e) => {
                 let summary = format!("the remote cache's proxy didn't start: {e:#}");
-                return mek.report(&Report { ending: Ending::Broken, exit: None, summary, phases, parts: None }).await;
+                return mek.report(&Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base() }).await;
             }
         },
         None => None,
@@ -182,7 +182,12 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     phases.run_ms = ms(running.elapsed());
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
-    mek.report(&Report { ending, exit, summary, phases, parts }).await
+    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base() }).await
+}
+
+/// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume.
+fn output_base() -> Option<bool> {
+    job_cache().map(|cache| room::has_output_base(&cache))
 }
 
 /// Runs what the job asks for, its command or its [`parts`]: how it ended, and how each part did.

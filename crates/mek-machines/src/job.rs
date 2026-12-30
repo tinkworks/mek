@@ -314,6 +314,10 @@ pub struct Report {
     /// How each of [`Spec::parts`] ended, when the job had any and got as far as running them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<Parts>,
+    /// On a warm slot, whether its volume holds Bazel's output base when the job ends ([`crate::slots`]). `None` where
+    /// there is no volume, and from a `mek job` of before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_base: Option<bool>,
 }
 
 /// The token for job `id` under `secret`, as lowercase hex.
@@ -412,7 +416,7 @@ mod tests {
         assert!(json.contains(r#""put":"https://x/y""#) && !json.contains(r#""get""#), "{json}");
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), handed);
         let report =
-            Report { ending: Ending::TimedOut, exit: None, summary: "killed at 30 min".to_owned(), phases: Phases::default(), parts: None };
+            Report { ending: Ending::TimedOut, exit: None, summary: "killed at 30 min".to_owned(), phases: Phases::default(), parts: None, output_base: None };
         let json = serde_json::to_string(&report).expect("json");
         assert!(json.contains(r#""ending":"timed_out""#));
         assert_eq!(serde_json::from_str::<Report>(&json).expect("back"), report);

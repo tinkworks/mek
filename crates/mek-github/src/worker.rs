@@ -2156,8 +2156,7 @@ pub(crate) mod tests {
                 exit: Some(if ending == mek_machines::job::Ending::Passed { 0 } else { 101 }),
                 summary: "nextest ran".to_owned(),
                 phases: mek_machines::job::Phases::default(),
-                parts: None,
-            });
+                parts: None, output_base: None });
             let done = mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),
                 machine: mek_machines::MachineId("m1".to_owned()),
@@ -2227,8 +2226,7 @@ pub(crate) mod tests {
                     "nextest ran".to_owned()
                 },
                 phases: mek_machines::job::Phases::default(),
-                parts: None,
-            });
+                parts: None, output_base: None });
             let done = mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),
                 machine: mek_machines::MachineId("m1".to_owned()),

@@ -255,8 +255,7 @@ mod tests {
                 exit: Some(0),
                 summary: String::new(),
                 phases: crate::job::Phases::default(),
-                parts: None
-            }
+                parts: None, output_base: None }
         ));
         woken.await;
         assert_eq!(board.log_from("job1", 11, 3), Some((Vec::new(), true)), "the report has come");

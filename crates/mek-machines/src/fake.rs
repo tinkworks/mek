@@ -23,6 +23,8 @@ struct Machine {
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// Each [`Provider::note_output_base`], in order.
+    noted: Vec<(MachineId, bool)>,
     machines: BTreeMap<MachineId, Machine>,
     next: u64,
     fail_starts: u32,
@@ -121,6 +123,11 @@ impl FakeProvider {
         lock(&self.inner).machines.remove(id);
     }
 
+    /// What was noted of machines' output bases ([`Provider::note_output_base`]).
+    pub fn noted(&self) -> Vec<(MachineId, bool)> {
+        lock(&self.inner).noted.clone()
+    }
+
     /// The machines that are running.
     pub fn running(&self) -> Vec<MachineId> {
         lock(&self.inner).machines.iter().filter(|(_, m)| m.stopped.is_none()).map(|(id, _)| id.clone()).collect()
@@ -141,6 +148,10 @@ impl FakeProvider {
 }
 
 impl Provider for FakeProvider {
+    fn note_output_base(&self, machine: &MachineId, holds: bool) {
+        lock(&self.inner).noted.push((machine.clone(), holds));
+    }
+
     fn start(&self, job: &Job) -> impl Future<Output = Result<MachineId, ProviderError>> + Send {
         // As Fly's provider does for each call, so a dispatch's timing names it.
         crate::provider::note_step("create", 0);

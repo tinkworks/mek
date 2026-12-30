@@ -465,12 +465,29 @@ impl<H: Http> FlyProvider<H> {
         if let Some((name, volume)) = slot {
             config["auto_destroy"] = json!(false);
             config["metadata"][slots::SLOT_KEY] = json!(name);
+            // An update replaces the metadata, so what is known of the slot's output base goes on again.
+            if let Some(holds) = self.output_base_of(job, name) {
+                config["metadata"][slots::BAZEL_KEY] = json!(label_of(holds));
+            }
             if let Some(volume) = volume {
                 config["env"]["MEK_JOB_CACHE"] = json!(slots::MOUNT);
                 config["mounts"] = json!([{ "volume": volume, "path": slots::MOUNT }]);
             }
         }
         Ok(config)
+    }
+
+    /// Whether slot `name` holds Bazel's output base once `job` has started on it; `None` when that isn't known.
+    fn output_base_of(&self, job: &Job, name: &str) -> Option<bool> {
+        let slots = self.slots.as_ref()?;
+        let (repo, pool) = (slots.plans().keys(), job.pool.as_ref());
+        let (repo, n) = repo
+            .filter_map(|repo| (0..slots::MAX_COUNT).find(|n| slots::name(repo, *n) == name).map(|n| (repo, n)))
+            .next()?;
+        if pool.is_some_and(|p| slots::is_bazel(&p.kind)) {
+            return Some(true);
+        }
+        slots.holds_bazel(repo, n)
     }
 
     /// Makes a machine from `body` and starts it.
@@ -555,6 +572,10 @@ impl<H: Http> FlyProvider<H> {
         };
         let id = MachineId(m.id.clone());
         check_id(&id).map_err(refused)?;
+        // A job placed before this mek read the slots' machines: what the machine says stands, not nothing.
+        if let Some((slots, holds)) = self.slots.as_ref().zip(m.output_base()) {
+            slots.restore(&taken.repo, taken.n, holds);
+        }
         let volume = match taken.gb {
             0 => None,
             _ => Some(m.volume().ok_or_else(|| ProviderError::Refused(format!("slot machine {id} has no volume")))?.to_owned()),
@@ -588,6 +609,12 @@ impl<H: Http> FlyProvider<H> {
             // Before the start: the machine's first question has its answer.
             board.seat(&id.0, &job.id);
             if seatable(&m, &config) {
+                // Before the job ends, which may be in a later mek: this start updates no config.
+                let held = config["metadata"][slots::BAZEL_KEY] == label_of(true);
+                if held && m.output_base() != Some(true) {
+                    let (_, started) = tokio::join!(self.record_output_base(&id, true), self.start_seated(&id, &m.instance_id, job));
+                    return started;
+                }
                 return self.start_seated(&id, &m.instance_id, job).await;
             }
         }
@@ -732,6 +759,17 @@ impl<H: Http> FlyProvider<H> {
         }
     }
 
+    /// Puts on machine `id` whether its slot holds Bazel's output base. One that didn't go on is only logged: a later
+    /// mek then places its jobs without knowing.
+    async fn record_output_base(&self, id: &MachineId, holds: bool) {
+        let path = format!("/{id}/metadata/{}", slots::BAZEL_KEY);
+        match self.call(Method::POST, &path, Some(json!({ "value": label_of(holds) }))).await {
+            Ok(a) if (200..300).contains(&a.status) => {}
+            Ok(a) => tracing::warn!(machine = %id, status = a.status, "what the slot holds didn't go on the machine"),
+            Err(e) => tracing::warn!(machine = %id, error = %e, "what the slot holds didn't go on the machine"),
+        }
+    }
+
     /// Starts machine `id` after an update that answered `updated`. Fly answers 412 to a start while the update
     /// is still being applied (a new image is pulled then, which takes seconds): this waits up to `timeout_secs`
     /// for the updated machine to be stopped, by its new instance id, and starts it once more.
@@ -813,6 +851,12 @@ impl<H: Http> FlyProvider<H> {
 }
 
 impl<H: Http> Provider for FlyProvider<H> {
+    fn note_output_base(&self, machine: &MachineId, holds: bool) {
+        if let Some(slots) = &self.slots {
+            slots.note(&machine.0, holds);
+        }
+    }
+
     async fn start(&self, job: &Job) -> Result<MachineId, ProviderError> {
         if !is_job_id(&job.id) {
             return Err(ProviderError::Refused(format!("not a job id: {:?}", job.id)));
@@ -882,13 +926,22 @@ impl<H: Http> Provider for FlyProvider<H> {
     async fn stop(&self, id: &MachineId) -> Result<(), ProviderError> {
         check_id(id)?;
         // A slot's machine stops itself after its job; the slot is free for the next one, which waits for it.
+        let record = self.slots.as_ref().and_then(|s| s.to_record(&id.0));
         if let Some((slots, taken)) = self.slots.as_ref().and_then(|s| Some((s, s.of_machine(&id.0)?))) {
             slots.release(&taken, false);
         }
         if let Some((spares, taken)) = self.spares.as_ref().and_then(|s| Some((s, s.of_machine(&id.0)?))) {
             spares.release(&taken, false);
         }
-        let a = self.call(Method::POST, &format!("/{id}/stop"), None).await?;
+        let path = format!("/{id}/stop");
+        let stop = self.call(Method::POST, &path, None);
+        let recorded = async {
+            if let Some(holds) = record {
+                self.record_output_base(id, holds).await;
+            }
+        };
+        let (a, ()) = tokio::join!(stop, recorded);
+        let a = a?;
         match a.status {
             200 => Ok(()),
             404 => Err(ProviderError::Unknown(id.clone())),
@@ -958,6 +1011,11 @@ impl<H: Http> List for FlyProvider<H> {
             Err(e) => Err(e),
         }
     }
+}
+
+/// What [`slots::BAZEL_KEY`] says.
+fn label_of(holds: bool) -> &'static str {
+    if holds { "1" } else { "0" }
 }
 
 /// Whether machine `m` already has what `config` asks for, so it can start for a job without an update: the same
@@ -1112,6 +1170,11 @@ struct Event {
 }
 
 impl Machine {
+    /// What [`slots::BAZEL_KEY`] says of its slot; `None` when it doesn't.
+    fn output_base(&self) -> Option<bool> {
+        self.metadata(slots::BAZEL_KEY).map(|v| v == label_of(true))
+    }
+
     fn metadata(&self, key: &str) -> Option<&str> {
         self.config.as_ref()?.metadata.get(key).map(String::as_str)
     }
@@ -1893,6 +1956,56 @@ mod tests {
         let base = format!("https://api.machines.dev/v1/apps/simee-runners/machines/{id}");
         let tail: Vec<String> = sent[sent.len() - 2..].iter().map(|s| s.1.clone()).collect();
         assert_eq!(tail, [format!("{base}/wait?state=stopped&timeout={UPDATE_WAIT_SECS}&instance_id=01HMVX"), format!("{base}/start")]);
+    }
+
+    /// A seated start updates no config, so it says on the machine itself that a `bazel` job's slot holds an output base.
+    #[test]
+    fn a_seated_bazel_start_says_on_the_machine_what_the_slot_will_hold() {
+        let (fly, _, p, _slots) = slotted();
+        let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+        let p = p.with_seats(board.clone(), "https://mek.example");
+        let id = "5683d920b1e08e";
+        let spec = |job: &str| crate::job::Spec {
+            id: job.to_owned(),
+            function: "lint".to_owned(),
+            source: crate::job::Source::Tarball { url: "u".to_owned(), token: "t".to_owned(), commit: "c".to_owned() },
+            workspace: String::new(),
+            prepare: vec![],
+            fetch: crate::fetch::Fetch::default(),
+            argv: vec!["true".to_owned()],
+            env: std::collections::BTreeMap::new(),
+            time_limit_secs: 60,
+            overlay: Vec::new(),
+            git: false,
+            packages: None,
+            network: crate::job::Network::None,
+            handoff: None,
+            round: 0,
+            parts: Vec::new(),
+        };
+        let _job = board.post(spec("job2"));
+        fly.answer(200, json!([slot_machine("stopped")]));
+        fly.answer(200, json!({ "id": id }));
+        fly.answer(200, json!({ "ok": true }));
+        ready(p.start(&pooled("job2"))).expect("started");
+        let mut stopped = slot_machine("stopped");
+        stopped["config"] = body(&lock(&fly.sent)[1])["config"].clone();
+        fly.answer(200, json!({}));
+        ready(p.stop(&MachineId(id.to_owned()))).expect("stop");
+
+        let _job = board.post(spec("job3"));
+        let mut job = pooled("job3");
+        job.pool.as_mut().expect("a pool").kind = "bazel".to_owned();
+        fly.answer(200, stopped);
+        for _ in 0..3 {
+            fly.answer(200, json!({}));
+        }
+        let before = lock(&fly.sent).len();
+        assert_eq!(ready(p.start(&job)), Ok(MachineId(id.to_owned())));
+        let sent = lock(&fly.sent).clone();
+        let said = sent[before..].iter().find(|s| s.1.ends_with("/metadata/mek_bazel")).expect("said");
+        assert_eq!(body(said), json!({ "value": "1" }));
+        assert!(sent[before..].iter().all(|s| s.0 != Method::POST || !s.1.ends_with(&format!("/machines/{id}"))), "still no update");
     }
 
     #[test]

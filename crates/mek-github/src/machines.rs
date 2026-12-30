@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(board.spec(&new_id).map(|s| s.env.get("A").cloned()), Some(Some("2".to_owned())), "with this call's env");
         assert!(board.finish(
             &new_id,
-            Report { ending: Ending::Passed, exit: Some(0), summary: "ok".to_owned(), phases: Phases::default(), parts: None }
+            Report { ending: Ending::Passed, exit: Some(0), summary: "ok".to_owned(), phases: Phases::default(), parts: None, output_base: None }
         ));
         let done = running.await.expect("joined").expect("dispatched");
         assert_eq!(done.id, new_id);

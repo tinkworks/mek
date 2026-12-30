@@ -393,6 +393,9 @@ impl<P: List> Dispatcher<P> {
             // Nothing here holds it for this job, so it may work for another by now.
             self.ended(&id, &machine, size.cost(limit).unwrap_or(Cents(u64::MAX))).await
         } else {
+            if let Some(holds) = report.as_ref().and_then(|r| r.output_base) {
+                self.provider.note_output_base(&machine, holds);
+            }
             let _ = self.provider.stop(&machine).await;
             Ok(self.provider.status(&machine).await.map_or_else(|_| seen(), |status| status.cost))
         };
@@ -490,7 +493,7 @@ mod tests {
     }
 
     fn passed() -> Report {
-        Report { ending: Ending::Passed, exit: Some(0), summary: "ok".to_owned(), phases: Phases::default(), parts: None }
+        Report { ending: Ending::Passed, exit: Some(0), summary: "ok".to_owned(), phases: Phases::default(), parts: None, output_base: None }
     }
 
     /// The machine: once it is running, it reads its spec, logs, waits `took` and reports.
@@ -521,9 +524,20 @@ mod tests {
         assert_eq!(done.cost, Cents(9), "an hour of performance-2x");
         assert_eq!(done.timing.start_steps, "create 0.00 s", "the provider's calls while it started the machine");
         assert!(w.provider.running().is_empty(), "the machine is stopped");
+        assert_eq!(w.provider.noted(), [], "a report that says nothing of an output base");
         assert!(w.board.spec(&done.id).is_none(), "the board forgets the job");
         let booked = w.bookings.get(&done.id).await.expect("store").expect("booked");
         assert_eq!((booked.closed, booked.cost, booked.machine), (true, Some(Cents(9)), Some(done.machine.0.clone())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_report_says_of_the_output_base_reaches_the_provider() {
+        let w = world(100).await;
+        let d = w.dispatcher.clone();
+        let run = tokio::spawn(async move { d.run(request(600)).await });
+        machine(&w, Duration::from_secs(1), Some(Report { output_base: Some(true), ..passed() })).await;
+        let done = run.await.expect("joined").expect("dispatched");
+        assert_eq!(w.provider.noted(), [(done.machine, true)]);
     }
 
     #[tokio::test(start_paused = true)]

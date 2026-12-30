@@ -64,9 +64,19 @@ impl<H: Http> FlyProvider<H> {
     async fn reconciled(&self, destroys: bool) -> Result<Reconciled, ProviderError> {
         let volumes: Vec<Volume> = self.volumes().await?.into_iter().filter(|v| slots::of_volume(&v.name).is_some()).collect();
         let mut done = Reconciled::default();
-        if let Some(slots) = self.slots.as_ref().filter(|s| destroys && !s.plans().is_empty()) {
-            let machines = self.slot_machines().await?;
-            self.reconcile_slots(slots, &volumes, &machines, &mut done).await;
+        if let Some(slots) = self.slots.as_ref().filter(|s| !s.plans().is_empty()) {
+            match self.slot_machines().await {
+                Ok(machines) => {
+                    restore(slots, &machines);
+                    if destroys {
+                        self.reconcile_slots(slots, &volumes, &machines, &mut done).await;
+                    }
+                }
+                Err(e) if destroys => return Err(e),
+                Err(e) => {
+                    tracing::warn!(error = %e, "couldn't list the slots' machines: what they hold isn't known until a job ends on each");
+                }
+            }
         }
         let gone: BTreeSet<&str> = done.volumes.iter().map(String::as_str).collect();
         done.left = volumes.iter().filter(|v| !gone.contains(v.id.as_str())).map(|v| (v.name.clone(), v.size_gb)).collect();
@@ -110,7 +120,11 @@ impl<H: Http> FlyProvider<H> {
                     };
                     let on_wrong: Vec<&Machine> =
                         on_slot.into_iter().filter(|m| m.volume().is_some_and(|id| wrong.iter().any(|v| v.id == id))).collect();
+                    let before = done.volumes.len();
                     self.clear(name, &on_wrong, &wrong, done).await;
+                    if done.volumes.len() > before {
+                        slots.emptied(&taken);
+                    }
                     slots.release(&taken, true);
                 }
             }
@@ -194,6 +208,18 @@ impl<H: Http> FlyProvider<H> {
         match a.status {
             200 | 404 => Ok(()),
             s => Err(ProviderError::Failed(format!("destroying volume {id} answered {s}{}", super::reason(&a.body)))),
+        }
+    }
+}
+
+/// Tells `slots` what the machines of `machines` say their slots hold.
+fn restore(slots: &slots::Slots, machines: &[Machine]) {
+    let planned = planned(slots);
+    for m in machines {
+        if let Some((repo, n, _)) = m.metadata(slots::SLOT_KEY).and_then(|name| planned.get(name))
+            && let Some(holds) = m.output_base()
+        {
+            slots.restore(repo, *n, holds);
         }
     }
 }

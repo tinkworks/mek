@@ -55,8 +55,7 @@ impl crate::Machines for Grouped {
             exit: None,
             summary: "the machine's".to_owned(),
             phases: Phases::default(),
-            parts: Some(Parts { mark: "m".to_owned(), ended }),
-        });
+            parts: Some(Parts { mark: "m".to_owned(), ended }), output_base: None });
         Box::pin(async move {
             Ok(Done {
                 id: "job00001".to_owned(),
