@@ -789,6 +789,31 @@ fn plan_reach(arguments: &Value) -> bool {
     options_of(arguments).and_then(|fields| fields.get("reach")) == Some(&Value::Bool(true))
 }
 
+/// The most uncovered files a strict `plan` names, as ci-verdict's command does.
+const UNCOVERED_SHOWN: usize = 100;
+
+/// GitHub's compare lists at most this many files, so a list this long may not be all of them.
+const COMPARE_FILES: usize = 300;
+
+/// Whether a change to `path` changes the pipeline file, `plan`'s "own config": the file, or a folder of it
+/// (a link or a submodule changes under its own name).
+fn is_own_config(path: &str) -> bool {
+    FILE.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether a strict config would refuse `path`: no pattern covers it, and it isn't the pipeline file.
+fn uncovered(config: &ci_verdict::Config, path: &str) -> bool {
+    !config.covers(path) && !is_own_config(path)
+}
+
+/// What `strict: true` finds, as ci-verdict's command finds it.
+enum Strict {
+    /// The files without a rule, sorted: none, and the plan passes.
+    Uncovered(Vec<String>),
+    /// The merge's files couldn't all be listed, so nothing says which are still there.
+    Unlisted,
+}
+
 /// The changed paths that can reach a crate: those `plan`'s `nothing` doesn't cover, matched as ci-verdict
 /// matches them. A config with no `nothing` keeps every path.
 fn reaching_paths(arguments: &Value, changed: &[String]) -> Result<Vec<String>, String> {
@@ -2107,7 +2132,15 @@ impl Context<'_> {
             // pages of 100, each page within the largest answer mek reads), and the digest streams them.
             "plan" => {
                 let mut facts: Vec<(String, String)> = vec![("mek".to_owned(), MEK_VERSION.to_owned())];
-                for name in self.changed_files().await? {
+                let changed = self.changed_files().await?;
+                if let Ok(config) = plan_config(arguments) {
+                    // Which changed files are still there isn't in their names: a strict answer also has these.
+                    match self.strict_plan(&config, &changed).await? {
+                        Strict::Uncovered(paths) => facts.extend(paths.into_iter().map(|path| ("uncovered".to_owned(), path))),
+                        Strict::Unlisted => return Ok(None),
+                    }
+                }
+                for name in changed {
                     facts.push(("changed".to_owned(), name));
                 }
                 // With `reach`, the answer also reads the workspace's manifests and `Cargo.lock` at the merge,
@@ -2583,6 +2616,30 @@ impl Context<'_> {
         work.await.unwrap_or_else(|_| (Platforms::Everything("mek's scan of the sources stopped".to_owned()), BTreeMap::new()))
     }
 
+    /// The files `config`'s `strict` refuses, as ci-verdict's command finds them: the `changed` files the merge
+    /// still has that no pattern covers, or every file of the merge when the pipeline file changed (which can
+    /// take the rule of a file that didn't), or when the changed files may not all be listed. The tree is listed
+    /// only when a changed file has no rule or every file is checked. Main's own run has no change, so nothing
+    /// is refused there.
+    async fn strict_plan(&self, config: &ci_verdict::Config, changed: &[String]) -> Result<Strict, Error> {
+        if !config.strict() || self.push {
+            return Ok(Strict::Uncovered(Vec::new()));
+        }
+        let every_file = changed.len() >= COMPARE_FILES || changed.iter().any(|path| is_own_config(path));
+        if !every_file && !changed.iter().any(|path| uncovered(config, path)) {
+            return Ok(Strict::Uncovered(Vec::new()));
+        }
+        let entries = match self.tree_entries(self.merge).await {
+            Ok(entries) => entries,
+            Err(Error::Answer { .. } | Error::Transport { source: mek_client::Error::TooLarge(_), .. }) => return Ok(Strict::Unlisted),
+            Err(error) => return Err(error),
+        };
+        let there: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        let checked: BTreeSet<&str> =
+            if every_file { there } else { changed.iter().map(String::as_str).filter(|path| there.contains(path)).collect() };
+        Ok(Strict::Uncovered(checked.into_iter().filter(|path| uncovered(config, path)).map(str::to_owned).collect()))
+    }
+
     /// Which named checks the change needs, and why: the changed files are what a compare of the
     /// target's newest commit with GitHub's merge lists (see [`InstallationApi::changed_files`]).
     async fn plan(&self, job: &Job) -> Result<Answer, Error> {
@@ -2605,8 +2662,33 @@ impl Context<'_> {
             value.insert("reach".to_owned(), reach);
             lines.extend(line);
         }
-        let summary = findings(&[("Plan", &lines)]);
-        Answer::new(Outcome::Passed, Value::Object(value), &summary).map_err(Error::Runs)
+        // A refused plan still says which checks the change needs: a file without a rule runs them all, so the
+        // jobs that wait on them run, and only `plan` and the verdict are red.
+        let (mut outcome, mut refusal) = (Outcome::Passed, String::new());
+        let (title, why) = match self.strict_plan(&config, &changed).await? {
+            Strict::Uncovered(paths) if paths.is_empty() => (None, Vec::new()),
+            Strict::Uncovered(paths) => {
+                let count = if paths.len() == 1 { "1 file has no rule".to_owned() } else { format!("{} files have no rule", paths.len()) };
+                let mut named: Vec<String> = paths.iter().take(UNCOVERED_SHOWN).cloned().collect();
+                if paths.len() > UNCOVERED_SHOWN {
+                    named.push(format!("and {} more", paths.len().saturating_sub(UNCOVERED_SHOWN)));
+                }
+                (Some(count), named)
+            }
+            Strict::Unlisted => (
+                Some("The files can't be listed".to_owned()),
+                vec!["mek couldn't list every file of the merge, so it can't check the files without a rule.".to_owned()],
+            ),
+        };
+        if let Some(title) = title {
+            outcome = Outcome::Failed;
+            let heading = format!("The config is strict: {title}. Add a pattern to a check's `paths`, `full` or `nothing`");
+            refusal = findings(&[(&heading, &why)]);
+            // A check of that name keeps its value.
+            value.entry("title").or_insert_with(|| json!(title));
+        }
+        let summary = refusal + &findings(&[("Plan", &lines)]);
+        Answer::new(outcome, Value::Object(value), &summary).map_err(Error::Runs)
     }
 
     /// `repo-rules.toml` at the merge, checked by repo-rules on the merge's files; the base a ratchet

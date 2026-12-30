@@ -260,6 +260,8 @@ struct State {
     parents: BTreeMap<String, Vec<String>>,
     /// The tree of a commit that has one of another's; a commit with no entry has a tree of its own, named by its id.
     trees: BTreeMap<String, String>,
+    /// Whether a recursive tree answers `truncated`, as GitHub does for one too large to list.
+    truncated: bool,
     files_read: Vec<String>,
     /// Every contents, tree and compare read, as `path@commit` or the call: what a skipped job must not add to.
     reads: Vec<String>,
@@ -595,6 +597,11 @@ impl FakeGithub {
         if let Some(pull) = lock(&self.state).pulls.get_mut(&number) {
             pull.changed = files.iter().map(|(name, previous)| ((*name).to_owned(), previous.map(str::to_owned))).collect();
         }
+    }
+
+    /// From now on every recursive tree is cut off.
+    pub fn truncate_trees(&self) {
+        lock(&self.state).truncated = true;
     }
 
     /// What a compare of `base...head`, two commits on one line, lists as changed: for a merge group.
@@ -946,7 +953,7 @@ impl State {
                 .iter()
                 .map(|(file, bytes)| json!({"path": *file, "type": "blob", "mode": "100644", "sha": blob_id(bytes)}))
                 .collect();
-            return ok(&json!({"sha": tree, "tree": listed, "truncated": false}));
+            return ok(&json!({"sha": tree, "tree": listed, "truncated": self.truncated}));
         }
         if let Some((range, query)) = path.strip_prefix("/compare/").and_then(|p| p.split_once('?')) {
             self.reads.push(format!("compare {range}"));
