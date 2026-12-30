@@ -30,7 +30,8 @@ pub fn worth_keeping(s: &State) -> bool {
 /// Keeps the view for the next visit's first frame, or forgets the last one when this view isn't
 /// one to open to: a frame of another view would show the wrong page first.
 pub fn keep(s: &mut State, tx: &mut Tx) {
-    if !worth_keeping(s) {
+    // Nothing read from the server is kept in the browser ([`crate::real`]).
+    if s.real.is_some() || !worth_keeping(s) {
         forget();
         return;
     }

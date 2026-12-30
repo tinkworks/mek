@@ -121,7 +121,7 @@ Python's `brotli`, Debian's `python3-brotli`):
 
 ```bash
 for theme in light dark; do
-  cargo run --config 'profile.dev.package."*".opt-level=0' -- --html target/first-$theme.html --theme $theme --html-widths 360,768,1024,1440 --html-template web/first-frame.html
+  cargo run --config 'profile.dev.package."*".opt-level=0' -- --scene live --html target/first-$theme.html --theme $theme --html-widths 360,768,1024,1440 --html-template web/first-frame.html
 done
 python3 web/finish.py target/web --first-light target/first-light.html --first-dark target/first-dark.html
 ```
@@ -129,19 +129,28 @@ python3 web/finish.py target/web --first-light target/first-light.html --first-d
 `mek serve --app-dir app/target/web` serves the build under `/app/`. `ci/Dockerfile` does all of this
 for the deployed image.
 
+## What it shows
+
+On the web, `/app/` shows the server's own records (`src/real.rs`): repositories, a repository's
+runs, a run's jobs and a job's log, read from `/api/app/` (`mek_ux::wire`), which answers only an
+admin signed in through Cloudflare Access (docs/access.md). It reads when a screen opens or a button
+is pressed, never on a timer. The other surfaces show sample data and say so: they are at
+`/app/?sample`, and are all the desktop app shows until it can sign in.
+
 ## First load
 
 The page never says "Loading" (owner, 2026-12-19): its first paint is the app.
 
 - `web/index.html` is mek's page, which `web/finish.py` fills. Before any wasm arrives it draws a
-  frame of the app as plain HTML and CSS. At `/app/` that is the Inbox, laid out by the desktop
-  build without a GPU (Rune's `--html`) at 360, 768, 1024 and 1440 points, in the theme the browser
-  asks for. Elsewhere it is the view this browser last left at that address, if any
-  (`src/first_frame.rs`: kept in `localStorage` when the page is hidden or left, one view, at most
-  384 KiB, never a split, a sheet or the palette). Rune swaps it for the live app at its first frame.
+  frame of the app as plain HTML and CSS. At `/app/` that is the repositories while they load, laid
+  out by the desktop build without a GPU (Rune's `--scene live --html`) at 360, 768, 1024 and 1440
+  points, in the theme the browser asks for. On a sample screen (`?sample`) it is the view this
+  browser last left at that address, if any (`src/first_frame.rs`: kept in `localStorage` when the
+  page is hidden or left, one view, at most 384 KiB, never a split, a sheet or the palette, and
+  nothing read from the server). Rune swaps it for the live app at its first frame.
 - The same script starts every download the app needs at once: main's wasm of the variant
   `loader.js` will pick (WebGPU when `navigator.gpu` is there), its JS, the chunk loader, the
-  manifest, `shared` and the opened surface's chunk. Without it they waited on the loader's GPU
+  manifest, `shared` and the chunk of a kept view. Without it they waited on the loader's GPU
   probe and then on each other.
 - `mek serve` sends a Brotli copy (quality 11) of every wasm, script, manifest and font to a
   browser that takes it, and gzip (level 9) to one that only takes gzip. Before, it gzipped each

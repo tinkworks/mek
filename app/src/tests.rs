@@ -2933,9 +2933,10 @@ fn the_page_agrees_with_the_app() {
     assert_eq!(hex("html,body{background:#"), ui::pal(true).bg, "dark canvas");
     assert!(finish.contains(&format!("KEY = \"{}\"", first_frame::KEY)));
     assert!(page.contains(&format!("localStorage.setItem('{}.variant'", first_frame::KEY)), "the variant the loader picked");
-    let home = parse_route("/app/").expect("the home route");
-    assert!(finish.contains(&format!("HOME_CHUNK = \"{}\"", SURFACES[home.surface].chunk)));
     assert!(finish.contains("HOME = \"/app\"") && BASE == "/app");
+    // The first frame is the server's screen while it loads, never the sample data.
+    assert!(include_str!("../../ci/Dockerfile").contains("--scene live --html"));
+    assert!(page.contains("query.has('sample')"), "the address the app takes for the sample screens");
     // No surface waits behind a "Loading" line (owner, 2026-12-19).
     for (name, code) in [("lib.rs", include_str!("lib.rs")), ("index.html", page)] {
         assert!(!code.contains("Loading"), "{name}");
@@ -2995,4 +2996,243 @@ fn a_pinned_saved_view_opens_its_filtered_list() {
     rt.click("tab-changes");
     settle(&mut rt);
     assert_eq!(rt.state.saved, None, "a plain tab shows everything");
+}
+
+mod server {
+    use mek_ux::wire;
+
+    use super::*;
+    use crate::real::{Data, Load, Page, Real, Reply, is_sample};
+
+    fn open_at(size: (f32, f32), page: Page) -> Runtime<State> {
+        let mut rt = app().headless_runtime(size, Env::new(false, 1.0));
+        rt.update(|s, _| {
+            let mut real = Real::new(page);
+            real.read();
+            s.real = Some(real);
+        });
+        settle(&mut rt);
+        rt
+    }
+
+    fn real(rt: &Runtime<State>) -> &Real {
+        rt.state.real.as_ref().expect("the server's screens")
+    }
+
+    /// The server answers the newest request.
+    fn answer(rt: &mut Runtime<State>, reply: Reply) {
+        rt.update(|s, _| {
+            let real = s.real.as_mut().expect("the server's screens");
+            real.inbox.lock().expect("inbox").push((real.asked, reply));
+            real.take();
+        });
+        settle(rt);
+    }
+
+    fn body(value: &impl serde::Serialize) -> Reply {
+        Reply::Body(serde_json::to_string(value).expect("json"))
+    }
+
+    fn texts(rt: &Runtime<State>) -> String {
+        rt.elements().into_iter().filter(|e| !e.exiting).filter_map(|e| e.text).collect::<Vec<_>>().join("\n")
+    }
+
+    fn press(rt: &mut Runtime<State>, key: &str) {
+        rt.click(key);
+        settle(rt);
+    }
+
+    fn run(id: i64) -> wire::Run {
+        wire::Run {
+            id,
+            repository: "octo/repo".into(),
+            what: format!("PR #{id}"),
+            commit: "0123456789abcdef".into(),
+            conclusion: "failure".into(),
+            title: "1 of 2 jobs failed".into(),
+            started_ms: Some(1_000),
+            ended_ms: Some(95_000),
+            push_to_verdict_ms: None,
+        }
+    }
+
+    fn job(id: i64, name: &str, conclusion: &str) -> wire::Job {
+        wire::Job {
+            id,
+            name: name.into(),
+            conclusion: conclusion.into(),
+            title: format!("{name} {conclusion}"),
+            source: "mek".into(),
+            ..Default::default()
+        }
+    }
+
+    fn repositories() -> wire::Repositories {
+        wire::Repositories { repositories: vec![wire::Repository { name: "octo/repo".into(), latest: run(7) }] }
+    }
+
+    #[test]
+    fn addresses_name_screens() {
+        for page in [
+            Page::Repositories,
+            Page::Runs { repo: "octo/re.po".into() },
+            Page::Run { repo: "octo/repo".into(), run: 7 },
+            Page::Log { repo: "octo/repo".into(), run: 7, job: 9 },
+        ] {
+            assert_eq!(Page::parse(&page.url()), page);
+            // The server draws the app for it: no dot in the last segment.
+            assert!(!page.url().rsplit('/').next().is_some_and(|last| last.contains('.')), "{}", page.url());
+            assert_eq!(Page::parse(&format!("https://mek.example{}?tab=1#x", page.url())), page);
+        }
+        for other in ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"] {
+            assert_eq!(Page::parse(other), Page::Repositories, "{other}");
+        }
+        assert!(is_sample("https://mek.example/app/?sample") && is_sample("/app/inbox?a=1&sample=1#x"));
+        assert!(!is_sample("/app/") && !is_sample("/app/?samples") && !is_sample("/app/#?sample"));
+    }
+
+    #[test]
+    fn a_status_says_what_happened() {
+        assert_eq!(Reply::answered(200, "x".into()), Reply::Body("x".into()));
+        assert_eq!(Reply::answered(403, String::new()), Reply::SignedOut);
+        assert!(matches!(Reply::answered(404, String::new()), Reply::Failed(_)));
+        assert!(matches!(Reply::answered(503, String::new()), Reply::Failed(why) if why.contains("503")));
+    }
+
+    #[test]
+    fn repositories_lead_to_runs_jobs_and_the_log() {
+        let mut rt = open_at((1440.0, 900.0), Page::Repositories);
+        assert!(rt.find("real-placeholder").is_some(), "loading");
+        answer(&mut rt, body(&repositories()));
+        assert!(texts(&rt).contains("octo/repo"));
+
+        press(&mut rt, "repo-octo/repo");
+        assert_eq!(real(&rt).page, Page::Runs { repo: "octo/repo".into() });
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/runs".to_owned())));
+        answer(&mut rt, body(&wire::Runs { runs: vec![run(7)], next: Some(7) }));
+        assert!(texts(&rt).contains("PR #7 · run 7") && texts(&rt).contains("0123456"));
+
+        press(&mut rt, "real-older");
+        answer(&mut rt, Reply::Failed("no".into()));
+        assert!(rt.find("real-older-failed").is_some() && rt.find("run-7").is_some(), "the runs shown stay");
+        press(&mut rt, "real-older");
+        answer(&mut rt, body(&wire::Runs { runs: vec![run(6)], next: None }));
+        assert!(rt.find("run-7").is_some() && rt.find("run-6").is_some() && rt.find("real-older").is_none());
+
+        press(&mut rt, "run-7");
+        let detail =
+            wire::RunDetail { run: run(7), summary: "one failed".into(), jobs: vec![job(1, "fmt", "success"), job(2, "test", "failure")] };
+        answer(&mut rt, body(&detail));
+        let rows: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k == "job-1" || k == "job-2").collect();
+        assert_eq!(rows, ["job-2", "job-1"], "the failed job leads");
+
+        press(&mut rt, "job-2");
+        let said = (0..250).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        answer(&mut rt, body(&wire::Log { run: 7, job: job(2, "test", "failure"), text: Some(said) }));
+        assert!(texts(&rt).contains("line 249"));
+        press(&mut rt, "crumb-octo/repo");
+        assert_eq!(real(&rt).page, Page::Runs { repo: "octo/repo".into() });
+        let runs = |before| wire::runs(Some("octo/repo"), before);
+        assert_eq!(
+            real(&rt).requests,
+            [wire::REPOSITORIES.to_owned(), runs(None), runs(Some(7)), runs(Some(7)), wire::run(7), wire::log(7, 2), runs(None)]
+        );
+    }
+
+    /// Nothing is asked for until a person asks: not with time passing, nor on coming back.
+    #[test]
+    fn nothing_is_read_unattended() {
+        let mut rt = open_at((1440.0, 900.0), Page::Repositories);
+        answer(&mut rt, body(&repositories()));
+        for i in 0..100 {
+            assert!(!rt.update_if(|s, tx| poll(s, f64::from(i) * 60.0, tx)));
+        }
+        rt.update(|s, tx| on_url(s, "https://mek.example/app/", tx));
+        settle(&mut rt);
+        assert_eq!(real(&rt).requests.len(), 1);
+        press(&mut rt, "real-refresh");
+        assert_eq!(real(&rt).requests.len(), 2);
+        // Back and Forward are a person asking.
+        rt.update(|s, tx| on_url(s, "/app/octo/repo", tx));
+        settle(&mut rt);
+        assert_eq!(real(&rt).requests.len(), 3);
+    }
+
+    #[test]
+    fn an_earlier_screens_reply_is_dropped() {
+        let mut rt = open_at((1440.0, 900.0), Page::Repositories);
+        let first = real(&rt).asked;
+        rt.update(|s, tx| on_url(s, "/app/octo/repo/runs/7", tx));
+        rt.update(|s, _| {
+            let real = s.real.as_mut().expect("real");
+            real.inbox.lock().expect("inbox").push((first, body(&repositories())));
+            assert!(!real.take());
+        });
+        assert_eq!(real(&rt).load, Load::Loading);
+    }
+
+    #[test]
+    fn empty_signed_out_and_failed_say_so() {
+        let mut rt = open_at((390.0, 844.0), Page::Repositories);
+        answer(&mut rt, body(&wire::Repositories::default()));
+        assert!(rt.find("real-empty").is_some());
+        press(&mut rt, "real-refresh");
+        answer(&mut rt, Reply::SignedOut);
+        assert!(rt.find("real-signed-out").is_some() && rt.find("real-empty").is_none());
+        press(&mut rt, "real-refresh");
+        answer(&mut rt, Reply::Failed("mek didn't answer.".into()));
+        assert!(rt.find("real-failed").is_some() && texts(&rt).contains("mek didn't answer."));
+        press(&mut rt, "real-retry");
+        answer(&mut rt, Reply::Body("<html>".into()));
+        assert!(rt.find("real-failed").is_some(), "an answer that isn't one");
+        press(&mut rt, "real-retry");
+        answer(&mut rt, body(&repositories()));
+        assert!(matches!(real(&rt).load, Load::Ready(Data::Repositories(_))));
+    }
+
+    #[test]
+    fn every_screen_fits_every_size() {
+        let long = "a-very-long-name-that-goes-on/".repeat(3);
+        let mut named = run(7);
+        named.what = long.clone();
+        named.title = long.repeat(3);
+        let mut heavy = job(2, &long, "failure");
+        heavy.title = long.repeat(3);
+        let repo = "octo/a-very-long-repository-name-that-goes-on-and-on-and-on".to_owned();
+        let screens = [
+            (
+                Page::Repositories,
+                body(&wire::Repositories { repositories: vec![wire::Repository { name: repo.clone(), latest: named.clone() }] }),
+            ),
+            (Page::Runs { repo: repo.clone() }, body(&wire::Runs { runs: vec![named.clone()], next: Some(1) })),
+            (
+                Page::Run { repo: repo.clone(), run: 7 },
+                body(&wire::RunDetail { run: named, summary: long.clone(), jobs: vec![heavy.clone()] }),
+            ),
+            (Page::Log { repo, run: 7, job: 2 }, body(&wire::Log { run: 7, job: heavy, text: Some(long.repeat(20)) })),
+        ];
+        for &size in SIZES {
+            for (page, reply) in &screens {
+                let mut rt = open_at(size, page.clone());
+                for reply in [None, Some(reply.clone()), Some(Reply::SignedOut)] {
+                    if let Some(reply) = reply {
+                        answer(&mut rt, reply);
+                    }
+                    let over = overflow(&rt, size.0);
+                    assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_screens_say_they_are_sample() {
+        for &size in SIZES {
+            let mut rt = app().headless_runtime(size, Env::new(false, 1.0));
+            rt.update(|s, _| s.sample_banner = true);
+            settle(&mut rt);
+            assert!(texts(&rt).contains("Sample data"), "{size:?}");
+            assert!(overflow(&rt, size.0).is_empty(), "{size:?}");
+        }
+    }
 }

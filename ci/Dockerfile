@@ -31,7 +31,7 @@ RUN --mount=type=cache,id=first-cargo-registry,target=/usr/local/cargo/registry 
     --mount=type=cache,id=first-app-target,target=/src/app/target \
     cd app && mkdir /first \
     && for theme in light dark; do \
-        cargo run --locked --config 'profile.dev.package."*".opt-level=0' -- --html "/first/$theme.html" --theme "$theme" \
+        cargo run --locked --config 'profile.dev.package."*".opt-level=0' -- --scene live --html "/first/$theme.html" --theme "$theme" \
             --html-widths 360,768,1024,1440 --html-template web/first-frame.html || exit 1; \
     done
 

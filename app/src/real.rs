@@ -1,0 +1,637 @@
+//! The app on mek's server: repositories, a repository's runs, a run's jobs and a job's log, read from
+//! `/api/app/` (`mek_ux::wire`). The web build shows this; the sample screens of the other surfaces are at
+//! `/app/?sample`, and on the desktop, which can't sign in through Cloudflare Access yet.
+//!
+//! mek is read only when a person opens a screen or presses a button: never on a timer, never because a window
+//! was left open or came back. Nothing read here is kept in the browser.
+
+use std::sync::{Arc, Mutex};
+
+use mek_ux::wire;
+use rune::{Cx, El, ScrollSpec, Tx, Waker, col, el, row, text};
+
+use crate::activity::Status;
+use crate::ui::{self, Btn, Pal, t};
+use crate::{BASE, State};
+
+/// The most lines of a log drawn as one text, so no text is too long to lay out.
+const LINES: usize = 100;
+
+/// A screen, and its address under [`BASE`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Page {
+    Repositories,
+    Runs { repo: String },
+    Run { repo: String, run: i64 },
+    Log { repo: String, run: i64, job: i64 },
+}
+
+impl Page {
+    /// The screen an address names, absolute or a path; the repositories for any other.
+    pub fn parse(url: &str) -> Page {
+        let path = match url.split_once("://") {
+            Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
+            None => url,
+        };
+        let path = path.split(['?', '#']).next().unwrap_or("/");
+        let Some(rest) = path.strip_prefix(BASE) else { return Page::Repositories };
+        // As GitHub spells names, so nothing else reaches the address of a request.
+        let name = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+        let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+        let [owner, repo, rest @ ..] = parts.as_slice() else { return Page::Repositories };
+        if !name(owner) || !name(repo) {
+            return Page::Repositories;
+        }
+        let repo = format!("{owner}/{repo}");
+        match rest {
+            [] | ["runs"] => Page::Runs { repo },
+            ["runs", run] => run.parse().map_or(Page::Repositories, |run| Page::Run { repo, run }),
+            ["runs", run, "jobs", job] => match (run.parse(), job.parse()) {
+                (Ok(run), Ok(job)) => Page::Log { repo, run, job },
+                _ => Page::Repositories,
+            },
+            _ => Page::Repositories,
+        }
+    }
+
+    pub fn url(&self) -> String {
+        match self {
+            Page::Repositories => format!("{BASE}/"),
+            // Ends in a word of ours: the server takes a last segment with a dot for a file's name.
+            Page::Runs { repo } => format!("{BASE}/{repo}/runs"),
+            Page::Run { repo, run } => format!("{BASE}/{repo}/runs/{run}"),
+            Page::Log { repo, run, job } => format!("{BASE}/{repo}/runs/{run}/jobs/{job}"),
+        }
+    }
+
+    /// What it reads.
+    pub fn reads(&self) -> String {
+        match self {
+            Page::Repositories => wire::REPOSITORIES.to_owned(),
+            Page::Runs { repo } => wire::runs(Some(repo), None),
+            Page::Run { run, .. } => wire::run(*run),
+            Page::Log { run, job, .. } => wire::log(*run, *job),
+        }
+    }
+
+    /// The screens above this one, outermost first.
+    fn above(&self) -> Vec<(String, Page)> {
+        let mut up = Vec::new();
+        let repo = match self {
+            Page::Repositories => return up,
+            Page::Runs { repo } | Page::Run { repo, .. } | Page::Log { repo, .. } => repo,
+        };
+        up.push(("Repositories".to_owned(), Page::Repositories));
+        if let Page::Run { .. } | Page::Log { .. } = self {
+            up.push((repo.clone(), Page::Runs { repo: repo.clone() }));
+        }
+        if let Page::Log { run, .. } = self {
+            up.push((format!("Run {run}"), Page::Run { repo: repo.clone(), run: *run }));
+        }
+        up
+    }
+}
+
+/// Whether an address asks for the sample surfaces: `?sample`.
+pub fn is_sample(url: &str) -> bool {
+    let url = url.split('#').next().unwrap_or(url);
+    url.split_once('?').is_some_and(|(_, q)| q.split('&').any(|p| p == "sample" || p.starts_with("sample=")))
+}
+
+/// The line over every sample surface, so none is taken for the person's own repositories.
+pub fn sample_banner(p: &Pal) -> El {
+    let mut banner = row()
+        .key("sample-banner")
+        .role("note")
+        .w_full()
+        .px(ui::sp::X3)
+        .py(ui::sp::X1)
+        .gap(ui::sp::X3)
+        .center_y()
+        .fill(p.warn.alpha(0.14))
+        .child(col().grow(1.0).shrink().min_w(0.0).child(ui::para("Sample data: none of this is from your repositories.", p.ink)));
+    if cfg!(target_arch = "wasm32") {
+        banner = banner.child(button("sample-leave", "Show my runs", Btn::Secondary, p, |_| leave_sample()));
+    }
+    banner
+}
+
+fn leave_sample() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().set_href(&format!("{BASE}/"));
+    }
+}
+
+/// What came back for a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Body(String),
+    /// Cloudflare Access wants a sign-in, or mek refused this one.
+    SignedOut,
+    Failed(String),
+}
+
+impl Reply {
+    /// An answer by its status. A redirect, which is how Access asks for a sign-in, is told apart before this.
+    pub fn answered(status: u16, body: String) -> Reply {
+        match status {
+            200 => Reply::Body(body),
+            401 | 403 => Reply::SignedOut,
+            404 => Reply::Failed("mek has nothing at this address.".to_owned()),
+            _ => Reply::Failed(format!("mek couldn't answer (status {status}).")),
+        }
+    }
+}
+
+/// What a screen read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Data {
+    Repositories(wire::Repositories),
+    Runs(wire::Runs),
+    Run(wire::RunDetail),
+    Log(wire::Log),
+}
+
+impl Data {
+    fn read(page: &Page, body: &str) -> Option<Data> {
+        Some(match page {
+            Page::Repositories => Data::Repositories(serde_json::from_str(body).ok()?),
+            Page::Runs { .. } => Data::Runs(serde_json::from_str(body).ok()?),
+            Page::Run { .. } => Data::Run(serde_json::from_str(body).ok()?),
+            Page::Log { .. } => Data::Log(serde_json::from_str(body).ok()?),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Load {
+    Loading,
+    Ready(Data),
+    SignedOut,
+    Failed(String),
+}
+
+/// Replies that came in, each with the number of its request.
+pub type Inbox = Arc<Mutex<Vec<(u64, Reply)>>>;
+
+/// The screen shown and what it read.
+pub struct Real {
+    pub page: Page,
+    pub load: Load,
+    /// The number of the request whose reply counts: an earlier screen's reply is dropped.
+    pub asked: u64,
+    /// Whether the request out is for older runs, to go after these.
+    pub older: bool,
+    /// Why the older runs didn't come.
+    pub older_failed: Option<String>,
+    pub inbox: Inbox,
+    pub waker: Option<Waker>,
+    /// When the last reply came, in milliseconds since 1970: what "3 h ago" counts from.
+    pub now_ms: i64,
+    /// Every address asked for.
+    #[cfg(test)]
+    pub requests: Vec<String>,
+}
+
+impl Real {
+    pub fn new(page: Page) -> Real {
+        Real {
+            page,
+            load: Load::Loading,
+            asked: 0,
+            older: false,
+            older_failed: None,
+            inbox: Inbox::default(),
+            waker: None,
+            now_ms: 0,
+            #[cfg(test)]
+            requests: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, path: String) {
+        self.asked += 1;
+        #[cfg(test)]
+        self.requests.push(path.clone());
+        send(path, self.asked, self.inbox.clone(), self.waker.clone());
+    }
+
+    /// Reads the screen again, from nothing.
+    pub fn read(&mut self) {
+        self.load = Load::Loading;
+        self.older = false;
+        self.older_failed = None;
+        self.send(self.page.reads());
+    }
+
+    /// Reads the runs before the ones shown.
+    pub fn read_older(&mut self) {
+        let (Page::Runs { repo }, Load::Ready(Data::Runs(runs))) = (&self.page, &self.load) else { return };
+        let Some(before) = runs.next.filter(|_| !self.older) else { return };
+        let path = wire::runs(Some(repo), Some(before));
+        self.older = true;
+        self.older_failed = None;
+        self.send(path);
+    }
+
+    /// Takes in what came back; whether the screen changed.
+    pub fn take(&mut self) -> bool {
+        let replies = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut changed = false;
+        for (number, reply) in replies {
+            if number != self.asked {
+                continue;
+            }
+            changed = true;
+            self.now_ms = now_ms();
+            let older = std::mem::take(&mut self.older);
+            let data = match reply {
+                Reply::Body(body) => Data::read(&self.page, &body)
+                    .ok_or_else(|| Load::Failed("mek's answer couldn't be read. Reload for the newest app.".to_owned())),
+                Reply::SignedOut => Err(Load::SignedOut),
+                Reply::Failed(why) => Err(Load::Failed(why)),
+            };
+            match (older, data) {
+                (false, Ok(data)) => self.load = Load::Ready(data),
+                (false, Err(load)) => self.load = load,
+                (true, Ok(Data::Runs(more))) => {
+                    if let Load::Ready(Data::Runs(runs)) = &mut self.load {
+                        runs.runs.extend(more.runs);
+                        runs.next = more.next;
+                    }
+                }
+                (true, Ok(_)) => {}
+                (true, Err(Load::Failed(why))) => self.older_failed = Some(why),
+                (true, Err(load)) => self.load = load,
+            }
+        }
+        changed
+    }
+}
+
+/// Shows `page`, reading it, and puts its address in the address bar.
+pub fn open(s: &mut State, page: Page, tx: &mut Tx) {
+    let url = page.url();
+    show(s, page);
+    s.set_url(url, true, tx);
+}
+
+/// Shows `page`, reading it.
+pub fn show(s: &mut State, page: Page) {
+    if let Some(real) = &mut s.real {
+        real.page = page;
+        real.read();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_ms() -> i64 {
+    js_sys::Date::now() as i64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis().try_into().unwrap_or(i64::MAX))
+}
+
+/// Asks mek for `path`, with the page's own cookie, and leaves the reply in `inbox`.
+#[cfg(target_arch = "wasm32")]
+fn send(path: String, number: u64, inbox: Inbox, waker: Option<Waker>) {
+    js_sys::futures::spawn_local(async move {
+        let reply = get(&path).await;
+        inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((number, reply));
+        if let Some(wake) = waker {
+            wake();
+        }
+    });
+}
+
+/// The desktop can't sign in through Cloudflare Access, so it asks nothing; tests put replies in the inbox.
+#[cfg(not(target_arch = "wasm32"))]
+fn send(_path: String, _number: u64, _inbox: Inbox, _waker: Option<Waker>) {}
+
+#[cfg(target_arch = "wasm32")]
+async fn get(path: &str) -> Reply {
+    use js_sys::futures::JsFuture;
+    use wasm_bindgen::JsCast as _;
+
+    let unreached = || Reply::Failed("mek didn't answer. Check the network and try again.".to_owned());
+    let Some(window) = web_sys::window() else { return unreached() };
+    let init = web_sys::RequestInit::new();
+    init.set_method("GET");
+    // Access asks for a sign-in with a redirect to another origin: taken as it is, never followed.
+    init.set_redirect(web_sys::RequestRedirect::Manual);
+    init.set_cache(web_sys::RequestCache::NoStore);
+    let Ok(response) = JsFuture::from(window.fetch_with_str_and_init(path, &init)).await else { return unreached() };
+    let Ok(response) = response.dyn_into::<web_sys::Response>() else { return unreached() };
+    if response.type_() == web_sys::ResponseType::Opaqueredirect {
+        return Reply::SignedOut;
+    }
+    let status = response.status();
+    let Ok(body) = response.text() else { return unreached() };
+    let Ok(body) = JsFuture::from(body).await else { return unreached() };
+    Reply::answered(status, body.as_string().unwrap_or_default())
+}
+
+/// Loads the page again, which is where Access asks for the sign-in.
+fn sign_in() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().reload();
+    }
+}
+
+fn status_of(conclusion: &str) -> Status {
+    match conclusion {
+        "success" => Status::Done,
+        "failure" => Status::Error,
+        "running" => Status::Working,
+        _ => Status::Idle,
+    }
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+fn took(started: Option<i64>, ended: Option<i64>) -> Option<String> {
+    let ms = ended?.checked_sub(started?)?.max(0);
+    Some(match ms {
+        ..60_000 => format!("{}.{} s", ms / 1000, ms % 1000 / 100),
+        _ => format!("{} min {:02} s", ms / 60_000, ms % 60_000 / 1000),
+    })
+}
+
+fn joined(parts: impl IntoIterator<Item = Option<String>>) -> String {
+    parts.into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+fn ago(now: i64, at: Option<i64>) -> Option<String> {
+    at.map(|at| mek_ux::when::ago(now, at))
+}
+
+/// A row that leads to `page`: its state, a name and one line.
+fn link(key: String, conclusion: &str, name: String, line: String, page: Page, p: &Pal) -> El {
+    let status = status_of(conclusion);
+    row()
+        .key(key)
+        .role("link")
+        .label(format!("{name}, {conclusion}, {line}"))
+        .focusable(true)
+        .w_full()
+        .min_h(ui::hit(44.0))
+        .py(ui::sp::X1)
+        .px(ui::sp::X2)
+        .gap(ui::sp::X3)
+        .center_y()
+        .radius(ui::RADIUS)
+        .hover(p.ink.alpha(0.05))
+        .on_press(move |s: &mut State, tx: &mut Tx| open(s, page.clone(), tx))
+        .child(row().w(16.0).justify_center().child(ui::status(status, p)))
+        .child(col().grow(1.0).shrink().min_w(0.0).child(t(name, ui::strong(), p.ink)).child(t(
+            line,
+            ui::small(),
+            if status == Status::Error { p.bad } else { p.muted },
+        )))
+}
+
+fn button(key: &'static str, label: &str, kind: Btn, p: &Pal, press: fn(&mut State)) -> El {
+    row().child(ui::btn(key.to_owned(), label, kind, p).on_press(press))
+}
+
+/// One line that says what there is, or why there is nothing.
+fn note(key: &'static str, line: impl Into<String>, p: &Pal) -> El {
+    col().key(key).w_full().py(ui::sp::X3).child(ui::para(line.into(), p.ink))
+}
+
+/// The rows' shapes while they are on their way: the app never says "Loading" (app/README.md).
+fn placeholder(p: &Pal) -> El {
+    let mut c = col().key("real-placeholder").role("status").label("Loading").w_full().gap(ui::sp::X3);
+    for width in [240.0, 320.0, 200.0, 280.0] {
+        c = c.child(
+            col()
+                .gap(ui::sp::X1)
+                .py(ui::sp::X1)
+                .child(el().w(width * 0.6).h(12.0).radius(ui::RADIUS).fill(p.ink.alpha(0.10)))
+                .child(el().w(width).h(10.0).radius(ui::RADIUS).fill(p.ink.alpha(0.06))),
+        );
+    }
+    c
+}
+
+fn repositories(real: &Real, all: &wire::Repositories, p: &Pal) -> El {
+    if all.repositories.is_empty() {
+        return note("real-empty", "No runs yet. A repository shows here once mek has run a pull request or a push of it.", p);
+    }
+    let mut c = col().key("real-repositories").w_full().gap(ui::sp::X1);
+    for r in &all.repositories {
+        let run = &r.latest;
+        let line = joined([Some(run.what.clone()), Some(run.title.clone()), ago(real.now_ms, run.started_ms)]);
+        c = c.child(link(format!("repo-{}", r.name), &run.conclusion, r.name.clone(), line, Page::Runs { repo: r.name.clone() }, p));
+    }
+    c
+}
+
+fn runs(real: &Real, repo: &str, page: &wire::Runs, p: &Pal) -> El {
+    if page.runs.is_empty() {
+        return note("real-empty", "mek has no run of this repository.", p);
+    }
+    let mut c = col().key("real-runs").w_full().gap(ui::sp::X1);
+    for run in &page.runs {
+        let line = joined([
+            Some(run.title.clone()),
+            Some(short(&run.commit).to_owned()),
+            ago(real.now_ms, run.started_ms),
+            took(run.started_ms, run.ended_ms).map(|t| format!("took {t}")),
+        ]);
+        let to = Page::Run { repo: repo.to_owned(), run: run.id };
+        c = c.child(link(format!("run-{}", run.id), &run.conclusion, format!("{} · run {}", run.what, run.id), line, to, p));
+    }
+    if let Some(why) = &real.older_failed {
+        c = c.child(note("real-older-failed", why.clone(), p));
+    }
+    if real.older {
+        c = c.child(placeholder(p));
+    } else if page.next.is_some() {
+        c = c.child(button("real-older", "Older runs", Btn::Secondary, p, |s: &mut State| {
+            if let Some(real) = &mut s.real {
+                real.read_older();
+            }
+        }));
+    }
+    c
+}
+
+fn run_page(real: &Real, repo: &str, detail: &wire::RunDetail, p: &Pal) -> El {
+    let run = &detail.run;
+    let line = joined([
+        Some(run.what.clone()),
+        Some(run.title.clone()),
+        Some(short(&run.commit).to_owned()),
+        ago(real.now_ms, run.started_ms),
+        took(run.started_ms, run.ended_ms).map(|t| format!("took {t}")),
+    ]);
+    let mut c = col().key("real-run").w_full().gap(ui::sp::X1).child(
+        row()
+            .key("real-run-summary")
+            .w_full()
+            .gap(ui::sp::X2)
+            .center_y()
+            .child(ui::status(status_of(&run.conclusion), p))
+            .child(col().grow(1.0).shrink().min_w(0.0).child(ui::para(line, p.ink))),
+    );
+    // The first job that failed leads: what a red run is opened for.
+    let mut jobs: Vec<&wire::Job> = detail.jobs.iter().collect();
+    jobs.sort_by_key(|j| j.conclusion != "failure");
+    if jobs.is_empty() {
+        c = c.child(note("real-empty", "This run has no jobs.", p));
+    }
+    for job in jobs {
+        let line = joined([Some(job.title.clone()), (job.source != "mek").then(|| job.source.clone()), took(job.started_ms, job.ended_ms)]);
+        let to = Page::Log { repo: repo.to_owned(), run: run.id, job: job.id };
+        c = c.child(link(format!("job-{}", job.id), &job.conclusion, job.name.clone(), line, to, p));
+    }
+    if !detail.summary.is_empty() {
+        c = c.child(note("real-summary", detail.summary.clone(), p));
+    }
+    c
+}
+
+/// Text as it was written, in the code font, in pieces small enough to lay out.
+fn written(key: &'static str, what: &str, p: &Pal) -> El {
+    let mut c = col().key(key).w_full();
+    let lines: Vec<&str> = what.lines().collect();
+    for piece in lines.chunks(LINES) {
+        c = c.child(text(piece.join("\n")).font(ui::mono()).color(p.ink).wrap().selectable(true).w_full());
+    }
+    c
+}
+
+fn log(detail: &wire::Log, p: &Pal) -> El {
+    let job = &detail.job;
+    let line = joined([Some(job.title.clone()), took(job.started_ms, job.ended_ms), Some(format!("answer: {}", job.source))]);
+    let mut c = col().key("real-log").w_full().gap(ui::sp::X3).child(
+        row()
+            .w_full()
+            .gap(ui::sp::X2)
+            .center_y()
+            .child(ui::status(status_of(&job.conclusion), p))
+            .child(col().grow(1.0).shrink().min_w(0.0).child(ui::para(line, p.ink))),
+    );
+    c = match &detail.text {
+        None => c.child(note("real-empty", "Still running. Refresh to see what it says.", p)),
+        Some(said) if said.trim().is_empty() => c.child(note("real-empty", "This job said nothing.", p)),
+        Some(said) => c.child(written("real-text", said, p)),
+    };
+    c
+}
+
+fn title(page: &Page, load: &Load) -> String {
+    match (page, load) {
+        (Page::Repositories, _) => "Repositories".to_owned(),
+        (Page::Runs { repo }, _) => repo.clone(),
+        (Page::Run { run, .. }, _) => format!("Run {run}"),
+        (Page::Log { .. }, Load::Ready(Data::Log(log))) => log.job.name.clone(),
+        (Page::Log { .. }, _) => "Job".to_owned(),
+    }
+}
+
+fn head(real: &Real, p: &Pal) -> El {
+    let mut crumbs = row().key("real-crumbs").role("navigation").label("Breadcrumb").w_full().gap(ui::sp::X2).center_y().flex_wrap();
+    for (name, page) in real.page.above() {
+        crumbs = crumbs
+            .child(
+                row()
+                    .key(format!("crumb-{name}"))
+                    .role("link")
+                    .label(name.clone())
+                    .focusable(true)
+                    .h(ui::hit(28.0))
+                    .shrink()
+                    .min_w(0.0)
+                    .center_y()
+                    .radius(ui::RADIUS)
+                    .hover(p.ink.alpha(0.05))
+                    .on_press(move |s: &mut State, tx: &mut Tx| open(s, page.clone(), tx))
+                    .child(t(name, ui::body(), p.accent).shrink()),
+            )
+            .child(t("/", ui::body(), p.faint));
+    }
+    let refresh = button("real-refresh", "Refresh", Btn::Secondary, p, |s: &mut State| {
+        if let Some(real) = &mut s.real {
+            real.read();
+        }
+    });
+    col().w_full().gap(ui::sp::X1).child(crumbs).child(
+        row()
+            .w_full()
+            .gap(ui::sp::X3)
+            .center_y()
+            .child(t(title(&real.page, &real.load), ui::title(), p.ink).grow(1.0).shrink())
+            .child(refresh),
+    )
+}
+
+/// The whole window when the app is on mek's server.
+pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
+    let p = ui::pal(s.dark(cx));
+    let body = match &real.load {
+        Load::Loading => placeholder(&p),
+        Load::SignedOut => col()
+            .key("real-signed-out")
+            .w_full()
+            .gap(ui::sp::X3)
+            .child(ui::para("You're signed out. Reload to sign in through Cloudflare Access.", p.ink))
+            .child(button("real-sign-in", "Reload", Btn::Primary, &p, |_| sign_in())),
+        Load::Failed(why) => col().key("real-failed").role("alert").w_full().gap(ui::sp::X3).child(ui::para(why.clone(), p.ink)).child(
+            button("real-retry", "Try again", Btn::Primary, &p, |s: &mut State| {
+                if let Some(real) = &mut s.real {
+                    real.read();
+                }
+            }),
+        ),
+        Load::Ready(Data::Repositories(all)) => repositories(real, all, &p),
+        Load::Ready(Data::Runs(page)) => match &real.page {
+            Page::Runs { repo } => runs(real, repo, page, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Run(detail)) => match &real.page {
+            Page::Run { repo, .. } => run_page(real, repo, detail, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Log(detail)) => log(detail, &p),
+    };
+    // The head stays put; what was read scrolls under it, so a log opens at its end with its name in view.
+    let width = if matches!(real.page, Page::Log { .. }) { 1100.0 } else { 720.0 };
+    let pad = ui::pad();
+    let column = move |key: &'static str, child: El| {
+        row().w_full().justify_center().child(col().key(key).w_full().max_w(width).px(pad).py(ui::sp::X3).child(child))
+    };
+    let [sa_top, sa_right, sa_bottom, sa_left] = cx.safe_area();
+    col()
+        .key("real")
+        .role("main")
+        .w_full()
+        .h_full()
+        .pt(sa_top)
+        .pr(sa_right)
+        .pb(sa_bottom)
+        .pl(sa_left)
+        .fill(p.bg)
+        .motion(rune::Spring::NONE)
+        .instant_changes()
+        .instant_entrances()
+        .child(column("real-head", head(real, &p)))
+        .child(
+            // A scroll of its own for each screen, so each opens at its start, and a log at its end.
+            col()
+                .key(format!("real-scroll-{}", real.page.url()))
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: matches!(real.page, Page::Log { .. }) })
+                .child(column("real-content", body)),
+        )
+}

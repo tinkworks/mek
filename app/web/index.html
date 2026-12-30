@@ -25,12 +25,14 @@ style{display:none!important}
     const build = <!-- mek:build -->;
     const here = location.pathname.replace(/\/+$/, '') || '/';
     const query = new URLSearchParams(location.search);
+    // The sample screens (src/real.rs). Only they have a kept view: nothing read from the server is kept.
+    const sample = query.has('sample');
     let kept = null;
     try {
         // The view this browser last left (`first_frame.rs`): its address, its chunk, then the frame.
         const text = localStorage.getItem(build.key);
         const [path, chunk] = text ? text.split('\n', 2) : [];
-        if (text && path.replace(/\/+$/, '') === here) {
+        if (sample && text && path.replace(/\/+$/, '') === here) {
             kept = { chunk, html: text.slice(path.length + chunk.length + 2) };
         }
     } catch {}
@@ -54,10 +56,10 @@ style{display:none!important}
     };
     for (const href of [build.chunkLoader, variant.js]) link('modulepreload', href);
     for (const href of [variant.wasm, variant.manifest, variant.shared]) link('preload', href, 'fetch');
-    const chunk = kept ? variant.chunks[kept.chunk] : here === build.home ? variant.chunks[build.homeChunk] : null;
+    const chunk = kept ? variant.chunks[kept.chunk] : null;
     if (chunk) link('preload', chunk, 'fetch');
     const dark = matchMedia('(prefers-color-scheme: dark)').matches;
-    const html = kept ? kept.html : here === build.home ? document.getElementById(dark ? 'first-dark' : 'first-light').innerHTML : '';
+    const html = kept ? kept.html : !sample && here === build.home ? document.getElementById(dark ? 'first-dark' : 'first-light').innerHTML : '';
     if (html) document.body.insertAdjacentHTML('afterbegin', html);
 })();
 </script>

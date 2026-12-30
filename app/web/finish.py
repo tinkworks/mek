@@ -29,9 +29,8 @@ from pathlib import Path
 import brotli
 
 HERE = Path(__file__).resolve().parent
-# The address `/app/` opens, and the surface it shows (`parse_route` in src/lib.rs).
+# The address `/app/` opens: the repositories (src/real.rs), which need no surface's chunk.
 HOME = "/app"
-HOME_CHUNK = "inbox"
 # Where src/first_frame.rs keeps the view a browser left, for the next visit's first frame.
 KEY = "mek.first-frame"
 COMPRESSED = (".wasm", ".js", ".json", ".ttf")
@@ -53,8 +52,6 @@ def versions(out):
 def variant(out, v, stem, manifest_name):
     manifest = json.loads((out / manifest_name).read_text())
     chunks = {c["name"]: f"./{c['file']}" for c in manifest["chunks"]}
-    if HOME_CHUNK not in chunks:
-        fail(f"{manifest_name} has no {HOME_CHUNK} chunk")
     return {
         "js": f"./{stem}.js?v={v['js']}",
         "wasm": f"./{stem}_bg.wasm?v={v['wasm']}",
@@ -69,7 +66,6 @@ def page(out, light, dark):
     build = {
         "key": KEY,
         "home": HOME,
-        "homeChunk": HOME_CHUNK,
         "chunkLoader": f"./chunk-loader.js?v={v['chunkLoader']}",
         "webgpu": variant(out, v["webgpu"], "app", "split-manifest.json"),
         "webgl": variant(out, v["webgl"], "app-webgl", "split-manifest-webgl.json"),
