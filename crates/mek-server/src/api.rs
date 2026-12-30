@@ -71,6 +71,15 @@ fn run_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/runs/{id}/jobs/{job}/log", get(crate::read_api::log))
 }
 
+/// The configured repositories' code for the app, from mek's git mirrors (`code_api`): only with mirrors, and
+/// behind the pages' gate.
+fn code_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/api/app/repositories/{owner}/{repo}/refs", get(crate::code_api::refs))
+        .route("/api/app/repositories/{owner}/{repo}/tree", get(crate::code_api::tree))
+        .route("/api/app/repositories/{owner}/{repo}/file", get(crate::code_api::file))
+        .route("/api/app/repositories/{owner}/{repo}/commits", get(crate::code_api::commits))
+}
+
 /// Adds the account pages and routes: behind Access, and not at all without it, unless they are open.
 fn with_accounts(app: Router<AppState>, state: &AppState) -> Router<AppState> {
     let Some(accounts) = &state.0.accounts else { return app };
@@ -164,6 +173,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 /// - `GET /runs/` lists mek's newest runs with their jobs and times, only with Access and a run store
 /// - `GET /api/app/repositories`, `/api/app/runs`, `/api/app/runs/{id}` and `.../jobs/{job}/log` answer the same as
 ///   JSON for the app, with each job's check summary and log, only with Access and a run store (`read_api`)
+/// - `GET /api/app/repositories/{owner}/{repo}/refs`, `.../tree`, `.../file` and `.../commits` read a configured
+///   repository's git mirror for the app, only with Access and mirrors (`code_api`)
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the
@@ -187,6 +198,9 @@ pub fn router(state: AppState) -> Router {
         }
         if state.0.runs.is_some() {
             pages = run_routes(pages);
+        }
+        if state.0.code.is_some() {
+            pages = code_routes(pages);
         }
     }
     let pages = pages.route_layer(middleware::from_fn_with_state(state.clone(), crate::access::gate));

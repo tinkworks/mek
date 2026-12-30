@@ -15,10 +15,14 @@
 //! machine without the volume fills its mirrors from there: packs in an S3-compatible bucket, refs and the
 //! pack list in [`manifest`]. The local repositories are then a cache.
 //!
+//! **Reading for a person** ([`browse`]): refs, one directory, one file and a page of commits, each with a
+//! deadline and a cap on what git may print.
+//!
 //! **One writer per repository.** Two fetches into the same repository at once can fail on git's ref
 //! locks; the caller runs one at a time per repository, as mek's worker does.
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod browse;
 pub mod manifest;
 pub mod remote;
 mod transfer;

@@ -55,6 +55,8 @@ libc = { version = "0.2", default-features = false }
 # The language pipelines are written in (docs/design.md); mek-github runs them. Without
 # `locale` (6 MB more in the binary) and `preserve-order`, which would turn it on in every crate's serde_json.
 psychoscript = { version = "0.9", default-features = false, features = ["compiler"] }
+# Decodes a query's `%XX` (mek-server's code routes).
+percent-encoding = { version = "2", default-features = false, features = ["alloc"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

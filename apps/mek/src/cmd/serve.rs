@@ -242,6 +242,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         (None, _) => None,
     };
+    // The app reads the mirrors of the repositories mek acts on, and no other's.
+    let code = std::env::var_os("MEK_GIT_DIR")
+        .filter(|dir| !dir.is_empty() && !served.is_empty())
+        .map(|dir| Arc::new(mek_server::code_api::CodeApi::new(mek_git::Store::new(dir.into()), &served, clock.clone())));
     let state = mek_server::AppState::new(mek_server::Config {
         access,
         clock: clock.clone(),
@@ -262,6 +266,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         sessions,
         checks,
         runs: runs_page,
+        code,
         accounts,
         app: a.app_dir.clone(),
         machine_jobs,
