@@ -61,7 +61,9 @@ fn opens(line: &str) -> Option<(char, usize, &str)> {
     }
     let mark = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let length = rest.chars().take_while(|c| *c == mark).count();
-    (length >= 3).then(|| (mark, length, &rest[length..]))
+    // As in Common Mark, a backtick fence can't have a backtick after it: that line is text.
+    let after = &rest[length..];
+    (length >= 3 && !(mark == '`' && after.contains('`'))).then_some((mark, length, after))
 }
 
 /// A line outside a fence without its marks; `None` for one that says nothing.
@@ -88,7 +90,12 @@ fn read(line: &str) -> Option<(Kind, String)> {
         let cells: Vec<String> = row.split('|').map(bare).filter(|c| !c.is_empty()).collect();
         return Some((Kind::Plain, cells.join(" · ")));
     }
-    Some((Kind::Plain, bare(line)))
+    let mut said = bare(line);
+    // Bold within a line: only in pairs, so a lone `**` of a glob stays.
+    if said.matches("**").count() % 2 == 0 {
+        said = said.replace("**", "");
+    }
+    Some((Kind::Plain, said))
 }
 
 #[cfg(test)]
@@ -119,5 +126,12 @@ mod tests {
     fn a_fence_ends_only_at_its_own_kind() {
         assert_eq!(blocks("````\n```\n~~~~\n\n````\nafter"), [said(Kind::Code, "```\n~~~~\n"), said(Kind::Plain, "after")]);
         assert_eq!(blocks("```\nnever closed"), [said(Kind::Code, "never closed")]);
+        assert_eq!(blocks("```cargo test``` failed"), [said(Kind::Plain, "cargo test failed")]);
+    }
+
+    #[test]
+    fn bold_within_a_line_is_dropped_in_pairs() {
+        assert_eq!(blocks("**Failed: 1** Also `a`"), [said(Kind::Plain, "Failed: 1 Also a")]);
+        assert_eq!(blocks("in src/**"), [said(Kind::Plain, "in src/**")]);
     }
 }
