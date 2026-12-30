@@ -1,6 +1,7 @@
 //! The app: the files of a Rune web build (`app/`, `scripts/web-build.sh --split`), served under
 //! `/app/` only when `mek serve --app-dir` names them. Off by default; the deployed image (ci/Dockerfile)
-//! builds the app and turns it on. Its surfaces show sample data until their operations are served (PRODUCT.md).
+//! builds the app and turns it on. It shows the runs `read_api` answers; its other surfaces show sample data, and
+//! say so, until their operations are served (PRODUCT.md).
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};

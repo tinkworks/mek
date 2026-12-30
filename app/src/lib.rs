@@ -8,7 +8,10 @@
 //! loads first. Each surface of [`mek_ux::SURFACES`] is a split chunk of its own
 //! ([`surfaces`]), loaded the first time it opens and prefetched while the browser is idle. Every
 //! button, key and palette row dispatches an action id of [`mek_ux::ACTIONS`]; until the backend
-//! is served, its handler only says which `mek` command would run.
+//! serves them, its handler only says which `mek` command would run.
+//!
+//! Those surfaces show sample data. On the web the app opens on [`real`] instead, which shows the
+//! server's repositories, runs, jobs and logs; the sample surfaces are at `/app/?sample`.
 
 pub mod activity;
 pub mod choices;
@@ -18,6 +21,7 @@ pub mod fold;
 pub mod live;
 pub mod org;
 pub mod panes;
+pub mod real;
 pub mod session;
 pub mod surfaces;
 pub mod twin;
@@ -274,6 +278,13 @@ pub struct State {
     pub term: Option<mek_ux::term::Term>,
     /// The question after sign-up is showing ([`welcome::view`]).
     pub welcome: bool,
+    /// The server's runs, when the app shows those ([`real`]) and none of the sample surfaces.
+    pub real: Option<real::Real>,
+    /// Whether the sample surfaces say that their data is sample data: always, except in the unit
+    /// tests of their layout.
+    pub sample_banner: bool,
+    /// Whether an address keeps `?sample`, so a reload stays on the sample surfaces.
+    pub sample_url: bool,
     pub palette: Option<Palette>,
     /// What the last action said.
     pub toast: Option<String>,
@@ -391,6 +402,9 @@ impl State {
             tab_place: TabPlace::Side,
             term: None,
             welcome: false,
+            real: None,
+            sample_banner: !cfg!(test),
+            sample_url: false,
             palette: None,
             toast: None,
             ran: Vec::new(),
@@ -432,11 +446,19 @@ impl State {
             held: None,
         };
         #[cfg(target_arch = "wasm32")]
-        if rune::web::current_url().as_deref().is_some_and(welcome::is_welcome) {
-            s.welcome = true;
-        } else if let Some(r) = rune::web::current_url().as_deref().and_then(parse_route) {
-            s.apply(r);
-            s.store();
+        {
+            let url = rune::web::current_url().unwrap_or_default();
+            if !real::is_sample(&url) {
+                s.real = Some(real::Real::new(real::Page::parse(&url)));
+            } else {
+                s.sample_url = true;
+                if welcome::is_welcome(&url) {
+                    s.welcome = true;
+                } else if let Some(r) = parse_route(&url) {
+                    s.apply(r);
+                    s.store();
+                }
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         let _ = &mut s;
@@ -576,6 +598,7 @@ impl State {
     /// Puts `url` in the address bar: pushed, a step Back returns from, or in place of the one
     /// there.
     fn set_url(&mut self, url: String, push: bool, tx: &mut Tx) {
+        let url = if self.sample_url { format!("{url}?sample") } else { url };
         let _ = if push { tx.push_url(&url) } else { tx.replace_url(&url) };
         #[cfg(test)]
         self.urls.push((push, url));
@@ -1408,6 +1431,12 @@ fn open_palette(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn setup(s: &mut State, waker: Waker) {
+    // The server's runs: read once now, then only when a person asks. No chunk is fetched.
+    if let Some(real) = &mut s.real {
+        real.waker = Some(waker);
+        real.read();
+        return;
+    }
     for slot in &mut s.slots {
         slot.set_waker(waker.clone());
     }
@@ -1418,6 +1447,10 @@ fn setup(s: &mut State, waker: Waker) {
 const LIVE_EVERY: std::time::Duration = std::time::Duration::from_millis(300);
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // Nothing is asked for here: only what was asked for is taken in, and nothing wakes it again.
+    if let Some(real) = &mut s.real {
+        return real.take();
+    }
     let mut changed = false;
     s.now = now;
     changed |= delight::expire(s);
@@ -1486,6 +1519,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 /// The address changed (back, forward, a link): the focused pane goes there.
 fn on_url(s: &mut State, url: &str, tx: &mut Tx) {
+    if let Some(real) = &s.real {
+        let page = real::Page::parse(url);
+        if page != real.page {
+            real::show(s, page);
+        }
+        return;
+    }
     if let Some(r) = parse_route(url) {
         let i = r.surface;
         s.apply(r);
@@ -2740,6 +2780,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let f = ui::form();
     ui::set_tabs_on_top(s.tab_place == TabPlace::Top);
     ui::set_term(s.term());
+    if let Some(real) = &s.real {
+        return real::view(s, real, cx);
+    }
     if s.welcome {
         return welcome::view(&p);
     }
@@ -2749,6 +2792,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         main = main.child(tab_list(s, &p));
     }
     let main = main.child(panes_view(s, cx, &p));
+    let banner = s.sample_banner.then(|| real::sample_banner(&p));
     let shell = if on_top {
         col().w_full().grow(1.0).shrink().min_h(0.0).child(main)
     } else {
@@ -2771,8 +2815,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .instant_entrances()
         .hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .key_context(s.chunk())
-        .on_action_id(PALETTE, |s: &mut State, tx: &mut Tx| open_palette(s, tx))
-        .child(shell);
+        .on_action_id(PALETTE, |s: &mut State, tx: &mut Tx| open_palette(s, tx));
+    if let Some(banner) = banner {
+        root = root.child(banner);
+    }
+    root = root.child(shell);
     // A phone shows one pane: nothing there splits, so neither the keys nor the palette offer it.
     if f != Form::Phone {
         for id in PANE_ACTIONS.iter().map(|a| a.id).chain([CLOSE_OR_WINDOW]) {
@@ -2814,6 +2861,8 @@ macro_rules! scenes {
     ($($chunk:literal),* $(,)?) => {
         /// One scene per surface, for `--snap` renders: `--scene review`, `--scene billing-dark`.
         const SCENES: &[(&str, fn(&mut State))] = &[
+            // The first screen of the web app before anything has come: its static first frame.
+            ("live", |s: &mut State| s.real = Some(real::Real::new(real::Page::Repositories))),
             ("welcome", |s: &mut State| s.welcome = true),
             ("welcome-dark", |s: &mut State| {
                 s.welcome = true;
@@ -2871,7 +2920,9 @@ pub fn app() -> App<State> {
     .keymap(keymap())
     .on_visibility(|s: &mut State, visible: bool, tx: &mut Tx| {
         s.visible = visible;
-        if visible {
+        if s.real.is_some() {
+            // Coming back reads nothing: the screen stays until a person asks again.
+        } else if visible {
             tx.wake_after(LIVE_EVERY);
         } else if cfg!(target_arch = "wasm32") {
             // A phone's browser may never send `pagehide`: a hidden page is the last sure moment.

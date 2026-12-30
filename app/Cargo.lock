@@ -99,10 +99,14 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "mek-app"
 version = "0.1.0"
 dependencies = [
+ "js-sys",
  "mek-fake",
  "mek-ux",
  "rune",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

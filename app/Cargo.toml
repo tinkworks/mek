@@ -22,6 +22,8 @@ path = "src/main.rs"
 # The digital twin of the forge: the live feed's source until the server pushes its records.
 mek-fake = { path = "../crates/mek-fake" }
 mek-ux = { path = "../crates/mek-ux" }
+# The server's answers (`mek_ux::wire`).
+serde_json = "1"
 
 # One URL and one rev for every Rune dependency (crates/rune/README.md, "Depending on Rune").
 # The desktop takes Rune's default features, which leave out `tooling`: a release build carries no
@@ -48,6 +50,21 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "85ff08c8e227c109537c6
     "web-browser",
 ] }
 wasm-bindgen = "=0.2.129"
+# The app's requests to its own server (src/real.rs).
+js-sys = "0.3.106"
+web-sys = { version = "0.3.106", features = [
+    "Location",
+    "RequestCache",
+    "RequestInit",
+    "RequestRedirect",
+    "Response",
+    "ResponseType",
+    "Window",
+] }
+
+[dev-dependencies]
+# The tests write the server's answers.
+serde = "1"
 
 # An unsafe boundary (AGENTS.md, docs/unsafe-boundaries.md): `#[rune::split]` emits
 # `#[allow(unsafe_code)]` on the shim it generates, which is the only unsafe here. So `deny`, not
