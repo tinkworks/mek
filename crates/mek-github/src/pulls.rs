@@ -1,8 +1,8 @@
 //! Pull requests and their checks for the app, read from GitHub when asked and kept nowhere but in memory.
 //!
 //! The installation's hourly budget is the runs' too, so a read is spared: an answer is handed out again for
-//! [`KEPT_FOR`], GitHub is asked again with the `ETag` it gave (its 304 costs nothing), and below
-//! [`crate::api::APP_FLOOR`] calls left, or while GitHub asks to be left alone, only what is kept is answered.
+//! `KEPT_FOR`, GitHub is asked again with the `ETag` it gave (its 304 costs nothing), and below
+//! `APP_FLOOR` calls left, or while GitHub asks to be left alone, only what is kept is answered.
 //! Nothing runs on a timer.
 
 use crate::READ_PERMISSIONS;
