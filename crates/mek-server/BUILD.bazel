@@ -20,6 +20,7 @@ mek_library(
         "//crates/mek-accounts",
         "//crates/mek-client",
         "//crates/mek-core",
+        "//crates/mek-git",
         "//crates/mek-github",
         "//crates/mek-jobs",
         "//crates/mek-machines",
