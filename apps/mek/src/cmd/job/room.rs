@@ -51,17 +51,14 @@ impl Space {
         (self.total.saturating_mul(KEEP_FREE_PERCENT) / 100).max(need)
     }
 
-    /// The free bytes `rung` of `ladder` is dropped for. Beyond a fifth, for the room the job would like (`build`): Bazel's
-    /// caches go for a cargo build, and before them, only when `bazel_there`, its own incremental state (with none there
-    /// it would be written again by the job and be gone again before the next, for nothing), and `target/` for a Bazel
-    /// one. What Bazel's caches there `held` counts towards a Bazel
+    /// The free bytes `rung` of `ladder` is dropped for. Only what the job doesn't read goes for the room it would like
+    /// (`build`): Bazel's caches for a cargo build, whose own incremental state would be written again by the job and be
+    /// gone again before the next, and `target/` for a Bazel one. What Bazel's caches there `held` counts towards a Bazel
     /// job's figures, but `target/` goes for the whole `need`: they may be of another commit, and built again beside it.
-    fn wanted_of(self, rung: Rung, ladder: &[Rung], need: u64, build: u64, held: u64, bazel_there: bool) -> u64 {
+    fn wanted_of(self, rung: Rung, ladder: &[Rung], need: u64, build: u64, held: u64) -> u64 {
         let cargo = ladder.contains(&Rung::BazelRepository);
-        let cargos = || self.wanted(need.saturating_sub(held)).max(build.min(self.total / 3));
         match rung {
-            Rung::BazelOutput | Rung::BazelRepository if cargo => cargos(),
-            Rung::Incremental if cargo && bazel_there => cargos(),
+            Rung::BazelOutput | Rung::BazelRepository if cargo => self.wanted(need.saturating_sub(held)).max(build.min(self.total / 3)),
             Rung::Incremental | Rung::Target if !cargo => {
                 self.wanted(need).max(build.min((self.total / 3).saturating_mul(2)).saturating_sub(held))
             }
@@ -146,13 +143,13 @@ pub(super) enum Reads {
     Bazel,
 }
 
-/// The order: what a Bazel job reads is the output base and the repository cache, so `target/` goes before them. A cargo
-/// job gives up its own incremental state first, which costs a compile of the crates it held, then Bazel's caches, which
-/// cost the next Bazel job there its fetch and its action cache.
+/// The order, the job's own state last: what a Bazel job reads is the output base and the repository cache, so `target/`
+/// goes before them. A cargo job reads neither, so both go before its incremental state: they were the most of what
+/// simee's slots held (15 to 22 GiB of 48.8 with cargo-xwin's, 2026-12-28), on slots that hardly ran Bazel.
 pub(super) fn ladder(reads: Reads) -> Vec<Rung> {
     match reads {
-        Reads::Target => vec![Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::HomeCache, Rung::Target],
-        Reads::TargetAndCache => vec![Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache],
+        Reads::Target => vec![Rung::BazelOutput, Rung::BazelRepository, Rung::Incremental, Rung::HomeCache, Rung::Target],
+        Reads::TargetAndCache => vec![Rung::BazelOutput, Rung::BazelRepository, Rung::Incremental, Rung::Target, Rung::HomeCache],
         Reads::Bazel => vec![Rung::Incremental, Rung::Target, Rung::BazelOutput, Rung::HomeCache],
     }
 }
@@ -292,8 +289,7 @@ pub(super) fn make_room(
     let Some(before) = space() else { return Ok(None) };
     let (mut now, mut dropped) = (before, Vec::new());
     let mut held = if need > 0 && now.free < need.max(build) { bazel_holds(cache) } else { 0 };
-    let bazel_there = [Rung::BazelOutput, Rung::BazelRepository].iter().any(|r| r.path(cache).is_dir());
-    let short = |now: Space, held: u64, rung: Rung| now.free < now.wanted_of(rung, ladder, need, build, held, bazel_there);
+    let short = |now: Space, held: u64, rung: Rung| now.free < now.wanted_of(rung, ladder, need, build, held);
     if ladder.iter().any(|rung| short(now, held, *rung)) {
         // Of every rung there is, before the first: what nobody can use goes before what the next job can.
         for rung in [Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache] {
@@ -393,11 +389,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cargo_job_loses_its_incremental_state_then_bazels_and_its_target_last() {
-        assert_eq!(ladder(Reads::Target), [Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::HomeCache, Rung::Target]);
+    fn a_cargo_job_loses_bazels_state_then_its_incremental_state_and_its_target_last() {
+        assert_eq!(ladder(Reads::Target), [Rung::BazelOutput, Rung::BazelRepository, Rung::Incremental, Rung::HomeCache, Rung::Target]);
         assert_eq!(
             ladder(Reads::TargetAndCache),
-            [Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache]
+            [Rung::BazelOutput, Rung::BazelRepository, Rung::Incremental, Rung::Target, Rung::HomeCache]
         );
         assert_eq!(ladder(Reads::Bazel), [Rung::Incremental, Rung::Target, Rung::BazelOutput, Rung::HomeCache]);
     }
@@ -445,9 +441,9 @@ mod tests {
         let scratch = Scratch::new("room-cargo");
         let cache = scratch.path();
         kept(cache);
-        // 71 used of 72: the incremental state (10) isn't a fifth, with the output base (30) it is, and the rest stays.
+        // 71 used of 72: without the output base (30) there is a fifth free, and the rest stays.
         let made = make_room(cache, &ladder(Reads::Target), 0, 0, &mut volume(cache, 72 * GIB)).expect("no need").expect("measured");
-        assert_eq!(made.dropped, [Rung::Incremental, Rung::BazelOutput]);
+        assert_eq!(made.dropped, [Rung::BazelOutput]);
         assert!(cache.join("target/debug/deps/liba.rlib").is_file(), "its own target stays");
         assert!(!cache.join(HOME_CACHE).join("bazel").exists());
         assert!(cache.join(HOME_CACHE).join("bazel-repo").exists(), "enough without the repository cache");
@@ -461,7 +457,7 @@ mod tests {
         let cache = scratch.path();
         file(&cache.join("target/ci/incremental/a-1/data"), 5 * GIB);
         file(&cache.join("target/ci/deps/liba.rlib"), 6 * GIB);
-        file(&cache.join("git/pack"), 15 * GIB);
+        file(&cache.join("git/pack"), 9 * GIB);
         file(&cache.join(HOME_CACHE).join("bazel/_bazel_job/output"), 4 * GIB);
         file(&cache.join(HOME_CACHE).join("bazel-repo/content_addressable/x"), 7 * GIB);
         file(&cache.join(HOME_CACHE).join("cargo-xwin/xwin/x"), 7 * GIB);
@@ -469,16 +465,17 @@ mod tests {
         for name in ["_cache_bazel-repo", "_cache_cargo-xwin"] {
             file(&keys.join(name), 1);
         }
-        // 44 GiB and two bytes used of 49: under a fifth free for any job, and all three go for a build's 16.
+        // 38 GiB and two bytes used of 49. The jobs that don't build with cargo want a fifth only.
+        let made = make_room(cache, &ladder(Reads::Target), 0, 0, &mut volume(cache, 49 * GIB)).expect("no need").expect("measured");
+        assert!(made.dropped.is_empty(), "{made:?}");
         let made =
             make_room(cache, &ladder(Reads::Target), 0, BUILD_FREE, &mut volume(cache, 49 * GIB)).expect("no need").expect("measured");
-        assert_eq!(made.dropped, [Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository]);
-        assert!(cache.join(HOME_CACHE).join("cargo-xwin").exists());
+        assert_eq!(made.dropped, [Rung::BazelOutput, Rung::BazelRepository]);
+        assert!(cache.join("target/ci/incremental").exists() && cache.join(HOME_CACHE).join("cargo-xwin").exists());
         assert!(!keys.join("_cache_bazel-repo").exists(), "a bazel job restores it again");
         assert!(keys.join("_cache_cargo-xwin").exists(), "that cache is still there");
         // With Bazel's caches gone, 11 GiB of 49 free is over a fifth: no build loses its incremental state for more.
-        file(&cache.join("target/ci/incremental/a-1/data"), 5 * GIB);
-        file(&cache.join("git/more"), 5 * GIB);
+        file(&cache.join("git/more"), 11 * GIB);
         for reads in [Reads::Target, Reads::TargetAndCache] {
             let made = make_room(cache, &ladder(reads), 0, BUILD_FREE, &mut volume(cache, 49 * GIB)).expect("no need").expect("measured");
             assert!(made.dropped.is_empty(), "{reads:?}: {made:?}");
@@ -486,28 +483,6 @@ mod tests {
         // A record that is a directory, and records that are elsewhere, are the job's doing: no reason to stop.
         std::fs::create_dir_all(keys.join("bazel-repo/x")).expect("a directory");
         assert!(Rung::BazelRepository.drop_from(cache).is_ok() && !keys.join("bazel-repo").exists());
-    }
-
-    #[test]
-    fn a_cargo_job_short_of_disk_gives_up_its_incremental_state_before_bazels_output_base() {
-        let scratch = Scratch::new("room-incremental-first");
-        let cache = scratch.path();
-        file(&cache.join("target/ci/incremental/a-1/data"), 6 * GIB);
-        file(&cache.join("target/ci/deps/liba.rlib"), 8 * GIB);
-        assert!(!has_output_base(cache));
-        file(&cache.join(HOME_CACHE).join("bazel/_bazel_job/output"), 24 * GIB);
-        assert!(has_output_base(cache));
-        // 38 used of 49: 11 free is over a fifth and short of a build's 16, which the incremental state makes up.
-        let made =
-            make_room(cache, &ladder(Reads::Target), 0, BUILD_FREE, &mut volume(cache, 49 * GIB)).expect("no need").expect("measured");
-        assert_eq!(made.dropped, [Rung::Incremental]);
-        assert!(has_output_base(cache) && cache.join("target/ci/deps/liba.rlib").is_file());
-        // With no Bazel state there, the next job's incremental state isn't dropped for that room: nothing else would be.
-        let none = Scratch::new("room-incremental-kept");
-        file(&none.path().join("target/ci/incremental/a-1/data"), 6 * GIB);
-        file(&none.path().join("git/pack"), 32 * GIB);
-        let made = make_room(none.path(), &ladder(Reads::Target), 0, BUILD_FREE, &mut volume(none.path(), 49 * GIB));
-        assert_eq!(made.expect("no need").expect("measured").dropped, []);
     }
 
     /// simee's Android job of 2026-12-29 00:05 UTC, which filled its volume: over 16 GiB free at its start, and an old
@@ -691,6 +666,18 @@ mod tests {
         kept(scratch.path());
         assert_eq!(make_room(scratch.path(), &ladder(Reads::Bazel), BAZEL_FREE, 0, &mut || None).expect("fine"), None);
         assert!(scratch.path().join("target/debug/incremental").exists());
+    }
+
+    #[test]
+    fn a_job_reports_an_output_base_only_while_the_volume_has_one() {
+        let scratch = Scratch::new("room-output-base");
+        let cache = scratch.path();
+        assert!(!has_output_base(cache));
+        file(&cache.join(HOME_CACHE).join("bazel-repo/content_addressable/x"), 1);
+        assert!(!has_output_base(cache), "the repository cache alone isn't one");
+        file(&cache.join(HOME_CACHE).join("bazel/_bazel_job/output"), 1);
+        assert!(has_output_base(cache));
+        assert!(drop_output_base(cache).expect("dropped") && !has_output_base(cache));
     }
 
     #[test]

@@ -151,11 +151,10 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   jobs, 2026-12-25 16:16 to 2026-12-26 13:40 UTC, from the jobs' `Time:` lines). The dependencies' builds stay.
 - **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, a `bazel` job 16
   GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`) and a cargo build 16 GiB or a third of the volume,
-  the smaller. Short of it, it drops one rung at a time and stops when there is room. A cargo job drops `target/`'s
-  incremental state, then Bazel's output base (`~/.cache/bazel`), then its repository cache (`~/.cache/bazel-repo`,
-  with the record that the slot holds it), then all of `~/.cache`, then `target/`; one that keeps a cache of its own
-  there (cargo-xwin's) drops `target/` before `~/.cache`. For the 16 GiB only Bazel's go, and before them the
-  incremental state when Bazel's are there to keep; the rest goes for a fifth. A `bazel`
+  the smaller. Short of it, it drops one rung at a time and stops when there is room. A cargo job drops Bazel's output
+  base (`~/.cache/bazel`), then its repository cache (`~/.cache/bazel-repo`, with the record that the slot holds it),
+  then `target/`'s incremental state, then all of `~/.cache`, then `target/`; one that keeps a cache of its own there
+  (cargo-xwin's) drops `target/` before `~/.cache`. Only Bazel's go for the 16 GiB, the rest for a fifth. A `bazel`
   job drops the incremental state, then `target/`, then Bazel's output base, then `~/.cache`: what the job reads goes
   last. The first two go for more room than the rest: what a whole build takes, 30 GiB or two thirds of the volume,
   the smaller. What Bazel's caches on the slot already hold counts towards that figure, and towards the 16 GiB before
