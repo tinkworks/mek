@@ -83,10 +83,16 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   jobs. An Android build also outgrows a machine's 8 GB root file system: simee's ran out of room extracting the JDK
   on 2026-12-19. `format` and the shell and Python checks take a spare or a clean machine and leave the slots free,
   `shellTest` too: it reads git, which [every machine has](#git-on-every-machine).
-- **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
-  that change what cargo compiles, so test shards over different packages are one kind), else one that has run
-  none, else any. Of equal ones a `bazel` job takes the last and any other the first, so that Bazel's cache and cargo's
-  builds tend to slots of their own; they still share when many slots are busy, or have run nothing since mek started.
+- **Which slot:** a `bazel` job takes a free slot that holds Bazel's output base, and any other job takes such a slot
+  only when no other is free. Among those, a job takes the free slot that last ran its kind (`commands::kind`: the
+  function and the options that change what cargo compiles, so test shards over different packages are one kind), else
+  one that has run none, else any. Of equal ones a `bazel` job takes the last and any other the first, so that Bazel's
+  cache and cargo's builds tend to slots of their own; they still share when many slots are busy.
+- **Which slot holds an output base:** `mek job` says in its report whether the volume has one as the job ends, so one
+  that a cargo job dropped for room no longer counts. mek keeps the answer in the slot's machine's metadata
+  (`mek_bazel`, written when a `bazel` job starts there too) and reads it back from Fly when it starts: no database. A
+  job that sends no report leaves what was known, and a machine image from before this says nothing. Until mek has
+  read the machines, a job is placed without knowing.
 - **What stays, and what it costs** ([#541](https://github.com/tinkworks/mek/issues/541)): a slot's volume costs its
   size every day, its machine stopped or not, and Fly can't shrink one. So when mek starts it reconciles the slots on Fly
   with the plan (`FlyProvider::reconcile`, before the spares are prewarmed): a slot the plan dropped (`n` past the
@@ -145,10 +151,11 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   jobs, 2026-12-25 16:16 to 2026-12-26 13:40 UTC, from the jobs' `Time:` lines). The dependencies' builds stay.
 - **Full:** before the job's source and command, a job on a slot wants a fifth of the volume free, a `bazel` job 16
   GiB (a choice, not a measurement; `apps/mek/src/cmd/job/room.rs`) and a cargo build 16 GiB or a third of the volume,
-  the smaller. Short of it, it drops one rung at a time and stops when there is room. A cargo job drops Bazel's output
-  base (`~/.cache/bazel`), then its repository cache (`~/.cache/bazel-repo`, with the record that the slot holds it),
-  then `target/`'s incremental state, then all of `~/.cache`, then `target/`; one that keeps a cache of its own there
-  (cargo-xwin's) drops `target/` before `~/.cache`. Only Bazel's go for the 16 GiB, the rest for a fifth. A `bazel`
+  the smaller. Short of it, it drops one rung at a time and stops when there is room. A cargo job drops `target/`'s
+  incremental state, then Bazel's output base (`~/.cache/bazel`), then its repository cache (`~/.cache/bazel-repo`,
+  with the record that the slot holds it), then all of `~/.cache`, then `target/`; one that keeps a cache of its own
+  there (cargo-xwin's) drops `target/` before `~/.cache`. For the 16 GiB only Bazel's go, and before them the
+  incremental state when Bazel's are there to keep; the rest goes for a fifth. A `bazel`
   job drops the incremental state, then `target/`, then Bazel's output base, then `~/.cache`: what the job reads goes
   last. The first two go for more room than the rest: what a whole build takes, 30 GiB or two thirds of the volume,
   the smaller. What Bazel's caches on the slot already hold counts towards that figure, and towards the 16 GiB before

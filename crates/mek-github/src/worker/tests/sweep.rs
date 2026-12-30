@@ -86,7 +86,7 @@ impl Outside {
 }
 
 fn report(ending: Ending) -> Report {
-    Report { ending, exit: Some(0), summary: "it ran".to_owned(), phases: Phases::default(), parts: None }
+    Report { ending, exit: Some(0), summary: "it ran".to_owned(), phases: Phases::default(), parts: None, output_base: None }
 }
 
 /// What 10 minutes of the pipeline's machine cost: less than the booking, which is for its whole limit.

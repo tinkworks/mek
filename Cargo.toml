@@ -103,7 +103,7 @@ deadpool-postgres = { version = "0.15.0", default-features = false, features = [
 # Embedded Postgres wire server for the data-layer tests (dev-dependency only): with feature
 # `postgres`, `test_database()` runs on pgmem when MEK_TEST_DATABASE_URL is unset. `server` is the
 # wire protocol; jsonb-fidelity stays off so it does not change our serde_json.
-pgmem = { version = "0.2.1", default-features = false, features = ["server"] }
+pgmem = { version = "0.2.4", default-features = false, features = ["server"] }
 crc32fast = "1"
 # Tells a mangled Rust symbol from a secret in a log (mek-github's scrub.rs). No features.
 rustc-demangle = { version = "0.1.28", default-features = false }
@@ -205,6 +205,9 @@ opt-level = 3
 
 # The in-process Postgres the data-layer tests run on computes the whole time: unoptimized, the runs
 # store's contract took 202 s and takes 75 s optimized (2026-12-23, 4 cores, `cargo test -p mek --features postgres --test e2e runs_survive`).
+# With pgmem 0.2.1, `runs_survive_crashes_on_test_backend` took 8.9 and 9.6 s, and with 0.2.4, whose SELECTs look rows
+# up by index instead of copying the whole table, 1.9 and 2.0 s (2026-12-29, a 16-core Mac at a load of about 27, the
+# built test binary with `--exact`, two runs each).
 [profile.dev.package.pgmem]
 opt-level = 2
 [profile.dev.package.pgmem-catalog]

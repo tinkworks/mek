@@ -29,6 +29,8 @@ struct Mach {
     slot: Option<String>,
     state: String,
     volume: Option<String>,
+    /// Its [`slots::BAZEL_KEY`].
+    bazel: Option<String>,
 }
 
 /// What the next call does: answers, fails with a 500, or gets no answer after or before it took effect.
@@ -66,6 +68,9 @@ impl World {
         let mut config = json!({ "metadata": {}, "image": "registry.fly.io/simee-runners@sha256:ab" });
         if let Some(slot) = &m.slot {
             config["metadata"][slots::SLOT_KEY] = json!(slot);
+        }
+        if let Some(holds) = &m.bazel {
+            config["metadata"][slots::BAZEL_KEY] = json!(holds);
         }
         if let Some(v) = &m.volume {
             config["mounts"] = json!([{ "volume": v, "path": slots::MOUNT }]);
@@ -115,10 +120,27 @@ impl World {
                     v.attached = Some(id.clone());
                 }
                 let slot = config["metadata"][slots::SLOT_KEY].as_str().map(str::to_owned);
-                let m = Mach { id, slot, state: "started".to_owned(), volume };
+                let bazel = config["metadata"][slots::BAZEL_KEY].as_str().map(str::to_owned);
+                let m = Mach { id, slot, state: "started".to_owned(), volume, bazel };
                 let answer = Self::machine_json(&m);
                 self.machines.push(m);
                 (200, answer)
+            }
+            ("POST", ["machines", id, rest @ ..]) => {
+                let Some(m) = self.machines.iter_mut().find(|m| m.id == *id) else { return (404, json!({})) };
+                match rest {
+                    [] => {
+                        let config = &body.expect("a machine's body")["config"];
+                        m.bazel = config["metadata"][slots::BAZEL_KEY].as_str().map(str::to_owned);
+                    }
+                    ["start"] => "started".clone_into(&mut m.state),
+                    ["stop"] => "stopped".clone_into(&mut m.state),
+                    ["metadata", key] if *key == slots::BAZEL_KEY => {
+                        m.bazel = body.and_then(|b| b["value"].as_str()).map(str::to_owned);
+                    }
+                    other => panic!("the fake Fly has no {other:?}"),
+                }
+                (200, Self::machine_json(m))
             }
             ("DELETE", ["machines", id]) => {
                 let Some(i) = self.machines.iter().position(|m| m.id == *id) else { return (404, json!({})) };
@@ -198,7 +220,7 @@ fn put(fly: &FakeFly, n: u8, gb: u32, state: Option<&str>) -> (String, Option<St
     let vol = w.new_id("vol_");
     let machine = state.map(|state| {
         let id = w.new_id("m");
-        w.machines.push(Mach { id: id.clone(), slot: Some(name.clone()), state: state.to_owned(), volume: Some(vol.clone()) });
+        w.machines.push(Mach { id: id.clone(), slot: Some(name.clone()), state: state.to_owned(), volume: Some(vol.clone()), bazel: None });
         id
     });
     w.volumes.push(Vol { id: vol.clone(), name: slots::volume(&name), gb, attached: machine.clone() });
@@ -216,6 +238,60 @@ fn sizes(fly: &FakeFly) -> Vec<(String, u32)> {
     let mut v: Vec<_> = lock(&fly.0).volumes.iter().map(|v| (v.name.clone(), v.gb)).collect();
     v.sort();
     v
+}
+
+/// A restart of mek learns which slot holds Bazel's output base from the slots' machines, destroying or not.
+#[tokio::test]
+async fn which_slot_holds_bazels_output_base_outlasts_a_restart() {
+    let of_kind = |id: &str, kind: &str| {
+        let mut job = job(id);
+        job.pool.as_mut().expect("a pool").kind = kind.to_owned();
+        job
+    };
+    let fly = FakeFly::default();
+    let (p, _) = provider(&fly, "o/r=3:50");
+    let bazel = p.start(&of_kind("a", "bazel")).await.expect("on a slot");
+    let labels = || lock(&fly.0).machines.iter().map(|m| m.bazel.clone()).collect::<Vec<_>>();
+    assert_eq!(labels(), [Some("1".to_owned())], "from its start: it may end in a later mek");
+    p.note_output_base(&bazel, true);
+    p.stop(&bazel).await.expect("stopped");
+
+    for destroys in [false, true] {
+        let (p, slots) = provider(&fly, "o/r=3:50");
+        if destroys { p.reconcile().await } else { p.slot_volumes().await }.expect("read");
+        assert_eq!(slots.holds_bazel("o/r", 2), Some(true));
+        assert_eq!(slots.take_for("o/r", "lint").map(|t| t.n), Some(0), "a cargo job keeps off it");
+        assert_eq!(slots.take_for("o/r", "bazel").map(|t| t.n), Some(2));
+    }
+
+    // A job placed before the machines were read keeps what the machine says.
+    let (p, slots) = provider(&fly, "o/r=3:50");
+    let held: Vec<_> = (0..2).filter_map(|n| slots.hold("o/r", n)).collect();
+    let cargo = p.start(&of_kind("b", "lint")).await.expect("the slot that is left");
+    assert_eq!((cargo.clone(), slots.holds_bazel("o/r", 2)), (bazel, Some(true)));
+    assert_eq!(labels(), [Some("1".to_owned())], "the update kept it");
+    // It dropped the output base for room: the machine says so from then on.
+    p.note_output_base(&cargo, false);
+    p.stop(&cargo).await.expect("stopped");
+    assert_eq!(labels(), [Some("0".to_owned())]);
+    for taken in &held {
+        slots.release(taken, false);
+    }
+    let (p, slots) = provider(&fly, "o/r=3:50");
+    p.slot_volumes().await.expect("read");
+    assert_eq!(slots.holds_bazel("o/r", 2), Some(false));
+}
+
+/// A slot whose volume is destroyed for its size holds nothing.
+#[tokio::test]
+async fn a_replaced_volume_holds_no_output_base() {
+    let fly = FakeFly::default();
+    put(&fly, 0, 100, Some("stopped"));
+    "1".clone_into(lock(&fly.0).machines[0].bazel.get_or_insert_default());
+    let (p, slots) = provider(&fly, "o/r=1:50");
+    let done = p.reconcile().await.expect("reconciled");
+    assert_eq!(done.volumes.len(), 1, "{done:?}");
+    assert_eq!(slots.holds_bazel("o/r", 0), None);
 }
 
 /// #541: simee's slots were planned at 2 of 100 GB, then 4 of 50 GB, and the 100 GB volumes stayed and cost on.
@@ -290,11 +366,17 @@ async fn a_volume_or_machine_mek_didnt_name_is_never_touched() {
         for name in ["data", "mek_cache", "mek_F0985D381EA2_0", "mek_f0985d381ea2_01", "mek_f0985d381ea2"] {
             w.volumes.push(Vol { id: format!("vol_{}", name.len()), name: name.to_owned(), gb: 100, attached: None });
         }
-        w.machines.push(Mach { id: "m1".to_owned(), slot: Some("custom".to_owned()), state: "stopped".to_owned(), volume: None });
-        w.machines.push(Mach { id: "m2".to_owned(), slot: None, state: "stopped".to_owned(), volume: None });
+        w.machines.push(Mach {
+            id: "m1".to_owned(),
+            slot: Some("custom".to_owned()),
+            state: "stopped".to_owned(),
+            volume: None,
+            bazel: None,
+        });
+        w.machines.push(Mach { id: "m2".to_owned(), slot: None, state: "stopped".to_owned(), volume: None, bazel: None });
         // The spares keep their pool, whatever their count.
         let spare = slots::name(super::SPARE_POOL, 7);
-        w.machines.push(Mach { id: "m3".to_owned(), slot: Some(spare), state: "stopped".to_owned(), volume: None });
+        w.machines.push(Mach { id: "m3".to_owned(), slot: Some(spare), state: "stopped".to_owned(), volume: None, bazel: None });
     }
     let (p, _) = provider(&fly, "o/r=1:10");
     let done = p.reconcile().await.expect("reconciled");
@@ -439,6 +521,7 @@ mod model {
                             slot: Some(name.clone()),
                             state: state.to_owned(),
                             volume: Some(vol.clone()),
+                            bazel: None,
                         });
                     }
                     w.volumes.push(Vol { id: vol, name: slots::volume(&name), gb: size, attached: machine });

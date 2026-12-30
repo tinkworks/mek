@@ -12,6 +12,7 @@ use mek_github_app::{AppKey, Secret};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -33,6 +34,10 @@ pub(crate) const MAX_TREE: usize = 48 << 20;
 /// pull request instead of judging them at the reset. A newer push stops the wait (`Worker::run`), and the other
 /// pull requests are looked at meanwhile, up to `MAX_LOOKING` at once.
 pub(crate) const MAX_WAIT: Duration = Duration::from_mins(15);
+
+/// The most files GitHub's compare lists, all on its first page: a list this long may not be all of them.
+/// <https://docs.github.com/en/rest/commits/commits#compare-two-commits>
+const MAX_COMPARED_FILES: usize = 300;
 
 /// The name of the check on a commit.
 pub(crate) const CHECK: &str = "mek / Cargo.lock";
@@ -924,9 +929,13 @@ impl InstallationApi<'_> {
     }
 
     /// The paths a compare of `base...head` (three dots: what `head` changed since the two met) lists,
-    /// renamed files under both names, page by page. For `plan`: `base` is the target's newest commit and
-    /// `head` GitHub's merge of the pull request into it, so the answer is what the pull request changes
-    /// on the files as they will be merged, and nothing the target gained since the branch left it.
+    /// renamed files under both names. For `plan`: `base` is the target's newest commit and `head` GitHub's
+    /// merge of the pull request into it, so the answer is what the pull request changes on the files as
+    /// they will be merged, and nothing the target gained since the branch left it.
+    ///
+    /// GitHub lists at most [`MAX_COMPARED_FILES`] files. A list that long, or one too large to read, is
+    /// made from the two commits' trees instead ([`Self::differing_files`]): `base` is on `head`'s line, so
+    /// they differ in the same files. An error when a tree is too large to list whole, never a part.
     pub(crate) async fn changed_files(&self, base: &Sha, head: &Sha) -> Result<Vec<String>, Error> {
         #[derive(Deserialize)]
         struct Changed {
@@ -940,21 +949,39 @@ impl InstallationApi<'_> {
             files: Vec<Changed>,
         }
         let what = "listing the changed files";
+        // The files are on the first page only; later pages hold more of the commits.
+        let answer: Answer = match self.get(what, &format!("/compare/{base}...{head}?per_page=100&page=1")).await {
+            Ok(answer) => answer,
+            Err(Error::Transport { source: mek_client::Error::TooLarge(_), .. }) => return self.differing_files(base, head).await,
+            Err(error) => return Err(error),
+        };
+        if answer.files.len() >= MAX_COMPARED_FILES {
+            return self.differing_files(base, head).await;
+        }
         let mut out = Vec::new();
-        for page in 1..=100u32 {
-            let answer: Answer = self.get(what, &format!("/compare/{base}...{head}?per_page=100&page={page}")).await?;
-            let listed = answer.files.len();
-            for file in answer.files {
-                out.push(file.filename);
-                if let Some(previous) = file.previous_filename {
-                    out.push(previous);
-                }
-            }
-            if listed < 100 {
-                return Ok(out);
+        for file in answer.files {
+            out.push(file.filename);
+            if let Some(previous) = file.previous_filename {
+                out.push(previous);
             }
         }
-        Err(Error::Answer { what })
+        Ok(out)
+    }
+
+    /// The paths that are only in one of two commits' trees, or differ in contents or mode, sorted.
+    async fn differing_files(&self, base: &Sha, head: &Sha) -> Result<Vec<String>, Error> {
+        let mut before: BTreeMap<String, TreeEntry> =
+            self.tree_entries(base).await?.into_iter().map(|entry| (entry.path.clone(), entry)).collect();
+        let mut out = Vec::new();
+        for entry in self.tree_entries(head).await? {
+            let same = before.remove(&entry.path).is_some_and(|was| was.kind == entry.kind && was.sha == entry.sha);
+            if !same {
+                out.push(entry.path);
+            }
+        }
+        out.extend(before.into_keys());
+        out.sort();
+        Ok(out)
     }
 
     /// The merges on a branch after `base`, through `head`, oldest first: the commits a compare of

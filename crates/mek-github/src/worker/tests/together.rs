@@ -1,7 +1,8 @@
 //! `together()`: several checks on one machine, from the program to the checks, with the fake GitHub.
 
-use super::{lockfile, pipeline_app};
+use super::{job_of, jobs_of, lockfile, pipeline_app};
 use crate::fake::sha;
+use crate::scrub::MASK;
 use mek_core::clock::lock;
 use mek_machines::dispatch::{Done, Timing};
 use mek_machines::job::{ALL_PARTS, Ending, PartReport, Parts, Phases, Report, Spec, part_line};
@@ -14,6 +15,8 @@ type Plan = fn(nth: usize, function: &str) -> Option<Ending>;
 struct Grouped {
     plan: Plan,
     specs: Mutex<Vec<Spec>>,
+    /// What each check also prints and reports: nothing, but where a test says otherwise.
+    says: String,
 }
 
 impl crate::Machines for Grouped {
@@ -34,7 +37,7 @@ impl crate::Machines for Grouped {
                 (self.plan)(nth, &part.function).map(|ending| PartReport {
                     ending,
                     exit: Some(i32::from(ending != Ending::Passed)),
-                    summary: format!("{} said {ending:?}", part.function),
+                    summary: format!("{} said {ending:?}{}", part.function, self.says),
                     run_ms: 1_000,
                     dropped: 0,
                 })
@@ -43,7 +46,7 @@ impl crate::Machines for Grouped {
         let mut log = String::new();
         for (at, part) in spec.parts.iter().enumerate() {
             log.push_str(&part_line("m", &at.to_string()));
-            log.push_str(&format!("the log of {}\n", part.function));
+            log.push_str(&format!("the log of {}{}\n", part.function, self.says));
         }
         log.push_str(&part_line("m", ALL_PARTS));
         lock(&self.specs).push(spec);
@@ -53,6 +56,7 @@ impl crate::Machines for Grouped {
             summary: "the machine's".to_owned(),
             phases: Phases::default(),
             parts: Some(Parts { mark: "m".to_owned(), ended }),
+            output_base: None,
         });
         Box::pin(async move {
             Ok(Done {
@@ -72,7 +76,7 @@ impl crate::Machines for Grouped {
 fn grouped(program: &str, plan: Plan) -> (super::App, Arc<Grouped>) {
     let mut app = pipeline_app(program, &lockfile("three"));
     app.github.file_at(&sha(3), crate::pipeline::FILE, program);
-    let machines = Arc::new(Grouped { plan, specs: Mutex::default() });
+    let machines = Arc::new(Grouped { plan, specs: Mutex::default(), says: String::new() });
     app.worker.machines = Some(machines.clone());
     (app, machines)
 }
@@ -114,6 +118,27 @@ async fn a_failed_check_makes_mek_red_and_its_log_is_its_own() {
     let summary = app.summary("mek / textLint");
     assert!(summary.contains("textLint said Failed") && summary.contains("the log of textLint"), "{summary}");
     assert!(!summary.contains("the log of shellLint"), "{summary}");
+}
+
+/// Each check of a shared machine gets its own part of the log and its own summary: both are masked (#550).
+#[tokio::test]
+async fn a_secret_one_of_the_checks_prints_is_in_no_answer_and_no_check() {
+    let token = format!("ghs_{}", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+    let mut app = pipeline_app(THREE, &lockfile("three"));
+    app.github.file_at(&sha(3), crate::pipeline::FILE, THREE);
+    let plan: Plan = |_, _| Some(Ending::Failed);
+    app.worker.machines = Some(Arc::new(Grouped { plan, specs: Mutex::default(), says: format!(" with {token}") }));
+    app.deliver("opened");
+    app.work().await;
+    let jobs = jobs_of(&app, 5, &sha(9), &sha(2)).await;
+    for function in ["textLint", "shellLint", "pythonTest"] {
+        let stored = job_of(&jobs, function).answer.as_ref().expect("an answer");
+        let said = [format!("{function} said Failed with {MASK}"), format!("the log of {function} with {MASK}")];
+        assert!(said.iter().all(|line| stored.summary.contains(line)), "{}", stored.summary);
+        assert!(!stored.summary.contains(&token) && !stored.value.to_string().contains(&token), "{function}");
+    }
+    let checks = app.github.checks();
+    assert!(checks.iter().all(|check| !check.to_string().contains(&token)), "{checks:?}");
 }
 
 #[tokio::test]

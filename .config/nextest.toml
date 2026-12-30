@@ -17,13 +17,6 @@ leak-timeout = { period = "500ms", result = "fail" }
 filter = 'test(=vouches_on_test_backend)'
 slow-timeout = { period = "30s", terminate-after = 4 }
 
-# The runs store's contract and a replay of two meks on pgmem, all of it CPU in the in-process server
-# (measured 2026-12-23 on 4 cores: 75 s with pgmem optimized in Cargo.toml, 202 s before; in memory 0.03 s).
-# Even one job call on an empty database takes some 25 ms there: it is pgmem's cost per statement.
-[[profile.default.overrides]]
-filter = 'test(=runs_survive_crashes_on_test_backend)'
-slow-timeout = { period = "30s", terminate-after = 6 }
-
 # Five `mek job`s in a row, each with a real cargo build: some seconds alone, more on a busy host. Its own wait is
 # capped at 30 s, and must end first to say what it waited for.
 [[profile.default.overrides]]

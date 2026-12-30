@@ -2157,6 +2157,7 @@ pub(crate) mod tests {
                 summary: "nextest ran".to_owned(),
                 phases: mek_machines::job::Phases::default(),
                 parts: None,
+                output_base: None,
             });
             let done = mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),
@@ -2228,6 +2229,7 @@ pub(crate) mod tests {
                 },
                 phases: mek_machines::job::Phases::default(),
                 parts: None,
+                output_base: None,
             });
             let done = mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),
@@ -4410,6 +4412,29 @@ pub(crate) mod tests {
         assert_eq!(bare.started("mek / provenance").1, "neutral", "{:?}", bare.named());
     }
 
+    /// GitHub's compare lists 300 files of a larger change: `plan` read no further, and skipped the checks of
+    /// the files after them.
+    #[tokio::test]
+    async fn plan_sees_the_files_past_the_compares_limit() {
+        let pipeline = "await plan({nothing: ['docs/**'], check: {rust: {paths: ['crates/**']}, shell: {paths: ['scripts/**']}}});";
+        let app = pipeline_app(pipeline, &lockfile("three"));
+        let mut changed: Vec<String> = (0..300).map(|n| format!("docs/{n:03}.md")).collect();
+        changed.push("crates/x/src/lib.rs".to_owned());
+        for path in &changed {
+            app.github.file_at(&sha(9), path, "new\n");
+        }
+        // Removed by the change: only the target has it.
+        app.github.file_at(&sha(2), "scripts/build.sh", "old\n");
+        changed.push("scripts/build.sh".to_owned());
+        let listed: Vec<(&str, Option<&str>)> = changed.iter().map(|path| (path.as_str(), None)).collect();
+        app.github.changed(5, &listed);
+        app.deliver("opened");
+        app.work().await;
+        let jobs = jobs_of(&app, 5, &sha(9), &sha(2)).await;
+        let value = job_of(&jobs, "plan").answer.as_ref().map(|a| a.value.clone()).expect("answered");
+        assert_eq!((value["rust"].clone(), value["shell"].clone()), (json!(true), json!(true)), "{value}");
+    }
+
     /// A missing `repo-rules.toml` is skipped, and a skip is never reused as a pass once the file appears.
     #[tokio::test]
     async fn a_skipped_reporules_is_not_reused_once_the_rules_file_appears() {
@@ -4468,6 +4493,115 @@ pub(crate) mod tests {
         let plan = job_of(&second, "plan");
         assert_eq!(plan.answer_from, None, "other changed files are other inputs");
         assert_eq!(plan.answer.as_ref().map(|a| a.value["rust"].clone()), Some(json!(true)));
+    }
+
+    /// A strict config that covers `Cargo.lock`, `crates/` and `docs/`, and fails the program unless the check that an
+    /// uncovered file runs is on.
+    const STRICT: &str = "const p = await plan({strict: true, nothing: ['docs/**'], \
+                          check: {rust: {paths: ['crates/**', 'Cargo.lock']}}}); \
+                          await lockRules({when: p.rust});";
+
+    /// A pull request whose compare lists `changed`, with `files` at its merge.
+    async fn strict_run(files: &[&str], changed: &[(&str, Option<&str>)]) -> App {
+        let app = pipeline_app(STRICT, &lockfile("three"));
+        for path in files {
+            app.github.file_at(&sha(9), path, "x\n");
+        }
+        app.github.changed(5, changed);
+        app.deliver("opened");
+        app.work().await;
+        app
+    }
+
+    #[tokio::test]
+    async fn a_strict_plan_refuses_a_changed_file_without_a_rule() {
+        let app = strict_run(&["new.txt", "crates/x.rs"], &[("new.txt", None), ("crates/x.rs", None)]).await;
+        let (_, conclusion, summary) = app.started("mek / plan");
+        assert_eq!(conclusion, "failure", "{summary}");
+        assert!(summary.contains("1 file has no rule") && summary.contains("\nnew.txt\n"), "{summary}");
+        assert_eq!(app.started("mek / lockRules").1, "success", "the check an uncovered file runs still runs");
+        assert_eq!(app.named().last().map(String::as_str), Some("mek failure"), "{:?}", app.named());
+    }
+
+    /// A deleted file needs no rule; a renamed one needs a rule for its new name only.
+    #[tokio::test]
+    async fn a_strict_plan_looks_only_at_files_still_there() {
+        let app = strict_run(&["docs/new.md"], &[("gone.txt", None), ("docs/new.md", Some("old.txt"))]).await;
+        assert_eq!(app.started("mek / plan").1, "success", "{}", app.started("mek / plan").2);
+
+        let app = strict_run(&["new.txt"], &[("new.txt", Some("docs/old.md"))]).await;
+        let (_, conclusion, summary) = app.started("mek / plan");
+        assert_eq!(conclusion, "failure", "{summary}");
+        assert!(summary.contains("\nnew.txt\n") && !summary.contains("\ndocs/old.md\n"), "{summary}");
+    }
+
+    /// The pipeline file holds the config: a change to it checks every file, and it needs no rule itself.
+    #[tokio::test]
+    async fn a_strict_plan_checks_every_file_when_the_pipeline_changed() {
+        let changed = [(crate::pipeline::FILE, None)];
+        let app = strict_run(&["docs/a.md"], &changed).await;
+        assert_eq!(app.started("mek / plan").1, "success", "{}", app.started("mek / plan").2);
+
+        let app = strict_run(&["untouched.txt"], &changed).await;
+        let (_, conclusion, summary) = app.started("mek / plan");
+        assert_eq!(conclusion, "failure", "{summary}");
+        assert!(summary.contains("\nuntouched.txt\n") && !summary.contains("\nmek/pull-request.js\n"), "{summary}");
+    }
+
+    /// GitHub's compare lists at most 300 files, so that many may hide others.
+    #[tokio::test]
+    async fn a_strict_plan_checks_every_file_when_the_compare_may_be_cut_off() {
+        let listed: Vec<String> = (0..300).map(|n| format!("docs/{n}.md")).collect();
+        let changed: Vec<(&str, Option<&str>)> = listed.iter().map(|path| (path.as_str(), None)).collect();
+        let app = strict_run(&["unlisted.txt"], &changed).await;
+        let (_, conclusion, summary) = app.started("mek / plan");
+        assert!(conclusion == "failure" && summary.contains("\nunlisted.txt\n"), "{conclusion} {summary}");
+    }
+
+    #[tokio::test]
+    async fn a_strict_plan_fails_when_the_files_cant_all_be_listed() {
+        // `plan` alone: `lockRules` lists trees too.
+        let app = pipeline_app("await plan({strict: true, check: {rust: {paths: ['crates/**']}}});", &lockfile("three"));
+        app.github.changed(5, &[("new.txt", None)]);
+        app.github.truncate_trees();
+        app.deliver("opened");
+        app.work().await;
+        let (_, conclusion, summary) = app.started("mek / plan");
+        assert_eq!(conclusion, "failure", "{summary}");
+        assert!(summary.contains("couldn't list every file"), "{summary}");
+    }
+
+    /// The changed names of a deleted file and an added one are the same: a pass for the first isn't reused for
+    /// the second.
+    #[tokio::test]
+    async fn a_strict_pass_for_a_deleted_file_is_not_reused_when_it_is_there() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut app = pipeline_app(STRICT, &lockfile("three"));
+        app.worker = app.worker.with_runs(store);
+        app.github.changed(5, &[("new.txt", None)]);
+        app.deliver("opened");
+        app.work().await;
+        assert_eq!(app.started("mek / plan").1, "success");
+
+        app.github.pull(5, &sha(4), &sha(3), &sha(1));
+        app.github.file_at(&sha(10), crate::pipeline::FILE, STRICT);
+        app.github.lock_at(&sha(10), &lockfile("three"));
+        app.github.file_at(&sha(10), "new.txt", "x\n");
+        app.github.merge(5, &sha(10));
+        app.github.changed(5, &[("new.txt", None)]);
+        app.deliver("synchronize");
+        app.work().await;
+        assert_eq!(app.started("mek / plan").1, "failure", "{:?}", app.named());
+    }
+
+    /// Main's run has no change to check, so `strict` refuses nothing there.
+    #[tokio::test]
+    async fn a_push_to_main_refuses_no_file() {
+        let (app, store) = main_app(&passing());
+        app.github.file_at(&sha(3), crate::pipeline::FILE, "await plan({strict: true, check: {rust: {paths: ['crates/**']}}});");
+        app.deliver_push("refs/heads/trunk");
+        app.work().await;
+        assert_eq!(main_jobs(&store).await, ["main plan passed"]);
     }
 
     /// A lockfile whose `z` needs each of `packages`: name, version and checksum.

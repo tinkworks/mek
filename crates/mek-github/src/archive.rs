@@ -320,6 +320,7 @@ mod tests {
                 summary: "test ran".to_owned(),
                 phases: Phases::default(),
                 parts: None,
+                output_base: None,
             }),
             log: b"log".to_vec(),
             dropped: 0,

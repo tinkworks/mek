@@ -477,6 +477,27 @@ Of the table's functions, `release`, `checkUnsafe`, `verify`, `dependencyPolicy`
 
 All but `plan` and `together` also take `when`, `report` and `advisory`; each of `together`'s checks takes its own. `change` is data: the pull request's number, commits and labels.
 
+### `plan`'s `strict`
+
+`strict: true` refuses a file that no pattern covers, as ci-verdict's command does (its library only plans, so mek
+does this itself):
+
+- The changed files still there after the merge need a rule. A deleted file, and the old name of a renamed one,
+  need none.
+- ci-verdict's "own config", `ci-verdict.toml` on a runner, is here `mek/pull-request.js`, which holds `plan`'s
+  config. It needs no rule, and a change to it checks every file of the merge, since it can take the rule of a file
+  that didn't change. A `ci-verdict.toml` in the repository is no part of this.
+- Every file is also checked when the change lists 300 names or more: GitHub's compare lists at most 300 files.
+- When the merge's files can't all be listed (GitHub cuts a large tree off), `plan` fails rather than pass.
+
+A refused `plan` is a failed job: its check names up to 100 of the files and `mek` is red. It still answers which
+checks the change needs (all of them, for a file without a rule), so the program goes on, unlike a runner's job,
+which stops there. Main's own run has no change and refuses nothing. A fork's change is judged by the target's
+config, by the same rules.
+
+Unlike ci-verdict's command, mek does not run every check just because the pipeline file changed: put it in `full`
+for that (`full: ["mek/**"]`).
+
 ### Several checks on one machine: `together`
 
 A machine costs at least a cent and some seconds of boot, which is more than a quick check needs for itself. `together`
@@ -574,8 +595,10 @@ pass cargo (#163):
 - `profile`: a cargo profile by name, such as `"ci"`.
 - `target`: `x86_64-unknown-linux-gnu` (the default), `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu` (C with the
   image's cross gcc), `x86_64-pc-windows-msvc` (`cargo xwin`, pinned in mek's image; its MSVC SDK is downloaded in
-  `prepare` and kept by a warm slot, and choosing the target accepts its license) or `wasm32-unknown-unknown`. A target other than the machine's is linted, documented and
+  `prepare` and kept by a warm slot, and choosing the target accepts its license; `xwin: false` below) or `wasm32-unknown-unknown`. A target other than the machine's is linted, documented and
   checked, never linked or run.
+- `xwin`: `false`, with Windows' target only, runs plain cargo: no cargo-xwin, and none of Microsoft's headers and
+  libraries. A lint or check links nothing, so that works where no dependency compiles C for the target. Not `rustdoc`'s.
 - `cfg`: names for `--cfg`, on the rustflags of what the call builds (below), such as `simee_no_apple_sdk`.
 - `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `BRRRLIFT*`, `CARGO*`, `RUSTC*`,
   `RUSTFLAGS`, `PATH`, `HOME` or `LD_PRELOAD`, and no value with `://`.
@@ -604,7 +627,7 @@ await clippy({
 });
 ```
 
-A set takes `lint`'s options (`features`, `noDefaultFeatures`, `profile`, `target`, `cfg`, `env`, `workspace`) and a `name`,
+A set takes `lint`'s options (`features`, `noDefaultFeatures`, `profile`, `target`, `xwin`, `cfg`, `env`, `workspace`) and a `name`,
 which diagnostics carry (`= mek: in crate `x`, set `mac` (aarch64-apple-darwin, ...)` after clippy's own text). `exhaustive:
 true` lints every crate in that set. `packages` is the crates to lint; without it, the workspace's. An empty list is refused
 unless `when` is false, and a name that is in no set's workspace exits 2: a crate nothing linted is never a pass. A set's
