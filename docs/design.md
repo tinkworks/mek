@@ -574,8 +574,10 @@ pass cargo (#163):
 - `profile`: a cargo profile by name, such as `"ci"`.
 - `target`: `x86_64-unknown-linux-gnu` (the default), `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu` (C with the
   image's cross gcc), `x86_64-pc-windows-msvc` (`cargo xwin`, pinned in mek's image; its MSVC SDK is downloaded in
-  `prepare` and kept by a warm slot, and choosing the target accepts its license) or `wasm32-unknown-unknown`. A target other than the machine's is linted, documented and
+  `prepare` and kept by a warm slot, and choosing the target accepts its license; `xwin: false` below) or `wasm32-unknown-unknown`. A target other than the machine's is linted, documented and
   checked, never linked or run.
+- `xwin`: `false`, with Windows' target only, runs plain cargo: no cargo-xwin, and none of Microsoft's headers and
+  libraries. A lint or check links nothing, so that works where no dependency compiles C for the target. Not `rustdoc`'s.
 - `cfg`: names for `--cfg`, on the rustflags of what the call builds (below), such as `simee_no_apple_sdk`.
 - `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `BRRRLIFT*`, `CARGO*`, `RUSTC*`,
   `RUSTFLAGS`, `PATH`, `HOME` or `LD_PRELOAD`, and no value with `://`.
@@ -604,7 +606,7 @@ await clippy({
 });
 ```
 
-A set takes `lint`'s options (`features`, `noDefaultFeatures`, `profile`, `target`, `cfg`, `env`, `workspace`) and a `name`,
+A set takes `lint`'s options (`features`, `noDefaultFeatures`, `profile`, `target`, `xwin`, `cfg`, `env`, `workspace`) and a `name`,
 which diagnostics carry (`= mek: in crate `x`, set `mac` (aarch64-apple-darwin, ...)` after clippy's own text). `exhaustive:
 true` lints every crate in that set. `packages` is the crates to lint; without it, the workspace's. An empty list is refused
 unless `when` is false, and a name that is in no set's workspace exits 2: a crate nothing linted is never a pass. A set's
