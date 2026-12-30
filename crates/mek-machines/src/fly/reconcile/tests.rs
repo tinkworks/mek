@@ -366,7 +366,13 @@ async fn a_volume_or_machine_mek_didnt_name_is_never_touched() {
         for name in ["data", "mek_cache", "mek_F0985D381EA2_0", "mek_f0985d381ea2_01", "mek_f0985d381ea2"] {
             w.volumes.push(Vol { id: format!("vol_{}", name.len()), name: name.to_owned(), gb: 100, attached: None });
         }
-        w.machines.push(Mach { id: "m1".to_owned(), slot: Some("custom".to_owned()), state: "stopped".to_owned(), volume: None, bazel: None });
+        w.machines.push(Mach {
+            id: "m1".to_owned(),
+            slot: Some("custom".to_owned()),
+            state: "stopped".to_owned(),
+            volume: None,
+            bazel: None,
+        });
         w.machines.push(Mach { id: "m2".to_owned(), slot: None, state: "stopped".to_owned(), volume: None, bazel: None });
         // The spares keep their pool, whatever their count.
         let spare = slots::name(super::SPARE_POOL, 7);

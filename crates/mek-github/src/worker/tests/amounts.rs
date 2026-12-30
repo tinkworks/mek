@@ -60,7 +60,9 @@ async fn ran(limit: Cents, warns: bool) -> App {
                         exit: Some(0),
                         summary: "it ran".to_owned(),
                         phases: Phases::default(),
-                        parts: None, output_base: None };
+                        parts: None,
+                        output_base: None,
+                    };
                     board.finish(&job, report);
                 }
             }

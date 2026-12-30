@@ -141,7 +141,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            let report = Report { ending: Ending::Broken, exit: None, summary: format!("{e:#}"), phases, parts: None, output_base: output_base() };
+            let report =
+                Report { ending: Ending::Broken, exit: None, summary: format!("{e:#}"), phases, parts: None, output_base: output_base() };
             return mek.report(&report).await;
         }
     };
@@ -166,7 +167,9 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             Ok(proxy) => Some(proxy),
             Err(e) => {
                 let summary = format!("the remote cache's proxy didn't start: {e:#}");
-                return mek.report(&Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base() }).await;
+                return mek
+                    .report(&Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base() })
+                    .await;
             }
         },
         None => None,

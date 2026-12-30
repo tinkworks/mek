@@ -480,10 +480,9 @@ impl<H: Http> FlyProvider<H> {
     /// Whether slot `name` holds Bazel's output base once `job` has started on it; `None` when that isn't known.
     fn output_base_of(&self, job: &Job, name: &str) -> Option<bool> {
         let slots = self.slots.as_ref()?;
-        let (repo, pool) = (slots.plans().keys(), job.pool.as_ref());
-        let (repo, n) = repo
-            .filter_map(|repo| (0..slots::MAX_COUNT).find(|n| slots::name(repo, *n) == name).map(|n| (repo, n)))
-            .next()?;
+        let (_, n) = slots::parse_name(name)?;
+        let repo = slots.plans().keys().find(|repo| slots::name(repo, n) == name)?;
+        let pool = job.pool.as_ref();
         if pool.is_some_and(|p| slots::is_bazel(&p.kind)) {
             return Some(true);
         }
@@ -612,7 +611,7 @@ impl<H: Http> FlyProvider<H> {
                 // Before the job ends, which may be in a later mek: this start updates no config.
                 let held = config["metadata"][slots::BAZEL_KEY] == label_of(true);
                 if held && m.output_base() != Some(true) {
-                    let (_, started) = tokio::join!(self.record_output_base(&id, true), self.start_seated(&id, &m.instance_id, job));
+                    let ((), started) = tokio::join!(self.record_output_base(&id, true), self.start_seated(&id, &m.instance_id, job));
                     return started;
                 }
                 return self.start_seated(&id, &m.instance_id, job).await;

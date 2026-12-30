@@ -231,12 +231,17 @@ impl Held {
                 (true, true) => 0,
                 (true, false) => 1,
                 (false, true) => 2,
-                (false, false) => 3 + u8::from(!fresh),
+                (false, false) if fresh => 3,
+                (false, false) => 4,
             };
             (false, n)
         } else {
             // A slot with an output base last: a cargo build's room may cost it.
-            let n = if exact { 0 } else { 1 + u8::from(!fresh) };
+            let n = match (exact, fresh) {
+                (true, _) => 0,
+                (false, true) => 1,
+                (false, false) => 2,
+            };
             (holds, n)
         }
     }

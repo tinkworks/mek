@@ -493,7 +493,14 @@ mod tests {
     }
 
     fn passed() -> Report {
-        Report { ending: Ending::Passed, exit: Some(0), summary: "ok".to_owned(), phases: Phases::default(), parts: None, output_base: None }
+        Report {
+            ending: Ending::Passed,
+            exit: Some(0),
+            summary: "ok".to_owned(),
+            phases: Phases::default(),
+            parts: None,
+            output_base: None,
+        }
     }
 
     /// The machine: once it is running, it reads its spec, logs, waits `took` and reports.

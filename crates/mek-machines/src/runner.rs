@@ -637,7 +637,9 @@ mod tests {
             exit: Some(0),
             summary: "test passed".to_owned(),
             phases: crate::job::Phases::default(),
-            parts: None, output_base: None };
+            parts: None,
+            output_base: None,
+        };
         assert!(board.finish(&got.id, report.clone()));
         let done = running.await.expect("join").expect("done");
         assert_eq!((done.id, done.report), (got.id, Some(report)));
@@ -687,7 +689,9 @@ mod tests {
             exit: Some(0),
             summary: "test passed".to_owned(),
             phases: crate::job::Phases::default(),
-            parts: None, output_base: None };
+            parts: None,
+            output_base: None,
+        };
         board.finish(&got.id, report.clone());
         let done = running.await.expect("join").expect("done");
         assert_eq!((done.report, done.log, done.cost), (Some(report), b"ok\n".to_vec(), Cents(0)));

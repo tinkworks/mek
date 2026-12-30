@@ -60,7 +60,14 @@ impl crate::Machines for Planned {
             Ok(mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),
                 machine: mek_machines::MachineId("m1".to_owned()),
-                report: Some(Report { ending, exit: Some(1), summary: "it ran".to_owned(), phases: Phases::default(), parts: None, output_base: None }),
+                report: Some(Report {
+                    ending,
+                    exit: Some(1),
+                    summary: "it ran".to_owned(),
+                    phases: Phases::default(),
+                    parts: None,
+                    output_base: None,
+                }),
                 log: Vec::new(),
                 dropped: 0,
                 cost: mek_machines::Cents(3),
@@ -854,7 +861,14 @@ impl crate::Machines for Archived {
             Ok(mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),
                 machine: mek_machines::MachineId("m1".to_owned()),
-                report: Some(Report { ending, exit: Some(1), summary: "it ran".to_owned(), phases: Phases::default(), parts: None, output_base: None }),
+                report: Some(Report {
+                    ending,
+                    exit: Some(1),
+                    summary: "it ran".to_owned(),
+                    phases: Phases::default(),
+                    parts: None,
+                    output_base: None,
+                }),
                 log: Vec::new(),
                 dropped: 0,
                 cost: mek_machines::Cents(3),

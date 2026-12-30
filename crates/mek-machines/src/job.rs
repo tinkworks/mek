@@ -415,8 +415,14 @@ mod tests {
         let json = serde_json::to_string(&handed).expect("json");
         assert!(json.contains(r#""put":"https://x/y""#) && !json.contains(r#""get""#), "{json}");
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), handed);
-        let report =
-            Report { ending: Ending::TimedOut, exit: None, summary: "killed at 30 min".to_owned(), phases: Phases::default(), parts: None, output_base: None };
+        let report = Report {
+            ending: Ending::TimedOut,
+            exit: None,
+            summary: "killed at 30 min".to_owned(),
+            phases: Phases::default(),
+            parts: None,
+            output_base: None,
+        };
         let json = serde_json::to_string(&report).expect("json");
         assert!(json.contains(r#""ending":"timed_out""#));
         assert_eq!(serde_json::from_str::<Report>(&json).expect("back"), report);
