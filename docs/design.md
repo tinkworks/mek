@@ -477,6 +477,27 @@ Of the table's functions, `release`, `checkUnsafe`, `verify`, `dependencyPolicy`
 
 All but `plan` and `together` also take `when`, `report` and `advisory`; each of `together`'s checks takes its own. `change` is data: the pull request's number, commits and labels.
 
+### `plan`'s `strict`
+
+`strict: true` refuses a file that no pattern covers, as ci-verdict's command does (its library only plans, so mek
+does this itself):
+
+- The changed files still there after the merge need a rule. A deleted file, and the old name of a renamed one,
+  need none.
+- ci-verdict's "own config", `ci-verdict.toml` on a runner, is here `mek/pull-request.js`, which holds `plan`'s
+  config. It needs no rule, and a change to it checks every file of the merge, since it can take the rule of a file
+  that didn't change. A `ci-verdict.toml` in the repository is no part of this.
+- Every file is also checked when the change lists 300 names or more: GitHub's compare lists at most 300 files.
+- When the merge's files can't all be listed (GitHub cuts a large tree off), `plan` fails rather than pass.
+
+A refused `plan` is a failed job: its check names up to 100 of the files and `mek` is red. It still answers which
+checks the change needs (all of them, for a file without a rule), so the program goes on, unlike a runner's job,
+which stops there. Main's own run has no change and refuses nothing. A fork's change is judged by the target's
+config, by the same rules.
+
+Unlike ci-verdict's command, mek does not run every check just because the pipeline file changed: put it in `full`
+for that (`full: ["mek/**"]`).
+
 ### Several checks on one machine: `together`
 
 A machine costs at least a cent and some seconds of boot, which is more than a quick check needs for itself. `together`
