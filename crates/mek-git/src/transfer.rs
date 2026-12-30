@@ -62,8 +62,8 @@ pub(crate) fn connected(dir: &Path, tips: &[&str]) -> Result<(), Error> {
         input.push_str(hex(tip)?);
         input.push('\n');
     }
-    input.push_str("--not\n--all\n");
-    run_with_input("rev-list", git(dir).args(["rev-list", "--objects", "--quiet", "--stdin"]), input.as_bytes()).map(drop)
+    // `--not --all` are arguments, not lines of stdin: git before 2.42, as in the image, takes no options there.
+    run_with_input("rev-list", git(dir).args(["rev-list", "--objects", "--quiet", "--stdin", "--not", "--all"]), input.as_bytes()).map(drop)
 }
 
 /// Makes the repository's branches and tags exactly `refs`, whose names and ids the caller checked. The
