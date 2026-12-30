@@ -2671,7 +2671,7 @@ impl Context<'_> {
                 let count = if paths.len() == 1 { "1 file has no rule".to_owned() } else { format!("{} files have no rule", paths.len()) };
                 let mut named: Vec<String> = paths.iter().take(UNCOVERED_SHOWN).cloned().collect();
                 if paths.len() > UNCOVERED_SHOWN {
-                    named.push(format!("and {} more", paths.len() - UNCOVERED_SHOWN));
+                    named.push(format!("and {} more", paths.len().saturating_sub(UNCOVERED_SHOWN)));
                 }
                 (Some(count), named)
             }
