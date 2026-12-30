@@ -134,7 +134,13 @@ for the deployed image.
 On the web, `/app/` shows the server's own records (`src/real.rs`): repositories, a repository's
 runs, a run's jobs and a job's log, read from `/api/app/` (`mek_ux::wire`), which answers only an
 admin signed in through Cloudflare Access (docs/access.md). It reads when a screen opens or a button
-is pressed, never on a timer. The other surfaces show sample data and say so: they are at
+is pressed, never on a timer. From a repository's runs, "Code" reads its code from mek's git mirror
+(`src/real/code.rs`): the branches and tags, one directory, one file and a ref's commits, a page at a time.
+A file's lines are virtual rows, plain monospace with no highlighting (`rune-highlights` would need its
+own module and worker beside the build), lines over 2,000 characters cut, and a binary file or one mek
+doesn't send says so. An address keeps the ref and the path in its query (`/app/o/r/file?ref=…&path=…`),
+so any name survives a reload. These read what `mek code view` would, which isn't served yet; `mek` has
+no command that lists branches, tags or commits. The other surfaces show sample data and say so: they are at
 `/app/?sample`, and are all the desktop app shows until it can sign in.
 
 ## First load

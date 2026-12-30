@@ -67,7 +67,7 @@ fn code(repository: &str, what: &str, query: &[(&str, Option<&str>)]) -> String 
 }
 
 /// `text` as a query's value: every byte but letters, digits, `-`, `.`, `_`, `~` and `/` as `%XX`.
-fn encoded(text: &str) -> String {
+pub fn encoded(text: &str) -> String {
     text.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
