@@ -255,7 +255,8 @@ mod tests {
                 exit: Some(0),
                 summary: String::new(),
                 phases: crate::job::Phases::default(),
-                parts: None
+                parts: None,
+                output_base: None
             }
         ));
         woken.await;

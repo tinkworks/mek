@@ -235,6 +235,11 @@ pub(super) fn drop_for_build(cache: &Path, failed: Failed, space: &mut dyn FnMut
     Ok((!dropped.is_empty()).then_some(Made { before, after, dropped }))
 }
 
+/// Whether the volume holds Bazel's output base.
+pub(super) fn has_output_base(cache: &Path) -> bool {
+    Rung::BazelOutput.path(cache).is_dir()
+}
+
 /// Drops Bazel's output base after a build that failed on what it remembers (`super::bazel`); the repository cache, which
 /// is addressed by content, stays. Whether there was one.
 pub(super) fn drop_output_base(cache: &Path) -> anyhow::Result<bool> {
@@ -684,6 +689,18 @@ mod tests {
         kept(scratch.path());
         assert_eq!(make_room(scratch.path(), &ladder(Reads::Bazel), BAZEL_FREE, 0, &mut || None).expect("fine"), None);
         assert!(scratch.path().join("target/debug/incremental").exists());
+    }
+
+    #[test]
+    fn a_job_reports_an_output_base_only_while_the_volume_has_one() {
+        let scratch = Scratch::new("room-output-base");
+        let cache = scratch.path();
+        assert!(!has_output_base(cache));
+        file(&cache.join(HOME_CACHE).join("bazel-repo/content_addressable/x"), 1);
+        assert!(!has_output_base(cache), "the repository cache alone isn't one");
+        file(&cache.join(HOME_CACHE).join("bazel/_bazel_job/output"), 1);
+        assert!(has_output_base(cache));
+        assert!(drop_output_base(cache).expect("dropped") && !has_output_base(cache));
     }
 
     #[test]

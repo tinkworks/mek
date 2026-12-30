@@ -2157,6 +2157,7 @@ pub(crate) mod tests {
                 summary: "nextest ran".to_owned(),
                 phases: mek_machines::job::Phases::default(),
                 parts: None,
+                output_base: None,
             });
             let done = mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),
@@ -2228,6 +2229,7 @@ pub(crate) mod tests {
                 },
                 phases: mek_machines::job::Phases::default(),
                 parts: None,
+                output_base: None,
             });
             let done = mek_machines::dispatch::Done {
                 id: "job00001".to_owned(),

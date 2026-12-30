@@ -83,10 +83,16 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   jobs. An Android build also outgrows a machine's 8 GB root file system: simee's ran out of room extracting the JDK
   on 2026-12-19. `format` and the shell and Python checks take a spare or a clean machine and leave the slots free,
   `shellTest` too: it reads git, which [every machine has](#git-on-every-machine).
-- **Which slot:** a job takes the free slot that last ran its kind (`commands::kind`: the function and the options
-  that change what cargo compiles, so test shards over different packages are one kind), else one that has run
-  none, else any. Of equal ones a `bazel` job takes the last and any other the first, so that Bazel's cache and cargo's
-  builds tend to slots of their own; they still share when many slots are busy, or have run nothing since mek started.
+- **Which slot:** a `bazel` job takes a free slot that holds Bazel's output base, and any other job takes such a slot
+  only when no other is free. Among those, a job takes the free slot that last ran its kind (`commands::kind`: the
+  function and the options that change what cargo compiles, so test shards over different packages are one kind), else
+  one that has run none, else any. Of equal ones a `bazel` job takes the last and any other the first, so that Bazel's
+  cache and cargo's builds tend to slots of their own; they still share when many slots are busy.
+- **Which slot holds an output base:** `mek job` says in its report whether the volume has one as the job ends, so one
+  that a cargo job dropped for room no longer counts. mek keeps the answer in the slot's machine's metadata
+  (`mek_bazel`, written when a `bazel` job starts there too) and reads it back from Fly when it starts: no database. A
+  job that sends no report leaves what was known, and a machine image from before this says nothing. Until mek has
+  read the machines, a job is placed without knowing.
 - **What stays, and what it costs** ([#541](https://github.com/tinkworks/mek/issues/541)): a slot's volume costs its
   size every day, its machine stopped or not, and Fly can't shrink one. So when mek starts it reconciles the slots on Fly
   with the plan (`FlyProvider::reconcile`, before the spares are prewarmed): a slot the plan dropped (`n` past the

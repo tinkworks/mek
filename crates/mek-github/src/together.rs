@@ -111,7 +111,7 @@ pub(crate) fn answer_of(done: &Done, at: usize, of: usize) -> Result<Done, Strin
             part.run_ms % 1000 / 10
         )
     };
-    let report = Report { ending: part.ending, exit: part.exit, summary, phases: report.phases, parts: None };
+    let report = Report { ending: part.ending, exit: part.exit, summary, phases: report.phases, parts: None, output_base: None };
     let (log, lost) = log_of(&done.log, parts, at);
     let dropped = usize::try_from(part.dropped).unwrap_or(usize::MAX).saturating_add(usize::from(lost));
     Ok(Done { report: Some(report), log, dropped, cost, ..done.clone() })
@@ -181,6 +181,7 @@ mod tests {
                 summary: "the job's".to_owned(),
                 phases: Phases::default(),
                 parts: Some(parts),
+                output_base: None,
             }),
             log: log.as_bytes().to_vec(),
             dropped: 0,

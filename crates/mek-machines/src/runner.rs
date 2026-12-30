@@ -638,6 +638,7 @@ mod tests {
             summary: "test passed".to_owned(),
             phases: crate::job::Phases::default(),
             parts: None,
+            output_base: None,
         };
         assert!(board.finish(&got.id, report.clone()));
         let done = running.await.expect("join").expect("done");
@@ -689,6 +690,7 @@ mod tests {
             summary: "test passed".to_owned(),
             phases: crate::job::Phases::default(),
             parts: None,
+            output_base: None,
         };
         board.finish(&got.id, report.clone());
         let done = running.await.expect("join").expect("done");

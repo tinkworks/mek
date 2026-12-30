@@ -22,6 +22,16 @@ pub const MOUNT: &str = "/cache";
 /// The metadata key that names a machine's slot.
 pub const SLOT_KEY: &str = "mek_slot";
 
+/// The metadata key that says whether a slot's volume holds Bazel's output base: `1` or `0`. It is how a restart of
+/// mek learns it again ([`Slots::restore`]).
+pub const BAZEL_KEY: &str = "mek_bazel";
+
+/// Whether a job of `kind` ([`crate::provider::Pool::kind`]) is a `bazel` job.
+#[must_use]
+pub fn is_bazel(kind: &str) -> bool {
+    kind.split(' ').next() == Some("bazel")
+}
+
 /// Fly's price for a volume, per GB and 30 days: $0.15 (docs/design.md, "What Fly bills").
 pub const CENTS_PER_GB_MONTH: u64 = 15;
 
@@ -202,6 +212,41 @@ struct Held {
     machine: Option<String>,
     /// The kind of job it last took ([`crate::provider::Pool::kind`]): its target directory is warm for that.
     last: Option<String>,
+    /// Whether the job that holds it is a `bazel` one: not what `last` says, which a job of no kind leaves.
+    bazel_job: bool,
+    /// Whether its volume holds Bazel's output base: as its last job reported ([`Slots::note`]), else as its machine's
+    /// metadata said ([`Slots::restore`]). `None`: not known.
+    bazel: Option<bool>,
+    /// Its machine's metadata is to be written ([`Slots::to_record`]).
+    unrecorded: bool,
+}
+
+impl Held {
+    /// How much a job of `kind` wants this slot: the least first.
+    fn rank(&self, kind: &str) -> (bool, u8) {
+        let exact = !kind.is_empty() && self.last.as_deref() == Some(kind);
+        let holds = self.bazel == Some(true);
+        let fresh = self.last.is_none();
+        if is_bazel(kind) {
+            // A slot with an output base first: without one the job sets every external repository up again.
+            let n = match (holds, exact) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) if fresh => 3,
+                (false, false) => 4,
+            };
+            (false, n)
+        } else {
+            // A slot with an output base last: a cargo build's room may cost it.
+            let n = match (exact, fresh) {
+                (true, _) => 0,
+                (false, true) => 1,
+                (false, false) => 2,
+            };
+            (holds, n)
+        }
+    }
 }
 
 /// A slot a job holds: give it back with [`Slots::release`].
@@ -258,10 +303,11 @@ impl Slots {
         self.take_for(repo, "")
     }
 
-    /// A free slot of `repo` for a job of `kind`, now held: the one that last took a job of that kind when it is
-    /// free (its build is warm for the same target and features), else one that has taken none, else any. Of equal ones a
-    /// `bazel` job gets the last and any other job the first: Bazel's cache is larger than a cargo build, so the two
-    /// tend to slots of their own.
+    /// A free slot of `repo` for a job of `kind`, now held. A `bazel` job gets one that holds Bazel's output base when
+    /// one is free; any other job gets such a slot only when no other is free. Among those, the one that last took a job
+    /// of that kind (its build is warm for the same target and features), else one that has taken none, else any. Of
+    /// equal ones a `bazel` job gets the last and any other job the first: Bazel's cache is larger than a cargo build, so
+    /// the two tend to slots of their own.
     pub fn take_for(&self, repo: &str, kind: &str) -> Option<Taken> {
         self.take_for_except(repo, kind, &BTreeSet::new())
     }
@@ -272,17 +318,13 @@ impl Slots {
         let gb = self.plans.get(&repo)?.gb;
         let mut held = mek_core::clock::lock(&self.held);
         let slots = held.get_mut(&repo)?;
-        let rank = |s: &Held| match s.last.as_deref() {
-            Some(last) if !kind.is_empty() && last == kind => 0,
-            None => 1,
-            Some(_) => 2,
-        };
         let (n, slot) = slots
             .iter_mut()
             .enumerate()
             .filter(|(n, s)| !s.busy && u8::try_from(*n).is_ok_and(|n| !skip.contains(&n)))
-            .min_by_key(|(n, s)| (rank(s), if kind.split(' ').next() == Some("bazel") { usize::MAX.saturating_sub(*n) } else { *n }))?;
+            .min_by_key(|(n, s)| (s.rank(kind), if is_bazel(kind) { usize::MAX.saturating_sub(*n) } else { *n }))?;
         slot.busy = true;
+        slot.bazel_job = is_bazel(kind);
         if !kind.is_empty() {
             slot.last = Some(kind.to_owned());
         }
@@ -342,10 +384,54 @@ impl Slots {
         p90.saturating_add(PATIENCE_MARGIN).min(cap)
     }
 
-    /// Remembers `taken`'s machine.
+    /// Whether slot `n` of `repo` holds Bazel's output base; `None` when that isn't known.
+    #[must_use]
+    pub fn holds_bazel(&self, repo: &str, n: u8) -> Option<bool> {
+        mek_core::clock::lock(&self.held).get(&repo.to_ascii_lowercase())?.get(usize::from(n))?.bazel
+    }
+
+    /// What the job on `machine`'s slot reported at its end: whether the volume holds Bazel's output base. Nothing when
+    /// no job holds a slot with that machine.
+    pub fn note(&self, machine: &str, holds: bool) {
+        let mut held = mek_core::clock::lock(&self.held);
+        if let Some(slot) = held.values_mut().flatten().find(|s| s.busy && s.machine.as_deref() == Some(machine)) {
+            // Not known reads as not holding one, on the machine as here.
+            slot.unrecorded |= holds != (slot.bazel == Some(true));
+            slot.bazel = Some(holds);
+        }
+    }
+
+    /// What `machine`'s metadata is to say of its slot, once after a [`Slots::note`] that changed whether the slot holds an
+    /// output base; `None` otherwise. A `bazel` job's start writes its own.
+    #[must_use]
+    pub fn to_record(&self, machine: &str) -> Option<bool> {
+        let mut held = mek_core::clock::lock(&self.held);
+        let slot = held.values_mut().flatten().find(|s| s.machine.as_deref() == Some(machine))?;
+        std::mem::take(&mut slot.unrecorded).then_some(slot.bazel).flatten()
+    }
+
+    /// What an earlier mek recorded of slot `n` of `repo`; what this one knows already stands.
+    pub fn restore(&self, repo: &str, n: u8, holds: bool) {
+        let mut held = mek_core::clock::lock(&self.held);
+        if let Some(slot) = held.get_mut(&repo.to_ascii_lowercase()).and_then(|s| s.get_mut(usize::from(n))) {
+            slot.bazel.get_or_insert(holds);
+        }
+    }
+
+    /// Forgets what `taken`'s volume held: it was destroyed.
+    pub fn emptied(&self, taken: &Taken) {
+        if let Some(slot) = mek_core::clock::lock(&self.held).get_mut(&taken.repo).and_then(|s| s.get_mut(usize::from(taken.n))) {
+            (slot.bazel, slot.unrecorded, slot.last) = (None, false, None);
+        }
+    }
+
+    /// Remembers `taken`'s machine, where its job has started: a `bazel` job's leaves an output base.
     pub fn placed(&self, taken: &Taken, machine: &str) {
         if let Some(slot) = mek_core::clock::lock(&self.held).get_mut(&taken.repo).and_then(|s| s.get_mut(usize::from(taken.n))) {
             slot.machine = Some(machine.to_owned());
+            if slot.bazel_job {
+                slot.bazel = Some(true);
+            }
         }
     }
 
@@ -366,7 +452,7 @@ impl Slots {
         let gb = self.plans.get(&repo)?.gb;
         let mut held = mek_core::clock::lock(&self.held);
         let slot = held.get_mut(&repo)?.get_mut(usize::from(n)).filter(|s| !s.busy)?;
-        slot.busy = true;
+        (slot.busy, slot.bazel_job) = (true, false);
         Some(Taken { repo, n, gb, machine: slot.machine.clone() })
     }
 
@@ -544,6 +630,155 @@ mod tests {
         assert_eq!(taken("lint").n, 1, "a fresh one");
         assert_eq!(taken("lint --all").n, 0);
         assert_eq!(taken("lint --all").n, 3, "any slot when no other is free");
+    }
+
+    /// Runs a job of `kind` to its end on whatever slot it gets, which then reports `holds`.
+    fn ran(slots: &Slots, kind: &str, holds: bool) -> u8 {
+        let taken = slots.take_for("o/r", kind).expect("a free slot");
+        let machine = format!("m{}", taken.n);
+        slots.placed(&taken, &machine);
+        slots.note(&machine, holds);
+        slots.release(&taken, false);
+        taken.n
+    }
+
+    #[test]
+    fn bazel_returns_to_the_output_base_and_cargo_keeps_off_it() {
+        let slots = Slots::new(parse("o/r=3:10").expect("parse"));
+        assert_eq!(ran(&slots, "bazel", true), 2);
+        // A cargo job ran there since, and left the output base: it still comes before a slot that never had one.
+        assert_eq!((ran(&slots, "lint", false), ran(&slots, "test", false)), (0, 1));
+        let held: Vec<_> = (0..2).filter_map(|n| slots.hold("o/r", n)).collect();
+        assert_eq!(ran(&slots, "test", true), 2, "no other is free");
+        for taken in &held {
+            slots.release(taken, false);
+        }
+        assert_eq!(ran(&slots, "bazel", true), 2, "not the fresher ones");
+        assert_eq!(ran(&slots, "check", false), 0, "nor does another kind");
+        // A cargo job that had no other slot dropped it: a bazel job no longer goes there for it.
+        let held: Vec<_> = (0..2).filter_map(|n| slots.hold("o/r", n)).collect();
+        assert_eq!(ran(&slots, "test", false), 2);
+        for taken in &held {
+            slots.release(taken, false);
+        }
+        assert_eq!(slots.holds_bazel("o/r", 2), Some(false));
+    }
+
+    /// The model test's finding on #609: `placed` read the slot's last kind, which a job of none leaves as it was.
+    #[test]
+    fn a_job_of_no_kind_after_a_bazel_job_leaves_what_is_known_of_the_output_base() {
+        let slots = Slots::new(parse("o/r=1:10").expect("parse"));
+        assert_eq!(ran(&slots, "bazel", false), 0);
+        let taken = slots.take_for("o/r", "").expect("free");
+        slots.placed(&taken, "m0");
+        assert_eq!(slots.holds_bazel("o/r", 0), Some(false));
+    }
+
+    #[test]
+    fn what_an_earlier_mek_recorded_is_restored_and_never_over_what_this_one_knows() {
+        let slots = Slots::new(parse("o/r=3:10").expect("parse"));
+        slots.restore("O/R", 1, true);
+        assert_eq!(ran(&slots, "lint", false), 0);
+        assert_eq!(ran(&slots, "bazel", true), 1);
+        slots.restore("o/r", 0, true);
+        slots.restore("o/r", 1, false);
+        assert_eq!((slots.holds_bazel("o/r", 0), slots.holds_bazel("o/r", 1)), (Some(false), Some(true)));
+        slots.restore("o/r", 9, true);
+        slots.restore("o/else", 0, true);
+    }
+
+    #[test]
+    fn a_machine_is_told_once_what_changed_of_its_output_base() {
+        let slots = Slots::new(parse("o/r=1:10").expect("parse"));
+        let taken = slots.take_for("o/r", "lint").expect("free");
+        slots.placed(&taken, "m");
+        slots.note("m", false);
+        assert_eq!(slots.to_record("m"), None, "nothing to say of a slot that never had one");
+        slots.note("m", true);
+        assert_eq!((slots.to_record("m"), slots.to_record("m")), (Some(true), None));
+        slots.note("m", true);
+        assert_eq!(slots.to_record("m"), None, "it says so already");
+        slots.note("m", false);
+        assert_eq!(slots.to_record("m"), Some(false));
+        slots.release(&taken, false);
+        slots.note("m", true);
+        assert_eq!(slots.holds_bazel("o/r", 0), Some(false), "no job holds it");
+        let taken = slots.hold("o/r", 0).expect("free");
+        slots.emptied(&taken);
+        assert_eq!(slots.holds_bazel("o/r", 0), None);
+    }
+
+    /// Any order of jobs, reports, restores and releases against what a slot may be given: never a held one; a `bazel`
+    /// job never one without an output base while one with it is free, and any other job never one with it while one
+    /// without is free.
+    #[test]
+    fn jobs_and_output_bases_find_each_other() {
+        use tear_pbt::prelude::*;
+        use tear_pbt::property;
+        let ops = gens::vec(gens::tuple((gens::u8_range(0..=4), gens::u8_range(0..=14), gens::bool())), 0..=40);
+        property(ops, |_cx, ops: Vec<(u8, u8, bool)>| {
+            const COUNT: u8 = 3;
+            let slots = Slots::new(parse("o/r=3:10").expect("parse"));
+            let mut running: Vec<Taken> = Vec::new();
+            // What each slot's volume is believed to hold.
+            let mut model: [Option<bool>; 3] = [None; 3];
+            for (op, arg, flag) in ops {
+                let pick = usize::from(arg) % running.len().max(1);
+                match op % 5 {
+                    0 => {
+                        let kind = ["bazel", "bazel {}", "lint", "test", ""][usize::from(arg % 5)];
+                        let free: Vec<usize> = (0..COUNT).filter(|n| !running.iter().any(|t| t.n == *n)).map(usize::from).collect();
+                        let Some(taken) = slots.take_for("o/r", kind) else {
+                            assert_eq!(free, Vec::<usize>::new(), "a free slot wasn't given");
+                            continue;
+                        };
+                        let n = usize::from(taken.n);
+                        assert!(free.contains(&n), "slot {n} is held");
+                        let holds = |n: usize| model[n] == Some(true);
+                        if is_bazel(kind) {
+                            assert!(holds(n) || !free.iter().any(|n| holds(*n)), "{kind} got {n}: {model:?}, free {free:?}");
+                        } else {
+                            assert!(!holds(n) || free.iter().all(|n| holds(*n)), "{kind} got {n}: {model:?}, free {free:?}");
+                        }
+                        if flag {
+                            slots.placed(&taken, &format!("m{n}"));
+                            if is_bazel(kind) {
+                                model[n] = Some(true);
+                            }
+                        }
+                        running.push(taken);
+                    }
+                    1 if !running.is_empty() => {
+                        let taken = running.swap_remove(pick);
+                        slots.release(&taken, false);
+                    }
+                    2 if !running.is_empty() => {
+                        let taken = &running[pick];
+                        let machine = format!("m{}", taken.n);
+                        slots.placed(taken, &machine);
+                        let held = slots.holds_bazel("o/r", taken.n) == Some(true);
+                        slots.note(&machine, flag);
+                        model[usize::from(taken.n)] = Some(flag);
+                        assert_eq!(slots.to_record(&machine), (flag != held).then_some(flag), "written only on a change");
+                    }
+                    3 => {
+                        let n = arg % COUNT;
+                        slots.restore("o/r", n, flag);
+                        model[usize::from(n)].get_or_insert(flag);
+                    }
+                    4 if !running.is_empty() => {
+                        let taken = &running[pick];
+                        slots.emptied(taken);
+                        model[usize::from(taken.n)] = None;
+                    }
+                    _ => {}
+                }
+                for n in 0..COUNT {
+                    assert_eq!(slots.holds_bazel("o/r", n), model[usize::from(n)], "slot {n}");
+                }
+            }
+        })
+        .check();
     }
 
     #[test]

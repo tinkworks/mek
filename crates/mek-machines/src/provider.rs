@@ -129,6 +129,13 @@ pub enum ProviderError {
 
 /// A provider of machines.
 pub trait Provider: Send + Sync {
+    /// What the job on `machine` reported of its volume: whether it holds Bazel's output base, so the next `bazel` job
+    /// can go to it ([`crate::slots`]). Before the [`Provider::stop`] that frees its slot. Nothing for a provider that
+    /// keeps no slots.
+    fn note_output_base(&self, machine: &MachineId, holds: bool) {
+        let _ = (machine, holds);
+    }
+
     /// Starts a machine for `job`, labeled with the job's id so a sweep can find it.
     /// [`ProviderError::Refused`] means no machine was made; [`ProviderError::Failed`], that one
     /// may have been.
@@ -185,6 +192,10 @@ pub trait List: Provider {
 }
 
 impl<P: Provider> Provider for Arc<P> {
+    fn note_output_base(&self, machine: &MachineId, holds: bool) {
+        (**self).note_output_base(machine, holds);
+    }
+
     fn start(&self, job: &Job) -> impl Future<Output = Result<MachineId, ProviderError>> + Send {
         (**self).start(job)
     }
