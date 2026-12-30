@@ -29,8 +29,9 @@ yet cover the functions that compile or test. [Reference](#reference), the secon
   between jobs, each with its own volume holding that repository's build, read by its later jobs only. A
   job with every slot busy waits a second over how long slots have usually taken to come (at most 90 s), then gets a clean machine (2026-12-19, #162, over forking main's volume
   for each job, which Fly does in about 18 s and then reads over the network; [machines.md](machines.md#warm-slots)).
-- Only the owner can read results, for now: Cloudflare Access signs them in ([access.md](access.md); 2026-12-30, in
-  place of sign-in with GitHub until that is built). People's own
+- Only the owner can read results in mek's own pages, for now: Cloudflare Access signs them in ([access.md](access.md);
+  2026-12-30, in place of sign-in with GitHub until that is built). The [GitHub-shaped API](github-api.md) still takes
+  its own tokens. People's own
   accounts, with an email address, a password and two-factor, are coming ([accounts.md](accounts.md)).
 
 Decided by the owner on 2026-12-13, for where mek goes after CI. The milestones on GitHub carry them. The
@@ -385,7 +386,8 @@ the month's spending against its limit. A run opens to its jobs, each with its r
 its answer came from.
 
 Only the owner can read it, also for a public repository: for now Cloudflare Access signs them in and mek
-checks its token ([access.md](access.md)). Without that the routes that read results aren't served. Other people see what mek
+checks its token ([access.md](access.md)). Without that the routes it reads aren't served; the
+[GitHub-shaped API](github-api.md)'s check routes need an API token instead. Other people see what mek
 posts on GitHub: one `mek` check per commit, with each job's result and reason in its summary
 (owner, 2026-12-19: one GitHub write per commit, not one per job). A repository may name a few jobs that also get a check of their own, as each ends: [`report`](#a-jobs-own-answer-report).
 
