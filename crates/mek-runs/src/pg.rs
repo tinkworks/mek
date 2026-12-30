@@ -2,9 +2,9 @@
 //! another mek has it.
 
 use crate::{
-    Answer, Below, Boot, Call, Commit, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
-    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing,
-    check_note, is_advisory, no_such_job, nothing_to_take_back, shown, verdict,
+    Answer, Below, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
+    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen, Store,
+    Times, Timing, check_note, is_advisory, no_such_job, nothing_to_take_back, shown, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -391,6 +391,37 @@ impl PgStore {
         self.listed(&runs, &[&name, &limit]).await
     }
 
+    async fn newest_of_each(&self) -> Result<Vec<Dated>, Error> {
+        let limit = i64::try_from(MAX_REPOSITORIES).map_err(err)?;
+        let runs = format!(
+            "SELECT * FROM (SELECT DISTINCT ON (lower(r.name)) {RUN}, {} FROM mek_run r ORDER BY lower(r.name), r.id DESC LIMIT $1) n \
+             ORDER BY n.id DESC",
+            times_of("r")
+        );
+        self.dated(&runs, &[&limit]).await
+    }
+
+    async fn runs_before(&self, name: Option<&str>, before: Option<RunId>, limit: usize) -> Result<Vec<Dated>, Error> {
+        let limit = i64::try_from(limit.min(MAX_RECENT)).map_err(err)?;
+        let runs = format!(
+            "SELECT {RUN}, {} FROM mek_run r WHERE ($1::text IS NULL OR lower(r.name) = lower($1)) \
+             AND ($2::bigint IS NULL OR r.id < $2) ORDER BY r.id DESC LIMIT $3",
+            times_of("r")
+        );
+        self.dated(&runs, &[&name, &before, &limit]).await
+    }
+
+    async fn dated(&self, runs: &str, params: &[&(dyn mek_db::pg::tokio_postgres::types::ToSql + Sync)]) -> Result<Vec<Dated>, Error> {
+        let c = self.client().await?;
+        let rows = c.query(runs, params).await.map_err(err)?;
+        rows.iter().map(|row| Ok((run(row)?, times(row)))).collect()
+    }
+
+    async fn one_run(&self, run: RunId) -> Result<Option<Listed>, Error> {
+        let runs = format!("SELECT {RUN}, {} FROM mek_run r WHERE r.id = $1", times_of("r"));
+        Ok(self.listed(&runs, &[&run]).await?.pop())
+    }
+
     /// The runs `runs` selects, with their jobs, read at one moment for both tables, as `look`.
     async fn listed(&self, runs: &str, params: &[&(dyn mek_db::pg::tokio_postgres::types::ToSql + Sync)]) -> Result<Vec<Listed>, Error> {
         let mut c = self.client().await?;
@@ -514,5 +545,17 @@ impl Store for PgStore {
 
     fn recent<'a>(&'a self, name: Option<&'a str>) -> BoxFut<'a, Result<Vec<Listed>, Error>> {
         Box::pin(self.recent_runs(name))
+    }
+
+    fn repositories(&self) -> BoxFut<'_, Result<Vec<Dated>, Error>> {
+        Box::pin(self.newest_of_each())
+    }
+
+    fn history<'a>(&'a self, name: Option<&'a str>, before: Option<RunId>, limit: usize) -> BoxFut<'a, Result<Vec<Dated>, Error>> {
+        Box::pin(self.runs_before(name, before, limit))
+    }
+
+    fn one(&self, run: RunId) -> BoxFut<'_, Result<Option<Listed>, Error>> {
+        Box::pin(self.one_run(run))
     }
 }

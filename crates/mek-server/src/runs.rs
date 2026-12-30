@@ -44,7 +44,7 @@ fn repo_filter(query: Option<&str>) -> Option<String> {
 }
 
 /// `owner/name` as GitHub spells one: letters, digits, `-`, `_` and `.`.
-fn valid_repo(text: &str) -> bool {
+pub(crate) fn valid_repo(text: &str) -> bool {
     let ok = |part: &str| !part.is_empty() && part.len() <= 100 && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
     text.split_once('/').is_some_and(|(owner, name)| ok(owner) && ok(name))
 }

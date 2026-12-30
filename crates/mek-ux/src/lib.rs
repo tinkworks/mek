@@ -28,6 +28,7 @@ pub mod term;
 pub mod text;
 pub mod verdict;
 pub mod when;
+pub mod wire;
 pub use author::Author;
 
 /// A surface of the app: one screen, and one WebAssembly chunk on the web.

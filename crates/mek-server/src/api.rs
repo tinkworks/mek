@@ -62,6 +62,15 @@ fn limit_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/owners/{owner}/limits/{of}/log", get(limits::log))
 }
 
+/// mek's runs, as the page and as the app's JSON (`read_api`): only with a run store, and behind the pages' gate.
+fn run_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/runs/", get(crate::runs::page))
+        .route("/api/app/repositories", get(crate::read_api::repositories))
+        .route("/api/app/runs", get(crate::read_api::runs))
+        .route("/api/app/runs/{id}", get(crate::read_api::run))
+        .route("/api/app/runs/{id}/jobs/{job}/log", get(crate::read_api::log))
+}
+
 /// Adds the account pages and routes: behind Access, and not at all without it, unless they are open.
 fn with_accounts(app: Router<AppState>, state: &AppState) -> Router<AppState> {
     let Some(accounts) = &state.0.accounts else { return app };
@@ -153,8 +162,10 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 /// - `GET /admin/` says which admin is signed in, only when Cloudflare Access is configured
 /// - `GET /limits/` lists every tenant's spending limit and month, only with Access
 /// - `GET /runs/` lists mek's newest runs with their jobs and times, only with Access and a run store
+/// - `GET /api/app/repositories`, `/api/app/runs`, `/api/app/runs/{id}` and `.../jobs/{job}/log` answer the same as
+///   JSON for the app, with each job's check summary and log, only with Access and a run store (`read_api`)
 ///
-/// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/` and `/runs/` answer only a request
+/// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the
 /// account pages and `/api/account`, which aren't served at all without Access, unless `MEK_ACCOUNTS=open`.
 ///
@@ -175,7 +186,7 @@ pub fn router(state: AppState) -> Router {
             pages = pages.route("/limits/", get(limits::page));
         }
         if state.0.runs.is_some() {
-            pages = pages.route("/runs/", get(crate::runs::page));
+            pages = run_routes(pages);
         }
     }
     let pages = pages.route_layer(middleware::from_fn_with_state(state.clone(), crate::access::gate));
