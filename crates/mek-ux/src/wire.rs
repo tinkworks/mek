@@ -311,7 +311,8 @@ pub struct PullChecks {
     pub head: String,
     /// mek's runs of this pull request on that commit, newest first.
     pub runs: Vec<RunDetail>,
-    /// The other check runs GitHub has on it, the newest of each name. mek's own are left out while `runs` has any.
+    /// The other check runs GitHub has on it, the newest of each name. mek's own are left out while `runs` has any,
+    /// but for its `mek` check when that says other than the newest run.
     pub checks: Vec<Check>,
     /// Whether GitHub has more than are here.
     pub truncated: bool,

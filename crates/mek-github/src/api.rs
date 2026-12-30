@@ -425,6 +425,10 @@ impl Github {
         let answer = self.http.send(method, &format!("{}{path}", self.api), &headers, body).await;
         let mut answer = answer.map_err(|source| Error::Transport { what, source })?;
         budget(&answer);
+        // From this answer's own headers: a 304 is swapped below for the answer kept, whose headers are old.
+        let now = self.clock.unix();
+        let wait = rate_limit(&answer, now);
+        self.budget.note(path, &answer, wait, now);
         if let Some(key) = &key {
             if answer.status == StatusCode::NOT_MODIFIED {
                 match answers.kept(key) {
@@ -443,9 +447,6 @@ impl Github {
         if answer.body.len() > max {
             return Err(Error::Transport { what, source: mek_client::Error::TooLarge(max) });
         }
-        let now = self.clock.unix();
-        let wait = rate_limit(&answer, now);
-        self.budget.note(path, &answer, wait, now);
         match wait {
             Some(wait) => Err(Error::RateLimited { what, wait }),
             None => Ok(answer),
@@ -1664,10 +1665,14 @@ mod tests {
                 body: Bytes::from_static(b"{\"id\":7}"),
             };
             answer.headers.insert(header::ETAG, HeaderValue::from_static("\"t1\""));
+            let mut left = 5000;
             if tag.as_deref() == Some("\"t1\"") {
                 answer.status = StatusCode::NOT_MODIFIED;
                 answer.body = Bytes::new();
+                left = 10;
             }
+            answer.headers.insert("x-ratelimit-remaining", HeaderValue::from(left));
+            answer.headers.insert("x-ratelimit-reset", HeaderValue::from(4_000_000_000_u64));
             Box::pin(std::future::ready(Ok(answer)))
         }
     }
@@ -1702,6 +1707,29 @@ mod tests {
             [None, Some("\"t1\"".to_owned()), None, None, None],
             "a pull request is read whole"
         );
+    }
+
+    /// A 304 says what is left of the budget now; the kept answer it stands for said what was left then.
+    #[tokio::test]
+    async fn a_304_tells_the_budget_by_its_own_headers() {
+        use mek_core::clock::Clock as _;
+        let clock = Arc::new(mek_core::clock::Fake::default());
+        let github = Github {
+            http: Arc::new(Tagged::default()),
+            api: "https://api.github.test".to_owned(),
+            app_id: 1,
+            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key"),
+            clock: clock.clone(),
+            tokens: Tokens::default(),
+            answers: Answers::default(),
+            budget: Budget::default(),
+        };
+        let token = Secret::new("ghs_t".to_owned());
+        let read = || github.call("reading", Method::GET, "/repos/o/r/branches/main", &token, false, None);
+        read().await.expect("an answer");
+        assert_eq!(github.budget.held("o", clock.unix()), None);
+        read().await.expect("the kept answer");
+        assert!(github.budget.held("o", clock.unix()).is_some());
     }
 
     /// Bodies past the cap push out the oldest answers, never the newest.

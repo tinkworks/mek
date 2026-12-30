@@ -14,7 +14,7 @@ use axum::Json;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use mek_github::pulls::{MAX_PAGE, PullReads, Refused};
+use mek_github::pulls::{MAX_PAGE, Posted, PullReads, Refused};
 use mek_runs::{Commit, Scope};
 use mek_ux::wire;
 use serde::Serialize;
@@ -156,9 +156,12 @@ pub(crate) async fn checks(
             let own = |scope| matches!(scope, Scope::Pull(n) | Scope::Group(n) if n == pull);
             runs = listed.iter().filter(|listed| own(listed.run.about.scope)).map(run_detail).collect();
         }
-        // mek's runs say more than the checks it posted of them; without a run, those are all there is.
-        let has_runs = !runs.is_empty();
-        let checks = posted.checks.iter().filter(|p| !(has_runs && p.own)).map(|p| p.check.clone()).collect();
+        // mek's runs say more than the checks it posted of them; without a run, those are all there is. Its verdict
+        // check stays when it says other than the newest run: mek posts one without a run for a merge conflict, a
+        // pipeline it can't read or a look it gave up.
+        let newest = runs.first().map(|detail| detail.run.conclusion.as_str());
+        let shown = |p: &&Posted| !p.own || newest.is_none_or(|newest| p.check.name == mek_github::VERDICT && p.check.conclusion != newest);
+        let checks = posted.checks.iter().filter(shown).map(|p| p.check.clone()).collect();
         Ok(wire::PullChecks { head: posted.head.clone(), runs, checks, truncated: posted.truncated })
     })
     .await
@@ -343,6 +346,23 @@ mod tests {
         assert_eq!(checks.runs.iter().map(|r| (r.run.what.as_str(), r.jobs.len())).collect::<Vec<_>>(), [("#1", 1)]);
         let other: Vec<_> = checks.checks.iter().map(|c| (c.name.as_str(), c.conclusion.as_str(), c.url.is_some())).collect();
         assert_eq!(other, [("lint", "timed_out", false), ("build", "running", true)]);
+    }
+
+    /// The `mek` check of a merge conflict has no run: the earlier run on the head passed, and must not hide it.
+    #[tokio::test]
+    async fn meks_own_verdict_stays_when_it_says_other_than_the_newest_run() {
+        let served = served(true, true).await;
+        let admin = token("owner@example.com");
+        served.github.other_check(
+            json!({"head_sha": sha(1), "name": "mek", "app": {"id": 4242, "name": "mek"}, "status": "completed", "conclusion": "failure"}),
+        );
+        served.github.other_check(json!({"head_sha": sha(1), "name": "mek / test", "app": {"id": 4242, "name": "mek"}, "status": "completed", "conclusion": "failure"}));
+        let (status, _, body) = get(&served.app, &wire::pull_checks("octo/repo", 1), Some(&admin)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let checks: wire::PullChecks = serde_json::from_value(body).expect("checks");
+        assert_eq!(checks.runs[0].run.conclusion, "success");
+        let own: Vec<_> = checks.checks.iter().filter(|c| c.app == "mek").map(|c| (c.name.as_str(), c.conclusion.as_str())).collect();
+        assert_eq!(own, [("mek", "failure")]);
     }
 
     #[tokio::test]
