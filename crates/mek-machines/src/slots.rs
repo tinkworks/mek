@@ -212,6 +212,8 @@ struct Held {
     machine: Option<String>,
     /// The kind of job it last took ([`crate::provider::Pool::kind`]): its target directory is warm for that.
     last: Option<String>,
+    /// Whether the job that holds it is a `bazel` one: not what `last` says, which a job of no kind leaves.
+    bazel_job: bool,
     /// Whether its volume holds Bazel's output base: as its last job reported ([`Slots::note`]), else as its machine's
     /// metadata said ([`Slots::restore`]). `None`: not known.
     bazel: Option<bool>,
@@ -322,6 +324,7 @@ impl Slots {
             .filter(|(n, s)| !s.busy && u8::try_from(*n).is_ok_and(|n| !skip.contains(&n)))
             .min_by_key(|(n, s)| (s.rank(kind), if is_bazel(kind) { usize::MAX.saturating_sub(*n) } else { *n }))?;
         slot.busy = true;
+        slot.bazel_job = is_bazel(kind);
         if !kind.is_empty() {
             slot.last = Some(kind.to_owned());
         }
@@ -424,7 +427,7 @@ impl Slots {
     pub fn placed(&self, taken: &Taken, machine: &str) {
         if let Some(slot) = mek_core::clock::lock(&self.held).get_mut(&taken.repo).and_then(|s| s.get_mut(usize::from(taken.n))) {
             slot.machine = Some(machine.to_owned());
-            if slot.last.as_deref().is_some_and(is_bazel) {
+            if slot.bazel_job {
                 slot.bazel = Some(true);
             }
         }
@@ -447,7 +450,7 @@ impl Slots {
         let gb = self.plans.get(&repo)?.gb;
         let mut held = mek_core::clock::lock(&self.held);
         let slot = held.get_mut(&repo)?.get_mut(usize::from(n)).filter(|s| !s.busy)?;
-        slot.busy = true;
+        (slot.busy, slot.bazel_job) = (true, false);
         Some(Taken { repo, n, gb, machine: slot.machine.clone() })
     }
 
@@ -657,6 +660,16 @@ mod tests {
             slots.release(taken, false);
         }
         assert_eq!(slots.holds_bazel("o/r", 2), Some(false));
+    }
+
+    /// The model test's finding on #609: `placed` read the slot's last kind, which a job of none leaves as it was.
+    #[test]
+    fn a_job_of_no_kind_after_a_bazel_job_leaves_what_is_known_of_the_output_base() {
+        let slots = Slots::new(parse("o/r=1:10").expect("parse"));
+        assert_eq!(ran(&slots, "bazel", false), 0);
+        let taken = slots.take_for("o/r", "").expect("free");
+        slots.placed(&taken, "m0");
+        assert_eq!(slots.holds_bazel("o/r", 0), Some(false));
     }
 
     #[test]
