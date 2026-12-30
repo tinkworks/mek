@@ -958,11 +958,11 @@ impl State {
             // of two commits on main's line.
             let pull = self.pulls.values().find(|p| matches!(&p.merge, Merge::Made(merge) if range == format!("{}...{merge}", p.base)));
             let Some(pull) = pull else { return self.line(range, page).map_or_else(missing, |answer| ok(&answer)) };
+            // As GitHub: the files are on the first page only, and at most 300 of them.
             let files: Vec<Value> = pull
                 .changed
                 .iter()
-                .skip(page.saturating_sub(1).saturating_mul(100))
-                .take(100)
+                .take(if page == 1 { 300 } else { 0 })
                 .map(|(name, previous)| match previous {
                     Some(previous) => json!({"filename": name, "previous_filename": previous, "status": "renamed"}),
                     None => json!({"filename": name, "status": "modified"}),
@@ -1217,8 +1217,7 @@ impl State {
             .get(range)
             .into_iter()
             .flatten()
-            .skip(page.saturating_sub(1).saturating_mul(100))
-            .take(100)
+            .take(if page == 1 { 300 } else { 0 })
             .map(|name| json!({"filename": name, "status": "modified"}))
             .collect();
         Some(json!({"total_commits": total, "commits": commits, "files": files}))

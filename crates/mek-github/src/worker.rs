@@ -4412,6 +4412,29 @@ pub(crate) mod tests {
         assert_eq!(bare.started("mek / provenance").1, "neutral", "{:?}", bare.named());
     }
 
+    /// GitHub's compare lists 300 files of a larger change: `plan` read no further, and skipped the checks of
+    /// the files after them.
+    #[tokio::test]
+    async fn plan_sees_the_files_past_the_compares_limit() {
+        let pipeline = "await plan({nothing: ['docs/**'], check: {rust: {paths: ['crates/**']}, shell: {paths: ['scripts/**']}}});";
+        let app = pipeline_app(pipeline, &lockfile("three"));
+        let mut changed: Vec<String> = (0..300).map(|n| format!("docs/{n:03}.md")).collect();
+        changed.push("crates/x/src/lib.rs".to_owned());
+        for path in &changed {
+            app.github.file_at(&sha(9), path, "new\n");
+        }
+        // Removed by the change: only the target has it.
+        app.github.file_at(&sha(2), "scripts/build.sh", "old\n");
+        changed.push("scripts/build.sh".to_owned());
+        let listed: Vec<(&str, Option<&str>)> = changed.iter().map(|path| (path.as_str(), None)).collect();
+        app.github.changed(5, &listed);
+        app.deliver("opened");
+        app.work().await;
+        let jobs = jobs_of(&app, 5, &sha(9), &sha(2)).await;
+        let value = job_of(&jobs, "plan").answer.as_ref().map(|a| a.value.clone()).expect("answered");
+        assert_eq!((value["rust"].clone(), value["shell"].clone()), (json!(true), json!(true)), "{value}");
+    }
+
     /// A missing `repo-rules.toml` is skipped, and a skip is never reused as a pass once the file appears.
     #[tokio::test]
     async fn a_skipped_reporules_is_not_reused_once_the_rules_file_appears() {
