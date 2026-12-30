@@ -1,9 +1,9 @@
 //! In-memory [`Store`], for tests: the same rules as Postgres, and nothing left after a restart.
 
 use crate::{
-    Answer, Boot, Call, Commit, Ending, Error, Found, Held, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD, MAX_ATTEMPTS, MAX_JOBS,
-    MAX_RECENT, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing, check_note, no_such_job,
-    nothing_to_take_back, shown, verdict,
+    Answer, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD, MAX_ATTEMPTS,
+    MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing, check_note,
+    no_such_job, nothing_to_take_back, shown, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_core::clock::{SharedClock, lock};
@@ -301,6 +301,31 @@ impl Inner {
         self.runs.values().rev().filter(here).take(MAX_RECENT).map(listed).collect()
     }
 
+    fn one(&self, run: RunId) -> Option<Listed> {
+        self.runs.get(&run).map(|row| Listed {
+            run: row.run.clone(),
+            times: row.times,
+            jobs: row.jobs.iter().map(|e| (e.job.clone(), e.times)).collect(),
+        })
+    }
+
+    fn repositories(&self) -> Vec<Dated> {
+        let mut newest = BTreeMap::new();
+        for row in self.runs.values().rev() {
+            newest.entry(row.run.about.repository.name.to_lowercase()).or_insert(row);
+        }
+        let mut newest: Vec<&Row> = newest.into_values().take(MAX_REPOSITORIES).collect();
+        newest.sort_by_key(|row| std::cmp::Reverse(row.run.id));
+        newest.into_iter().map(|row| (row.run.clone(), row.times)).collect()
+    }
+
+    fn history(&self, name: Option<&str>, before: Option<RunId>, limit: usize) -> Vec<Dated> {
+        let here = |row: &&Row| name.is_none_or(|name| row.run.about.repository.name.eq_ignore_ascii_case(name));
+        let older = |row: &&Row| before.is_none_or(|before| row.run.id < before);
+        let dated = |row: &Row| (row.run.clone(), row.times);
+        self.runs.values().rev().filter(older).filter(here).take(limit.min(MAX_RECENT)).map(dated).collect()
+    }
+
     fn record_timing(&mut self, run: RunId, timing: Timing) -> bool {
         let Some(row) = self.runs.get_mut(&run) else { return false };
         if row.run.timing.is_some() {
@@ -380,5 +405,17 @@ impl Store for MemStore {
 
     fn recent<'a>(&'a self, name: Option<&'a str>) -> BoxFut<'a, Result<Vec<Listed>, Error>> {
         ready(Ok(lock(&self.inner).recent(name)))
+    }
+
+    fn repositories(&self) -> BoxFut<'_, Result<Vec<Dated>, Error>> {
+        ready(Ok(lock(&self.inner).repositories()))
+    }
+
+    fn history<'a>(&'a self, name: Option<&'a str>, before: Option<RunId>, limit: usize) -> BoxFut<'a, Result<Vec<Dated>, Error>> {
+        ready(Ok(lock(&self.inner).history(name, before, limit)))
+    }
+
+    fn one(&self, run: RunId) -> BoxFut<'_, Result<Option<Listed>, Error>> {
+        ready(Ok(lock(&self.inner).one(run)))
     }
 }

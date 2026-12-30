@@ -73,6 +73,7 @@ pub async fn run_all(s: Arc<dyn Store>) {
             a_job_names_its_run_and_whether_it_goes_on(&*s),
             the_runs_at_a_commit_are_listed(&*s),
             the_newest_runs_are_listed(&*s),
+            runs_are_read_in_pages(&*s),
             a_job_knows_where_its_answer_came_from(&*s),
             local_answers_stay_in_their_pull_request(&*s),
             a_local_answer_can_be_taken_back(&*s),
@@ -843,6 +844,37 @@ pub async fn the_newest_runs_are_listed(s: &dyn Store) {
     let mine: Vec<RunId> = all.iter().map(|l| l.run.id).filter(|id| ids.contains(id)).collect();
     assert!(mine.windows(2).all(|w| w[0] > w[1]), "newest first: {mine:?}");
     assert!(all.len() <= crate::MAX_RECENT);
+}
+
+/// A repository's runs in pages, newest first, each page older than the last; the newest run of each repository;
+/// and one run with its jobs.
+pub async fn runs_are_read_in_pages(s: &dyn Store) {
+    let mut ids = Vec::new();
+    for files in 1..=5 {
+        let held = opened(s, &about("conformance/Pages", Scope::Pull(3), files)).await;
+        let job = s.call(held, &call("lint", false, None)).await.expect("call");
+        s.finish(held, job.id, 1, &answer(Outcome::Passed)).await.expect("finish");
+        s.end(held, Ending::Done, "").await.expect("end");
+        ids.push(held.run());
+    }
+    ids.reverse();
+    let of = |dated: Vec<crate::Dated>| dated.into_iter().map(|(run, _)| run.id).collect::<Vec<_>>();
+    let first = of(s.history(Some("CONFORMANCE/pages"), None, 2).await.expect("first page"));
+    assert_eq!(first, ids[..2]);
+    let second = of(s.history(Some("conformance/pages"), Some(first[1]), 2).await.expect("second page"));
+    assert_eq!(second, ids[2..4]);
+    assert_eq!(of(s.history(Some("conformance/pages"), Some(second[1]), 2).await.expect("last page")), ids[4..]);
+    assert!(s.history(None, None, usize::MAX).await.expect("all").len() <= crate::MAX_RECENT);
+
+    let newest = s.repositories().await.expect("repositories");
+    let mine: Vec<RunId> =
+        newest.iter().filter(|(run, _)| run.about.repository.name.eq_ignore_ascii_case("conformance/pages")).map(|(r, _)| r.id).collect();
+    assert_eq!(mine, ids[..1], "one per repository, its newest");
+    assert!(newest.windows(2).all(|w| w[0].0.id > w[1].0.id), "newest first");
+
+    let one = s.one(ids[0]).await.expect("one").expect("the run");
+    assert_eq!((one.run.id, one.jobs.len()), (ids[0], 1));
+    assert_eq!(s.one(i64::MAX).await, Ok(None));
 }
 
 pub async fn many_at_once_agree(s: &Arc<dyn Store>) {

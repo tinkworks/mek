@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub struct Config {
-    /// Cloudflare Access in front of `/`, `/app/`, `/admin/`, `/limits/` and `/runs/` (`access`). `None`: those pages are
+    /// Cloudflare Access in front of `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` (`access`). `None`: those pages are
     /// public, and `/admin/` is a 404.
     pub access: Option<Arc<crate::access::Access>>,
     pub clock: SharedClock,
@@ -56,7 +56,7 @@ pub struct Config {
     /// GitHub's check-runs and status routes over mek's runs (`MEK_API_TOKENS` and a run store).
     /// `None`: their paths answer 501, as every unserved GitHub API shape.
     pub checks: Option<ChecksApi>,
-    /// mek's runs, listed at `/runs/` for an admin (a run store and Cloudflare Access). `None`: no `/runs/`.
+    /// mek's runs, listed at `/runs/` and `/api/app/` for an admin (a run store and Cloudflare Access). `None`: no such routes.
     pub runs: Option<Arc<dyn mek_runs::Store>>,
     /// People's accounts and their sessions (`MEK_ACCOUNTS`). `None`: their routes are a 404.
     pub accounts: Option<AccountsApi>,

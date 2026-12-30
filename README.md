@@ -119,6 +119,10 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /admin/` | public | which admin is signed in through Cloudflare Access; a 404 until `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD` and `MEK_ADMIN_EMAILS` are set |
 | `GET /limits/` | public | every tenant's monthly spending limit and what of it is spent or booked, for an admin signed in through Cloudflare Access; a 404 without Access |
 | `GET /runs/` | public | mek's newest runs (`?repo=owner/name` for one repository) with their jobs, verdicts and times, for an admin signed in through Cloudflare Access; a 404 without Access or without `DATABASE_URL` |
+| `GET /api/app/repositories` | public | the app's JSON: every repository mek has a run of, with its newest run; only for an admin signed in through Cloudflare Access; a 404 without Access or without `DATABASE_URL`, as the three below |
+| `GET /api/app/runs` | public | a page of runs, newest first (`?repo=owner/name`, `?before=ID`, `?limit=N` up to 50); as above |
+| `GET /api/app/runs/{id}` | public | one run with its jobs; as above |
+| `GET /api/app/runs/{id}/jobs/{job}/log` | public | a job's check summary with the end of its log, masked as on the check; as above |
 | `GET /healthz` | public | the process answers; it never asks the database |
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
 | `POST /daemon/blobs/missing` | public | `{"hashes": ["<64hex>", ...]}`: which of the hashes aren't stored; a 404 until `MEK_DAEMON_TOKEN` is set |

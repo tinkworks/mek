@@ -650,6 +650,12 @@ pub const MAX_AT_HEAD: usize = 20;
 /// The most runs [`Store::recent`] returns.
 pub const MAX_RECENT: usize = 50;
 
+/// The most repositories [`Store::repositories`] returns.
+pub const MAX_REPOSITORIES: usize = 200;
+
+/// A run without its jobs, and when it began and ended.
+pub type Dated = (Run, Times);
+
 /// When a run or a job began and ended, in milliseconds since the Unix epoch. `None` when it hasn't
 /// ended, and both when the store keeps no time (a [`MemStore`] without a clock).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -756,6 +762,17 @@ pub trait Store: Send + Sync {
     /// every repository without one: newest first, at most [`MAX_RECENT`], each with its jobs and times as
     /// [`Store::at_head`] gives them. What mek's runs page shows.
     fn recent<'a>(&'a self, name: Option<&'a str>) -> BoxFut<'a, Result<Vec<Listed>, Error>>;
+
+    /// The newest run of each repository, by its name in any case: the one that ran last first, at most
+    /// [`MAX_REPOSITORIES`] (of the first names, if there are more).
+    fn repositories(&self) -> BoxFut<'_, Result<Vec<Dated>, Error>>;
+
+    /// A page of the runs that [`Store::recent`] lists, without their jobs: newest first, only those before the run
+    /// `before`, at most `limit` and never more than [`MAX_RECENT`].
+    fn history<'a>(&'a self, name: Option<&'a str>, before: Option<RunId>, limit: usize) -> BoxFut<'a, Result<Vec<Dated>, Error>>;
+
+    /// One run with its jobs and times, as [`Store::recent`] gives them.
+    fn one(&self, run: RunId) -> BoxFut<'_, Result<Option<Listed>, Error>>;
 }
 
 fn same_receipt_other_answer() -> Error {
