@@ -1113,6 +1113,7 @@ fn hosting_files_agree() {
     assert!(fly.contains("path = \"/healthz\""), "the check Fly polls leaves the database alone");
     // No downtime: the new machine is healthy before the old one stops. Fly rules this out with a volume.
     assert!(fly.contains("strategy = \"bluegreen\"") && !fly.contains("\n[mounts]"), "a deploy takes nothing down");
+    assert!(deploy.contains("--ha=false --yes "), "the first blue/green deploy detaches the volume without asking");
     assert!(deploy.contains("scripts/ci/watch-public.sh \"https://$FLY_APP.fly.dev/healthz\""), "a deploy is watched");
     // The internal listener is reachable only inside Fly's network: no service maps its port.
     assert!(fly.contains("MEK_INTERNAL_ADDR = \"[::]:9091\"") && fly.contains("[metrics]\nport = 9091\npath = \"/metrics\""), "metrics");

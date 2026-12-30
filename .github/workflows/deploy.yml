@@ -104,8 +104,9 @@ jobs:
           else
             echo "::warning::scripts/ci/web-key.sh failed: building the web app"
           fi
+          # --yes: flyctl asks before it leaves a machine's volume behind, and a job has no terminal to ask at.
           deploy() {
-            timeout 75m flyctl deploy --app "$FLY_APP" --remote-only --ha=false -e MEK_GITHUB_REPOSITORIES="$REPOSITORIES" \
+            timeout 75m flyctl deploy --app "$FLY_APP" --remote-only --ha=false --yes -e MEK_GITHUB_REPOSITORIES="$REPOSITORIES" \
               -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" "${appkey[@]}" "${reuse[@]}" "$@"
           }
           # watch-public.sh asks the public address for as long as this runs and fails on any failed request: a

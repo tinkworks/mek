@@ -461,7 +461,7 @@ fn github_worker(
     worker = worker.with_trust(Arc::new(mek_github::trust::SettingsTrust::new(settings_store.clone())));
     // The `packages` setting says which of mek's system packages a repository's jobs see (#164).
     worker = worker.with_packages(mek_github::packages::SettingsPackages::new(settings_store));
-    // The git mirrors (#51): on a Fly volume in production (fly.toml), off without the variable.
+    // The git mirrors (#51): on the machine's disk in production (fly.toml), off without the variable.
     if let Some(dir) = std::env::var_os("MEK_GIT_DIR").filter(|dir| !dir.is_empty()) {
         tracing::info!(dir = %std::path::Path::new(&dir).display(), "git mirrors: fetched on each push");
         worker = worker.with_mirror(mek_git::Store::new(dir.into()));

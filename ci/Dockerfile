@@ -90,7 +90,7 @@ COPY --from=served /app /app
 ENV MEK_APP_DIR=/app
 EXPOSE 8080
 ENV MEK_ADDR=0.0.0.0:8080
-# Fly mounts the volume owned by root. The entrypoint, as root, gives the mirrors' directory to the
+# The machine starts as root. The entrypoint gives the mirrors' directory to the
 # unprivileged user distroless used (65532) and then runs mek as that user, never as root.
 COPY ci/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
