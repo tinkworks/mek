@@ -58,6 +58,9 @@ pub struct Config {
     pub checks: Option<ChecksApi>,
     /// mek's runs, listed at `/runs/` and `/api/app/` for an admin (a run store and Cloudflare Access). `None`: no such routes.
     pub runs: Option<Arc<dyn mek_runs::Store>>,
+    /// The configured repositories' git mirrors, read under `/api/app/repositories/` for an admin (`MEK_GIT_DIR` and
+    /// Cloudflare Access). `None`: no such routes.
+    pub code: Option<Arc<crate::code_api::CodeApi>>,
     /// People's accounts and their sessions (`MEK_ACCOUNTS`). `None`: their routes are a 404.
     pub accounts: Option<AccountsApi>,
     /// The app's web build, served under `/app/`. `None`: those paths are a 404 (`mek serve --app-dir`).
@@ -94,6 +97,7 @@ impl Default for Config {
             sessions: None,
             checks: None,
             runs: None,
+            code: None,
             accounts: None,
             app: None,
             machine_jobs: None,
@@ -127,6 +131,7 @@ pub(crate) struct Inner {
     pub sessions: Option<SessionsApi>,
     pub checks: Option<ChecksApi>,
     pub runs: Option<Arc<dyn mek_runs::Store>>,
+    pub code: Option<Arc<crate::code_api::CodeApi>>,
     pub accounts: Option<AccountsApi>,
     pub app: Option<std::path::PathBuf>,
     pub machine_jobs: Option<Arc<crate::machine_jobs::Board>>,
@@ -159,6 +164,7 @@ impl AppState {
             sessions: cfg.sessions,
             checks: cfg.checks,
             runs: cfg.runs,
+            code: cfg.code,
             accounts: cfg.accounts,
             app: cfg.app,
             machine_jobs: cfg.machine_jobs,

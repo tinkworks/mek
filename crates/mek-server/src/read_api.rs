@@ -39,7 +39,7 @@ impl<S: Send + Sync> FromRequestParts<S> for SignedIn {
 }
 
 /// An answer no cache keeps.
-fn no_store(answer: impl IntoResponse) -> Response {
+pub(crate) fn no_store(answer: impl IntoResponse) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], answer).into_response()
 }
 

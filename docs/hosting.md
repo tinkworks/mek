@@ -514,6 +514,9 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
 (2026-12-18, #184); the volume went when deploys became `bluegreen`. So the image is Debian slim with `git`, not distroless, and its entrypoint
 ([ci/entrypoint.sh](../ci/entrypoint.sh)) gives `/data` to user 65532 before it runs `mek serve` as that user.
 
+- **The app reads them.** With Cloudflare Access configured, `/api/app/repositories/{owner}/{repo}/refs`,
+  `tree`, `file` and `commits` answer an admin from the mirror (the [README](../README.md#api)'s table); until a
+  mirror has a branch or a tag they answer 503 `mirror_unready`.
 - **No volume.** A machine's own disk starts empty after a deploy, and Fly resets it at a restart. It fills
   from `MEK_GIT_BUCKET` ([below](#the-mirrors-in-object-storage)); without the bucket every start fetches
   everything from GitHub again.

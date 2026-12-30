@@ -1,6 +1,11 @@
 //! What mek's server answers the app: the read routes under `/api/app/`, for an admin only. The server writes
 //! these and the app reads them, so the two can't drift.
 //!
+//! Under a repository's path are its code routes, read from mek's mirror of it: [`refs`], [`tree`], [`file()`] and
+//! [`commits`]. A `ref` is a branch's or a tag's full name (`refs/heads/main`) or short one (`main`, a branch before
+//! a tag), never a commit id; left out, it is the default. While mek has no mirror to read they answer 503 with the
+//! code [`MIRROR_UNREADY`].
+//!
 //! A conclusion is `success`, `failure`, `neutral` or `running`. Times are milliseconds since the Unix epoch.
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +33,132 @@ pub fn runs(repository: Option<&str>, before: Option<i64>) -> String {
     let query: Vec<String> =
         [repository.map(|r| format!("repo={r}")), before.map(|b| format!("before={b}"))].into_iter().flatten().collect();
     if query.is_empty() { RUNS.to_owned() } else { format!("{RUNS}?{}", query.join("&")) }
+}
+
+/// The error code while a repository's mirror is missing or still filling: ask again later.
+pub const MIRROR_UNREADY: &str = "mirror_unready";
+
+/// `GET`: a repository's branches and tags, by full name; `?after=<full name>` and `?limit=<n>`.
+pub fn refs(repository: &str, after: Option<&str>) -> String {
+    code(repository, "refs", &[("after", after)])
+}
+
+/// `GET`: one directory of a tree, by name; `?ref=`, `?path=` (from the top, none for the top), `?after=<name>` and
+/// `?limit=<n>`.
+pub fn tree(repository: &str, reference: Option<&str>, path: &str, after: Option<&str>) -> String {
+    code(repository, "tree", &[("ref", reference), ("path", Some(path).filter(|p| !p.is_empty())), ("after", after)])
+}
+
+/// `GET`: one file; `?ref=` and `?path=`.
+pub fn file(repository: &str, reference: Option<&str>, path: &str) -> String {
+    code(repository, "file", &[("ref", reference), ("path", Some(path))])
+}
+
+/// `GET`: a ref's commits, newest first; `?ref=`, `?before=<commit id>` for those after it and `?limit=<n>`.
+pub fn commits(repository: &str, reference: Option<&str>, before: Option<&str>) -> String {
+    code(repository, "commits", &[("ref", reference), ("before", before)])
+}
+
+/// A repository's code route; `repository` is `owner/name`.
+fn code(repository: &str, what: &str, query: &[(&str, Option<&str>)]) -> String {
+    let query: Vec<String> = query.iter().filter_map(|(key, value)| value.map(|v| format!("{key}={}", encoded(v)))).collect();
+    let path = format!("{REPOSITORIES}/{repository}/{what}");
+    if query.is_empty() { path } else { format!("{path}?{}", query.join("&")) }
+}
+
+/// `text` as a query's value: every byte but letters, digits, `-`, `.`, `_`, `~` and `/` as `%XX`.
+fn encoded(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refs {
+    /// The ref read when none is asked for, by full name: `main`, else `master`, else the first branch. `None`
+    /// when there is no branch.
+    pub default: Option<String>,
+    pub refs: Vec<Ref>,
+    /// What to pass as `after` for the refs after these; `None` when these are the last.
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ref {
+    /// The full name, such as `refs/heads/main`.
+    pub name: String,
+    /// `branch` or `tag`.
+    pub kind: String,
+    /// The object it names: a commit, or an annotated tag's own id.
+    pub object: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tree {
+    /// The ref read, by full name.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The commit it was on.
+    pub commit: String,
+    /// The directory, from the top; empty for the top.
+    pub path: String,
+    /// By name, byte by byte: directories and files together.
+    pub entries: Vec<TreeEntry>,
+    /// What to pass as `after` for the entries after these; `None` when these are the last.
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub name: String,
+    /// `directory`, `file`, `executable`, `symlink` or `submodule`.
+    pub kind: String,
+    /// A file's or a symlink's bytes.
+    pub size: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct File {
+    /// The ref read, by full name.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The commit it was on.
+    pub commit: String,
+    pub path: String,
+    /// `file`, `executable` or `symlink` (whose text is where it points).
+    pub kind: String,
+    pub size: u64,
+    /// The text; `None` when it isn't sent.
+    pub text: Option<String>,
+    /// Why it isn't: `binary` (a zero byte, or not UTF-8) or `too_large`.
+    pub omitted: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commits {
+    /// The ref read, by full name.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// Newest first.
+    pub commits: Vec<Commit>,
+    /// What to pass as `before` for the commits before these; `None` when these are the last.
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub id: String,
+    pub parents: Vec<String>,
+    /// The author's name.
+    pub author: String,
+    pub committed_ms: i64,
+    pub subject: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,5 +237,9 @@ mod tests {
         assert_eq!(log(7, 9), "/api/app/runs/7/jobs/9/log");
         assert_eq!(runs(None, None), RUNS);
         assert_eq!(runs(Some("o/r"), Some(5)), "/api/app/runs?repo=o/r&before=5");
+        assert_eq!(refs("o/r", None), "/api/app/repositories/o/r/refs");
+        assert_eq!(tree("o/r", None, "", None), "/api/app/repositories/o/r/tree");
+        assert_eq!(file("o/r", Some("a&b"), "d/x y+%.é"), "/api/app/repositories/o/r/file?ref=a%26b&path=d/x%20y%2B%25.%C3%A9");
+        assert_eq!(commits("o/r", Some("main"), Some("abc")), "/api/app/repositories/o/r/commits?ref=main&before=abc");
     }
 }

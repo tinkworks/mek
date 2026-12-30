@@ -12,6 +12,7 @@ mod app;
 mod bodies;
 pub mod boxes;
 pub mod checks;
+pub mod code_api;
 mod daemon;
 mod error;
 mod health;
