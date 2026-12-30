@@ -3002,7 +3002,7 @@ mod server {
     use mek_ux::wire;
 
     use super::*;
-    use crate::real::{Data, Load, Page, Real, Reply, is_sample};
+    use crate::real::{Code, Data, Load, Page, Real, Reply, is_sample};
 
     fn open_at(size: (f32, f32), page: Page) -> Runtime<State> {
         let mut rt = app().headless_runtime(size, Env::new(false, 1.0));
@@ -3217,6 +3217,186 @@ mod server {
                 for reply in [None, Some(reply.clone()), Some(Reply::SignedOut)] {
                     if let Some(reply) = reply {
                         answer(&mut rt, reply);
+                    }
+                    let over = overflow(&rt, size.0);
+                    assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
+                }
+            }
+        }
+    }
+
+    const MAIN: &str = "refs/heads/main";
+
+    fn code(at: Option<&str>, view: Code) -> Page {
+        Page::Code { repo: "octo/repo".into(), at: at.map(str::to_owned), view }
+    }
+
+    fn tree(path: &str, entries: &[(&str, &str)], next: Option<&str>) -> wire::Tree {
+        let entries = entries
+            .iter()
+            .map(|&(name, kind)| wire::TreeEntry { name: name.into(), kind: kind.into(), size: (kind == "file").then_some(2048) })
+            .collect();
+        wire::Tree { reference: MAIN.into(), commit: "0123456789abcdef".into(), path: path.into(), entries, next: next.map(str::to_owned) }
+    }
+
+    fn file(path: &str, text: Option<&str>, omitted: Option<&str>) -> wire::File {
+        wire::File {
+            reference: MAIN.into(),
+            commit: "0123456789abcdef".into(),
+            path: path.into(),
+            kind: "file".into(),
+            size: 2048,
+            text: text.map(str::to_owned),
+            omitted: omitted.map(str::to_owned),
+        }
+    }
+
+    fn commit(id: &str, subject: &str) -> wire::Commit {
+        wire::Commit { id: id.into(), subject: subject.into(), author: "Octo".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn code_addresses_keep_every_name() {
+        let odd = "a b/.hidden/c.d/100% #1?&=+é.rs";
+        for view in [Code::Tree(String::new()), Code::Tree(odd.into()), Code::File(odd.into()), Code::Commits, Code::Refs] {
+            for at in [None, Some("refs/heads/fix/a&b#2.0")] {
+                let page = code(at, view.clone());
+                let url = page.url();
+                assert_eq!(Page::parse(&format!("https://mek.example{url}#x")), page, "{url}");
+                // The server draws the app for it: no dot in the last segment.
+                let last = url.split('?').next().and_then(|path| path.rsplit('/').next());
+                assert!(!last.is_some_and(|last| last.contains('.')), "{url}");
+                assert!(!url.contains(' ') && !url.contains('#'), "{url}");
+            }
+        }
+        for bad in ["/app/octo/repo/file?path=%zz", "/app/octo/repo/tree?ref=%", "/app/octo/repo/tree?path=%ff", "/app/octo/repo/blob"] {
+            assert_eq!(Page::parse(bad), Page::Repositories, "{bad}");
+        }
+        assert_eq!(Page::parse("/app/octo/repo/file"), code(None, Code::Tree(String::new())));
+        assert_eq!(code(None, Code::File("x.rs".into())).reads(), wire::file("octo/repo", None, "x.rs"));
+    }
+
+    #[test]
+    fn a_repository_leads_to_its_code() {
+        let mut rt = open_at((1440.0, 900.0), Page::Runs { repo: "octo/repo".into() });
+        answer(&mut rt, body(&wire::Runs::default()));
+        press(&mut rt, "real-code");
+        assert_eq!(real(&rt).page, code(None, Code::Tree(String::new())));
+        answer(&mut rt, body(&tree("", &[("src", "directory"), ("vendor", "submodule")], Some("vendor"))));
+        assert!(texts(&rt).contains("src/") && texts(&rt).contains("Branch main"));
+        press(&mut rt, "entry-vendor");
+        assert_eq!(real(&rt).page, code(None, Code::Tree(String::new())), "a submodule leads nowhere");
+
+        press(&mut rt, "real-older");
+        answer(&mut rt, body(&tree("", &[("z.rs", "file")], None)));
+        assert!(rt.find("entry-src").is_some() && rt.find("entry-z.rs").is_some() && rt.find("real-older").is_none());
+
+        press(&mut rt, "entry-src");
+        assert_eq!(real(&rt).page, code(Some(MAIN), Code::Tree("src".into())), "at the branch that was read");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/tree?ref=refs/heads/main&path=src".to_owned())));
+        answer(&mut rt, body(&tree("src", &[("lib.rs", "file")], None)));
+        press(&mut rt, "entry-lib.rs");
+        assert_eq!(real(&rt).page, code(Some(MAIN), Code::File("src/lib.rs".into())));
+        answer(&mut rt, body(&file("src/lib.rs", Some("fn main() {}\n\t// [a](http://x) <b>"), None)));
+        let drawn = texts(&rt);
+        assert!(drawn.contains("fn main() {}") && drawn.contains("    // [a](http://x) <b>"), "as it is written: {drawn}");
+
+        press(&mut rt, "crumb-path-1");
+        assert_eq!(real(&rt).page, code(Some(MAIN), Code::Tree("src".into())));
+        answer(&mut rt, body(&tree("src", &[], None)));
+        assert!(rt.find("real-empty").is_some());
+
+        press(&mut rt, "real-ref");
+        let refs = wire::Refs {
+            default: Some(MAIN.into()),
+            refs: vec![wire::Ref { name: "refs/tags/v1.0".into(), kind: "tag".into(), object: "a".into() }],
+            next: Some("refs/tags/v1.0".into()),
+        };
+        answer(&mut rt, body(&refs));
+        press(&mut rt, "real-older");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::refs("octo/repo", Some("refs/tags/v1.0"))));
+        answer(&mut rt, body(&wire::Refs::default()));
+        press(&mut rt, "ref-refs/tags/v1.0");
+        assert_eq!(real(&rt).page, code(Some("refs/tags/v1.0"), Code::Tree(String::new())));
+        answer(&mut rt, body(&tree("", &[], None)));
+
+        press(&mut rt, "real-commits");
+        let commits = |commits, next: Option<&str>| wire::Commits { reference: MAIN.into(), commits, next: next.map(str::to_owned) };
+        answer(&mut rt, body(&commits(vec![commit("aaaaaaaaaa", "first")], Some("aaaaaaaaaa"))));
+        press(&mut rt, "real-older");
+        answer(&mut rt, Reply::Unready);
+        assert!(rt.find("real-older-failed").is_some() && texts(&rt).contains("first"), "what is shown stays");
+        press(&mut rt, "real-older");
+        answer(&mut rt, body(&commits(vec![commit("bbbbbbbbbb", "second")], None)));
+        assert!(texts(&rt).contains("first") && texts(&rt).contains("second") && texts(&rt).contains("bbbbbbb"));
+        assert!(rt.find("real-older").is_none());
+    }
+
+    #[test]
+    fn a_long_file_builds_only_the_lines_in_view() {
+        let mut rt = open_at((1024.0, 700.0), code(None, Code::File("big.txt".into())));
+        let long = (0..50_000).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        answer(&mut rt, body(&file("big.txt", Some(&format!("{}\n{long}", "x".repeat(5000))), None)));
+        let built = rt.elements().into_iter().filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("line "))).count();
+        assert!((1..1000).contains(&built), "{built} lines built");
+        assert!(texts(&rt).contains("lines over 2000 characters are cut"));
+    }
+
+    #[test]
+    fn a_file_that_isnt_sent_says_why() {
+        let mut rt = open_at((390.0, 844.0), code(None, Code::File("a.bin".into())));
+        for (text, omitted, says) in
+            [(None, Some("binary"), "isn't text"), (None, Some("too_large"), "too large"), (Some(""), None, "empty")]
+        {
+            answer(&mut rt, body(&file("a.bin", text, omitted)));
+            assert!(rt.find("real-omitted").is_some() && texts(&rt).contains(says), "{says}");
+            press(&mut rt, "real-refresh");
+        }
+    }
+
+    #[test]
+    fn a_mirror_not_ready_says_so() {
+        let envelope = |code: &str, message: &str| format!(r#"{{"error":{{"code":"{code}","message":"{message}"}}}}"#);
+        assert_eq!(Reply::answered(503, envelope(wire::MIRROR_UNREADY, "filling")), Reply::Unready);
+        let said = Reply::answered(404, envelope("not_found", "no such file"));
+        assert!(matches!(said, Reply::Failed(why) if why.contains("no such file")));
+        let mut rt = open_at((390.0, 844.0), code(None, Code::Tree(String::new())));
+        answer(&mut rt, Reply::Unready);
+        assert!(rt.find("real-unready").is_some());
+        press(&mut rt, "real-retry");
+        assert_eq!(real(&rt).load, Load::Loading);
+    }
+
+    #[test]
+    fn every_code_screen_fits_every_size() {
+        let long = "a-very-long-name-that-goes-on-".repeat(6);
+        let deep = [long.as_str(); 4].join("/");
+        let reference = format!("refs/heads/{long}");
+        let screens = [
+            (code(Some(&reference), Code::Tree(deep.clone())), body(&tree(&deep, &[(&long, "file")], Some(&long)))),
+            (code(Some(&reference), Code::File(deep.clone())), body(&file(&deep, Some(&long.repeat(10)), None))),
+            (
+                code(None, Code::Commits),
+                body(&wire::Commits { reference: reference.clone(), commits: vec![commit("a", &long)], next: Some("a".into()) }),
+            ),
+            (
+                code(None, Code::Refs),
+                body(&wire::Refs {
+                    default: None,
+                    refs: vec![wire::Ref { name: reference.clone(), kind: "branch".into(), object: "a".into() }],
+                    next: None,
+                }),
+            ),
+        ];
+        for &size in SIZES {
+            for (page, reply) in &screens {
+                let mut rt = open_at(size, page.clone());
+                for reply in [None, Some(reply.clone()), Some(Reply::Unready)] {
+                    if let Some(reply) = reply {
+                        answer(&mut rt, reply);
+                        if real(&rt).load == Load::Loading {
+                            continue;
+                        }
                     }
                     let over = overflow(&rt, size.0);
                     assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));

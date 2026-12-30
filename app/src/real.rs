@@ -1,5 +1,5 @@
-//! The app on mek's server: repositories, a repository's runs, a run's jobs and a job's log, read from
-//! `/api/app/` (`mek_ux::wire`). The web build shows this; the sample screens of the other surfaces are at
+//! The app on mek's server: repositories, a repository's runs, a run's jobs and a job's log, and its code
+//! ([`code`]), read from `/api/app/` (`mek_ux::wire`). The web build shows this; the sample screens of the other surfaces are at
 //! `/app/?sample`, and on the desktop, which can't sign in through Cloudflare Access yet.
 //!
 //! mek is read only when a person opens a screen or presses a button: never on a timer, never because a window
@@ -15,6 +15,9 @@ use crate::marks::{self, Kind};
 use crate::ui::{self, Btn, Pal, t};
 use crate::{BASE, State};
 
+pub mod code;
+pub use code::{Code, Shown};
+
 /// The most lines of a log drawn as one text, so no text is too long to lay out.
 const LINES: usize = 100;
 
@@ -22,9 +25,24 @@ const LINES: usize = 100;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
     Repositories,
-    Runs { repo: String },
-    Run { repo: String, run: i64 },
-    Log { repo: String, run: i64, job: i64 },
+    Runs {
+        repo: String,
+    },
+    Run {
+        repo: String,
+        run: i64,
+    },
+    Log {
+        repo: String,
+        run: i64,
+        job: i64,
+    },
+    /// A screen of the repository's code, at a branch or tag; `None` for the default.
+    Code {
+        repo: String,
+        at: Option<String>,
+        view: Code,
+    },
 }
 
 impl Page {
@@ -34,7 +52,8 @@ impl Page {
             Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
             None => url,
         };
-        let path = path.split(['?', '#']).next().unwrap_or("/");
+        let path = path.split('#').next().unwrap_or("/");
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let Some(rest) = path.strip_prefix(BASE) else { return Page::Repositories };
         // As GitHub spells names, so nothing else reaches the address of a request.
         let name = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
@@ -51,6 +70,7 @@ impl Page {
                 (Ok(run), Ok(job)) => Page::Log { repo, run, job },
                 _ => Page::Repositories,
             },
+            [what] => code::parse(repo, what, query).unwrap_or(Page::Repositories),
             _ => Page::Repositories,
         }
     }
@@ -62,6 +82,7 @@ impl Page {
             Page::Runs { repo } => format!("{BASE}/{repo}/runs"),
             Page::Run { repo, run } => format!("{BASE}/{repo}/runs/{run}"),
             Page::Log { repo, run, job } => format!("{BASE}/{repo}/runs/{run}/jobs/{job}"),
+            Page::Code { repo, at, view } => code::url(BASE, repo, at.as_deref(), view),
         }
     }
 
@@ -72,22 +93,27 @@ impl Page {
             Page::Runs { repo } => wire::runs(Some(repo), None),
             Page::Run { run, .. } => wire::run(*run),
             Page::Log { run, job, .. } => wire::log(*run, *job),
+            Page::Code { repo, at, view } => code::reads(repo, at.as_deref(), view),
         }
     }
 
-    /// The screens above this one, outermost first.
-    fn above(&self) -> Vec<(String, Page)> {
+    /// The screens above this one, outermost first, each with its crumb's key and name.
+    fn above(&self) -> Vec<(String, String, Page)> {
         let mut up = Vec::new();
         let repo = match self {
             Page::Repositories => return up,
-            Page::Runs { repo } | Page::Run { repo, .. } | Page::Log { repo, .. } => repo,
+            Page::Runs { repo } | Page::Run { repo, .. } | Page::Log { repo, .. } | Page::Code { repo, .. } => repo,
         };
-        up.push(("Repositories".to_owned(), Page::Repositories));
-        if let Page::Run { .. } | Page::Log { .. } = self {
-            up.push((repo.clone(), Page::Runs { repo: repo.clone() }));
+        let crumb = |name: String, page: Page| (format!("crumb-{name}"), name, page);
+        up.push(crumb("Repositories".to_owned(), Page::Repositories));
+        if !matches!(self, Page::Runs { .. }) {
+            up.push(crumb(repo.clone(), Page::Runs { repo: repo.clone() }));
         }
         if let Page::Log { run, .. } = self {
-            up.push((format!("Run {run}"), Page::Run { repo: repo.clone(), run: *run }));
+            up.push(crumb(format!("Run {run}"), Page::Run { repo: repo.clone(), run: *run }));
+        }
+        if let Page::Code { at, view, .. } = self {
+            up.extend(code::above(repo, at.as_deref(), view));
         }
         up
     }
@@ -130,6 +156,8 @@ pub enum Reply {
     Body(String),
     /// Cloudflare Access wants a sign-in, or mek refused this one.
     SignedOut,
+    /// mek's mirror of the repository is missing or still filling ([`wire::MIRROR_UNREADY`]).
+    Unready,
     Failed(String),
 }
 
@@ -137,11 +165,21 @@ impl Reply {
     /// An answer by its status. A redirect, which is how Access asks for a sign-in, is told apart before this.
     pub fn answered(status: u16, body: String) -> Reply {
         match status {
-            200 => Reply::Body(body),
-            401 | 403 => Reply::SignedOut,
-            404 => Reply::Failed("mek has nothing at this address.".to_owned()),
-            _ => Reply::Failed(format!("mek couldn't answer (status {status}).")),
+            200 => return Reply::Body(body),
+            401 | 403 => return Reply::SignedOut,
+            _ => {}
         }
+        // mek's error envelope: `{"error": {"code": ..., "message": ...}}`.
+        let error: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let said = |field: &str| error.get("error").and_then(|e| e.get(field)).and_then(serde_json::Value::as_str);
+        if said("code") == Some(wire::MIRROR_UNREADY) {
+            return Reply::Unready;
+        }
+        Reply::Failed(match said("message").filter(|m| *m != "no route") {
+            Some(message) => format!("mek couldn't answer: {message} (status {status})."),
+            None if status == 404 => "mek has nothing at this address.".to_owned(),
+            None => format!("mek couldn't answer (status {status})."),
+        })
     }
 }
 
@@ -152,6 +190,10 @@ pub enum Data {
     Runs(wire::Runs),
     Run(wire::RunDetail),
     Log(wire::Log),
+    Tree(wire::Tree),
+    File(Shown),
+    Commits(wire::Commits),
+    Refs(wire::Refs),
 }
 
 impl Data {
@@ -161,6 +203,7 @@ impl Data {
             Page::Runs { .. } => Data::Runs(serde_json::from_str(body).ok()?),
             Page::Run { .. } => Data::Run(serde_json::from_str(body).ok()?),
             Page::Log { .. } => Data::Log(serde_json::from_str(body).ok()?),
+            Page::Code { view, .. } => return code::read(view, body),
         })
     }
 }
@@ -170,6 +213,7 @@ pub enum Load {
     Loading,
     Ready(Data),
     SignedOut,
+    Unready,
     Failed(String),
 }
 
@@ -182,9 +226,10 @@ pub struct Real {
     pub load: Load,
     /// The number of the request whose reply counts: an earlier screen's reply is dropped.
     pub asked: u64,
-    /// Whether the request out is for older runs, to go after these.
+    /// Whether the request out is for the next page (older runs or commits, more entries or refs), to go after
+    /// what is shown.
     pub older: bool,
-    /// Why the older runs didn't come.
+    /// Why the next page didn't come.
     pub older_failed: Option<String>,
     pub inbox: Inbox,
     pub waker: Option<Waker>,
@@ -226,11 +271,16 @@ impl Real {
         self.send(self.page.reads());
     }
 
-    /// Reads the runs before the ones shown.
+    /// Reads the page after what is shown: older runs or commits, or more of a directory or of the refs.
     pub fn read_older(&mut self) {
-        let (Page::Runs { repo }, Load::Ready(Data::Runs(runs))) = (&self.page, &self.load) else { return };
-        let Some(before) = runs.next.filter(|_| !self.older) else { return };
-        let path = wire::runs(Some(repo), Some(before));
+        let Load::Ready(data) = &self.load else { return };
+        let path = match (&self.page, data) {
+            (Page::Runs { repo }, Data::Runs(runs)) => runs.next.map(|before| wire::runs(Some(repo), Some(before))),
+            // At the ref that was read, should the address name none.
+            (Page::Code { repo, at, .. }, data) => code::next(repo, at.as_deref(), data),
+            _ => None,
+        };
+        let Some(path) = path.filter(|_| !self.older) else { return };
         self.older = true;
         self.older_failed = None;
         self.send(path);
@@ -251,6 +301,9 @@ impl Real {
                 Reply::Body(body) => Data::read(&self.page, &body)
                     .ok_or_else(|| Load::Failed("mek's answer couldn't be read. Reload for the newest app.".to_owned())),
                 Reply::SignedOut => Err(Load::SignedOut),
+                // A next page asked too early keeps what is shown.
+                Reply::Unready if older => Err(Load::Failed("mek's copy of this repository isn't ready. Try again.".to_owned())),
+                Reply::Unready => Err(Load::Unready),
                 Reply::Failed(why) => Err(Load::Failed(why)),
             };
             match (older, data) {
@@ -262,7 +315,11 @@ impl Real {
                         runs.next = more.next;
                     }
                 }
-                (true, Ok(_)) => {}
+                (true, Ok(more)) => {
+                    if let Load::Ready(shown) = &mut self.load {
+                        self.older_failed = code::extend(shown, more);
+                    }
+                }
                 (true, Err(Load::Failed(why))) => self.older_failed = Some(why),
                 (true, Err(load)) => self.load = load,
             }
@@ -544,16 +601,17 @@ fn title(page: &Page, load: &Load) -> String {
         (Page::Run { run, .. }, _) => format!("Run {run}"),
         (Page::Log { .. }, Load::Ready(Data::Log(log))) => log.job.name.clone(),
         (Page::Log { .. }, _) => "Job".to_owned(),
+        (Page::Code { view, .. }, _) => code::title(view),
     }
 }
 
 fn head(real: &Real, p: &Pal) -> El {
     let mut crumbs = row().key("real-crumbs").role("navigation").label("Breadcrumb").w_full().gap(ui::sp::X2).center_y().flex_wrap();
-    for (name, page) in real.page.above() {
+    for (key, name, page) in real.page.above() {
         crumbs = crumbs
             .child(
                 row()
-                    .key(format!("crumb-{name}"))
+                    .key(key)
                     .role("link")
                     .label(name.clone())
                     .focusable(true)
@@ -573,14 +631,20 @@ fn head(real: &Real, p: &Pal) -> El {
             real.read();
         }
     });
-    col().w_full().gap(ui::sp::X1).child(crumbs).child(
-        row()
-            .w_full()
-            .gap(ui::sp::X3)
-            .center_y()
-            .child(t(title(&real.page, &real.load), ui::title(), p.ink).grow(1.0).shrink())
-            .child(refresh),
-    )
+    let mut bar = row().w_full().gap(ui::sp::X3).center_y().child(t(title(&real.page, &real.load), ui::title(), p.ink).grow(1.0).shrink());
+    if let Page::Runs { repo } = &real.page {
+        let to = Page::Code { repo: repo.clone(), at: None, view: Code::Tree(String::new()) };
+        bar = bar.child(row().child(
+            ui::btn("real-code".to_owned(), "Code", Btn::Secondary, p).on_press(move |s: &mut State, tx: &mut Tx| open(s, to.clone(), tx)),
+        ));
+    }
+    let mut head = col().w_full().gap(ui::sp::X1).child(crumbs).child(bar.child(refresh));
+    if let Page::Code { repo, at, view } = &real.page
+        && let Some(tools) = code::tools(real, repo, at.as_deref(), view, p)
+    {
+        head = head.child(tools);
+    }
+    head
 }
 
 /// The whole window when the app is on mek's server.
@@ -611,12 +675,47 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
             _ => placeholder(&p),
         },
         Load::Ready(Data::Log(detail)) => log(detail, &p),
+        Load::Unready => col()
+            .key("real-unready")
+            .role("status")
+            .w_full()
+            .gap(ui::sp::X3)
+            .child(ui::para("mek's copy of this repository isn't ready yet: it is missing or still filling.", p.ink))
+            .child(button("real-retry", "Try again", Btn::Primary, &p, |s: &mut State| {
+                if let Some(real) = &mut s.real {
+                    real.read();
+                }
+            })),
+        Load::Ready(Data::Tree(tree)) => match &real.page {
+            Page::Code { repo, .. } => code::tree(real, repo, tree, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Refs(refs)) => match &real.page {
+            Page::Code { repo, at, .. } => code::refs(real, repo, at.as_deref(), refs, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Commits(commits)) => code::commits(real, commits, &p),
+        // Drawn below: it scrolls by itself, so only the lines in view are built.
+        Load::Ready(Data::File(_)) => col(),
     };
     // The head stays put; what was read scrolls under it, so a log opens at its end with its name in view.
     let width = if matches!(real.page, Page::Log { .. }) { 1100.0 } else { 720.0 };
     let pad = ui::pad();
     let column = move |key: &'static str, child: El| {
         row().w_full().justify_center().child(col().key(key).w_full().max_w(width).px(pad).py(ui::sp::X3).child(child))
+    };
+    // A scroll of its own for each screen, so each opens at its start, and a log at its end.
+    let scroll = format!("real-scroll-{}", real.page.url());
+    let under = match &real.load {
+        Load::Ready(Data::File(shown)) => code::file(real, shown, scroll, &p),
+        _ => col()
+            .key(scroll)
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: matches!(real.page, Page::Log { .. }) })
+            .child(column("real-content", body)),
     };
     let [sa_top, sa_right, sa_bottom, sa_left] = cx.safe_area();
     col()
@@ -633,15 +732,5 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
         .instant_changes()
         .instant_entrances()
         .child(column("real-head", head(real, &p)))
-        .child(
-            // A scroll of its own for each screen, so each opens at its start, and a log at its end.
-            col()
-                .key(format!("real-scroll-{}", real.page.url()))
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: matches!(real.page, Page::Log { .. }) })
-                .child(column("real-content", body)),
-        )
+        .child(under)
 }
