@@ -1,5 +1,5 @@
 # Fly.io configuration of mek. How it is hosted and the owner's one-time steps: docs/hosting.md.
-# The database is Neon's, so there is no Fly Postgres. One volume holds the git mirrors (#51).
+# The database is Neon's, so there is no Fly Postgres, and there is no volume (docs/hosting.md, "Deploys").
 app = "mek"
 primary_region = "iad"
 # `mek serve` fails readiness on SIGTERM, then drains requests for up to 10 s.
@@ -30,16 +30,17 @@ MEK_PUBLIC_URL = "https://mekkee.com"
 # Which repositories' pull requests mek acts on, once the GitHub App's secrets are set (docs/hosting.md).
 MEK_GITHUB_REPOSITORIES = "tinkworks/mek"
 
-# Where the git mirrors live, on the volume below. Unset, mek keeps none.
+# Where the git mirrors live: the machine's own disk, filled from MEK_GIT_BUCKET at start. Unset, mek keeps none.
 MEK_GIT_DIR = "/data/git"
 
-# The git mirrors (#51): bare repositories on one small volume, the owner's choice of 10 GB
-# (2026-12-18). `fly deploy` creates it in the machine's region the first time. GitHub has every
-# ref too, so a lost volume is fetched again.
-[mounts]
-source = "mek_git"
-destination = "/data"
-initial_size = "10gb"
+# A deploy starts a new machine beside the old one, moves traffic once its check passes, then stops the
+# old one, which hands over what acts on shared state (docs/hosting.md, "Handover"). Fly's docs rule this
+# out for a machine with a volume, so the git mirrors are a cache here and are kept in MEK_GIT_BUCKET.
+[deploy]
+strategy = "bluegreen"
+# A new machine that isn't healthy by now is destroyed, before the 3 minutes after which it would take
+# over from a holder that is still running.
+wait_timeout = "2m"
 
 [http_service]
 internal_port = 8080
