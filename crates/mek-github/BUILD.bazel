@@ -36,5 +36,6 @@ mek_library(
         "//crates/mek-runs",
         "//crates/mek-settings",
         "//crates/mek-telemetry",
+        "//crates/mek-ux",
     ],
 )

@@ -263,6 +263,8 @@ pub(crate) struct Github {
     pub(crate) tokens: Tokens,
     /// GET answers with their `ETag`, so asking again costs nothing of the rate limit when nothing changed.
     pub(crate) answers: Answers,
+    /// What is left of each installation's hourly budget, as GitHub last said.
+    pub(crate) budget: Budget,
 }
 
 /// Whether a GET of `path` may be asked with `If-None-Match`. Not a pull request: GitHub computes its test merge
@@ -387,6 +389,23 @@ impl Github {
         body: Option<serde_json::Value>,
         max: usize,
     ) -> Result<Response, Error> {
+        self.call_keeping(&self.answers, what, method, path, token, raw, body, max).await
+    }
+
+    /// [`Github::call_up_to`], with the `ETag`s and answers in `answers`: the app's reads keep theirs apart, so that
+    /// they never push out what a run reads.
+    #[expect(clippy::too_many_arguments, reason = "`call_up_to`'s arguments and where answers are kept")]
+    async fn call_keeping(
+        &self,
+        answers: &Answers,
+        what: &'static str,
+        method: Method,
+        path: &str,
+        token: &Secret,
+        raw: bool,
+        body: Option<serde_json::Value>,
+        max: usize,
+    ) -> Result<Response, Error> {
         let mut authorization = HeaderValue::try_from(format!("Bearer {}", token.expose())).map_err(|_| Error::Answer { what })?;
         // Keeps it out of every `Debug`, so out of hyper's and h2's trace logs too.
         authorization.set_sensitive(true);
@@ -398,7 +417,7 @@ impl Github {
             (HeaderName::from_static("x-github-api-version"), HeaderValue::from_static("2022-11-28")),
         ];
         let key = (method == Method::GET && conditional(path)).then(|| format!("{accept} {path}"));
-        let tag = key.as_deref().and_then(|key| self.answers.tag(key));
+        let tag = key.as_deref().and_then(|key| answers.tag(key));
         if let Some(tag) = &tag {
             headers.push((header::IF_NONE_MATCH, tag.clone()));
         }
@@ -408,14 +427,14 @@ impl Github {
         budget(&answer);
         if let Some(key) = &key {
             if answer.status == StatusCode::NOT_MODIFIED {
-                match self.answers.kept(key) {
+                match answers.kept(key) {
                     Some(kept) => answer = kept,
                     None => return Err(Error::Status { what, status: answer.status }),
                 }
             } else if answer.status == StatusCode::OK
                 && let Some(tag) = answer.headers.get(header::ETAG)
             {
-                self.answers.keep(key.clone(), tag.clone(), &answer);
+                answers.keep(key.clone(), tag.clone(), &answer);
             }
         }
         if answer.status == StatusCode::UNAUTHORIZED {
@@ -424,7 +443,10 @@ impl Github {
         if answer.body.len() > max {
             return Err(Error::Transport { what, source: mek_client::Error::TooLarge(max) });
         }
-        match rate_limit(&answer, self.clock.unix()) {
+        let now = self.clock.unix();
+        let wait = rate_limit(&answer, now);
+        self.budget.note(path, &answer, wait, now);
+        match wait {
             Some(wait) => Err(Error::RateLimited { what, wait }),
             None => Ok(answer),
         }
@@ -717,6 +739,19 @@ impl InstallationApi<'_> {
         let path = format!("/repos/{}{path}", self.repository);
         let token = self.fresh(Tokens::MARGIN_MS).await?;
         read(what, &self.counted().call(what, Method::GET, &path, &token, false, None).await?)
+    }
+
+    /// `GET /repos/{repository}{path}` for the app: an answer of at most `max` bytes, kept in `answers`.
+    pub(crate) async fn get_keeping<T: DeserializeOwned>(
+        &self,
+        answers: &Answers,
+        what: &'static str,
+        path: &str,
+        max: usize,
+    ) -> Result<T, Error> {
+        let path = format!("/repos/{}{path}", self.repository);
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        read(what, &self.counted().call_keeping(answers, what, Method::GET, &path, &token, false, None, max).await?)
     }
 
     pub(crate) async fn pull(&self, number: u64) -> Result<Pull, Error> {
@@ -1367,6 +1402,59 @@ impl InstallationApi<'_> {
     }
 }
 
+/// What each installation has left of its hourly budget, by the owner of the repositories: an App has one
+/// installation for an account. mek's runs and the app's reads spend the same budget, so what either is told counts.
+#[derive(Default)]
+pub(crate) struct Budget(std::sync::Mutex<std::collections::HashMap<String, Left>>);
+
+#[derive(Clone, Copy, Default)]
+struct Left {
+    /// `x-ratelimit-remaining` of the hour that ends at `reset`.
+    remaining: u64,
+    reset: Duration,
+    /// Until when GitHub asked to be left alone.
+    until: Duration,
+}
+
+/// The app's reads stop when the hour has fewer calls left than this, so that runs keep the rest. The smallest
+/// budget of an installation is 5,000 calls an hour (docs.github.com, "Rate limits for the REST API").
+pub(crate) const APP_FLOOR: u64 = 1_500;
+
+impl Budget {
+    /// Takes what an answer about `path` says. Only calls under a repository with its installation's token count:
+    /// `/repos/{owner}/{repo}/installation` is asked with the App's own, which has a budget of its own.
+    fn note(&self, path: &str, answer: &Response, wait: Option<Duration>, now: Duration) {
+        let Some(owner) = path.strip_prefix("/repos/").filter(|_| !path.ends_with("/installation")) else { return };
+        let Some((owner, _)) = owner.split_once('/') else { return };
+        let number = |name: &str| answer.headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+        let told = number("x-ratelimit-remaining").zip(number("x-ratelimit-reset").map(Duration::from_secs));
+        if told.is_none() && wait.is_none() {
+            return;
+        }
+        let mut owners = mek_core::clock::lock(&self.0);
+        let left = owners.entry(owner.to_ascii_lowercase()).or_default();
+        if let Some((remaining, reset)) = told {
+            // Answers can arrive out of order: within one hour the least is the truth.
+            if reset > left.reset {
+                (left.remaining, left.reset) = (remaining, reset);
+            } else if reset == left.reset {
+                left.remaining = left.remaining.min(remaining);
+            }
+        }
+        if let Some(wait) = wait {
+            left.until = left.until.max(now.saturating_add(wait));
+        }
+    }
+
+    /// How long the app's reads of `owner`'s repositories must wait at `now`, if they must. Unknown after a start:
+    /// the first answer tells.
+    pub(crate) fn held(&self, owner: &str, now: Duration) -> Option<Duration> {
+        let left = *mek_core::clock::lock(&self.0).get(&owner.to_ascii_lowercase())?;
+        let low = (left.remaining < APP_FLOOR && now < left.reset).then_some(left.reset);
+        low.into_iter().chain((now < left.until).then_some(left.until)).max().map(|at| at.saturating_sub(now))
+    }
+}
+
 /// Below this many calls left in the hour, each answer logs what is left, so a run that spends the budget shows
 /// in the log before GitHub refuses.
 const LOW_BUDGET: u64 = 500;
@@ -1503,6 +1591,7 @@ mod tests {
             clock: clock.clone(),
             tokens: Tokens::default(),
             answers: Answers::default(),
+            budget: Budget::default(),
         };
         (http, clock, github)
     }
@@ -1596,6 +1685,7 @@ mod tests {
             clock: Arc::new(mek_core::clock::Fake::default()),
             tokens: Tokens::default(),
             answers: Answers::default(),
+            budget: Budget::default(),
         };
         let token = Secret::new("ghs_t".to_owned());
         for _ in 0..2 {

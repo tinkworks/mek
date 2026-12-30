@@ -174,6 +174,8 @@ impl Drop for Unanswered<'_> {
 
 /// Takes deliveries. Made by [`start`](crate::start).
 pub struct Receiver {
+    /// The app's reads of pull requests, over the same client.
+    pub(crate) pulls: Arc<crate::pulls::PullReads>,
     pub(crate) secret: WebhookSecret,
     pub(crate) repositories: Vec<Repository>,
     pub(crate) queue: Arc<Queue>,
@@ -201,6 +203,12 @@ pub(crate) struct Founding {
 }
 
 impl Receiver {
+    /// What the app reads of pull requests, over this App's client and budget.
+    #[must_use]
+    pub fn pulls(&self) -> Arc<crate::pulls::PullReads> {
+        self.pulls.clone()
+    }
+
     /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder"). `sleeper` times
     /// the limit on the store (4 seconds): the tokio timer in production, a fake in tests.
     #[must_use]

@@ -80,6 +80,25 @@ fn code_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/commits", get(crate::code_api::commits))
 }
 
+/// The configured repositories' pull requests for the app, read from GitHub (`pulls_api`): only with the GitHub
+/// App, and behind the pages' gate.
+fn pull_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/api/app/repositories/{owner}/{repo}/pulls", get(crate::pulls_api::pulls))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}", get(crate::pulls_api::pull))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/checks", get(crate::pulls_api::checks))
+}
+
+/// The app's routes under a repository: [`code_routes`] only with mirrors, [`pull_routes`] only with the GitHub App.
+fn repository_routes(mut app: Router<AppState>, state: &AppState) -> Router<AppState> {
+    if state.0.code.is_some() {
+        app = code_routes(app);
+    }
+    if state.0.github.is_some() {
+        app = pull_routes(app);
+    }
+    app
+}
+
 /// Adds the account pages and routes: behind Access, and not at all without it, unless they are open.
 fn with_accounts(app: Router<AppState>, state: &AppState) -> Router<AppState> {
     let Some(accounts) = &state.0.accounts else { return app };
@@ -175,6 +194,9 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   JSON for the app, with each job's check summary and log, only with Access and a run store (`read_api`)
 /// - `GET /api/app/repositories/{owner}/{repo}/refs`, `.../tree`, `.../file` and `.../commits` read a configured
 ///   repository's git mirror for the app, only with Access and mirrors (`code_api`)
+/// - `GET /api/app/repositories/{owner}/{repo}/pulls`, `.../pulls/{number}` and `.../pulls/{number}/checks` read a
+///   configured repository's pull requests from GitHub for the app, only with Access and the GitHub App
+///   (`pulls_api`)
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the
@@ -199,9 +221,7 @@ pub fn router(state: AppState) -> Router {
         if state.0.runs.is_some() {
             pages = run_routes(pages);
         }
-        if state.0.code.is_some() {
-            pages = code_routes(pages);
-        }
+        pages = repository_routes(pages, &state);
     }
     let pages = pages.route_layer(middleware::from_fn_with_state(state.clone(), crate::access::gate));
     let mut app = Router::new().merge(pages).route("/healthz", get(healthz)).fallback(fallback);

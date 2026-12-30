@@ -40,6 +40,7 @@ mod nagz;
 pub mod packages;
 mod pipeline;
 mod provenance;
+pub mod pulls;
 mod queue;
 mod red_main;
 mod rerun;
@@ -74,6 +75,9 @@ pub const PERMISSIONS: &[(&str, &str)] = &[
     // To be told about pull requests, and to read whether one is open and where it is.
     ("pull_requests", "read"),
 ];
+
+/// What a token for the app's reads may do: a part of [`PERMISSIONS`], so nothing new is asked of the App.
+pub(crate) const READ_PERMISSIONS: &[(&str, &str)] = &[("checks", "read"), ("contents", "read"), ("pull_requests", "read")];
 
 /// The events the App subscribes to. `check_run` and `check_suite`, for "Re-run", aren't here: GitHub sends them to every
 /// App that may write to Checks (docs/design.md, "When someone presses Re-run").

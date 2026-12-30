@@ -6,6 +6,9 @@
 //! a tag), never a commit id; left out, it is the default. While mek has no mirror to read they answer 503 with the
 //! code [`MIRROR_UNREADY`].
 //!
+//! Its pull request routes are read from GitHub as they are asked: [`pulls`], [`pull`] and [`pull_checks`]. They
+//! answer 503 with the code [`GITHUB_BUDGET_LOW`] while GitHub's hourly budget is kept for runs.
+//!
 //! A conclusion is `success`, `failure`, `neutral` or `running`. Times are milliseconds since the Unix epoch.
 
 use serde::{Deserialize, Serialize};
@@ -57,6 +60,24 @@ pub fn file(repository: &str, reference: Option<&str>, path: &str) -> String {
 /// `GET`: a ref's commits, newest first; `?ref=`, `?before=<commit id>` for those after it and `?limit=<n>`.
 pub fn commits(repository: &str, reference: Option<&str>, before: Option<&str>) -> String {
     code(repository, "commits", &[("ref", reference), ("before", before)])
+}
+
+/// The error code while GitHub's budget is too low to read for the app: ask again after `Retry-After`.
+pub const GITHUB_BUDGET_LOW: &str = "github_budget_low";
+
+/// `GET`: a repository's pull requests, newest first; `?state=open` (the default) or `closed`, and `?after=<next>`.
+pub fn pulls(repository: &str, state: Option<&str>, after: Option<&str>) -> String {
+    code(repository, "pulls", &[("state", state), ("after", after)])
+}
+
+/// `GET`: one pull request.
+pub fn pull(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}")
+}
+
+/// `GET`: the checks on a pull request's head.
+pub fn pull_checks(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/checks")
 }
 
 /// A repository's code route; `repository` is `owner/name`.
@@ -227,6 +248,91 @@ pub struct Log {
     pub text: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pulls {
+    pub pulls: Vec<Pull>,
+    /// What to pass as `after` for the next page; `None` when this one is the last.
+    pub next: Option<String>,
+}
+
+/// A pull request as a list has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pull {
+    pub number: u64,
+    pub title: String,
+    pub author: Author,
+    /// `open`, `closed` or `merged`.
+    pub state: String,
+    pub draft: bool,
+    pub base: Branch,
+    pub head: Branch,
+    pub created_ms: Option<i64>,
+    pub updated_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Author {
+    /// Empty when GitHub no longer has the account.
+    pub login: String,
+    pub bot: bool,
+}
+
+/// One end of a pull request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    pub branch: String,
+    pub commit: String,
+    /// `owner/name`; `None` for a fork that is gone.
+    pub repository: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullDetail {
+    pub pull: Pull,
+    /// The description as its author wrote it (Markdown), to be shown as text, never as HTML.
+    pub body: String,
+    /// Whether only its beginning is here.
+    pub body_truncated: bool,
+    /// `None` while GitHub hasn't worked it out, or when the pull request is closed.
+    pub mergeable: Option<bool>,
+    pub merged_ms: Option<i64>,
+    pub closed_ms: Option<i64>,
+    pub commits: u64,
+    pub changed_files: u64,
+    pub additions: u64,
+    pub deletions: u64,
+    pub comments: u64,
+    pub review_comments: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullChecks {
+    /// The head commit these are of.
+    pub head: String,
+    /// mek's runs of this pull request on that commit, newest first.
+    pub runs: Vec<RunDetail>,
+    /// The other check runs GitHub has on it, the newest of each name. mek's own are left out while `runs` has any.
+    pub checks: Vec<Check>,
+    /// Whether GitHub has more than are here.
+    pub truncated: bool,
+}
+
+/// A check run that GitHub has.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    /// The name of the App that posted it.
+    pub app: String,
+    /// `running`, or GitHub's conclusion: `success`, `failure`, `neutral`, `cancelled`, `skipped`, `timed_out`,
+    /// `action_required`, `stale` or `startup_failure`.
+    pub conclusion: String,
+    pub title: String,
+    /// Its page, an `https://` address.
+    pub url: Option<String>,
+    pub started_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +343,10 @@ mod tests {
         assert_eq!(log(7, 9), "/api/app/runs/7/jobs/9/log");
         assert_eq!(runs(None, None), RUNS);
         assert_eq!(runs(Some("o/r"), Some(5)), "/api/app/runs?repo=o/r&before=5");
+        assert_eq!(pulls("o/r", None, None), "/api/app/repositories/o/r/pulls");
+        assert_eq!(pulls("o/r", Some("closed"), Some("2")), "/api/app/repositories/o/r/pulls?state=closed&after=2");
+        assert_eq!(pull("o/r", 7), "/api/app/repositories/o/r/pulls/7");
+        assert_eq!(pull_checks("o/r", 7), "/api/app/repositories/o/r/pulls/7/checks");
         assert_eq!(refs("o/r", None), "/api/app/repositories/o/r/refs");
         assert_eq!(tree("o/r", None, "", None), "/api/app/repositories/o/r/tree");
         assert_eq!(file("o/r", Some("a&b"), "d/x y+%.é"), "/api/app/repositories/o/r/file?ref=a%26b&path=d/x%20y%2B%25.%C3%A9");
