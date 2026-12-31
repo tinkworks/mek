@@ -124,6 +124,151 @@ pub struct SignedOut {
     pub ended_at_github: bool,
 }
 
+/// The longest comment or review taken, in characters: GitHub's own limit.
+pub const MAX_COMMENT: usize = 65_536;
+
+/// The error codes of the writes. A `401`: sign in to GitHub ([`GITHUB_SIGN_IN`]).
+pub const GITHUB_SIGNED_OUT: &str = "github_signed_out";
+/// GitHub said no; `message` is its own.
+pub const GITHUB_REFUSED: &str = "github_refused";
+/// GitHub asks the person to wait, for `Retry-After`.
+pub const GITHUB_RATE_LIMITED: &str = "github_rate_limited";
+/// The pull request's head is no longer the one the request named.
+pub const HEAD_MOVED: &str = "head_moved";
+/// The pull request is no longer into the branch the merge named.
+pub const BASE_MOVED: &str = "base_moved";
+/// The repository doesn't allow that way of merging.
+pub const MERGE_METHOD_REFUSED: &str = "merge_method_refused";
+/// The write was sent and no answer came: it may or may not have happened. Don't send it again before looking.
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+
+/// `POST` [`NewComment`]: a comment under the description; [`Written`].
+pub fn pull_comments(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/comments")
+}
+
+/// `POST` [`NewReview`]: a review of the head; [`Written`].
+pub fn pull_reviews(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/reviews")
+}
+
+/// `POST` [`NewReply`]: a reply in the thread whose first comment is `comment`; [`Written`].
+pub fn thread_replies(repository: &str, number: u64, comment: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/threads/{comment}/replies")
+}
+
+/// `POST` [`NewLineComment`]: a new thread on a line of the diff; [`Written`].
+pub fn pull_line_comments(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/line-comments")
+}
+
+/// `POST` [`MergePull`]; [`Merged`].
+pub fn pull_merge(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/merge")
+}
+
+/// `POST` [`SetPullState`]: closes or reopens; [`PullState`].
+pub fn pull_state(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/state")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewComment {
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewEvent {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewReview {
+    /// The head commit the person looked at.
+    pub head: String,
+    pub event: ReviewEvent,
+    /// May be empty for an approval.
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewReply {
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    /// A line of the file at the merge base.
+    Left,
+    /// A line of the file at the head.
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewLineComment {
+    /// The head commit the person looked at.
+    pub head: String,
+    pub path: String,
+    /// The last line commented on.
+    pub line: u64,
+    /// The first, when there are several.
+    pub start_line: Option<u64>,
+    pub side: Side,
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    Merge,
+    #[default]
+    Squash,
+    Rebase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergePull {
+    /// The head commit the person looked at: GitHub merges that or nothing.
+    pub head: String,
+    /// The branch the person saw it would be merged into, such as `main`: refused if it was retargeted since.
+    pub base: String,
+    #[serde(default)]
+    pub method: MergeMethod,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPullState {
+    /// `true` reopens, `false` closes.
+    pub open: bool,
+}
+
+/// What GitHub made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub id: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Merged {
+    /// The commit the merge made.
+    pub commit: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullState {
+    pub open: bool,
+}
+
 /// A repository's code route; `repository` is `owner/name`.
 fn code(repository: &str, what: &str, query: &[(&str, Option<&str>)]) -> String {
     let query: Vec<String> = query.iter().filter_map(|(key, value)| value.map(|v| format!("{key}={}", encoded(v)))).collect();
@@ -498,6 +643,12 @@ mod tests {
         assert_eq!(pull_files("o/r", 7, Some("2")), "/api/app/repositories/o/r/pulls/7/files?after=2");
         assert_eq!(pull_patch("o/r", 7, "a b&c", 1), "/api/app/repositories/o/r/pulls/7/patch?path=a%20b%26c&page=1");
         assert_eq!(pull_conversation("o/r", 7), "/api/app/repositories/o/r/pulls/7/conversation");
+        assert_eq!(pull_comments("o/r", 7), "/api/app/repositories/o/r/pulls/7/comments");
+        assert_eq!(pull_reviews("o/r", 7), "/api/app/repositories/o/r/pulls/7/reviews");
+        assert_eq!(thread_replies("o/r", 7, 3), "/api/app/repositories/o/r/pulls/7/threads/3/replies");
+        assert_eq!(pull_line_comments("o/r", 7), "/api/app/repositories/o/r/pulls/7/line-comments");
+        assert_eq!(pull_merge("o/r", 7), "/api/app/repositories/o/r/pulls/7/merge");
+        assert_eq!(pull_state("o/r", 7), "/api/app/repositories/o/r/pulls/7/state");
         assert_eq!(refs("o/r", None), "/api/app/repositories/o/r/refs");
         assert_eq!(tree("o/r", None, "", None), "/api/app/repositories/o/r/tree");
         assert_eq!(file("o/r", Some("a&b"), "d/x y+%.é"), "/api/app/repositories/o/r/file?ref=a%26b&path=d/x%20y%2B%25.%C3%A9");

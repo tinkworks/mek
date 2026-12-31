@@ -71,6 +71,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     // One trust store for the receiver that records an installation's first owner and the routes that read it.
     let people_stores =
         if github.is_some() || tokens.is_some() { Some(crate::backend::people_stores(&a.db, clock.clone())?) } else { None };
+    // The writes of a signed-in admin go in it too.
+    let actions = people_stores.as_ref().map(|stores| stores.2.clone());
     let mirrors = mirror_remote(&a.db, &clock)?;
     let (github, github_worker) = match github {
         Some(settings) => {
@@ -226,7 +228,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     };
     let access = access(&clock);
     let accounts = accounts(&a.db, &clock, access.is_some())?;
-    let act = act(access.is_some(), &clock)?;
+    let act = act(access.is_some(), &clock, actions)?;
     let local = local_intake(daemon.is_some(), runs.as_ref());
     let runs_page = runs.clone();
     let checks = match (&tokens, runs) {
@@ -968,7 +970,11 @@ fn provenance(db: &crate::backend::DbArgs) -> anyhow::Result<Option<mek_server::
 /// Signing admins in to GitHub, to act there as themselves (docs/access.md, "Acting as yourself"): a second GitHub
 /// App's `MEK_GITHUB_ACTIONS_CLIENT_ID` and `MEK_GITHUB_ACTIONS_CLIENT_SECRET`, with Cloudflare Access and an
 /// `https://` public address. Without any of them the routes don't exist, and the log says which is missing.
-fn act(has_access: bool, clock: &mek_core::clock::SharedClock) -> anyhow::Result<Option<Arc<mek_server::act::ActApi>>> {
+fn act(
+    has_access: bool,
+    clock: &mek_core::clock::SharedClock,
+    actions: Option<Arc<dyn mek_settings::action::Store>>,
+) -> anyhow::Result<Option<Arc<mek_server::act::ActApi>>> {
     const ID: &str = "MEK_GITHUB_ACTIONS_CLIENT_ID";
     const SECRET: &str = "MEK_GITHUB_ACTIONS_CLIENT_SECRET";
     let (id, secret) = match (env_var(ID), env_var(SECRET)) {
@@ -995,6 +1001,10 @@ fn act(has_access: bool, clock: &mek_core::clock::SharedClock) -> anyhow::Result
         return Ok(None);
     };
     tracing::info!(callback = %act.callback(), "admins sign in to GitHub at /auth/github/start");
+    let act = match actions {
+        Some(actions) => act.with_actions(actions),
+        None => act,
+    };
     Ok(Some(Arc::new(act)))
 }
 

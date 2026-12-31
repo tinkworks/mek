@@ -85,6 +85,19 @@ enum Key {
     Conversation(String, u64),
 }
 
+impl Key {
+    fn repository(&self) -> &str {
+        match self {
+            Key::List(of, ..)
+            | Key::One(of, _)
+            | Key::Checks(of, _)
+            | Key::MergeBase(of, ..)
+            | Key::Files(of, ..)
+            | Key::Conversation(of, _) => of,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Value {
     List(Arc<wire::Pulls>),
@@ -247,6 +260,20 @@ impl PullReads {
     /// The configured repository that is spelled exactly `name`.
     fn repository(&self, name: &str) -> Result<&Repository, Refused> {
         self.repositories.iter().find(|r| r.to_string() == name).ok_or(Refused::Repository)
+    }
+
+    /// The configured repository that is spelled exactly `name`: the only ones anything is done to.
+    pub fn served(&self, name: &str) -> Option<Repository> {
+        self.repository(name).ok().cloned()
+    }
+
+    /// Drops what is kept of `repository`, after something was done to it.
+    pub fn forget(&self, repository: &Repository) {
+        let of = repository.to_string();
+        let mut cache = lock(&self.cache);
+        let cache = &mut *cache;
+        cache.by_key.retain(|key, _| key.repository() != of);
+        cache.order.retain(|key| key.repository() != of);
     }
 
     fn kept(&self, key: &Key) -> Option<Value> {
