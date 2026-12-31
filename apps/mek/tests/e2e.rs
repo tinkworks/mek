@@ -1063,7 +1063,8 @@ fn hosting_files_agree() {
 
 /// The repository is public, so anyone can open a pull request. Its code runs in ci.yml, which has
 /// no secret; the workflow with the deploy secrets runs only for a push to this repository's main, and
-/// bazel.yml has grotz's two, which GitHub withholds from a fork.
+/// bazel.yml has grotz's two, which GitHub withholds from a fork, and may ask GitHub for a proof of whose job it is, for a
+/// token of muztazh's. A fork's job gets no proof either.
 #[test]
 fn a_fork_reaches_no_secret_and_no_environment() {
     let mut seen = 0;
@@ -1092,9 +1093,20 @@ fn a_fork_reaches_no_secret_and_no_environment() {
                 .filter(|l| l.contains("secrets."))
                 .filter(|l| !l.ends_with("${{ secrets.GROTZ_APP }}") && !l.ends_with("${{ secrets.GROTZ_KEY }}"));
             assert!(others.count() == 0, "bazel.yml may use the secrets GROTZ_APP and GROTZ_KEY only");
-            for forbidden in ["secrets:", "environment:", "id-token", "workflow_run"] {
+            for forbidden in ["secrets:", "environment:", "workflow_run"] {
                 assert!(!has(forbidden), "{name}: {forbidden} belongs in deploy.yml only");
             }
+            // Its permissions, wherever they are: reading the code, and that proof, for the one job. A fork gets no proof;
+            // Dependabot, by GitHub's changelog, does.
+            let plain = lines.iter().map(|l| l.split(" #").next().unwrap_or_default().replace(['"', '\''], ""));
+            let named = plain.filter_map(|l| l.split_once(':').map(|(name, value)| (name.to_owned(), value.trim().to_owned())));
+            let mut given: Vec<_> = named
+                .filter(|(name, value)| name.contains("permissions") || value == "read" || value == "write")
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect();
+            given.sort_unstable();
+            let all = ["contents: read", "contents: read", "id-token: write", "permissions: ", "permissions: "];
+            assert_eq!(given, all, "bazel.yml's permissions");
         } else {
             for forbidden in ["secrets.", "secrets:", "environment:", "id-token", "workflow_run"] {
                 assert!(!has(forbidden), "{name}: {forbidden} belongs in deploy.yml only");
