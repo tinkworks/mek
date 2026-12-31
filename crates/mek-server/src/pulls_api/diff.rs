@@ -5,14 +5,14 @@
 //! looked for there and never fetched for the app: a stranger's pull request would make a `GET` write to the mirror.
 //! It, and whatever else the mirror can't answer, is read from GitHub's list of the files.
 
-use super::{bad, number, pull_number, read, reads, refuse, why};
+use super::{bad, number, pull_number, read, reads, why};
 use crate::read_api::SignedIn;
 use crate::state::AppState;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use mek_git::browse::{Change, Failure, Patch};
-use mek_github::pulls::{FILE_PAGES, FILES_PAGE, MAX_PATCH, MAX_PATCH_LINES, PullReads};
+use mek_github::pulls::{FILE_PAGES, FILES_PAGE, MAX_PATCH, MAX_PATCH_LINES, PullReads, Refused};
 use mek_ux::wire;
 use percent_encoding::percent_decode_str;
 
@@ -128,20 +128,28 @@ pub(crate) async fn files(
     .await
 }
 
-/// The mirror's patch of `path`: `None` when the mirror can't say, `Some(None)` when the file isn't changed.
-async fn mirrored_patch(state: &AppState, repository: &str, compared: Compared, path: String) -> Option<Option<wire::PullPatch>> {
+/// The diff has no file of the name asked for.
+struct NotChanged;
+
+/// The mirror's patch of `path`; `None` when the mirror can't say.
+async fn mirrored_patch(
+    state: &AppState,
+    repository: &str,
+    compared: Compared,
+    path: String,
+) -> Option<Result<wire::PullPatch, NotChanged>> {
     let code = state.0.code.as_ref()?;
     let found = code.with_mirror(repository, move |store, name, deadline| {
         let (from, to) = (&compared.merge_base, &compared.head);
         let changes = store.changes(name, from, to, deadline)?;
-        let Some(change) = changes.iter().find(|c| c.path == path) else { return Ok(None) };
+        let Some(change) = changes.iter().find(|c| c.path == path) else { return Ok(Err(NotChanged)) };
         let patch = store.patch(name, from, to, change, (MAX_PATCH, MAX_PATCH_LINES), deadline)?;
         let (patch, omitted) = match patch {
             Patch::Text(text) => (Some(text), None),
             Patch::Binary => (None, Some("binary".to_owned())),
             Patch::TooLarge => (None, Some("too_large".to_owned())),
         };
-        Ok::<_, Failure>(Some(wire::PullPatch { head: to.clone(), file: row(change), patch, omitted }))
+        Ok::<_, Failure>(Ok(wire::PullPatch { head: to.clone(), file: row(change), patch, omitted }))
     });
     found.await?.inspect_err(|error| tracing::debug!(%error, "the mirror has no patch: asking GitHub")).ok()
 }
@@ -164,7 +172,7 @@ pub(crate) async fn patch(
         if let Some(compared) = compared(&state, &reads, &repository, pull).await?
             && let Some(found) = mirrored_patch(&state, &repository, compared, path.clone()).await
         {
-            return found.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "not_found", "the pull request doesn't change that file"));
+            return found.map_err(|NotChanged| why(&Refused::NoFile));
         }
         reads.patch(&repository, pull, &path, at).await.map_err(|refused| why(&refused))
     })
