@@ -6,6 +6,8 @@ ARG APP_FROM=app
 # Multi-stage build with BuildKit cache mounts: the cargo registry, git checkouts and target dir
 # persist between builds, so a source-only change recompiles just the workspace crates.
 
+# A target cache holds host binaries linked against one glibc, and the builder is shared with
+# ci/machine/Dockerfile (bookworm): every target mount here and there names its release.
 FROM rust:1.100.1-slim-trixie AS build
 # `dist` (thin LTO, 1 CGU) is the smallest; `--build-arg PROFILE=release` builds faster.
 # fly.toml sets both of these for the deployed image.
@@ -16,7 +18,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=trixie-target,target=/src/target \
     cargo build --locked --profile "$PROFILE" -p mek --features "$FEATURES" && cp "target/$PROFILE/mek" /mek
 
 # The app's first frame as static HTML, light and dark (app/README.md, "First load"): a debug desktop
@@ -28,7 +30,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,id=first-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=first-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=first-app-target,target=/src/app/target \
+    --mount=type=cache,id=trixie-first-app-target,target=/src/app/target \
     cd app && mkdir /first \
     && for theme in light dark; do \
         cargo run --locked --config 'profile.dev.package."*".opt-level=0' -- --scene live --html "/first/$theme.html" --theme "$theme" \
@@ -60,14 +62,14 @@ RUN git init -q . \
     && git checkout -q FETCH_HEAD
 RUN --mount=type=cache,id=web-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=web-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/rune/target \
+    --mount=type=cache,id=trixie-rune-target,target=/rune/target \
     cargo build --locked --release -p rune-cli && cp target/release/rune /tools/bin/rune
 WORKDIR /src
 COPY . .
 RUN grep -q "rev = \"$RUNE_REV\"" app/Cargo.toml || { echo "app/Cargo.toml pins another Rune revision than RUNE_REV" >&2; exit 1; }
 RUN --mount=type=cache,id=web-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=web-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/app/target \
+    --mount=type=cache,id=trixie-web-target,target=/src/app/target \
     cd app && PATH="/tools/bin:$PATH" RUNE_CLI=/tools/bin/rune /rune/scripts/web-build.sh mek-app --split --dual-gpu --webgl-lto fat --out /web
 # The page with the first frame and the preloads, and a Brotli and a gzip copy of every file mek serves.
 COPY --from=first /first /first
