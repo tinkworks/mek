@@ -15,9 +15,11 @@ use crate::marks::{self, Kind};
 use crate::ui::{self, Btn, Pal, t};
 use crate::{BASE, State};
 
+pub mod act;
 pub mod code;
 pub mod diff;
 mod pulls;
+pub use act::Act;
 pub use code::{Code, Shown};
 pub use diff::{Files, Rows, Talk};
 
@@ -246,6 +248,12 @@ pub enum Reply {
     /// `Retry-After` says.
     Held(Option<u64>),
     Failed(String),
+    /// What mek answered a `POST`, which [`act::came`] reads; `wait` is its `Retry-After`.
+    Posted {
+        status: u16,
+        body: String,
+        wait: Option<u64>,
+    },
 }
 
 impl Reply {
@@ -357,6 +365,8 @@ pub struct Real {
     sent: u64,
     pub inbox: Inbox,
     pub waker: Option<Waker>,
+    /// The GitHub sign-in and what is being written ([`act`]).
+    pub act: Act,
     /// When the last reply came, in milliseconds since 1970: what "3 h ago" counts from.
     pub now_ms: i64,
     /// Every address asked for.
@@ -380,6 +390,7 @@ impl Real {
             sent: 0,
             inbox: Inbox::default(),
             waker: None,
+            act: Act::default(),
             now_ms: 0,
             #[cfg(test)]
             requests: Vec::new(),
@@ -412,11 +423,14 @@ impl Real {
             let path = wire::pull_conversation(repo, *number);
             self.talk = Talk::Asked(self.request(path));
         }
+        self.act_read();
     }
 
     /// Reads the screen again as a person asks: whatever head it is of now is the one being read.
     pub fn refresh(&mut self) {
         self.seen = None;
+        self.act.session = act::Session::Unread;
+        self.act.session_note = None;
         self.read();
     }
 
@@ -429,8 +443,12 @@ impl Real {
             return;
         };
         match &self.seen {
-            Some((r, n, seen)) if r == repo && n == number && !matches!(self.page, Page::Pull { .. }) => {
+            Some((r, n, seen)) if r == repo && n == number => {
                 self.moved |= seen != head;
+                // The pull request's own screen shows the new head, which is then the one being read.
+                if matches!(self.page, Page::Pull { .. }) {
+                    self.seen = Some((repo.clone(), *number, head.to_owned()));
+                }
             }
             _ => self.seen = Some((repo.clone(), *number, head.to_owned())),
         }
@@ -463,6 +481,10 @@ impl Real {
         let replies = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let mut changed = false;
         for (number, reply) in replies {
+            if self.take_act(number, &reply) {
+                changed = true;
+                continue;
+            }
             if self.talk == Talk::Asked(number) {
                 changed = true;
                 self.now_ms = now_ms();
@@ -470,11 +492,16 @@ impl Real {
                 match reply {
                     Reply::Body(body) => {
                         self.talk = serde_json::from_str(&body).map_or_else(|_| Talk::Failed(unread()), Talk::Read);
+                        // A diff's comments are read: an unknown reply or line comment shows in them.
+                        if matches!(self.talk, Talk::Read(_)) && matches!(self.load, Load::Ready(Data::Patch(_))) {
+                            self.act_seen(number);
+                        }
                     }
                     Reply::SignedOut => self.load = Load::SignedOut,
                     Reply::Held(wait) => self.talk = Talk::Failed(pulls::held(wait)),
                     Reply::Unready => self.talk = Talk::Failed("mek's copy of this repository isn't ready.".to_owned()),
                     Reply::Failed(why) => self.talk = Talk::Failed(why),
+                    Reply::Posted { .. } => self.talk = Talk::Failed(unread()),
                 }
                 continue;
             }
@@ -495,9 +522,14 @@ impl Real {
                 Reply::Held(wait) if older => Err(Load::Failed(pulls::held(wait))),
                 Reply::Held(wait) => Err(Load::Held(wait)),
                 Reply::Failed(why) => Err(Load::Failed(why)),
+                Reply::Posted { .. } => Err(Load::Failed("mek's answer couldn't be read.".to_owned())),
             };
             if let Ok(data) = &data {
                 self.see(data);
+                // A diff is settled by its comments, so not by its patch while they are on their way.
+                if !older && (!matches!(data, Data::Patch(_)) || matches!(self.talk, Talk::Read(_))) {
+                    self.act_seen(number);
+                }
             }
             match (older, data) {
                 (false, Ok(data)) => self.load = Load::Ready(data),
@@ -549,6 +581,7 @@ pub fn open(s: &mut State, page: Page, tx: &mut Tx) {
 /// Shows `page`, reading it.
 pub fn show(s: &mut State, page: Page) {
     if let Some(real) = &mut s.real {
+        real.act.notices.retain(|_, notice| matches!(notice, act::Notice::Unknown { .. }));
         real.page = page;
         real.read();
     }
@@ -580,15 +613,47 @@ fn send(path: String, number: u64, inbox: Inbox, waker: Option<Waker>) {
 #[cfg(not(target_arch = "wasm32"))]
 fn send(_path: String, _number: u64, _inbox: Inbox, _waker: Option<Waker>) {}
 
+/// Posts `body` to mek at `path`, once, and leaves the reply in `inbox`.
+#[cfg(target_arch = "wasm32")]
+fn post(path: String, body: String, number: u64, inbox: Inbox, waker: Option<Waker>) {
+    js_sys::futures::spawn_local(async move {
+        let reply = fetch(&path, Some(&body)).await;
+        inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((number, reply));
+        if let Some(wake) = waker {
+            wake();
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn post(_path: String, _body: String, _number: u64, _inbox: Inbox, _waker: Option<Waker>) {}
+
 #[cfg(target_arch = "wasm32")]
 async fn get(path: &str) -> Reply {
+    fetch(path, None).await
+}
+
+/// A `GET`, or with `post` the `POST` of that JSON.
+#[cfg(target_arch = "wasm32")]
+async fn fetch(path: &str, post: Option<&str>) -> Reply {
     use js_sys::futures::JsFuture;
-    use wasm_bindgen::JsCast as _;
+    use wasm_bindgen::{JsCast as _, JsValue};
 
     let unreached = || Reply::Failed("mek didn't answer. Check the network and try again.".to_owned());
     let Some(window) = web_sys::window() else { return unreached() };
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
+    if let Some(body) = post {
+        init.set_method("POST");
+        // With the `Origin` a browser adds, these are what mek asks of a write.
+        let Ok(headers) = web_sys::Headers::new() else { return unreached() };
+        let json = headers.set("content-type", "application/json");
+        if json.and(headers.set(wire::ACTION_HEADER, wire::ACTION_HEADER_VALUE)).is_err() {
+            return unreached();
+        }
+        init.set_headers(&headers);
+        init.set_body(&JsValue::from_str(body));
+    }
     // Access asks for a sign-in with a redirect to another origin: taken as it is, never followed.
     init.set_redirect(web_sys::RequestRedirect::Manual);
     init.set_cache(web_sys::RequestCache::NoStore);
@@ -601,7 +666,11 @@ async fn get(path: &str) -> Reply {
     let wait = response.headers().get("retry-after").ok().flatten().and_then(|v| v.parse().ok());
     let Ok(body) = response.text() else { return unreached() };
     let Ok(body) = JsFuture::from(body).await else { return unreached() };
-    match Reply::answered(status, body.as_string().unwrap_or_default()) {
+    let body = body.as_string().unwrap_or_default();
+    if post.is_some() {
+        return Reply::Posted { status, body, wait };
+    }
+    match Reply::answered(status, body) {
         Reply::Held(_) => Reply::Held(wait),
         reply => reply,
     }
@@ -854,7 +923,7 @@ fn head(real: &Real, p: &Pal) -> El {
         }
     });
     let bar = row().w_full().gap(ui::sp::X3).center_y().child(t(title(&real.page, &real.load), ui::title(), p.ink).grow(1.0).shrink());
-    let mut head = col().w_full().gap(ui::sp::X1).child(crumbs).child(bar.child(refresh));
+    let mut head = col().w_full().gap(ui::sp::X1).child(crumbs).child(bar.child(refresh)).children(act::session_line(real, p));
     if let Page::Runs { repo } = &real.page {
         let go = |key: &'static str, label: &str, to: Page| {
             row().child(
@@ -996,4 +1065,5 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
         .instant_entrances()
         .child(column("real-head", head(real, &p)))
         .child(under)
+        .children(act::dock(real, &p))
 }

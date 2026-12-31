@@ -10,7 +10,7 @@ use mek_ux::wire;
 use rune::{El, Tx, col, row};
 
 use super::code::{entry, more};
-use super::{Page, Real, ago, joined, link, note, open, short, took, written};
+use super::{Page, Real, act, ago, joined, link, note, open, short, took, written};
 use crate::State;
 use crate::activity::Status;
 use crate::ui::{self, Btn, Pal, t};
@@ -133,6 +133,7 @@ pub(super) fn one(real: &Real, repo: &str, detail: &wire::PullDetail, p: &Pal) -
         .key("real-pull")
         .w_full()
         .gap(ui::sp::X2)
+        .children(super::diff::moved(real, p))
         .child(col().w_full().child(rune::text(pull.title.clone()).font(ui::strong()).color(p.ink).wrap().selectable(true).w_full()))
         .child(line(joined([Some(state.to_owned()), Some(by(&pull.author))])))
         .child(line(joined([Some(branches(repo, pull)), Some(format!("head {}", short(&pull.head.commit)))])));
@@ -152,7 +153,7 @@ pub(super) fn one(real: &Real, repo: &str, detail: &wire::PullDetail, p: &Pal) -
     if detail.body_truncated {
         c = c.child(note("real-truncated", "The description goes on: only its beginning is shown.", p));
     }
-    c
+    c.children(act::pull(real, repo, detail, p))
 }
 
 fn check_status(conclusion: &str) -> Status {
