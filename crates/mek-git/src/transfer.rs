@@ -62,7 +62,7 @@ pub(crate) fn connected(dir: &Path, tips: &[&str]) -> Result<(), Error> {
         input.push_str(hex(tip)?);
         input.push('\n');
     }
-    // `--not --all` are arguments, not lines of stdin: git before 2.42, as in the image, takes no options there.
+    // `--not --all` are arguments, not lines of stdin: only git 2.42 and later takes options there.
     run_with_input("rev-list", git(dir).args(["rev-list", "--objects", "--quiet", "--stdin", "--not", "--all"]), input.as_bytes()).map(drop)
 }
 
