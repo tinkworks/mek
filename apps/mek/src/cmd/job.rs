@@ -214,9 +214,7 @@ async fn asked(
 /// own output stays below its source, which was made for it.
 async fn execute_in_target(spec: &mut Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<Ran> {
     let slot = slot_for(spec);
-    let cranelift =
-        cranelift_target(spec, slot.as_deref(), dir, home, host, mek).await.context("dropping the Cranelift output of other backends")?;
-    let target = incremental::where_kept(spec, slot.as_deref(), cranelift.as_deref());
+    let target = incremental::where_kept(spec, slot.as_deref());
     // Before the command and not after the report, which is when mek stops a slot's machine.
     if let Some(target) = &target {
         prune(target, host);
@@ -224,49 +222,7 @@ async fn execute_in_target(spec: &mut Spec, dir: &Path, home: &Path, host: &Host
     if let Some(cache) = slot.as_deref().filter(|_| spec.function == "docs") {
         drop_docs(&cache.join("target"), host, mek);
     }
-    let ran = execute_kept(spec, target.as_deref(), slot.as_deref(), dir, home, host, mek).await;
-    if let Some(target) = cranelift.as_deref().and_then(Path::parent) {
-        host.end_job_processes();
-        // The next Cranelift build drops it too.
-        if let Err(e) = incremental::drop_unnamed(target) {
-            tracing::warn!(error = %e, "dropping the output of a backend with no name");
-        }
-    }
-    ran
-}
-
-/// How long naming the backend may take: `rustc -vV` and two sums.
-const ASK_BACKEND: Duration = Duration::from_secs(60);
-
-/// The target directory of a Cranelift build on a slot or a box, with the output of every other backend dropped
-/// ([`incremental::where_kept`]); `None` for any other build. Asked as the job and with no network, as the command is
-/// run: what answers may be what an earlier job left on the slot.
-async fn cranelift_target(
-    spec: &Spec,
-    slot: Option<&Path>,
-    dir: &Path,
-    home: &Path,
-    host: &Host,
-    mek: &Mek,
-) -> anyhow::Result<Option<PathBuf>> {
-    const SUMS: &str = ".mek-backend";
-    let Some(cache) = slot else { return Ok(None) };
-    let Some(ask) = incremental::ask_backend(spec, &format!("~/{SUMS}")) else { return Ok(None) };
-    let shown = ["brrrlift".to_owned(), "path".to_owned()];
-    let ran = run_logged(&host.jailed(&ask).0, &shown, dir, &spec.env, home, "", ASK_BACKEND, mek, Flush::Later, Some(cache)).await;
-    // A process the command left could still write there.
-    host.end_job_processes();
-    let sums = home.join(SUMS);
-    // Two lines in a file, and nothing else the job may have put there.
-    let wrote = ran.is_ok_and(|ran| ran.exit == Some(0)) && std::fs::symlink_metadata(&sums).is_ok_and(|m| m.is_file() && m.len() < 1024);
-    let sums = if wrote { std::fs::read_to_string(&sums).ok() } else { None };
-    let name = sums.as_deref().and_then(incremental::backend_name);
-    if name.is_none() {
-        let line = "mek job: brrrlift named no backend: building in an empty target directory, and keeping nothing of it\n";
-        mek_core::clock::lock(&mek.held).extend_from_slice(line.as_bytes());
-    }
-    let target = incremental::ready_cranelift(&cache.join("target"), name.as_deref())?;
-    Ok(Some(target))
+    execute_kept(spec, target.as_deref(), slot.as_deref(), dir, home, host, mek).await
 }
 
 /// Removes each directory; one that isn't there is fine.
@@ -1312,8 +1268,8 @@ fn has_job_user() -> bool {
 }
 
 /// The command's environment: `PATH` with the job's `~/bin` first, `HOME`, the toolchains' `RUSTUP_HOME`
-/// and the Cranelift backends' `BRRRLIFT_HOME` when this process has them, `CARGO_HOME` in the job's home, and
-/// the spec's, with `~/` expanded (an empty one unsets the variable).
+/// when this process has it, `CARGO_HOME` in the job's home, and the spec's, with `~/` expanded (an empty one unsets
+/// the variable).
 /// Nothing else of this process's.
 fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&Path>) -> Vec<(String, String)> {
     let mut env = vec![("HOME".to_owned(), home.display().to_string())];
@@ -1333,9 +1289,6 @@ fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&
     }
     // `DEVELOPER_DIR` picks the Xcode a Mac's jobs build with.
     env.extend(std::env::var("DEVELOPER_DIR").ok().map(|v| ("DEVELOPER_DIR".to_owned(), v)));
-    // `BRRRLIFT_HOME` holds the image's Cranelift backends (ci/machine/Dockerfile). Only Fly's machines have it: no
-    // Cranelift build runs on a Mac runner.
-    env.extend(std::env::var("BRRRLIFT_HOME").ok().map(|v| ("BRRRLIFT_HOME".to_owned(), v)));
     // An empty value in the spec unsets the variable: a test that takes a slot only for its `.git` gets no
     // `CARGO_TARGET_DIR`, so scripts that default to `./target` see what they would anywhere else.
     for (k, v) in spec_env {
@@ -1702,68 +1655,6 @@ mod tests {
         a.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    /// The backend is asked for with the real command, on a host that only runs it: a stand-in `brrrlift` answers.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_slots_cranelift_target_is_the_backends_that_brrrlift_path_names() {
-        let scratch = mek_testkit::Scratch::new("cranelift-target");
-        let (cache, home, bin) = (scratch.join("cache"), scratch.join("home"), scratch.join("bin"));
-        for dir in [&cache.join("target/debug"), &home, &bin] {
-            std::fs::create_dir_all(dir).expect("dirs");
-        }
-        let write = |name: &str, text: &str| std::fs::write(bin.join(name), text).expect("written");
-        // A shell writes it: were it open for writing here, another test's new child could still hold it so, and starting
-        // it would fail with `ETXTBSY` (docs/timing-tests.md, "Descriptors and forks").
-        let brrrlift = "#!/bin/sh\nb=\"${0%/*}/backend\"\n[ \"$1\" = path ] && [ -s \"$b\" ] && echo \"$b\"\n";
-        #[expect(clippy::disallowed_methods, reason = "writes the stand-in outside this process")]
-        let written = Command::new("sh")
-            .args(["-c", "printf %s \"$1\" >\"$0\" && chmod 755 \"$0\""])
-            .arg(bin.join("brrrlift"))
-            .arg(brrrlift)
-            .status()
-            .expect("sh");
-        assert!(written.success(), "{written}");
-        let host = plain_host();
-        let mek = Mek::new("http://127.0.0.1:1", "a", "t").expect("a client nothing is sent with");
-        let spec = |argv: &[&str]| -> Spec {
-            let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
-            serde_json::from_value(serde_json::json!({
-                "id": "", "function": "test", "workspace": "", "env": { "PATH": path }, "argv": argv, "time_limit_secs": 60,
-                "source": { "kind": "tarball", "url": "", "token": "", "commit": "" },
-            }))
-            .expect("a spec")
-        };
-        let cranelift = spec(&["brrrlift", "cargo", "build"]);
-        let ready = async |spec: &Spec| cranelift_target(spec, Some(&cache), scratch.path(), &home, &host, &mek).await.expect("readied");
-        let build = |dir: &Option<PathBuf>| std::fs::create_dir_all(dir.as_ref().expect("a directory").join("debug")).expect("built");
-
-        write("backend", "one");
-        let one = ready(&cranelift).await;
-        build(&one);
-        assert_eq!(ready(&cranelift).await, one, "the same backend finds its output");
-        assert_eq!(ready(&spec(&["cargo", "build"])).await, None, "LLVM asks nothing");
-        assert!(one.as_ref().is_some_and(|dir| dir.is_dir()), "and drops nothing");
-        write("backend", "two");
-        let two = ready(&cranelift).await;
-        build(&two);
-        assert_ne!(one, two, "another backend builds elsewhere");
-        assert!(!one.expect("a directory").exists(), "the old one is gone");
-        // A job that writes main's level, on the same slot: no folder of the slot's, and none dropped.
-        let mut main = cranelift.clone();
-        main.fetch.cache = Some(mek_machines::fetch::Cache { clean: true, ..Default::default() });
-        let slot = slot_of(Some(cache.clone()), &main);
-        let readied = cranelift_target(&main, slot.as_deref(), scratch.path(), &home, &host, &mek).await.expect("readied");
-        let env = main.env.clone();
-        assert_eq!((readied.clone(), incremental::where_kept(&mut main, slot.as_deref(), readied.as_deref())), (None, None));
-        assert_eq!(main.env, env, "brrrlift's own folder, below the source");
-        assert!(two.as_ref().is_some_and(|dir| dir.join("debug").is_dir()), "the slot's stays for its own builds");
-        // It answered before, and what was written then is still in the home.
-        write("backend", "");
-        assert_eq!(ready(&cranelift).await, Some(cache.join("target/brrrlift-unnamed")), "`brrrlift path` failed");
-        assert!(!two.expect("a directory").exists() && cache.join("target/debug").is_dir(), "nothing is kept but LLVM's");
-        assert_eq!(cranelift_target(&cranelift, None, scratch.path(), &home, &host, &mek).await.expect("no slot"), None);
-    }
-
     #[test]
     fn a_log_mek_didnt_take_goes_back_before_what_came_since_and_keeps_its_end() {
         let mut log = b"later".to_vec();
@@ -2089,9 +1980,7 @@ mod tests {
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(names.contains(&"HOME") && names.contains(&"CARGO_HOME") && names.contains(&"RUST_BACKTRACE"));
         assert!(
-            names
-                .iter()
-                .all(|n| ["HOME", "CARGO_HOME", "PATH", "RUSTUP_HOME", "DEVELOPER_DIR", "BRRRLIFT_HOME", "RUST_BACKTRACE"].contains(n)),
+            names.iter().all(|n| ["HOME", "CARGO_HOME", "PATH", "RUSTUP_HOME", "DEVELOPER_DIR", "RUST_BACKTRACE"].contains(n)),
             "{names:?}"
         );
         assert!(env.contains(&("CARGO_HOME".to_owned(), "/work/home/.cargo".to_owned())));

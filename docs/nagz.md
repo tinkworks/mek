@@ -18,8 +18,6 @@ doesn't hide a ratio of 100.
   this doc is the full-rewrite track's design for it, and the two meet in nagz's tiers.
 - The prototype moved to [tinkworks/nagz](https://github.com/tinkworks/nagz) ([how it moved](#moving-nagz-out)); it was `crates/nagz` here, a crate that depends on nothing of mek. The move, scaffolded from tinkworks/rust-build, is its own task; nothing was
   pushed to tinkworks/nagz for this doc.
-- tinkworks wants to own a Cranelift backend, tinkworks/brrrlift ([#359](https://github.com/tinkworks/mek/issues/359)); that is not this
-  work. [Where the two share infrastructure](#what-nagz-shares-with-brrrlift-the-cranelift-backend-359).
 
 ## The answer
 
@@ -102,16 +100,6 @@ Choice: **`ra_ap_syntax` now, `ra_ap_hir` when a lint needs types, and rustc onl
 it builds on the toolchain the repository pins with no nightly; a server keeps the work between pushes, which is
 the part clippy can't do (0.1 to 0.5 s per edit against 13 to 115 s); and the tools that need rustc already exist.
 The cost is rust-analyzer's moving API and its partial types, which is why tier 3 starts as a spike.
-
-## What nagz shares with brrrlift, the Cranelift backend (#359)
-
-A lint engine needs no code generation, so it isn't the Cranelift work and I haven't taken that on. But if tinkworks
-also ships a tool on `rustc_private` (a clippy-driver-style tool, or the Cranelift backend, which is also one),
-the two share their expensive part: building against each pinned rustc (`rustc-dev` per toolchain and target), a
-CI matrix over the toolchains simee and other repositories pin, and a release pipeline that publishes one binary per
-toolchain (the homebrew-tap and ci-setup path #359 names). The `ra_ap_*` engine shares none of it, since it needs no
-pinned build, which is one more reason to keep tiers 1 to 3 off `rustc_private`. If #359 builds that pipeline, a
-tier 4 tool is a small addition to it; if not, it should not pay for the pipeline alone. A note is on #359.
 
 ## Persistent state
 

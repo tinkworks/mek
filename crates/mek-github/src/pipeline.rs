@@ -205,9 +205,6 @@ pub fn job_title(job: &Job) -> (Conclusion, String) {
         Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled => Conclusion::Failure,
     };
     let mut title = answer.value["title"].as_str().map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
-    if on_cranelift(job) {
-        title.push_str(" (Cranelift, not LLVM)");
-    }
     if job.advisory() {
         title = format!("Advisory: {title}");
     }
@@ -248,13 +245,6 @@ fn mask_stored(summary: &str) -> String {
         masked.push_str(&format!("\n{fence}\n"));
     }
     masked
-}
-
-/// Whether `job` ran a build by another compiler than the one that ships, `codegen: "cranelift"`: its check and the
-/// verdict say so, as nothing keeps a repository from having no LLVM `test()` beside it.
-fn on_cranelift(job: &Job) -> bool {
-    let asked = options_of(&job.arguments).and_then(|o| o.get("codegen")).is_some_and(|c| c == "cranelift");
-    asked && job.answer.as_ref().is_some_and(|a| a.outcome != Outcome::Skipped)
 }
 
 /// Whether `job` is advisory and didn't pass: its answer failed, has none, or it never got one.
@@ -319,11 +309,6 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>)
     let warned = (verdict.conclusion == Conclusion::Success && !warnings.is_empty()).then(|| warnings.join("; "));
     if let Some(warning) = &warned {
         verdict.title = format!("Passed with warnings: {warning}");
-    }
-    match jobs.iter().filter(|job| on_cranelift(job)).count() {
-        0 => {}
-        1 => verdict.title.push_str(", 1 job on Cranelift, not LLVM"),
-        n => verdict.title.push_str(&format!(", {n} jobs on Cranelift, not LLVM")),
     }
     // An advisory job's failure doesn't turn the check red, so its title says there was one.
     match jobs.iter().filter(|job| advisory_failed(job)).count() {
@@ -3473,13 +3458,6 @@ mod tests {
         assert!(summary.find("### `").expect("a failed job's part") < summary.find("<details>").unwrap_or(usize::MAX));
         assert!(summary.ends_with("Every job's answer is in mek's app."), "cut with a note");
         assert_eq!(verdict.title, "Failed");
-
-        let on = |id, outcome, codegen: &str| Job { arguments: json!([{ "codegen": codegen }]), ..job(id, outcome, "") };
-        let jobs = [on(1, Outcome::Passed, "cranelift"), on(2, Outcome::Skipped, "cranelift"), on(3, Outcome::Passed, "llvm")];
-        assert_eq!(jobs.each_ref().map(|j| job_verdict(j).title), ["passed (Cranelift, not LLVM)", "skipped", "passed"]);
-        let verdict = run_verdict_with_jobs(&run, &jobs, None);
-        assert_eq!(verdict.title, "Failed, 1 job on Cranelift, not LLVM");
-        assert!(verdict.summary.contains("| passed | passed (Cranelift, not LLVM) |"), "{}", verdict.summary);
     }
 
     /// An advisory job's failure is shown as such, never as red: its own check is neutral, `mek`'s table marks it
@@ -3489,7 +3467,7 @@ mod tests {
         let job = |id, outcome, advisory: bool| Job {
             id,
             function: "test".to_owned(),
-            arguments: if advisory { json!([{ "advisory": true, "codegen": "cranelift" }]) } else { json!([]) },
+            arguments: if advisory { json!([{ "advisory": true }]) } else { json!([]) },
             machine: true,
             inputs: None,
             attempt: 1,
@@ -3499,9 +3477,9 @@ mod tests {
             taken_back: false,
         };
         let failed = job_verdict(&job(1, Outcome::Failed, true));
-        assert_eq!((failed.conclusion, failed.title.as_str()), (Conclusion::Neutral, "Advisory: failed (Cranelift, not LLVM)"));
+        assert_eq!((failed.conclusion, failed.title.as_str()), (Conclusion::Neutral, "Advisory: failed"));
         let passed = job_verdict(&job(2, Outcome::Passed, true));
-        assert_eq!((passed.conclusion, passed.title.as_str()), (Conclusion::Success, "Advisory: passed (Cranelift, not LLVM)"));
+        assert_eq!((passed.conclusion, passed.title.as_str()), (Conclusion::Success, "Advisory: passed"));
         assert_eq!(job_verdict(&job(3, Outcome::Failed, false)).conclusion, Conclusion::Failure, "a required one is red");
         let unanswered = |advisory| Job { answer: None, ..job(4, Outcome::Failed, advisory) };
         assert_eq!(job_title(&unanswered(true)), (Conclusion::Neutral, "Advisory: No answer".to_owned()));
@@ -3523,11 +3501,11 @@ mod tests {
         let jobs = [job(1, Outcome::Failed, true), job(2, Outcome::Passed, false)];
         let verdict = run_verdict_with_jobs(&run(Outcome::Passed), &jobs, None);
         assert_eq!(verdict.conclusion, Conclusion::Success);
-        assert_eq!(verdict.title, "Passed, 1 job on Cranelift, not LLVM, 1 advisory job failed");
-        assert!(verdict.summary.contains("| advisory: failed | Advisory: failed (Cranelift, not LLVM) |"), "{}", verdict.summary);
+        assert_eq!(verdict.title, "Passed, 1 advisory job failed");
+        assert!(verdict.summary.contains("| advisory: failed | Advisory: failed |"), "{}", verdict.summary);
         assert!(!verdict.summary.contains("### `"), "an advisory failure is folded, not opened as the reason: {}", verdict.summary);
         let both = [job(1, Outcome::Passed, true), job(2, Outcome::Failed, false)];
-        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both, None).title, "Failed, 1 job on Cranelift, not LLVM");
+        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both, None).title, "Failed");
         assert!(job_list(jobs.iter()).contains("test (advisory): failed"));
         let only = BTreeMap::from([(1, job(1, Outcome::Passed, true))]);
         assert!(summary(None, &[], &only).starts_with("Every job the pipeline called for is advisory"), "red, and says why");

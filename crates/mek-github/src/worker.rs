@@ -4029,7 +4029,7 @@ pub(crate) mod tests {
         assert_eq!(job.answer.as_ref().map(|a| a.outcome), Some(mek_runs::Outcome::Failed));
     }
 
-    /// brrrlift#6: an advisory job runs and is shown in `mek`'s table, but its failure leaves the verdict green; a
+    /// An advisory job runs and is shown in `mek`'s table, but its failure leaves the verdict green; a
     /// required job's failure beside it is still red. `advisory` must be a boolean.
     #[tokio::test]
     async fn an_advisory_failure_leaves_the_verdict_green() {
