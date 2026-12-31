@@ -88,12 +88,15 @@ It also needs the three variables of Access above and `MEK_PUBLIC_URL` as `https
    - Tick **Expire user authorization tokens**. Leave "Request user authorization during installation" and
      "Enable Device Flow" unticked.
    - Webhook: untick **Active**.
-   - Repository permissions: **Pull requests: Read and write** (comments and reviews), **Contents: Read and write**
-     (merging). Nothing else; GitHub adds Metadata: Read.
-   - Installable only on this account.
+   - Repository permissions: **Contents**, **Pull requests** and **Issues**, each **Read and write**. Nothing
+     else; GitHub adds Metadata: Read.
+   - Installable on **Any account** when the configured repositories have more than one owner (mek's own App,
+     `mek-actions`, is public), else only on this account. Installing it gives nobody a way in: signing in goes
+     through Access.
 2. **Secret.** On the App's page, **Generate a new client secret**. Do not generate a private key.
-3. **Install** the App (Install App) on the repositories of `MEK_GITHUB_REPOSITORIES`: a person's token reaches
-   only repositories the App is installed on.
+3. **Install** the App (Install App) on each organization that owns a repository of `MEK_GITHUB_REPOSITORIES`,
+   for those repositories: a person's token reaches only repositories the App is installed on. mek's own is
+   installed on `tinkworks` and `auto-mobile-oss`.
 4. **mek.** `fly secrets set MEK_GITHUB_ACTIONS_CLIENT_ID=<client id> MEK_GITHUB_ACTIONS_CLIENT_SECRET=<secret> --app mek`.
 5. **Check.** `https://<domain>/auth/github/start` sends you to GitHub and back to `/app/`;
    `https://<domain>/api/app/github` then names your login.
