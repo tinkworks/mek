@@ -3002,7 +3002,8 @@ mod server {
     use mek_ux::wire;
 
     use super::*;
-    use crate::real::{Code, Data, Load, Page, Real, Reply, is_sample};
+    use crate::real::diff::What;
+    use crate::real::{Code, Data, Load, Page, Real, Reply, Talk, is_sample};
 
     fn open_at(size: (f32, f32), page: Page) -> Runtime<State> {
         let mut rt = app().headless_runtime(size, Env::new(false, 1.0));
@@ -3092,7 +3093,7 @@ mod server {
         }
         for other in ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"]
             .into_iter()
-            .chain(["/app/octo/repo/pulls/x", "/app/octo/repo/pulls/0", "/app/octo/repo/pulls/+7", "/app/octo/repo/pulls/7/files"])
+            .chain(["/app/octo/repo/pulls/x", "/app/octo/repo/pulls/0", "/app/octo/repo/pulls/+7", "/app/octo/repo/pulls/7/nothing"])
         {
             assert_eq!(Page::parse(other), Page::Repositories, "{other}");
         }
@@ -3590,6 +3591,268 @@ mod server {
                     assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
                     press(&mut rt, "real-refresh");
                 }
+            }
+        }
+    }
+
+    const HEAD: &str = "0123456789abcdef";
+
+    fn changed(path: &str) -> wire::PullFile {
+        wire::PullFile { path: path.into(), status: "modified".into(), additions: 2, deletions: 1, ..Default::default() }
+    }
+
+    fn files(head: &str, page: u32, paths: &[&str], next: Option<&str>) -> wire::PullFiles {
+        wire::PullFiles {
+            head: head.into(),
+            total: 3,
+            page,
+            files: paths.iter().map(|p| changed(p)).collect(),
+            next: next.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn patch(path: &str, text: Option<&str>, omitted: Option<&str>) -> wire::PullPatch {
+        wire::PullPatch { head: HEAD.into(), file: changed(path), patch: text.map(str::to_owned), omitted: omitted.map(str::to_owned) }
+    }
+
+    fn said(id: u64, login: &str, body: &str, at: i64) -> wire::Comment {
+        let author = wire::Author { login: login.into(), bot: login.ends_with("[bot]") };
+        wire::Comment { id, author, body: body.into(), created_ms: Some(at), ..Default::default() }
+    }
+
+    fn thread(line: Option<u64>, side: &str, comment: wire::Comment) -> wire::Thread {
+        wire::Thread {
+            path: "src/a b.rs".into(),
+            line,
+            original_line: Some(40),
+            side: side.into(),
+            outdated: line.is_none(),
+            comments: vec![comment],
+            ..Default::default()
+        }
+    }
+
+    const PATCH: &str = "@@ -3,3 +3,4 @@ fn main() {\n context\n-old <b>\n+new [a](http://x)\n+\tmore\n tail\n\\ No newline at end of file";
+
+    fn diff_page() -> Page {
+        Page::Diff { repo: "octo/repo".into(), number: 7, path: "src/a b.rs".into(), page: 2 }
+    }
+
+    /// Answers the diff screen's second request.
+    fn answer_talk(rt: &mut Runtime<State>, reply: Reply) {
+        rt.update(|s, _| {
+            let real = s.real.as_mut().expect("the server's screens");
+            let Talk::Asked(number) = real.talk else { panic!("no conversation asked: {:?}", real.talk) };
+            real.inbox.lock().expect("inbox").push((number, reply));
+            assert!(real.take());
+        });
+        settle(rt);
+    }
+
+    #[test]
+    fn a_pull_request_leads_to_its_files_and_a_diff() {
+        let mut rt = open_at((1440.0, 900.0), Page::Pull { repo: "octo/repo".into(), number: 7 });
+        answer(&mut rt, body(&detail("")));
+        press(&mut rt, "real-changed");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/7/files".to_owned())));
+        answer(&mut rt, body(&files(HEAD, 1, &["README.md"], Some("2"))));
+        assert!(rt.find("real-moved").is_none() && texts(&rt).contains("1 of 3 changed"));
+        press(&mut rt, "real-older");
+        answer(&mut rt, body(&files(HEAD, 2, &["src/a b.rs"], None)));
+        assert!(rt.find("changed-README.md").is_some() && rt.find("real-older").is_none());
+
+        press(&mut rt, "changed-src/a b.rs");
+        assert_eq!(real(&rt).page, diff_page(), "with the page that listed it");
+        let url = "/app/octo/repo/pulls/7/diff?path=src/a%20b.rs&page=2";
+        assert_eq!(rt.state.urls.last(), Some(&(true, url.to_owned())));
+        assert_eq!(Page::parse(url), diff_page(), "a reload opens it again");
+        answer(&mut rt, body(&patch("src/a b.rs", Some(PATCH), None)));
+        let drawn = texts(&rt);
+        for said in ["old <b>", "new [a](http://x)", "    more", "No newline at end of file", "on their way"] {
+            assert!(drawn.contains(said), "{said}: {drawn}");
+        }
+
+        let mut outdated = thread(None, "right", said(3, "octo", "gone", 3));
+        outdated.start_line = None;
+        let mut elsewhere = thread(Some(3), "right", said(4, "octo", "another file", 4));
+        elsewhere.path = "README.md".into();
+        let conversation = wire::Conversation {
+            threads: vec![
+                thread(Some(4), "left", said(1, "octo", "on the removed line", 1)),
+                thread(Some(5), "right", said(2, "lint[bot]", "on the **second** added line", 2)),
+                outdated,
+                elsewhere,
+                thread(Some(90), "right", said(5, "octo", "far away", 5)),
+            ],
+            truncated: true,
+            ..Default::default()
+        };
+        answer_talk(&mut rt, body(&conversation));
+        let rows: Vec<_> = real(&rt).rows.rows.iter().map(|r| r.key.clone()).collect();
+        assert_eq!(
+            rows,
+            [
+                "talk-cut", "t2", "t2-3", "t2-3-0", "t4", "t4-5", "t4-5-0", "p0", "p1", "p2", "t0-1", "t0-1-0", "p3", "p4", "t1-2",
+                "t1-2-0", "p5", "p6"
+            ],
+            "each thread under its line"
+        );
+        let numbers: Vec<_> = real(&rt)
+            .rows
+            .rows
+            .iter()
+            .filter_map(|r| match r.what {
+                What::Line { old, new, mark, .. } => Some((old, new, mark)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            numbers,
+            [(Some(3), Some(3), ' '), (Some(4), None, '-'), (None, Some(4), '+'), (None, Some(5), '+'), (Some(5), Some(6), ' ')]
+        );
+        let drawn = texts(&rt);
+        for said in ["lint[bot] (bot)", "on the second added line", "Outdated: was on line 40", "On line 90", "more comments"] {
+            assert!(drawn.contains(said), "{said}: {drawn}");
+        }
+        assert!(!drawn.contains("another file"));
+
+        press(&mut rt, "crumb-Files");
+        assert_eq!(real(&rt).page, Page::Files { repo: "octo/repo".into(), number: 7 });
+        let asked = wire::pull_files("octo/repo", 7, None);
+        assert_eq!(
+            real(&rt).requests[1..],
+            [
+                asked.clone(),
+                wire::pull_files("octo/repo", 7, Some("2")),
+                wire::pull_patch("octo/repo", 7, "src/a b.rs", 2),
+                wire::pull_conversation("octo/repo", 7),
+                asked,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_diff_builds_only_the_rows_in_view() {
+        let mut rt = open_at((1024.0, 700.0), diff_page());
+        let long: String = (0..10_000).map(|i| format!("\n+added {i}")).collect();
+        answer(&mut rt, body(&patch("src/a b.rs", Some(&format!("@@ -0,0 +1,10000 @@{long}")), None)));
+        answer_talk(&mut rt, Reply::Failed("No.".into()));
+        let built = rt.elements().into_iter().filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("added "))).count();
+        assert!((1..1000).contains(&built), "{built} rows built");
+        assert!(texts(&rt).contains("couldn't be read. No."), "the diff stays");
+    }
+
+    #[test]
+    fn a_diff_that_isnt_sent_says_why() {
+        let mut rt = open_at((390.0, 844.0), diff_page());
+        for (text, omitted, says) in
+            [(None, Some("binary"), "binary file"), (None, Some("too_large"), "too large"), (Some(""), None, "No line")]
+        {
+            answer(&mut rt, body(&patch("src/a b.rs", text, omitted)));
+            assert!(rt.find("real-omitted").is_some() && texts(&rt).contains(says), "{says}");
+            press(&mut rt, "real-refresh");
+        }
+        answer(&mut rt, Reply::Held(Some(45)));
+        assert!(rt.find("real-held").is_some());
+        press(&mut rt, "real-retry");
+        answer_talk(&mut rt, Reply::SignedOut);
+        assert!(rt.find("real-signed-out").is_some());
+    }
+
+    #[test]
+    fn another_head_says_the_pull_request_moved() {
+        let mut rt = open_at((1440.0, 900.0), Page::Pull { repo: "octo/repo".into(), number: 7 });
+        answer(&mut rt, body(&detail("")));
+        press(&mut rt, "real-changed");
+        answer(&mut rt, body(&files("fedcba9876543210", 1, &["a"], Some("2"))));
+        assert!(rt.find("real-moved").is_some() && rt.find("real-older").is_none(), "no mixing two heads");
+        press(&mut rt, "real-moved-refresh");
+        answer(&mut rt, body(&files("fedcba9876543210", 1, &["a"], Some("2"))));
+        assert!(rt.find("real-moved").is_none());
+        press(&mut rt, "real-older");
+        answer(&mut rt, body(&files(HEAD, 2, &["b"], None)));
+        assert!(rt.find("real-moved").is_some() && rt.find("changed-b").is_none());
+        press(&mut rt, "real-refresh");
+        answer(&mut rt, body(&files(HEAD, 1, &["a"], None)));
+        press(&mut rt, "changed-a");
+        let mut newer = patch("a", Some("@@ -1 +1 @@\n-a\n+b"), None);
+        newer.head = "fedcba9876543210".into();
+        answer(&mut rt, body(&newer));
+        assert!(rt.find("real-moved").is_some());
+        press(&mut rt, "real-moved-refresh");
+        answer(&mut rt, body(&newer));
+        assert!(rt.find("real-moved").is_none());
+    }
+
+    #[test]
+    fn a_conversation_reads_in_time_order() {
+        let mut rt = open_at((1440.0, 900.0), Page::Pull { repo: "octo/repo".into(), number: 7 });
+        answer(&mut rt, body(&detail("")));
+        press(&mut rt, "real-conversation");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/7/conversation".to_owned())));
+        let review = wire::Review {
+            id: 9,
+            author: wire::Author { login: "lint[bot]".into(), bot: true },
+            state: "changes_requested".into(),
+            body: "## Findings\n\n<img src=x>".into(),
+            body_truncated: true,
+            submitted_ms: Some(2),
+            ..Default::default()
+        };
+        let conversation = wire::Conversation {
+            comments: vec![said(1, "octo", "first", 1), said(2, "octo", "last [a](http://x)", 3)],
+            reviews: vec![review],
+            threads: vec![thread(Some(1), "right", said(3, "octo", "inline", 1))],
+            truncated: true,
+        };
+        answer(&mut rt, body(&conversation));
+        let rows: Vec<_> = real(&rt).rows.rows.iter().map(|r| r.key.clone()).collect();
+        assert_eq!(rows, ["talk-cut", "c1", "c1-0", "r9", "r9-0", "r9-1", "r9-cut", "c2", "c2-0", "threads"]);
+        let drawn = texts(&rt);
+        for said in [
+            "lint[bot] (bot) · requested changes",
+            "Findings",
+            "<img src=x>",
+            "last [a](http://x)",
+            "1 thread on the diff",
+            "only its beginning",
+        ] {
+            assert!(drawn.contains(said), "{said}: {drawn}");
+        }
+        press(&mut rt, "real-refresh");
+        answer(&mut rt, body(&wire::Conversation::default()));
+        assert!(texts(&rt).contains("No comments or reviews."));
+    }
+
+    #[test]
+    fn every_diff_screen_fits_every_size() {
+        let long = "a-very-long-name-that-goes-on-".repeat(6);
+        let repo = "octo/a-very-long-repository-name-that-goes-on-and-on-and-on".to_owned();
+        let path = format!("{long}/{long}");
+        let mut listed = files(HEAD, 1, &[&path], Some("2"));
+        listed.files[0].previous_path = Some(path.clone());
+        let mut omitted = patch(&path, None, Some("too_large"));
+        omitted.file.previous_path = Some(path.clone());
+        let talk = wire::Conversation {
+            comments: vec![said(1, &long, &long.repeat(5), 1)],
+            threads: vec![wire::Thread { path: path.clone(), ..thread(None, "right", said(2, &long, &long.repeat(3), 2)) }],
+            ..Default::default()
+        };
+        let screens = [
+            (Page::Files { repo: repo.clone(), number: 1 }, body(&listed)),
+            (Page::Diff { repo: repo.clone(), number: 1, path: path.clone(), page: 1 }, body(&omitted)),
+            (Page::Conversation { repo, number: 1 }, body(&talk)),
+        ];
+        for &size in SIZES {
+            for (page, reply) in &screens {
+                let mut rt = open_at(size, page.clone());
+                answer(&mut rt, reply.clone());
+                if matches!(page, Page::Diff { .. }) {
+                    answer_talk(&mut rt, body(&talk));
+                }
+                let over = overflow(&rt, size.0);
+                assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
             }
         }
     }

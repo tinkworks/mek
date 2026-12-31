@@ -150,7 +150,14 @@ other checks, each a link to its page only when that is an `https://` address. W
 is kept for checks, the screen says when to try again. Their addresses are `/app/o/r/pulls`
 (`?state=closed`), `/pulls/7` and `/pulls/7/checks`. These read what `mek pr list`, `pr view` and
 `pr checks` are for; `mek` serves only `pr checks` today, and `pr list` has no way to ask for the closed
-ones. The other surfaces show sample data and say so: they are at
+ones. From a pull request, "Files" lists the files it changes, a page at a time; a file opens its diff
+(`src/real/diff.rs`): one column with the old and the new line numbers, added and removed lines coloured, and
+each review thread under the last line it is on (above the hunks when it is on the whole file, outdated, or on
+a line they don't show). "Conversation" has the comments and reviews, oldest first, as text without the
+Markdown marks. Both are virtual rows, so only those in view are built. A list or a diff of another head than
+the one last read says the pull request moved and offers to refresh. Their addresses are `/pulls/7/files`,
+`/pulls/7/diff?path=…&page=…` and `/pulls/7/conversation`; `mek` has no command for these.
+The other surfaces show sample data and say so: they are at
 `/app/?sample`, and are all the desktop app shows until it can sign in.
 
 ## First load
