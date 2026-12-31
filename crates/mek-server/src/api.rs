@@ -102,6 +102,9 @@ fn repository_routes(mut app: Router<AppState>, state: &AppState) -> Router<AppS
     }
     if state.0.act.is_some() {
         app = act_routes(app);
+        if state.0.github.is_some() {
+            app = write_routes(app);
+        }
     }
     app
 }
@@ -112,6 +115,18 @@ fn act_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/auth/github/callback", get(crate::act::callback))
         .route("/api/app/github", get(crate::act::session))
         .route("/api/app/github/signout", post(crate::act::sign_out))
+}
+
+/// What a signed-in person does to a pull request (`act::write`): only with the second GitHub App and the first, which
+/// names the repositories, and behind the pages' gate.
+fn write_routes(app: Router<AppState>) -> Router<AppState> {
+    use crate::act::write::{comment, line_comment, merge, reply, review, set_state};
+    app.route("/api/app/repositories/{owner}/{repo}/pulls/{number}/comments", post(comment))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/reviews", post(review))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/threads/{comment}/replies", post(reply))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/line-comments", post(line_comment))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/merge", post(merge))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/state", post(set_state))
 }
 
 /// Adds the account pages and routes: behind Access, and not at all without it, unless they are open.
@@ -218,6 +233,9 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 /// - `GET /auth/github/start` and `/auth/github/callback` sign the admin in to GitHub, `GET /api/app/github` says who
 ///   is, and `POST /api/app/github/signout` ends it, only with Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and
 ///   `..._SECRET` (`act`)
+/// - `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/comments`, `/reviews`, `/threads/{comment}/replies`,
+///   `/line-comments`, `/merge` and `/state` do that on GitHub with the person's own token, only for a configured
+///   repository and only from mek's own page (`act::write`)
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the

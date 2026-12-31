@@ -1274,6 +1274,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn code_routes(", "public"),
         routes("fn pull_routes(", "public"),
         routes("fn act_routes(", "public"),
+        routes("fn write_routes(", "public"),
         routes("pub fn internal_router(", "internal"),
     ]
     .concat();

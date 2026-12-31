@@ -11,6 +11,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 mod seal;
+pub(crate) mod write;
 
 use crate::access::Admin;
 use crate::error::ApiError;
@@ -54,6 +55,8 @@ pub struct ActApi {
     session: Sealer,
     flow: Sealer,
     clock: SharedClock,
+    /// Where merges, closes and reopens are written down. `None`: they are only in mek's log.
+    actions: Option<Arc<dyn mek_settings::action::Store>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,7 +97,15 @@ impl ActApi {
             person,
             origin: public.to_ascii_lowercase(),
             clock,
+            actions: None,
         })
+    }
+
+    /// Merges, closes and reopens go in `actions`, the action log.
+    #[must_use]
+    pub fn with_actions(mut self, actions: Arc<dyn mek_settings::action::Store>) -> ActApi {
+        self.actions = Some(actions);
+        self
     }
 
     /// Where GitHub sends a person back: what the GitHub App's callback URL has to be.

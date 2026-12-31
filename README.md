@@ -137,6 +137,12 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /auth/github/callback` | public | where GitHub sends them back: the sign-in is kept sealed in their browser's cookie and nowhere else, and they land on `/app/`; as above |
 | `GET /api/app/github` | public | whether the admin is signed in to GitHub, and as whom; as above |
 | `POST /api/app/github/signout` | public | ends that sign-in, at GitHub too; only mek's own pages may; as above |
+| `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/comments` | public | a comment on a pull request, as the admin signed in to GitHub, with their own token; only for a repository of `MEK_GITHUB_REPOSITORIES` and only from mek's own page ([docs/access.md](docs/access.md#what-they-may-do)); a 404 without both GitHub Apps and Access, as the five below |
+| `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/reviews` | public | a review (approve, request changes, comment) of the head they saw, refused if it moved; as above |
+| `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/threads/{comment}/replies` | public | a reply in a review thread; as above |
+| `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/line-comments` | public | a comment on a line of the diff at the head they saw; as above |
+| `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/merge` | public | merges the head they saw, squashed unless they ask otherwise, by a way the repository allows; as above |
+| `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/state` | public | closes or reopens; as above |
 | `GET /healthz` | public | the process answers; it never asks the database |
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
 | `POST /daemon/blobs/missing` | public | `{"hashes": ["<64hex>", ...]}`: which of the hashes aren't stored; a 404 until `MEK_DAEMON_TOKEN` is set |

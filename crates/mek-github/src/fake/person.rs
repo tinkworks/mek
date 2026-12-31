@@ -1,6 +1,6 @@
 //! The fake's side of signing in a person (`crate::person`): codes, tokens and what was done with them.
 
-use super::{Answered, FakeGithub, State, ok, refused};
+use super::{Answered, FakeGithub, REPOSITORY, State, ok, refused};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use http::{HeaderMap, Method, StatusCode, header};
@@ -25,6 +25,12 @@ pub(super) struct People {
     revoked: Vec<String>,
     /// The App's tokens don't expire.
     lasting: bool,
+    /// Every write GitHub got with a person's token: `METHOD /path` under the repository, the token and the body.
+    writes: Vec<(String, String, Value)>,
+    /// Merge commits, squashes and rebases the repository doesn't allow, in that order.
+    forbidden_merges: [bool; 3],
+    /// What a merge is refused with.
+    merge_refusal: Option<(u16, String)>,
 }
 
 impl FakeGithub {
@@ -45,6 +51,26 @@ impl FakeGithub {
     /// The tokens people were given that still work.
     pub fn user_tokens(&self) -> Vec<String> {
         lock(&self.state).people.tokens.clone()
+    }
+
+    /// Every write made with a person's token, oldest first: `METHOD /path` under the repository, the token, the body.
+    pub fn writes(&self) -> Vec<(String, String, Value)> {
+        lock(&self.state).people.writes.clone()
+    }
+
+    /// Which ways the repository allows a merge.
+    pub fn allowed_merges(&self, merge: bool, squash: bool, rebase: bool) {
+        lock(&self.state).people.forbidden_merges = [!merge, !squash, !rebase];
+    }
+
+    /// GitHub refuses every merge with `status` and `message`.
+    pub fn refuse_merge(&self, status: u16, message: &str) {
+        lock(&self.state).people.merge_refusal = Some((status, message.to_owned()));
+    }
+
+    /// GitHub ends every person's token, as when they revoke the App.
+    pub fn end_user_tokens(&self) {
+        lock(&self.state).people.tokens.clear();
     }
 
     /// Every token ended through the App.
@@ -75,7 +101,64 @@ impl State {
         if !state.people.tokens.iter().any(|t| t == token) {
             return Some(refused(StatusCode::UNAUTHORIZED));
         }
-        Some(if path == "/user" && *method == Method::GET { ok(&json!({"login": USER})) } else { refused(StatusCode::NOT_FOUND) })
+        if path == "/user" && *method == Method::GET {
+            return Some(ok(&json!({"login": USER})));
+        }
+        let Some(rest) = path.strip_prefix(&format!("/repos/{REPOSITORY}")) else { return Some(refused(StatusCode::NOT_FOUND)) };
+        Some(state.of_person(method, rest, token, body))
+    }
+
+    /// What a person's token may do in the repository.
+    fn of_person(&mut self, method: &Method, path: &str, token: &str, body: &Value) -> Answered {
+        let missing = || refused(StatusCode::NOT_FOUND);
+        if *method == Method::GET {
+            if path.is_empty() {
+                let [merge, squash, rebase] = self.people.forbidden_merges;
+                return ok(&json!({"allow_merge_commit": !merge, "allow_squash_merge": !squash, "allow_rebase_merge": !rebase}));
+            }
+            return path.strip_prefix("/pulls/").map_or_else(missing, |number| self.pull_answer(number));
+        }
+        self.people.writes.push((format!("{method} {path}"), token.to_owned(), body.clone()));
+        let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let Some(number) = parts.get(1).and_then(|n| n.parse::<u64>().ok()).filter(|n| self.pulls.contains_key(n)) else {
+            return missing();
+        };
+        let id = u64::try_from(self.people.writes.len()).unwrap_or_default().saturating_add(9000);
+        let made = || (StatusCode::CREATED, HeaderMap::new(), json!({"id": id}).to_string().into_bytes());
+        match (method.as_str(), parts.first().copied(), &parts[2..]) {
+            ("POST", Some("issues"), ["comments"]) => {
+                let comment = json!({"id": id, "body": body["body"], "user": {"login": USER, "type": "User"}});
+                self.listed.entry((number, "issue")).or_default().push(comment);
+                made()
+            }
+            ("POST", Some("pulls"), ["reviews" | "comments"]) => made(),
+            ("POST", Some("pulls"), ["comments", thread, "replies"]) => {
+                let listed = self.listed.get(&(number, "comments"));
+                let known = listed.into_iter().flatten().any(|c| c["id"].as_u64() == thread.parse().ok());
+                if known { made() } else { missing() }
+            }
+            ("PUT", Some("pulls"), ["merge"]) => {
+                if let Some((status, message)) = &self.people.merge_refusal {
+                    let status = StatusCode::from_u16(*status).unwrap_or_default();
+                    return (status, HeaderMap::new(), json!({"message": message}).to_string().into_bytes());
+                }
+                let Some(pull) = self.pulls.get_mut(&number) else { return missing() };
+                if !pull.open {
+                    return refused(StatusCode::METHOD_NOT_ALLOWED);
+                }
+                if body["sha"].as_str() != Some(pull.head.as_str()) {
+                    return refused(StatusCode::CONFLICT);
+                }
+                pull.open = false;
+                ok(&json!({"merged": true, "sha": super::sha(77)}))
+            }
+            ("PATCH", Some("pulls"), []) => {
+                let Some(pull) = self.pulls.get_mut(&number) else { return missing() };
+                pull.open = body["state"] == "open";
+                ok(&json!({"state": body["state"]}))
+            }
+            _ => missing(),
+        }
     }
 }
 

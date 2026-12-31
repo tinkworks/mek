@@ -74,6 +74,27 @@ no private key. mek never uses an installation token for what a person asks.
 - **A request that changes something** is a `POST` with `Content-Type: application/json`, the header
   `x-mek-action: 1` and mek's own `Origin`; anything else is a 403.
 
+### What they may do
+
+Under `/api/app/repositories/{owner}/{repo}/pulls/{number}/`, for a repository of `MEK_GITHUB_REPOSITORIES`, each
+sent to GitHub once with the person's token (wire types in `crates/mek-ux/src/wire.rs`):
+
+| `POST` | Does |
+| --- | --- |
+| `comments` | a comment under the description |
+| `reviews` | approve, request changes or comment, on the head the person saw |
+| `threads/{comment}/replies` | a reply in a review thread |
+| `line-comments` | a comment on a line of the diff at that head |
+| `merge` | merges that head (`sha`), squashed unless asked otherwise, by a way the repository allows |
+| `state` | closes or reopens |
+
+- A head that moved is refused (`head_moved`). For a merge GitHub checks it as it merges; for a review and a line
+  comment mek checks just before, and GitHub files them under the commit named.
+- GitHub applies the person's own rights, **a bypass of branch protection included** if they have one.
+- A write mek gets no answer to is not sent again: the answer is `outcome_unknown`.
+- Merges, closes and reopens are written in the action log, under the person's login, as `pull.merge`,
+  `pull.close` and `pull.reopen`. mek can't undo them itself.
+
 | Variable | What | If unset |
 | --- | --- | --- |
 | `MEK_GITHUB_ACTIONS_CLIENT_ID` | the second GitHub App's client id; not a secret | signing in is off: the routes are a 404, and the boot log names the missing variable |

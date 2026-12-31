@@ -5,6 +5,10 @@
 //! No call is retried, no answer is kept, and nothing is logged here: a token, a code or the client secret must not
 //! reach a log, and no error quotes one.
 
+mod write;
+
+pub use write::{Line, MergeMethods, PullNow};
+
 use crate::api::{Http, MAX_ANSWER};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
