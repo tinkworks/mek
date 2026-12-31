@@ -151,7 +151,7 @@ is kept for checks, the screen says when to try again. Their addresses are `/app
 (`?state=closed`), `/pulls/7` and `/pulls/7/checks`. These read what `mek pr list`, `pr view` and
 `pr checks` are for; `mek` serves only `pr checks` today, and `pr list` has no way to ask for the closed
 ones. From a pull request, "Files" lists the files it changes, a page at a time; a file opens its diff
-(`src/real/diff.rs`): one column with the old and the new line numbers, added and removed lines coloured, and
+(`src/real/diff.rs`): one column with the old and the new line numbers, added and removed lines colored, and
 each review thread under the last line it is on (above the hunks when it is on the whole file, outdated, or on
 a line they don't show). "Conversation" has the comments and reviews, oldest first, as text without the
 Markdown marks. Both are virtual rows, so only those in view are built. A list or a diff of another head than
