@@ -3,11 +3,14 @@
 //! for a repository mek is configured for, done with the person's own token and sent to GitHub once.
 //!
 //! A write goes on in its own task, so that a caller who gives up, or mek's own deadline, doesn't cut it off half
-//! way: the caller is told the outcome is unknown, and the caches and the action log are still looked after.
+//! way: the caller is told the outcome is unknown, and the caches and the action log are still looked after. That
+//! deadline is counted from the request's arrival ([`Arrived`]) and ends before the server's own, which would answer
+//! a bare 408 that says nothing of what was sent.
 
 use super::{ActApi, AdminEmail, SameOrigin, Signed, api, forget, refuse};
 use crate::read_api::no_store;
 use crate::state::AppState;
+use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -21,13 +24,30 @@ use mek_ux::wire;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// The longest request read: a comment of [`wire::MAX_COMMENT`] characters, however JSON escapes them.
 const MAX_REQUEST: usize = 512 << 10;
 /// The longest path of a file commented on, in bytes.
 const MAX_PATH: usize = 4096;
-/// How long a caller is kept waiting. Less than the server's own deadline for a request.
+/// The longest a caller is kept waiting, from when the request arrived.
 const LIMIT: Duration = Duration::from_secs(8);
+
+/// When a request arrived: put on it outside the server's deadline, so it is no later than that deadline's start.
+#[derive(Clone, Copy)]
+pub(crate) struct Arrived(Instant);
+
+impl Arrived {
+    pub(crate) fn now() -> Arrived {
+        Arrived(Instant::now())
+    }
+
+    /// When a write's caller is answered: [`LIMIT`] after arrival, and a fifth of the server's deadline before it.
+    fn deadline(self, request_timeout: Duration) -> Instant {
+        let within = request_timeout.checked_div(5).map_or(request_timeout, |margin| request_timeout.saturating_sub(margin));
+        self.0.checked_add(within.min(LIMIT)).unwrap_or(self.0)
+    }
+}
 
 /// A write that has passed every check mek can make alone.
 struct Act {
@@ -36,6 +56,7 @@ struct Act {
     repository: Repository,
     number: u64,
     signed: Signed,
+    deadline: Instant,
 }
 
 type PullPath = (String, String, String);
@@ -56,6 +77,7 @@ fn number(text: &str) -> Option<u64> {
 /// Checks the repository, the number and the sign-in, then reads the request.
 async fn begin<T: DeserializeOwned>(
     state: &AppState,
+    arrived: Arrived,
     email: &str,
     (owner, repo, pull): &PullPath,
     headers: &HeaderMap,
@@ -68,11 +90,18 @@ async fn begin<T: DeserializeOwned>(
     let number = number(pull).ok_or_else(|| missing("no such pull request"))?;
     let signed =
         api.signed(headers, email).ok_or_else(|| forget(refuse(StatusCode::UNAUTHORIZED, wire::GITHUB_SIGNED_OUT, "sign in to GitHub")))?;
-    let body = axum::body::to_bytes(body, MAX_REQUEST)
+    let deadline = arrived.deadline(state.0.request_timeout);
+    let body = tokio::time::timeout_at(deadline, axum::body::to_bytes(body, MAX_REQUEST))
         .await
+        .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "timeout", "the request took too long: nothing was done"))?
         .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request is too large"))?;
     let asked = serde_json::from_slice(&body).map_err(|_| bad("the request doesn't read"))?;
-    Ok((Act { api, reads, repository, number, signed }, asked))
+    Ok((Act { api, reads, repository, number, signed, deadline }, asked))
+}
+
+/// Whether GitHub may have done what was sent: it didn't say either way.
+fn unanswered(error: &PersonError) -> bool {
+    matches!(error, PersonError::Unanswered(_) | PersonError::Answer(_))
 }
 
 /// What GitHub's error means to the caller. `sent` says a write had been sent: without an answer to it, nobody knows
@@ -109,12 +138,13 @@ fn unknown() -> Response {
 }
 
 impl Act {
-    /// Runs the write to its end, and waits for it no longer than [`LIMIT`]. What mek kept of the repository is
+    /// Runs the write to its end, and waits for it no longer than the request's deadline. What mek kept of the repository is
     /// dropped once it ends, however it ends.
     async fn run<F>(self, work: impl FnOnce(Arc<Act>) -> F) -> Response
     where
         F: Future<Output = Result<Response, Response>> + Send + 'static,
     {
+        let deadline = self.deadline;
         let act = Arc::new(self);
         let work = work(act.clone());
         let task = tokio::spawn(async move {
@@ -122,7 +152,7 @@ impl Act {
             act.reads.forget(&act.repository);
             answer
         });
-        match tokio::time::timeout(LIMIT, task).await {
+        match tokio::time::timeout_at(deadline, task).await {
             Ok(Ok(answer)) => answer,
             _ => unknown(),
         }
@@ -135,17 +165,27 @@ impl Act {
         pull.map_err(|error| why(error, false))
     }
 
-    /// Refuses unless the head is still the one the person saw.
-    async fn head_is(&self, seen: &str) -> Result<(), Response> {
+    /// Refuses unless the head is still the one the person saw; the pull request as it is now.
+    async fn head_is(&self, seen: &str) -> Result<mek_github::person::PullNow, Response> {
         if matches!(seen.len(), 40 | 64) && seen.bytes().all(|b| b.is_ascii_hexdigit()) {
-            if self.pull().await?.head == seen {
-                Ok(())
+            let pull = self.pull().await?;
+            if pull.head == seen {
+                Ok(pull)
             } else {
                 Err(refuse(StatusCode::CONFLICT, wire::HEAD_MOVED, "the pull request has new commits: look at them first"))
             }
         } else {
             Err(bad("`head` is the commit you looked at"))
         }
+    }
+
+    /// The answer to a merge, close or reopen that was sent and failed. One that may have happened all the same is
+    /// written in the action log as `<what>.unknown`.
+    async fn failed(&self, what: &str, error: PersonError) -> Response {
+        if unanswered(&error) {
+            self.record(&format!("{what}.unknown"), "look on GitHub: it may not have happened").await;
+        }
+        why(error, true)
     }
 
     /// Writes a merge, a close or a reopen in the action log. The thing is done either way, so a log that can't be
@@ -188,12 +228,13 @@ fn written(id: u64) -> Response {
 pub(crate) async fn comment(
     AdminEmail(email): AdminEmail,
     _: SameOrigin,
+    Extension(arrived): Extension<Arrived>,
     State(state): State<AppState>,
     Path(path): Path<PullPath>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let (act, asked) = match begin::<wire::NewComment>(&state, &email, &path, &headers, body).await {
+    let (act, asked) = match begin::<wire::NewComment>(&state, arrived, &email, &path, &headers, body).await {
         Ok(begun) => begun,
         Err(response) => return response,
     };
@@ -211,12 +252,13 @@ pub(crate) async fn comment(
 pub(crate) async fn review(
     AdminEmail(email): AdminEmail,
     _: SameOrigin,
+    Extension(arrived): Extension<Arrived>,
     State(state): State<AppState>,
     Path(path): Path<PullPath>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let (act, asked) = match begin::<wire::NewReview>(&state, &email, &path, &headers, body).await {
+    let (act, asked) = match begin::<wire::NewReview>(&state, arrived, &email, &path, &headers, body).await {
         Ok(begun) => begun,
         Err(response) => return response,
     };
@@ -241,13 +283,14 @@ pub(crate) async fn review(
 pub(crate) async fn reply(
     AdminEmail(email): AdminEmail,
     _: SameOrigin,
+    Extension(arrived): Extension<Arrived>,
     State(state): State<AppState>,
     Path((owner, repo, pull, thread)): Path<(String, String, String, String)>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
     let path = (owner, repo, pull);
-    let (act, asked) = match begin::<wire::NewReply>(&state, &email, &path, &headers, body).await {
+    let (act, asked) = match begin::<wire::NewReply>(&state, arrived, &email, &path, &headers, body).await {
         Ok(begun) => begun,
         Err(response) => return response,
     };
@@ -266,12 +309,13 @@ pub(crate) async fn reply(
 pub(crate) async fn line_comment(
     AdminEmail(email): AdminEmail,
     _: SameOrigin,
+    Extension(arrived): Extension<Arrived>,
     State(state): State<AppState>,
     Path(path): Path<PullPath>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let (act, asked) = match begin::<wire::NewLineComment>(&state, &email, &path, &headers, body).await {
+    let (act, asked) = match begin::<wire::NewLineComment>(&state, arrived, &email, &path, &headers, body).await {
         Ok(begun) => begun,
         Err(response) => return response,
     };
@@ -298,17 +342,17 @@ pub(crate) async fn line_comment(
 pub(crate) async fn merge(
     AdminEmail(email): AdminEmail,
     _: SameOrigin,
+    Extension(arrived): Extension<Arrived>,
     State(state): State<AppState>,
     Path(path): Path<PullPath>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let (act, asked) = match begin::<wire::MergePull>(&state, &email, &path, &headers, body).await {
+    let (act, asked) = match begin::<wire::MergePull>(&state, arrived, &email, &path, &headers, body).await {
         Ok(begun) => begun,
         Err(response) => return response,
     };
     act.run(async move |act| {
-        act.head_is(&asked.head).await?;
         let allowed = act.api.person.merge_methods(&act.repository, &act.signed.token).await.map_err(|error| why(error, false))?;
         let (method, allowed) = match asked.method {
             wire::MergeMethod::Merge => ("merge", allowed.merge),
@@ -319,8 +363,15 @@ pub(crate) async fn merge(
             let message = "the repository doesn't let you merge that way";
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, wire::MERGE_METHOD_REFUSED, message));
         }
-        let commit = act.api.person.merge(&act.repository, act.number, &asked.head, method, &act.signed.token).await;
-        let commit = commit.map_err(|error| why(error, true))?;
+        // Read last: GitHub's merge checks the head itself, but not the branch merged into.
+        if act.head_is(&asked.head).await?.base != asked.base {
+            let message = "the pull request is now into another branch: look at it again";
+            return Err(refuse(StatusCode::CONFLICT, wire::BASE_MOVED, message));
+        }
+        let commit = match act.api.person.merge(&act.repository, act.number, &asked.head, method, &act.signed.token).await {
+            Ok(commit) => commit,
+            Err(error) => return Err(act.failed("pull.merge", error).await),
+        };
         act.record("pull.merge", &format!("revert {commit} on GitHub")).await;
         Ok(no_store(Json(wire::Merged { commit })))
     })
@@ -330,20 +381,22 @@ pub(crate) async fn merge(
 pub(crate) async fn set_state(
     AdminEmail(email): AdminEmail,
     _: SameOrigin,
+    Extension(arrived): Extension<Arrived>,
     State(state): State<AppState>,
     Path(path): Path<PullPath>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let (act, asked) = match begin::<wire::SetPullState>(&state, &email, &path, &headers, body).await {
+    let (act, asked) = match begin::<wire::SetPullState>(&state, arrived, &email, &path, &headers, body).await {
         Ok(begun) => begun,
         Err(response) => return response,
     };
     act.run(async move |act| {
         act.pull().await?;
-        let done = act.api.person.set_open(&act.repository, act.number, asked.open, &act.signed.token).await;
-        done.map_err(|error| why(error, true))?;
         let (what, undo) = if asked.open { ("pull.reopen", "close it on GitHub") } else { ("pull.close", "reopen it on GitHub") };
+        if let Err(error) = act.api.person.set_open(&act.repository, act.number, asked.open, &act.signed.token).await {
+            return Err(act.failed(what, error).await);
+        }
         act.record(what, undo).await;
         Ok(no_store(Json(wire::PullState { open: asked.open })))
     })

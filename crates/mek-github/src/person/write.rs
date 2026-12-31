@@ -15,6 +15,8 @@ const MAX_MESSAGE: usize = 500;
 /// A pull request as it is now.
 pub struct PullNow {
     pub head: String,
+    /// The branch it would be merged into.
+    pub base: String,
 }
 
 /// The ways the repository allows a merge, as GitHub shows them to this person; `None` where it doesn't say.
@@ -78,12 +80,18 @@ impl Person {
             sha: String,
         }
         #[derive(Deserialize)]
+        struct Base {
+            #[serde(rename = "ref")]
+            branch: String,
+        }
+        #[derive(Deserialize)]
         struct Answer {
             head: Head,
+            base: Base,
         }
         let rest = format!("/pulls/{number}");
         let pull: Answer = self.ask("reading the pull request", Method::GET, repository, &rest, token, None).await?;
-        Ok(PullNow { head: pull.head.sha })
+        Ok(PullNow { head: pull.head.sha, base: pull.base.branch })
     }
 
     pub async fn merge_methods(&self, repository: &Repository, token: &UserToken) -> Result<MergeMethods, PersonError> {

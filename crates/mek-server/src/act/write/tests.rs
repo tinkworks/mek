@@ -1,12 +1,14 @@
-use super::super::tests::{Answer, Served, config, own_page, send, signed_in};
+use super::super::tests::{Answer, ORIGIN, Served, config, own_page, send, signed_in};
 use super::*;
 use crate::access::tests::{NOW, claims, sign, token};
 use crate::{AppState, router};
 use axum::http::StatusCode;
 use mek_core::clock::Fake;
-use mek_github::fake::{FakeGithub, REPOSITORY, Trouble, USER, sha};
+use mek_github::fake::{CLIENT_ID, CLIENT_SECRET, FakeGithub, REPOSITORY, Trouble, USER, sha};
+use mek_github::person::Person;
 use mek_settings::action::Store as _;
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 struct Writes {
     served: Served,
@@ -51,7 +53,7 @@ fn every() -> Vec<(String, Value)> {
         (wire::pull_reviews(REPOSITORY, 1), json!({"head": head(), "event": "approve", "body": ""})),
         (wire::thread_replies(REPOSITORY, 1, 5), json!({"body": "yes"})),
         (wire::pull_line_comments(REPOSITORY, 1), json!({"head": head(), "path": "a.rs", "line": 2, "side": "right", "body": "why"})),
-        (wire::pull_merge(REPOSITORY, 1), json!({"head": head()})),
+        (wire::pull_merge(REPOSITORY, 1), json!({"head": head(), "base": "trunk"})),
         (wire::pull_state(REPOSITORY, 1), json!({"open": false})),
     ]
 }
@@ -167,7 +169,8 @@ async fn only_a_configured_repository_and_a_request_that_reads_reach_github() {
         (reviews, json!({"head": head(), "event": "dismiss", "body": "x"})),
         (wire::pull_line_comments(REPOSITORY, 1), json!({"head": head(), "path": "a", "line": 0, "side": "right", "body": "x"})),
         (wire::pull_line_comments(REPOSITORY, 1), json!({"head": head(), "path": "", "line": 1, "side": "right", "body": "x"})),
-        (wire::pull_merge(REPOSITORY, 1), json!({"head": head(), "method": "force"})),
+        (wire::pull_merge(REPOSITORY, 1), json!({"head": head(), "base": "trunk", "method": "force"})),
+        (wire::pull_merge(REPOSITORY, 1), json!({"head": head()})),
     ] {
         assert_eq!(w.post(&path, &body).await.status, StatusCode::BAD_REQUEST, "{path} {body}");
     }
@@ -193,12 +196,12 @@ async fn githubs_refusal_is_shown_and_nothing_is_sent_twice_or_logged() {
     let w = writes().await;
     let merge = wire::pull_merge(REPOSITORY, 1);
     w.served.github.allowed_merges(false, true, false);
-    let answer = w.post(&merge, &json!({"head": head(), "method": "rebase"})).await;
+    let answer = w.post(&merge, &json!({"head": head(), "base": "trunk", "method": "rebase"})).await;
     assert_eq!(answer.body["error"]["code"], wire::MERGE_METHOD_REFUSED);
     assert_eq!(w.served.github.writes().len(), 0);
 
     w.served.github.refuse_merge(405, "Required status check \"ci\" is expected.");
-    let answer = w.post(&merge, &json!({"head": head()})).await;
+    let answer = w.post(&merge, &json!({"head": head(), "base": "trunk"})).await;
     assert_eq!(answer.status, StatusCode::CONFLICT);
     assert_eq!(answer.body["error"]["code"], wire::GITHUB_REFUSED);
     assert_eq!(answer.body["error"]["message"], "Required status check \"ci\" is expected.");
@@ -240,5 +243,97 @@ async fn without_the_app_that_names_the_repositories_there_are_no_write_routes()
     for (path, body) in every() {
         let answer = send(&served.app, "POST", &path, Some(&admin), &own_page(&session), &body.to_string()).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_retargeted_since_the_person_looked_is_not_merged() {
+    let w = writes().await;
+    // Seen as into `release`; retargeted to the default branch before the click.
+    let merge = wire::pull_merge(REPOSITORY, 1);
+    let answer = w.post(&merge, &json!({"head": head(), "base": "release"})).await;
+    assert_eq!((answer.status, &answer.body["error"]["code"]), (StatusCode::CONFLICT, &json!(wire::BASE_MOVED)));
+    w.served.github.pull_into("release", 1, &sha(1), &sha(100), &sha(99));
+    let answer = w.post(&merge, &json!({"head": head(), "base": "trunk"})).await;
+    assert_eq!(answer.body["error"]["code"], wire::BASE_MOVED);
+    assert_eq!(w.served.github.writes().len(), 0);
+    assert_eq!(w.post(&merge, &json!({"head": head(), "base": "release"})).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_merge_or_close_without_an_answer_is_logged_as_unknown() {
+    let w = writes().await;
+    for (request, path, body) in [
+        ("PUT /repos/octo/repo/pulls/1/merge", wire::pull_merge(REPOSITORY, 1), json!({"head": head(), "base": "trunk"})),
+        ("PATCH /repos/octo/repo/pulls/1", wire::pull_state(REPOSITORY, 1), json!({"open": false})),
+    ] {
+        w.served.github.trouble(Trouble::LostAfter(request));
+        let answer = w.post(&path, &body).await;
+        assert_eq!(answer.body["error"]["code"], wire::OUTCOME_UNKNOWN, "{path}");
+    }
+    let log = w.actions.log(&format!("{REPOSITORY}#1"), 10).await.expect("the log");
+    let logged: Vec<_> = log.iter().map(|e| e.action.what.as_str()).collect();
+    assert_eq!(logged, ["pull.close.unknown", "pull.merge.unknown"]);
+}
+
+/// GitHub that takes a merge and never answers it.
+struct Silent(Arc<FakeGithub>);
+
+impl mek_github::Http for Silent {
+    fn send<'a>(
+        &'a self,
+        method: http::Method,
+        url: &'a str,
+        headers: &'a [(http::HeaderName, http::HeaderValue)],
+        body: Option<bytes::Bytes>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<mek_client::Response, mek_client::Error>> + Send + 'a>> {
+        let merge = method == http::Method::PUT;
+        let answer = self.0.send(method, url, headers, body);
+        Box::pin(async move {
+            let answer = answer.await;
+            if merge {
+                std::future::pending::<()>().await;
+            }
+            answer
+        })
+    }
+}
+
+/// The server's own deadline answers a bare 408. A sent write must say the outcome is unknown before it, however
+/// much of that time went on the request itself.
+#[tokio::test(start_paused = true)]
+async fn a_slow_write_answers_outcome_unknown_within_the_requests_deadline() {
+    let clock = Arc::new(Fake::at_unix(NOW));
+    let pem = mek_testkit::rsa_key();
+    let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
+    github.pull(1, &sha(1), &sha(100), &sha(99));
+    let settings = FakeGithub::settings(&pem, "https://api.github.com");
+    let (receiver, _) = mek_github::start(settings, github.clone(), clock.clone(), mek_client::TokioSleeper);
+    let mut config = config(&github, &clock);
+    config.github = Some(receiver);
+    config.request_timeout = Duration::from_secs(10);
+    let person = Person::new(Arc::new(Silent(github.clone())), mek_github::person::API, CLIENT_ID.to_owned(), CLIENT_SECRET.to_owned());
+    config.act = ActApi::new(person, CLIENT_SECRET, ORIGIN, clock.clone()).map(Arc::new);
+    let served = Served { app: router(AppState::new(config)), github, clock };
+    let admin = token("owner@example.com");
+    let session = signed_in(&served, &admin).await;
+
+    for slow in [0, 5, 7] {
+        // The body itself takes `slow` seconds to arrive.
+        let text = json!({"head": head(), "base": "trunk"}).to_string();
+        let body = axum::body::Body::from_stream(futures_util::stream::once(async move {
+            tokio::time::sleep(Duration::from_secs(slow)).await;
+            Ok::<_, std::io::Error>(text)
+        }));
+        let mut request = axum::http::Request::post(wire::pull_merge(REPOSITORY, 1)).header(crate::access::HEADER, &admin);
+        for (name, value) in own_page(&session) {
+            request = request.header(name, value);
+        }
+        let response = served.app.clone().oneshot(request.body(body).expect("a request")).await.expect("a response");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{slow}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("a body");
+        assert!(String::from_utf8_lossy(&body).contains(wire::OUTCOME_UNKNOWN), "{slow}");
+        // Still open for the next: the fake takes each merge and only the answer is missing.
+        served.github.pull(1, &sha(1), &sha(100), &sha(99));
     }
 }

@@ -337,6 +337,8 @@ pub fn router(state: AppState) -> Router {
             .layer(PropagateRequestIdLayer::new(REQUEST_ID))
             .layer(middleware::from_fn_with_state(state.clone(), observe))
             .layer(CatchPanicLayer::custom(|_| ApiError::internal("handler panicked").into_response()))
+            // Before the deadline starts, for the writes that must answer within it (`act::write`).
+            .layer(middleware::map_request(arrived))
             .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))
             .layer(CompressionLayer::new().gzip(true))
             .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
@@ -441,6 +443,11 @@ fn make_span(req: &http::Request<axum::body::Body>) -> tracing::Span {
     let span = tracing::info_span!("request", method = %req.method(), uri = %logged(req.uri()), version = ?req.version(), request_id);
     mek_telemetry::propagation::extract(&span, req.headers());
     span
+}
+
+async fn arrived(mut req: Request) -> Request {
+    req.extensions_mut().insert(crate::act::write::Arrived::now());
+    req
 }
 
 /// The address a request is logged with. Under `/auth/` without its query: GitHub sends a sign-in's code there.

@@ -141,7 +141,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/reviews` | public | a review (approve, request changes, comment) of the head they saw, refused if it moved; as above |
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/threads/{comment}/replies` | public | a reply in a review thread; as above |
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/line-comments` | public | a comment on a line of the diff at the head they saw; as above |
-| `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/merge` | public | merges the head they saw, squashed unless they ask otherwise, by a way the repository allows; as above |
+| `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/merge` | public | merges the head they saw into the base they saw, squashed unless they ask otherwise, by a way the repository allows; as above |
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/state` | public | closes or reopens; as above |
 | `GET /healthz` | public | the process answers; it never asks the database |
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |

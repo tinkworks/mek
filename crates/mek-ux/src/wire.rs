@@ -135,6 +135,8 @@ pub const GITHUB_REFUSED: &str = "github_refused";
 pub const GITHUB_RATE_LIMITED: &str = "github_rate_limited";
 /// The pull request's head is no longer the one the request named.
 pub const HEAD_MOVED: &str = "head_moved";
+/// The pull request is no longer into the branch the merge named.
+pub const BASE_MOVED: &str = "base_moved";
 /// The repository doesn't allow that way of merging.
 pub const MERGE_METHOD_REFUSED: &str = "merge_method_refused";
 /// The write was sent and no answer came: it may or may not have happened. Don't send it again before looking.
@@ -237,6 +239,8 @@ pub enum MergeMethod {
 pub struct MergePull {
     /// The head commit the person looked at: GitHub merges that or nothing.
     pub head: String,
+    /// The branch the person saw it would be merged into, such as `main`: refused if it was retargeted since.
+    pub base: String,
     #[serde(default)]
     pub method: MergeMethod,
 }
