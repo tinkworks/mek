@@ -9,7 +9,6 @@ use super::{bad, number, pull_number, read, reads, why};
 use crate::read_api::SignedIn;
 use crate::state::AppState;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
 use axum::response::Response;
 use mek_git::browse::{Change, Failure, Patch};
 use mek_github::pulls::{FILE_PAGES, FILES_PAGE, MAX_PATCH, MAX_PATCH_LINES, PullReads, Refused};
@@ -200,6 +199,7 @@ mod tests {
     use crate::access::tests::{NOW, access, token};
     use crate::code_api::CodeApi;
     use crate::{Config, router};
+    use axum::http::StatusCode;
     use mek_core::clock::{Fake, System};
     use mek_git::{Name, Store};
     use mek_github::fake::{FakeGithub, sha};
