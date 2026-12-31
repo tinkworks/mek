@@ -181,6 +181,9 @@ fn blob_id(bytes: &[u8]) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+mod person;
+pub use person::{CLIENT_ID, CLIENT_SECRET, USER};
+
 /// Something to go wrong with a later request.
 pub enum Trouble {
     /// The next request gets this status and has no effect.
@@ -247,6 +250,8 @@ struct Pull {
 
 #[derive(Default)]
 struct State {
+    /// What people signed in through the second App did and hold.
+    people: person::People,
     /// The App's deliveries, newest first, as `GET /app/hook/deliveries` lists them.
     deliveries: Vec<Value>,
     /// The deliveries mek asked for again, in order.
@@ -808,7 +813,9 @@ impl FakeGithub {
             return Some((StatusCode::from_u16(status).unwrap_or_default(), headers, b"{}".to_vec()));
         }
         let body: Value = serde_json::from_slice(body).unwrap_or_default();
-        let answer = if path == format!("/app/installations/{INSTALLATION}/access_tokens") && *method == Method::POST {
+        let answer = if let Some(answer) = state.person(method, path, headers, &body) {
+            answer
+        } else if path == format!("/app/installations/{INSTALLATION}/access_tokens") && *method == Method::POST {
             if self.is_app(&bearer) { state.token(&body) } else { refused(StatusCode::UNAUTHORIZED) }
         } else if let Some(rest) = path.strip_prefix("/orgs/").filter(|_| *method == Method::GET) {
             state.membership(rest, &bearer)
@@ -1392,7 +1399,8 @@ impl Http for FakeGithub {
         body: Option<Bytes>,
     ) -> Pin<Box<dyn Future<Output = Result<Response, mek_client::Error>> + Send + 'a>> {
         let headers: HeaderMap = headers.iter().cloned().collect();
-        let path = url.strip_prefix("https://api.github.com").unwrap_or_default();
+        let web = url.strip_prefix("https://github.com").filter(|path| path.starts_with("/login/"));
+        let path = url.strip_prefix("https://api.github.com").or(web).unwrap_or_default();
         let answer = self.answer(&method, path, &headers, &body.unwrap_or_default());
         Box::pin(std::future::ready(match answer {
             None => Err(mek_client::Error::Timeout(std::time::Duration::from_secs(20))),

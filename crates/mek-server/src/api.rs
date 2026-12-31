@@ -91,7 +91,8 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
 }
 
-/// The app's routes under a repository: [`code_routes`] only with mirrors, [`pull_routes`] only with the GitHub App.
+/// The app's routes that depend on what is set up: [`code_routes`] only with mirrors, [`pull_routes`] only with the
+/// GitHub App, [`act_routes`] only with the second one.
 fn repository_routes(mut app: Router<AppState>, state: &AppState) -> Router<AppState> {
     if state.0.code.is_some() {
         app = code_routes(app);
@@ -99,7 +100,18 @@ fn repository_routes(mut app: Router<AppState>, state: &AppState) -> Router<AppS
     if state.0.github.is_some() {
         app = pull_routes(app);
     }
+    if state.0.act.is_some() {
+        app = act_routes(app);
+    }
     app
+}
+
+/// Signing in to GitHub, to act there as oneself (`act`): only with the second GitHub App, and behind the pages' gate.
+fn act_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/auth/github/start", get(crate::act::start))
+        .route("/auth/github/callback", get(crate::act::callback))
+        .route("/api/app/github", get(crate::act::session))
+        .route("/api/app/github/signout", post(crate::act::sign_out))
 }
 
 /// Adds the account pages and routes: behind Access, and not at all without it, unless they are open.
@@ -202,6 +214,10 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   (`pulls_api`)
 /// - `GET .../pulls/{number}/files`, `.../patch` and `.../conversation` answer its diff (from the git mirror where
 ///   it has the commits, else from GitHub) and what was said on it, behind the same
+///
+/// - `GET /auth/github/start` and `/auth/github/callback` sign the admin in to GitHub, `GET /api/app/github` says who
+///   is, and `POST /api/app/github/signout` ends it, only with Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and
+///   `..._SECRET` (`act`)
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the
@@ -404,9 +420,14 @@ impl MakeRequestId for Ids {
 /// when built with `otel`.
 fn make_span(req: &http::Request<axum::body::Body>) -> tracing::Span {
     let request_id = req.headers().get(&REQUEST_ID).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let span = tracing::info_span!("request", method = %req.method(), uri = %req.uri(), version = ?req.version(), request_id);
+    let span = tracing::info_span!("request", method = %req.method(), uri = %logged(req.uri()), version = ?req.version(), request_id);
     mek_telemetry::propagation::extract(&span, req.headers());
     span
+}
+
+/// The address a request is logged with. Under `/auth/` without its query: GitHub sends a sign-in's code there.
+fn logged(uri: &axum::http::Uri) -> String {
+    if uri.path().starts_with("/auth/") { uri.path().to_owned() } else { uri.to_string() }
 }
 
 /// The method as a metrics label. Anyone can send any method name, and each new label is memory

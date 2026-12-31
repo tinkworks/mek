@@ -226,6 +226,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     };
     let access = access(&clock);
     let accounts = accounts(&a.db, &clock, access.is_some())?;
+    let act = act(access.is_some(), &clock)?;
     let local = local_intake(daemon.is_some(), runs.as_ref());
     let runs_page = runs.clone();
     let checks = match (&tokens, runs) {
@@ -267,6 +268,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         checks,
         runs: runs_page,
         code,
+        act,
         accounts,
         app: a.app_dir.clone(),
         machine_jobs,
@@ -961,6 +963,39 @@ fn provenance(db: &crate::backend::DbArgs) -> anyhow::Result<Option<mek_server::
     };
     tracing::info!(key = %config.public(), "provenance intake on /daemon/provenance/*");
     Ok(Some(mek_server::provenance::Provenance::new(config, crate::backend::provenance_records(db)?)))
+}
+
+/// Signing admins in to GitHub, to act there as themselves (docs/access.md, "Acting as yourself"): a second GitHub
+/// App's `MEK_GITHUB_ACTIONS_CLIENT_ID` and `MEK_GITHUB_ACTIONS_CLIENT_SECRET`, with Cloudflare Access and an
+/// `https://` public address. Without any of them the routes don't exist, and the log says which is missing.
+fn act(has_access: bool, clock: &mek_core::clock::SharedClock) -> anyhow::Result<Option<Arc<mek_server::act::ActApi>>> {
+    const ID: &str = "MEK_GITHUB_ACTIONS_CLIENT_ID";
+    const SECRET: &str = "MEK_GITHUB_ACTIONS_CLIENT_SECRET";
+    let (id, secret) = match (env_var(ID), env_var(SECRET)) {
+        (Some(id), Some(secret)) => (id, secret),
+        (None, None) => {
+            tracing::info!("{ID} and {SECRET} are not set: signing in to GitHub is off, and /auth/github/* answers 404");
+            return Ok(None);
+        }
+        (id, _) => {
+            let missing = if id.is_none() { ID } else { SECRET };
+            tracing::warn!(variable = missing, "signing in to GitHub is off: its other variable is set and this one isn't");
+            return Ok(None);
+        }
+    };
+    if !has_access {
+        tracing::warn!("{ID} needs Cloudflare Access (MEK_ACCESS_TEAM): signing in to GitHub is off");
+        return Ok(None);
+    }
+    let api = env_var("MEK_GITHUB_API").unwrap_or_else(|| mek_github::person::API.to_owned());
+    let person = mek_github::person::Person::new(Arc::new(mek_github::http_client()?), &api, id, secret.clone());
+    let act = public_url().and_then(|public| mek_server::act::ActApi::new(person, &secret, &public, clock.clone()));
+    let Some(act) = act else {
+        tracing::warn!("signing in to GitHub is off: MEK_PUBLIC_URL is not https://host, or {ID} is not a client id");
+        return Ok(None);
+    };
+    tracing::info!(callback = %act.callback(), "admins sign in to GitHub at /auth/github/start");
+    Ok(Some(Arc::new(act)))
 }
 
 /// Cloudflare Access in front of the pages, when `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD` and
