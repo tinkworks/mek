@@ -6,17 +6,19 @@
 #   scripts/verify.sh [--require] tla               each <Spec>.cfg: the safety configs PRs run
 #   scripts/verify.sh [--require] tla-all           every config, the slow <Spec>.<name>.cfg too
 #   scripts/verify.sh [--require] trace             runs of the provenance log against its spec
+#   scripts/verify.sh [--require] lean              `tlala prove` on docs/verification/*-lean/*.lean
 #   scripts/verify.sh [--require] loom              each crate's `loom_tests`, under --cfg loom
 #   scripts/verify.sh [--require] kani [crate...]   Kani harnesses (default: every crate with one)
 #   scripts/verify.sh [--require] aeneas            matching.rs translated again, and its proofs
 #
-# tla, tla-all and trace download the pinned tlala (ci/tools.txt, https://github.com/tinkworks/tlala) on
+# tla, tla-all, trace and lean download the pinned tlala (ci/tools.txt, https://github.com/tinkworks/tlala) on
 # first use, or set TLALA to one. Kani: `cargo install
 # --locked kani-verifier@<ci/tools.txt version> && cargo kani setup`. Everything they write goes
 # under target/: builds in target/loom and target/kani. Aeneas: the pinned
 # release (ci/tools.txt, SHA-256 in ci/tools.sha256) is downloaded to target/tools/aeneas, or set
 # AENEAS_DIR to an unpacked one; Charon needs its rust-toolchain, which rustup installs. The
-# proofs need lake (elan), and lake fetches the Aeneas library and Mathlib's cache.
+# proofs need lake (elan), and lake fetches the Aeneas library and Mathlib's cache. lean needs `lean`
+# on PATH (CI: scripts/ci/pinned-lean.sh).
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -148,8 +150,21 @@ case "$cmd" in
   aeneas)
     aeneas
     ;;
+  lean)
+    command -v lean >/dev/null || missing lean lean
+    find_tlala
+    # Exits non-zero on an error, `sorry`, an axiom beyond Lean's own three, or a proof leanchecker rejects.
+    checked=0
+    for f in docs/verification/*-lean/*.lean; do
+      [[ -e "$f" ]] || continue
+      echo "== tlala prove $f"
+      checked=$((checked + 1))
+      "$TLALA" prove "$f" || exit 1
+    done
+    ((checked)) || { echo "lean: no proof in docs/verification/*-lean/" >&2; exit 1; }
+    ;;
   *)
-    sed -n '2,20s/^# \{0,1\}//p' "$0" >&2
+    sed -n '2,22s/^# \{0,1\}//p' "$0" >&2
     exit 2
     ;;
 esac

@@ -12,7 +12,7 @@ either don't finish or need a proof project nobody maintains.
 | Unit, property and model tests (tear) | every parser, codec and state machine | `props`/`model` modules ([development.md](development.md#property-and-model-tests)) | every Rust change, fixed seed | 50,000 cases, random seed |
 | TLA+ (`tlala check`) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): mek-jobs' claim, rescue and finish; [`Provenance.tla`](verification/Provenance.tla): which lines an agent wrote | safety config, when a spec changes | every config, liveness included |
 | `tlala trace` | whether the code keeps to a TLA+ spec, on the runs of a model test | [`trace.rs`](../crates/mek-provenance/src/trace.rs): the provenance log against [`Provenance.tla`](verification/Provenance.tla) ([provenance.md](verification/provenance.md#the-codes-runs-tlala-trace)) | every Rust change, fixed seed | `scripts/verify.sh trace` |
-| Lean 4 | one small lemma a design's soundness rests on, in a single file with no dependencies | [`Provenance.lean`](verification/provenance-lean/Provenance.lean): replaying proven edits | not run | `lean <file>` |
+| Lean 4 | one small lemma a design's soundness rests on, in a single file with no dependencies | [`Provenance.lean`](verification/provenance-lean/Provenance.lean): replaying proven edits | `tlala prove` in `policy` | `scripts/verify.sh lean` |
 | Aeneas (Rust to Lean) | a pure core of shipped code, written in the subset Aeneas translates | [`matching.rs`](../crates/mek-provenance/src/matching.rs): the line matching under provenance labels ([provenance.md](verification/provenance.md#aeneas-the-code-that-ships-proved)) | an e2e test fails if the code changed without a new translation | `scripts/verify.sh aeneas` |
 | loom | a lock-free protocol's atomic steps, in one dependency-free module | `mek_core::quota`: `mek loadgen`'s request budget | when that module changes | every loom test |
 
@@ -44,6 +44,7 @@ own line in the `loom` check of `ci-verdict.toml`.
 | Check | Job in `ci.yml` | Runs on a PR when | Pushes to main | By hand |
 | --- | --- | --- | --- | --- |
 | `tlala check`, `<Spec>.cfg` | `policy` | `docs/verification/`, `scripts/verify.sh`, `ci.yml` or the tool pins change | yes | every `*.cfg` |
+| `tlala prove`, `provenance-lean/` | `policy` | the proof, `scripts/verify.sh`, the scripts that fetch Lean and tlala, `ci.yml` or the tool pins change | yes | |
 | loom | `rust` | a file with `cfg(loom)` tests, its crate's manifest, the lockfile, `scripts/verify.sh` or `ci.yml` changes | yes | |
 | `tlala trace` | `rust` | the Rust tests run, or the spec changes | yes | `scripts/verify.sh trace` |
 | Kani | none: no crate has harnesses yet, and `ci-verdict.toml` has no check for it | | | every harness |
@@ -55,6 +56,7 @@ but for `tla` and `trace`, which download the pinned tlala and fail without it:
 scripts/verify.sh tla                # tlala on each <Spec>.cfg (fetches the pinned tlala)
 scripts/verify.sh tla-all            # every config, liveness included
 scripts/verify.sh trace              # runs of the provenance log against its spec (fetches the pinned tlala)
+scripts/verify.sh lean               # tlala prove on the core-Lean proofs (needs `lean` on PATH: scripts/ci/pinned-lean.sh)
 scripts/verify.sh loom               # each crate's loom_tests, under --cfg loom
 scripts/verify.sh kani [crate...]    # Kani harnesses (default: every crate with one)
 "$(scripts/ci/pinned-binary.sh tinkworks/ci-verdict)" plan --base origin/main   # which of them it touches
