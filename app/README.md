@@ -132,7 +132,7 @@ for the deployed image.
 ## What it shows
 
 On the web, `/app/` shows the server's own records (`src/real.rs`): repositories, a repository's
-runs, a run's jobs and a job's log, read from `/api/app/` (`mek_ux::wire`), which answers only an
+runs, a run's jobs and a job's log, and its pull requests, read from `/api/app/` (`mek_ux::wire`), which answers only an
 admin signed in through Cloudflare Access (docs/access.md). It reads when a screen opens or a button
 is pressed, never on a timer. From a repository's runs, "Code" reads its code from mek's git mirror
 (`src/real/code.rs`): the branches and tags, one directory, one file and a ref's commits, a page at a time.
@@ -140,7 +140,17 @@ A file's lines are virtual rows, plain monospace with no highlighting (`rune-hig
 own module and worker beside the build), lines over 2,000 characters cut, and a binary file or one mek
 doesn't send says so. An address keeps the ref and the path in its query (`/app/o/r/file?ref=…&path=…`),
 so any name survives a reload. These read what `mek code view` would, which isn't served yet; `mek` has
-no command that lists branches, tags or commits. The other surfaces show sample data and say so: they are at
+no command that lists branches, tags or commits.
+
+"Pull requests" (`src/real/pulls.rs`) lists the open ones or the closed and merged ones, a page at a time
+(a row that GitHub's numbered pages repeat is shown once), one pull request (author and whether a bot,
+branches, draft, conflicts, counts and its description as text, without the Markdown marks that
+`src/marks.rs` knows) and the checks on its head: mek's runs, which lead to the run's screen, and GitHub's
+other checks, each a link to its page only when that is an `https://` address. While GitHub's hourly budget
+is kept for checks, the screen says when to try again. Their addresses are `/app/o/r/pulls`
+(`?state=closed`), `/pulls/7` and `/pulls/7/checks`. These read what `mek pr list`, `pr view` and
+`pr checks` are for; `mek` serves only `pr checks` today, and `pr list` has no way to ask for the closed
+ones. The other surfaces show sample data and say so: they are at
 `/app/?sample`, and are all the desktop app shows until it can sign in.
 
 ## First load

@@ -259,7 +259,7 @@ pub(super) fn tools(real: &Real, repo: &str, at: Option<&str>, view: &Code, p: &
 }
 
 /// A row with a name and one line, which leads to `to` when there is somewhere to go.
-fn entry(key: String, name: String, line: String, to: Option<Page>, p: &Pal) -> El {
+pub(super) fn entry(key: String, name: String, line: String, to: Option<Page>, p: &Pal) -> El {
     let goes = to.is_some();
     let mut r = row()
         .key(key)

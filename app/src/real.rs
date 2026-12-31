@@ -1,5 +1,5 @@
-//! The app on mek's server: repositories, a repository's runs, a run's jobs and a job's log, and its code
-//! ([`code`]), read from `/api/app/` (`mek_ux::wire`). The web build shows this; the sample screens of the other surfaces are at
+//! The app on mek's server: repositories, a repository's runs, a run's jobs and a job's log, its code
+//! ([`code`]) and its pull requests ([`pulls`]), read from `/api/app/` (`mek_ux::wire`). The web build shows this; the sample screens of the other surfaces are at
 //! `/app/?sample`, and on the desktop, which can't sign in through Cloudflare Access yet.
 //!
 //! mek is read only when a person opens a screen or presses a button: never on a timer, never because a window
@@ -16,6 +16,7 @@ use crate::ui::{self, Btn, Pal, t};
 use crate::{BASE, State};
 
 pub mod code;
+mod pulls;
 pub use code::{Code, Shown};
 
 /// The most lines of a log drawn as one text, so no text is too long to lay out.
@@ -36,6 +37,20 @@ pub enum Page {
         repo: String,
         run: i64,
         job: i64,
+    },
+    /// The repository's open pull requests, or the closed and merged ones.
+    Pulls {
+        repo: String,
+        closed: bool,
+    },
+    Pull {
+        repo: String,
+        number: u64,
+    },
+    /// The checks on a pull request's head.
+    Checks {
+        repo: String,
+        number: u64,
     },
     /// A screen of the repository's code, at a branch or tag; `None` for the default.
     Code {
@@ -63,7 +78,12 @@ impl Page {
             return Page::Repositories;
         }
         let repo = format!("{owner}/{repo}");
+        // As the server reads one: digits alone, from 1.
+        let pull = |text: &str| text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse::<u64>().ok()).flatten().filter(|n| *n > 0);
         match rest {
+            ["pulls"] => Page::Pulls { repo, closed: query.split('&').any(|p| p == "state=closed") },
+            ["pulls", number] => pull(number).map_or(Page::Repositories, |number| Page::Pull { repo, number }),
+            ["pulls", number, "checks"] => pull(number).map_or(Page::Repositories, |number| Page::Checks { repo, number }),
             [] | ["runs"] => Page::Runs { repo },
             ["runs", run] => run.parse().map_or(Page::Repositories, |run| Page::Run { repo, run }),
             ["runs", run, "jobs", job] => match (run.parse(), job.parse()) {
@@ -82,6 +102,10 @@ impl Page {
             Page::Runs { repo } => format!("{BASE}/{repo}/runs"),
             Page::Run { repo, run } => format!("{BASE}/{repo}/runs/{run}"),
             Page::Log { repo, run, job } => format!("{BASE}/{repo}/runs/{run}/jobs/{job}"),
+            Page::Pulls { repo, closed: false } => format!("{BASE}/{repo}/pulls"),
+            Page::Pulls { repo, closed: true } => format!("{BASE}/{repo}/pulls?state=closed"),
+            Page::Pull { repo, number } => format!("{BASE}/{repo}/pulls/{number}"),
+            Page::Checks { repo, number } => format!("{BASE}/{repo}/pulls/{number}/checks"),
             Page::Code { repo, at, view } => code::url(BASE, repo, at.as_deref(), view),
         }
     }
@@ -93,6 +117,9 @@ impl Page {
             Page::Runs { repo } => wire::runs(Some(repo), None),
             Page::Run { run, .. } => wire::run(*run),
             Page::Log { run, job, .. } => wire::log(*run, *job),
+            Page::Pulls { repo, closed } => wire::pulls(repo, closed.then_some("closed"), None),
+            Page::Pull { repo, number } => wire::pull(repo, *number),
+            Page::Checks { repo, number } => wire::pull_checks(repo, *number),
             Page::Code { repo, at, view } => code::reads(repo, at.as_deref(), view),
         }
     }
@@ -102,7 +129,13 @@ impl Page {
         let mut up = Vec::new();
         let repo = match self {
             Page::Repositories => return up,
-            Page::Runs { repo } | Page::Run { repo, .. } | Page::Log { repo, .. } | Page::Code { repo, .. } => repo,
+            Page::Runs { repo }
+            | Page::Run { repo, .. }
+            | Page::Log { repo, .. }
+            | Page::Pulls { repo, .. }
+            | Page::Pull { repo, .. }
+            | Page::Checks { repo, .. }
+            | Page::Code { repo, .. } => repo,
         };
         let crumb = |name: String, page: Page| (format!("crumb-{name}"), name, page);
         up.push(crumb("Repositories".to_owned(), Page::Repositories));
@@ -111,6 +144,12 @@ impl Page {
         }
         if let Page::Log { run, .. } = self {
             up.push(crumb(format!("Run {run}"), Page::Run { repo: repo.clone(), run: *run }));
+        }
+        if let Page::Pull { .. } | Page::Checks { .. } = self {
+            up.push(crumb("Pull requests".to_owned(), Page::Pulls { repo: repo.clone(), closed: false }));
+        }
+        if let Page::Checks { number, .. } = self {
+            up.push(crumb(format!("#{number}"), Page::Pull { repo: repo.clone(), number: *number }));
         }
         if let Page::Code { at, view, .. } = self {
             up.extend(code::above(repo, at.as_deref(), view));
@@ -158,6 +197,9 @@ pub enum Reply {
     SignedOut,
     /// mek's mirror of the repository is missing or still filling ([`wire::MIRROR_UNREADY`]).
     Unready,
+    /// GitHub's budget is too low to read for the app ([`wire::GITHUB_BUDGET_LOW`]): the seconds its
+    /// `Retry-After` says.
+    Held(Option<u64>),
     Failed(String),
 }
 
@@ -174,6 +216,9 @@ impl Reply {
         let said = |field: &str| error.get("error").and_then(|e| e.get(field)).and_then(serde_json::Value::as_str);
         if said("code") == Some(wire::MIRROR_UNREADY) {
             return Reply::Unready;
+        }
+        if said("code") == Some(wire::GITHUB_BUDGET_LOW) {
+            return Reply::Held(None);
         }
         Reply::Failed(match said("message").filter(|m| *m != "no route") {
             Some(message) => format!("mek couldn't answer: {message} (status {status})."),
@@ -194,6 +239,9 @@ pub enum Data {
     File(Shown),
     Commits(wire::Commits),
     Refs(wire::Refs),
+    Pulls(wire::Pulls),
+    Pull(Box<wire::PullDetail>),
+    Checks(wire::PullChecks),
 }
 
 impl Data {
@@ -203,6 +251,9 @@ impl Data {
             Page::Runs { .. } => Data::Runs(serde_json::from_str(body).ok()?),
             Page::Run { .. } => Data::Run(serde_json::from_str(body).ok()?),
             Page::Log { .. } => Data::Log(serde_json::from_str(body).ok()?),
+            Page::Pulls { .. } => Data::Pulls(serde_json::from_str(body).ok()?),
+            Page::Pull { .. } => Data::Pull(serde_json::from_str(body).ok()?),
+            Page::Checks { .. } => Data::Checks(serde_json::from_str(body).ok()?),
             Page::Code { view, .. } => return code::read(view, body),
         })
     }
@@ -214,6 +265,7 @@ pub enum Load {
     Ready(Data),
     SignedOut,
     Unready,
+    Held(Option<u64>),
     Failed(String),
 }
 
@@ -271,11 +323,15 @@ impl Real {
         self.send(self.page.reads());
     }
 
-    /// Reads the page after what is shown: older runs or commits, or more of a directory or of the refs.
+    /// Reads the page after what is shown: older runs or commits, or more of a directory, of the refs or of the
+    /// pull requests.
     pub fn read_older(&mut self) {
         let Load::Ready(data) = &self.load else { return };
         let path = match (&self.page, data) {
             (Page::Runs { repo }, Data::Runs(runs)) => runs.next.map(|before| wire::runs(Some(repo), Some(before))),
+            (Page::Pulls { repo, closed }, Data::Pulls(shown)) => {
+                shown.next.as_deref().map(|after| wire::pulls(repo, closed.then_some("closed"), Some(after)))
+            }
             // At the ref that was read, should the address name none.
             (Page::Code { repo, at, .. }, data) => code::next(repo, at.as_deref(), data),
             _ => None,
@@ -304,6 +360,9 @@ impl Real {
                 // A next page asked too early keeps what is shown.
                 Reply::Unready if older => Err(Load::Failed("mek's copy of this repository isn't ready. Try again.".to_owned())),
                 Reply::Unready => Err(Load::Unready),
+                // So does one GitHub's budget has no room for.
+                Reply::Held(wait) if older => Err(Load::Failed(pulls::held(wait))),
+                Reply::Held(wait) => Err(Load::Held(wait)),
                 Reply::Failed(why) => Err(Load::Failed(why)),
             };
             match (older, data) {
@@ -313,6 +372,11 @@ impl Real {
                     if let Load::Ready(Data::Runs(runs)) = &mut self.load {
                         runs.runs.extend(more.runs);
                         runs.next = more.next;
+                    }
+                }
+                (true, Ok(Data::Pulls(more))) => {
+                    if let Load::Ready(Data::Pulls(shown)) = &mut self.load {
+                        pulls::extend(shown, more);
                     }
                 }
                 (true, Ok(more)) => {
@@ -387,9 +451,13 @@ async fn get(path: &str) -> Reply {
         return Reply::SignedOut;
     }
     let status = response.status();
+    let wait = response.headers().get("retry-after").ok().flatten().and_then(|v| v.parse().ok());
     let Ok(body) = response.text() else { return unreached() };
     let Ok(body) = JsFuture::from(body).await else { return unreached() };
-    Reply::answered(status, body.as_string().unwrap_or_default())
+    match Reply::answered(status, body.as_string().unwrap_or_default()) {
+        Reply::Held(_) => Reply::Held(wait),
+        reply => reply,
+    }
 }
 
 /// Loads the page again, which is where Access asks for the sign-in.
@@ -601,6 +669,10 @@ fn title(page: &Page, load: &Load) -> String {
         (Page::Run { run, .. }, _) => format!("Run {run}"),
         (Page::Log { .. }, Load::Ready(Data::Log(log))) => log.job.name.clone(),
         (Page::Log { .. }, _) => "Job".to_owned(),
+        (Page::Pulls { closed: false, .. }, _) => "Open pull requests".to_owned(),
+        (Page::Pulls { closed: true, .. }, _) => "Closed pull requests".to_owned(),
+        (Page::Pull { number, .. }, _) => format!("Pull request #{number}"),
+        (Page::Checks { number, .. }, _) => format!("Checks of #{number}"),
         (Page::Code { view, .. }, _) => code::title(view),
     }
 }
@@ -631,14 +703,26 @@ fn head(real: &Real, p: &Pal) -> El {
             real.read();
         }
     });
-    let mut bar = row().w_full().gap(ui::sp::X3).center_y().child(t(title(&real.page, &real.load), ui::title(), p.ink).grow(1.0).shrink());
-    if let Page::Runs { repo } = &real.page {
-        let to = Page::Code { repo: repo.clone(), at: None, view: Code::Tree(String::new()) };
-        bar = bar.child(row().child(
-            ui::btn("real-code".to_owned(), "Code", Btn::Secondary, p).on_press(move |s: &mut State, tx: &mut Tx| open(s, to.clone(), tx)),
-        ));
-    }
+    let bar = row().w_full().gap(ui::sp::X3).center_y().child(t(title(&real.page, &real.load), ui::title(), p.ink).grow(1.0).shrink());
     let mut head = col().w_full().gap(ui::sp::X1).child(crumbs).child(bar.child(refresh));
+    if let Page::Runs { repo } = &real.page {
+        let go = |key: &'static str, label: &str, to: Page| {
+            row().child(
+                ui::btn(key.to_owned(), label, Btn::Secondary, p).on_press(move |s: &mut State, tx: &mut Tx| open(s, to.clone(), tx)),
+            )
+        };
+        let code = Page::Code { repo: repo.clone(), at: None, view: Code::Tree(String::new()) };
+        head = head.child(
+            row().key("real-repo-tools").w_full().gap(ui::sp::X2).center_y().flex_wrap().child(go("real-code", "Code", code)).child(go(
+                "real-pull-requests",
+                "Pull requests",
+                Page::Pulls { repo: repo.clone(), closed: false },
+            )),
+        );
+    }
+    if let Some(tools) = pulls::tools(&real.page, p) {
+        head = head.child(tools);
+    }
     if let Page::Code { repo, at, view } = &real.page
         && let Some(tools) = code::tools(real, repo, at.as_deref(), view, p)
     {
@@ -686,6 +770,29 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
                     real.read();
                 }
             })),
+        Load::Held(wait) => col()
+            .key("real-held")
+            .role("status")
+            .w_full()
+            .gap(ui::sp::X3)
+            .child(ui::para(pulls::held(*wait), p.ink))
+            .child(button("real-retry", "Try again", Btn::Primary, &p, |s: &mut State| {
+                if let Some(real) = &mut s.real {
+                    real.read();
+                }
+            })),
+        Load::Ready(Data::Pulls(page)) => match &real.page {
+            Page::Pulls { repo, closed } => pulls::list(real, repo, *closed, page, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Pull(detail)) => match &real.page {
+            Page::Pull { repo, .. } => pulls::one(real, repo, detail, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Checks(checks)) => match &real.page {
+            Page::Checks { repo, .. } => pulls::checks(real, repo, checks, &p),
+            _ => placeholder(&p),
+        },
         Load::Ready(Data::Tree(tree)) => match &real.page {
             Page::Code { repo, .. } => code::tree(real, repo, tree, &p),
             _ => placeholder(&p),

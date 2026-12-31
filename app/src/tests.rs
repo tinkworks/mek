@@ -3078,13 +3078,22 @@ mod server {
             Page::Runs { repo: "octo/re.po".into() },
             Page::Run { repo: "octo/repo".into(), run: 7 },
             Page::Log { repo: "octo/repo".into(), run: 7, job: 9 },
+            Page::Pulls { repo: "octo/re.po".into(), closed: false },
+            Page::Pulls { repo: "octo/repo".into(), closed: true },
+            Page::Pull { repo: "octo/repo".into(), number: 7 },
+            Page::Checks { repo: "octo/repo".into(), number: 7 },
         ] {
             assert_eq!(Page::parse(&page.url()), page);
             // The server draws the app for it: no dot in the last segment.
-            assert!(!page.url().rsplit('/').next().is_some_and(|last| last.contains('.')), "{}", page.url());
-            assert_eq!(Page::parse(&format!("https://mek.example{}?tab=1#x", page.url())), page);
+            let url = page.url();
+            assert!(!url.split('?').next().and_then(|path| path.rsplit('/').next()).is_some_and(|last| last.contains('.')), "{url}");
+            let and = if url.contains('?') { '&' } else { '?' };
+            assert_eq!(Page::parse(&format!("https://mek.example{url}{and}tab=1#x")), page);
         }
-        for other in ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"] {
+        for other in ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"]
+            .into_iter()
+            .chain(["/app/octo/repo/pulls/x", "/app/octo/repo/pulls/0", "/app/octo/repo/pulls/+7", "/app/octo/repo/pulls/7/files"])
+        {
             assert_eq!(Page::parse(other), Page::Repositories, "{other}");
         }
         assert!(is_sample("https://mek.example/app/?sample") && is_sample("/app/inbox?a=1&sample=1#x"));
@@ -3413,6 +3422,175 @@ mod server {
             settle(&mut rt);
             assert!(texts(&rt).contains("Sample data"), "{size:?}");
             assert!(overflow(&rt, size.0).is_empty(), "{size:?}");
+        }
+    }
+
+    fn pull(number: u64, title: &str) -> wire::Pull {
+        let end = |branch: &str, repository: &str| wire::Branch {
+            branch: branch.into(),
+            commit: "0123456789abcdef".into(),
+            repository: Some(repository.into()),
+        };
+        wire::Pull {
+            number,
+            title: title.into(),
+            author: wire::Author { login: "octo".into(), bot: false },
+            state: "open".into(),
+            base: end("main", "octo/repo"),
+            head: end("fix", "fork/repo"),
+            ..Default::default()
+        }
+    }
+
+    fn pulls(numbers: &[u64], next: Option<&str>) -> wire::Pulls {
+        wire::Pulls { pulls: numbers.iter().map(|&n| pull(n, "a change")).collect(), next: next.map(str::to_owned) }
+    }
+
+    fn detail(body: &str) -> wire::PullDetail {
+        let mut dependency = pull(7, "Bump <b>it</b>");
+        dependency.author = wire::Author { login: "dependabot[bot]".into(), bot: true };
+        dependency.draft = true;
+        wire::PullDetail {
+            pull: dependency,
+            body: body.into(),
+            mergeable: Some(false),
+            commits: 1,
+            changed_files: 2,
+            additions: 10,
+            deletions: 3,
+            ..Default::default()
+        }
+    }
+
+    fn check(name: &str, url: Option<&str>) -> wire::Check {
+        wire::Check {
+            name: name.into(),
+            app: "Actions".into(),
+            conclusion: "timed_out".into(),
+            title: "took too long".into(),
+            url: url.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn checks(checks: Vec<wire::Check>) -> wire::PullChecks {
+        let run = wire::RunDetail { run: run(7), summary: String::new(), jobs: vec![job(1, "test", "failure")] };
+        wire::PullChecks { head: "0123456789abcdef".into(), runs: vec![run], checks, truncated: true }
+    }
+
+    #[test]
+    fn a_repository_leads_to_its_pull_requests_and_their_checks() {
+        let mut rt = open_at((1440.0, 900.0), Page::Runs { repo: "octo/repo".into() });
+        answer(&mut rt, body(&wire::Runs::default()));
+        press(&mut rt, "real-pull-requests");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls".to_owned())));
+        answer(&mut rt, body(&pulls(&[9, 7], Some("2"))));
+        assert!(texts(&rt).contains("#7 a change") && texts(&rt).contains("fork/repo:fix into main"));
+        press(&mut rt, "real-older");
+        answer(&mut rt, Reply::Held(Some(90)));
+        assert!(rt.find("real-older-failed").is_some() && texts(&rt).contains("about 2 minutes") && rt.find("pull-9").is_some());
+        press(&mut rt, "real-older");
+        answer(&mut rt, body(&pulls(&[7, 5], None)));
+        let rows: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("pull-")).collect();
+        assert_eq!(rows, ["pull-9", "pull-7", "pull-5"], "a repeated row is shown once");
+        assert!(rt.find("real-older").is_none());
+
+        press(&mut rt, "pull-7");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/7".to_owned())));
+        answer(&mut rt, body(&detail("## Why\n\n[a](http://x) <img src=x>")));
+        let drawn = texts(&rt);
+        for said in ["Bump <b>it</b>", "Open, a draft · by dependabot[bot] (bot)", "Has conflicts", "1 commit · 2 files · +10 -3"] {
+            assert!(drawn.contains(said), "{said}: {drawn}");
+        }
+        assert!(drawn.contains("Why") && drawn.contains("[a](http://x) <img src=x>"), "as text: {drawn}");
+
+        press(&mut rt, "real-checks");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/7/checks".to_owned())));
+        let others = vec![check("safe", Some("https://ci.example/1")), check("unsafe", Some("javascript:alert(1)")), check("bare", None)];
+        answer(&mut rt, body(&checks(others)));
+        assert!(texts(&rt).contains("timed out") && rt.find("real-truncated").is_some());
+        press(&mut rt, "check-1");
+        press(&mut rt, "check-2");
+        assert!(rt.take_url_requests().is_empty());
+        press(&mut rt, "check-0");
+        assert_eq!(rt.take_url_requests(), ["https://ci.example/1"]);
+        press(&mut rt, "run-7");
+        assert_eq!(real(&rt).page, Page::Run { repo: "octo/repo".into(), run: 7 });
+
+        assert_eq!(
+            real(&rt).requests,
+            [
+                wire::runs(Some("octo/repo"), None),
+                wire::pulls("octo/repo", None, None),
+                wire::pulls("octo/repo", None, Some("2")),
+                wire::pulls("octo/repo", None, Some("2")),
+                wire::pull("octo/repo", 7),
+                wire::pull_checks("octo/repo", 7),
+                wire::run(7),
+            ]
+        );
+    }
+
+    #[test]
+    fn closed_pull_requests_are_their_own_address() {
+        let mut rt = open_at((1440.0, 900.0), Page::Pulls { repo: "octo/repo".into(), closed: false });
+        answer(&mut rt, body(&wire::Pulls::default()));
+        assert!(texts(&rt).contains("No open pull requests."));
+        press(&mut rt, "real-pull-state");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls?state=closed".to_owned())));
+        assert_eq!(real(&rt).requests.last(), Some(&wire::pulls("octo/repo", Some("closed"), None)));
+        let mut merged = pull(3, "done");
+        merged.state = "merged".into();
+        answer(&mut rt, body(&wire::Pulls { pulls: vec![merged], next: Some("2".into()) }));
+        assert!(texts(&rt).contains("merged · by octo"));
+        press(&mut rt, "real-older");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::pulls("octo/repo", Some("closed"), Some("2"))));
+    }
+
+    #[test]
+    fn a_low_budget_says_when_to_try_again() {
+        let envelope = format!(r#"{{"error":{{"code":"{}","message":"later"}}}}"#, wire::GITHUB_BUDGET_LOW);
+        assert_eq!(Reply::answered(503, envelope), Reply::Held(None));
+        let mut rt = open_at((390.0, 844.0), Page::Pull { repo: "octo/repo".into(), number: 7 });
+        for (wait, says) in
+            [(Some(1), "in 1 second."), (Some(45), "in 45 seconds."), (Some(3600), "in about 60 minutes."), (None, "later.")]
+        {
+            answer(&mut rt, Reply::Held(wait));
+            assert!(rt.find("real-held").is_some() && texts(&rt).contains(says), "{says}: {}", texts(&rt));
+            press(&mut rt, "real-retry");
+        }
+        answer(&mut rt, Reply::SignedOut);
+        assert!(rt.find("real-signed-out").is_some());
+    }
+
+    #[test]
+    fn every_pull_request_screen_fits_every_size() {
+        let long = "a-very-long-name-that-goes-on-".repeat(6);
+        let repo = "octo/a-very-long-repository-name-that-goes-on-and-on-and-on".to_owned();
+        let mut heavy = pull(1_234_567, &long);
+        heavy.author.login = long.clone();
+        heavy.head.branch = long.clone();
+        let mut full = detail(&long.repeat(5));
+        full.pull = heavy.clone();
+        full.body_truncated = true;
+        let mut wide = check(&long, Some("https://ci.example/1"));
+        wide.title = long.repeat(2);
+        wide.app = long.clone();
+        let screens = [
+            (Page::Pulls { repo: repo.clone(), closed: true }, body(&wire::Pulls { pulls: vec![heavy], next: Some("2".into()) })),
+            (Page::Pull { repo: repo.clone(), number: 1_234_567 }, body(&full)),
+            (Page::Checks { repo, number: 1_234_567 }, body(&checks(vec![wide]))),
+        ];
+        for &size in SIZES {
+            for (page, reply) in &screens {
+                let mut rt = open_at(size, page.clone());
+                for reply in [reply.clone(), Reply::Held(Some(600))] {
+                    answer(&mut rt, reply);
+                    let over = overflow(&rt, size.0);
+                    assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
+                    press(&mut rt, "real-refresh");
+                }
+            }
         }
     }
 }
