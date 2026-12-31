@@ -1178,6 +1178,11 @@ fn a_fork_reaches_no_secret_and_no_environment() {
             for forbidden in ["secrets:", "environment:", "workflow_run"] {
                 assert!(!has(forbidden), "{name}: {forbidden} belongs in deploy.yml only");
             }
+            // Its permissions, wherever they are: reading the code, and that proof, for the one job.
+            let mut given: Vec<_> =
+                lines.iter().filter(|l| l.ends_with(": write") || l.ends_with(": read") || l.contains("-all")).collect();
+            given.sort_unstable();
+            assert_eq!(given, [&"contents: read", &"contents: read", &"id-token: write"], "bazel.yml's permissions");
         } else {
             for forbidden in ["secrets.", "secrets:", "environment:", "id-token", "workflow_run"] {
                 assert!(!has(forbidden), "{name}: {forbidden} belongs in deploy.yml only");
