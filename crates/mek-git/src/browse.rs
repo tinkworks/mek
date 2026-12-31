@@ -1,5 +1,5 @@
-//! What a person browsing a mirror reads: its branches and tags, one directory of a commit, one file and a page of
-//! commits.
+//! What a person browsing a mirror reads: its branches and tags, one directory of a commit, one file, a page of
+//! commits, and what changed between two ([`Change`], [`Patch`]).
 //!
 //! **Text from a request never reaches git.** A caller picks a ref from [`Store::browse_refs`] and passes its
 //! object id on; every revision given to git here is that id, or one git printed, checked to be hex. A path is
@@ -8,6 +8,10 @@
 //!
 //! **Every read ends.** Each has a deadline, past which git is killed, and a cap on what it may print
 //! ([`Failure`]). These block: call them off the async runtime.
+
+mod diff;
+
+pub use diff::{Change, Patch};
 
 use crate::{Entry, Name, Ref, Store, git, hex};
 use mek_core::clock::Clock;

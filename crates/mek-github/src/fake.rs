@@ -306,6 +306,8 @@ struct State {
     about: BTreeMap<u64, Value>,
     /// Check runs that other Apps posted, as GitHub lists them.
     others: Vec<Value>,
+    /// Each pull request's lists, by its number and the list's path: its files and what was said on it.
+    listed: BTreeMap<(u64, &'static str), Vec<Value>>,
     /// What every answer says is left of the hour's budget, and when the hour ends (Unix seconds).
     remaining: Option<(u64, u64)>,
 }
@@ -454,6 +456,26 @@ impl FakeGithub {
     /// Another App posted `check`, a check run as GitHub lists them, with its `head_sha`.
     pub fn other_check(&self, check: Value) {
         lock(&self.state).others.push(check);
+    }
+
+    /// Pull request `number`'s files, as GitHub lists them.
+    pub fn pull_files(&self, number: u64, files: Vec<Value>) {
+        lock(&self.state).listed.insert((number, "files"), files);
+    }
+
+    /// Someone commented under pull request `number`.
+    pub fn commented(&self, number: u64, comment: Value) {
+        lock(&self.state).listed.entry((number, "issue")).or_default().push(comment);
+    }
+
+    /// Someone reviewed pull request `number`.
+    pub fn reviewed(&self, number: u64, review: Value) {
+        lock(&self.state).listed.entry((number, "reviews")).or_default().push(review);
+    }
+
+    /// Someone commented on pull request `number`'s diff.
+    pub fn commented_on_diff(&self, number: u64, comment: Value) {
+        lock(&self.state).listed.entry((number, "comments")).or_default().push(comment);
     }
 
     /// From now on every answer says `remaining` calls are left until `reset` (Unix seconds).
@@ -982,6 +1004,23 @@ impl State {
         ok(&json!({"total_count": total, "check_runs": runs}))
     }
 
+    /// `/pulls/<n>/files`, `/reviews`, `/comments` and `/issues/<n>/comments` of a pull request, a page of them.
+    fn pull_list(&self, path: &str) -> Option<Answered> {
+        let (path, query) = path.split_once('?')?;
+        let (number, list) = if let Some(rest) = path.strip_prefix("/pulls/") {
+            let (number, list) = rest.split_once('/')?;
+            (number, ["files", "reviews", "comments"].into_iter().find(|l| *l == list)?)
+        } else {
+            (path.strip_prefix("/issues/")?.strip_suffix("/comments")?, "issue")
+        };
+        let number: u64 = number.parse().ok()?;
+        self.pulls.get(&number)?;
+        let (per_page, page) = per_page_and_page(query)?;
+        let listed = self.listed.get(&(number, list)).map_or(&[][..], Vec::as_slice);
+        let listed: Vec<&Value> = listed.iter().skip(page.saturating_sub(1).saturating_mul(per_page)).take(per_page).collect();
+        Some(ok(&json!(listed)))
+    }
+
     /// `/pulls/<number>`, or the open pull requests from a branch, `owner:branch` percent-encoded, as GitHub lists them.
     fn pulls(&self, rest: &str) -> Answered {
         if let Some(number) = rest.strip_prefix('/') {
@@ -1027,6 +1066,11 @@ impl State {
             }
             self.checks.push(body);
             return (StatusCode::CREATED, HeaderMap::new(), b"{}".to_vec());
+        }
+        if *method == Method::GET
+            && let Some(listed) = self.pull_list(path)
+        {
+            return listed;
         }
         if let Some(rest) = path.strip_prefix("/pulls") {
             return self.pulls(rest);
