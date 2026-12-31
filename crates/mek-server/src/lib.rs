@@ -22,6 +22,7 @@ pub mod machine_jobs;
 pub mod mail;
 pub mod people;
 pub mod provenance;
+mod pulls_api;
 mod read_api;
 pub mod requests;
 pub mod runners;

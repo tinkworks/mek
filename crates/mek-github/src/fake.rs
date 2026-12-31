@@ -1,10 +1,10 @@
 //! A GitHub in memory, as strict as the real one about who asks and for what.
 
-use crate::PERMISSIONS;
 use crate::api::{Http, MAX_TREE};
 #[cfg(test)]
 use crate::settings::Repository;
 use crate::settings::Settings;
+use crate::{PERMISSIONS, READ_PERMISSIONS};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -302,6 +302,12 @@ struct State {
     labels: Vec<String>,
     /// The files a compare of two commits on a line lists, by `base...head`: a merge group's change.
     compared: BTreeMap<String, Vec<String>>,
+    /// What a test says of a pull request beyond its commits, field by field as GitHub names them.
+    about: BTreeMap<u64, Value>,
+    /// Check runs that other Apps posted, as GitHub lists them.
+    others: Vec<Value>,
+    /// What every answer says is left of the hour's budget, and when the hour ends (Unix seconds).
+    remaining: Option<(u64, u64)>,
 }
 
 /// Who wrote an issue or a comment.
@@ -381,6 +387,12 @@ fn decoded(segment: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `per_page=N&page=M`, as GitHub bounds them.
+fn per_page_and_page(query: &str) -> Option<(usize, usize)> {
+    let (per_page, page) = query.strip_prefix("per_page=")?.split_once("&page=")?;
+    Some((per_page.parse().ok().filter(|n| (1..=100).contains(n))?, page.parse().ok()?))
+}
+
 fn refused(status: StatusCode) -> Answered {
     (status, HeaderMap::new(), br#"{"message":"refused"}"#.to_vec())
 }
@@ -432,6 +444,21 @@ impl FakeGithub {
     /// `base` and which it left at `merge_base`.
     pub fn pull(&self, number: u64, head: &str, base: &str, merge_base: &str) {
         self.pull_into(DEFAULT_BRANCH, number, head, base, merge_base);
+    }
+
+    /// Says more of pull request `number`: any field of GitHub's pull request, such as `title`, `body` or `user`.
+    pub fn about(&self, number: u64, fields: Value) {
+        lock(&self.state).about.insert(number, fields);
+    }
+
+    /// Another App posted `check`, a check run as GitHub lists them, with its `head_sha`.
+    pub fn other_check(&self, check: Value) {
+        lock(&self.state).others.push(check);
+    }
+
+    /// From now on every answer says `remaining` calls are left until `reset` (Unix seconds).
+    pub fn remaining(&self, remaining: u64, reset: u64) {
+        lock(&self.state).remaining = Some((remaining, reset));
     }
 
     /// Names the branch pull request `number`'s commits are on, so that another can be stacked on it.
@@ -795,6 +822,11 @@ impl FakeGithub {
             state.trouble.pop_front();
             return None;
         }
+        let mut answer = answer;
+        if let Some((remaining, reset)) = state.remaining {
+            answer.1.insert("x-ratelimit-remaining", HeaderValue::from(remaining));
+            answer.1.insert("x-ratelimit-reset", HeaderValue::from(reset));
+        }
         Some(answer)
     }
 }
@@ -838,7 +870,7 @@ impl State {
         if members && self.members_refused {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
         }
-        if !members && (body["repositories"] != json!([name]) || !(asked(PERMISSIONS) || actions || issues)) {
+        if !members && (body["repositories"] != json!([name]) || !(asked(PERMISSIONS) || asked(READ_PERMISSIONS) || actions || issues)) {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
         }
         let token = format!("ghs_FakeInstallationToken{:04}", self.tokens.len());
@@ -874,20 +906,91 @@ impl State {
             Merge::Conflict => (Value::Null, json!(false)),
             Merge::Made(merge) => (json!(merge), json!(true)),
         };
-        ok(&json!({
+        let mut answer = json!({
             "state": state,
             "head": head,
             "base": base,
             "merge_commit_sha": merge,
             "mergeable": mergeable,
             "labels": labels,
-        }))
+        });
+        self.describe(number.parse().unwrap_or_default(), &mut answer);
+        ok(&answer)
+    }
+
+    /// The fields of a pull request that the app shows, with what [`FakeGithub::about`] said in place of them.
+    fn describe(&self, number: u64, pull: &mut Value) {
+        let shown = json!({
+            "number": number,
+            "title": format!("pull {number}"),
+            "body": null,
+            "user": {"login": "octocat", "type": "User"},
+            "draft": false,
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-02T00:00:00Z",
+            "merged_at": null,
+            "closed_at": null,
+            "commits": 1,
+            "changed_files": 2,
+            "additions": 3,
+            "deletions": 4,
+            "comments": 0,
+            "review_comments": 0,
+        });
+        for fields in [Some(&shown), self.about.get(&number)].into_iter().flatten() {
+            for (name, value) in fields.as_object().into_iter().flatten() {
+                pull[name] = value.clone();
+            }
+        }
+    }
+
+    /// `/pulls?state=…`: a page of the open or the closed pull requests, newest first.
+    fn list(&self, open: bool, per_page: usize, page: usize) -> Answered {
+        let listed = self.pulls.iter().rev().filter(|(_, pull)| pull.open == open);
+        let listed: Vec<Value> = listed
+            .skip(page.saturating_sub(1).saturating_mul(per_page))
+            .take(per_page)
+            .map(|(number, pull)| {
+                let from = if pull.fork { "someone/repo" } else { REPOSITORY };
+                let branch = pull.branch.clone().unwrap_or_else(|| format!("pr-{number}"));
+                let mut row = json!({
+                    "state": if pull.open { "open" } else { "closed" },
+                    "head": {"ref": branch, "sha": pull.head, "repo": {"full_name": from}},
+                    "base": {"ref": pull.target, "sha": pull.base, "repo": {"full_name": REPOSITORY}},
+                });
+                self.describe(*number, &mut row);
+                row
+            })
+            .collect();
+        ok(&json!(listed))
+    }
+
+    /// `/commits/{sha}/check-runs?filter=latest` of every App, a page of them.
+    fn all_checks(&self, at: &str, per_page: usize, page: usize) -> Answered {
+        let mut own: Vec<Value> = Vec::new();
+        for (number, check) in self.checks.iter().enumerate().rev().filter(|(_, c)| c["head_sha"] == at) {
+            if own.iter().all(|c| c["name"] != check["name"]) {
+                let mut check = check.clone();
+                check["id"] = json!(number.saturating_add(1));
+                check["app"] = json!({"id": APP_ID, "name": APP_SLUG});
+                own.push(check);
+            }
+        }
+        own.extend(self.others.iter().filter(|c| c["head_sha"] == at).cloned());
+        let total = own.len();
+        let runs: Vec<Value> = own.into_iter().skip(page.saturating_sub(1).saturating_mul(per_page)).take(per_page).collect();
+        ok(&json!({"total_count": total, "check_runs": runs}))
     }
 
     /// `/pulls/<number>`, or the open pull requests from a branch, `owner:branch` percent-encoded, as GitHub lists them.
     fn pulls(&self, rest: &str) -> Answered {
         if let Some(number) = rest.strip_prefix('/') {
             return self.pull_answer(number);
+        }
+        if let Some((state, query)) = rest.strip_prefix("?state=").and_then(|q| q.split_once("&sort=created&direction=desc&"))
+            && let Some((per_page, page)) = per_page_and_page(query)
+        {
+            return self.list(state == "open", per_page, page);
         }
         let Some(head) = rest.strip_prefix("?state=open&head=").and_then(|q| q.strip_suffix("&per_page=10")) else {
             return refused(StatusCode::NOT_FOUND);
@@ -1001,6 +1104,11 @@ impl State {
             let open = open.map(|(n, p)| json!({"number": n, "state": "open", "head": {"sha": p.head}, "merged_at": null}));
             let merged: Vec<Value> = self.merged.get(at).into_iter().map(|n| json!({"number": n, "html_url": format!("https://github.com/{REPOSITORY}/pull/{n}"), "state": "closed", "head": {"sha": ""}, "merged_at": "2026-12-01T00:00:00Z"})).collect();
             return ok(&json!(open.chain(merged).collect::<Vec<_>>()));
+        }
+        if let Some((at, query)) = path.strip_prefix("/commits/").and_then(|p| p.split_once("/check-runs?filter=latest&"))
+            && let Some((per_page, page)) = per_page_and_page(query)
+        {
+            return self.all_checks(at, per_page, page);
         }
         self.check_runs(path)
     }

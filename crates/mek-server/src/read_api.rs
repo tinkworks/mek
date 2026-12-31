@@ -143,12 +143,17 @@ pub(crate) async fn run(_: SignedIn, State(state): State<AppState>, Path(run): P
         Ok(listed) => listed,
         Err(response) => return response,
     };
+    json(run_detail(&listed))
+}
+
+/// A run with its jobs, as the app has it.
+pub(crate) fn run_detail(listed: &Listed) -> wire::RunDetail {
     let open = listed.run.outcome.is_none();
-    json(wire::RunDetail {
+    wire::RunDetail {
         run: run_row(&listed.run, listed.times),
         summary: listed.run.summary.clone().unwrap_or_default(),
         jobs: listed.jobs.iter().map(|(job, times)| job_row(job, *times, open)).collect(),
-    })
+    }
 }
 
 pub(crate) async fn log(_: SignedIn, State(state): State<AppState>, Path((run, job)): Path<(String, String)>) -> Response {

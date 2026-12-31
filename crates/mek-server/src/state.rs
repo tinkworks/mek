@@ -132,6 +132,8 @@ pub(crate) struct Inner {
     pub checks: Option<ChecksApi>,
     pub runs: Option<Arc<dyn mek_runs::Store>>,
     pub code: Option<Arc<crate::code_api::CodeApi>>,
+    /// The turns of the app's reads of GitHub (`pulls_api`).
+    pub pull_turns: tokio::sync::Semaphore,
     pub accounts: Option<AccountsApi>,
     pub app: Option<std::path::PathBuf>,
     pub machine_jobs: Option<Arc<crate::machine_jobs::Board>>,
@@ -165,6 +167,7 @@ impl AppState {
             checks: cfg.checks,
             runs: cfg.runs,
             code: cfg.code,
+            pull_turns: tokio::sync::Semaphore::new(crate::pulls_api::AT_ONCE),
             accounts: cfg.accounts,
             app: cfg.app,
             machine_jobs: cfg.machine_jobs,

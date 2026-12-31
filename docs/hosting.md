@@ -506,6 +506,16 @@ repository whose `trust` is `local`, and only a platform-neutral one, takes it. 
 `MEK_LOCAL_SIGNERS` to the keys `mek check` signs with, yours and one per agent (`owner=<hex>,agent-1=<hex>`), then `trust` to `local` for that repository
 ([settings.md](settings.md)).
 
+## The app's pull requests
+
+With Cloudflare Access and the GitHub App, `/api/app/repositories/{owner}/{repo}/pulls`, `pulls/{number}` and
+`pulls/{number}/checks` answer an admin from GitHub, read when asked and stored nowhere (`mek_github::pulls`; the
+[README](../README.md#api)'s table). The token only reads (`checks`, `contents` and `pull_requests`), and its calls
+come out of the same hourly budget as the checks', so: an answer is kept in memory for 20 s, GitHub is asked again
+with its `ETag`, four requests read at once, and with fewer than 1,500 calls left in the hour, or while GitHub asks
+to be left alone, only what is kept is answered and the rest is a 503 `github_budget_low` with `Retry-After`.
+Commit statuses (the older API) aren't listed: the App has no permission to read them.
+
 ## Git mirrors
 
 mek keeps a bare copy of each repository of `MEK_GITHUB_REPOSITORIES` under `MEK_GIT_DIR` (`/data/git`),

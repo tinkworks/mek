@@ -37,6 +37,8 @@ mek-provenance.workspace = true
 mek-runs.workspace = true
 mek-settings.workspace = true
 mek-telemetry.workspace = true
+# The app's wire types, which `pulls` answers with.
+mek-ux.workspace = true
 one-unit.workspace = true
 # nagz(): the clippy-parity linter, on the merge's files in memory (#367).
 nagz.workspace = true
