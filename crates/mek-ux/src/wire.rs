@@ -97,6 +97,33 @@ pub fn pull_conversation(repository: &str, number: u64) -> String {
     format!("{REPOSITORIES}/{repository}/pulls/{number}/conversation")
 }
 
+/// `GET`, as a page to go to: signs the admin in to GitHub and comes back to the app.
+pub const GITHUB_SIGN_IN: &str = "/auth/github/start";
+/// `GET`: [`GithubSession`]. A 404 while signing in is off.
+pub const GITHUB_SESSION: &str = "/api/app/github";
+/// `POST`: ends the sign-in; [`SignedOut`].
+pub const GITHUB_SIGN_OUT: &str = "/api/app/github/signout";
+
+/// The header every `POST` under `/api/app/` must carry, with [`ACTION_HEADER_VALUE`], beside
+/// `Content-Type: application/json` and the `Origin` a browser adds.
+pub const ACTION_HEADER: &str = "x-mek-action";
+pub const ACTION_HEADER_VALUE: &str = "1";
+
+/// Whether the admin is signed in to GitHub, and as whom.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubSession {
+    pub signed_in: bool,
+    pub login: Option<String>,
+    /// When the sign-in ends.
+    pub expires_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedOut {
+    /// Whether GitHub ended the token too. `false` leaves it working until it expires, though mek no longer has it.
+    pub ended_at_github: bool,
+}
+
 /// A repository's code route; `repository` is `owner/name`.
 fn code(repository: &str, what: &str, query: &[(&str, Option<&str>)]) -> String {
     let query: Vec<String> = query.iter().filter_map(|(key, value)| value.map(|v| format!("{key}={}", encoded(v)))).collect();

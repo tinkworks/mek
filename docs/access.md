@@ -54,3 +54,49 @@ Once, in this order. `<domain>` is mek's domain, on Cloudflare's DNS.
 7. **Check.** `https://<domain>/admin/` asks you to sign in, then says `Signed in as <email>`.
    `curl -i https://mek.fly.dev/` and `curl -i https://<domain>/` (no cookie) answer 403 and Cloudflare's
    sign-in page.
+
+## Acting as yourself on GitHub
+
+The dashboard can do things on GitHub as the person looking at it: GitHub applies their own rights and names
+them, not mek. For that they sign in to GitHub once more, to a second GitHub App that only acts as people and has
+no private key. mek never uses an installation token for what a person asks.
+
+- **Sign-in** is `/auth/github/start`: GitHub's web flow with a `state` and PKCE, back to
+  `https://<domain>/auth/github/callback`. Both are behind Access like every page, so Access's application has to
+  cover `/auth/github/*`; one for the whole domain, as in the steps below, does.
+- **Nothing is stored on the server.** The person's token is in a `__Host-` cookie in their browser, sealed with
+  AES-256-GCM under a key derived (HKDF-SHA256) from the App's client secret, `HttpOnly`, `Secure`,
+  `SameSite=Strict`, bound to their Access email and to the token's end, 8 hours at most. No refresh token is kept.
+  A sign-in under way is a second cookie, `SameSite=Lax`, for 10 minutes.
+- **Signing out** ends the token at GitHub and takes the cookie away. Changing the client secret ends every
+  sign-in mek holds.
+- **The App's tokens must expire**, or mek refuses the sign-in.
+- **A request that changes something** is a `POST` with `Content-Type: application/json`, the header
+  `x-mek-action: 1` and mek's own `Origin`; anything else is a 403.
+
+| Variable | What | If unset |
+| --- | --- | --- |
+| `MEK_GITHUB_ACTIONS_CLIENT_ID` | the second GitHub App's client id; not a secret | signing in is off: the routes are a 404, and the boot log names the missing variable |
+| `MEK_GITHUB_ACTIONS_CLIENT_SECRET` | its client secret; no default | the same |
+
+It also needs the three variables of Access above and `MEK_PUBLIC_URL` as `https://<domain>`.
+
+### The owner's steps
+
+1. **The App.** GitHub > the organization's settings > Developer settings > GitHub Apps > New GitHub App.
+   - Callback URL: `https://<domain>/auth/github/callback` (mek's own: `https://mekkee.com/auth/github/callback`).
+   - Tick **Expire user authorization tokens**. Leave "Request user authorization during installation" and
+     "Enable Device Flow" unticked.
+   - Webhook: untick **Active**.
+   - Repository permissions: **Contents**, **Pull requests** and **Issues**, each **Read and write**. Nothing
+     else; GitHub adds Metadata: Read.
+   - Installable on **Any account** when the configured repositories have more than one owner (mek's own App,
+     `mek-actions`, is public), else only on this account. Installing it gives nobody a way in: signing in goes
+     through Access.
+2. **Secret.** On the App's page, **Generate a new client secret**. Do not generate a private key.
+3. **Install** the App (Install App) on each organization that owns a repository of `MEK_GITHUB_REPOSITORIES`,
+   for those repositories: a person's token reaches only repositories the App is installed on. mek's own is
+   installed on `tinkworks` and `auto-mobile-oss`.
+4. **mek.** `fly secrets set MEK_GITHUB_ACTIONS_CLIENT_ID=<client id> MEK_GITHUB_ACTIONS_CLIENT_SECRET=<secret> --app mek`.
+5. **Check.** `https://<domain>/auth/github/start` sends you to GitHub and back to `/app/`;
+   `https://<domain>/api/app/github` then names your login.

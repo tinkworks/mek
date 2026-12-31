@@ -38,6 +38,7 @@ mod mirrored;
 mod missed;
 mod nagz;
 pub mod packages;
+pub mod person;
 mod pipeline;
 mod provenance;
 pub mod pulls;

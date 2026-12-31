@@ -133,6 +133,10 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/conversation` | public | the comments, reviews and review threads (path and line) from GitHub, at most 200 of each; as above |
 | `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/files` | public | a page of 50 changed files with additions and deletions (`?after=NEXT`), from mek's git mirror where it has the commits, else from GitHub (a fork); as above |
 | `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/patch` | public | one changed file's hunks (`?path=`, `?page=` as the files page said); a binary file, or a patch over 512 KiB or 10,000 lines, is named and not sent; as above |
+| `GET /auth/github/start` | public | sends an admin signed in through Cloudflare Access to GitHub to sign in, with `state` and PKCE ([docs/access.md](docs/access.md#acting-as-yourself-on-github)); a 404 without Access or `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET`, as the three below |
+| `GET /auth/github/callback` | public | where GitHub sends them back: the sign-in is kept sealed in their browser's cookie and nowhere else, and they land on `/app/`; as above |
+| `GET /api/app/github` | public | whether the admin is signed in to GitHub, and as whom; as above |
+| `POST /api/app/github/signout` | public | ends that sign-in, at GitHub too; only mek's own pages may; as above |
 | `GET /healthz` | public | the process answers; it never asks the database |
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
 | `POST /daemon/blobs/missing` | public | `{"hashes": ["<64hex>", ...]}`: which of the hashes aren't stored; a 404 until `MEK_DAEMON_TOKEN` is set |
