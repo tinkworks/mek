@@ -462,7 +462,7 @@ Of the table's functions, `release`, `checkUnsafe`, `verify`, `dependencyPolicy`
 | `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail, with the `cfg` the call names (rustdoc gets them in `RUSTDOCFLAGS`, not only the compiler); takes the build options below | the toolchain |
-| `test({ codegen, features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)); `codegen: "cranelift"` builds with upstream's Cranelift backend through [brrrlift](https://github.com/tinkworks/brrrlift) instead of LLVM ([cold builds about 27% faster on simee](brrrlift.md)), one published build per toolchain of the image ([pinned by tag and SHA-256](machines.md#move-to-a-new-cranelift-backend)), never sharing a build with it and refused with `on: "mac"` ([why](machines.md#the-image)). **mek doesn't keep a required check on LLVM:** a Cranelift job counts in `mek` like any other, so a repository should keep an LLVM `test()` beside it, or make the Cranelift one [`advisory`](#a-job-that-doesnt-decide-advisory); the check's title and the job's say which jobs were built with Cranelift | nextest |
+| `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)) | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
@@ -563,13 +563,13 @@ simee's `scripts/ci/mek-check.sh ondevice-android` already reads `mek / ondevice
 
 ### A job that doesn't decide: `advisory`
 
-*Built (tinkworks/brrrlift#6, owner 2026-12-21).* A call with `advisory: true` runs and is shown like any other, but
-`mek`'s verdict doesn't count it: a lane to learn from, such as a `test()` on Cranelift beside the required one on LLVM.
+*Built (owner, 2026-12-21).* A call with `advisory: true` runs and is shown like any other, but
+`mek`'s verdict doesn't count it: a lane to learn from, such as the ignored tests beside the required ones.
 
 ```js
 await Promise.all([
   test({ partition: "1/2" }), test({ partition: "2/2" }),
-  test({ codegen: "cranelift", advisory: true }), // its failure leaves `mek` green
+  test({ ignored: "only", advisory: true }), // its failure leaves `mek` green
 ]);
 ```
 
@@ -603,7 +603,7 @@ pass cargo (#163):
 - `xwin`: `false`, with Windows' target only, runs plain cargo: no cargo-xwin, and none of Microsoft's headers and
   libraries. A lint or check links nothing, so that works where no dependency compiles C for the target. Not `rustdoc`'s.
 - `cfg`: names for `--cfg`, on the rustflags of what the call builds (below), such as `simee_no_apple_sdk`.
-- `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `BRRRLIFT*`, `CARGO*`, `RUSTC*`,
+- `env`: the build's environment, by name, such as `LIBSQLITE3_SYS_USE_PKG_CONFIG`. No `CARGO*`, `RUSTC*`,
   `RUSTFLAGS`, `PATH`, `HOME` or `LD_PRELOAD`, and no value with `://`.
 - `incremental`: true or false sets `CARGO_INCREMENTAL` to 1 or 0, which wins over the profile's own; also `test`'s,
   `coverage`'s and `features`'. By default it is on where the job's target directory is kept (a warm slot, a runner's

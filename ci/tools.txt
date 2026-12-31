@@ -8,8 +8,6 @@
 # The formal checks (scripts/verify.sh, docs/verification.md) install their own: tlala is
 # fetched and checked against ci/tools.sha256, and kani-verifier is installed by hand when a crate has harnesses
 # (docs/verification.md).
-# brrrlift is a commit; which build of each Cranelift backend the machine image has is in the names in
-# ci/tools.sha256 (docs/machines.md#move-to-a-new-cranelift-backend).
 #
 # tool                 version   crate on crates.io for `cargo binstall` (- = not through binstall)
 cargo-binstall         1.30.0
@@ -38,4 +36,3 @@ nagz                   0.1.0     -
 go                     1.27.5    -
 uv                     0.5.0     -
 yamllint               1.38.0    -
-brrrlift               cdb74c39947bf0d7527cb91a1ab37ae8c14c3b97 -
