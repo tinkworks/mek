@@ -6,7 +6,7 @@ ARG APP_FROM=app
 # Multi-stage build with BuildKit cache mounts: the cargo registry, git checkouts and target dir
 # persist between builds, so a source-only change recompiles just the workspace crates.
 
-FROM rust:1.100.1-slim-bookworm AS build
+FROM rust:1.100.1-slim-trixie AS build
 # `dist` (thin LTO, 1 CGU) is the smallest; `--build-arg PROFILE=release` builds faster.
 # fly.toml sets both of these for the deployed image.
 ARG PROFILE=dist
@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # build lays the app out without a GPU (`--html`). Its own stage, so it builds beside the wasm. Rune and the
 # rest build at opt-level 0 here, not the 2 that app/Cargo.toml gives a window you use: 214 s on a cold
 # builder where 500 s, and the same HTML byte for byte (docs/hosting.md, "The web app's build").
-FROM rust:1.100.1-slim-bookworm AS first
+FROM rust:1.100.1-slim-trixie AS first
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,id=first-cargo-registry,target=/usr/local/cargo/registry \
@@ -38,10 +38,10 @@ RUN --mount=type=cache,id=first-cargo-registry,target=/usr/local/cargo/registry 
 # The app's web build (app/README.md, "Build"), served under /app/ by `mek serve --app-dir`. Its own
 # stage, so BuildKit builds it beside the server. It takes Rune's `web-build.sh` and `rune` CLI from a
 # checkout of the revision app/Cargo.toml pins, which must name the same one.
-FROM rust:1.100.1-slim-bookworm AS web
+FROM rust:1.100.1-slim-trixie AS web
 ARG RUNE_REV=85ff08c8e227c109537c6e6c2aa177ff53583ddd
 ARG WASM_BINDGEN=0.2.129
-# Python 3.11 (bookworm's) for web-build.sh, with Brotli for app/web/finish.py; git for the Rune
+# Python 3.13 (trixie's) for web-build.sh, with Brotli for app/web/finish.py; git for the Rune
 # checkout and the app's git dependencies.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git python3 python3-brotli \
@@ -80,7 +80,7 @@ FROM ${APP_FROM} AS served
 
 # Debian slim, not distroless: the git mirrors run `git` itself (#51, the owner's choice in #184).
 # Same Debian release as the build image, so /mek links against the same glibc.
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
