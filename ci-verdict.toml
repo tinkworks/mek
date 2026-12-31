@@ -87,6 +87,19 @@ paths = [
     "scripts/verify.sh",
 ]
 
+# `tlala prove` on the core-Lean proofs, a step of `policy` (docs/verification.md).
+[check.lean]
+paths = [
+    ".github/workflows/ci.yml",
+    "ci/tools.sha256",
+    "ci/tools.txt",
+    "docs/verification/provenance-lean/**",
+    "scripts/ci/pinned-binary.sh",
+    "scripts/ci/pinned-lean.sh",
+    "scripts/ci/tools.sh",
+    "scripts/verify.sh",
+]
+
 # pgmig on the migrations a change adds or edits, a step of `policy` (docs/ci.md, "Migrations").
 [check.migrations]
 paths = [

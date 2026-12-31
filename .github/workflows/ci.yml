@@ -142,7 +142,7 @@ jobs:
       - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - run: ci-verdict workflows
       - id: plan
-        run: scripts/ci/verdict.sh plan --check tla --check migrations
+        run: scripts/ci/verdict.sh plan --check tla --check lean --check migrations
         env:
           EVENT: ${{ github.event_name }}
       - id: tools
@@ -171,6 +171,15 @@ jobs:
       - name: TLA+ safety
         if: steps.plan.outputs.tla == 'true'
         run: scripts/verify.sh --require tla
+      # The core-Lean design proof, with `tlala prove`. Lean is 0.7 GB, so only when the proof or its
+      # checker changes (ci-verdict.toml). Not in target/.
+      - name: Lean proof
+        if: steps.plan.outputs.lean == 'true'
+        run: |
+          bin=$(scripts/ci/pinned-lean.sh)
+          PATH="$(dirname "$bin"):$PATH" scripts/verify.sh --require lean
+        env:
+          PINNED_DIR: ${{ runner.temp }}/tools
 
   # The one check to require: red unless each check the plan needs passed. A red push to main also
   # lists the merges since the last green one, and how to find the one that broke it.

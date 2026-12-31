@@ -212,8 +212,9 @@ uses core Lean only. Theorems, all proved with no `sorry` and no axiom beyond Le
 | `content_apply` | tags never change the content an edit produces, so labeling can't change the tree mek compares with the push |
 
 Checked 2026-12-16 with Lean 4.37.0 (elan, `leanprover/lean4:stable`):
-`lean docs/verification/provenance-lean/Provenance.lean`, under 2 s. Lean is not in CI;
-this file has no dependencies so that it stays cheap to keep. The proofs about the code that ships
+`lean docs/verification/provenance-lean/Provenance.lean`, under 2 s. CI checks it with
+`tlala prove` (`scripts/verify.sh lean`), which fails on `sorry` or any other axiom, when the
+proof or what checks it changes; this file has no dependencies so that it stays cheap to keep. The proofs about the code that ships
 are below, under Aeneas.
 
 **Assumed, in both models:** unforgeable signatures; a provider proof that verifies only for bytes
