@@ -1,5 +1,5 @@
 //! The app on mek's server: repositories, a repository's runs, a run's jobs and a job's log, its code
-//! ([`code`]) and its pull requests ([`pulls`]), read from `/api/app/` (`mek_ux::wire`). The web build shows this; the sample screens of the other surfaces are at
+//! ([`code`]), its pull requests ([`pulls`]) and their diffs and conversations ([`diff`]), read from `/api/app/` (`mek_ux::wire`). The web build shows this; the sample screens of the other surfaces are at
 //! `/app/?sample`, and on the desktop, which can't sign in through Cloudflare Access yet.
 //!
 //! mek is read only when a person opens a screen or presses a button: never on a timer, never because a window
@@ -16,8 +16,10 @@ use crate::ui::{self, Btn, Pal, t};
 use crate::{BASE, State};
 
 pub mod code;
+pub mod diff;
 mod pulls;
 pub use code::{Code, Shown};
+pub use diff::{Files, Rows, Talk};
 
 /// The most lines of a log drawn as one text, so no text is too long to lay out.
 const LINES: usize = 100;
@@ -49,6 +51,23 @@ pub enum Page {
     },
     /// The checks on a pull request's head.
     Checks {
+        repo: String,
+        number: u64,
+    },
+    /// The files a pull request changes.
+    Files {
+        repo: String,
+        number: u64,
+    },
+    /// One changed file's diff; `page` is the page of the files that listed it.
+    Diff {
+        repo: String,
+        number: u64,
+        path: String,
+        page: u32,
+    },
+    /// A pull request's comments and reviews.
+    Conversation {
         repo: String,
         number: u64,
     },
@@ -84,6 +103,16 @@ impl Page {
             ["pulls"] => Page::Pulls { repo, closed: query.split('&').any(|p| p == "state=closed") },
             ["pulls", number] => pull(number).map_or(Page::Repositories, |number| Page::Pull { repo, number }),
             ["pulls", number, "checks"] => pull(number).map_or(Page::Repositories, |number| Page::Checks { repo, number }),
+            ["pulls", number, "files"] => pull(number).map_or(Page::Repositories, |number| Page::Files { repo, number }),
+            ["pulls", number, "conversation"] => pull(number).map_or(Page::Repositories, |number| Page::Conversation { repo, number }),
+            ["pulls", number, "diff"] => pull(number).map_or(Page::Repositories, |number| {
+                let value = |key: &str| query.split('&').filter_map(|pair| pair.split_once('=')).find(|(k, _)| *k == key).map(|p| p.1);
+                let page = value("page").and_then(|v| v.parse().ok()).filter(|p| *p > 0).unwrap_or(1);
+                match value("path").and_then(code::decoded).filter(|path| !path.is_empty()) {
+                    Some(path) => Page::Diff { repo, number, path, page },
+                    None => Page::Files { repo, number },
+                }
+            }),
             [] | ["runs"] => Page::Runs { repo },
             ["runs", run] => run.parse().map_or(Page::Repositories, |run| Page::Run { repo, run }),
             ["runs", run, "jobs", job] => match (run.parse(), job.parse()) {
@@ -106,6 +135,11 @@ impl Page {
             Page::Pulls { repo, closed: true } => format!("{BASE}/{repo}/pulls?state=closed"),
             Page::Pull { repo, number } => format!("{BASE}/{repo}/pulls/{number}"),
             Page::Checks { repo, number } => format!("{BASE}/{repo}/pulls/{number}/checks"),
+            Page::Files { repo, number } => format!("{BASE}/{repo}/pulls/{number}/files"),
+            Page::Diff { repo, number, path, page } => {
+                format!("{BASE}/{repo}/pulls/{number}/diff?path={}&page={page}", wire::encoded(path))
+            }
+            Page::Conversation { repo, number } => format!("{BASE}/{repo}/pulls/{number}/conversation"),
             Page::Code { repo, at, view } => code::url(BASE, repo, at.as_deref(), view),
         }
     }
@@ -120,6 +154,9 @@ impl Page {
             Page::Pulls { repo, closed } => wire::pulls(repo, closed.then_some("closed"), None),
             Page::Pull { repo, number } => wire::pull(repo, *number),
             Page::Checks { repo, number } => wire::pull_checks(repo, *number),
+            Page::Files { repo, number } => wire::pull_files(repo, *number, None),
+            Page::Diff { repo, number, path, page } => wire::pull_patch(repo, *number, path, *page),
+            Page::Conversation { repo, number } => wire::pull_conversation(repo, *number),
             Page::Code { repo, at, view } => code::reads(repo, at.as_deref(), view),
         }
     }
@@ -135,6 +172,9 @@ impl Page {
             | Page::Pulls { repo, .. }
             | Page::Pull { repo, .. }
             | Page::Checks { repo, .. }
+            | Page::Files { repo, .. }
+            | Page::Diff { repo, .. }
+            | Page::Conversation { repo, .. }
             | Page::Code { repo, .. } => repo,
         };
         let crumb = |name: String, page: Page| (format!("crumb-{name}"), name, page);
@@ -145,11 +185,16 @@ impl Page {
         if let Page::Log { run, .. } = self {
             up.push(crumb(format!("Run {run}"), Page::Run { repo: repo.clone(), run: *run }));
         }
-        if let Page::Pull { .. } | Page::Checks { .. } = self {
+        if let Page::Pull { .. } | Page::Checks { .. } | Page::Files { .. } | Page::Diff { .. } | Page::Conversation { .. } = self {
             up.push(crumb("Pull requests".to_owned(), Page::Pulls { repo: repo.clone(), closed: false }));
         }
-        if let Page::Checks { number, .. } = self {
+        if let Page::Checks { number, .. } | Page::Files { number, .. } | Page::Diff { number, .. } | Page::Conversation { number, .. } =
+            self
+        {
             up.push(crumb(format!("#{number}"), Page::Pull { repo: repo.clone(), number: *number }));
+        }
+        if let Page::Diff { number, .. } = self {
+            up.push(crumb("Files".to_owned(), Page::Files { repo: repo.clone(), number: *number }));
         }
         if let Page::Code { at, view, .. } = self {
             up.extend(code::above(repo, at.as_deref(), view));
@@ -242,6 +287,9 @@ pub enum Data {
     Pulls(wire::Pulls),
     Pull(Box<wire::PullDetail>),
     Checks(wire::PullChecks),
+    Files(Files),
+    Patch(Box<wire::PullPatch>),
+    Conversation(Box<wire::Conversation>),
 }
 
 impl Data {
@@ -254,8 +302,21 @@ impl Data {
             Page::Pulls { .. } => Data::Pulls(serde_json::from_str(body).ok()?),
             Page::Pull { .. } => Data::Pull(serde_json::from_str(body).ok()?),
             Page::Checks { .. } => Data::Checks(serde_json::from_str(body).ok()?),
+            Page::Files { .. } => Data::Files(Files::new(serde_json::from_str(body).ok()?)),
+            Page::Diff { .. } => Data::Patch(serde_json::from_str(body).ok()?),
+            Page::Conversation { .. } => Data::Conversation(serde_json::from_str(body).ok()?),
             Page::Code { view, .. } => return code::read(view, body),
         })
+    }
+
+    /// The head of the pull request this is of.
+    fn head(&self) -> Option<&str> {
+        match self {
+            Data::Pull(detail) => Some(&detail.pull.head.commit),
+            Data::Files(files) => Some(&files.list.head),
+            Data::Patch(patch) => Some(&patch.head),
+            _ => None,
+        }
     }
 }
 
@@ -283,6 +344,17 @@ pub struct Real {
     pub older: bool,
     /// Why the next page didn't come.
     pub older_failed: Option<String>,
+    /// The head of the pull request last read: the repository, its number and the commit.
+    pub seen: Option<(String, u64, String)>,
+    /// Whether what was just read is of another head than [`Real::seen`].
+    pub moved: bool,
+    /// The conversation read beside a diff.
+    pub talk: Talk,
+    /// The rows of a diff or of the conversation, and a number that changes with them.
+    pub rows: Rows,
+    pub drawn: u64,
+    /// The number of the last request sent.
+    sent: u64,
     pub inbox: Inbox,
     pub waker: Option<Waker>,
     /// When the last reply came, in milliseconds since 1970: what "3 h ago" counts from.
@@ -300,6 +372,12 @@ impl Real {
             asked: 0,
             older: false,
             older_failed: None,
+            seen: None,
+            moved: false,
+            talk: Talk::None,
+            rows: Rows::default(),
+            drawn: 0,
+            sent: 0,
             inbox: Inbox::default(),
             waker: None,
             now_ms: 0,
@@ -309,10 +387,16 @@ impl Real {
     }
 
     fn send(&mut self, path: String) {
-        self.asked += 1;
+        self.asked = self.request(path);
+    }
+
+    /// Sends a request; its number.
+    fn request(&mut self, path: String) -> u64 {
+        self.sent += 1;
         #[cfg(test)]
         self.requests.push(path.clone());
-        send(path, self.asked, self.inbox.clone(), self.waker.clone());
+        send(path, self.sent, self.inbox.clone(), self.waker.clone());
+        self.sent
     }
 
     /// Reads the screen again, from nothing.
@@ -320,7 +404,36 @@ impl Real {
         self.load = Load::Loading;
         self.older = false;
         self.older_failed = None;
+        self.moved = false;
+        self.talk = Talk::None;
+        self.rows = Rows::default();
         self.send(self.page.reads());
+        if let Page::Diff { repo, number, .. } = &self.page {
+            let path = wire::pull_conversation(repo, *number);
+            self.talk = Talk::Asked(self.request(path));
+        }
+    }
+
+    /// Reads the screen again as a person asks: whatever head it is of now is the one being read.
+    pub fn refresh(&mut self) {
+        self.seen = None;
+        self.read();
+    }
+
+    /// Compares what was read with the head last seen, or remembers it. The pull request's own screen is the
+    /// one that says what the head is.
+    fn see(&mut self, data: &Data) {
+        let (Some(head), Page::Pull { repo, number } | Page::Files { repo, number } | Page::Diff { repo, number, .. }) =
+            (data.head(), &self.page)
+        else {
+            return;
+        };
+        match &self.seen {
+            Some((r, n, seen)) if r == repo && n == number && !matches!(self.page, Page::Pull { .. }) => {
+                self.moved |= seen != head;
+            }
+            _ => self.seen = Some((repo.clone(), *number, head.to_owned())),
+        }
     }
 
     /// Reads the page after what is shown: older runs or commits, or more of a directory, of the refs or of the
@@ -331,6 +444,9 @@ impl Real {
             (Page::Runs { repo }, Data::Runs(runs)) => runs.next.map(|before| wire::runs(Some(repo), Some(before))),
             (Page::Pulls { repo, closed }, Data::Pulls(shown)) => {
                 shown.next.as_deref().map(|after| wire::pulls(repo, closed.then_some("closed"), Some(after)))
+            }
+            (Page::Files { repo, number }, Data::Files(files)) => {
+                files.list.next.as_deref().map(|after| wire::pull_files(repo, *number, Some(after)))
             }
             // At the ref that was read, should the address name none.
             (Page::Code { repo, at, .. }, data) => code::next(repo, at.as_deref(), data),
@@ -347,6 +463,21 @@ impl Real {
         let replies = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let mut changed = false;
         for (number, reply) in replies {
+            if self.talk == Talk::Asked(number) {
+                changed = true;
+                self.now_ms = now_ms();
+                let unread = || "Reload for the newest app.".to_owned();
+                match reply {
+                    Reply::Body(body) => {
+                        self.talk = serde_json::from_str(&body).map_or_else(|_| Talk::Failed(unread()), Talk::Read);
+                    }
+                    Reply::SignedOut => self.load = Load::SignedOut,
+                    Reply::Held(wait) => self.talk = Talk::Failed(pulls::held(wait)),
+                    Reply::Unready => self.talk = Talk::Failed("mek's copy of this repository isn't ready.".to_owned()),
+                    Reply::Failed(why) => self.talk = Talk::Failed(why),
+                }
+                continue;
+            }
             if number != self.asked {
                 continue;
             }
@@ -365,6 +496,9 @@ impl Real {
                 Reply::Held(wait) => Err(Load::Held(wait)),
                 Reply::Failed(why) => Err(Load::Failed(why)),
             };
+            if let Ok(data) = &data {
+                self.see(data);
+            }
             match (older, data) {
                 (false, Ok(data)) => self.load = Load::Ready(data),
                 (false, Err(load)) => self.load = load,
@@ -379,6 +513,15 @@ impl Real {
                         pulls::extend(shown, more);
                     }
                 }
+                (true, Ok(Data::Files(more))) => {
+                    if let Load::Ready(Data::Files(shown)) = &mut self.load
+                        && more.list.head == shown.list.head
+                    {
+                        shown.extend(more.list);
+                    } else {
+                        self.moved = true;
+                    }
+                }
                 (true, Ok(more)) => {
                     if let Load::Ready(shown) = &mut self.load {
                         self.older_failed = code::extend(shown, more);
@@ -387,6 +530,10 @@ impl Real {
                 (true, Err(Load::Failed(why))) => self.older_failed = Some(why),
                 (true, Err(load)) => self.load = load,
             }
+        }
+        if changed {
+            self.drawn += 1;
+            diff::lay(self);
         }
         changed
     }
@@ -673,6 +820,9 @@ fn title(page: &Page, load: &Load) -> String {
         (Page::Pulls { closed: true, .. }, _) => "Closed pull requests".to_owned(),
         (Page::Pull { number, .. }, _) => format!("Pull request #{number}"),
         (Page::Checks { number, .. }, _) => format!("Checks of #{number}"),
+        (Page::Files { number, .. }, _) => format!("Files of #{number}"),
+        (Page::Diff { path, .. }, _) => path.rsplit('/').next().unwrap_or(path).to_owned(),
+        (Page::Conversation { number, .. }, _) => format!("Conversation of #{number}"),
         (Page::Code { view, .. }, _) => code::title(view),
     }
 }
@@ -700,7 +850,7 @@ fn head(real: &Real, p: &Pal) -> El {
     }
     let refresh = button("real-refresh", "Refresh", Btn::Secondary, p, |s: &mut State| {
         if let Some(real) = &mut s.real {
-            real.read();
+            real.refresh();
         }
     });
     let bar = row().w_full().gap(ui::sp::X3).center_y().child(t(title(&real.page, &real.load), ui::title(), p.ink).grow(1.0).shrink());
@@ -802,8 +952,12 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
             _ => placeholder(&p),
         },
         Load::Ready(Data::Commits(commits)) => code::commits(real, commits, &p),
-        // Drawn below: it scrolls by itself, so only the lines in view are built.
-        Load::Ready(Data::File(_)) => col(),
+        Load::Ready(Data::Files(files)) => match &real.page {
+            Page::Files { repo, number } => diff::files(real, repo, *number, files, &p),
+            _ => placeholder(&p),
+        },
+        // Drawn below: they scroll by themselves, so only what is in view is built.
+        Load::Ready(Data::File(_) | Data::Patch(_) | Data::Conversation(_)) => col(),
     };
     // The head stays put; what was read scrolls under it, so a log opens at its end with its name in view.
     let width = if matches!(real.page, Page::Log { .. }) { 1100.0 } else { 720.0 };
@@ -815,6 +969,8 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
     let scroll = format!("real-scroll-{}", real.page.url());
     let under = match &real.load {
         Load::Ready(Data::File(shown)) => code::file(real, shown, scroll, &p),
+        Load::Ready(Data::Patch(patch)) => diff::patch(real, patch, scroll, &p),
+        Load::Ready(Data::Conversation(_)) => diff::conversation(real, scroll, &p),
         _ => col()
             .key(scroll)
             .w_full()
