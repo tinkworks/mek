@@ -4095,7 +4095,10 @@ mod server {
         let mut rt = signed_in_pull((1440.0, 900.0));
         hit(&mut rt, "real-method-rebase");
         hit(&mut rt, "real-merge");
-        assert!(posts(&rt).is_empty() && rt.find("real-merge").is_none(), "a second press there merges nothing");
+        press(&mut rt, "real-merge");
+        assert!(posts(&rt).is_empty(), "a second press there merges nothing");
+        let under = |rt: &Runtime<State>, key: &str| rect(rt, key).expect("drawn");
+        assert!(under(&rt, "real-confirm")[1] >= under(&rt, "real-close")[1] + under(&rt, "real-close")[3], "under what asked");
         let asked = texts(&rt);
         for said in ["Merge pull request #7 of octo/repo into main, by rebase and merge?", "head 0123456", "The base is main."] {
             assert!(asked.contains(said), "{said}: {asked}");
@@ -4264,6 +4267,16 @@ mod server {
     #[test]
     fn every_way_to_write_fits_every_size() {
         let long = "a-very-long-name-that-goes-on-".repeat(6);
+        // Done to the state, not by presses: what is under the fold on a phone is measured all the same.
+        let act = |rt: &mut Runtime<State>, what: &dyn Fn(&mut Real)| {
+            rt.update(|s, _| what(s.real.as_mut().expect("the server's screens")));
+            settle(rt);
+        };
+        let fill = |real: &mut Real| {
+            for edit in real.act.drafts.values_mut() {
+                edit.text = "a long line of words ".repeat(40) + &"x".repeat(200);
+            }
+        };
         for &size in SIZES {
             let fits = |rt: &Runtime<State>, what: &str| {
                 let over = overflow(rt, size.0);
@@ -4275,10 +4288,12 @@ mod server {
             heavy.pull.base.branch = long.clone();
             answer(&mut rt, body(&heavy));
             fits(&rt, "a pull request");
-            type_in(&mut rt, &long.repeat(4));
-            hit(&mut rt, "real-merge");
+            act(&mut rt, &fill);
+            fits(&rt, "a comment being written");
+            act(&mut rt, &|real| real.ask(true));
+            assert!(rt.find("real-confirm").is_some());
             fits(&rt, "a merge being asked");
-            hit(&mut rt, "real-confirm");
+            act(&mut rt, &Real::confirmed);
             answer_post(&mut rt, 422, &refusal(wire::GITHUB_REFUSED, &long));
             fits(&rt, "a refusal");
 
@@ -4286,8 +4301,9 @@ mod server {
             answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
             answer(&mut rt, body(&patch("src/a b.rs", Some(PATCH), None)));
             answer_talk(&mut rt, body(&wire::Conversation::default()));
-            press(&mut rt, "pick-p3");
-            type_in(&mut rt, &long.repeat(4));
+            act(&mut rt, &|real| real.comment_on(4, wire::Side::Right));
+            act(&mut rt, &fill);
+            assert!(rt.find("real-send").is_some());
             fits(&rt, "a line comment");
         }
     }

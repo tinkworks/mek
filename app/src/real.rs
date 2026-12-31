@@ -1,5 +1,6 @@
 //! The app on mek's server: repositories, a repository's runs, a run's jobs and a job's log, its code
-//! ([`code`]), its pull requests ([`pulls`]) and their diffs and conversations ([`diff`]), read from `/api/app/` (`mek_ux::wire`). The web build shows this; the sample screens of the other surfaces are at
+//! ([`code`]), its pull requests ([`pulls`]) and their diffs and conversations ([`diff`]), read from `/api/app/` (`mek_ux::wire`), where a pull request can also be acted on ([`act`]).
+//! The web build shows this; the sample screens of the other surfaces are at
 //! `/app/?sample`, and on the desktop, which can't sign in through Cloudflare Access yet.
 //!
 //! mek is read only when a person opens a screen or presses a button: never on a timer, never because a window

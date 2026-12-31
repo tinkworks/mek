@@ -638,35 +638,10 @@ fn method_name(method: wire::MergeMethod) -> &'static str {
 /// Merge and close, or the second question about one of them.
 fn settle(real: &Real, repo: &str, detail: &wire::PullDetail, off: bool, p: &Pal) -> El {
     let number = detail.pull.number;
-    if let Some(confirm) = real.act.confirm.as_ref().filter(|c| c.repo == repo && c.number == number) {
-        let base = &confirm.base;
-        let main = if base == "main" { " The base is main." } else { "" };
-        let (question, yes) = match &confirm.merge {
-            Some((head, method)) => (
-                format!(
-                    "Merge pull request #{number} of {repo} into {base}, by {}? GitHub merges head {} or nothing.{main}",
-                    method_name(*method),
-                    short(head)
-                ),
-                format!("Yes, merge #{number} into {base}"),
-            ),
-            None => (
-                format!("Close pull request #{number} of {repo}, which is into {base}, without merging it?{main}"),
-                format!("Yes, close #{number}"),
-            ),
-        };
-        // Cancel comes first, where the button that asked was: a second press there takes it back.
-        let cancel = button("real-cancel", "Cancel", Btn::Secondary, false, p, on_real(|r| r.act.confirm = None));
-        let yes = button("real-confirm", &yes, Btn::Danger, off, p, on_real(Real::confirmed));
-        return col()
-            .key("real-confirming")
-            .role("group")
-            .label(question.clone())
-            .w_full()
-            .gap(ui::sp::X2)
-            .child(say("real-question", question, p))
-            .child(buttons("real-settle", vec![cancel, yes]));
-    }
+    let confirm = real.act.confirm.as_ref().filter(|c| c.repo == repo && c.number == number);
+    // While one is asked, what asked stays where it was and takes no press: the second yes is under it, so a
+    // double press can't reach it.
+    let held = off || confirm.is_some();
     let methods = [
         ("real-method-squash", "Squash", wire::MergeMethod::Squash),
         ("real-method-merge", "Merge commit", wire::MergeMethod::Merge),
@@ -678,16 +653,56 @@ fn settle(real: &Real, repo: &str, detail: &wire::PullDetail, off: bool, p: &Pal
             let on = real.act.method == method;
             let b = ui::btn(key.to_owned(), label, Btn::Secondary, p).role("radio").a11y_selected(on).label(label);
             let b = if on { b.fill(p.sel) } else { b };
-            row().child(b.on_press(move |s: &mut State| {
-                if let Some(real) = &mut s.real {
-                    real.act.method = method;
-                }
-            }))
+            row().child(if confirm.is_some() {
+                b.disabled(true).opacity(0.45)
+            } else {
+                b.on_press(move |s: &mut State| {
+                    if let Some(real) = &mut s.real {
+                        real.act.method = method;
+                    }
+                })
+            })
         })
         .collect();
-    let merge = button("real-merge", "Merge…", Btn::Secondary, off, p, on_real(|r| r.ask(true)));
-    let close = button("real-close", "Close…", Btn::Danger, off, p, on_real(|r| r.ask(false)));
-    col().w_full().gap(ui::sp::X2).pt(ui::sp::X3).child(buttons("real-methods", methods)).child(buttons("real-settle", vec![merge, close]))
+    let merge = button("real-merge", "Merge…", Btn::Secondary, held, p, on_real(|r| r.ask(true)));
+    let close = button("real-close", "Close…", Btn::Danger, held, p, on_real(|r| r.ask(false)));
+    let mut c = col()
+        .w_full()
+        .gap(ui::sp::X2)
+        .pt(ui::sp::X3)
+        .child(buttons("real-methods", methods))
+        .child(buttons("real-settle", vec![merge, close]));
+    let Some(confirm) = confirm else { return c };
+    let base = &confirm.base;
+    let main = if base == "main" { " The base is main." } else { "" };
+    let (question, yes) = match &confirm.merge {
+        Some((head, method)) => (
+            format!(
+                "Merge pull request #{number} of {repo} into {base}, by {}? GitHub merges head {} or nothing.{main}",
+                method_name(*method),
+                short(head)
+            ),
+            // The question names the branch; a button can't wrap a long one, so it says only `main`.
+            format!("Yes, merge #{number}{}", if base == "main" { " into main" } else { "" }),
+        ),
+        None => (
+            format!("Close pull request #{number} of {repo}, which is into {base}, without merging it?{main}"),
+            format!("Yes, close #{number}"),
+        ),
+    };
+    let cancel = button("real-cancel", "Cancel", Btn::Secondary, false, p, on_real(|r| r.act.confirm = None));
+    let yes = button("real-confirm", &yes, Btn::Danger, off, p, on_real(Real::confirmed));
+    c = c.child(
+        col()
+            .key("real-confirming")
+            .role("group")
+            .label(question.clone())
+            .w_full()
+            .gap(ui::sp::X2)
+            .child(say("real-question", question, p))
+            .child(buttons("real-answers", vec![yes, cancel])),
+    );
+    c
 }
 
 /// The box under a diff or a conversation, which stays put while what is over it scrolls.
