@@ -1,11 +1,16 @@
-//! `GET /api/app/repositories/{owner}/{repo}/pulls...`: a repository's pull requests, one of them and its checks, as
-//! JSON for the app (`mek_ux::wire`), read from GitHub as they are asked (`mek_github::pulls`) and from mek's runs.
+//! `GET /api/app/repositories/{owner}/{repo}/pulls...`: a repository's pull requests, one of them, its checks, its
+//! diff and its conversation, as JSON for the app (`mek_ux::wire`), read from GitHub as they are asked
+//! (`mek_github::pulls`), from mek's runs and, for the diff, from mek's git mirror (`diff`).
 //! Behind the same gate as `read_api`: the routes exist only with Cloudflare Access and the GitHub App, and each
 //! handler asks for the admin.
 //!
 //! Only the repositories mek is configured for are read. A few requests at a time, each with a deadline; nothing is
 //! written to a database and nothing runs on a timer.
 #![deny(clippy::arithmetic_side_effects)]
+
+mod diff;
+
+pub(crate) use diff::{conversation, files, patch};
 
 use crate::error::ApiError;
 use crate::read_api::{SignedIn, no_store, run_detail};
@@ -44,6 +49,7 @@ fn why(refused: &Refused) -> Response {
     match refused {
         Refused::Repository => refuse(StatusCode::NOT_FOUND, "not_found", "mek doesn't serve this repository"),
         Refused::Missing => refuse(StatusCode::NOT_FOUND, "not_found", "no such pull request"),
+        Refused::NoFile => refuse(StatusCode::NOT_FOUND, "not_found", "the pull request doesn't change that file"),
         Refused::TooLarge => refuse(StatusCode::UNPROCESSABLE_ENTITY, "too_large", "too large to read"),
         Refused::Held(wait) => {
             let mut response = refuse(
@@ -183,9 +189,9 @@ mod tests {
 
     const BASE: &str = "/api/app/repositories/octo/repo/pulls";
 
-    struct Served {
-        app: Router,
-        github: Arc<FakeGithub>,
+    pub(super) struct Served {
+        pub(super) app: Router,
+        pub(super) github: Arc<FakeGithub>,
     }
 
     /// Pull requests 1 to 25 open and 30 closed; a run of pull request 1 on its head, and one of another pull
@@ -233,7 +239,7 @@ mod tests {
         Served { app: router(AppState::new(config)), github }
     }
 
-    async fn get(app: &Router, path: &str, token: Option<&str>) -> (StatusCode, Option<String>, Value) {
+    pub(super) async fn get(app: &Router, path: &str, token: Option<&str>) -> (StatusCode, Option<String>, Value) {
         let mut req = Request::builder().uri(path);
         if let Some(token) = token {
             req = req.header(crate::access::HEADER, token);

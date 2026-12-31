@@ -130,6 +130,9 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/app/repositories/{owner}/{repo}/pulls` | public | a page of 20 pull requests from GitHub, newest first (`?state=open` or `closed`, `?after=NEXT`); only for an admin signed in through Cloudflare Access, only for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 without Access or the GitHub App, a 503 `github_budget_low` while the installation's hourly budget is kept for runs, as the two below |
 | `GET /api/app/repositories/{owner}/{repo}/pulls/{number}` | public | one pull request: title, description as text, author, branches, draft, mergeable, counts; as above |
 | `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/checks` | public | mek's runs of the pull request on its head, and GitHub's other check runs there; as above |
+| `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/conversation` | public | the comments, reviews and review threads (path and line) from GitHub, at most 200 of each; as above |
+| `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/files` | public | a page of 50 changed files with additions and deletions (`?after=NEXT`), from mek's git mirror where it has the commits, else from GitHub (a fork); as above |
+| `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/patch` | public | one changed file's hunks (`?path=`, `?page=` as the files page said); a binary file, or a patch over 512 KiB or 10,000 lines, is named and not sent; as above |
 | `GET /healthz` | public | the process answers; it never asks the database |
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
 | `POST /daemon/blobs/missing` | public | `{"hashes": ["<64hex>", ...]}`: which of the hashes aren't stored; a 404 until `MEK_DAEMON_TOKEN` is set |

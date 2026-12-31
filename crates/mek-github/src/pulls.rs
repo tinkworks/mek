@@ -5,6 +5,11 @@
 //! `APP_FLOOR` calls left, or while GitHub asks to be left alone, only what is kept is answered.
 //! Nothing runs on a timer.
 
+mod conversation;
+mod files;
+
+pub use files::{FILE_PAGES, FILES_PAGE, MAX_PATCH, MAX_PATCH_LINES};
+
 use crate::READ_PERMISSIONS;
 use crate::api::{Answers, Error, Github, InstallationApi, MAX_ANSWER};
 use crate::settings::Repository;
@@ -44,6 +49,8 @@ pub enum Refused {
     Repository,
     #[error("GitHub has no such pull request")]
     Missing,
+    #[error("the pull request doesn't change that file")]
+    NoFile,
     /// The budget is kept for runs, or GitHub asked to be left alone, for this long.
     #[error("GitHub's budget is low for {0:?}")]
     Held(Duration),
@@ -73,6 +80,9 @@ enum Key {
     List(String, bool, u32),
     One(String, u64),
     Checks(String, String),
+    MergeBase(String, String, String),
+    Files(String, u64, String, u32),
+    Conversation(String, u64),
 }
 
 #[derive(Clone)]
@@ -80,6 +90,9 @@ enum Value {
     List(Arc<wire::Pulls>),
     One(Arc<wire::PullDetail>),
     Checks(Arc<Checks>),
+    MergeBase(Arc<str>),
+    Files(Arc<wire::PullFiles>),
+    Conversation(Arc<wire::Conversation>),
 }
 
 #[derive(Default)]
@@ -172,9 +185,12 @@ fn branch(end: End) -> wire::Branch {
     }
 }
 
+fn author(user: Option<User>) -> wire::Author {
+    user.map_or_else(wire::Author::default, |user| wire::Author { login: cut(&user.login, MAX_LINE), bot: user.kind == "Bot" })
+}
+
 fn row(pull: Listed) -> wire::Pull {
-    let author =
-        pull.user.map_or_else(wire::Author::default, |user| wire::Author { login: cut(&user.login, MAX_LINE), bot: user.kind == "Bot" });
+    let author = author(pull.user);
     let state = match (pull.state.as_str(), &pull.merged_at) {
         (_, Some(_)) => "merged",
         ("open", None) => "open",

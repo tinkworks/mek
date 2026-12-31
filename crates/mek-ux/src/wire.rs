@@ -6,7 +6,9 @@
 //! a tag), never a commit id; left out, it is the default. While mek has no mirror to read they answer 503 with the
 //! code [`MIRROR_UNREADY`].
 //!
-//! Its pull request routes are read from GitHub as they are asked: [`pulls`], [`pull`] and [`pull_checks`]. They
+//! Its pull request routes are read from GitHub as they are asked: [`pulls`], [`pull`], [`pull_checks`] and
+//! [`pull_conversation`]. [`pull_files`] and [`pull_patch`] are read from the mirror where it has the commits, and
+//! from GitHub where it hasn't, as for a fork. They
 //! answer 503 with the code [`GITHUB_BUDGET_LOW`] while GitHub's hourly budget is kept for runs.
 //!
 //! A conclusion is `success`, `failure`, `neutral` or `running`. Times are milliseconds since the Unix epoch.
@@ -78,6 +80,21 @@ pub fn pull(repository: &str, number: u64) -> String {
 /// `GET`: the checks on a pull request's head.
 pub fn pull_checks(repository: &str, number: u64) -> String {
     format!("{REPOSITORIES}/{repository}/pulls/{number}/checks")
+}
+
+/// `GET`: the files a pull request changes, a page of them; `?after=<next>`.
+pub fn pull_files(repository: &str, number: u64, after: Option<&str>) -> String {
+    code(repository, &format!("pulls/{number}/files"), &[("after", after)])
+}
+
+/// `GET`: one changed file's hunks; `?path=` and `?page=`, the [`PullFiles::page`] that listed it.
+pub fn pull_patch(repository: &str, number: u64, path: &str, page: u32) -> String {
+    code(repository, &format!("pulls/{number}/patch"), &[("path", Some(path)), ("page", Some(&page.to_string()))])
+}
+
+/// `GET`: a pull request's comments, reviews and review threads.
+pub fn pull_conversation(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/conversation")
 }
 
 /// A repository's code route; `repository` is `owner/name`.
@@ -334,6 +351,109 @@ pub struct Check {
     pub ended_ms: Option<i64>,
 }
 
+/// A page of the files a pull request changes, since it and its base branch met.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullFiles {
+    /// The head commit these are of.
+    pub head: String,
+    /// The commit they are compared with, when the mirror answered; `None` from GitHub's list.
+    pub merge_base: Option<String>,
+    /// How many files the pull request changes, as GitHub counts them.
+    pub total: u64,
+    /// This page's number, from 1: [`pull_patch`] takes it.
+    pub page: u32,
+    pub files: Vec<PullFile>,
+    /// What to pass as `after` for the files after these; `None` when these are the last.
+    pub next: Option<String>,
+    /// Whether there are more files than any page lists.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullFile {
+    pub path: String,
+    /// The earlier name of a renamed or copied file.
+    pub previous_path: Option<String>,
+    /// `added`, `removed`, `modified`, `renamed`, `copied` or `changed` (a file that became a link, and the like).
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    /// No lines to count: a binary file. GitHub's list says the same of an empty file and of a change of mode alone.
+    pub binary: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullPatch {
+    /// The head commit this is of.
+    pub head: String,
+    pub file: PullFile,
+    /// The hunks, from the first `@@`, empty when no line changed; `None` when they aren't sent. Text, never HTML.
+    pub patch: Option<String>,
+    /// Why they aren't: `binary` or `too_large`.
+    pub omitted: Option<String>,
+}
+
+/// What was said on a pull request. Bodies are Markdown as written, to be shown as text, never as HTML.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    /// The comments under the description, oldest first.
+    pub comments: Vec<Comment>,
+    /// Oldest first.
+    pub reviews: Vec<Review>,
+    /// The comments on the diff, by thread, the oldest thread first.
+    pub threads: Vec<Thread>,
+    /// Whether GitHub has more than are here.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: u64,
+    pub author: Author,
+    pub body: String,
+    /// Whether only its beginning is here.
+    pub body_truncated: bool,
+    pub created_ms: Option<i64>,
+    pub updated_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    pub id: u64,
+    pub author: Author,
+    /// `approved`, `changes_requested`, `commented` or `dismissed`.
+    pub state: String,
+    pub body: String,
+    pub body_truncated: bool,
+    /// The head it was made on.
+    pub commit: String,
+    pub submitted_ms: Option<i64>,
+}
+
+/// A thread of comments on one place in the diff. Whether it is resolved is not read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub path: String,
+    /// The last line it is on, in the file at the head (`side` `right`) or at the merge base (`left`); `None` for a
+    /// thread on a whole file, and once the diff no longer has the line.
+    pub line: Option<u64>,
+    /// The first line, when it is on more than one.
+    pub start_line: Option<u64>,
+    /// The same two as they were in `commit`.
+    pub original_line: Option<u64>,
+    pub original_start_line: Option<u64>,
+    /// `left` or `right`.
+    pub side: String,
+    /// Whether it is on the file and not on a line.
+    pub on_file: bool,
+    /// Whether the diff no longer has its line.
+    pub outdated: bool,
+    /// The commit it was written on.
+    pub commit: String,
+    /// The first comment and its replies.
+    pub comments: Vec<Comment>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +468,9 @@ mod tests {
         assert_eq!(pulls("o/r", Some("closed"), Some("2")), "/api/app/repositories/o/r/pulls?state=closed&after=2");
         assert_eq!(pull("o/r", 7), "/api/app/repositories/o/r/pulls/7");
         assert_eq!(pull_checks("o/r", 7), "/api/app/repositories/o/r/pulls/7/checks");
+        assert_eq!(pull_files("o/r", 7, Some("2")), "/api/app/repositories/o/r/pulls/7/files?after=2");
+        assert_eq!(pull_patch("o/r", 7, "a b&c", 1), "/api/app/repositories/o/r/pulls/7/patch?path=a%20b%26c&page=1");
+        assert_eq!(pull_conversation("o/r", 7), "/api/app/repositories/o/r/pulls/7/conversation");
         assert_eq!(refs("o/r", None), "/api/app/repositories/o/r/refs");
         assert_eq!(tree("o/r", None, "", None), "/api/app/repositories/o/r/tree");
         assert_eq!(file("o/r", Some("a&b"), "d/x y+%.é"), "/api/app/repositories/o/r/file?ref=a%26b&path=d/x%20y%2B%25.%C3%A9");

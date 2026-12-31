@@ -54,6 +54,30 @@ impl CodeApi {
     pub fn new(store: Store, repositories: &[String], clock: SharedClock) -> CodeApi {
         CodeApi { store, repositories: repositories.to_vec(), clock, turns: Arc::new(Semaphore::new(AT_ONCE)) }
     }
+
+    /// Runs `work` on the mirror of `repository` under the same limits as the code routes; `None` when the
+    /// repository isn't configured or has no mirror, or no turn came: the caller has another source.
+    pub(crate) async fn with_mirror<T: Send + 'static>(
+        self: &Arc<CodeApi>,
+        repository: &str,
+        work: impl FnOnce(&Store, &Name, Deadline<'_>) -> T + Send + 'static,
+    ) -> Option<T> {
+        let name = self.repositories.iter().find(|r| *r == repository).and_then(|r| Name::parse(r))?;
+        let turn = tokio::time::timeout(TURN, self.turns.clone().acquire_owned()).await.ok()?.ok()?;
+        let code = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            if !code.store.path(&name).join("HEAD").is_file() {
+                return None;
+            }
+            let now = code.clock.now();
+            let deadline = Deadline { clock: &*code.clock, at: now.checked_add(GIT_LIMIT).unwrap_or(now) };
+            Some(work(&code.store, &name, deadline))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 }
 
 /// Why there is no answer.

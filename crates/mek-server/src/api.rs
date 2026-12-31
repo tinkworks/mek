@@ -86,6 +86,9 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
     app.route("/api/app/repositories/{owner}/{repo}/pulls", get(crate::pulls_api::pulls))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}", get(crate::pulls_api::pull))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/checks", get(crate::pulls_api::checks))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/conversation", get(crate::pulls_api::conversation))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/files", get(crate::pulls_api::files))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
 }
 
 /// The app's routes under a repository: [`code_routes`] only with mirrors, [`pull_routes`] only with the GitHub App.
@@ -197,6 +200,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 /// - `GET /api/app/repositories/{owner}/{repo}/pulls`, `.../pulls/{number}` and `.../pulls/{number}/checks` read a
 ///   configured repository's pull requests from GitHub for the app, only with Access and the GitHub App
 ///   (`pulls_api`)
+/// - `GET .../pulls/{number}/files`, `.../patch` and `.../conversation` answer its diff (from the git mirror where
+///   it has the commits, else from GitHub) and what was said on it, behind the same
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the
