@@ -1524,6 +1524,7 @@ fn on_url(s: &mut State, url: &str, tx: &mut Tx) {
         let page = real::Page::parse(url);
         if page != real.page {
             real::show(s, page);
+            real::keep_focus(tx);
         }
         return;
     }
