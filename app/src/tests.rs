@@ -4135,6 +4135,68 @@ mod server {
         assert!(texts(&rt).contains("Merged as abcdef0.") && rt.find("real-merge").is_none() && rt.find("real-reopen").is_none());
     }
 
+    fn focused(rt: &Runtime<State>) -> String {
+        rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key).unwrap_or_default()
+    }
+
+    /// A Space, pressed and let go, on whatever has the focus.
+    fn space(rt: &mut Runtime<State>) {
+        let key = KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() };
+        rt.key(key.clone());
+        rt.key_up(key);
+        settle(rt);
+    }
+
+    #[test]
+    fn a_space_after_asking_or_cancelling_sends_nothing() {
+        for (asker, asked) in [("real-merge", "Merge pull request #7"), ("real-close", "Close pull request #7")] {
+            // With a draft typed, a focus on the wrong button would post it.
+            let mut rt = signed_in_pull((1440.0, 900.0));
+            type_in(&mut rt, "a draft");
+
+            hit(&mut rt, asker);
+            assert_eq!(focused(&rt), "real-cancel", "{asker}");
+            space(&mut rt);
+            assert!(posts(&rt).is_empty() && real(&rt).act.confirm.is_none(), "{asker}: Space on Cancel takes it back");
+            assert_eq!(focused(&rt), asker, "back on what asked");
+            space(&mut rt);
+            assert!(texts(&rt).contains(asked) && focused(&rt) == "real-cancel", "it asks again, no more");
+            space(&mut rt);
+            assert!(posts(&rt).is_empty() && focused(&rt) == asker);
+
+            hit(&mut rt, asker);
+            hit(&mut rt, "real-cancel");
+            for _ in 0..3 {
+                space(&mut rt);
+                assert!(posts(&rt).is_empty(), "{asker}: Cancel, then Space");
+            }
+        }
+    }
+
+    #[test]
+    fn a_space_after_a_write_sends_nothing_more() {
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        type_in(&mut rt, "a draft");
+        hit(&mut rt, "real-merge");
+        hit(&mut rt, "real-confirm");
+        assert_eq!(focused(&rt), "real-refresh");
+        answer_post(&mut rt, 422, &refusal(wire::GITHUB_REFUSED, "no"));
+        assert_eq!(focused(&rt), "real-refresh", "the answer moves it nowhere");
+        space(&mut rt);
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&open_detail()));
+        space(&mut rt);
+        assert_eq!(posts(&rt).len(), 1);
+
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&open_detail()));
+        hit(&mut rt, "real-comment");
+        space(&mut rt);
+        answer_post(&mut rt, 200, r#"{"id":1}"#);
+        space(&mut rt);
+        assert_eq!(posts(&rt).len(), 2);
+    }
+
     #[test]
     fn closing_is_asked_twice_and_a_closed_one_reopens() {
         let mut rt = signed_in_pull((1024.0, 700.0));
@@ -4174,6 +4236,14 @@ mod server {
             assert!(posts(&rt).len() == 1 && real(&rt).act.confirm.is_none(), "nothing more is sent");
             assert_eq!(typed(&rt), ["once"]);
 
+            // The pull request's screen shows no comment, so reading it says nothing of this one.
+            hit(&mut rt, "real-reload");
+            answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+            answer(&mut rt, body(&open_detail()));
+            assert!(texts(&rt).contains("may or may not") && texts(&rt).contains("Read the conversation"));
+            hit(&mut rt, "real-comment");
+            assert_eq!(posts(&rt).len(), 1);
+
             // Another screen of it, not yet read, is no freer.
             hit(&mut rt, "real-conversation");
             press(&mut rt, "real-comment");
@@ -4190,6 +4260,32 @@ mod server {
             press(&mut rt, "real-comment");
             assert_eq!(posts(&rt).len(), 2, "a person, having looked");
         }
+    }
+
+    #[test]
+    fn an_unknown_approval_or_merge_is_settled_by_the_screen_that_shows_it() {
+        let lost = || Reply::Failed("mek didn't answer.".into());
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-approve");
+        answer_write(&mut rt, lost());
+        hit(&mut rt, "real-reload");
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&open_detail()));
+        assert!(texts(&rt).contains("may or may not"), "no review shows here");
+        hit(&mut rt, "real-conversation");
+        answer(&mut rt, body(&wire::Conversation::default()));
+        assert!(!texts(&rt).contains("may or may not"));
+
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-merge");
+        hit(&mut rt, "real-confirm");
+        answer_write(&mut rt, lost());
+        hit(&mut rt, "real-conversation");
+        answer(&mut rt, body(&wire::Conversation::default()));
+        assert!(texts(&rt).contains("Look at the pull request again"), "no merge shows here");
+        press(&mut rt, "crumb-#7");
+        answer(&mut rt, body(&open_detail()));
+        assert!(!texts(&rt).contains("may or may not") && posts(&rt).len() == 1);
     }
 
     #[test]
@@ -4221,6 +4317,7 @@ mod server {
         assert!(rt.find("real-draft").is_none() && rt.find("real-send").is_none());
 
         press(&mut rt, "reply-31");
+        assert!(texts(&rt).contains("Reply to octo's thread on line 4: “why?”"));
         type_in(&mut rt, "because");
         press(&mut rt, "real-send");
         press(&mut rt, "real-send");
@@ -4231,9 +4328,17 @@ mod server {
 
         // The line taken out is the old file's, the added one the new.
         press(&mut rt, "pick-p2");
-        assert!(texts(&rt).contains("Comment on line 4 before the change, at head 0123456"));
+        assert!(texts(&rt).contains("Comment on line 4 before the change, at head 0123456: “old <b>”"));
         press(&mut rt, "pick-p3");
+        assert!(texts(&rt).contains("Comment on line 4, at head 0123456: “new [a](http://x)”"));
         type_in(&mut rt, "here");
+        // Each line has its own box: what was typed doesn't follow to another.
+        press(&mut rt, "pick-p2");
+        assert!(!texts(&rt).contains("here"));
+        press(&mut rt, "real-send");
+        assert!(posts(&rt).len() == 1 && texts(&rt).contains("Write something first."));
+        press(&mut rt, "pick-p3");
+        assert!(texts(&rt).contains("here"));
         // Read again with another head: the line picked is dropped, the text is not.
         press(&mut rt, "real-refresh");
         assert!(rt.find("real-send").is_none());

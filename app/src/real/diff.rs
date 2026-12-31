@@ -5,10 +5,10 @@
 //! Paths, patches, names and bodies are strangers' text: all of it is drawn as text.
 
 use mek_ux::wire;
-use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
 
 use super::code::{CHAR_W, LINE_CHARS, LINE_H, entry, more, spread};
-use super::{LINES, Load, Page, Real, act, ago, button, joined, note};
+use super::{LINES, Load, Page, Real, act, ago, joined, note};
 use crate::State;
 use crate::marks::{self, Kind};
 use crate::ui::{self, Btn, Pal, t};
@@ -293,11 +293,15 @@ pub(super) fn moved(real: &Real, p: &Pal) -> Option<El> {
             .gap(ui::sp::X2)
             .pb(ui::sp::X2)
             .child(ui::para("The pull request moved: this is of another head than the one you were reading.", p.ink))
-            .child(button("real-moved-refresh", "Refresh", Btn::Secondary, p, |s: &mut State| {
-                if let Some(real) = &mut s.real {
-                    real.refresh();
-                }
-            }))
+            // The button goes with the screen read again, so the focus goes to the one that stays.
+            .child(row().child(ui::btn("real-moved-refresh".to_owned(), "Refresh", Btn::Secondary, p).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    if let Some(real) = &mut s.real {
+                        real.refresh();
+                        tx.focus(act::REFRESH, true);
+                    }
+                },
+            )))
     })
 }
 

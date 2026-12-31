@@ -3,10 +3,13 @@
 //!
 //! The rules, which `src/tests.rs` holds to:
 //! - A write is sent once, never again by the app. One is out at a time, and no button sends another meanwhile.
-//! - It names the head and the base of what is on screen when the button is pressed, never ones read for it.
+//! - A review, a comment on a line and a merge name the head on screen when the button is pressed, never one read
+//!   for them, and a merge the base too. Closing and reopening name neither.
 //! - A merge and a close are asked a second time, naming the pull request, the base branch and the method.
-//! - When mek or GitHub didn't say whether it happened, the pull request takes no write until it has been read
-//!   again. What was typed is kept unless GitHub took it.
+//! - When mek or GitHub didn't say whether it happened, the pull request takes no write until the screen that would
+//!   show it has been read again ([`Settles`]). What was typed is kept unless GitHub took it.
+//! - No button that sends ever has the focus unless a person put it there: one that goes away or stops taking
+//!   presses would leave it on whatever is next to it, where a Space sends.
 //! - While signing in is off (a 404), there is nothing here at all.
 
 use std::collections::HashMap;
@@ -14,7 +17,8 @@ use std::collections::HashMap;
 use mek_ux::wire;
 use rune::{El, TextEdit, Tx, auto_grow, col, row, text_input};
 
-use super::{Data, Load, Page, Real, Reply, short};
+use super::diff::What;
+use super::{Data, Load, Page, Real, Reply, Talk, short};
 use crate::State;
 use crate::ui::{self, Btn, Pal};
 
@@ -37,8 +41,8 @@ pub enum Draft {
     Pull { repo: String, number: u64 },
     /// A reply in the thread whose first comment this is.
     Reply { repo: String, number: u64, comment: u64 },
-    /// A comment on a line of this file.
-    Line { repo: String, number: u64, path: String },
+    /// A comment on this line of this file; `before` the change or after it.
+    Line { repo: String, number: u64, path: String, line: u64, before: bool },
 }
 
 /// What the box under a diff is writing.
@@ -77,6 +81,17 @@ pub enum Kind {
     SetOpen(bool),
 }
 
+/// The screen whose read shows whether a write happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settles {
+    /// Merged, closed or reopened: the pull request's own.
+    Pull,
+    /// A comment or a review.
+    Conversation,
+    /// A reply or a line comment: that file's diff, with its threads.
+    Diff(String),
+}
+
 /// The write that is out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Out {
@@ -85,6 +100,7 @@ pub struct Out {
     pub repo: String,
     pub number: u64,
     pub kind: Kind,
+    pub settles: Settles,
     /// The text sent and its box, which is emptied only if GitHub takes it.
     pub sent: Option<(Draft, String)>,
 }
@@ -98,6 +114,7 @@ pub enum Notice {
     /// It may or may not have happened. `after` is the last request sent by then: only a later read can show.
     Unknown {
         after: u64,
+        settles: Settles,
     },
 }
 
@@ -125,6 +142,8 @@ pub struct Act {
     pub method: wire::MergeMethod,
     pub confirm: Option<Confirm>,
     pub out: Option<Out>,
+    /// The key of the element the last press moves the focus to.
+    pub focus: Option<&'static str>,
     pub notices: HashMap<(String, u64), Notice>,
     /// Every `POST`, its path and body.
     #[cfg(test)]
@@ -261,7 +280,7 @@ impl Real {
                 Notice::Refused("GitHub's sign-in is over: nothing was done. Sign in again.".to_owned())
             }
             Came::Refused(why) => Notice::Refused(why),
-            Came::Unknown => Notice::Unknown { after: self.sent },
+            Came::Unknown => Notice::Unknown { after: self.sent, settles: out.settles },
         };
         let changed = matches!(out.kind, Kind::Merge | Kind::SetOpen(_)) && matches!(notice, Notice::Done(_));
         let shown = pull_of(&self.page) == Some((out.repo.as_str(), out.number));
@@ -272,11 +291,16 @@ impl Real {
         }
     }
 
-    /// A screen of a pull request was read by request `number`: what it shows settles an unknown outcome.
+    /// A screen of a pull request was read by request `number`: it settles an unknown outcome that it shows.
     pub(super) fn act_seen(&mut self, number: u64) {
         let Some((repo, pull)) = pull_of(&self.page) else { return };
+        let shows = match &self.page {
+            Page::Conversation { .. } => Settles::Conversation,
+            Page::Diff { path, .. } => Settles::Diff(path.clone()),
+            _ => Settles::Pull,
+        };
         let key = (repo.to_owned(), pull);
-        if matches!(self.act.notices.get(&key), Some(Notice::Unknown { after }) if number > *after) {
+        if matches!(self.act.notices.get(&key), Some(Notice::Unknown { after, settles }) if number > *after && *settles == shows) {
             self.act.notices.remove(&key);
         }
     }
@@ -304,8 +328,15 @@ impl Real {
         let Ok(body) = body else { return };
         self.act.confirm = None;
         self.act.notices.remove(&(repo.clone(), number));
+        let settles = match (kind, &self.page) {
+            (Kind::Reply | Kind::Line, Page::Diff { path, .. }) => Settles::Diff(path.clone()),
+            (Kind::Merge | Kind::SetOpen(_), _) => Settles::Pull,
+            _ => Settles::Conversation,
+        };
         let asked = self.send_post(path, body);
-        self.act.out = Some(Out { asked, repo, number, kind, sent });
+        self.act.out = Some(Out { asked, repo, number, kind, settles, sent });
+        // The button pressed stops taking presses.
+        self.act.focus = Some(REFRESH);
     }
 
     fn send_post(&mut self, path: String, body: String) -> u64 {
@@ -407,6 +438,20 @@ impl Real {
             base: detail.pull.base.branch.clone(),
             merge: merge.then(|| (detail.pull.head.commit.clone(), self.act.method)),
         });
+        self.act.focus = Some("real-cancel");
+    }
+
+    /// Takes the question back, and the focus to what asked it.
+    fn cancel(&mut self) {
+        if let Some(confirm) = self.act.confirm.take() {
+            self.act.focus = Some(if confirm.merge.is_some() { "real-merge" } else { "real-close" });
+        }
+    }
+
+    /// Closes the box under a diff.
+    fn discard(&mut self) {
+        self.act.writing = None;
+        self.act.focus = Some(REFRESH);
     }
 
     /// The second yes.
@@ -438,6 +483,7 @@ impl Real {
         }
         self.act.session_note = None;
         self.act.signing_out = Some(self.send_post(wire::GITHUB_SIGN_OUT.to_owned(), "{}".to_owned()));
+        self.act.focus = Some(REFRESH);
     }
 
     /// Off to GitHub, which comes back to the app. The page is left, so what was typed goes.
@@ -462,6 +508,7 @@ impl Real {
             }
         }
         self.refresh();
+        self.act.focus = Some(REFRESH);
     }
 }
 
@@ -469,7 +516,9 @@ fn draft_of(writing: &Writing, repo: &str, number: u64) -> Draft {
     let repo = repo.to_owned();
     match writing {
         Writing::Reply { comment } => Draft::Reply { repo, number, comment: *comment },
-        Writing::Line { path, .. } => Draft::Line { repo, number, path: path.clone() },
+        Writing::Line { path, line, side, .. } => {
+            Draft::Line { repo, number, path: path.clone(), line: *line, before: *side == wire::Side::Left }
+        }
     }
 }
 
@@ -488,16 +537,23 @@ fn done(kind: Kind, body: &str) -> String {
     }
 }
 
-fn on_real(f: fn(&mut Real)) -> impl Fn(&mut State) + 'static {
-    move |s: &mut State| {
+/// The head's button that reads the screen again: always there, takes a press at any time and writes nothing.
+pub(super) const REFRESH: &str = "real-refresh";
+
+/// A press that does `f`, then moves the focus where `f` asked.
+pub(super) fn on_real(f: fn(&mut Real)) -> impl Fn(&mut State, &mut Tx) + 'static {
+    move |s: &mut State, tx: &mut Tx| {
         if let Some(real) = &mut s.real {
             f(real);
+            if let Some(key) = real.act.focus.take() {
+                tx.focus(key, true);
+            }
         }
     }
 }
 
 /// A button that sends, or leads to sending. While `off` it takes no press and no focus.
-fn button(key: &'static str, label: &str, kind: Btn, off: bool, p: &Pal, press: impl Fn(&mut State) + 'static) -> El {
+fn button(key: &'static str, label: &str, kind: Btn, off: bool, p: &Pal, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     let b = ui::btn(key.to_owned(), label, kind, p).label(label.to_owned());
     row().child(if off { b.disabled(true).opacity(0.45) } else { b.on_press(press) })
 }
@@ -568,8 +624,13 @@ fn outcome(real: &Real, repo: &str, number: u64, p: &Pal) -> Option<El> {
     }
     let line = match real.act.notices.get(&(repo.to_owned(), number))? {
         Notice::Done(line) | Notice::Refused(line) => line.clone(),
-        Notice::Unknown { .. } => {
-            "No answer came: it may or may not have happened. Nothing is sent again. Reload and look before trying again.".to_owned()
+        Notice::Unknown { settles, .. } => {
+            let look = match settles {
+                Settles::Pull => "Look at the pull request again".to_owned(),
+                Settles::Conversation => "Read the conversation".to_owned(),
+                Settles::Diff(path) => format!("Read the diff of {path} again"),
+            };
+            format!("No answer came: it may or may not have happened. Nothing is sent again. {look} before trying again.")
         }
     };
     let reload = button("real-reload", "Reload", Btn::Secondary, false, p, on_real(Real::reload));
@@ -690,7 +751,7 @@ fn settle(real: &Real, repo: &str, detail: &wire::PullDetail, off: bool, p: &Pal
             format!("Yes, close #{number}"),
         ),
     };
-    let cancel = button("real-cancel", "Cancel", Btn::Secondary, false, p, on_real(|r| r.act.confirm = None));
+    let cancel = button("real-cancel", "Cancel", Btn::Secondary, false, p, on_real(Real::cancel));
     let yes = button("real-confirm", &yes, Btn::Danger, off, p, on_real(Real::confirmed));
     c = c.child(
         col()
@@ -705,6 +766,48 @@ fn settle(real: &Real, repo: &str, detail: &wire::PullDetail, off: bool, p: &Pal
     c
 }
 
+/// The start of the first line of `body` that says something, quoted.
+fn quoted(body: &str) -> String {
+    let line = body.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let mut start: String = line.chars().take(60).collect();
+    if start.len() < line.len() {
+        start.push('…');
+    }
+    format!("“{start}”")
+}
+
+/// What the box under a diff is for: the line and what it says, or whose thread and how it starts.
+fn about(real: &Real, writing: &Writing) -> String {
+    match writing {
+        Writing::Reply { comment } => {
+            let threads = match &real.talk {
+                Talk::Read(talk) => talk.threads.as_slice(),
+                _ => &[],
+            };
+            let found = threads.iter().filter_map(|t| t.comments.first().map(|c| (t, c))).find(|(_, c)| c.id == *comment);
+            let Some((thread, first)) = found else { return "Reply in a thread".to_owned() };
+            let at = match (thread.on_file, thread.line, thread.original_line) {
+                (true, ..) => "on the whole file".to_owned(),
+                (false, Some(line), _) => format!("on line {line}"),
+                (false, None, Some(line)) => format!("on what was line {line}"),
+                (false, None, None) => "on a line that is gone".to_owned(),
+            };
+            let login = if first.author.login.is_empty() { "a deleted account" } else { &first.author.login };
+            format!("Reply to {login}'s thread {at}: {}", quoted(&first.body))
+        }
+        Writing::Line { line, side, head, .. } => {
+            let left = *side == wire::Side::Left;
+            let before = if left { " before the change" } else { "" };
+            let code = real.rows.rows.iter().find_map(|row| match &row.what {
+                What::Line { old, new, text, .. } if (if left { *old } else { *new }) == Some(*line) => Some(quoted(text)),
+                _ => None,
+            });
+            let code = code.map_or_else(String::new, |code| format!(": {code}"));
+            format!("Comment on line {line}{before}, at head {}{code}", short(head))
+        }
+    }
+}
+
 /// The box under a diff or a conversation, which stays put while what is over it scrolls.
 pub(super) fn dock(real: &Real, p: &Pal) -> Option<El> {
     let (repo, number) = pull_of(&real.page)?;
@@ -713,16 +816,7 @@ pub(super) fn dock(real: &Real, p: &Pal) -> Option<El> {
     let off = off(real, repo, number);
     let (draft, about) = match (&real.page, &real.act.writing) {
         (Page::Conversation { .. }, _) => (Some(Draft::Pull { repo: repo.to_owned(), number }), None),
-        (Page::Diff { .. }, Some(writing)) => {
-            let about = match writing {
-                Writing::Reply { .. } => "Reply in the thread".to_owned(),
-                Writing::Line { line, side, head, .. } => {
-                    let before = if *side == wire::Side::Left { " before the change" } else { "" };
-                    format!("Comment on line {line}{before}, at head {}", short(head))
-                }
-            };
-            (Some(draft_of(writing, repo, number)), Some(about))
-        }
+        (Page::Diff { .. }, Some(writing)) => (Some(draft_of(writing, repo, number)), Some(about(real, writing))),
         (Page::Diff { .. }, None) => (None, None),
         _ => return None,
     };
@@ -744,7 +838,7 @@ pub(super) fn dock(real: &Real, p: &Pal) -> Option<El> {
             let mut row = Vec::new();
             if about.is_some() {
                 row.push(button("real-send", "Send", Btn::Secondary, off, p, on_real(Real::send_writing)));
-                row.push(button("real-discard", "Cancel", Btn::Secondary, false, p, on_real(|r| r.act.writing = None)));
+                row.push(button("real-discard", "Cancel", Btn::Secondary, false, p, on_real(Real::discard)));
             } else {
                 row.push(button("real-comment", "Comment", Btn::Secondary, off, p, on_real(|r| r.say(None))));
             }

@@ -162,9 +162,10 @@ A pull request, its diff and its conversation also act on GitHub as the person l
 docs/access.md, "Acting as yourself"): who is signed in to GitHub, with "Sign in" and "Sign out"; a comment,
 approve, request changes or a review comment; a reply in a thread and a comment on one line of a diff (a press on
 its numbers); merge, close and reopen. Merge and close are asked a second time, naming the pull request, the base
-branch and the way. A write names the head and base on screen, is sent once, and after an answer that doesn't say
-whether it happened the pull request takes no other until it is read again. While signing in is off none of this
-is shown. The line numbers that start a comment are 20 points tall, under the 44 of other targets on a phone.
+branch and the way. A review, a line comment and a merge name the head on screen, and a merge the base too. A write
+is sent once, and after an answer that doesn't say whether it happened the pull request takes no other until the
+screen that would show it is read again. No press leaves the focus on a button that sends. While signing in is off
+none of this is shown. The line numbers that start a comment are 20 points tall, under the 44 of other targets on a phone.
 
 The commands these stand for, where `mek` has one in its table (none is served yet):
 
