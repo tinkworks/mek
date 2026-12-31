@@ -62,6 +62,11 @@ Main keeps in GitHub's cache what Bazel fetches before it can start (the rules, 
 toolchain), about 700 MB, and every run starts from it. The job also hides the runner's Swift compiler, which a rule
 nothing here uses asks about for 23 s.
 
+What isn't there Bazel gets through [muztazh](https://github.com/tinkworks/muztazh), our cache of the public registries,
+with a token that `muztazh setup bazel` gets for the job and that ends with it. It doesn't give out a version in its first
+3 days, but for our own. Pull requests from forks get no token: there, and while muztazh is down, Bazel asks the
+registries.
+
 A pull request from a fork gets no secrets, so its `bazel` check builds on GitHub's runner without the
 shared cache, and can't write to it.
 

@@ -21,6 +21,10 @@ jobs:
   bazel:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # Proves to muztazh.com whose job this is. GitHub doesn't give it to a pull request from a fork.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +47,14 @@ jobs:
             printf 'build:rbe --remote_executor=grpcs://%s.fly.dev\n' "$GROTZ_APP"
           } > user.bazelrc
           echo "config=--config=rbe" >> "$GITHUB_OUTPUT"
+      # Bazel downloads through muztazh (tinkworks/muztazh), our cache of the public registries, with a token of this job's
+      # own that ends with it. Without one, as for a fork, or while muztazh is down, Bazel asks the registries.
+      - env:
+          MUZTAZH_URL: https://muztazh.com
+          PINNED_DIR: ${{ runner.temp }}/tools
+        run: |
+          muztazh=$(scripts/ci/pinned-binary.sh tinkworks/muztazh) && "$muztazh" setup bazel ||
+            echo "::warning title=muztazh::it couldn't be set up, so Bazel asks the public registries. The log says why"
       # What Bazel fetches before it can start: the rules, the crates' sources and the Rust toolchain, unpacked, and
       # MODULE.bazel.lock, which says what each needs (git ignores it). A toolchain with no `sha256s` in MODULE.bazel
       # isn't kept. Only a push to main saves it; a pull request that changes one of these files starts from
