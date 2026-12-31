@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # verdict.sh against a fake `curl` and a fake ci-verdict: which commits each event plans from, the
-# results `result` hands on (tla, migrations and loom as their jobs), and that its exit status is ci-verdict's. No
+# results `result` hands on (tla, lean, migrations and loom as their jobs), and that its exit status is ci-verdict's. No
 # network. ci-verdict.toml's rules are tested by mek-classify, which reads the same file.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -46,8 +46,8 @@ needs='{"rust":{"result":"success","outputs":{}},"policy":{"result":"failure","o
 summary="$tmp/summary.md"
 out=$(EVENT=push NEEDS=$needs GITHUB_STEP_SUMMARY=$summary scripts/ci/verdict.sh result) || fail "result: $out"
 grep -q '^ran result --plan .* --needs ' <<<"$out" || fail "result wasn't asked: $out"
-grep -qx '{"rust":"success","policy":"failure","tla":"failure","migrations":"failure","loom":"success"}' <<<"$out" ||
-  fail "tla and migrations end as policy, loom as rust: $out"
+grep -qx '{"rust":"success","policy":"failure","tla":"failure","lean":"failure","migrations":"failure","loom":"success"}' <<<"$out" ||
+  fail "tla, lean and migrations end as policy, loom as rust: $out"
 grep -q '^ran result' "$summary" || fail "the summary has no verdict"
 ! out=$(EVENT=push NEEDS=$needs FAKE_RED=1 scripts/ci/verdict.sh result) || fail "red must fail: $out"
 ! out=$(scripts/ci/verdict.sh 2>&1) || fail "no command must fail: $out"
