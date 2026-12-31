@@ -3526,6 +3526,7 @@ mod server {
                 wire::pulls("octo/repo", None, Some("2")),
                 wire::pulls("octo/repo", None, Some("2")),
                 wire::pull("octo/repo", 7),
+                wire::GITHUB_SESSION.to_owned(),
                 wire::pull_checks("octo/repo", 7),
                 wire::run(7),
             ]
@@ -3723,6 +3724,7 @@ mod server {
         assert_eq!(
             real(&rt).requests[1..],
             [
+                wire::GITHUB_SESSION.to_owned(),
                 asked.clone(),
                 wire::pull_files("octo/repo", 7, Some("2")),
                 wire::pull_patch("octo/repo", 7, "src/a b.rs", 2),
@@ -3854,6 +3856,560 @@ mod server {
                 let over = overflow(&rt, size.0);
                 assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
             }
+        }
+    }
+
+    const SIGNED_IN: &str = r#"{"signed_in":true,"login":"octocat","expires_ms":null}"#;
+    const SIGNED_OUT: &str = r#"{"signed_in":false,"login":null,"expires_ms":null}"#;
+
+    /// The server answers the question of who is signed in to GitHub.
+    fn answer_session(rt: &mut Runtime<State>, reply: Reply) {
+        rt.update(|s, _| {
+            let real = s.real.as_mut().expect("the server's screens");
+            let number = real.act.asked_session.expect("the sign-in was asked for");
+            real.inbox.lock().expect("inbox").push((number, reply));
+            assert!(real.take());
+        });
+        settle(rt);
+    }
+
+    /// The server answers the `POST` that is out.
+    fn answer_post(rt: &mut Runtime<State>, status: u16, body: &str) {
+        let reply = Reply::Posted { status, body: body.to_owned(), wait: None };
+        answer_write(rt, reply);
+    }
+
+    fn answer_write(rt: &mut Runtime<State>, reply: Reply) {
+        rt.update(|s, _| {
+            let real = s.real.as_mut().expect("the server's screens");
+            let number = real.act.out.as_ref().map(|o| o.asked).or(real.act.signing_out).expect("a write is out");
+            real.inbox.lock().expect("inbox").push((number, reply));
+            assert!(real.take());
+        });
+        settle(rt);
+    }
+
+    fn refusal(code: &str, message: &str) -> String {
+        format!(r#"{{"error":{{"code":"{code}","message":"{message}"}}}}"#)
+    }
+
+    fn open_detail() -> wire::PullDetail {
+        let mut open = detail("words");
+        open.pull.draft = false;
+        open.pull.head.commit = HEAD.into();
+        open
+    }
+
+    fn signed_in_pull(size: (f32, f32)) -> Runtime<State> {
+        let mut rt = open_at(size, Page::Pull { repo: "octo/repo".into(), number: 7 });
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&open_detail()));
+        rt
+    }
+
+    /// Turns the wheel until `key`, which may be under the fold, is in view.
+    fn reveal(rt: &mut Runtime<State>, key: &str) {
+        let [x, _, _, h] = rect(rt, "real").expect("the screen");
+        let scroll = rt.elements().into_iter().filter_map(|e| e.key).find(|k| k.starts_with("real-scroll-"));
+        for _ in 0..200 {
+            let Some([_, top, _, tall]) = rect(rt, key) else { return };
+            let over = scroll.as_deref().and_then(|k| rect(rt, k)).map_or(0.0, |r| r[1]);
+            let by = if top < over {
+                -40.0
+            } else if top + tall > h {
+                40.0
+            } else {
+                return;
+            };
+            let before = top;
+            rt.wheel(x + 4.0, (over + h) / 2.0, by);
+            settle(rt);
+            if rect(rt, key).is_some_and(|r| (r[1] - before).abs() < 0.5) {
+                // The wheel's sense is the other way round.
+                rt.wheel(x + 4.0, (over + h) / 2.0, -by);
+                settle(rt);
+            }
+        }
+    }
+
+    /// Presses a button that may be under the fold.
+    fn hit(rt: &mut Runtime<State>, key: &str) {
+        reveal(rt, key);
+        assert!(rt.find(key).is_some(), "no {key}");
+        press(rt, key);
+    }
+
+    fn type_in(rt: &mut Runtime<State>, what: &str) {
+        let field = rt.elements().into_iter().filter_map(|e| e.key).find(|k| k.starts_with("real-draft-")).expect("a box to type in");
+        hit(rt, &field);
+        rt.key(KeyEvent { key: Key::Text(what.into()), mods: Mods::default() });
+        settle(rt);
+    }
+
+    fn typed(rt: &Runtime<State>) -> Vec<&str> {
+        real(rt).act.drafts.values().map(|e| e.text.as_str()).filter(|t| !t.is_empty()).collect()
+    }
+
+    fn posts(rt: &Runtime<State>) -> &[(String, String)] {
+        &real(rt).act.posts
+    }
+
+    fn sent(path: String, body: &impl serde::Serialize) -> (String, String) {
+        (path, serde_json::to_string(body).expect("json"))
+    }
+
+    const WRITES: &[&str] = &["real-comment", "real-approve", "real-request-changes", "real-review", "real-merge", "real-close"];
+
+    #[test]
+    fn an_answer_to_a_write_says_whether_anything_was_done() {
+        use crate::real::act::{Came, came};
+        assert_eq!(came(200, "{}", None), Came::Done("{}".into()));
+        assert_eq!(came(401, &refusal(wire::GITHUB_SIGNED_OUT, "x"), None), Came::SignedOutOfGithub);
+        for (status, body) in [
+            (502, refusal(wire::OUTCOME_UNKNOWN, "look")),
+            (408, String::new()),
+            (502, "<html>bad gateway</html>".to_owned()),
+            (524, String::new()),
+            (500, refusal("internal", "oops")),
+        ] {
+            assert_eq!(came(status, &body, None), Came::Unknown, "{status} {body}");
+        }
+        for (status, code) in [
+            (422, wire::GITHUB_REFUSED),
+            (409, wire::HEAD_MOVED),
+            (409, wire::BASE_MOVED),
+            (503, "unavailable"),
+            (503, "timeout"),
+            (503, wire::GITHUB_RATE_LIMITED),
+            (403, "cross_site"),
+        ] {
+            assert!(matches!(came(status, &refusal(code, "why"), Some(9)), Came::Refused(_)), "{code}");
+        }
+        assert_eq!(
+            came(422, &refusal(wire::GITHUB_REFUSED, "Review <b>required</b>"), None),
+            Came::Refused("GitHub refused: Review <b>required</b>".into())
+        );
+    }
+
+    #[test]
+    fn with_signing_in_off_nothing_can_be_written() {
+        let off = || Reply::answered(404, refusal("not_found", "signing in to GitHub is off"));
+        let mut rt = open_at((1440.0, 900.0), Page::Pull { repo: "octo/repo".into(), number: 7 });
+        answer_session(&mut rt, off());
+        answer(&mut rt, body(&open_detail()));
+        for key in WRITES.iter().chain(&["real-github", "real-github-sign-in", "real-act", "real-dock"]) {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+        press(&mut rt, "real-conversation");
+        answer(&mut rt, body(&wire::Conversation::default()));
+        assert!(rt.find("real-dock").is_none());
+        assert_eq!(real(&rt).requests.iter().filter(|r| *r == wire::GITHUB_SESSION).count(), 1, "asked once");
+
+        let mut rt = open_at((1440.0, 900.0), diff_page());
+        answer_session(&mut rt, off());
+        answer(&mut rt, body(&patch("src/a b.rs", Some(PATCH), None)));
+        answer_talk(
+            &mut rt,
+            body(&wire::Conversation { threads: vec![thread(Some(4), "right", said(1, "a", "b", 1))], ..Default::default() }),
+        );
+        assert!(rt.find("pick-p3").is_none() && rt.find("reply-1").is_none() && rt.find("real-dock").is_none());
+        assert!(posts(&rt).is_empty());
+    }
+
+    #[test]
+    fn signed_out_offers_only_the_sign_in_and_signing_out_ends_it() {
+        let mut rt = open_at((390.0, 844.0), Page::Pull { repo: "octo/repo".into(), number: 7 });
+        answer_session(&mut rt, Reply::Body(SIGNED_OUT.into()));
+        answer(&mut rt, body(&open_detail()));
+        assert!(texts(&rt).contains("Not signed in to GitHub."));
+        for key in WRITES {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+        press(&mut rt, "real-github-sign-in");
+        assert_eq!(real(&rt).act.sign_ins, 1);
+
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        assert!(texts(&rt).contains("Signed in to GitHub as octocat."));
+        press(&mut rt, "real-github-sign-out");
+        press(&mut rt, "real-github-sign-out");
+        assert_eq!(posts(&rt), [(wire::GITHUB_SIGN_OUT.to_owned(), "{}".to_owned())]);
+        answer_post(&mut rt, 200, r#"{"ended_at_github":false}"#);
+        assert!(texts(&rt).contains("Not signed in") && texts(&rt).contains("works until it expires"));
+        assert!(rt.find("real-merge").is_none());
+    }
+
+    #[test]
+    fn a_double_press_sends_one_comment_and_only_a_taken_one_is_forgotten() {
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-comment");
+        assert!(posts(&rt).is_empty() && texts(&rt).contains("Write something first."));
+        type_in(&mut rt, "ship it");
+        assert_eq!(typed(&rt), ["ship it"]);
+        hit(&mut rt, "real-comment");
+        for key in WRITES {
+            reveal(&mut rt, key);
+            press(&mut rt, key);
+        }
+        let comment = sent(wire::pull_comments("octo/repo", 7), &wire::NewComment { body: "ship it".into() });
+        assert_eq!(posts(&rt), std::slice::from_ref(&comment));
+        assert!(rt.find("real-sending").is_some() && real(&rt).act.confirm.is_none());
+
+        answer_post(&mut rt, 422, &refusal(wire::GITHUB_REFUSED, "Body is <not> welcome"));
+        assert!(texts(&rt).contains("GitHub refused: Body is <not> welcome"));
+        assert_eq!(typed(&rt), ["ship it"]);
+        hit(&mut rt, "real-comment");
+        assert_eq!(posts(&rt).len(), 2, "a person may press again after a refusal");
+        answer_post(&mut rt, 200, r#"{"id":1}"#);
+        assert!(texts(&rt).contains("Posted.") && typed(&rt).is_empty());
+        assert_eq!(posts(&rt).len(), 2);
+    }
+
+    #[test]
+    fn a_review_names_the_head_on_screen() {
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-approve");
+        let approve = wire::NewReview { head: HEAD.into(), event: wire::ReviewEvent::Approve, body: String::new() };
+        assert_eq!(posts(&rt), [sent(wire::pull_reviews("octo/repo", 7), &approve)]);
+        answer_post(&mut rt, 409, &refusal(wire::HEAD_MOVED, "the pull request has new commits: look at them first"));
+        assert!(texts(&rt).contains("new commits"));
+
+        // Read again: the new head is on screen, and said to be new.
+        hit(&mut rt, "real-changed");
+        let newer = "fedcba9876543210";
+        answer(&mut rt, body(&files(newer, 1, &["a"], None)));
+        assert!(rt.find("real-moved").is_some());
+        press(&mut rt, "crumb-#7");
+        let mut moved = open_detail();
+        moved.pull.head.commit = newer.into();
+        answer(&mut rt, body(&moved));
+        assert!(rt.find("real-moved").is_some() && texts(&rt).contains("fedcba9"));
+        assert!(!texts(&rt).contains("new commits: look"), "a refusal is left behind with its screen");
+        type_in(&mut rt, "no");
+        hit(&mut rt, "real-request-changes");
+        let changes = wire::NewReview { head: newer.into(), event: wire::ReviewEvent::RequestChanges, body: "no".into() };
+        assert_eq!(posts(&rt)[1], sent(wire::pull_reviews("octo/repo", 7), &changes));
+    }
+
+    #[test]
+    fn a_merge_is_asked_twice_and_sends_what_was_seen() {
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-method-rebase");
+        hit(&mut rt, "real-merge");
+        press(&mut rt, "real-merge");
+        assert!(posts(&rt).is_empty(), "a second press there merges nothing");
+        let under = |rt: &Runtime<State>, key: &str| rect(rt, key).expect("drawn");
+        assert!(under(&rt, "real-confirm")[1] >= under(&rt, "real-close")[1] + under(&rt, "real-close")[3], "under what asked");
+        let asked = texts(&rt);
+        for said in ["Merge pull request #7 of octo/repo into main, by rebase and merge?", "head 0123456", "The base is main."] {
+            assert!(asked.contains(said), "{said}: {asked}");
+        }
+        hit(&mut rt, "real-cancel");
+        assert!(rt.find("real-confirm").is_none() && posts(&rt).is_empty());
+
+        // Reading again drops a half-made merge.
+        hit(&mut rt, "real-merge");
+        press(&mut rt, "real-refresh");
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        let mut retargeted = open_detail();
+        retargeted.pull.base.branch = "release".into();
+        answer(&mut rt, body(&retargeted));
+        assert!(rt.find("real-confirm").is_none());
+
+        hit(&mut rt, "real-merge");
+        assert!(!texts(&rt).contains("The base is main."));
+        hit(&mut rt, "real-confirm");
+        press(&mut rt, "real-merge");
+        let merge = wire::MergePull { head: HEAD.into(), base: "release".into(), method: wire::MergeMethod::Rebase };
+        assert_eq!(posts(&rt), [sent(wire::pull_merge("octo/repo", 7), &merge)]);
+        answer_post(&mut rt, 409, &refusal(wire::BASE_MOVED, "the pull request is now into another branch: look at it again"));
+        assert!(texts(&rt).contains("another branch") && posts(&rt).len() == 1);
+
+        hit(&mut rt, "real-merge");
+        hit(&mut rt, "real-confirm");
+        let reads = real(&rt).requests.len();
+        answer_post(&mut rt, 200, r#"{"commit":"abcdef0123456789"}"#);
+        assert_eq!(real(&rt).requests[reads..], [wire::pull("octo/repo", 7)], "the screen is read, nothing is sent");
+        let mut merged = open_detail();
+        merged.pull.state = "merged".into();
+        answer(&mut rt, body(&merged));
+        assert!(texts(&rt).contains("Merged as abcdef0.") && rt.find("real-merge").is_none() && rt.find("real-reopen").is_none());
+    }
+
+    fn focused(rt: &Runtime<State>) -> String {
+        rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key).unwrap_or_default()
+    }
+
+    /// A Space, pressed and let go, on whatever has the focus.
+    fn space(rt: &mut Runtime<State>) {
+        let key = KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() };
+        rt.key(key.clone());
+        rt.key_up(key);
+        settle(rt);
+    }
+
+    #[test]
+    fn a_space_after_asking_or_cancelling_sends_nothing() {
+        for (asker, asked) in [("real-merge", "Merge pull request #7"), ("real-close", "Close pull request #7")] {
+            // With a draft typed, a focus on the wrong button would post it.
+            let mut rt = signed_in_pull((1440.0, 900.0));
+            type_in(&mut rt, "a draft");
+
+            hit(&mut rt, asker);
+            assert_eq!(focused(&rt), "real-cancel", "{asker}");
+            space(&mut rt);
+            assert!(posts(&rt).is_empty() && real(&rt).act.confirm.is_none(), "{asker}: Space on Cancel takes it back");
+            assert_eq!(focused(&rt), asker, "back on what asked");
+            space(&mut rt);
+            assert!(texts(&rt).contains(asked) && focused(&rt) == "real-cancel", "it asks again, no more");
+            space(&mut rt);
+            assert!(posts(&rt).is_empty() && focused(&rt) == asker);
+
+            hit(&mut rt, asker);
+            hit(&mut rt, "real-cancel");
+            for _ in 0..3 {
+                space(&mut rt);
+                assert!(posts(&rt).is_empty(), "{asker}: Cancel, then Space");
+            }
+        }
+    }
+
+    #[test]
+    fn a_space_after_a_write_sends_nothing_more() {
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        type_in(&mut rt, "a draft");
+        hit(&mut rt, "real-merge");
+        hit(&mut rt, "real-confirm");
+        assert_eq!(focused(&rt), "real-refresh");
+        answer_post(&mut rt, 422, &refusal(wire::GITHUB_REFUSED, "no"));
+        assert_eq!(focused(&rt), "real-refresh", "the answer moves it nowhere");
+        space(&mut rt);
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&open_detail()));
+        space(&mut rt);
+        assert_eq!(posts(&rt).len(), 1);
+
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&open_detail()));
+        hit(&mut rt, "real-comment");
+        space(&mut rt);
+        answer_post(&mut rt, 200, r#"{"id":1}"#);
+        space(&mut rt);
+        assert_eq!(posts(&rt).len(), 2);
+    }
+
+    #[test]
+    fn closing_is_asked_twice_and_a_closed_one_reopens() {
+        let mut rt = signed_in_pull((1024.0, 700.0));
+        hit(&mut rt, "real-close");
+        assert!(posts(&rt).is_empty() && texts(&rt).contains("Close pull request #7 of octo/repo, which is into main"));
+        hit(&mut rt, "real-confirm");
+        assert_eq!(posts(&rt), [sent(wire::pull_state("octo/repo", 7), &wire::SetPullState { open: false })]);
+        answer_post(&mut rt, 200, r#"{"open":false}"#);
+        let mut closed = open_detail();
+        closed.pull.state = "closed".into();
+        answer(&mut rt, body(&closed));
+        assert!(rt.find("real-approve").is_none() && rt.find("real-merge").is_none());
+        hit(&mut rt, "real-reopen");
+        hit(&mut rt, "real-reopen");
+        assert_eq!(posts(&rt)[1..], [sent(wire::pull_state("octo/repo", 7), &wire::SetPullState { open: true })]);
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_never_sent_again() {
+        let unknown = [
+            Reply::Posted { status: 502, body: refusal(wire::OUTCOME_UNKNOWN, "look"), wait: None },
+            Reply::Posted { status: 408, body: String::new(), wait: None },
+            Reply::Failed("mek didn't answer.".into()),
+        ];
+        for reply in unknown {
+            let mut rt = signed_in_pull((1440.0, 900.0));
+            type_in(&mut rt, "once");
+            hit(&mut rt, "real-comment");
+            answer_write(&mut rt, reply);
+            assert!(texts(&rt).contains("may or may not have happened"));
+            for key in WRITES {
+                reveal(&mut rt, key);
+                if rt.find(key).is_some() {
+                    press(&mut rt, key);
+                }
+            }
+            assert!(posts(&rt).len() == 1 && real(&rt).act.confirm.is_none(), "nothing more is sent");
+            assert_eq!(typed(&rt), ["once"]);
+
+            // The pull request's screen shows no comment, so reading it says nothing of this one.
+            hit(&mut rt, "real-reload");
+            answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+            answer(&mut rt, body(&open_detail()));
+            assert!(texts(&rt).contains("may or may not") && texts(&rt).contains("Read the conversation"));
+            hit(&mut rt, "real-comment");
+            assert_eq!(posts(&rt).len(), 1);
+
+            // Another screen of it, not yet read, is no freer.
+            hit(&mut rt, "real-conversation");
+            press(&mut rt, "real-comment");
+            assert_eq!(posts(&rt).len(), 1);
+            hit(&mut rt, "real-reload");
+            assert!(texts(&rt).contains("may or may not"), "said until the read comes back");
+            answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+            answer(&mut rt, Reply::Failed("down".into()));
+            press(&mut rt, "real-comment");
+            assert_eq!(posts(&rt).len(), 1, "a read that failed shows nothing");
+            press(&mut rt, "real-retry");
+            answer(&mut rt, body(&wire::Conversation::default()));
+            assert!(!texts(&rt).contains("may or may not"));
+            press(&mut rt, "real-comment");
+            assert_eq!(posts(&rt).len(), 2, "a person, having looked");
+        }
+    }
+
+    #[test]
+    fn an_unknown_approval_or_merge_is_settled_by_the_screen_that_shows_it() {
+        let lost = || Reply::Failed("mek didn't answer.".into());
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-approve");
+        answer_write(&mut rt, lost());
+        hit(&mut rt, "real-reload");
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&open_detail()));
+        assert!(texts(&rt).contains("may or may not"), "no review shows here");
+        hit(&mut rt, "real-conversation");
+        answer(&mut rt, body(&wire::Conversation::default()));
+        assert!(!texts(&rt).contains("may or may not"));
+
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-merge");
+        hit(&mut rt, "real-confirm");
+        answer_write(&mut rt, lost());
+        hit(&mut rt, "real-conversation");
+        answer(&mut rt, body(&wire::Conversation::default()));
+        assert!(texts(&rt).contains("Look at the pull request again"), "no merge shows here");
+        press(&mut rt, "crumb-#7");
+        answer(&mut rt, body(&open_detail()));
+        assert!(!texts(&rt).contains("may or may not") && posts(&rt).len() == 1);
+    }
+
+    #[test]
+    fn a_sign_in_that_is_over_keeps_the_text() {
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        type_in(&mut rt, "keep me");
+        hit(&mut rt, "real-comment");
+        answer_post(&mut rt, 401, &refusal(wire::GITHUB_SIGNED_OUT, "sign in to GitHub"));
+        assert!(rt.find("real-github-sign-in").is_some() && rt.find("real-comment").is_none() && rt.find("real-merge").is_none());
+        assert_eq!(typed(&rt), ["keep me"]);
+        assert!(texts(&rt).contains("keep me") && texts(&rt).contains("Sign in again"));
+
+        // Access's own sign-in: the screen and the text stay, and nothing is taken for done.
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        type_in(&mut rt, "keep me");
+        hit(&mut rt, "real-comment");
+        answer_write(&mut rt, Reply::SignedOut);
+        assert!(texts(&rt).contains("nothing was sent") && texts(&rt).contains("keep me"));
+    }
+
+    #[test]
+    fn a_diff_takes_a_reply_and_a_comment_on_a_line() {
+        let talk =
+            || body(&wire::Conversation { threads: vec![thread(Some(4), "right", said(31, "octo", "why?", 1))], ..Default::default() });
+        let mut rt = open_at((1440.0, 900.0), diff_page());
+        answer(&mut rt, body(&patch("src/a b.rs", Some(PATCH), None)));
+        answer_talk(&mut rt, talk());
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        assert!(rt.find("real-draft").is_none() && rt.find("real-send").is_none());
+
+        press(&mut rt, "reply-31");
+        assert!(texts(&rt).contains("Reply to octo's thread on line 4: “why?”"));
+        type_in(&mut rt, "because");
+        press(&mut rt, "real-send");
+        press(&mut rt, "real-send");
+        let reply = sent(wire::thread_replies("octo/repo", 7, 31), &wire::NewReply { body: "because".into() });
+        assert_eq!(posts(&rt), std::slice::from_ref(&reply));
+        answer_post(&mut rt, 200, r#"{"id":2}"#);
+        assert!(texts(&rt).contains("Posted.") && rt.find("real-send").is_none() && typed(&rt).is_empty());
+
+        // The line taken out is the old file's, the added one the new.
+        press(&mut rt, "pick-p2");
+        assert!(texts(&rt).contains("Comment on line 4 before the change, at head 0123456: “old <b>”"));
+        press(&mut rt, "pick-p3");
+        assert!(texts(&rt).contains("Comment on line 4, at head 0123456: “new [a](http://x)”"));
+        type_in(&mut rt, "here");
+        // Each line has its own box: what was typed doesn't follow to another.
+        press(&mut rt, "pick-p2");
+        assert!(!texts(&rt).contains("here"));
+        press(&mut rt, "real-send");
+        assert!(posts(&rt).len() == 1 && texts(&rt).contains("Write something first."));
+        press(&mut rt, "pick-p3");
+        assert!(texts(&rt).contains("here"));
+        // Read again with another head: the line picked is dropped, the text is not.
+        press(&mut rt, "real-refresh");
+        assert!(rt.find("real-send").is_none());
+        let newer = "fedcba9876543210";
+        let mut moved = patch("src/a b.rs", Some(PATCH), None);
+        moved.head = newer.into();
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&moved));
+        answer_talk(&mut rt, talk());
+        press(&mut rt, "pick-p3");
+        press(&mut rt, "real-send");
+        let line = wire::NewLineComment {
+            head: newer.into(),
+            path: "src/a b.rs".into(),
+            line: 4,
+            start_line: None,
+            side: wire::Side::Right,
+            body: "here".into(),
+        };
+        assert_eq!(posts(&rt)[1], sent(wire::pull_line_comments("octo/repo", 7), &line));
+        answer_post(&mut rt, 502, &refusal(wire::OUTCOME_UNKNOWN, "look"));
+        press(&mut rt, "real-send");
+        hit(&mut rt, "real-reload");
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(&moved));
+        assert!(texts(&rt).contains("may or may not"), "its comments aren't read yet");
+        answer_talk(&mut rt, talk());
+        assert!(!texts(&rt).contains("may or may not") && posts(&rt).len() == 2 && typed(&rt) == ["here"]);
+    }
+
+    #[test]
+    fn every_way_to_write_fits_every_size() {
+        let long = "a-very-long-name-that-goes-on-".repeat(6);
+        // Done to the state, not by presses: what is under the fold on a phone is measured all the same.
+        let act = |rt: &mut Runtime<State>, what: &dyn Fn(&mut Real)| {
+            rt.update(|s, _| what(s.real.as_mut().expect("the server's screens")));
+            settle(rt);
+        };
+        let fill = |real: &mut Real| {
+            for edit in real.act.drafts.values_mut() {
+                edit.text = "a long line of words ".repeat(40) + &"x".repeat(200);
+            }
+        };
+        for &size in SIZES {
+            let fits = |rt: &Runtime<State>, what: &str| {
+                let over = overflow(rt, size.0);
+                assert!(over.is_empty(), "{what} at {size:?} reaches past the window:\n{}", over.join("\n"));
+            };
+            let mut rt = open_at(size, Page::Pull { repo: "octo/repo".into(), number: 7 });
+            answer_session(&mut rt, Reply::Body(SIGNED_IN.replace("octocat", &long)));
+            let mut heavy = open_detail();
+            heavy.pull.base.branch = long.clone();
+            answer(&mut rt, body(&heavy));
+            fits(&rt, "a pull request");
+            act(&mut rt, &fill);
+            fits(&rt, "a comment being written");
+            act(&mut rt, &|real| real.ask(true));
+            assert!(rt.find("real-confirm").is_some());
+            fits(&rt, "a merge being asked");
+            act(&mut rt, &Real::confirmed);
+            answer_post(&mut rt, 422, &refusal(wire::GITHUB_REFUSED, &long));
+            fits(&rt, "a refusal");
+
+            let mut rt = open_at(size, diff_page());
+            answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+            answer(&mut rt, body(&patch("src/a b.rs", Some(PATCH), None)));
+            answer_talk(&mut rt, body(&wire::Conversation::default()));
+            act(&mut rt, &|real| real.comment_on(4, wire::Side::Right));
+            act(&mut rt, &fill);
+            assert!(rt.find("real-send").is_some());
+            fits(&rt, "a line comment");
         }
     }
 }

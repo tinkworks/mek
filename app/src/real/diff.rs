@@ -5,10 +5,10 @@
 //! Paths, patches, names and bodies are strangers' text: all of it is drawn as text.
 
 use mek_ux::wire;
-use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
 
 use super::code::{CHAR_W, LINE_CHARS, LINE_H, entry, more, spread};
-use super::{LINES, Load, Page, Real, ago, button, joined, note};
+use super::{LINES, Load, Page, Real, act, ago, joined, note};
 use crate::State;
 use crate::marks::{self, Kind};
 use crate::ui::{self, Btn, Pal, t};
@@ -62,6 +62,8 @@ pub enum What {
     Line { old: Option<u64>, new: Option<u64>, mark: char, text: String },
     /// A line of ours: where threads are, what isn't shown.
     Note(String),
+    /// The way to reply under a thread, by its first comment.
+    Reply(u64),
     /// Who said what follows, and when; `thread` for a comment on the diff.
     By { line: String, thread: bool },
     /// A piece of a body.
@@ -156,7 +158,7 @@ fn hunks(patch: &str, out: &mut Rows) {
 }
 
 /// One thread's rows, under a line that says where it is when that isn't the line above.
-fn thread(index: usize, thread: &wire::Thread, place: Option<String>, now: i64, out: &mut Rows) {
+fn thread(index: usize, thread: &wire::Thread, place: Option<String>, now: i64, reply: bool, out: &mut Rows) {
     if let Some(place) = place {
         out.note(format!("t{index}"), place);
     }
@@ -165,6 +167,9 @@ fn thread(index: usize, thread: &wire::Thread, place: Option<String>, now: i64, 
         let line = joined([Some(who(&comment.author)), ago(now, comment.created_ms)]);
         out.push(key.clone(), What::By { line, thread: true });
         out.said(&key, &comment.body, comment.body_truncated, true);
+    }
+    if let Some(first) = thread.comments.first().filter(|_| reply) {
+        out.push(format!("t{index}-reply"), What::Reply(first.id));
     }
 }
 
@@ -180,7 +185,7 @@ fn elsewhere(thread: &wire::Thread) -> String {
 }
 
 /// The diff: what is about the file as a whole, then the hunks, each thread under the last line it is on.
-fn diff(pull: &wire::PullPatch, talk: &Talk, now: i64) -> Rows {
+fn diff(pull: &wire::PullPatch, talk: &Talk, now: i64, reply: bool) -> Rows {
     let mut out = Rows::default();
     hunks(pull.patch.as_deref().unwrap_or_default(), &mut out);
     let lines = std::mem::take(&mut out.rows);
@@ -211,7 +216,7 @@ fn diff(pull: &wire::PullPatch, talk: &Talk, now: i64) -> Rows {
     for (slot, (index, one)) in here.iter().enumerate() {
         match one.line.and_then(|line| at.get_mut(&(one.side == "left", line))) {
             Some(threads) if !one.on_file => threads.push(slot),
-            _ => thread(*index, one, Some(elsewhere(one)), now, &mut out),
+            _ => thread(*index, one, Some(elsewhere(one)), now, reply, &mut out),
         }
     }
     for row in lines {
@@ -224,7 +229,7 @@ fn diff(pull: &wire::PullPatch, talk: &Talk, now: i64) -> Rows {
             for slot in at.get_mut(&place).map(std::mem::take).unwrap_or_default() {
                 if let Some((index, one)) = here.get(slot) {
                     let place = one.start_line.filter(|s| Some(*s) != one.line).zip(one.line);
-                    thread(*index, one, place.map(|(from, to)| format!("On lines {from} to {to}:")), now, &mut out);
+                    thread(*index, one, place.map(|(from, to)| format!("On lines {from} to {to}:")), now, reply, &mut out);
                 }
             }
         }
@@ -272,7 +277,7 @@ fn talked(conversation: &wire::Conversation, now: i64) -> Rows {
 /// Builds the rows of the screen shown from what it read.
 pub(super) fn lay(real: &mut Real) {
     real.rows = match &real.load {
-        Load::Ready(super::Data::Patch(patch)) => diff(patch, &real.talk, real.now_ms),
+        Load::Ready(super::Data::Patch(patch)) => diff(patch, &real.talk, real.now_ms, real.can_write()),
         Load::Ready(super::Data::Conversation(conversation)) => talked(conversation, real.now_ms),
         _ => Rows::default(),
     };
@@ -288,11 +293,15 @@ pub(super) fn moved(real: &Real, p: &Pal) -> Option<El> {
             .gap(ui::sp::X2)
             .pb(ui::sp::X2)
             .child(ui::para("The pull request moved: this is of another head than the one you were reading.", p.ink))
-            .child(button("real-moved-refresh", "Refresh", Btn::Secondary, p, |s: &mut State| {
-                if let Some(real) = &mut s.real {
-                    real.refresh();
-                }
-            }))
+            // The button goes with the screen read again, so the focus goes to the one that stays.
+            .child(row().child(ui::btn("real-moved-refresh".to_owned(), "Refresh", Btn::Secondary, p).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    if let Some(real) = &mut s.real {
+                        real.refresh();
+                        tx.focus(act::REFRESH, true);
+                    }
+                },
+            )))
     })
 }
 
@@ -329,6 +338,8 @@ fn virtual_list(real: &Real, width: Option<f32>, p: &Pal) -> El {
     // A comment wraps at the window, not at the longest line of code beside it.
     let read = (ui::width() - 2.0 * pad).clamp(200.0, 720.0);
     let pal = *p;
+    // A line's numbers are a button only for who may comment on it.
+    let picks = real.can_write() && matches!(real.page, Page::Diff { .. });
     let rows = col()
         .key("real-rows")
         .w_full()
@@ -368,10 +379,32 @@ fn virtual_list(real: &Real, width: Option<f32>, p: &Pal) -> El {
                         if let Some(fill) = fill {
                             r = r.fill(fill);
                         }
-                        r.child(number(old))
-                            .child(number(new))
+                        let numbers = row().child(number(old)).child(number(new));
+                        // The new file's line, or the old one's for a line taken out.
+                        let at = new.map(|n| (n, wire::Side::Right)).or(old.map(|n| (n, wire::Side::Left)));
+                        let numbers = match at.filter(|_| picks) {
+                            Some((n, side)) => numbers
+                                .key(format!("pick-{}", one.key))
+                                .role("button")
+                                .label(format!("Comment on line {n}"))
+                                .focusable(true)
+                                .h(LINE_H)
+                                .hover(p.accent.alpha(0.2))
+                                .on_press(act::pick_line(n, side)),
+                            None => numbers,
+                        };
+                        r.child(numbers)
                             .child(el().w(2.0 * CHAR_W).child(text(mark.to_string()).font(ui::mono()).color(p.muted)))
                             .child(text(line.clone()).font(ui::mono()).color(p.ink).selectable(true))
+                    }
+                    What::Reply(comment) => {
+                        let comment = *comment;
+                        let b = ui::btn(format!("reply-{comment}"), "Reply", Btn::Secondary, p).on_press(move |s: &mut State| {
+                            if let Some(real) = &mut s.real {
+                                real.reply_to(comment);
+                            }
+                        });
+                        base.child(said(row().w_full().py(ui::sp::X1).child(b), true))
                     }
                     What::Note(line) => base.child(said(col().w_full().py(ui::sp::X1).child(ui::para(line.clone(), p.muted)), false)),
                     What::By { line, thread } => {
