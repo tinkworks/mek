@@ -46,7 +46,7 @@ pub fn refs(repository: &str, after: Option<&str>) -> String {
     code(repository, "refs", &[("after", after)])
 }
 
-/// `GET`: one directory of a tree, by name; `?ref=`, `?path=` (from the top, none for the top), `?after=<name>` and
+/// `GET`: one directory of a tree, directories first and then by name; `?ref=`, `?path=` (from the top, none for the top), `?after=<name>` and
 /// `?limit=<n>`.
 pub fn tree(repository: &str, reference: Option<&str>, path: &str, after: Option<&str>) -> String {
     code(repository, "tree", &[("ref", reference), ("path", Some(path).filter(|p| !p.is_empty())), ("after", after)])
@@ -129,7 +129,7 @@ pub struct Tree {
     pub commit: String,
     /// The directory, from the top; empty for the top.
     pub path: String,
-    /// By name, byte by byte: directories and files together.
+    /// Directories first, then everything else, each by name, byte by byte.
     pub entries: Vec<TreeEntry>,
     /// What to pass as `after` for the entries after these; `None` when these are the last.
     pub next: Option<String>,

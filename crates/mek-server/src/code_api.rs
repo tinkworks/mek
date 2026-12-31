@@ -276,9 +276,11 @@ pub(crate) async fn tree(
         let parts = parts(&asked.path)?;
         let (reference, commit) = read.commit(&asked)?;
         let mut entries = read.directory(&commit, &parts)?;
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
-        let after = asked.after.as_deref();
-        let rest = entries.into_iter().filter(|e| after.is_none_or(|after| e.path.as_str() > after));
+        // Directories first, then by name. The cursor stays a name: the listing says whether it was a directory's.
+        let order = |e: &Entry| e.mode != "040000";
+        entries.sort_by(|a, b| (order(a), &a.path).cmp(&(order(b), &b.path)));
+        let after = asked.after.as_deref().map(|after| (!entries.iter().any(|e| e.path == after && !order(e)), after.to_owned()));
+        let rest = entries.into_iter().filter(|e| after.as_ref().is_none_or(|(rank, after)| (order(e), &e.path) > (*rank, after)));
         let (entries, more) = page(rest, limit(&asked, ENTRIES));
         // Only this page's files are asked for their sizes.
         let blobs: Vec<&str> = entries.iter().filter(|e| e.kind == "blob").map(|e| e.object.as_str()).collect();
@@ -476,10 +478,16 @@ mod tests {
         assert_eq!((rest.refs[0].name.as_str(), rest.refs[0].kind.as_str(), rest.next), ("refs/tags/v1", "tag", None));
 
         let top: wire::Tree = serde_json::from_str(&ok(format!("{}?limit=2", wire::tree("o/r", None, "", None))).await).expect("tree");
-        assert_eq!(top.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["big.txt", "blob.bin"]);
-        assert_eq!((top.entries[1].size, top.next.as_deref()), (Some(3), Some("blob.bin")));
+        let names = |tree: &wire::Tree| tree.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&top), ["src", "big.txt"], "the directory leads");
+        assert_eq!((top.entries[0].kind.as_str(), top.entries[0].size, top.next.as_deref()), ("directory", None, Some("big.txt")));
         let rest: wire::Tree = serde_json::from_str(&ok(wire::tree("o/r", Some("v1"), "", top.next.as_deref())).await).expect("tree");
-        assert_eq!((rest.entries[0].kind.as_str(), rest.entries[0].size, rest.reference.as_str()), ("directory", None, "refs/tags/v1"));
+        assert_eq!((names(&rest), rest.entries[0].size, rest.reference.as_str()), (vec!["blob.bin".to_owned()], Some(3), "refs/tags/v1"));
+        // A page that ends at a directory goes on at the first file, whatever its name.
+        let one: wire::Tree = serde_json::from_str(&ok(format!("{}?limit=1", wire::tree("o/r", None, "", None))).await).expect("tree");
+        assert_eq!((names(&one), one.next.as_deref()), (vec!["src".to_owned()], Some("src")));
+        let after: wire::Tree = serde_json::from_str(&ok(wire::tree("o/r", None, "", one.next.as_deref())).await).expect("tree");
+        assert_eq!(names(&after), ["big.txt", "blob.bin"]);
         let src: wire::Tree = serde_json::from_str(&ok(wire::tree("o/r", Some("main"), "src", None)).await).expect("tree");
         assert_eq!(src.entries.len(), 2);
 
