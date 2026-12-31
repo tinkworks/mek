@@ -1178,11 +1178,17 @@ fn a_fork_reaches_no_secret_and_no_environment() {
             for forbidden in ["secrets:", "environment:", "workflow_run"] {
                 assert!(!has(forbidden), "{name}: {forbidden} belongs in deploy.yml only");
             }
-            // Its permissions, wherever they are: reading the code, and that proof, for the one job.
-            let mut given: Vec<_> =
-                lines.iter().filter(|l| l.ends_with(": write") || l.ends_with(": read") || l.contains("-all")).collect();
+            // Its permissions, wherever they are: reading the code, and that proof, for the one job. A fork gets no proof;
+            // Dependabot, by GitHub's changelog, does.
+            let plain = lines.iter().map(|l| l.split(" #").next().unwrap_or_default().replace(['"', '\''], ""));
+            let named = plain.filter_map(|l| l.split_once(':').map(|(name, value)| (name.to_owned(), value.trim().to_owned())));
+            let mut given: Vec<_> = named
+                .filter(|(name, value)| name.contains("permissions") || value == "read" || value == "write")
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect();
             given.sort_unstable();
-            assert_eq!(given, [&"contents: read", &"contents: read", &"id-token: write"], "bazel.yml's permissions");
+            let all = ["contents: read", "contents: read", "id-token: write", "permissions: ", "permissions: "];
+            assert_eq!(given, all, "bazel.yml's permissions");
         } else {
             for forbidden in ["secrets.", "secrets:", "environment:", "id-token", "workflow_run"] {
                 assert!(!has(forbidden), "{name}: {forbidden} belongs in deploy.yml only");
