@@ -13,7 +13,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=bookworm-target,target=/src/target \
     cargo build --locked --profile release -p mek && cp target/release/mek /mek
 
 # Ubuntu, as GitHub's runners and simee's: tenants' C dependencies build here as there. Pinned by digest; what apt
