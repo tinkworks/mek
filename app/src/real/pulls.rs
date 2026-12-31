@@ -64,15 +64,22 @@ fn go(key: &'static str, label: &str, to: Page, p: &Pal) -> El {
 
 /// The ways on from a screen: to the closed or the open pull requests, and to one's checks.
 pub(super) fn tools(page: &Page, p: &Pal) -> Option<El> {
-    let child = match page {
+    let children = match page {
         Page::Pulls { repo, closed } => {
             let label = if *closed { "Show open" } else { "Show closed" };
-            go("real-pull-state", label, Page::Pulls { repo: repo.clone(), closed: !closed }, p)
+            vec![go("real-pull-state", label, Page::Pulls { repo: repo.clone(), closed: !closed }, p)]
         }
-        Page::Pull { repo, number } => go("real-checks", "Checks", Page::Checks { repo: repo.clone(), number: *number }, p),
+        Page::Pull { repo, number } => {
+            let (repo, number) = (repo.clone(), *number);
+            vec![
+                go("real-changed", "Files", Page::Files { repo: repo.clone(), number }, p),
+                go("real-conversation", "Conversation", Page::Conversation { repo: repo.clone(), number }, p),
+                go("real-checks", "Checks", Page::Checks { repo, number }, p),
+            ]
+        }
         _ => return None,
     };
-    Some(row().key("real-pull-tools").w_full().gap(ui::sp::X2).center_y().flex_wrap().child(child))
+    Some(row().key("real-pull-tools").w_full().gap(ui::sp::X2).center_y().flex_wrap().children(children))
 }
 
 pub(super) fn list(real: &Real, repo: &str, closed: bool, page: &wire::Pulls, p: &Pal) -> El {

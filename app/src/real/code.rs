@@ -14,10 +14,10 @@ use crate::State;
 use crate::ui::{self, Btn, Pal, t};
 
 /// The most characters of one line drawn, so a minified file's one line can still be laid out.
-const LINE_CHARS: usize = 2000;
+pub(super) const LINE_CHARS: usize = 2000;
 /// A line's height, and one monospaced character's width at [`ui::mono`]'s size, a little over.
-const LINE_H: f32 = 20.0;
-const CHAR_W: f32 = 8.0;
+pub(super) const LINE_H: f32 = 20.0;
+pub(super) const CHAR_W: f32 = 8.0;
 /// The most characters of a ref's name on its button, which doesn't shrink; the refs' list has it all.
 const REF_CHARS: usize = 28;
 
@@ -51,25 +51,9 @@ impl Shown {
         let lines = file.text.as_deref().unwrap_or_default().lines();
         let lines = lines
             .map(|line| {
-                let mut out = String::new();
-                let mut wide = 0;
-                for c in line.chars() {
-                    if wide >= LINE_CHARS {
-                        cut = true;
-                        out.push('…');
-                        break;
-                    }
-                    if c == '\t' {
-                        let spaces = 4 - wide % 4;
-                        out.extend(std::iter::repeat_n(' ', spaces));
-                        wide += spaces;
-                    } else {
-                        out.push(c);
-                        // Most characters past ASCII that code holds are as wide as one or two.
-                        wide += if c.is_ascii() { 1 } else { 2 };
-                    }
-                }
+                let (out, wide, long) = spread(line);
                 widest = widest.max(wide);
+                cut |= long;
                 out
             })
             .collect();
@@ -77,8 +61,31 @@ impl Shown {
     }
 }
 
+/// A line as it is drawn: tabs as spaces, cut at [`LINE_CHARS`]; with its width in monospaced characters and
+/// whether it was cut.
+pub(super) fn spread(line: &str) -> (String, usize, bool) {
+    let mut out = String::new();
+    let mut wide = 0;
+    for c in line.chars() {
+        if wide >= LINE_CHARS {
+            out.push('…');
+            return (out, wide, true);
+        }
+        if c == '\t' {
+            let spaces = 4 - wide % 4;
+            out.extend(std::iter::repeat_n(' ', spaces));
+            wide += spaces;
+        } else {
+            out.push(c);
+            // Most characters past ASCII that code holds are as wide as one or two.
+            wide += if c.is_ascii() { 1 } else { 2 };
+        }
+    }
+    (out, wide, false)
+}
+
 /// `%XX` back to text; `None` for what isn't such an encoding of text without control characters.
-fn decoded(value: &str) -> Option<String> {
+pub(super) fn decoded(value: &str) -> Option<String> {
     let mut out = Vec::with_capacity(value.len());
     let mut rest = value.bytes();
     let digit = |b: Option<u8>| char::from(b?).to_digit(16);
