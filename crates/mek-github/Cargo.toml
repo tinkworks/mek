@@ -50,6 +50,8 @@ psychoscript.workspace = true
 release-plan.workspace = true
 repo-rules.workspace = true
 ring.workspace = true
+# a11yLint(): Rune views checked from their source, on the merge's files in memory (#471).
+rune-a11y-lint.workspace = true
 rustc-demangle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
