@@ -1,10 +1,10 @@
 //! Work that isn't pushed (#45, docs/design.md "Work that isn't pushed"): the files a worktree's daemon sent, run
 //! through the repository's pipeline before the push, so that the push finds their answers.
 //!
-//! - **Nothing of it reaches GitHub.** A run of it has GitHub as [`ReadOnly`] gives it: no writes, and no request that
+//! - **Nothing of it reaches GitHub.** A run of it has GitHub as `ReadOnly` gives it: no writes, and no request that
 //!   names one of its commits. So a read that the overlay fails is an error there. GitHub would say of such a commit
 //!   that it has no files, and an answer about no files would wait for the push.
-//! - **Only what the push can take runs** ([`waits_for_push`]).
+//! - **Only what the push can take runs** (`waits_for_push`).
 
 use crate::api::{Github, Http};
 use crate::queue::{Job, Kind};
