@@ -185,7 +185,7 @@ impl Access {
     /// The lines between the marks, and the marks. `rbe` includes `cache` in each repository's `.bazelrc`.
     fn block(&self, repository: &mek_cli::Repository, client: Client) -> String {
         let Access { app, key, tenant } = self;
-        let named = tenant.as_ref().map(|t| format!("build:cache --remote_header=x-grotz-tenant={t}\n")).unwrap_or_default();
+        let named = tenant.as_ref().map_or_else(String::new, |t| format!("build:cache --remote_header=x-grotz-tenant={t}\n"));
         let (kind, reads_only) = match client {
             Client::Laptop => ("laptop", ""),
             Client::Lane => ("lane", "build:cache --noremote_upload_local_results\n"),
