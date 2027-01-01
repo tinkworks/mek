@@ -790,12 +790,61 @@ So a deploy asks little of that builder:
 - **mek is compiled once, on GitHub's runner** (`scripts/ci/build-mek.sh`), where it was compiled twice on the builder,
   once for each image. With nothing cached that
   took 4 min 8 s on `ubuntu-latest` (4 vCPUs) at 916e314, and 2 min 30 s over the target directory of 25 merges before
-  (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). No cache is kept: GitHub's 10 GB for the
-  repository are full of CI's. The compiler runs in a container that has the source read-only and nothing else of the job, because a
+  (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). It starts from
+  [the dependencies that an earlier deploy compiled](#the-dependencies-a-deploy-keeps). The compiler runs in a container that has the source read-only and nothing else of the job, because a
   dependency's build script must not reach the deploy token. When this build fails, the run says so
   in a warning, and the builder compiles mek as before, and once: the two Dockerfiles' `build` stages are the same.
 - **The web app is built only when it changed** ([below](#the-web-apps-build)). It is still built on Fly's builder, and is now
   most of what that does.
+
+### The dependencies a deploy keeps
+
+A deploy that had to compile mek's dependencies keeps them for the next ones, as an artifact of its own run called
+`mek-deps-<hash>`. The hash is of every crate from outside with its checksum, what the root `Cargo.toml` asks of
+them, the profiles, `.cargo/config.toml`, the image's name and fly.toml's build arguments (`scripts/ci/build-mek.sh key`). Of the 40 merges
+before 5427deb1 (2027-01-01), 2 changed the crates or what is asked of them.
+
+What is kept is linked into the mek that is deployed: whoever can write it controls the deployed server and all that the
+server can read, and nothing in the repository would show it. So:
+
+- **Only a deploy writes it.** Any run can upload an artifact with this name, a fork's pull request too. So `scripts/ci/mek-deps.sh` takes
+  one only from a run of `deploy.yml` that `workflow_run` started on this repository's main. GitHub takes the workflow for that event from the
+  default branch, and no other run can add to that run's artifacts. Who could still write one can change main or has the
+  deploy job already.
+- **Not GitHub's cache.** A pull request can't write what main's runs read
+  ([GitHub's rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)), but every push to
+  main and every run started by hand on main can, under any key. CI's do that with the tests, the tools and the test
+  dependencies running in the same job, none of which is in mek, and a run by hand can be at any commit (`ref`), one of a pull request
+  included. A `workflow_run` can't save to that cache at all, unless the workflow asks for it. And its 10 GB are full of CI's.
+- **The build scripts stay in the container.** They see the source read-only and this directory. The archive is packed and unpacked
+  in the container too, so the runner follows no path in it.
+- **Other dependencies, another name.** A dependency that is taken out or replaced leaves nothing behind: its build script
+  only ever wrote under the old name. While the crates stay the same, what one of them wrote stays too. To
+  compile everything again, delete the artifacts:
+
+  ```bash
+  gh api --paginate 'repos/{owner}/{repo}/actions/artifacts?per_page=100' \
+    --jq '.artifacts[] | select(.name | startswith("mek-deps-")) | .id' | xargs -I{} gh api -X DELETE 'repos/{owner}/{repo}/actions/artifacts/{}'
+  ```
+
+- **mek's own crates are not kept.** Cargo tells by the files' times whether those changed. Over a target directory with
+  mek's crates in it, newer than the checkout, it compiled nothing, and the mek would have been that of 10 merges before (run 53206776371).
+
+Without a kept one, or when the build over it fails, the deploy compiles everything and keeps that. They expire as the repository's
+artifacts do.
+
+Measured on `ubuntu-latest` on 2027-01-01 with the deploy's scripts at 5427deb1, on three runners, each building over the kept
+dependencies and then from nothing (run 53208713633, whole steps, with about 7 s for the image's download in the first
+of the two):
+
+| Runner | Fetch | Build over them | Build from nothing |
+| --- | --- | --- | --- |
+| 1 | 4 s | 184 s | 394 s |
+| 2 | 3 s | 177 s | 321 s |
+| 3 | 2 s | 182 s | 391 s |
+
+On all three the two binaries have the same SHA-256. The archive is 309 MB. Packing it took about 40 s, which
+only the deploy that compiled everything spends.
 
 ### The web app's build
 

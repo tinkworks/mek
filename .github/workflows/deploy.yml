@@ -36,6 +36,10 @@ jobs:
     runs-on: ubuntu-latest
     # The first build of the app (ci/Dockerfile's `web` stage) on a cold builder compiles Rune for wasm.
     timeout-minutes: 150
+    permissions:
+      contents: read
+      # To read the dependencies that an earlier deploy kept.
+      actions: read
     environment: production
     steps:
       - name: Is there a Fly token?
@@ -64,12 +68,36 @@ jobs:
       # mek for both images, once, on this runner: the Fly builder's shared CPUs have an allowance that a few deploys in a
       # row use up, and the same build then took 8 to 15 min instead of 1 (docs/hosting.md, "How long a deploy takes").
       # If this fails, MEK_FROM stays `build` and the Fly builder compiles it as before.
+      #
+      # It starts from the dependencies that an earlier deploy compiled, when they are the same. They are linked into what is
+      # deployed, so they are kept as an artifact of this workflow's own run and never in GitHub's cache, which other runs
+      # can write (scripts/ci/mek-deps.sh; docs/hosting.md, "The dependencies a deploy keeps").
+      - name: Compiled dependencies
+        id: deps
+        if: steps.token.outputs.set == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPS: ${{ runner.temp }}/mek-deps
+        # The checkout can be a commit from before this, as below.
+        run: |
+          [[ -e scripts/ci/mek-deps.sh ]] || exit 0
+          name=$(scripts/ci/build-mek.sh key)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          scripts/ci/mek-deps.sh fetch "$name" "$DEPS" ||
+            echo "::notice title=mek's dependencies::none kept for this build, so it compiles them all"
       - name: Build mek
         id: mek
         if: steps.token.outputs.set == 'true'
         continue-on-error: true
         timeout-minutes: 25
-        run: scripts/ci/build-mek.sh ci/prebuilt/mek
+        env:
+          DEPS: ${{ runner.temp }}/mek-deps
+        run: |
+          mkdir -p "$DEPS"
+          scripts/ci/build-mek.sh ci/prebuilt/mek "$DEPS"
+          if [[ -e "$DEPS/new.tar.zst" ]]; then echo "new=true" >> "$GITHUB_OUTPUT"; fi
       # `continue-on-error` shows the step above green. This workflow is main's newest and the checkout is the commit that
       # CI passed on, which can be older: the script may not be there.
       - name: Say that mek wasn't built here
@@ -157,3 +185,15 @@ jobs:
         run: |
           curl --fail --silent --show-error --max-time 10 --retry 6 --retry-delay 5 --retry-all-errors \
             "$MEK_URL/healthz"
+      # Last, so that no deploy waits for it. Only when this run compiled them: then the next deploys start from these.
+      - name: Keep the compiled dependencies
+        if: steps.mek.outputs.new == 'true' && steps.deps.outputs.name != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.deps.outputs.name }}
+          path: ${{ runner.temp }}/mek-deps/new.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
