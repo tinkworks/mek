@@ -1609,6 +1609,7 @@ dependencies = [
  "one-unit",
  "psychoscript",
  "ra-ap-rustc_lexer",
+ "release-plan",
  "repo-rules",
  "ring",
  "rustc-demangle",
@@ -2926,6 +2927,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "release-plan"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d52a0806d21273badce7c2510cd16f17c9547d7ddb84600005a44d30d28aff2a"
+dependencies = [
+ "semver",
+ "toml",
+ "toml_parser",
 ]
 
 [[package]]
