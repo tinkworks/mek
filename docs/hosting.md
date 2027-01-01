@@ -31,6 +31,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/api/owners/*/limits` | a tenant's [monthly limits](#monthly-limits) and spending; a 404 before `MEK_API_TOKENS` is set | a person whose token has `maintain` or `admin` in that tenant; changing needs `admin`. Never an agent. Others get a 401 or 403 that names no amount |
 | `https://mek.fly.dev/api/repos/*/agents/*` | claims, verdicts, reviews and events of agents ([mek-agents](../crates/mek-agents/README.md)) for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant: a person, or an agent with `agents:read`; posting needs `write` or `agents:write`. Others get a 401 or a 403 |
 | `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for 30 days, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers only `received`. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
+| `https://mek.fly.dev/*/*.git/*` | [`git clone` and `git fetch`](#clone-and-fetch) of a repository of `MEK_GITHUB_REPOSITORIES`, never a push; a 404 before `MEK_API_TOKENS` and `MEK_GIT_DIR` are set | a person with a role in the repository's tenant. Others get a 401, the same for every repository, public and unknown ones too; another tenant's token gets the 404 of an unknown one, an agent's a 403 |
 | port 9091: `/metrics`, `/readyz`, `/mirrors` | request counts and latency, push-to-verdict timing; database probe; the git mirrors' state | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
 | port 9091: `POST /jobs/ping` | adds a `ping` job, deduped per message per minute; only with `MEK_JOBS` | the same |
 
@@ -623,6 +624,29 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
   check and of its page in the app.
 - **Room.** After a fetch that leaves the disk at least 80% full, mek logs the warning `the git mirrors' disk is filling up`.
   The disk is the machine's own, so there is no volume to extend: serve fewer repositories, or give the machine more room in `fly.toml`.
+
+### Clone and fetch
+
+With `MEK_API_TOKENS` set, mek serves the mirrors to git (#185), read-only and in protocol v2, git's default since 2.26:
+
+```sh
+git clone https://mek.fly.dev/tinkworks/mek.git   # any user name; the password is your token of mek
+```
+
+- **Who.** A person whose token has any role in the tenant; not an agent yet. Every clone needs a token, a public
+  repository's too: mek doesn't know which ones are public.
+- **What.** What the mirror's branches and tags reach, as of its last fetch. An object can be asked for by id while one of them
+  reaches it, and not after: the commits of a deleted or force-pushed branch and the merge commits mek fetches for pull
+  requests stay in the mirror and in object storage, and are refused as unknown ids are (git alone would serve them in
+  protocol v2). Each request is checked for this before git sees it (`crates/mek-git/src/serve/admit.rs`): a clone or a fetch
+  of branches costs nothing more, a commit by id a walk of the commits, a file by id, as the checkout of a partial clone asks
+  for, a walk of the objects until it is found. Shallow clones, `--filter=blob:none`, `blob:limit=<n>` and `tree:0` work; git refuses other filters. A mirror that
+  isn't filled yet is a 503.
+- **Limits** (`crates/mek-server/src/git_http.rs`): 3 requests run git at once and the next waits 3 s, then gets a 503;
+  a request has at most 4 MiB, zipped or not; an answer has at most 2 GiB and 10 minutes, and ends when either side is silent
+  for 30 s; the check has 30 s before that. git makes a pack with one thread and small buffers. A stop cuts off a clone that outlasts the 10 s mek drains for.
+- **The log** says `served git` with the repository, the bytes and the milliseconds of each answer, and of its check (`check_ms`).
+- **The address.** With Cloudflare Access in front of the whole domain, git can't sign in there: use `https://mek.fly.dev`.
 
 ### The mirrors in object storage
 
