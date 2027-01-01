@@ -52,7 +52,7 @@ impl<S: Sleeper> Worker<S> {
             let github = self.github.installation(job.installation, &job.repository).await?;
             let repository = github.repository().await?.id;
             if let Some(run) = self.main_runs.run(repository, red).await.map_err(Error::Runs)? {
-                post_once(&github, &Sha::of(&run.head_sha), bisect::CHECK, &id, &verdict, None, false).await?;
+                post_once(&github, job, &Sha::of(&run.head_sha), bisect::CHECK, &id, &verdict, false).await?;
             }
         }
         Ok(advanced)
