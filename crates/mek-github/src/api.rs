@@ -1897,7 +1897,7 @@ mod tests {
         let small = |header: usize| Response {
             status: StatusCode::OK,
             version: http::Version::HTTP_2,
-            headers: HeaderMap::from_iter([(header::LINK, HeaderValue::from_str(&"x".repeat(header)).expect("a header"))]),
+            headers: http::HeaderMap::from_iter([(header::LINK, HeaderValue::from_str(&"x".repeat(header)).expect("a header"))]),
             body: Bytes::from_static(b"[]"),
         };
         let tag = HeaderValue::from_static("\"t\"");
