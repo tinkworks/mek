@@ -10,7 +10,7 @@ use crate::pipeline::{Context, digest};
 use crate::summary::fenced;
 use mek_core::clock::lock;
 use mek_runs::{Answer, Inputs, Job, Kind, Outcome};
-use release_plan::{Changelog, Event, Mode, Policy, TagFormat, Version, manifest};
+use release_plan::{Changelog, Event, Mode, Policy, TagFormat, manifest};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
