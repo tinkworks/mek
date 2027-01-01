@@ -711,6 +711,30 @@ async fn posted_checks_on_test_backend() {
     }
 }
 
+/// What is decided once for a commit: the `Firsts` contract on the in-memory fake and, on a test database, on `PgFirsts`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_values_on_test_backend() {
+    use mek_runs::first::conformance::run_all;
+
+    run_all(&mek_runs::MemFirsts::default()).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = test_database().await {
+        test_migrator(Some(&db)).up_all().await.expect("migrate");
+        let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+        run_all(&mek_runs::PgFirsts::new(pool.clone())).await;
+        let c = pool.get().await.expect("a connection");
+        c.execute("DELETE FROM mek_first_value", &[]).await.expect("empty");
+        let later = async |days: u32| {
+            for (table, column) in [("mek_first_value", "created_at"), ("mek_run", "created_at"), ("mek_run", "ended_at")] {
+                let sql = format!("UPDATE {table} SET {column} = {column} - interval '{days} days'");
+                c.execute(&sql, &[]).await.expect("time passes");
+            }
+        };
+        let (firsts, runs) = (mek_runs::PgFirsts::new(pool.clone()), mek_runs::PgStore::new(pool.clone()));
+        mek_runs::first::conformance::old_ones_go(&firsts, &runs, later).await;
+    }
+}
+
 /// Main's Actions runs: the `MainRuns` contract on the in-memory fake and, on a test database, on
 /// `PgMainRuns`, which is what the worker writes on a `workflow_run` delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2058,6 +2082,8 @@ async fn mek_job_hands_a_file_to_another_job_of_the_run() {
     let scratch = mek_testkit::Scratch::new("mek-job-handoff");
     let (server, board, objects) = job_server_with_bucket(&scratch).await;
     let end = |get: bool, put: bool| Handoff {
+        split: None,
+        record: None,
         key: "k".to_owned(),
         path: "archive/tests.tar.zst".to_owned(),
         root: None,
@@ -2164,6 +2190,65 @@ async fn mek_job_hands_a_file_to_another_job_of_the_run() {
     server.shutdown().await;
 }
 
+/// The machine that builds an archive splits its tests by main's times, when they are there and give a better split, and a
+/// share of main's run puts its own (#407). What goes wrong on the way fails neither job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_splits_an_archives_tests_and_records_their_times() {
+    use mek_machines::job::{Ending, Handoff, Splitting};
+    let scratch = mek_testkit::Scratch::new("mek-job-split");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let at = |name: &str| server.url("http", &format!("/bucket/{name}"));
+    let handoff = Handoff { key: "k".to_owned(), path: "tests".to_owned(), root: None, get: None, put: None, split: None, record: None };
+    let job = |id: &str, script: &str, handoff: Handoff| mek_machines::job::Spec {
+        handoff: Some(handoff),
+        ..job_spec(&server, id, &["sh", "-c", script], 60)
+    };
+    let run = async |spec: mek_machines::job::Spec| {
+        let id = spec.id.clone();
+        let posted = board.post(spec);
+        run_job(&server, &scratch, &id, &posted.token.clone()).await;
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = board.log(&id).map_or_default(|(log, _)| String::from_utf8_lossy(&log).into_owned());
+        (report.ending, log)
+    };
+    // A share puts its times, whether its tests passed or not. nextest is asked for the report.
+    let report = r#"<testcase name="slow" classname="a" time="46.0"/><testcase name="x" classname="a" time="0.5"/><testcase name="y" classname="a" time="0.4"/>"#;
+    let script =
+        format!("grep -q mek-junit.xml \"${{1#mek:}}\" && test \"$0\" = --tool-config-file && echo '{report}' > ~/mek-junit.xml; exit 3");
+    let (ending, log) = run(job("bbbbbbb1", &script, Handoff { record: Some(at("times-1")), ..handoff.clone() })).await;
+    assert_eq!(ending, Ending::Failed, "{log}");
+    let times = mek_core::clock::lock(&objects).get("times-1").cloned().expect("recorded");
+    assert_eq!(String::from_utf8_lossy(&times), "a\n\t46000\tslow\n\t500\tx\n\t400\ty\n");
+    let (ending, log) = run(job("bbbbbbb2", "true", Handoff { record: Some(at("times-2")), ..handoff.clone() })).await;
+    assert_eq!(ending, Ending::Passed, "no report is no failure: {log}");
+    assert!(log.contains("isn't recorded") && !mek_core::clock::lock(&objects).contains_key("times-2"), "{log}");
+
+    let list = |json: &str| ["printf", "%s", json].map(str::to_owned).to_vec();
+    let case = r#"{"filter-match":{"status":"matches"}}"#;
+    let json = format!(r#"{{"rust-suites":{{"a":{{"testcases":{{"slow":{case},"x":{case},"y":{case}}}}}}}}}"#);
+    let build = |id: &str, list: Vec<String>, times: Vec<Vec<String>>| {
+        let split = Splitting { list, shares: 2, times, put: at("split") };
+        job(id, "echo built > ~/tests", Handoff { put: Some(at("archive")), split: Some(split), ..handoff.clone() })
+    };
+    // No whole recording, one that reads and a list that doesn't: the archive is put, and no split.
+    let (whole, half) = (vec![at("times-1")], vec![at("times-1"), at("times-2")]);
+    for (id, list, times) in [("bbbbbbb3", list(&json), vec![half.clone()]), ("bbbbbbb4", list("no list"), vec![whole.clone()])] {
+        let (ending, log) = run(build(id, list, times)).await;
+        assert_eq!(ending, Ending::Passed, "{log}");
+        assert!(log.contains("split the tests by count"), "{log}");
+        let mut objects = mek_core::clock::lock(&objects);
+        assert!(objects.remove("archive").is_some() && !objects.contains_key("split"), "{log}");
+    }
+    // The newest recording that is whole.
+    let (ending, log) = run(build("bbbbbbb5", list(&json), vec![half, whole])).await;
+    assert_eq!(ending, Ending::Passed, "{log}");
+    assert!(log.contains("by how long each took on main") && !log.contains("/bucket/"), "{log}");
+    let objects = mek_core::clock::lock(&objects).clone();
+    let filters = mek_machines::split::read(&String::from_utf8_lossy(&objects["split"]), 2).expect("a split").expect("by time");
+    assert!(filters.iter().any(|f| f.contains("test(=slow)")) && objects.contains_key("archive"), "{filters:?}");
+    server.shutdown().await;
+}
+
 fn objects_clear(objects: &Objects) {
     mek_core::clock::lock(objects).clear();
 }
@@ -2233,6 +2318,38 @@ fn write_archive_fixture(built: &std::path::Path) {
     std::fs::write(built.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\"]\n").expect("workspace");
 }
 
+/// The names of the tests that the shares run when they are split by time (`mek_machines::split`), with the commands of a
+/// machine, in order. nextest writes the report the times come from where `mek job` asks it to.
+#[cfg(unix)]
+fn split_by_time(
+    scratch: &mek_testkit::Scratch,
+    share: &[String],
+    tests: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    ran: impl Fn(&[String]) -> Vec<String>,
+) -> Vec<String> {
+    use mek_machines::split::Times;
+    let mut times = Times::default();
+    times.read(
+        "a\n\t9000\tt1\n\t10\tt2\n\t10\tt3\n\t8000\tt4\nb\n\t7000\tt7\n\t900\tt1\n\t10\tt2\nc::kinds\n\t3000\tcargo\n\t20\tout_dir\n",
+    );
+    let filters = mek_machines::split::shares(tests, &times, 3).expect("split by time");
+    let (config, junit) = (scratch.join("junit.toml"), scratch.join("junit.xml"));
+    std::fs::write(&config, format!("[profile.default.junit]\npath = '{}'\n", junit.display())).expect("config");
+    let (mut names, mut recorded) = (Vec::new(), Times::default());
+    for filter in &filters {
+        let mut run = share.to_vec();
+        let at = run.iter().position(|a| a == "--partition").expect("a share");
+        run.splice(at..at + 2, ["-E".to_owned(), filter.clone()]);
+        run.extend(["--tool-config-file".to_owned(), format!("mek:{}", config.display())]);
+        names.extend(ran(&run));
+        recorded.read(&Times::of_junit(&std::fs::read_to_string(&junit).expect("nextest's report")).text());
+    }
+    names.sort();
+    let timed = recorded.text().lines().filter(|l| l.starts_with('\t')).count();
+    assert_eq!(timed, names.len(), "each has a time: {}", recorded.text());
+    names
+}
+
 /// No test is lost or run twice (#407), and the paths compiled into tests lead where they did: a workspace built once
 /// into an archive on a warm slot, which compiles nothing that a `test()` there has built, its directories then moved away,
 /// and each share run in a fresh checkout at the same path. Its tests read `CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*`, `OUT_DIR` and `CARGO` at compile time; together the shares run
@@ -2262,7 +2379,7 @@ fn the_shares_of_an_archive_run_every_test_once() {
     let lock = real(&to_strings(&["cargo", "generate-lockfile", "--offline"]), &cache, &home);
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
     let options = |m: usize| serde_json::json!({"partition": format!("{m}/3"), "archive": true});
-    let shares: Vec<(Vec<String>, Vec<String>)> =
+    let shares: Vec<[Vec<String>; 3]> =
         (1..=3).map(|m| mek_github::archive_commands(options(m).as_object().expect("an object")).expect("partitioned")).collect();
     let without = serde_json::json!({"partition": "1/3"});
     assert!(
@@ -2272,10 +2389,13 @@ fn the_shares_of_an_archive_run_every_test_once() {
     // What a whole `test()` compiled in the slot's `target/` is the archive's build too.
     let warm = real(&to_strings(&["cargo", "nextest", "run", "--locked", "--offline", "--no-run", "--workspace"]), &cache, &home);
     assert!(String::from_utf8_lossy(&warm.stderr).contains("Compiling"), "{}", String::from_utf8_lossy(&warm.stderr));
-    let build = real(&shares[0].0, &cache, &home);
+    let build = real(&shares[0][0], &cache, &home);
     let said = String::from_utf8_lossy(&build.stderr);
     assert!(build.status.success() && !said.contains("Compiling"), "{said}");
     assert!(home.join("mek-tests.tar.zst").is_file(), "the archive is where the shares read it");
+    let tests = real(&shares[0][2], &cache, &home);
+    assert!(tests.status.success() && !String::from_utf8_lossy(&tests.stderr).contains("Compiling"), "listing builds nothing");
+    let tests = mek_machines::split::listed(&tests.stdout).expect("nextest's list");
     // The share machine: the same path, the sources and no `target/`; the build machine's directories are gone.
     std::fs::rename(&cache, &moved).expect("the build machine's directories move away");
     std::fs::create_dir_all(&share).expect("share");
@@ -2300,7 +2420,7 @@ fn the_shares_of_an_archive_run_every_test_once() {
             .map(|(_, t)| t.trim().split_once(") ").map_or(t.trim(), |(_, name)| name).to_owned())
             .collect()
     };
-    let mut union: Vec<String> = shares.iter().flat_map(|(_, run)| ran(run)).collect();
+    let mut union: Vec<String> = shares.iter().flat_map(|[_, run, _]| ran(run)).collect();
     union.sort();
     let listed = real(
         &to_strings(&[
@@ -2327,11 +2447,13 @@ fn the_shares_of_an_archive_run_every_test_once() {
     let mut names = union.clone();
     names.dedup();
     assert_eq!(names.len(), union.len(), "none ran twice");
+    let by_time = split_by_time(&scratch, &shares[0][1], &tests, ran);
+    assert_eq!(by_time, all, "split by time, every test ran in exactly one share");
     // The same shares without the toolchains' link or `target/` put back fail the tests that read a compiled-in path: the
     // check can fail.
     std::fs::remove_file(cache.join("rustup")).expect("unlinked");
     let mut failed = String::new();
-    for (_, run) in &shares {
+    for [_, run, _] in &shares {
         let _ = std::fs::remove_dir_all(cache.join("target"));
         let mut bare = run.clone();
         let at = bare.iter().position(|a| a == "--extract-to").expect("the share extracts into the source");

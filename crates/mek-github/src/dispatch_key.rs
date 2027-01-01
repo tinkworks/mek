@@ -39,6 +39,8 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
     //   dispatch; the flags that say whether the job uses it and may write are in `argv` and `action_results`.
     // - `handoff`'s `get` and `put` URLs: signed for each dispatch. Which end the job is follows from its
     //   `argv` (the build, a share), and the archive's name, path and root are in.
+    // - `handoff`'s `split` and `record`: signed for each dispatch too, and they change neither what is built nor which
+    //   tests run. The split a share runs by is in its `argv`.
     // - `Cache::part_bytes`: how the store is cut, not what the job does.
     let Spec {
         id: _,
@@ -104,7 +106,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
     });
     // The archive a job builds or runs from is part of what it is: shares of other builds have the same command.
     hash.option(handoff.as_ref(), |h, handoff| {
-        let Handoff { key, path, root, get: _, put: _ } = handoff;
+        let Handoff { key, path, root, get: _, put: _, split: _, record: _ } = handoff;
         h.str(key);
         h.str(path);
         h.option(root.as_ref(), |h, root| h.str(root));
@@ -283,7 +285,15 @@ mod tests {
             f(&mut spec);
             spec
         };
-        let handoff = |key: &str, path: &str| Handoff { key: key.to_owned(), path: path.to_owned(), root: None, get: None, put: None };
+        let handoff = |key: &str, path: &str| Handoff {
+            key: key.to_owned(),
+            path: path.to_owned(),
+            root: None,
+            get: None,
+            put: None,
+            split: None,
+            record: None,
+        };
         vec![
             ("function", with(&|s| s.function = "docs".to_owned())),
             (
@@ -378,7 +388,15 @@ mod tests {
         other.handoff = None;
         assert_eq!(dispatch_key(&base()), dispatch_key(&other));
         let signed = |get: &str| Spec {
-            handoff: Some(Handoff { key: "a".to_owned(), path: "p".to_owned(), root: None, get: Some(get.to_owned()), put: None }),
+            handoff: Some(Handoff {
+                key: "a".to_owned(),
+                path: "p".to_owned(),
+                root: None,
+                get: Some(get.to_owned()),
+                put: None,
+                split: None,
+                record: Some(get.to_owned()),
+            }),
             ..base()
         };
         assert_eq!(dispatch_key(&signed("https://x/1")), dispatch_key(&signed("https://x/2")), "a new signature is the same job");

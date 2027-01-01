@@ -29,7 +29,7 @@ use mek_core::shell_inputs;
 use mek_machines::Size;
 use mek_machines::dispatch::Done;
 use mek_machines::fetch;
-use mek_machines::job::{self as machine, Spec};
+use mek_machines::job::{self as machine, Handoff, Spec, Splitting};
 use mek_machines::provider::{Pool, Wait};
 use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId, Kind, Log, Outcome, Run, Source, Store, Timing};
 use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramOptions, Runtime};
@@ -1211,11 +1211,26 @@ fn when_false_args(arguments: &Value) -> bool {
 /// every pull request with the same inputs then takes. No other answer so far: `shellLint`'s inputs are few enough
 /// ([`Context::shell_inputs`]) that most changes leave them as main has them, it runs none of the repository's code, and it
 /// takes no warm slot, so what it runs on never held a pull request's files. What is still to come goes here: the action
-/// results `bazel()` uploads to grotz (#269) and a copy of main's target directory for a slot (#405).
+/// results `bazel()` uploads to grotz (#269) and a copy of main's target directory for a slot (#405). The shares of an
+/// archive's tests record how long each takes ([`timed`]), which a pull request's are split by.
 /// A call with an `on` other than `fly` is none: what main's run writes comes from mek's own machines only.
 fn writes_for_pulls(function: &str, arguments: &Value) -> bool {
     let keeps = || commands::command(function, options_of(arguments)).is_ok_and(|command| commands::kept(&command.prepare).is_some());
-    matches!(place(arguments), Ok(None)) && (matches!(function, "bazel" | "shellLint") || keeps())
+    matches!(place(arguments), Ok(None)) && (matches!(function, "bazel" | "shellLint") || keeps() || timed(function, arguments).is_some())
+}
+
+/// The options that recorded test times belong to, as a name: another profile's tests take another time, and another
+/// `packages` list has other tests, which would take the place of these. A warm slot's kind has no `packages`.
+fn times_kind(arguments: &Value) -> String {
+    let options = options_of(arguments);
+    let packages = options.and_then(|o| o.get("packages")).map_or_default(Value::to_string);
+    archive::key(&commands::kind("test", options), &packages, "", 0)
+}
+
+/// A call whose tests can be split by the times main's own run records (#407): a share of an archive that runs all tests.
+pub(crate) fn timed(function: &str, arguments: &Value) -> Option<commands::Archived> {
+    let archived = commands::archived(function, options_of(arguments)).ok().flatten();
+    archived.filter(|archived| archived.whole && archived.share.1 > 1)
 }
 
 /// `repo-rules.toml` as fetched once for a run: naming a job's inputs takes the same read its check does.
@@ -1379,6 +1394,10 @@ pub(crate) struct Context<'a> {
     pub(crate) presence: Arc<dyn archive::Presence>,
     /// Makes the installation token a partitioned `test()`'s share fetches its source with, as the share starts (#477).
     pub(crate) mint: archive::Mint,
+    /// What is decided once for a commit: how a partitioned `test()`'s tests are split (#407).
+    pub(crate) firsts: Arc<dyn mek_runs::Firsts>,
+    /// GitHub's number for the repository.
+    pub(crate) repository_id: u64,
 }
 
 /// How long the signed `HEAD` that asks for a partitioned `test()`'s archive is good: it is used at once.
@@ -1587,6 +1606,11 @@ impl Context<'_> {
     /// the call. A store that can't say is no answer: the job runs. When #269 or #405 has main's run write more than
     /// the fetch cache, a job that does so isn't skipped here.
     async fn already_kept(&self, job: &Job, spec: Option<&Spec>) -> bool {
+        if self.push
+            && let Some(archived) = timed(&job.function, &job.arguments)
+        {
+            return !self.records(job, &archived).await;
+        }
         let Some(bucket) = self.fetch_cache.as_deref().filter(|_| self.push) else { return false };
         let made = || {
             let command = commands::command(&job.function, options_of(&job.arguments)).ok()?;
@@ -1609,6 +1633,30 @@ impl Context<'_> {
             tracing::warn!(why, function = job.function, "asking whether main's level has the fetch cache");
             false
         })
+    }
+
+    /// Whether main's run is to record the times of this share's tests: once a week, by the first push that asks, whether
+    /// its machine then does or not. A store that can't say who was first means no: the times of the week before stand.
+    async fn records(&self, job: &Job, archived: &commands::Archived) -> bool {
+        if self.fetch_cache.is_none() {
+            return false;
+        }
+        let kind = times_kind(&job.arguments);
+        let name = self.recording(&kind, archived.share.1, 0).object(archived.share.0);
+        let Some(files) = self.merge.commit() else { return false };
+        match self.firsts.settle(self.repository_id, &files, &name, self.merge.as_str()).await {
+            Ok(first) => first == self.merge.as_str(),
+            Err(error) => {
+                tracing::warn!(%error, "asking whether this week's test times are recorded");
+                false
+            }
+        }
+    }
+
+    /// What main's run recorded `ago` weeks ago.
+    fn recording<'k>(&'k self, kind: &'k str, shares: u8, ago: u64) -> fetch::Recording<'k> {
+        let week = fetch::Recording::week_of(self.clock.unix()).saturating_sub(ago);
+        fetch::Recording { repository: &self.repository, kind, shares, week }
     }
 
     /// Whether `job` does no work in this run: its `when` is false, or main's run leaves it out.
@@ -1667,17 +1715,39 @@ impl Context<'_> {
         let workspace = workspace(&job.arguments).unwrap_or_default();
         // An archive built with other packages isn't this one, nor is one whose paths lead elsewhere, as an earlier mek's did.
         let packages = mek_core::packages::text(&mek_core::packages::seen(self.packages.as_deref()));
-        let group = format!("{} packages:{packages} root:{}", archived.group, mek_machines::slots::MOUNT);
+        // Nor is a merge group's main's own, though both can be about one commit: main's run takes nothing of another's.
+        let whose = if self.push { " main" } else { "" };
+        let group = format!("{} packages:{packages} root:{}{whose}", archived.group, mek_machines::slots::MOUNT);
         let key = archive::key(&group, self.merge.as_str(), &workspace, self.round);
         // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
         let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
         let (put, get) = fetch::handoff(bucket, &self.repository, self.merge.as_str(), &key, commands::ARCHIVE, self.clock.unix(), life);
         let head = fetch::handoff_head(bucket, &self.repository, self.merge.as_str(), &key, self.clock.unix(), HEAD_LIFE);
+        let now = self.clock.unix();
+        let (kind, (m, n)) = (times_kind(&job.arguments), archived.share);
+        let (made_put, made) = fetch::split_urls(bucket, &self.repository, self.merge.as_str(), &key, now, life);
+        let times = |ago| (1..=n).map(|m| self.recording(&kind, n, ago).url(bucket, "GET", m, now, life)).collect();
+        // Asked of every build, also when the call that starts it has a `filter`: another may share it.
+        let splitting = Splitting { list: archived.list, shares: n, times: vec![times(0), times(1)], put: made_put };
+        let record = (self.push && archived.whole).then(|| self.recording(&kind, n, 0).url(bucket, "PUT", m, now, life));
+        // By the call alone, not the round or a setting: a later round may keep a share's answer of this one.
+        let name = format!("split/{}", archive::key(&format!("{}{whose}", archived.group), self.merge.as_str(), &workspace, 0));
+        let (firsts, id, files) = (self.firsts.clone(), self.repository_id, self.merge.commit()?);
+        let settle: archive::Settle = Arc::new(move |split| {
+            let (firsts, files, name) = (firsts.clone(), files.clone(), name.clone());
+            Box::pin(
+                async move { firsts.settle(id, &files, &name, &split).await.map_err(|e| format!("keeping how the tests are split: {e}")) },
+            )
+        });
+        let split = (archived.whole && n > 1).then_some(archive::Split { share: (m, n), made, settle });
+        let put = Handoff { split: (n > 1).then_some(splitting), ..put };
+        let get = Handoff { record, ..get };
         let build = Spec { handoff: Some(put), ..self.spec(&job.function, &job.arguments, archived.build) };
         let run = Spec { handoff: Some(get), ..self.spec(&job.function, &job.arguments, archived.run) };
         let fallback = self.spec(&job.function, &job.arguments, commands::command(&job.function, options_of(&job.arguments)).ok()?);
-        let pool = pool_for(&self.repository, &job.function, &job.arguments);
-        Some(archive::Plan { key, build, run, fallback, pool, head, mint: self.mint.clone() })
+        // What a pull request's job left on a slot could be in the tests that main's run times for everyone.
+        let pool = pool_for(&self.repository, &job.function, &job.arguments).filter(|_| !self.push);
+        Some(archive::Plan { key, build, run, fallback, pool, head, mint: self.mint.clone(), split })
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
