@@ -645,7 +645,7 @@ moved to each new image then by running `/bin/true` on them (`FlyProvider::prewa
 job as soon as it is ready; at most 32. A job with no free slot
 takes a free spare (an update of its config, then a start, as a slot's), and only when every spare is busy gets
 a new machine. Spares are all alike, so a job takes one that has stopped before one that still stops after its last
-job, and waits (15 s at most) only when no other is free. A running spare that had no job of this mek's works for the mek
+job, and waits only when no other is free: 15 s at most for all such spares together. A running spare that had no job of this mek's works for the mek
 before it, as just after a deploy: a job doesn't wait for that one. In 1,337 starts of 135 `mek` checks of five
 repositories (their `Time:` lines, 2026-12-27 to 2027-01-01) 13 jobs waited 15 s for a machine that still ran and then
 took a clean one, all in checks that began within 4 minutes of a deploy's end. A spare's root filesystem is the image's

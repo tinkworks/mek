@@ -1014,7 +1014,8 @@ start, once its machine has ended.
 once, else its pipeline does. If the sweep left a booking for such a run, mek sweeps again when that run ends, and
 never after the last of them, but for one case: a booking whose machine may still be on its way is looked at again
 when the next run of any kind ends, once the 15 minutes are over. What a failed sweep left, or a start since then
-that got no clear answer, is looked at when the next run ends. An idle mek asks nothing. The sweep runs beside the
+that got no clear answer, is looked at when the next run ends. A job's end can come after its run's: if its machine's stop
+or its booking's settling failed, a sweep follows at once. An idle mek asks nothing. The sweep runs beside the
 first pull requests, so the start doesn't wait for it. A call that fails is tried again a few times within seconds;
 what still fails is logged and left for the next run's end or the next start.
 

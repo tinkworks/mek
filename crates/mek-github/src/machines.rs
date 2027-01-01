@@ -50,6 +50,11 @@ pub trait Machines: Send + Sync + 'static {
         false
     }
 
+    /// Resolves when a job's end left something to a sweep, which can be after its run has ended ([`Dispatcher::left`]).
+    fn left(&self) -> BoxFut<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+
     /// Settles what an earlier start of mek left of the job `spec` (its booking and machine) when its answer is no
     /// longer wanted, and starts nothing ([`Dispatcher::settle_earlier`]). The error says why, with no secret in it.
     /// A provider with no bookings has nothing to settle.
@@ -174,6 +179,10 @@ impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
         Dispatcher::unsettled(self)
     }
 
+    fn left(&self) -> BoxFut<'_, ()> {
+        Box::pin(Dispatcher::left(self))
+    }
+
     fn settle_earlier(&self, tenant: String, size: Size, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
         let (dispatcher, key) = (self.clone(), dispatch_key(spec, PLACE_FLY, size));
         Box::pin(async move { Dispatcher::settle_earlier(&dispatcher, &tenant, &key).await.map(drop).map_err(|e| e.to_string()) })
@@ -254,6 +263,10 @@ impl Machines for Stoppable {
 
     fn unsettled(&self) -> bool {
         self.inner.unsettled()
+    }
+
+    fn left(&self) -> BoxFut<'_, ()> {
+        self.inner.left()
     }
 
     fn settle_earlier(&self, tenant: String, size: Size, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
