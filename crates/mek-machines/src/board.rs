@@ -196,10 +196,11 @@ impl Board {
     }
 
     /// The jobs whose logs the next mek needs, with each log's length, the shortest first: those here without a report,
-    /// and those an earlier mek handed over whose run hasn't asked for them yet. No box run: it hands over its own.
+    /// and those an earlier mek handed over whose run hasn't asked for them yet. No box run: it hands over its own. Nor a
+    /// job whose log is still amid a line: without one the next mek leaves out the rest of that line, as this one would.
     pub(crate) fn going_on(&self) -> Vec<(String, usize)> {
         let jobs = lock(&self.jobs);
-        let here = jobs.iter().filter(|(_, e)| e.report.borrow().is_none() && e.spec.function != BOX);
+        let here = jobs.iter().filter(|(_, e)| e.report.borrow().is_none() && e.spec.function != BOX && !e.amid);
         let mut all: Vec<(String, usize)> = here.map(|(id, e)| (id.clone(), e.log.len())).collect();
         all.extend(lock(&self.handed).iter().map(|(id, left)| (id.clone(), left.log.len())));
         all.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));

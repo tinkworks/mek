@@ -307,6 +307,21 @@ mod tests {
         assert_eq!(boards[2].log("j1"), Some((b"before\n".to_vec(), 0)));
     }
 
+    /// The first mek crashed, and the second stops before the line its machine was in has ended: the third leaves out the
+    /// rest of that line.
+    #[tokio::test]
+    async fn a_line_whose_start_is_lost_is_left_out_by_a_third_mek_too() {
+        let (second, third, logs) = (Board::new(SECRET.to_vec()), Board::new(SECRET.to_vec()), MemJobLogs::default());
+        let _posted = second.post_again(spec("j1", "test"));
+        assert!(second.append("j1", b"half "));
+        second.close();
+        assert_eq!(hand_over(&second, &logs).await, Ok(0), "an empty log would say that the next piece begins a line");
+        assert_eq!(take_over(&third, &logs).await, Ok(0));
+        let _posted = third.post_again(spec("j1", "test"));
+        assert!(third.append("j1", b"a line\nwhole\n"));
+        assert_eq!(third.log("j1"), Some((b"whole\n".to_vec(), 0)));
+    }
+
     #[test]
     fn a_sealed_log_opens_only_for_its_job_and_secret() {
         let left = Left { log: b"log".to_vec(), dropped: 7, kept_ms: None };
