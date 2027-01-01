@@ -862,10 +862,16 @@ try counts in the part it was in, added to the next try's. The wait between two 
 the span `retry`. A run that another mek already ended has no parts here.
 
 The parts are the spans of the run's trace (`mek_runs::trace`, #190), and the log line `push to
-verdict` prints that tree for each verdict. Whatever time in a span its children don't cover is
+verdict` prints the stages of that tree for each verdict. Whatever time in a span its children don't cover is
 `mek_unattributed_seconds{span=...}`: the owner's rule is that every millisecond of a run is
-attributed (#189), so anything above the first bucket there is a gap to name. Its labels are mek's own
-span names. `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
+attributed (#189), so anything above the first bucket there is a gap to name. `jobs` still has the wait for
+machines and the jobs' own work in it, which have no spans yet. Its labels are mek's own span names. Under the stages are their calls (#191): each request to GitHub's API, by its method and its path without the
+names in it, each query of the run stores, with the wait for a pooled connection (`postgres.connection`) apart, tokens
+(`github.token`, with `kept` if GitHub wasn't asked) and waits. They have numbers as attributes, never a token, a name or a
+text. What is about no run (main's Actions runs, the mirrors, the sweep, re-runs, the start) has traces of its own: in the
+metrics, and as a tree in the debug log. `mek_jobs_claim_wait_seconds{kind=...}` is how long a background job was due before
+a runner claimed it. A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
+`mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
 attempt at a run, main's own runs included; an attempt that a stopping mek left in the middle has none.
 
 Per-repository numbers are not yet measured: the labels carry no repository, so a per-repository

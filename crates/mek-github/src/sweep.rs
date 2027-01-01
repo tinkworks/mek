@@ -13,6 +13,7 @@ use mek_machines::{RunState, Swept};
 use mek_runs::{JobId, RunId, Store};
 
 use crate::machines::Machines;
+use crate::stages::Apart;
 
 /// What the sweeps wait for.
 #[derive(Default)]
@@ -46,14 +47,14 @@ impl Sweeping {
     }
 
     /// Sweeps now, and after each [`Sweeping::ended`] that may leave more to do. Never returns.
-    pub(crate) async fn run<S: Sleeper>(&self, machines: Option<&dyn Machines>, runs: &dyn Store, retry: &Executor<S>) {
+    pub(crate) async fn run<S: Sleeper>(&self, machines: Option<&dyn Machines>, runs: &dyn Store, retry: &Executor<S>, apart: &Apart) {
         let Some(machines) = machines else {
             // Nothing will ever be swept, so nothing is remembered either.
             *lock(&self.seen) = Seen { swept: true, ..Seen::default() };
             return std::future::pending().await;
         };
         loop {
-            let (waited, later) = sweep(machines, runs, retry).await;
+            let (waited, later) = apart.run("sweep", sweep(machines, runs, retry)).await;
             let again = {
                 let mut seen = lock(&self.seen);
                 let ended = std::mem::take(&mut seen.ended);
@@ -152,12 +153,17 @@ mod tests {
         }
     }
 
+    fn apart() -> Apart {
+        Apart { clock: std::sync::Arc::new(mek_core::clock::Fake::default()), metrics: None }
+    }
+
     #[test]
     fn a_booking_that_could_not_be_told_is_looked_at_when_a_later_run_ends() {
         let (sweeping, machines, runs) = (Sweeping::default(), Counted::default(), mek_runs::MemStore::default());
         let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
         let count = || machines.0.load(std::sync::atomic::Ordering::Relaxed);
-        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry));
+        let apart = apart();
+        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry, &apart));
         assert!(run.as_mut().now_or_never().is_none());
         sweeping.ended(1, Duration::from_mins(14), false);
         assert!(run.as_mut().now_or_never().is_none());
@@ -172,7 +178,7 @@ mod tests {
         let (sweeping, runs) = (Sweeping::default(), mek_runs::MemStore::default());
         let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
         sweeping.ended(1, Duration::ZERO, false);
-        assert!(sweeping.run(None, &runs, &retry).now_or_never().is_none());
+        assert!(sweeping.run(None, &runs, &retry, &apart()).now_or_never().is_none());
         sweeping.ended(2, Duration::ZERO, false);
         assert!(lock(&sweeping.seen).ended.is_empty());
     }

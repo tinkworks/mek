@@ -271,7 +271,7 @@ mod pg {
         }
 
         async fn client(&self) -> Result<PooledClient, Error> {
-            self.pool.get().await.map_err(err)
+            mek_db::pg::client(&self.pool).await.map_err(err)
         }
 
         async fn record_run(&self, run: &MainRun) -> Result<(), Error> {
