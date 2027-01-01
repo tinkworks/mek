@@ -29,7 +29,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/api/owners/*`, `/api/repos/*` | the settings stored for a tenant or a repository, and their audit log ([settings.md](settings.md)); a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant; changing needs `maintain`, `admin` or an agent's `settings:write`. Others get a 401 or a 403. The trust ladder and vouches ([platform.md](platform.md), [vouching.md](vouching.md)) are on these paths too, with the lower of the token's role and the person's level: a level changes with `maintain` or `admin`, a statement with `triage` or more |
 | `https://mek.fly.dev/api/owners/*/limits` | a tenant's [monthly limits](#monthly-limits) and spending; a 404 before `MEK_API_TOKENS` is set | a person whose token has `maintain` or `admin` in that tenant; changing needs `admin`. Never an agent. Others get a 401 or 403 that names no amount |
 | `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for 30 days, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers only `received`. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
-| port 9091: `/metrics`, `/readyz` | request counts and latency, push-to-verdict timing; database probe | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
+| port 9091: `/metrics`, `/readyz`, `/mirrors` | request counts and latency, push-to-verdict timing; database probe; the git mirrors' state | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
 | port 9091: `POST /jobs/ping` | adds a `ping` job, deduped per message per minute; only with `MEK_JOBS` | the same |
 
 Every other public path is a 404. Without `MEK_INTERNAL_ADDR`, metrics and readiness aren't served
@@ -540,6 +540,16 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
   `contents: read` permission is all a fetch needs.
 - **Where the time goes.** Each fetch logs `mirrored` with `token_ms` (asking GitHub for the token),
   `init_ms`, `fetch_ms` and `refs_ms` (mek-git's steps) and `total_ms`, so no part of it is unaccounted.
+
+- **Whether they are current.** `GET /mirrors` on the internal port (`fly proxy 9091 --app mek`, then
+  `curl localhost:9091/mirrors`), and `GET /api/app/mirrors` for an admin, say of each repository whether its mirror is
+  `current`, `behind`, `missing` or `unknown`, with the last push mek was told of, the last fetch and why it failed, and
+  the bytes on disk. Current means that a fetch begun after the last push succeeded and brought the commit that the
+  default branch's push named. It is kept in memory since the start, where every mirror is fetched, and asks the database nothing.
+  `mek_mirrors_behind` counts the repositories whose mirror isn't known to be current (all of them for a moment after a start) and
+  `mek_mirror_fetches_failed_total` the tries that failed, retries included.
+- **Room.** After a fetch that leaves the disk at least 80% full, mek logs the warning `the git mirrors' disk is filling up`.
+  The disk is the machine's own, so there is no volume to extend: serve fewer repositories, or give the machine more room in `fly.toml`.
 
 ### The mirrors in object storage
 

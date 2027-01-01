@@ -78,6 +78,48 @@ impl CodeApi {
         .ok()
         .flatten()
     }
+
+    /// How many repositories' mirrors aren't known to be current, and how many tries at a fetch failed. No git runs.
+    pub(crate) fn behind(&self) -> (usize, u64) {
+        let watch = self.store.watch();
+        let current = |r: &String| Name::parse(r).is_some_and(|name| watch.status(&name).current == Some(true));
+        (self.repositories.iter().filter(|r| !current(r)).count(), watch.failed())
+    }
+
+    /// Every repository's mirror as it is now; `None` when no turn came. All of it in one turn.
+    pub(crate) async fn mirrors(self: &Arc<CodeApi>) -> Option<wire::Mirrors> {
+        let turn = tokio::time::timeout(TURN, self.turns.clone().acquire_owned()).await.ok()?.ok()?;
+        let code = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let mirrors = code.repositories.iter().filter_map(|r| Some(mirror(&code.store, &Name::parse(r)?))).collect();
+            wire::Mirrors { mirrors, disk: code.store.disk().map(|d| wire::Disk { total: d.total, used: d.used }) }
+        })
+        .await
+        .ok()
+    }
+}
+
+fn mirror(store: &Store, name: &Name) -> wire::Mirror {
+    let status = store.watch().status(name);
+    let state = match status.current {
+        _ if !store.exists(name) => "missing",
+        Some(true) => "current",
+        Some(false) => "behind",
+        None => "unknown",
+    };
+    wire::Mirror {
+        repository: name.full_name(),
+        state: state.to_owned(),
+        size: store.size(name),
+        delivered: status.delivered.map(|d| wire::MirrorPush { at_ms: d.at_ms, r#ref: d.reference, after: d.after }),
+        fetched: status.fetched.map(|f| wire::MirrorFetch {
+            at_ms: f.at_ms,
+            total_ms: u64::try_from(f.total.as_millis()).unwrap_or(u64::MAX),
+            error: f.error,
+        }),
+        failed_in_a_row: status.failed_in_a_row,
+    }
 }
 
 /// Why there is no answer.
@@ -479,6 +521,41 @@ mod tests {
             // Without Access there is no route at all.
             assert_eq!(get(&app(store.clone(), false), &path, Some(&admin)).await.0, StatusCode::NOT_FOUND, "{path}");
         }
+    }
+
+    /// Both routes say the same of each configured repository and name no other; only the internal one has no gate.
+    #[tokio::test]
+    async fn the_mirrors_say_whether_they_are_current() {
+        let scratch = Scratch::new("code-api-mirrors");
+        let store = mirrors(&scratch);
+        let app = app(store.clone(), true);
+        let admin = token("owner@example.com");
+        let (status, cache, body) = get(&app, wire::MIRRORS, None).await;
+        assert_eq!((status, cache.as_str()), (StatusCode::FORBIDDEN, "no-store"));
+        assert!(!body.contains("o/r"), "{body}");
+
+        let (status, _, body) = get(&app, wire::MIRRORS, Some(&admin)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let all: wire::Mirrors = serde_json::from_str(&body).expect("mirrors");
+        let states: Vec<_> = all.mirrors.iter().map(|m| (m.repository.as_str(), m.state.as_str(), m.size > 0)).collect();
+        assert_eq!(states, [("o/r", "current", true), ("o/later", "missing", false)]);
+
+        let after = "ab".repeat(20);
+        let push = mek_git::status::Delivery { at_ms: 5, reference: "refs/heads/main".to_owned(), after: after.clone() };
+        store.watch().delivered(&Name::parse("o/r").expect("a name"), push, true);
+        let served = ["o/r".to_owned(), "o/later".to_owned()];
+        let code = Some(Arc::new(CodeApi::new(store, &served, Arc::new(System))));
+        let internal = crate::internal_router(AppState::new(Config { code, ..Config::default() }));
+        let (status, _, body) = get(&internal, "/mirrors", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let all: wire::Mirrors = serde_json::from_str(&body).expect("mirrors");
+        assert_eq!(all.mirrors[0].state, "behind");
+        assert_eq!(all.mirrors[0].delivered, Some(wire::MirrorPush { at_ms: 5, r#ref: "refs/heads/main".to_owned(), after }));
+        let (_, _, text) = get(&internal, "/metrics", None).await;
+        assert!(text.contains("mek_mirrors_behind 2\n"), "{text}");
+
+        let none = crate::internal_router(AppState::new(Config::default()));
+        assert_eq!(get(&none, "/mirrors", None).await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -56,6 +56,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         clock: clock.clone(),
         app_id: settings.app_id,
         suites: suites.clone(),
+        mirrors: mek_git::status::Watch::default(),
         founding: None,
         github: github.clone(),
         pulls,
