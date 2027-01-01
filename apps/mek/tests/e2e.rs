@@ -1086,6 +1086,7 @@ fn hosting_files_agree() {
     // A deploy compiles mek once, on GitHub's runner, and both images take that binary. Where that failed the builder
     // compiles it, also once: both images have the same `build` stage and arguments, so the second finds it in its cache.
     assert_eq!(deploy.matches("--build-arg \"MEK_FROM=$MEK_FROM\"").count(), 2, "both images take the runner's binary");
+    assert!(deploy.contains("if: steps.mek.outcome == 'failure'\n"), "a build that failed on the runner leaves a warning");
     let build_stage = |text: &str| -> Vec<String> {
         let code = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
         let stage = code.skip_while(|l| !(l.starts_with("FROM ") && l.ends_with(" AS build")));
