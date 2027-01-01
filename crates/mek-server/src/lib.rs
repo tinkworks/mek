@@ -13,6 +13,7 @@ mod api;
 mod app;
 mod bodies;
 pub mod boxes;
+pub mod breach;
 pub mod checks;
 pub mod code_api;
 mod daemon;

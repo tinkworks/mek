@@ -177,6 +177,39 @@ impl Store for PgStore {
         })
     }
 
+    fn reset<'a>(&'a self, id: &'a str, hash: &'a Hash, at_ms: u64) -> BoxFut<'a, Result<u64, StoreError>> {
+        Box::pin(async move {
+            let at = ms(at_ms)?;
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            let changed = tx
+                .query_opt(
+                    "UPDATE mek_account SET password = $2, verified_ms = LEAST(COALESCE(verified_ms, $3), $3) WHERE id = $1 \
+                     RETURNING verified_ms",
+                    &[&id, &hash.as_str(), &at],
+                )
+                .await
+                .map_err(store)?;
+            let Some(row) = changed else { return Ok(0) };
+            let verified: i64 = row.get("verified_ms");
+            for gone in [
+                "DELETE FROM mek_account_session WHERE account = $1",
+                "DELETE FROM mek_account_challenge WHERE account = $1",
+                "DELETE FROM mek_account_passkey_challenge WHERE account = $1",
+                "DELETE FROM mek_account_device WHERE account = $1",
+                "DELETE FROM mek_account_mail_token WHERE account = $1 AND purpose = 'reset'",
+            ] {
+                tx.execute(gone, &[&id]).await.map_err(store)?;
+            }
+            let passkeys = tx
+                .execute("DELETE FROM mek_account_passkey WHERE account = $1 AND created_ms <= $2", &[&id, &verified])
+                .await
+                .map_err(store)?;
+            tx.commit().await.map_err(store)?;
+            Ok(passkeys)
+        })
+    }
+
     fn start<'a>(&'a self, s: &'a Session) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
@@ -615,19 +648,35 @@ impl Store for PgStore {
 
     fn log<'a>(&'a self, e: &'a Event, stale_before_ms: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(store)?;
-            client
-                .execute("DELETE FROM mek_account_event WHERE account = $1 AND at_ms < $2", &[&e.account, &ms(stale_before_ms)?])
+            let at = ms(e.at_ms)?;
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            tx.execute("DELETE FROM mek_account_event WHERE account = $1 AND at_ms < $2", &[&e.account, &ms(stale_before_ms)?])
                 .await
                 .map_err(store)?;
-            client
-                .execute(
-                    "INSERT INTO mek_account_event (account, at_ms, kind, network, agent) VALUES ($1, $2, $3, $4, $5)",
-                    &[&e.account, &ms(e.at_ms)?, &e.kind.as_str(), &e.network, &e.agent],
-                )
-                .await
-                .map_err(store)?;
-            Ok(())
+            if e.kind == EventKind::SignInFailed {
+                // One at a time per account, so that two at once are one entry too.
+                tx.execute("SELECT 1 FROM mek_account WHERE id = $1 FOR NO KEY UPDATE", &[&e.account]).await.map_err(store)?;
+                let joined = tx
+                    .execute(
+                        "UPDATE mek_account_event SET count = count + 1, first_ms = LEAST(COALESCE(first_ms, at_ms), $2), \
+                         at_ms = GREATEST(at_ms, $2), network = CASE WHEN network = $3 THEN network END \
+                         WHERE kind = $4 AND id = (SELECT id FROM mek_account_event WHERE account = $1 ORDER BY at_ms DESC, id DESC LIMIT 1)",
+                        &[&e.account, &at, &e.network, &e.kind.as_str()],
+                    )
+                    .await
+                    .map_err(store)?;
+                if joined > 0 {
+                    return tx.commit().await.map_err(store);
+                }
+            }
+            tx.execute(
+                "INSERT INTO mek_account_event (account, at_ms, kind, network, agent) VALUES ($1, $2, $3, $4, $5)",
+                &[&e.account, &at, &e.kind.as_str(), &e.network, &e.agent],
+            )
+            .await
+            .map_err(store)?;
+            tx.commit().await.map_err(store)
         })
     }
 
@@ -636,7 +685,7 @@ impl Store for PgStore {
             let client = self.pool.get().await.map_err(store)?;
             let rows = client
                 .query(
-                    "SELECT account, at_ms, kind, network, agent FROM mek_account_event WHERE account = $1 \
+                    "SELECT account, at_ms, kind, network, agent, count, COALESCE(first_ms, at_ms) AS first_ms FROM mek_account_event WHERE account = $1 \
                      ORDER BY at_ms DESC, id DESC LIMIT $2",
                     &[&account, &i64::from(limit)],
                 )
@@ -651,6 +700,8 @@ impl Store for PgStore {
                         kind: EventKind::parse(&kind).ok_or_else(|| store("a kept event kind doesn't read"))?,
                         network: r.get("network"),
                         agent: r.get("agent"),
+                        count: back(r.get("count"))?,
+                        first_ms: back(r.get("first_ms"))?,
                     })
                 })
                 .collect()

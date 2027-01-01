@@ -4606,7 +4606,9 @@ async fn mek_serve_signs_anyone_in_only_with_accounts_open() {
         drop(private);
     }
 
-    let (on, log) = serve_with(&[("MEK_ACCOUNTS", "open")]);
+    // A test asks no other service.
+    let (on, log) = serve_with(&[("MEK_ACCOUNTS", "open"), ("MEK_BREACH_CHECK", "off")]);
+    assert!(log.contains("MEK_BREACH_CHECK=off"), "{log}");
     let public = logged_url(&log, "listening on ").unwrap_or_else(|| panic!("never listened:\n{log}"));
     let origin = http::HeaderValue::try_from(public.trim_end_matches('/')).expect("origin");
     let json = http::HeaderValue::from_static("application/json");

@@ -12,6 +12,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::address::Email;
+use crate::breach::Breaches;
 use crate::limit::{Limits, Rate};
 use crate::mail::{Letters, Mail, Mailer};
 use crate::password::{self, Cost, Hash, PARAMS, Weak};
@@ -52,6 +53,8 @@ pub struct Policy {
     pub mail_per_address: Rate,
     /// Password resets asked from one network.
     pub reset_per_network: Rate,
+    /// New passwords tried with an account's reset links: each asks another service about it.
+    pub reset_tries_per_account: Rate,
     /// How long a passkey challenge can be answered.
     pub passkey_life: Duration,
     /// Passkey sign-ins started from one network.
@@ -92,6 +95,7 @@ impl Default for Policy {
             reset_life: Duration::from_hours(1),
             mail_per_address: Rate { burst: 3, every: Duration::from_mins(20) },
             reset_per_network: Rate { burst: 5, every: Duration::from_mins(10) },
+            reset_tries_per_account: Rate { burst: 10, every: Duration::from_mins(1) },
             passkey_life: Duration::from_mins(5),
             passkey_per_network: Rate { burst: 20, every: Duration::from_secs(30) },
             max_passkeys: 20,
@@ -206,11 +210,13 @@ pub struct Accounts {
     pub(crate) post: Option<Post>,
     pub(crate) mails: Limits,
     pub(crate) reset_network: Limits,
+    pub(crate) reset_account: Limits,
     pub(crate) passkey_network: Limits,
     pub(crate) device_network: Limits,
     pub(crate) device_polls: Limits,
     pub(crate) device_account: Limits,
     pub(crate) rp: Option<crate::webauthn::RelyingParty>,
+    pub(crate) breaches: Option<Arc<dyn Breaches>>,
 }
 
 /// What sends the letters, in the background.
@@ -244,11 +250,13 @@ impl Accounts {
             codes: limits(policy.code_per_account),
             mails: limits(policy.mail_per_address),
             reset_network: limits(policy.reset_per_network),
+            reset_account: limits(policy.reset_tries_per_account),
             passkey_network: limits(policy.passkey_per_network),
             device_network: limits(policy.device_per_network),
             device_polls: limits(Rate { burst: 1, every: policy.device_interval }),
             device_account: limits(policy.device_per_account),
             rp: None,
+            breaches: None,
             seal: None,
             post: None,
             hashing: Semaphore::new(policy.hashing_at_once.max(1)),
@@ -277,6 +285,13 @@ impl Accounts {
     #[must_use]
     pub fn with_relying_party(mut self, rp: crate::webauthn::RelyingParty) -> Self {
         self.rp = Some(rp);
+        self
+    }
+
+    /// With what lists breached passwords: a new password found there is refused.
+    #[must_use]
+    pub fn with_breaches(mut self, breaches: Arc<dyn Breaches>) -> Self {
+        self.breaches = Some(breaches);
         self
     }
 
@@ -324,6 +339,8 @@ impl Accounts {
                 return Err(refused);
             }
         };
+        // Before the address is looked up, so it says nothing of an account. It keeps the try: another service was asked.
+        self.not_breached(password).await?;
         let (cost, typed) = (self.policy.cost, password.to_owned());
         let hash = self.off_workers(move || password::hash_with(cost, &typed)).await?.map_err(|e| Refused::Failed(e.to_string()))?;
         let account = Account {
@@ -586,6 +603,31 @@ mod tests {
             assert!(a.sign_up("ada", PASSWORD, NET).await.is_err());
         }
         assert_eq!(a.sign_up("ada@example.com", PASSWORD, NET).await, Ok(()), "typos cost no tries");
+    }
+
+    /// Only the first 5 digits of the SHA-1 are asked for; a taken address gets the same answer.
+    #[tokio::test]
+    async fn sign_up_refuses_a_breached_password() {
+        let (a, store, _) = accounts(cheap());
+        let breaches = Arc::new(crate::breach::tests::Fake::new(&["breached horse battery"]));
+        let a = a.with_breaches(breaches.clone());
+        a.sign_up("ada@example.com", PASSWORD, NET).await.expect("sign up");
+        for email in ["ada@example.com", "grace@example.com"] {
+            assert_eq!(a.sign_up(email, "breached horse battery", NET).await, Err(Refused::Weak(Weak::Breached)), "{email}");
+        }
+        assert!(store.by_email(&Email::parse("grace@example.com").expect("addr")).await.expect("store").is_none());
+        assert_eq!(a.sign_up("ada@example.com", "short", NET).await, Err(Refused::Weak(Weak::TooShort)));
+        let asked = mek_core::clock::lock(&breaches.asked).clone();
+        assert_eq!(asked.len(), 3, "a password the rule refuses is never asked about");
+        assert!(asked.iter().all(|p| p.len() == 5), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_password_that_cant_be_checked_is_allowed() {
+        let (a, _, _) = accounts(cheap());
+        let a = a.with_breaches(Arc::new(crate::breach::tests::Fake { down: true, ..crate::breach::tests::Fake::new(&[PASSWORD]) }));
+        assert_eq!(a.sign_up("ada@example.com", PASSWORD, NET).await, Ok(()));
+        assert!(signed(&a, "ada@example.com", PASSWORD, NET).await.is_ok());
     }
 
     #[tokio::test]
