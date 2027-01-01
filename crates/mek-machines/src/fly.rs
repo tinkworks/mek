@@ -1635,8 +1635,16 @@ mod tests {
         m
     }
 
+    struct Seated {
+        fly: Arc<Fly>,
+        p: FlyProvider<Arc<Fly>>,
+        slots: Arc<Slots>,
+        board: Arc<crate::board::Board>,
+        id: MachineId,
+    }
+
     /// The slot with job `run1-linux` on its machine, and the board whose seats say so.
-    fn seated_slot() -> (Arc<Fly>, FlyProvider<Arc<Fly>>, Arc<Slots>, Arc<crate::board::Board>, MachineId) {
+    fn seated_slot() -> Seated {
         let (fly, _, p, slots) = slotted();
         let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
         let p = p.with_seats(board.clone(), "https://mek.example");
@@ -1644,14 +1652,14 @@ mod tests {
         let id = MachineId("5683d920b1e08e".to_owned());
         slots.placed(&taken, &id.0);
         board.seat(&id.0, "run1-linux");
-        (fly, p, slots, board, id)
+        Seated { fly, p, slots, board, id }
     }
 
     /// #408: a job's slot is free before its machine has stopped, so the run's next job can start there first. The stop
     /// that comes late is not for that job, and its run is not the old job's to pay.
     #[tokio::test]
     async fn leaving_a_slot_the_next_job_has_taken_neither_stops_nor_prices_it() {
-        let (fly, p, slots, board, id) = seated_slot();
+        let Seated { fly, p, slots, board, id } = seated_slot();
         let gate = p.gate(&id).lock_owned().await;
         let mut leave = std::pin::pin!(p.leave(&id, "run1-linux"));
         assert!(futures_now(leave.as_mut()).is_none());
@@ -1669,7 +1677,7 @@ mod tests {
     #[tokio::test]
     async fn leaving_a_jobs_own_machine_stops_and_prices_it() {
         for label in ["run1-linux", "run0-linux"] {
-            let (fly, p, slots, _board, id) = seated_slot();
+            let Seated { fly, p, slots, board: _board, id } = seated_slot();
             fly.answer(200, slot_of("started", label));
             fly.answer(200, json!({}));
             fly.answer(200, slot_of("stopping", label));
