@@ -5,6 +5,7 @@ use crate::{Config, router};
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
+use axum::response::IntoResponse;
 use mek_core::clock::Fake;
 use mek_github::fake::{FakeGithub, sha};
 use mek_runs::MemStore;

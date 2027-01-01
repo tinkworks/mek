@@ -91,10 +91,16 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
 }
 
-/// A repository, its pull requests and its code in GitHub's shapes (`github_api`): only with `MEK_API_TOKENS`, a run
-/// store and the GitHub App. Another method on these paths is a 501, as every GitHub API shape mek doesn't serve.
-fn github_routes(app: Router<AppState>) -> Router<AppState> {
+/// GitHub's shapes, only with `MEK_API_TOKENS` and a run store: a commit's checks (`checks`) and, with the GitHub App,
+/// a repository, its pull requests and its code (`github_api`). Another method on the latter's paths is a 501, as every GitHub API shape mek doesn't serve.
+fn github_routes(app: Router<AppState>, with_app: bool) -> Router<AppState> {
     use crate::github_api::{branch, commit, commit_pulls, compare, contents, pull, pull_list, pulls, repository, top, tree};
+    let app = app
+        .route("/repos/{owner}/{repo}/commits/{ref}/check-runs", get(checks::check_runs))
+        .route("/repos/{owner}/{repo}/commits/{ref}/status", get(checks::status));
+    if !with_app {
+        return app;
+    }
     app.route("/repos/{owner}/{repo}", get(repository).fallback(fallback))
         .route("/repos/{owner}/{repo}/branches/{*branch}", get(branch).fallback(fallback))
         .route("/repos/{owner}/{repo}/commits/{ref}", get(commit).fallback(fallback))
@@ -324,12 +330,7 @@ pub fn router(state: AppState) -> Router {
         app = app.route("/runner/claim", post(crate::runners::claim));
     }
     if state.0.checks.is_some() {
-        app = app
-            .route("/repos/{owner}/{repo}/commits/{ref}/check-runs", get(checks::check_runs))
-            .route("/repos/{owner}/{repo}/commits/{ref}/status", get(checks::status));
-        if state.0.github.is_some() {
-            app = github_routes(app);
-        }
+        app = github_routes(app, state.0.github.is_some());
     }
     if state.0.settings.is_some() {
         use settings::{owner_delete, owner_get, owner_list, owner_log, owner_put, repo_delete, repo_get, repo_list, repo_log, repo_put};
