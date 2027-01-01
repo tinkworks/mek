@@ -24,11 +24,22 @@ provider's calls), `boot and report` (what the machine's own phases leave: its b
 the same numbers as `phases` and `timing`.
 
 What looks like a secret in a job's log or in its report's summary shows as `[masked]`: mek masks both before it
-stores the answer, and cuts the log to its last 48 KiB after that (`crates/mek-github/src/scrub.rs` lists what it
-looks for, and what stays though it looks alike). When it cuts, the check also has the first lines before the cut that
+stores the answer, and cuts the log to its last 48 KiB after that. [erk](https://github.com/tinkworks/erk) (`erk-scan`)
+and mek's own rules both read the whole log, and what either finds is masked (`crates/mek-github/src/scrub.rs` lists
+what the rules look for, and what stays though it looks alike). If erk can't scan a log, the check says so and shows
+nothing the machine wrote. When mek cuts, the check also has the first lines before the cut that
 start with `ERROR:`, `FAILED:`, `FATAL:`, `error:` or `error[`: at most 6 KiB, 1,000 bytes of each. A private key's first line without its last hides the rest of the
 log, and the log then ends with a line that says so. It is no guarantee, so a job shouldn't print a secret. An answer
 stored by a mek before this is masked each time its summary is shown. A check already posted on GitHub stays as it was.
+
+Two other texts are not masked. `mek box` output goes only to the developer who ran the command and to whoever holds
+`MEK_DAEMON_TOKEN`, is kept in memory and never enters a check: masking it would hide the developer's own output from
+them. An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
+app paths, and only its own person can read it.
+
+Masking took 5.9 ms for a log of 48 KiB, 126 ms for 1 MiB and 1.5 s for 8 MiB, the longest log mek keeps (2027-01-01,
+Apple M3 Max with other builds running, best of 5; `cargo nextest run --release -p mek-github --lib --run-ignored only
+--no-capture -E 'test(how_long_masking_takes)'`). It runs off the async threads.
 
 `test({ on: "mac" })` runs the same spec on the repository owner's own Mac, through a runner that asks mek for
 work ([runners.md](runners.md)): nothing is booked, as it costs mek nothing. With no runner of the owner's

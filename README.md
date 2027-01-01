@@ -88,6 +88,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek mcp` | the same as tools for an agent, over stdin and stdout |
 | `mek serve` | the server (`--database-url`, `--migrate`, `--jobs`, `--internal-addr`, `--app-dir`) |
 | `mek migrate status\|up\|up-one\|down\|force\|list` | schema migrations (`--fake` needs no database) |
+| `mek trust-ids backfill` | for mek's operator, where the server runs: store GitHub's ids of the tenants and owners recorded before the trust ladder kept them, where GitHub confirms them, and list the levels left without one (`--dry-run` stores nothing; [docs/platform.md](docs/platform.md)) |
 | `mek jobs ping\|counts\|work` | enqueue a ping on a `mek serve --jobs` through its internal address (`--server`, `MEK_INTERNAL_ADDR`); count and run background jobs |
 | `mek get`, `mek loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
 | `mek cert` | self-signed certificates for development |
@@ -123,6 +124,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/app/runs` | public | a page of runs, newest first (`?repo=owner/name`, `?before=ID`, `?limit=N` up to 50); as above |
 | `GET /api/app/runs/{id}` | public | one run with its jobs; as above |
 | `GET /api/app/runs/{id}/jobs/{job}/log` | public | a job's check summary with the end of its log, masked as on the check; as above |
+| `GET /api/app/mirrors` | public | whether mek's git mirror of each repository of `MEK_GITHUB_REPOSITORIES` is there and current, its last push and fetch, its size, and the disk's; only for an admin signed in through Cloudflare Access; a 404 without Access or `MEK_GIT_DIR` |
 | `GET /api/app/repositories/{owner}/{repo}/refs` | public | a repository's branches and tags from mek's git mirror (`?after=REF`, `?limit=N` up to 500); only for an admin signed in through Cloudflare Access, only for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 without Access or `MEK_GIT_DIR`, a 503 `mirror_unready` until the mirror has a ref, as the three below |
 | `GET /api/app/repositories/{owner}/{repo}/tree` | public | one directory at a ref (`?ref=`, `?path=`, `?after=NAME`, `?limit=N` up to 1000); as above |
 | `GET /api/app/repositories/{owner}/{repo}/file` | public | a file's text at a ref (`?ref=`, `?path=`); a binary file, or one over 1 MiB, is named and not sent; as above |
@@ -233,6 +235,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 
 A blob or manifest erk finds a secret in is quarantined by reference and answered 422 `quarantined`; one it can't scan is answered 503 `scan_failed`. Nothing of either is stored ([docs/hosting.md](docs/hosting.md#the-daemon-intake)).
 | `GET /readyz` | internal | asks the database; 503 once shutdown starts |
+| `GET /mirrors` | internal | the same as `GET /api/app/mirrors`; a 404 without `MEK_GIT_DIR` |
 | `GET /metrics` | internal | Prometheus text: request counts and latency per route (and job counters with `--jobs`) |
 | `POST /jobs/ping` | internal | `{"message": "..."}`: adds a `ping` job and wakes the runner in memory (`mek jobs ping`); only with `--jobs` |
 

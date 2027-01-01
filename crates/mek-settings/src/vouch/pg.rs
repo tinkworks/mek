@@ -76,7 +76,9 @@ async fn running_on(tx: &impl GenericClient, tenant: &str, person: &Name, now: u
 /// The first key of an author's advisory lock in a project; the second is the `hashtext` of their name.
 const LOCK: i32 = 1_505_733_266;
 
-const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms, hidden_by, hidden_at_ms, limit_kind, lifted_by, lifted_at_ms, first_hidden_at_ms";
+const COLUMNS: &str = "id, at_ms, tenant, repository, kind, author, subject, reason, retracted_at_ms, hidden_by, hidden_at_ms, limit_kind, lifted_by, lifted_at_ms, first_hidden_at_ms, \
+    (SELECT min(a.at_ms) FROM mek_action a WHERE a.what = 'vouch.hide' \
+     AND a.target = 'vouch/' || mek_vouch.tenant || '/' || mek_vouch.repository || '/' || mek_vouch.id) AS logged_hidden_at_ms";
 
 pub struct PgStore {
     pool: Pool,
@@ -125,6 +127,9 @@ fn entry(row: &Row) -> Result<Option<Entry>, String> {
     };
     let hidden = who_when("hidden_by", "hidden_at_ms")?;
     let lifted = who_when("lifted_by", "lifted_at_ms")?;
+    // A version from before `first_hidden_at_ms` (a rollback to it) hides and shows without stamping it: the
+    // action log, which that version writes too, still says when.
+    let first_hidden = ["first_hidden_at_ms", "logged_hidden_at_ms"].iter().filter_map(|c| row.get::<_, Option<i64>>(*c)).min();
     Ok(Some(Entry {
         id: unsigned(row, "id")?,
         at_ms: unsigned(row, "at_ms")?,
@@ -132,7 +137,7 @@ fn entry(row: &Row) -> Result<Option<Entry>, String> {
         retracted_at_ms: retracted.map(u64::try_from).transpose().map_err(|e| e.to_string())?,
         hidden,
         lifted,
-        first_hidden_at_ms: row.get::<_, Option<i64>>("first_hidden_at_ms").map(u64::try_from).transpose().map_err(|e| e.to_string())?,
+        first_hidden_at_ms: first_hidden.map(u64::try_from).transpose().map_err(|e| e.to_string())?,
     }))
 }
 
