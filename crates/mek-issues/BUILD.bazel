@@ -1,0 +1,13 @@
+load("//bazel:crate.bzl", "mek_library")
+
+exports_files(["Cargo.toml"])
+
+mek_library(
+    name = "mek-issues",
+    # The e2e suite runs the Store contract suite; Cargo turns this on for every test build too.
+    crate_features = ["conformance"],
+    deps = [
+        "//crates/mek-core",
+        "//crates/mek-settings",
+    ],
+)

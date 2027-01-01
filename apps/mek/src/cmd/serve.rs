@@ -297,6 +297,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         checks,
         runs: runs_page,
         code,
+        issues: Some(Arc::new(mek_server::issues_api::IssuesApi::new(crate::backend::issue_store(&a.db)?))),
         act,
         accounts,
         app: a.app_dir.clone(),

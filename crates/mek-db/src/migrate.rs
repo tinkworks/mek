@@ -69,6 +69,7 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(38, "agents", "000038_agents"),
     migration!(39, "box_runs", "000039_box_runs"),
     migration!(40, "run_trace", "000040_run_trace"),
+    migration!(41, "issues", "000041_issues"),
     migration!(42, "account_event_count", "000042_account_event_count"),
 ];
 
