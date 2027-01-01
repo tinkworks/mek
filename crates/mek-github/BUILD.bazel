@@ -4,7 +4,7 @@ exports_files(["Cargo.toml"])
 
 mek_library(
     name = "mek-github",
-    # lock.rs's and nagz.rs's tests include_str! the workspace lock, and worker/tests.rs's this repository's rules and
+    # lock.rs's and nagz.rs's tests include_str! the workspace lock, and worker/tests.rs's this repository's rules, README and
     # pipeline (with ci-verdict.toml to pin the plan), through these links, so all are in the package.
     compile_data = [
         "ci-verdict.toml",
@@ -19,6 +19,7 @@ mek_library(
         "machine/tools.sha256",
         "machine/tools.txt",
         "machine/unnamed-package.sh",
+        "mek-README.md",
         "mek-pull-request.js",
         "repo-rules.toml",
         "workspace-Cargo.lock",

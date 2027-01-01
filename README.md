@@ -51,7 +51,41 @@ How the tools mek links release, from the newest green `main`: [docs/releasing.m
 How it is hosted, what a stranger can reach, and the one-time setup:
 [docs/hosting.md](docs/hosting.md).
 
+## A first pipeline
+
+The repository needs a mek server whose GitHub App is installed on it: [docs/hosting.md](docs/hosting.md#how-it-starts) sets one
+up. Then add `mek/pull-request.js` on a branch and open a pull request. This one is for a Rust project, and starts no
+machine:
+
+```js
+const { rust } = await plan({
+  full: ["mek/**"], // a change here runs every check, and so does a file that nothing below covers
+  nothing: ["*.md", "docs/**"],
+  check: { rust: { paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock"] } },
+});
+
+await Promise.all([
+  lockRules({ when: rust }), // what changed in Cargo.lock
+  nagz({ when: rust }), // lints, without compiling
+]);
+```
+
+A check named `mek` appears on the pull request, with a row for each job. From a branch in the repository the file
+is used as the pull request leaves it, so you see what it does before you merge it. To compile and test, add
+`lint({ when: rust })` and `test({ when: rust })`, once the server may start [machines](docs/machines.md). Everything that a
+pipeline can call: [docs/design.md](docs/design.md#what-a-pipeline-can-call).
+
+## The command line
+
+```bash
+cargo install --locked --git https://github.com/tinkworks/mek mek
+gh auth login      # mek asks GitHub with gh's token
+mek run list       # in a checkout: its newest runs; `mek run why <run>` says why one is red
+```
+
 ## Quick start
+
+To run the server from this checkout:
 
 ```bash
 cargo run -p mek -- serve                             # http://127.0.0.1:8080, no database
