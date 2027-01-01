@@ -95,6 +95,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         suites,
         sweeping: crate::sweep::Sweeping::default(),
         unpushed,
+        app: None,
     };
     (receiver, worker)
 }
@@ -115,6 +116,8 @@ const MAX_ROUNDS: usize = 3;
 /// head doesn't have the newest head below it. Giving each target a check of its own was the other way, but then
 /// no one name could be required.
 pub struct Worker<S> {
+    /// Where the app is served, for the link in a check: `https://<host>/app`.
+    app: Option<String>,
     queue: Arc<Queue>,
     /// The repositories mek acts on: a run left open by an earlier start is resumed only for these.
     repositories: Vec<crate::settings::Repository>,
@@ -230,6 +233,29 @@ impl Subject<'_> {
 }
 
 impl<S: Sleeper> Worker<S> {
+    /// Links each verdict to its run in the app, which is served under `/app/` of `address`: `https://host`, which may have
+    /// a port. Any other address gives no link, and the log says so.
+    #[must_use]
+    pub fn with_app(mut self, address: &str) -> Self {
+        let address = address.trim_end_matches('/');
+        let host = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://")).unwrap_or_default();
+        let (name, port) = host.split_once(':').map_or((host, None), |(name, port)| (name, Some(port)));
+        let good = !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+        if !good {
+            // Not the address: it could hold a password.
+            tracing::warn!("mek's public address isn't https://host, so its checks have no link to the app");
+        }
+        self.app = good.then(|| format!("{address}/app"));
+        self
+    }
+
+    /// The app's page of a run of `repository`.
+    fn run_page(&self, repository: &str, run: RunId) -> Option<String> {
+        Some(format!("{}/{repository}/runs/{run}", self.app.as_ref()?))
+    }
+
     /// Keeps the runs in `store`, the database's when mek has one.
     #[must_use]
     pub fn with_runs(mut self, store: Arc<dyn Store>) -> Self {
@@ -831,7 +857,8 @@ impl<S: Sleeper> Worker<S> {
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
         let note: Vec<&str> = subject.note.as_deref().into_iter().chain(fell_back).collect();
         let note = (!note.is_empty()).then(|| note.join("\n\n"));
-        let verdict = pipeline::run_verdict_with_jobs(&run, &jobs, note.as_deref());
+        let mut verdict = pipeline::run_verdict_with_jobs(&run, &jobs, note.as_deref());
+        verdict.details = self.run_page(&job.repository.to_string(), run_id);
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
@@ -903,7 +930,7 @@ impl<S: Sleeper> Worker<S> {
         };
         stages.opened(held.run());
         if let Scope::Pull(_) = subject.scope {
-            self.show_running(github, subject.head, &about, shown, receipt(job)).await?;
+            self.show_running(github, subject.head, (held.run(), &about), shown, receipt(job)).await?;
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),

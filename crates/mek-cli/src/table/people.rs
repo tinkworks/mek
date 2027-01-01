@@ -57,6 +57,7 @@ pub(super) const TRUST_LIST: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[Param { need: Need::Never, ..WHO }, OWNER, SERVER],
     fields: &["agents", "people", "person", "tenant"],
+    built: true,
     handler: trust_list,
 };
 pub(super) const TRUST_SET: Operation = Operation {
@@ -65,6 +66,7 @@ pub(super) const TRUST_SET: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[WHO, LEVEL, OWNER, SERVER],
     fields: &["entry", "person"],
+    built: true,
     handler: trust_set,
 };
 pub(super) const TRUST_AGENT: Operation = Operation {
@@ -73,6 +75,7 @@ pub(super) const TRUST_AGENT: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[WHO, AGENT, LEVEL, OWNER, SERVER],
     fields: &["entry", "person"],
+    built: true,
     handler: trust_agent,
 };
 pub(super) const TRUST_UNDO: Operation = Operation {
@@ -81,6 +84,7 @@ pub(super) const TRUST_UNDO: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[ACTION, OWNER, SERVER],
     fields: &["entry"],
+    built: true,
     handler: trust_undo,
 };
 pub(super) const TRUST_LOG: Operation = Operation {
@@ -89,6 +93,7 @@ pub(super) const TRUST_LOG: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[WHO, Param { need: Need::Never, help: "Read this agent's level instead.", ..AGENT }, LIMIT, OWNER, SERVER],
     fields: &["entries"],
+    built: true,
     handler: trust_log,
 };
 const TO: Param = Param {
@@ -104,6 +109,7 @@ pub(super) const TRANSFER_SHOW: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[OWNER, SERVER],
     fields: &["transfer"],
+    built: true,
     handler: transfer_show,
 };
 pub(super) const TRANSFER_START: Operation = Operation {
@@ -112,6 +118,7 @@ pub(super) const TRANSFER_START: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[TO, ORG, SERVER],
     fields: &["entry", "transfer"],
+    built: true,
     handler: transfer_start,
 };
 pub(super) const TRANSFER_WITHDRAW: Operation = Operation {
@@ -120,6 +127,7 @@ pub(super) const TRANSFER_WITHDRAW: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[OWNER, SERVER],
     fields: &["entry", "transfer"],
+    built: true,
     handler: transfer_withdraw,
 };
 pub(super) const TRANSFER_ACCEPT: Operation = Operation {
@@ -128,6 +136,7 @@ pub(super) const TRANSFER_ACCEPT: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[ORG, SERVER],
     fields: &["entry", "levels", "owner", "previous"],
+    built: true,
     handler: transfer_accept,
 };
 pub(super) const VOUCH_ADD: Operation = Operation {
@@ -136,6 +145,7 @@ pub(super) const VOUCH_ADD: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[ABOUT, REASON, SERVER],
     fields: &["received", "statement"],
+    built: true,
     handler: vouch_add,
 };
 pub(super) const VOUCH_REPORT: Operation = Operation {
@@ -144,6 +154,7 @@ pub(super) const VOUCH_REPORT: Operation = Operation {
     safety: Safety::Limited { idempotent: false },
     params: &[ABOUT, REPORT_REASON, SERVER],
     fields: &["received", "statement"],
+    built: true,
     handler: vouch_report,
 };
 pub(super) const VOUCH_QUEUE: Operation = Operation {
@@ -152,6 +163,7 @@ pub(super) const VOUCH_QUEUE: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[LIMIT, CURSOR, SERVER],
     fields: &["next", "note", "project", "queue"],
+    built: true,
     handler: vouch_queue,
 };
 pub(super) const VOUCH_RETRACT: Operation = Operation {
@@ -160,6 +172,7 @@ pub(super) const VOUCH_RETRACT: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[ID, SERVER],
     fields: &["statement"],
+    built: true,
     handler: vouch_retract,
 };
 pub(super) const VOUCH_LIST: Operation = Operation {
@@ -174,6 +187,7 @@ pub(super) const VOUCH_LIST: Operation = Operation {
         SERVER,
     ],
     fields: &["about", "next", "note", "project", "statements"],
+    built: true,
     handler: vouch_list,
 };
 pub(super) const VOUCH_HIDE: Operation = Operation {
@@ -182,6 +196,7 @@ pub(super) const VOUCH_HIDE: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[ID, SERVER],
     fields: &["statement"],
+    built: true,
     handler: vouch_hide,
 };
 pub(super) const VOUCH_UNHIDE: Operation = Operation {
@@ -190,6 +205,7 @@ pub(super) const VOUCH_UNHIDE: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[ID, SERVER],
     fields: &["statement"],
+    built: true,
     handler: vouch_unhide,
 };
 pub(super) const VOUCH_LIMIT: Operation = Operation {
@@ -198,6 +214,7 @@ pub(super) const VOUCH_LIMIT: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[ABOUT, OWNER, SERVER],
     fields: &["limited", "person", "report", "strictness", "until", "until_ms"],
+    built: true,
     handler: vouch_limit,
 };
 pub(super) const VOUCH_LIFT: Operation = Operation {
@@ -206,6 +223,7 @@ pub(super) const VOUCH_LIFT: Operation = Operation {
     safety: Safety::Person { instead: None },
     params: &[ABOUT, OWNER, SERVER],
     fields: &["lifted"],
+    built: true,
     handler: vouch_lift,
 };
 pub(super) const VOUCH_LOG: Operation = Operation {
@@ -214,6 +232,7 @@ pub(super) const VOUCH_LOG: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[ID, LIMIT, SERVER],
     fields: &["entries"],
+    built: true,
     handler: vouch_log,
 };
 

@@ -8,7 +8,12 @@ mod tlsargs;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "mek", version, about = "mek: server, client, load generator")]
+#[command(
+    name = "mek",
+    version,
+    about = "Ask about a repository's CI, or host mek yourself",
+    after_help = "Start here: `gh auth login`, then `mek run list` in a checkout. To host mek: `mek serve` (docs/hosting.md)."
+)]
 struct Cli {
     /// Log filter, e.g. `info`, `mek_server=debug` (also `RUST_LOG`).
     #[arg(long, global = true, help_heading = "Logging", env = "RUST_LOG", default_value = "info")]
