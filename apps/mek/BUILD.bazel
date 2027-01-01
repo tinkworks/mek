@@ -63,6 +63,7 @@ rust_test(
         "--skip=cargo_metadata_agrees_",
         "--skip=license_is_one_choice_",
         "--skip=mek_job_passes_on_a_slot_whose_last_job_was_stopped_",
+        "--skip=mek_job_with_a_damaged_kept_clone_",
         "--skip=mek_tool_rustdoc_",
         "--skip=the_shares_of_an_archive_",
     ],

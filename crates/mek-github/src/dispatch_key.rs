@@ -94,11 +94,15 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         h.json(unpack);
     });
     hash.option(cache.as_ref(), |h, cache| {
-        let Cache { key, levels: _, put, part_bytes: _, paths, clean } = cache;
+        let Cache { key, levels: _, put, part_bytes: _, paths, clean, crates } = cache;
         h.str(key);
         h.strs(paths);
         h.flag(*clean);
         h.flag(put.is_some());
+        // Only when set: every other job keeps the key it had.
+        if *crates {
+            h.str("crates");
+        }
     });
     hash.option(remote_cache.as_ref(), |h, remote| {
         let RemoteCache { upstream: _, headers: _, action_results } = remote;
@@ -328,6 +332,7 @@ mod tests {
             ("cache key", with(&|s| s.fetch.cache.as_mut().expect("a cache").key = "k2".to_owned())),
             ("cache paths", with(&|s| s.fetch.cache.as_mut().expect("a cache").paths.push(".cache/y".to_owned()))),
             ("cache clean", with(&|s| s.fetch.cache.as_mut().expect("a cache").clean = true)),
+            ("cache crates", with(&|s| s.fetch.cache.as_mut().expect("a cache").crates = true)),
             ("git", with(&|s| s.git = true)),
             ("no packages", with(&|s| s.packages = Some(Vec::new()))),
             ("packages", with(&|s| s.packages = Some(vec!["nasm".to_owned()]))),

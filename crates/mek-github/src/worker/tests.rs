@@ -11,6 +11,7 @@ use mek_core::clock::{Clock as _, Fake};
 use mek_core::retry::Instant;
 
 mod amounts;
+mod crate_cache;
 mod left_open;
 mod mask;
 mod merge_queue;

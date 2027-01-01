@@ -89,6 +89,8 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         machines: None,
         places: std::collections::BTreeMap::new(),
         fetch_cache: None,
+        crate_cache: std::collections::BTreeSet::new(),
+        crates_tried: crate::crate_cache::Tried::default(),
         presence: None,
         grotz: None,
         trust: None,
@@ -151,6 +153,9 @@ pub struct Worker<S> {
     places: std::collections::BTreeMap<&'static str, Arc<dyn crate::Machines>>,
     /// The bucket a fetch phase's cache is kept in (`bazel()`), when one is configured.
     fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
+    /// The repositories whose crates and git dependencies are kept there, `owner/name` in lower case.
+    crate_cache: std::collections::BTreeSet<String>,
+    crates_tried: crate::crate_cache::Tried,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
@@ -327,6 +332,13 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_fetch_cache(mut self, bucket: mek_machines::store::Bucket) -> Self {
         self.fetch_cache = Some(Arc::new(bucket));
+        self
+    }
+
+    /// Keeps what cargo downloads for these repositories (`crate_cache::parse`) in the fetch cache's bucket too.
+    #[must_use]
+    pub fn with_crate_cache(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
+        self.crate_cache = repositories;
         self
     }
 
@@ -1036,6 +1048,10 @@ impl<S: Sleeper> Worker<S> {
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
+            crates: self
+                .crate_cache
+                .contains(&job.repository.to_string().to_ascii_lowercase())
+                .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
             grotz: self.grotz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),

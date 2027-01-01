@@ -535,6 +535,51 @@ are 82 MB. Not measured yet: the other 212, on Maven Central, and Robolectric's 
 run of the job on a machine puts the cache's packed size and the restore, download and save times here; the
 report's `restore_ms`, `download_ms` and `save_ms` carry them.
 
+### Crates and git dependencies
+
+A trial, off unless `MEK_CRATE_CACHE` names the repository ([hosting.md](hosting.md)). It is removed if it saves less than about 3 s on
+the longest job of a check on a real machine. Before naming a repository, check that its copy fits the 6 s limit (spectra's `desktop`, 268 MB,
+needs about 45 MB/s) and that it uses no registry with a git index, as `tidy` checks only `git/db`. With it a job on a clean machine restores what cargo downloaded
+for main before its `cargo fetch`, and downloads the difference only (`crates/mek-github/src/crate_cache.rs`,
+`apps/mek/src/cmd/job/crates.rs`). A warm slot has a cargo home of its own and restores nothing. Nor do a Windows
+target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
+
+- **What is kept:** `registry/index`, `registry/cache` (the crates as they came) and `git/db` (the bare clones) of the job's
+  `CARGO_HOME`. Not `registry/src` and `git/checkouts`, which cargo unpacks again, and not its configuration or credentials.
+- **One copy** for each workspace, main's newest, as `fetch/<owner>/<repo>/main/crates-<hash of the workspace>`. Its manifest
+  names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles
+  write one part only when that digit agrees (1 in 16); the checks below then apply. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
+  main writes finds a part of another length than the manifest says and fetches everything.
+- **Who writes it:** main's own run alone ([design.md](design.md#mains-own-run)), from its first call that fetches the workspace's crates, and only when
+  main's `Cargo.lock` isn't the copy's. That job takes no slot, restores nothing and saves before its command runs. Its command then runs too, so
+  a changed `Cargo.lock` costs a whole `lint` or `test` more for each workspace. When saving fails, mek tries again for another
+  `Cargo.lock` or after its next start, not at every push. Jobs of pull requests and merge groups have no URL that writes.
+- **Who reads it:** jobs of the same repository. A machine has no credentials for git or a registry, so a private dependency is
+  in no copy unless its repository's own job could download it.
+- **A copy that is slow or bad** costs seconds, never the job. A restore ends after 6 s, or 2 s under 1 MB/s (2 s for the manifest), an upload after 60 s, or 10 s
+  under 1 MB/s. When cargo refuses what was restored, its home is emptied and `prepare` runs once more without it.
+- **What is checked.** Cargo checks a crate's SHA-256 when it downloads it, and never again: a changed `.crate` in
+  `registry/cache` is unpacked and compiled without a word. So `mek job` compares each restored crate with the job's `Cargo.lock` and removes
+  the others; if it can't, it removes all. Git objects cargo checks itself, offline too: another content under a blob's id ends
+  the fetch with "object hash mismatch", and the commit is the one `Cargo.lock` names. (Both tried with cargo 1.101.0 on a Mac, 2027-01-01, on copies of
+  erk's.) `mek job` keeps
+  and uses no link, no hook of a clone and no clone whose `config` has other keys than libgit2 writes. Nothing checks the index (its checksums must agree with
+  `Cargo.lock`'s, its features needn't). What protects it is that only main writes.
+
+Measured on a Mac under load, 2027-01-01, `cargo fetch --locked` into an empty home against the kept parts unpacked and `cargo fetch --locked --offline`, 3
+runs each. The download from the bucket isn't in it.
+
+| | Packed | Empty home | Unpack + fetch |
+| --- | --- | --- | --- |
+| erk | 35 MB | 6.4 to 6.9 s | 1.5 to 2.3 s |
+| reseetz | 38 MB | 5.8 to 9.2 s | 3.3 to 3.6 s |
+| spectra | 56 MB | 8.2 to 11.5 s | 3.5 to 4.8 s |
+| spectra's `desktop` | 268 MB | 22.5 to 26.5 s | 6.4 to 9.3 s |
+
+With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch took 1.8 and 2.0 s, against 5.6 and 5.7 s. Not measured: a
+machine. To do so, name a repository, let a run of main save, and compare the log's "took" of `cargo fetch` plus "cache restored from level 0 … in … ms", on
+the longest job of a check, with the same before.
+
 ### The remote cache
 
 A Bazel job's command has no network, so it reaches grotz (tinkworks/grotz) through `mek job`

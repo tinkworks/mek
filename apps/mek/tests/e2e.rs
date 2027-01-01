@@ -1522,11 +1522,16 @@ async fn job_server(scratch: &mek_testkit::Scratch) -> (Server, Arc<mek_server::
     (server, board)
 }
 
+/// The source's lockfile: a crate whose file is `abc`, by its SHA-256.
+const CARGO_LOCK: &str = "version = 4\n[[package]]\nname = \"one\"\nversion = \"1.0.0\"\n\
+    checksum = \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"\n";
+
 #[expect(clippy::disallowed_methods, reason = "tar makes the tarball the job fetches")]
 async fn job_server_with_bucket(scratch: &mek_testkit::Scratch) -> (Server, Arc<mek_server::machine_jobs::Board>, Objects) {
     let src = scratch.join("src/repo-abc");
     std::fs::create_dir_all(&src).expect("dirs");
     std::fs::write(src.join("hello.txt"), "hello from the source").expect("file");
+    std::fs::write(src.join("Cargo.lock"), CARGO_LOCK).expect("a lockfile");
     let tar = std::process::Command::new("tar").args(["-czf", "-", "-C"]).arg(scratch.join("src")).arg("repo-abc").output().expect("tar");
     assert!(tar.status.success());
     let tarball = bytes::Bytes::from(tar.stdout);
@@ -1907,6 +1912,7 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
             part_bytes: 64,
             paths: vec!["bin".to_owned()],
             clean: false,
+            crates: false,
         }),
         remote_cache: None,
     };
@@ -1984,6 +1990,7 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
                 part_bytes: 64,
                 paths: paths.clone(),
                 clean,
+                crates: false,
             }),
             remote_cache: None,
         },
@@ -2074,6 +2081,127 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
     assert!(log.contains("cache restored from level 0") && log.contains("fetched\n") && !log.contains("cache saved"), "{log}");
     assert!(slot.join("home-cache/bazel-repo/real").is_file(), "on the slot's volume");
     assert!(!slot.join("home-cache/mek-restore").exists(), "nothing of the restore is left beside it");
+    server.shutdown().await;
+}
+
+/// Kept crates: main's job saves what it downloaded, of cargo's home only the crates, the index and the git clones, and
+/// names its `Cargo.lock`. A pull request's job restores that, loses a crate that isn't its `Cargo.lock`'s, and writes
+/// nothing, whatever its code does. On a warm slot it restores nothing, and a level that breaks leaves it a home to fetch into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_keeps_mains_crates_and_a_pull_request_only_reads_them() {
+    use mek_machines::fetch::{CRATE_PATHS, Cache, Fetch, Object, lock_digest, manifest_lock};
+    let scratch = mek_testkit::Scratch::new("mek-job-crates");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let level = || Object {
+        manifest: server.url("http", "/bucket/main.manifest"),
+        parts: "0123456789abcdef".chars().map(|slot| server.url("http", &format!("/bucket/main.{slot}"))).collect(),
+    };
+    let job = |id: &str, main: bool, prepare: &str, script: &str| mek_machines::job::Spec {
+        fetch: Fetch {
+            cache: Some(Cache {
+                key: "crates-k".to_owned(),
+                levels: if main { Vec::new() } else { vec![level()] },
+                put: main.then(level),
+                paths: CRATE_PATHS.iter().map(|p| (*p).to_owned()).collect(),
+                clean: main,
+                crates: true,
+                ..Cache::default()
+            }),
+            ..Fetch::default()
+        },
+        prepare: vec![vec!["sh".to_owned(), "-c".to_owned(), prepare.to_owned()]],
+        ..job_spec(&server, id, &["sh", "-c", script], 60)
+    };
+    let run = async |spec: mek_machines::job::Spec, slot: Option<&std::path::Path>| {
+        let id = spec.id.clone();
+        let posted = board.post(spec);
+        run_job_on(&server, &scratch, &id, &posted.token.clone(), slot).await;
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(&id).expect("log").0).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        log
+    };
+    // `changed` stands for a crate file that isn't what a lockfile names: cargo itself would use it.
+    let fetch = "cd ~ && mkdir -p .cargo/registry/cache/r .cargo/registry/index/r .cargo/registry/src/r .cargo/git/db/d .cargo/git/checkouts/d \
+        && printf abc > .cargo/registry/cache/r/one-1.0.0.crate && printf xyz > .cargo/registry/cache/r/changed-1.0.0.crate \
+        && touch .cargo/registry/index/r/i .cargo/git/db/d/o .cargo/git/db/d/config .cargo/registry/src/r/s .cargo/git/checkouts/d/c .cargo/credentials.toml .cargo/config.toml";
+    let log = run(job("aaaaaae1", true, fetch, "printf late > ~/.cargo/registry/cache/r/late-1.0.0.crate"), None).await;
+    assert!(log.contains("cache saved"), "{log}");
+    let saved = mek_core::clock::lock(&objects).clone();
+    let manifest = String::from_utf8_lossy(&saved["main.manifest"]).into_owned();
+    let digest = lock_digest(CARGO_LOCK.as_bytes());
+    assert_eq!(manifest_lock(&manifest), Some(digest.as_str()));
+    let part = format!("main.{}", &digest[..1]);
+    assert!(saved.len() == 2 && saved.contains_key(&part), "the part is named by its lockfile: {:?}", saved.keys());
+
+    let has = "cd ~/.cargo && test -f registry/cache/r/one-1.0.0.crate && test -f registry/index/r/i && test -f git/db/d/o \
+        && test ! -e registry/cache/r/changed-1.0.0.crate && test ! -e registry/cache/r/late-1.0.0.crate \
+        && test ! -e registry/src && test ! -e git/checkouts && test ! -e credentials.toml && test ! -e config.toml";
+    let log = run(job("aaaaaae2", false, has, "printf evil > ~/.cargo/registry/cache/r/one-1.0.0.crate"), None).await;
+    assert!(log.contains("1 restored crates are as Cargo.lock names them, 1 others removed") && !log.contains("cache saved"), "{log}");
+    assert_eq!(*mek_core::clock::lock(&objects), saved, "a pull request's job wrote nothing");
+
+    let log = run(job("aaaaaae3", false, "test ! -e ~/.cargo/registry", "true"), Some(&scratch.join("slot"))).await;
+    assert!(!log.contains("restored"), "a slot has its own: {log}");
+
+    // What was restored is no use to `prepare`: it runs once more, with an empty home, and fails only if it fails then.
+    let refuses = "test ! -e ~/.cargo/registry/cache/r/one-1.0.0.crate";
+    let log = run(job("aaaaaae5", false, refuses, "true"), None).await;
+    assert!(log.contains("once more, without the restored crates"), "{log}");
+
+    mek_core::clock::lock(&objects).insert(part, bytes::Bytes::from_static(b"half"));
+    let log = run(job("aaaaaae4", false, "mkdir -p ~/.cargo/registry/cache/r", "true"), None).await;
+    assert!(log.contains("cache level 0: ") && !log.contains("cache saved"), "{log}");
+    server.shutdown().await;
+}
+
+/// A kept clone with another content under a blob's id, which cargo refuses each time it reads it: the job clones afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(clippy::disallowed_methods, reason = "git and cargo make the dependency and its lockfile")]
+async fn mek_job_with_a_damaged_kept_clone_fetches_it_afresh() {
+    use mek_machines::fetch::{CRATE_PATHS, Cache, Fetch, Object};
+    let scratch = mek_testkit::Scratch::new("mek-job-damaged-clone");
+    let (server, board, _objects) = job_server_with_bucket(&scratch).await;
+    let made = "set -e; mkdir -p dep/src user/src; cd dep; echo 'pub fn a() {}' > src/lib.rs
+        printf '[package]\\nname = \"dep\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n' > Cargo.toml
+        git init -q; git add .; git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm one
+        cd ../user; echo > src/lib.rs
+        printf '[package]\\nname = \"user\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n[dependencies]\\ndep = { git = \"file://%s/dep\" }\\n' \"$ROOT\" > Cargo.toml
+        CARGO_HOME=\"$ROOT/other\" cargo generate-lockfile";
+    let out =
+        std::process::Command::new("sh").args(["-c", made]).current_dir(scratch.path()).env("ROOT", scratch.path()).output().expect("sh");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let level = || Object {
+        manifest: server.url("http", "/bucket/main.manifest"),
+        parts: "0123456789abcdef".chars().map(|slot| server.url("http", &format!("/bucket/main.{slot}"))).collect(),
+    };
+    let fetch = format!("(cd '{}' && {{ cargo fetch --locked --offline || cargo fetch --locked; }})", scratch.join("user").display());
+    let damage = "cd ~/.cargo/git/db/dep-* && for p in objects/pack/*.pack; do test -e \"$p\" || continue; mv \"$p\" p
+        rm -f objects/pack/*; git unpack-objects -q < p; rm -f p; done
+        at() { git rev-parse \"$(git for-each-ref --format='%(objectname)' --count=1):$1\" | sed 's,^..,objects/&/,'; }
+        a=$(at src/lib.rs); b=$(at Cargo.toml); rm -f \"$a\"; cp \"$b\" \"$a\"";
+    for (id, main, prepare) in [("aaaaaaf1", true, format!("{fetch} && {damage}")), ("aaaaaaf2", false, fetch.clone())] {
+        let cache = Cache {
+            key: "crates-k".to_owned(),
+            levels: if main { Vec::new() } else { vec![level()] },
+            put: main.then(level),
+            paths: CRATE_PATHS.iter().map(|p| (*p).to_owned()).collect(),
+            clean: main,
+            crates: true,
+            ..Cache::default()
+        };
+        let posted = board.post(mek_machines::job::Spec {
+            fetch: Fetch { cache: Some(cache), ..Fetch::default() },
+            prepare: vec![vec!["sh".to_owned(), "-c".to_owned(), prepare]],
+            ..job_spec(&server, id, &["sh", "-c", "grep -q 'pub fn a' ~/.cargo/git/checkouts/dep-*/*/src/lib.rs"], 60)
+        });
+        run_job(&server, &scratch, id, &posted.token.clone()).await;
+        let report = posted.report(Duration::from_secs(60)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        let said = if main { "cache saved" } else { "once more, without the restored crates" };
+        assert!(log.contains(said), "{log}");
+    }
     server.shutdown().await;
 }
 

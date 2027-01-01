@@ -33,6 +33,7 @@ use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec
 
 mod bazel;
 mod checkout;
+mod crates;
 mod egress;
 mod fetching;
 mod handoff;
@@ -848,12 +849,17 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         make_private(t.scratch)?;
     }
     let restoring = Instant::now();
-    if let Some(cache) = fetch.cache.as_ref().filter(|c| c.clean) {
+    // A slot keeps a cargo home of its own, which every job but main's (`clean`) uses.
+    let cache = fetch.cache.as_ref().filter(|c| !c.crates || c.clean || job_cache().is_none());
+    if let Some(cache) = cache.filter(|c| c.clean) {
         drop_kept(cache, fetch, t).await?;
     }
-    let kept = fetch.cache.as_ref().map(|cache| kept(cache, t.home));
-    let restored = match (&fetch.cache, kept) {
-        (Some(cache), Some(Kept::Nothing)) => fetching::restore(cache, t).await?,
+    let kept = cache.map(|cache| kept(cache, t.home));
+    let restored = match (cache, kept) {
+        (Some(cache), Some(Kept::Nothing)) => match fetching::restore(cache, t).await? {
+            Some(_) if cache.crates && !check_crates(cache, dir, t).await? => None,
+            restored => restored,
+        },
         (Some(_), Some(Kept::This)) => {
             fetching::say(t, "mek job: this cache is on the slot's volume already: nothing restored\n".to_owned()).await;
             None
@@ -873,10 +879,11 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
     for d in &fetch.downloads {
         fetching::download(d, t).await.with_context(|| format!("downloading {}", d.to))?;
     }
-    if !fetch.downloads.is_empty() || restored.is_some() {
+    // Of crates also when none is restored: a level that broke leaves this program's directories in cargo's home.
+    if !fetch.downloads.is_empty() || restored.is_some() || cache.is_some_and(|c| c.crates) {
         t.host.give(t.home)?;
         // `chown -R` doesn't follow `~/.cache` where it links to a slot's volume: what the restore put there too.
-        if let Some(cache) = &fetch.cache {
+        if let Some(cache) = cache {
             for p in cache.paths.iter().filter(|p| mek_machines::fetch::inside(p)) {
                 let path = t.home.join(p);
                 if path.exists() {
@@ -891,8 +898,18 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         handoff::restore(h, t).await?;
         phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
     }
-    prepare(spec, dir, t.home, t.host, t.mek).await?;
-    if let Some(cache) = &fetch.cache {
+    let prepared = prepare(spec, dir, t.home, t.host, t.mek).await;
+    match prepared {
+        Err(why) if restored.is_some() && cache.is_some_and(|c| c.crates) => {
+            fetching::say(t, format!("mek job: {why:#}\nmek job: once more, without the restored crates\n")).await;
+            // All of cargo's home: what it unpacked from them, and the stamps that say the fetch is done.
+            t.host.end_job_processes();
+            remove_any(&t.home.join(".cargo"))?;
+            prepare(spec, dir, t.home, t.host, t.mek).await?;
+        }
+        prepared => prepared?,
+    }
+    if let Some(cache) = cache {
         let saving = Instant::now();
         let save = match kept {
             Some(Kept::This) => false,
@@ -901,12 +918,29 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
             _ => restored.is_none(),
         };
         if save {
-            fetching::save(cache, t).await;
+            fetching::save(cache, dir, t).await;
         }
         keep(cache, t.home);
         phases.save_ms = ms(saving.elapsed());
     }
     Ok(())
+}
+
+/// Checks what a restore brought, its crates against the `Cargo.lock` in `dir`, and says so; whether it is of use. When it
+/// can't be checked all of it goes, and the job downloads its own.
+async fn check_crates(cache: &mek_machines::fetch::Cache, dir: &Path, t: &Tools<'_>) -> anyhow::Result<bool> {
+    let checked = crates::tidy(t.home).and_then(|()| crates::keep_named(t.home, &dir.join("Cargo.lock")));
+    let line = match &checked {
+        Ok((stayed, went)) => format!("mek job: {stayed} restored crates are as Cargo.lock names them, {went} others removed\n"),
+        Err(why) => format!("mek job: the restored crates are of no use, so none is used: {why:#}\n"),
+    };
+    if checked.is_err() {
+        for p in cache.paths.iter().filter(|p| mek_machines::fetch::inside(p)) {
+            remove_any(&t.home.join(p))?;
+        }
+    }
+    fetching::say(t, line).await;
+    Ok(checked.is_ok())
 }
 
 /// Before a job that writes a level pull requests read ([`Cache::clean`](mek_machines::fetch::Cache)): the job gets

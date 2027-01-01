@@ -182,7 +182,18 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let github_worker = github_worker.map(|worker| match mek_machines::store::Bucket::from_env(|name| std::env::var(name).ok()) {
         Ok(bucket) => {
             tracing::info!(?bucket, "bazel()'s fetch phase keeps its cache in this bucket");
-            worker.with_fetch_cache(bucket)
+            let worker = worker.with_fetch_cache(bucket);
+            match std::env::var("MEK_CRATE_CACHE").ok().map(|list| mek_github::crate_cache::parse(&list)) {
+                Some(Ok(repositories)) => {
+                    tracing::info!(?repositories, "what cargo downloads is kept there too, for these repositories");
+                    worker.with_crate_cache(repositories)
+                }
+                Some(Err(why)) => {
+                    tracing::warn!(why, "MEK_CRATE_CACHE isn't read: each machine downloads its crates");
+                    worker
+                }
+                None => worker,
+            }
         }
         Err(variable) => {
             tracing::info!(variable, "no fetch cache bucket: bazel() jobs download everything every time");
