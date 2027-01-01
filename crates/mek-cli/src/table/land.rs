@@ -35,6 +35,7 @@ pub(super) const PR_LAND: Operation = Operation {
     safety: Safety::Limited { idempotent: true },
     params: &[NUMBER],
     fields: FIELDS,
+    built: true,
     handler: pr_land,
 };
 
@@ -44,6 +45,7 @@ pub(super) const PR_STACK: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[NUMBER],
     fields: FIELDS,
+    built: true,
     handler: pr_stack,
 };
 

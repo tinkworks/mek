@@ -56,6 +56,8 @@ pub enum Error {
     Unsure { what: &'static str, host: String },
     #[error("{host} can't {operation}: {why}")]
     Unsupported { host: String, operation: &'static str, why: &'static str },
+    #[error("`{command}` isn't built yet{}", instead.map_or(String::new(), |gh| format!(". On GitHub, use `{gh}`")))]
+    NotBuilt { command: String, instead: Option<&'static str> },
     #[error("{what}: more than {limit}, which mek doesn't read; open it in a browser")]
     TooMuch { what: &'static str, limit: String },
     #[error("{what}: {host} didn't answer: {why}")]
@@ -88,7 +90,7 @@ impl Error {
             Error::OtherAttempt { .. } => "other_attempt",
             Error::WrongState { .. } => "wrong_state",
             Error::Unsure { .. } => "unsure",
-            Error::Unsupported { .. } => "unsupported",
+            Error::Unsupported { .. } | Error::NotBuilt { .. } => "unsupported",
             Error::TooMuch { .. } => "too_much",
             Error::Unreachable { .. } => "unreachable",
             Error::Status { .. } => "status",
@@ -115,7 +117,7 @@ impl Error {
             | Error::TooOften { .. }
             | Error::Uncounted { .. }
             | Error::TooManyAttempts { .. } => 6,
-            Error::Unsupported { .. } => 7,
+            Error::Unsupported { .. } | Error::NotBuilt { .. } => 7,
             Error::Unfinished { .. } => 8,
             Error::OtherAttempt { .. } | Error::WrongState { .. } => 9,
         }

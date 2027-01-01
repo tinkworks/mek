@@ -139,6 +139,7 @@ async fn an_operation_only_a_person_may_do_is_a_tool_that_refuses_an_agent() {
         safety: Safety::Person { instead: Some(("run", "view")) },
         params: &[Param { name: "run", kind: Kind::Number, need: Need::Always, help: "The run." }],
         fields: &[],
+        built: true,
         handler: never,
     }];
     let connect = || Ok(context(Script::default(), Limits::TOOL).0);
@@ -206,6 +207,17 @@ async fn mistakes_are_answers_the_model_can_read() {
     let replies = talk(server(Script::default), &[call(1, "run_view", json!({"run": "x"})), call(2, "nope", json!({}))]).await;
     assert_eq!(said(&replies[0]), (true, "usage: parameter `run`: not a number from 1".to_owned()));
     assert_eq!((&replies[1]["error"]["code"], &replies[1]["error"]["message"]), (&json!(-32602), &json!("unknown tool")));
+}
+
+/// Nobody is asked to sign in for a tool that isn't built, and one for a person only still says that first.
+#[tokio::test]
+async fn what_isnt_built_needs_no_token() {
+    let connect = || -> Result<Context, Error> { panic!("it asked for a token") };
+    let server = Server::new(OPERATIONS, Box::new(connect), Arc::new(Forever), nowhere());
+    let replies = talk(server, &[call(2, "issue_list", json!({})), call(3, "review_approve", json!({}))]).await;
+    let of = |id: u64| said(replies.iter().find(|r| r["id"] == id).expect("an answer"));
+    assert_eq!(of(2), (true, "unsupported: `mek issue list` isn't built yet. On GitHub, use `gh issue list`".to_owned()));
+    assert!(of(3).0 && of(3).1.starts_with("forbidden: ") && !of(3).1.contains("gh "), "{:?}", of(3));
 }
 
 #[tokio::test]

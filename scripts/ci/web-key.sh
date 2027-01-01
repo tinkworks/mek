@@ -6,7 +6,9 @@
 #                                stdout and exit 1 (deploy.yml then builds and never reuses)
 #
 # Both stages `COPY . .`, so the inputs are every tracked file of the commit except those named in
-# scripts/ci/web-key.ignore (each with its reason), plus the Dockerfile's text up to the end of the `app`
+# scripts/ci/web-key.ignore (each with its reason), plus what the app's crates can take from the root
+# Cargo.toml (all of it but the profiles, which Cargo reads from app/Cargo.toml, and the dependencies that
+# none of those crates inherits), plus the Dockerfile's text up to the end of the `app`
 # stage less the `build` stage, which holds the Rune and wasm-bindgen versions and the build's flags. A new
 # file is an input until someone says it isn't. Checks keep that honest: no pattern may cover a family of
 # files in a crate the app compiles (found in the Cargo.toml files), no `COPY` in those stages may name a
@@ -26,14 +28,16 @@ covered() {
   awk -v p="$1" '$0 != "" { pat[++n] = $0 } END { for (i = 1; i <= n; i++) if (p ~ pat[i]) exit 0; exit 1 }' <<<"$patterns"
 }
 
-# The crates the app compiles, by the path dependencies in the Cargo.toml files.
-crates=$(python3 -I - <<'PY'
-import pathlib, tomllib
+# First the part of the root Cargo.toml that the app's crates can read, as one line of JSON; then the crates the app
+# compiles, by the path dependencies in the Cargo.toml files.
+found=$(python3 -I - <<'PY'
+import json, pathlib, tomllib
 
 def load(path):
     return tomllib.loads(pathlib.Path(path).read_text())
 
-root = load("Cargo.toml").get("workspace", {}).get("dependencies", {})
+manifest_of_root = load("Cargo.toml")
+root = manifest_of_root.get("workspace", {}).get("dependencies", {})
 
 def normal(p):
     parts = []
@@ -44,7 +48,7 @@ def normal(p):
             parts.append(part)
     return "/".join(parts)
 
-seen, todo = set(), ["app"]
+seen, todo, inherited = set(), ["app"], set()
 while todo:
     here = todo.pop()
     if here in seen:
@@ -59,14 +63,21 @@ while todo:
                 continue
             path = dep.get("path")
             if dep.get("workspace"):
+                inherited.add(name)
                 path = root.get(name, {}).get("path") if isinstance(root.get(name), dict) else None
                 if path:
                     todo.append(normal(path))
             elif path:
                 todo.append(normal(f"{here}/{path}"))
+manifest_of_root.pop("profile", None)
+if root:
+    manifest_of_root["workspace"]["dependencies"] = {name: dep for name, dep in root.items() if name in inherited}
+print(json.dumps(manifest_of_root, sort_keys=True))
 print("\n".join(sorted(seen)))
 PY
 )
+manifest=${found%%$'\n'*}
+crates=${found#*$'\n'}
 while IFS= read -r dir; do
   for file in "$dir/Cargo.toml" "$dir/src/lib.rs"; do
     ! covered "$file" || fail "$ignore leaves out $file, but the app compiles $dir"
@@ -137,5 +148,5 @@ done <<<"$patterns"
 inputs=$(awk -F'\t' 'NR == FNR { if ($0 != "") pat[++n] = $0; next } { for (i = 1; i <= n; i++) if ($2 ~ pat[i]) next; print }' <(printf '%s\n' "$patterns") - <<<"$tree")
 [[ -n "$inputs" ]] || fail "no input files"
 
-key=$(printf '%s\n%s\n' "$inputs" "$stages" | sha256sum | cut -c1-16)
+key=$(printf '%s\n%s\n%s\n' "$inputs" "$manifest" "$stages" | sha256sum | cut -c1-16)
 echo "$key"
