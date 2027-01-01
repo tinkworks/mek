@@ -3637,10 +3637,11 @@ async fn the_real_pipeline_holds_repo_rules_and_gates_lockrules_on_rust() {
 /// The first pipeline that README.md shows passes as it is written there, with its jobs skipped for a change to docs alone.
 #[tokio::test]
 async fn the_readmes_first_pipeline_runs() {
-    let readme = include_str!("../../mek-README.md");
-    let (_, after) = readme.split_once("```js\n").expect("README has a pipeline");
+    let readme = include_str!("../../mek-README");
+    let (_, section) = readme.split_once("## A first pipeline\n").expect("README has the section");
+    let (_, after) = section.split_once("```js\n").expect("the section has a pipeline");
     let (pipeline, _) = after.split_once("```").expect("the pipeline ends");
-    for (changed, lock_rules) in [("docs/guide.md", "neutral"), ("Cargo.lock", "success")] {
+    for (changed, lock_rules) in [("docs/guide.md", "neutral"), ("Cargo.lock", "success"), (crate::pipeline::FILE, "success")] {
         let app = pipeline_app(pipeline, &lockfile("three"));
         app.github.changed(5, &[(changed, None)]);
         app.deliver("opened");

@@ -19,7 +19,7 @@ mek_library(
         "machine/tools.sha256",
         "machine/tools.txt",
         "machine/unnamed-package.sh",
-        "mek-README.md",
+        "mek-README",
         "mek-pull-request.js",
         "repo-rules.toml",
         "workspace-Cargo.lock",
