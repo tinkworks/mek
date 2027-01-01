@@ -106,15 +106,12 @@ the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` 0.2.129, Python 3.11 or 
 
 ```bash
 cd app
-RUNE_CLI=<rune>/target/release/rune <rune>/scripts/web-build.sh mek-app --split --dual-gpu --webgl-lto fat --out target/web
+RUNE_CLI=<rune>/target/release/rune <rune>/scripts/web-build.sh mek-app --split --out target/web
 ```
 
-`--dual-gpu` writes `loader.js`, which picks WebGPU (`app_bg.wasm`) or the fallback variant
-(`app-webgl_bg.wasm`). It compiles the app twice, once per variant: `--webgl-lto fat` gives the second the
-same profile as the first, so Cargo compiles 2 units again, `rune` and the app, not all 101 (the default,
-thin LTO for the fallback, recompiles every one; docs/hosting.md, "The web app's build"). Add `?renderer=webgl` to the page's address to force the fallback. At this
-Rune revision the WebGL2 backend is retired, so a browser without WebGPU draws on the CPU canvas
-(`CpuFirst::Auto`). It still draws.
+One build serves every browser: without WebGPU, or when the GPU is lost or fails, Rune draws on the CPU canvas
+(`CpuFirst::Auto`). Add `?renderer=cpu` to the page's address to see that. Until Rune 4152d10 the app was built twice,
+with `--dual-gpu`, for a WebGL2 renderer that Rune no longer has.
 
 Then finish it for the first load (next section): export the first frame, light and dark, from a
 debug desktop build (its dependencies at opt-level 0: the HTML is the same byte for byte, and a cold
@@ -196,10 +193,8 @@ The page never says "Loading" (owner, 2026-12-19): its first paint is the app.
   browser last left at that address, if any (`src/first_frame.rs`: kept in `localStorage` when the
   page is hidden or left, one view, at most 384 KiB, never a split, a sheet or the palette, and
   nothing read from the server). Rune swaps it for the live app at its first frame.
-- The same script starts every download the app needs at once: main's wasm of the variant
-  `loader.js` will pick (WebGPU when `navigator.gpu` is there), its JS, the chunk loader, the
-  manifest, `shared` and the chunk of a kept view. Without it they waited on the loader's GPU
-  probe and then on each other.
+- The page starts every download the app needs at once: main's wasm, its JS, the chunk loader, the
+  manifest, `shared` and the chunk of a kept view. Without it they waited on each other.
 - `mek serve` sends a Brotli copy (quality 11) of every wasm, script, manifest and font to a
   browser that takes it, and gzip (level 9) to one that only takes gzip. Before, it gzipped each
   response itself at the default level. An address that carries its hash (`?v=`, or a chunk's

@@ -1104,9 +1104,8 @@ fn hosting_files_agree() {
     let rune_rev = |text: &str, prefix: &str| text.lines().find_map(|l| Some(l.split_once(prefix)?.1.get(..40)?.to_owned()));
     let pinned = rune_rev(&repo_file("app/Cargo.toml"), "rev = \"").expect("app/Cargo.toml pins Rune");
     assert_eq!(rune_rev(&image, "ARG RUNE_REV=").as_deref(), Some(pinned.as_str()), "{dockerfile} builds the app with the Rune it pins");
-    // The web build compiles the app once per GPU variant: the fallback with the first one's LTO shares every
-    // dependency with it (docs/hosting.md, "The web app's build"). The deploy's key is that script's.
-    assert!(image.contains("--dual-gpu --webgl-lto fat "), "{dockerfile} gives both wasm variants one profile");
+    // The web build compiles the app once (docs/hosting.md, "The web app's build"). The deploy's key is that script's.
+    assert!(image.contains("web-build.sh mek-app --split --out "), "{dockerfile} builds the web app once");
     assert!(
         deploy.contains("key=\"$(scripts/ci/web-key.sh)\"") && repo_root().join("scripts/ci/web-key.sh").is_file(),
         "deploy.yml keys the app by its inputs"

@@ -75,7 +75,7 @@ RUN grep -q "rev = \"$RUNE_REV\"" app/Cargo.toml || { echo "app/Cargo.toml pins 
 RUN --mount=type=cache,id=web-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=web-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=trixie-web-target,target=/src/app/target \
-    cd app && PATH="/tools/bin:$PATH" RUNE_CLI=/tools/bin/rune /rune/scripts/web-build.sh mek-app --split --dual-gpu --webgl-lto fat --out /web
+    cd app && PATH="/tools/bin:$PATH" RUNE_CLI=/tools/bin/rune /rune/scripts/web-build.sh mek-app --split --out /web
 # The page with the first frame and the preloads, and a Brotli and a gzip copy of every file mek serves.
 COPY --from=first /first /first
 RUN python3 app/web/finish.py /web --first-light /first/light.html --first-dark /first/dark.html

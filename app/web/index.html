@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>mek</title>
-<link rel="modulepreload" href="./loader.js?v=<!-- mek:loader -->">
+<link rel="modulepreload" href="<!-- mek:js -->">
+<link rel="modulepreload" href="<!-- mek:chunk-loader -->">
 <style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:pinch-zoom;background:#f6f7f9}
 :root{--rune-sans:Inter,system-ui,sans-serif;--rune-mono:"IBM Plex Mono",ui-monospace,monospace}
@@ -36,38 +37,35 @@ style{display:none!important}
             kept = { chunk, html: text.slice(path.length + chunk.length + 2) };
         }
     } catch {}
-    // The variant loader.js will pick, as far as it can be told without waiting on the GPU: its
-    // `?renderer=` override, its fallback marker, then the variant it picked last time here, since a
-    // browser can offer `navigator.gpu` and still have no adapter.
-    const forced = (query.get('renderer') || '').trim().toLowerCase();
-    let webgl = !navigator.gpu;
-    try {
-        webgl ||= sessionStorage.getItem('rune:gpu-fallback-webgl') === '1' || localStorage.getItem(build.key + '.variant') === 'webgl';
-    } catch {}
-    if (forced === 'webgpu') webgl = false;
-    if (forced === 'webgl' || forced === 'webgl2') webgl = true;
-    const variant = webgl ? build.webgl : build.webgpu;
-    const link = (rel, href, as) => {
+    // `?renderer=cpu` draws without the GPU, as a browser that has none does. Rune's switch for it still has the name of
+    // a renderer that is gone.
+    if (query.get('renderer') === 'cpu') globalThis.__runeForceWebGL = true;
+    const preload = (href) => {
         const l = document.createElement('link');
-        l.rel = rel;
+        l.rel = 'preload';
         l.href = href;
-        if (as) { l.as = as; l.crossOrigin = 'anonymous'; }
+        l.as = 'fetch';
+        l.crossOrigin = 'anonymous';
         document.head.appendChild(l);
     };
-    for (const href of [build.chunkLoader, variant.js]) link('modulepreload', href);
-    for (const href of [variant.wasm, variant.manifest, variant.shared]) link('preload', href, 'fetch');
-    const chunk = kept ? variant.chunks[kept.chunk] : null;
-    if (chunk) link('preload', chunk, 'fetch');
+    for (const href of [build.wasm, build.manifest, build.shared]) preload(href);
+    const chunk = kept ? build.chunks[kept.chunk] : null;
+    if (chunk) preload(chunk);
+    globalThis.mekBuild = build;
     const dark = matchMedia('(prefers-color-scheme: dark)').matches;
     const html = kept ? kept.html : !sample && here === build.home ? document.getElementById(dark ? 'first-dark' : 'first-light').innerHTML : '';
     if (html) document.body.insertAdjacentHTML('afterbegin', html);
 })();
 </script>
 <script type="module">
-import { bootRune } from './loader.js?v=<!-- mek:loader -->';
+import init from '<!-- mek:js -->';
+import { createSplitLoader } from '<!-- mek:chunk-loader -->';
 try {
-    const { variant } = await bootRune();
-    try { localStorage.setItem('mek.first-frame.variant', variant); } catch {}
+    // As the page that Rune's web-build.sh writes for a split build.
+    const { wasm, manifest } = globalThis.mekBuild;
+    const loader = createSplitLoader({ manifestUrl: manifest });
+    const [mainModule] = await Promise.all([loader.compileMain(wasm), loader.getManifest()]);
+    loader.bindMain(await init({ module_or_path: mainModule }), { mainModule });
 } catch (error) {
     const box = document.createElement('main');
     box.id = 'boot-error';
