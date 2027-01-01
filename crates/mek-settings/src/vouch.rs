@@ -34,7 +34,8 @@
 //! Its author is `agent@person`, as its level is. How much a person may store is bounded: one standing
 //! statement per author and person, [`MAX_REASON_BYTES`] a reason, [`MAX_REPORTS`] reports an author
 //! has in a project and [`MAX_REPORTS_IN_TENANT`] in all the projects of a tenant (queued or not,
-//! retracted or not, so that reaching a limit tells nobody which they were).
+//! retracted or not, so that reaching a limit tells nobody which they were), [`MAX_VOUCHES`] vouches of theirs
+//! that stand in a project and [`MAX_VOUCHES_IN_TENANT`] they ever made in a tenant's projects.
 //!
 //! The reason is the author's text, which may be a stranger's: it is plain text, capped at
 //! [`MAX_REASON_BYTES`], and is shown to people, never given to an agent. There is no score here:
@@ -171,6 +172,14 @@ pub const MAX_REPORTS_IN_TENANT: usize = 100;
 /// bounds what a stranger stores (50 reasons of 2,048 bytes) and a refusal says nothing of the queue.
 pub const MAX_REPORTS: usize = 50;
 
+/// How many vouches of one author stand in one project: a retraction makes room, so this is how many people one
+/// person speaks for at a time. Our own choice, as [`MAX_VOUCHES_IN_TENANT`] is (mek#491).
+pub const MAX_VOUCHES: usize = 100;
+
+/// How many vouches one author has in all the projects of one tenant, retracted or not. A retracted one is
+/// stored still, so this is what bounds someone, or a stolen token, that vouches and retracts over and over.
+pub const MAX_VOUCHES_IN_TENANT: usize = 1000;
+
 /// Whether someone at `level` may vouch: vetted or above (owner, mek#482).
 pub fn may_vouch(level: Level) -> bool {
     level >= Level::Vetted
@@ -297,6 +306,10 @@ pub enum Refused {
         "{MAX_REPORTS} reports by one author in a project, or {MAX_REPORTS_IN_TENANT} in a tenant, are the most; this one is not recorded"
     )]
     TooManyReports,
+    #[error(
+        "{MAX_VOUCHES} vouches by one author that stand in a project (retract one to make room), or {MAX_VOUCHES_IN_TENANT} ever made in a tenant, are the most; this one is not recorded"
+    )]
+    TooManyVouches,
     #[error("only a maintainer or the owner hides or shows a report")]
     NotMaintainer,
     /// The author is limited until this time, ms since 1970 (the store's clock).
@@ -645,7 +658,8 @@ impl Entry {
 pub trait Store: Send + Sync {
     /// Checks `statement` ([`Statement::check`]) and records it, stamped with the store's clock,
     /// unless its author already has a statement standing about the same person in the project, or
-    /// already has [`MAX_REPORTS`] reports there and this is one more.
+    /// already has as many reports or vouches as they may ([`MAX_REPORTS`], [`MAX_REPORTS_IN_TENANT`],
+    /// [`MAX_VOUCHES`], [`MAX_VOUCHES_IN_TENANT`]) and this is one more.
     fn record<'a>(&'a self, statement: &'a Statement) -> BoxFut<'a, Result<Entry, RecordError>>;
 
     /// Retracts statement `id` of `project` ([`Entry::retractable_by`]), stamped with the store's
@@ -732,6 +746,28 @@ impl MemStore {
     }
 }
 
+/// How many statements of one kind an author has, counted by the store in the step that records one more.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Made {
+    /// In all the projects of the tenant, retracted or not.
+    pub in_tenant: usize,
+    /// In the project, retracted or not.
+    pub in_project: usize,
+    /// In the project, not retracted.
+    pub standing: usize,
+}
+
+impl Made {
+    /// Whether the author may make one more of `kind`.
+    pub(crate) fn room_for(&self, kind: Kind) -> Result<(), Refused> {
+        match kind {
+            Kind::Report if self.in_project >= MAX_REPORTS || self.in_tenant >= MAX_REPORTS_IN_TENANT => Err(Refused::TooManyReports),
+            Kind::Vouch if self.standing >= MAX_VOUCHES || self.in_tenant >= MAX_VOUCHES_IN_TENANT => Err(Refused::TooManyVouches),
+            Kind::Report | Kind::Vouch => Ok(()),
+        }
+    }
+}
+
 /// The reports about `subject` in `tenant` that put a limit on them, in the order they were made.
 fn effects<'e>(entries: &'e [Entry], tenant: &str, subject: &Name) -> Vec<&'e Entry> {
     let mut found: Vec<&Entry> = entries
@@ -766,16 +802,18 @@ impl Store for MemStore {
             if let Some(e) = standing {
                 return Err(Refused::Standing(e.id).into());
             }
-            let reported = |e: &&Entry| {
-                e.statement.project.owner() == statement.project.owner()
-                    && e.statement.author == statement.author
-                    && e.statement.kind == Kind::Report
+            let mut made = Made::default();
+            let theirs = |e: &&Entry| {
+                e.statement.project.owner() == tenant && e.statement.author == statement.author && e.statement.kind == statement.kind
             };
-            let in_tenant = entries.iter().filter(reported).count();
-            let in_project = entries.iter().filter(reported).filter(|e| e.statement.project == statement.project).count();
-            if statement.kind == Kind::Report && (in_project >= MAX_REPORTS || in_tenant >= MAX_REPORTS_IN_TENANT) {
-                return Err(Refused::TooManyReports.into());
+            for e in entries.iter().filter(theirs) {
+                made.in_tenant = made.in_tenant.saturating_add(1);
+                if e.statement.project == statement.project {
+                    made.in_project = made.in_project.saturating_add(1);
+                    made.standing = made.standing.saturating_add(usize::from(e.stands()));
+                }
             }
+            made.room_for(statement.kind)?;
             let id = u64::try_from(entries.len()).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| RecordError::Store("full".into()))?;
             let entry = Entry {
                 id,
@@ -898,8 +936,8 @@ impl Store for MemStore {
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
     use super::{
-        COOLDOWN_MS, Entry, HIDE, Invalid, Kind, LIFT, LIMIT_MS, Level, MAX_LIST, MAX_REPORTS, MAX_REPORTS_IN_TENANT, Name, Principal,
-        Project, RecordError, Refused, Statement, Store, Strictness, UNHIDE, target,
+        COOLDOWN_MS, Entry, HIDE, Invalid, Kind, LIFT, LIMIT_MS, Level, MAX_LIST, MAX_REPORTS, MAX_REPORTS_IN_TENANT, MAX_VOUCHES,
+        MAX_VOUCHES_IN_TENANT, Name, Principal, Project, RecordError, Refused, Statement, Store, Strictness, UNHIDE, target,
     };
     use crate::action;
     use crate::trust;
@@ -1033,6 +1071,7 @@ pub mod conformance {
         queued_reports(store, trust).await;
         judged_when_recorded(store, trust).await;
         reports_are_bounded(store, trust).await;
+        vouches_are_bounded(store, trust).await;
         limits(store, clock, actions, trust).await;
         limit_table(store, clock, trust).await;
         limits_after_a_transfer(store, trust).await;
@@ -1207,6 +1246,48 @@ pub mod conformance {
         assert_eq!(refused(store.record(&over).await), Refused::TooManyReports);
         let elsewhere = Statement::report(project("beta/widgets"), &kai, &name("t0"), "why").expect("ok");
         store.record(&elsewhere).await.expect("another tenant is another count");
+    }
+
+    /// An author has at most [`MAX_VOUCHES`] vouches standing in a project, where a retraction makes room, and
+    /// [`MAX_VOUCHES_IN_TENANT`] in a tenant, where it doesn't: what is retracted is stored still. Their reports
+    /// are counted apart, and so are another author and, for the standing ones, another project.
+    pub async fn vouches_are_bounded(store: &dyn Store, trust: &dyn trust::Store) {
+        let p = project("acme/vouched-0");
+        let (val, kim) = (who("val"), who("kim"));
+        level(trust, "val", Level::Vetted).await;
+        level(trust, "kim", Level::Vetted).await;
+        let vouch = |p: &Project, by: &Principal, about: String| Statement::vouch(p.clone(), by, &name(&about), None).expect("ok");
+        let first = store.record(&vouch(&p, &val, "p0".into())).await.expect("recorded");
+        for i in 1..MAX_VOUCHES {
+            store.record(&vouch(&p, &val, format!("p{i}"))).await.expect("recorded");
+        }
+        assert_eq!(refused(store.record(&vouch(&p, &val, "q0".into())).await), Refused::TooManyVouches);
+        // Someone they vouch for already is Standing, before the limit is looked at.
+        assert_eq!(refused(store.record(&vouch(&p, &val, "p0".into())).await), Refused::Standing(first.id));
+        store.record(&Statement::report(p.clone(), &val, &name("q0"), "why").expect("ok")).await.expect("a report is not a vouch");
+        store.record(&vouch(&p, &kim, "q0".into())).await.expect("another author");
+        // One retracted is room for one.
+        store.retract(&p, first.id, &val).await.expect("retracted");
+        store.record(&vouch(&p, &val, "q1".into())).await.expect("room again");
+        assert_eq!(refused(store.record(&vouch(&p, &val, "q2".into())).await), Refused::TooManyVouches);
+
+        // The tenant's limit counts the retracted one too.
+        let mut made = MAX_VOUCHES.saturating_add(1);
+        let mut last = None;
+        for repository in 1..=MAX_VOUCHES_IN_TENANT / MAX_VOUCHES {
+            let other = project(&format!("acme/vouched-{repository}"));
+            for i in 0..MAX_VOUCHES.min(MAX_VOUCHES_IN_TENANT.saturating_sub(made)) {
+                last = Some((other.clone(), store.record(&vouch(&other, &val, format!("t{i}"))).await.expect("recorded").id));
+                made = made.saturating_add(1);
+            }
+        }
+        assert_eq!(made, MAX_VOUCHES_IN_TENANT);
+        let (other, id) = last.expect("some in other projects");
+        let fresh = vouch(&project("acme/vouched-last"), &val, "t0".into());
+        assert_eq!(refused(store.record(&fresh).await), Refused::TooManyVouches);
+        store.retract(&other, id, &val).await.expect("retracted");
+        assert_eq!(refused(store.record(&fresh).await), Refused::TooManyVouches, "a retraction frees no place in the tenant");
+        store.record(&vouch(&project("acme/vouched-last"), &kim, "t0".into())).await.expect("another author");
     }
 
     /// Decided 2026-12-20 (issue #76): a maintainer may hide a report, which is logged, and a report is
