@@ -18,9 +18,11 @@
 //! changed, and on simee a warm clippy checked all 47 workspace crates again (38 s, 2026-12-19). Checked by hand
 //! on simee, 30 commits apart, after a `chown -R`: 13,747 files rewritten by default, 284 with it.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -41,16 +43,34 @@ pub(super) fn github_repo(url: &str) -> Option<(&str, &str)> {
 /// answers it and what that did. Runs as root, with the network: before the job's own commands.
 pub(super) fn checkout(cache: &Path, owner: &str, name: &str, token: &str, commit: &str, kind: &str) -> anyhow::Result<(PathBuf, Moved)> {
     anyhow::ensure!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "not a commit: {commit:?}");
+    let moved = on_slot(cache, &format!("https://github.com/{owner}/{name}.git"), token, commit, kind, root_only)?;
+    Ok((cache.join("src"), moved))
+}
+
+/// [`checkout`] from `url`; a repository that isn't `trusted` is made again first. So is one whose checkout fails, once: a
+/// machine stopped at the wrong moment can leave it without its configuration, or with an empty index, which git refuses at
+/// every later checkout too. The new one takes its place only when it has the commit, so that a network that is down costs
+/// the slot nothing, and the work tree starts empty: with no index, git can't say what is in the old one.
+fn on_slot(cache: &Path, url: &str, token: &str, commit: &str, kind: &str, trusted: impl Fn(&Path) -> bool) -> anyhow::Result<Moved> {
     let (git_dir, src) = (cache.join("git"), cache.join("src"));
-    if root_only(&git_dir) {
-        make_root_only(&git_dir)?;
-    } else {
-        remove(&git_dir)?;
-        make_root_only(&git_dir)?;
-        new_repository(&git_dir, &format!("https://github.com/{owner}/{name}.git"), token)?;
+    if trusted(&git_dir) {
+        let moved = make_root_only(&git_dir).and_then(|()| move_to(&git_dir, &src, token, commit, kind));
+        let Err(e) = moved else { return moved };
+        tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: once more with a new repository");
     }
-    let moved = move_to(&git_dir, &src, token, commit, kind)?;
-    Ok((src, moved))
+    let new = cache.join("git.new");
+    remove(&new)?;
+    make_root_only(&new)?;
+    let fetched = new_repository(&new, url, token)
+        .and_then(|()| Git { dir: &new, work: None, token }.fetch(&["fetch", "-q", "--no-tags", "--filter=blob:none", "origin", commit]));
+    if let Err(e) = fetched {
+        let _ = remove(&new);
+        return Err(e);
+    }
+    remove(&src)?;
+    remove(&git_dir)?;
+    std::fs::rename(&new, &git_dir).with_context(|| format!("moving the new repository to {}", git_dir.display()))?;
+    move_to(&git_dir, &src, token, commit, kind)
 }
 
 /// Makes the slot's repository in `git_dir`: partial, its blobs fetched from `url` as a checkout needs them.
@@ -91,8 +111,11 @@ fn move_to(git_dir: &Path, src: &Path, token: &str, commit: &str, kind: &str) ->
     let fetched = began.elapsed();
     // What git writes from here on is as new as this file, by the same clock: the file system's.
     let mark = git_dir.join("mek-mark");
-    std::fs::write(&mark, "").with_context(|| format!("writing {}", mark.display()))?;
-    let since = std::fs::metadata(&mark)?.modified()?;
+    let since = std::fs::write(&mark, "").and_then(|()| std::fs::metadata(&mark)?.modified()).unwrap_or_else(|e| {
+        // Only the count of rewritten files needs it, and this clock is close to that one.
+        tracing::warn!(error = %e, "marking the time of the slot's checkout");
+        SystemTime::now()
+    });
     let began = Instant::now();
     git.run(&["checkout", "-q", "--force", "--detach", commit])?;
     git.run(&["clean", "-q", "-ffdx"])?;
@@ -102,7 +125,7 @@ fn move_to(git_dir: &Path, src: &Path, token: &str, commit: &str, kind: &str) ->
     let files = git.output(&["ls-files", "-z"])?;
     let rewritten = slot::written_since(src, files.split('\0').filter(|f| !f.is_empty()), since);
     job_git(git_dir, src, commit)?;
-    slot::record(git_dir, commit, kind, false)?;
+    note(git_dir, commit, kind, false);
     let far = |job: slot::Earlier| {
         let files = git.differ(&job.commit, commit);
         (job, files)
@@ -110,10 +133,17 @@ fn move_to(git_dir: &Path, src: &Path, token: &str, commit: &str, kind: &str) ->
     Ok(Moved { last: last.map(far), same: same.map(far), rewritten, fetched, checked_out })
 }
 
-/// The slot's last job, and its last of `kind`. The checkout's own `HEAD` says where it is; the record says whose that was.
+/// Records the slot's job ([`slot::record`]). A failure is only logged: the checkout is good without it.
+fn note(git_dir: &Path, commit: &str, kind: &str, ended: bool) {
+    if let Err(e) = slot::record(git_dir, commit, kind, ended) {
+        tracing::warn!(error = %format!("{e:#}"), "recording the slot's job");
+    }
+}
+
+/// The slot's last job, and its last of `kind` whose command ended: one that was cut off may have built nothing. The checkout's own `HEAD` says where it is; the record says whose that was.
 fn before(git: &Git<'_>, kind: &str) -> (Option<slot::Earlier>, Option<slot::Earlier>) {
     let mut jobs = slot::earlier(git.dir);
-    let same = jobs.iter().find(|j| j.kind.as_deref() == Some(kind)).cloned();
+    let same = jobs.iter().find(|j| j.ended && j.kind.as_deref() == Some(kind)).cloned();
     let head = git.output(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]).ok().map(|head| head.trim().to_owned());
     let last = head.map(|commit| {
         let recorded = jobs.pop().filter(|j| j.commit == commit);
@@ -122,12 +152,9 @@ fn before(git: &Git<'_>, kind: &str) -> (Option<slot::Earlier>, Option<slot::Ear
     (last, same)
 }
 
-/// Records that the command of the job of `kind` at `commit` ended, for the slot's next job to say what its build is of. A
-/// failure is only logged.
+/// Records that the command of the job of `kind` at `commit` ended, for the slot's next job to say what its build is of.
 pub(super) fn ended(cache: &Path, commit: &str, kind: &str) {
-    if let Err(e) = slot::record(&cache.join("git"), commit, kind, true) {
-        tracing::warn!(error = %format!("{e:#}"), "recording the slot's job");
-    }
+    note(&cache.join("git"), commit, kind, true);
 }
 
 /// Puts commit `commit` of `owner/name` in `dir` with a `.git` of its own, for a job on a machine with no slot's
@@ -275,13 +302,13 @@ impl Git<'_> {
     }
 
     /// How many files differ between two commits, from their trees alone; `None` when one isn't here, which is no reason to
-    /// fetch it.
+    /// fetch it, or when it takes longer than [`DIFF_LIMIT`].
     fn differ(&self, from: &str, to: &str) -> Option<u32> {
         let args = ["diff-tree", "-r", "--no-renames", "--name-only", "-z", from, to];
         let mut command = self.command(&args);
         command.env("GIT_NO_LAZY_FETCH", "1");
-        let files = Self::said(command, &args).ok()?;
-        u32::try_from(files.split('\0').filter(|f| !f.is_empty()).count()).ok()
+        let files = within(command, DIFF_LIMIT)?;
+        u32::try_from(files.split(|b| *b == 0).filter(|f| !f.is_empty()).count()).ok()
     }
 
     fn output(&self, args: &[&str]) -> anyhow::Result<String> {
@@ -293,6 +320,27 @@ impl Git<'_> {
         anyhow::ensure!(out.status.success(), "git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+}
+
+/// How long a job waits for the count of files that differ: it only explains the job's time.
+const DIFF_LIMIT: Duration = Duration::from_secs(1);
+
+/// What `command` prints when it ends well within `limit`; it is killed when it doesn't.
+fn within(mut command: Command, limit: Duration) -> Option<Vec<u8>> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let (send, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = pipe.read_to_end(&mut out).map(|_| out);
+        let _ = send.send(read);
+    });
+    let out = said.recv_timeout(limit).ok().and_then(Result::ok);
+    if out.is_none() {
+        let _ = child.kill();
+    }
+    let ended = child.wait().ok()?;
+    out.filter(|_| ended.success())
 }
 
 /// Whether `dir` is a directory, not a link, that only root can change. Others may read it (a job's `.git` borrows
@@ -543,6 +591,69 @@ mod tests {
         assert_eq!(to(&c, "test/1").0, 0);
         std::fs::write(src.join("same.rs"), "changed by a test").expect("changed");
         assert_eq!(to(&c, "test/1").0, 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_slots_repository_that_git_refuses_is_made_again_and_one_with_no_network_is_kept() {
+        let scratch = mek_testkit::Scratch::new("slot-remade");
+        let (origin, cache) = (scratch.path().join("origin"), scratch.path().join("cache"));
+        for dir in [&origin, &cache] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let git = |args: &[&str]| git_out(&origin, scratch.path(), args);
+        git(&["init", "-q"]);
+        git(&["config", "uploadpack.allowFilter", "true"]);
+        std::fs::write(origin.join("a.rs"), "a").expect("a file");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        let url = format!("file://{}", origin.display());
+        let (git_dir, src) = (cache.join("git"), cache.join("src"));
+        let to = |url: &str, commit: &str| on_slot(&cache, url, "t", commit, "test/1", Path::is_dir);
+        let good = || {
+            assert_eq!(std::fs::read_to_string(src.join("a.rs")).expect("there"), "a");
+            assert!(!src.join("left.rs").exists() && !cache.join("git.new").exists());
+            assert_eq!(git_out(&src, scratch.path(), &["status", "--porcelain"]), "");
+        };
+        // Stopped in the first `init`, before any configuration.
+        std::fs::create_dir_all(&git_dir).expect("a start of a repository");
+        assert_eq!(to(&url, &commit).expect("made again").rewritten, 1);
+        good();
+
+        // An empty index, over a work tree that isn't the commit's.
+        std::fs::write(git_dir.join("index"), "").expect("an empty index");
+        std::fs::write(src.join("a.rs"), "another commit's").expect("changed");
+        std::fs::write(src.join("left.rs"), "left").expect("left");
+        assert_eq!(to(&url, &commit).expect("made again").rewritten, 1);
+        good();
+
+        // A commit that can't be had is no reason to lose what the slot has.
+        assert!(to(&format!("{url}-gone"), &"b".repeat(40)).is_err());
+        assert_eq!(to(&url, &commit).expect("as it was").rewritten, 0);
+        good();
+
+        // A record and a mark that can't be written cost the line, not the checkout.
+        for name in ["mek-jobs", "mek-mark"] {
+            let _ = std::fs::remove_file(git_dir.join(name));
+            std::fs::create_dir_all(git_dir.join(name).join("x")).expect("a directory in its place");
+        }
+        let moved = to(&url, &commit).expect("checked out");
+        assert!(moved.same.is_none() && git_dir.join("mek-mark").is_dir(), "the same repository: {moved:?}");
+        good();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[expect(clippy::disallowed_methods, reason = "a child that is killed when its time is up")]
+    fn a_count_that_takes_too_long_is_given_up() {
+        let mut slow = Command::new("sleep");
+        slow.arg("600");
+        assert_eq!(within(slow, Duration::ZERO), None);
+        let mut quick = Command::new("echo");
+        quick.arg("x");
+        assert_eq!(within(quick, Duration::from_secs(60)), Some(b"x\n".to_vec()));
+        assert_eq!(within(Command::new("false"), Duration::from_secs(60)), None, "what failed has no count");
     }
 
     #[test]

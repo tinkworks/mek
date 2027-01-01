@@ -17,16 +17,21 @@ use mek_machines::job::{OnSlot, Spec};
 
 use super::room::{Made, gib};
 
-/// The file with the slot's last jobs, one for each kind, the latest last.
+/// The file with the slot's last jobs, the latest last: for each kind its last that ended, and its last that began since.
+/// That one may have been cut off and have built nothing, so it doesn't take the other's place.
 const RECORD: &str = "mek-jobs";
 
-/// How many kinds the record keeps.
-const KINDS: usize = 32;
+/// How many jobs the record keeps.
+const KEPT: usize = 32;
 
 /// A job's command as the record and the log name it: its function, and eight digits of a digest of what runs, where and
-/// with which variables. Two jobs of one kind ran the same command, so cargo built the same things for both.
+/// with which variables. Two jobs of one kind ran the same command, so cargo built the same things for both. nextest's filter
+/// (`-E`) is left out: it can vary by commit, and picks what runs from the same build.
 pub(super) fn kind(spec: &Spec) -> String {
-    let what = serde_json::to_vec(&(&spec.argv, &spec.workspace, &spec.env)).unwrap_or_default();
+    let filter = |n: usize| spec.argv.get(n).is_some_and(|a| a == "-E");
+    let argv = spec.argv.iter().enumerate().filter(|(n, _)| !filter(*n) && !n.checked_sub(1).is_some_and(filter));
+    let argv: Vec<&String> = argv.map(|(_, a)| a).collect();
+    let what = serde_json::to_vec(&(&argv, &spec.workspace, &spec.env)).unwrap_or_default();
     let digest = ring::digest::digest(&ring::digest::SHA256, &what);
     let hex: String = digest.as_ref().iter().take(4).map(|b| format!("{b:02x}")).collect();
     format!("{}/{hex}", spec.function)
@@ -57,10 +62,10 @@ pub(super) fn earlier(git_dir: &Path) -> Vec<Earlier> {
 /// Records that a job of `kind` has the slot at `commit`, and whether its command has `ended`.
 pub(super) fn record(git_dir: &Path, commit: &str, kind: &str, ended: bool) -> anyhow::Result<()> {
     let mut jobs = earlier(git_dir);
-    jobs.retain(|j| j.kind.as_deref() != Some(kind));
+    jobs.retain(|j| j.kind.as_deref() != Some(kind) || (j.ended && !ended));
     jobs.push(Earlier { commit: commit.to_owned(), kind: Some(kind.to_owned()), ended });
     let mut text = String::new();
-    for job in jobs.iter().skip(jobs.len().saturating_sub(KINDS)) {
+    for job in jobs.iter().skip(jobs.len().saturating_sub(KEPT)) {
         let how = if job.ended { "ended" } else { "began" };
         let _ = writeln!(text, "{} {} {how}", job.commit, job.kind.as_deref().unwrap_or_default());
     }
@@ -78,7 +83,7 @@ pub(super) type Distance = (Earlier, Option<u32>);
 pub(super) struct Moved {
     /// The slot's last job; `None` on a new slot.
     pub last: Option<Distance>,
-    /// Its last job of this job's [`kind`]: what the kept build is of.
+    /// Its last job of this job's [`kind`] whose command ended: what the kept build is of.
     pub same: Option<Distance>,
     /// How many of the commit's files have a new modification time, for which cargo builds their crates again.
     pub rewritten: u32,
@@ -102,6 +107,7 @@ pub(super) fn figures(n: Option<u8>, moved: Option<&Moved>, made: Option<&Made>)
     OnSlot {
         n,
         rewritten: moved.map(|m| m.rewritten),
+        known: moved.is_some_and(|m| m.same.is_some()),
         differ: moved.and_then(|m| m.same.as_ref()).and_then(|(_, files)| *files),
         dropped: made.filter(|m| !m.dropped.is_empty()).map_or(0, |m| m.after.free.saturating_sub(m.before.free)),
         free_before: made.map(|m| m.before.free),
@@ -168,11 +174,13 @@ mod tests {
         record(dir, &commit('b'), "lint/1", true).expect("b");
         record(dir, &commit('c'), "test/1", false).expect("c");
         let of = |c, kind: &str, ended| Earlier { commit: commit(c), kind: Some(kind.to_owned()), ended };
-        assert_eq!(earlier(dir), [of('b', "lint/1", true), of('c', "test/1", false)]);
+        assert_eq!(earlier(dir), [of('a', "test/1", true), of('b', "lint/1", true), of('c', "test/1", false)], "cut off so far");
+        record(dir, &commit('c'), "test/1", true).expect("c ended");
+        assert_eq!(earlier(dir), [of('b', "lint/1", true), of('c', "test/1", true)]);
         for n in 0..40 {
             record(dir, &commit('d'), &format!("k/{n}"), true).expect("more kinds");
         }
-        assert_eq!((earlier(dir).len(), earlier(dir)[31].kind.as_deref()), (KINDS, Some("k/39")));
+        assert_eq!((earlier(dir).len(), earlier(dir)[31].kind.as_deref()), (KEPT, Some("k/39")));
         std::fs::write(dir.join(RECORD), format!("junk\n{} test/1 ended\nx y z\n", commit('e'))).expect("junk");
         assert_eq!(earlier(dir), [of('e', "test/1", true)]);
     }
@@ -182,8 +190,8 @@ mod tests {
         let space = |free| Space { total: 48 << 30, used: 0, free };
         let job = |c, kind: Option<&str>, ended| Earlier { commit: commit(c), kind: kind.map(str::to_owned), ended };
         let moved = Moved {
-            last: Some((job('a', Some("lint/1"), true), Some(3))),
-            same: Some((job('b', Some("test/2"), false), Some(310))),
+            last: Some((job('a', Some("lint/1"), false), Some(3))),
+            same: Some((job('b', Some("test/2"), true), Some(310))),
             rewritten: 4,
             fetched: Duration::from_millis(1_200),
             checked_out: Duration::from_millis(6_310),
@@ -191,7 +199,7 @@ mod tests {
         let none = Made { before: space(12 << 30), after: space(12 << 30), dropped: Vec::new() };
         assert_eq!(
             line(Some(3), Some(&moved), Some(&none)),
-            "mek job: slot 3: last job aaaaaaaaaa (lint/1), files that differ: 3; last with this command bbbbbbbbbb (test/2, cut off), \
+            "mek job: slot 3: last job aaaaaaaaaa (lint/1, cut off), files that differ: 3; last with this command bbbbbbbbbb (test/2), \
              files that differ: 310; files rewritten: 4; fetch 1.20 s, checkout 6.31 s; nothing dropped for room, 12.0 GiB free\n"
         );
         let some = Made { before: space(3 << 30), after: space(20 << 30), dropped: vec![Rung::Incremental, Rung::Target] };
@@ -221,5 +229,6 @@ mod tests {
         assert!(one.starts_with("test/") && one.len() == 13 && !one.contains("a-value"), "{one}");
         assert_ne!(one, kind(&spec(&["cargo", "test", "-p", "a"], "a-value")));
         assert_ne!(one, kind(&spec(&["cargo", "test"], "b")));
+        assert_eq!(one, kind(&spec(&["cargo", "test", "-E", "test(a)"], "a-value")), "a filter builds nothing else");
     }
 }
