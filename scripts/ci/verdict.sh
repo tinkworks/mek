@@ -9,8 +9,9 @@
 # in a separate job: `needs:` would put a whole job in front of the tests, the critical path).
 #
 # Env: EVENT (github.event_name); for `result`, NEEDS (toJSON(needs)), and GITHUB_STEP_SUMMARY when
-# set. The jobs are `rust` and `policy`, named as their checks. The checks `tla`, `lean` and
-# `migrations` are steps of `policy`, and `loom` of `rust`, so they ended as their job did.
+# set. The jobs are `rust`, `lint` and `policy`. The checks `tla`, `lean` and `migrations` are steps of
+# `policy`, and `loom` of `rust`, so they ended as their job did. `lint` is the other half of the check `rust`,
+# which passed only if both did.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -33,7 +34,8 @@ case "${1:-}" in
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     plan >"$tmp/plan.json"
-    jq '. + {tla: .policy, lean: .policy, migrations: .policy, loom: .rust}' <<<"$NEEDS" >"$tmp/needs.json"
+    jq '. + {tla: .policy, lean: .policy, migrations: .policy, loom: .rust}
+      | if .rust.result == "success" then .rust = .lint else . end | del(.lint)' <<<"$NEEDS" >"$tmp/needs.json"
     # Into the run's summary too, when there is one.
     "$bin" result --plan "$tmp/plan.json" --needs "$tmp/needs.json" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
     ;;
