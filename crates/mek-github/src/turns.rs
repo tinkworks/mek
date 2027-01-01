@@ -36,6 +36,9 @@ struct Waiting {
     repository: String,
     /// Whether it goes before the repository's other calls.
     first: bool,
+    /// The thread it waits on, as every test has its own and they share [`PARSING`].
+    #[cfg(test)]
+    on: std::thread::ThreadId,
     tell: oneshot::Sender<Turn>,
 }
 
@@ -86,7 +89,14 @@ impl Turns {
             }
             let (tell, told) = oneshot::channel();
             let at = state.next_count();
-            state.waiting.insert(at, Waiting { repository: repository.to_owned(), first, tell });
+            let call = Waiting {
+                repository: repository.to_owned(),
+                first,
+                #[cfg(test)]
+                on: std::thread::current().id(),
+                tell,
+            };
+            state.waiting.insert(at, call);
             (Listed(self, at), told)
         };
         let turn = tokio::time::timeout(patience, told).await.ok().and_then(Result::ok);
@@ -96,6 +106,12 @@ impl Turns {
             crate::parser::count_busy();
         }
         turn
+    }
+
+    /// The calls that wait on the thread `on`, by when they came.
+    #[cfg(test)]
+    pub(crate) fn waiting_on(&self, on: std::thread::ThreadId) -> Vec<u64> {
+        lock(&self.0).waiting.iter().filter(|(_, call)| call.on == on).map(|(at, _)| *at).collect()
     }
 
     fn pass_on(&'static self) {
