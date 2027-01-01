@@ -33,7 +33,9 @@ pub mod welcome;
 use mek_ux::{ACTIONS, SURFACES, Scope, TABS};
 use rune::lazy::{LazyError, LazyState, LazyView};
 use rune::split::{SplitError, SplitSlot, slot};
-use rune::{Align, App, AppSpec, Cx, El, Key, KeyEvent, Keymap, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, row, text_input};
+use rune::{
+    Align, App, AppSpec, Cx, El, Key, KeyEvent, Keymap, Mods, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, row, text_input,
+};
 
 use panes::{Dir, Node, PaneId};
 use surfaces::Surface;
@@ -1456,7 +1458,8 @@ fn palette_key(r: PaletteRow) -> String {
 
 /// Moves the palette's highlight with Up and Down, and keeps it in sight. Whether it took the key.
 fn move_selection(s: &mut State, ev: &KeyEvent, phone: bool, tx: &mut Tx) -> bool {
-    let Some(pal) = s.palette.as_mut() else { return false };
+    // With a modifier an arrow selects text or moves the caret, as in any field.
+    let Some(pal) = s.palette.as_mut().filter(|_| ev.mods == Mods::default()) else { return false };
     let rows = palette_rows_at(&pal.query.text, phone);
     let last = rows.len().saturating_sub(1);
     pal.sel = match ev.key {
@@ -2535,6 +2538,7 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
                 .color(p.ink)
                 .key("palette-input")
                 .label("Search or run a command")
+                .active_descendant(rows.get(sel).map(|r| palette_key(*r)).unwrap_or_default())
                 .w_full()
                 .h(if phone { 52.0 } else { 36.0 })
                 .px(12.0)
@@ -2545,10 +2549,11 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
                 .on_edit(|s: &mut State| &mut s.palette.get_or_insert_with(|| Palette { query: TextEdit::new(""), sel: 0 }).query)
                 .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| move_selection(s, ev, phone, tx))
                 .on_submit(move |s: &mut State, tx: &mut Tx| choose_selected(s, phone, tx))
-                // Other text, other rows: the best match is the first.
-                .on_input_change(|s: &mut State, _tx: &mut Tx| {
+                // Other text, other rows: the best match is the first, at the top of the list.
+                .on_input_change(|s: &mut State, tx: &mut Tx| {
                     if let Some(pal) = s.palette.as_mut() {
                         pal.sel = 0;
+                        tx.scroll_to_y("palette-scroll", 0.0);
                     }
                 }),
         )

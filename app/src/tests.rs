@@ -571,11 +571,17 @@ fn up_and_down_move_the_palettes_highlight_from_its_text_field() {
     }
     press(&mut rt, Key::Up);
     assert_eq!(sel(&rt), Some(29));
-    let (list, row) = (rect(&rt, "palette-scroll").expect("list"), rect(&rt, &palette_key(palette_rows("")[29])).expect("row"));
-    assert!(row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0, "in sight: {row:?} in {list:?}");
+    let in_sight = |rt: &Runtime<State>, r: PaletteRow| {
+        let (list, row) = (rect(rt, "palette-scroll").expect("list"), rect(rt, &palette_key(r)).expect("row"));
+        assert!(row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0, "in sight: {row:?} in {list:?}");
+    };
+    in_sight(&rt, palette_rows("")[29]);
+    rt.key(KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Mods::default() } });
+    assert_eq!(sel(&rt), Some(29), "with Shift the key is the text's");
 
     press(&mut rt, Key::Text("g".into()));
     assert_eq!(sel(&rt), Some(0), "other text starts at its best match");
+    in_sight(&rt, palette_rows("g")[0]);
     rt.update(|s, _| s.palette.as_mut().map(|p| p.query = TextEdit::new("go to")).unwrap_or(()));
     settle(&mut rt);
     let PaletteRow::Go(second) = palette_rows("go to")[1] else { panic!("a surface to go to") };
