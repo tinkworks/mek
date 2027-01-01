@@ -2597,6 +2597,82 @@ fn the_shares_of_an_archive_run_every_test_once() {
     assert!(failed.lines().any(|l| l.contains("FAIL") && l.trim_end().ends_with("kinds cargo")), "{failed}");
 }
 
+/// `mek job` unpacks a share's archive beside its source and nextest runs from that: every test, those that read a
+/// compiled-in path too. An archive that isn't whole, or none, runs nothing and leaves nothing in cargo's target directory;
+/// neither does a source that fails.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_runs_a_share_from_an_archive_unpacked_beside_its_source() {
+    use mek_machines::job::{Ending, HANDOFF_FAILED, Handoff, Source};
+    let scratch = mek_testkit::Scratch::new("mek-job-beside");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let (cache, moved, home) = (scratch.join("cache"), scratch.join("build-machine"), scratch.join("home"));
+    for dir in [&cache.join("src"), &home] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    write_archive_fixture(&cache.join("src"));
+    let options = serde_json::json!({"partition": "1/1", "archive": true});
+    let [build, run, _] = mek_github::archive_commands(options.as_object().expect("an object")).expect("partitioned");
+    for command in [to_strings(&["cargo", "generate-lockfile", "--offline"]), build] {
+        let out = real(&command, &cache, &home);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    std::fs::rename(&cache, &moved).expect("the build machine's directories move away");
+    std::fs::remove_dir_all(moved.join("target")).expect("its target goes");
+    let whole = std::fs::read(home.join("mek-tests.tar.zst")).expect("the archive");
+    // The toolchain's own programs: the job's home has no rustup.
+    #[expect(clippy::disallowed_methods, reason = "asks rustc where its toolchain is")]
+    let sysroot = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    let path = format!("{}/bin:{}", String::from_utf8_lossy(&sysroot.stdout).trim(), std::env::var("PATH").expect("PATH"));
+    let source = format!("cp -R '{}/src/.' .", moved.display());
+    let share = async |id: &str, archive: Option<&[u8]>, tarball: &str| {
+        objects_clear(&objects);
+        if let Some(archive) = archive {
+            mek_core::clock::lock(&objects).insert("handoff".to_owned(), bytes::Bytes::copy_from_slice(archive));
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+        let mut spec = job_spec(&server, id, &[], 120);
+        spec.argv = run.iter().map(|a| if a == mek_machines::slots::MOUNT { cache.display().to_string() } else { a.clone() }).collect();
+        spec.prepare = vec![to_strings(&["sh", "-c", &source])];
+        spec.env.insert("PATH".to_owned(), path.clone());
+        spec.source = Source::Tarball { url: server.url("http", tarball), token: "t".to_owned(), commit: "abc".to_owned() };
+        spec.handoff = Some(Handoff {
+            key: "k".to_owned(),
+            path: "mek-tests.tar.zst".to_owned(),
+            root: Some(cache.display().to_string()),
+            get: Some(server.url("http", "/bucket/handoff")),
+            put: None,
+            split: None,
+            record: None,
+        });
+        let posted = board.post(spec);
+        let mut command = job_command(&server, &scratch.join(format!("work-{id}")), id, &posted.token.clone(), None);
+        // Not the outer nextest's.
+        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
+            command.env_remove(name);
+        }
+        let out = tokio::task::spawn_blocking(move || command.output().expect("mek job")).await.expect("join");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = board.log(id).map_or_default(|(log, _)| String::from_utf8_lossy(&log).into_owned());
+        assert!(!cache.join("mek-unpacking").exists() && !scratch.join(format!("work-{id}/home/mek-tests.tar.zst")).exists());
+        (report, log)
+    };
+    let (report, log) = share("ccccccc1", Some(&whole), "/tarball").await;
+    assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
+    assert!(log.contains(&format!("beside the source: {} bytes", whole.len())) && !log.contains("/bucket/"), "{log}");
+    assert!(log.contains("17 tests run: 17 passed") && !log.contains("Compiling"), "{log}");
+    for (id, archive) in [("ccccccc2", Some(&whole[..whole.len() / 2])), ("ccccccc3", Some(&b"no archive"[..])), ("ccccccc4", None)] {
+        let (report, log) = share(id, archive, "/tarball").await;
+        assert!(report.ending == Ending::Broken && report.summary.starts_with(HANDOFF_FAILED), "{report:?}\n{log}");
+        assert!(!log.contains("tests run") && !cache.join("target").exists(), "{log}");
+    }
+    let (report, log) = share("ccccccc5", Some(&whole), "/bucket/no-source").await;
+    assert!(report.ending == Ending::Broken && report.summary.starts_with("the source didn't fetch"), "{report:?}\n{log}");
+    assert!(!log.contains("tests run"), "{log}");
+    server.shutdown().await;
+}
+
 fn to_strings(w: &[&str]) -> Vec<String> {
     w.iter().map(|w| (*w).to_owned()).collect()
 }

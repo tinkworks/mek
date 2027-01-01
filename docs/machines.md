@@ -309,7 +309,11 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
 2. **The shares** are the call's other copies. Each waits for the build, then starts a machine that gets the archive before its
    command, runs `rustup show` only and then `cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst
    --workspace-remap . --extract-to /cache --extract-overwrite --partition count:m/n`, with the call's `threads`, `ignored`,
-   `filter` and `env`. Nothing is compiled and no crate is fetched. A share takes no slot.
+   `filter` and `env`. Nothing is compiled and no crate is fetched. A share takes no slot. `mek job` downloads the archive
+   while the source comes, straight into zstd and tar (`apps/mek/src/cmd/job/beside.rs`), and gives nextest the unpacked
+   files instead (`--binaries-metadata`, `--cargo-metadata`, `--target-dir-remap`), so the archive is never on the disk
+   beside what is in it. It is unpacked in a directory of its own and becomes `/cache/target` only once it is whole. A
+   download that fails or crawls is tried once more. When the archive or the source fails, the other is ended first.
 3. **Same paths:** paths compiled into tests (`env!("CARGO_MANIFEST_DIR")`, `env!("CARGO_BIN_EXE_*")`, `env!("OUT_DIR")`) lead
    where the build had them: every machine of the call has the source in `/cache/src` and cargo's target directory in
    `/cache/target`, where a warm slot has them (`Handoff::root`). A machine with no slot has no volume there, so `mek job`
@@ -393,7 +397,8 @@ does, as for `fetch/*/*/pr-*` (the owner's setting in the bucket).
 **What it costs:** machines are performance-8x, 37 cents an hour, at least a cent a job. For n shares the build is paid once
 instead of n times, and one more machine runs (the build's) with a transfer between machines: it saves `(n - 1)` builds and
 adds one machine's start and source, and the archive's packing, `PUT`, `GET` and unpacking. Before its first test a share
-pays its start, the source's tarball, the `GET` (one stream), `rustup show` and the unpacking, which is in its `command`.
+pays its start, the longer of the source's tarball and the archive's `GET` (one stream) with its unpacking, and `rustup show`. Its
+log says how long the archive took and how much of that came after the source; that part is in the check's `fetch phase`.
 Which is more is a measurement after a deploy: a build's `command` plus `publish` against `start` + `source` + `fetch phase` of
 the share's check, on the same pull request (the `Time:` line of each check).
 
@@ -411,9 +416,9 @@ nothing. Open with its machine running: stopped and paid at what it cost. Ended:
 most it could cost. Open and naming no machine: left to the [sweep](design.md#the-sweep), as one may have started all the same. A failure (the store of bookings, the provider) is logged and fails no share; the next share of
 the key tries again, and nothing does on a timer. An archive deleted between the question and a share's `GET` makes that share run as
 a call with no `archive` (point 6), never a green check without its tests. Not measured: the live cost of the `HEAD` on R2.
-The archive is one file, not binaries stored by hash, and a share unpacks it only after its source: both are what is left of #407. A build that got no slot has its machine's
-8 GB disk for the source, the crates, `target/` and the archive, and a share has the same for the source, the archive and what
-is in it: one that fills it costs its time, and then the call builds on each share's machine (point 6). `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
+The archive is one file, not binaries stored by hash, which is what is left of #407. A build that got no slot has its machine's
+8 GB disk for the source, the crates, `target/` and the archive, and a share has the same for the source and what
+is in the archive: one that fills it costs its time, and then the call builds on each share's machine (point 6). `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
 
 ## Several checks on one machine
 
