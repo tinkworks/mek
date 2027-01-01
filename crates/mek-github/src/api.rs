@@ -213,6 +213,7 @@ pub(crate) struct Actor {
 
 /// A job of an Actions run that failed: its name, as a stranger may have written it, and its page.
 pub(crate) struct FailedJob {
+    pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) url: Option<String>,
 }
@@ -258,8 +259,9 @@ const MAX_LISTED_ISSUE: usize = 65_536 * 12 + 128 * 1024;
 /// 2,097,152 / 917,504 is 2.
 const ISSUES_PER_PAGE: usize = MAX_ANSWER / MAX_LISTED_ISSUE;
 
-/// The most pages of the App's own issues read. Past them mek fails rather than open a second issue.
-const MAX_ISSUE_PAGES: usize = 100;
+/// The most pages of the App's own issues read, newest first: the one of a red main that goes on is among the
+/// newest, however many earlier ones there are.
+const MAX_ISSUE_PAGES: usize = 5;
 
 /// Whether `listed` is the App's own: opened as the App's bot, `login`, a `Bot`. That is the proof: GitHub
 /// leaves `performed_via_github_app` null for what the App does with its installation token, and sets it
@@ -328,6 +330,7 @@ const WORDS: &[&str] = &[
     "issues",
     "jobs",
     "labels",
+    "logs",
     "memberships",
     "merge",
     "orgs",
@@ -1385,6 +1388,7 @@ impl InstallationApi<'_> {
     pub(crate) async fn failed_job_list(&self, run: u64) -> Result<Vec<FailedJob>, Error> {
         #[derive(Deserialize)]
         struct Job {
+            id: u64,
             name: String,
             conclusion: Option<String>,
             #[serde(default)]
@@ -1405,7 +1409,7 @@ impl InstallationApi<'_> {
             let answer: Answer = self.get(what, &format!("/actions/runs/{run}/jobs?filter=latest&per_page=100&page={page}")).await?;
             let listed = answer.jobs.len();
             seen = u64::try_from(listed).ok().and_then(|listed| seen.checked_add(listed)).ok_or(Error::Answer { what })?;
-            names.extend(answer.jobs.into_iter().filter(failed).map(|job| FailedJob { name: job.name, url: job.html_url }));
+            names.extend(answer.jobs.into_iter().filter(failed).map(|job| FailedJob { id: job.id, name: job.name, url: job.html_url }));
             if listed < 100 || seen >= answer.total_count {
                 return Ok(names);
             }
@@ -1515,13 +1519,13 @@ impl InstallationApi<'_> {
         Ok(answer.into_iter().filter(|pull| pull.state == "open" && pull.head.sha == at.as_str()).map(|pull| pull.number).collect())
     }
 
-    /// The open issues with `label` that the App's bot `login` opened, newest first. GitHub filters them:
+    /// The newest issues with `label` that the App's bot `login` opened, open or closed, newest first. GitHub filters them:
     /// anyone may open an issue in a public repository and write anything in it, but setting a label takes
     /// triage, and the creator is who opened it, so a stranger's text is never downloaded. Each is checked
-    /// again ([`own`]). [`ISSUES_PER_PAGE`] to a page; past [`MAX_ISSUE_PAGES`] an error, never a miss.
-    pub(crate) async fn own_open_issues(&self, label: &str, login: &str) -> Result<Vec<Written>, Error> {
-        let what = "listing the open issues";
-        let query = format!("/issues?state=open&labels={}&creator={}&per_page={ISSUES_PER_PAGE}", encoded(label), encoded(login));
+    /// again ([`own`]). [`ISSUES_PER_PAGE`] to a page, at most [`MAX_ISSUE_PAGES`].
+    pub(crate) async fn own_issues(&self, label: &str, login: &str) -> Result<Vec<Written>, Error> {
+        let what = "listing mek's issues";
+        let query = format!("/issues?state=all&labels={}&creator={}&per_page={ISSUES_PER_PAGE}", encoded(label), encoded(login));
         let mut out = Vec::new();
         for page in 1..=MAX_ISSUE_PAGES {
             let listed: Vec<Listed> = self.get(what, &format!("{query}&page={page}")).await?;
@@ -1529,10 +1533,24 @@ impl InstallationApi<'_> {
             let issues = listed.into_iter().filter(|issue| issue.pull_request.is_none());
             out.extend(issues.filter_map(|issue| own(issue, self.github.app_id, login)));
             if count < ISSUES_PER_PAGE {
-                return Ok(out);
+                break;
             }
         }
-        Err(Error::Answer { what })
+        Ok(out)
+    }
+
+    /// Where GitHub keeps the log of job `job`: a URL on its storage host that lets anyone who has it read the log,
+    /// for a minute. So it is never logged, nor put in an error.
+    pub(crate) async fn job_log_url(&self, job: u64) -> Result<String, Error> {
+        let what = "asking for the job's log";
+        let path = format!("/repos/{}/actions/jobs/{job}/logs", self.repository);
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        let answer = self.counted().call(what, Method::GET, &path, &token, false, None).await?;
+        if answer.status != StatusCode::FOUND {
+            return Err(Error::Status { what, status: answer.status });
+        }
+        let to = answer.headers.get(header::LOCATION).and_then(|to| to.to_str().ok()).filter(|to| to.starts_with("https://"));
+        to.map(str::to_owned).ok_or(Error::Answer { what })
     }
 
     /// Makes the label `name`, unless the repository has it.
@@ -1862,6 +1880,8 @@ mod tests {
             ("/repos/o/r/git/trees/abc?recursive=1", "/repos/{owner}/{repo}/git/trees/{id}"),
             ("/repos/o/r/actions/workflows/runs/dispatches", "/repos/{owner}/{repo}/actions/workflows/{id}/dispatches"),
             ("/repos/o/r/collaborators/user/permission", "/repos/{owner}/{repo}/collaborators/{login}/permission"),
+            ("/repos/o/r/actions/jobs/7/logs", "/repos/{owner}/{repo}/actions/jobs/{id}/logs"),
+            ("/repos/o/r/issues/7/comments", "/repos/{owner}/{repo}/issues/{id}/comments"),
             ("/repos/o/r/unheard-of/thing", "/repos/{owner}/{repo}/{id}/{id}"),
             ("/app/installations/7/access_tokens", "/app/installations/{id}/access_tokens"),
             ("/app/hook/deliveries?per_page=100", "/app/hook/deliveries"),

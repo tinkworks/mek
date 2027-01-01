@@ -24,6 +24,7 @@ use ring::digest;
 use serde::{Deserialize, Serialize};
 
 use crate::job::Handoff;
+use crate::slots::MOUNT;
 use crate::store::Bucket;
 
 /// Changes when what a cache holds, or how it is packed, changes: every key changes with it.
@@ -307,7 +308,8 @@ pub fn handoff_head(bucket: &Bucket, repository: &str, commit: &str, key: &str, 
 }
 
 /// The two ends of one handoff of `path` (relative to the job's home): what the job that builds it puts, and what
-/// the jobs that use it get. URLs live for `life` from `now` (since the Unix epoch).
+/// the jobs that use it get. Every one has its source and `target` where a warm slot does, so the build can run on one.
+/// URLs live for `life` from `now` (since the Unix epoch).
 pub fn handoff(
     bucket: &Bucket,
     repository: &str,
@@ -319,10 +321,8 @@ pub fn handoff(
 ) -> (Handoff, Handoff) {
     let name = handoff_object(repository, commit, key);
     let end = |method: &str| Some(bucket.presign(method, &name, now, life));
-    (
-        Handoff { key: key.to_owned(), path: path.to_owned(), get: None, put: end("PUT") },
-        Handoff { key: key.to_owned(), path: path.to_owned(), get: end("GET"), put: None },
-    )
+    let both = Handoff { key: key.to_owned(), path: path.to_owned(), root: Some(MOUNT.to_owned()), get: None, put: None };
+    (Handoff { put: end("PUT"), ..both.clone() }, Handoff { get: end("GET"), ..both })
 }
 
 /// The key of a fetch phase: SHA-256 over [`FORMAT`], the files that declare what it fetches (path and
@@ -591,6 +591,7 @@ mod tests {
         assert!(put.contains("X-Amz-Signature=") && put != get, "each method has its own signature");
         assert_eq!((build.path.as_str(), run.path.as_str()), ("tests.tar.zst", "tests.tar.zst"));
         assert!(!put.contains("/fetch/"), "never a cache level");
+        assert_eq!((build.root.as_deref(), run.root.as_deref()), (Some("/cache"), Some("/cache")), "both as on a warm slot");
     }
 
     #[test]
