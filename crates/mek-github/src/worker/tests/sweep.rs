@@ -123,6 +123,32 @@ fn a_push_while_mek_restarts_leaves_no_machine_for_the_old_commit() {
     });
 }
 
+/// A newer push while the old commit's job runs on this mek's machine: that machine is stopped and its booking closed at
+/// what it cost, and the new commit's goes on.
+#[test]
+fn a_newer_push_stops_the_old_commits_machine() {
+    let (w, mut app) = (Outside::new(), pipeline_app("await test();", &lockfile("three")));
+    app.deliver("opened");
+    let (github, other) = (app.github.clone(), app.another());
+    let receiver = std::mem::replace(&mut app.receiver, other.receiver);
+    w.mek(app, Arc::new(w.start().machines), async {
+        let (machine, booking) = w.running(None).await;
+        w.clock.advance(Duration::from_mins(10));
+        github.pull(5, &sha(0x40), &sha(3), &sha(1));
+        github.file_at(&sha(0x50), FILE, "await test();");
+        github.lock_at(&sha(0x50), &lockfile("three"));
+        github.merge(5, &sha(0x50));
+        let body = super::delivery("synchronize", 5);
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(receiver.receive(&signature, Some(b"pull_request"), &body), Answer::Queued);
+        assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+        let (new, its) = w.running(Some(&machine)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(w.provider.running(), vec![new]);
+        assert!(!w.bookings.get(&its).await.expect("the store").expect("a booking").closed);
+    });
+}
+
 /// mek restarts and nothing was pushed: the resumed run takes its machine's report, and the sweep leaves it alone.
 #[test]
 fn a_resumed_run_keeps_its_machine() {

@@ -33,6 +33,7 @@ struct Entry {
     log: Vec<u8>,
     dropped: usize,
     report: watch::Sender<Option<Report>>,
+    unwanted: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for Board {
@@ -46,12 +47,23 @@ pub struct Posted {
     /// The token to start the machine with, as `MEK_JOB_TOKEN`.
     pub token: String,
     report: watch::Receiver<Option<Report>>,
+    unwanted: watch::Receiver<bool>,
 }
 
 impl Posted {
     /// Whether the report has come.
     pub(crate) fn reported(&self) -> bool {
         self.report.borrow().is_some()
+    }
+
+    /// [`Posted::report`], or `None` as soon as nobody wants it ([`Board::unwant`]). A report that came counts all the same.
+    pub(crate) async fn wanted_report(self, limit: Duration) -> Option<Report> {
+        let mut unwanted = self.unwanted.clone();
+        tokio::select! {
+            biased;
+            report = self.report(limit) => report,
+            Ok(_) = unwanted.wait_for(|unwanted| *unwanted) => None,
+        }
     }
 
     /// The report, or `None` when `limit` passes first or the job is forgotten.
@@ -81,9 +93,10 @@ impl Board {
     pub fn post(&self, spec: Spec) -> Posted {
         let token = job::token(&self.secret, &spec.id);
         let (tx, rx) = watch::channel(None);
+        let (unwanted, is_unwanted) = watch::channel(false);
         let log = self.take_kept(&spec.id).unwrap_or_default();
-        lock(&self.jobs).insert(spec.id.clone(), Entry { spec, log, dropped: 0, report: tx });
-        Posted { token, report: rx }
+        lock(&self.jobs).insert(spec.id.clone(), Entry { spec, log, dropped: 0, report: tx, unwanted });
+        Posted { token, report: rx, unwanted: is_unwanted }
     }
 
     /// Keeps `log`, what an earlier mek had of job `id`'s, for when the job is posted here: what its machine sends next
@@ -164,6 +177,13 @@ impl Board {
     /// Job `id`'s log so far, and how many bytes past [`MAX_LOG`] were dropped.
     pub fn log(&self, id: &str) -> Option<(Vec<u8>, usize)> {
         lock(&self.jobs).get(id).map(|e| (e.log.clone(), e.dropped))
+    }
+
+    /// Notes that nobody waits for job `id`'s answer any more: its run has ended. True the first time, and only while it has
+    /// no report.
+    pub(crate) fn unwant(&self, id: &str) -> bool {
+        let jobs = lock(&self.jobs);
+        jobs.get(id).is_some_and(|e| e.report.borrow().is_none() && !e.unwanted.send_replace(true))
     }
 
     /// Forgets job `id`: its machine's later calls are refused, and a machine seated for it is no longer.

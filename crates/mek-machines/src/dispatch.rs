@@ -497,7 +497,10 @@ impl<P: List> Dispatcher<P> {
         let Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, reported } = job;
         let started = self.clock.unix();
         let waiting = self.clock.now();
-        let report = posted.report(limit).await;
+        // A job whose run has ended is stopped now, not at its end, so that its machine is free for others. Not on a slot,
+        // whose volume the next jobs read, nor on a machine an earlier start made, which may be one.
+        let stops = attempt != Attempt::Adopted && !self.provider.keeps_volume(&machine);
+        let report = if stops { posted.wanted_report(limit).await } else { posted.report(limit).await };
         let report_ms = ms(self.clock.now().saturating_duration_since(waiting));
         let settling = self.clock.now();
         let (log, dropped) = self.board.log(&id).unwrap_or_default();
@@ -710,6 +713,40 @@ mod tests {
         assert_eq!(w.provider.running(), vec![]);
         assert!(!w.board.has(&id), "the board forgets the job");
         assert_eq!(w.bookings.get(&id).await.expect("store").expect("booked").cost, Some(Cents(9)));
+    }
+
+    /// A job whose run has ended is stopped by the sweep's word, paid once for what it ran, and the jobs of open runs go on.
+    /// On a warm slot it works to its end: a stop could leave its volume half written.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_whose_run_has_ended_is_stopped_unless_it_is_on_a_slot() {
+        for (ended, slot, stops) in [(true, false, true), (false, false, false), (true, true, false)] {
+            let w = world(100).await;
+            if slot {
+                w.provider.keep_volumes();
+            }
+            let d = w.dispatcher.clone();
+            let run = tokio::spawn(async move { d.run(request(7_200)).await });
+            while w.provider.running().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            w.clock.advance(Duration::from_hours(1));
+            let state = if ended { RunState::Ended(None) } else { RunState::Open(1) };
+            let runs = |jobs: Vec<String>| async move { Ok(jobs.into_iter().map(|job| (job, state)).collect()) };
+            let swept = w.dispatcher.sweep(runs).await.expect("swept");
+            assert_eq!((swept.kept, swept.closed.len()), (1, 0), "its own end closes it: {swept:?}");
+            if !stops {
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!run.is_finished() && w.provider.running().len() == 1);
+                assert!(w.board.finish("job00001", passed()));
+            }
+            let done = run.await.expect("joined").expect("dispatched");
+            assert_eq!((done.report.is_none(), done.cost), (stops, Cents(9)));
+            assert_eq!(w.provider.running(), vec![]);
+            let booked = w.bookings.get(&done.id).await.expect("store").expect("booked");
+            assert_eq!((booked.closed, booked.cost), (true, Some(Cents(9))));
+        }
     }
 
     /// A machine that never reported has no answer to hurry: it is told of only by the end.

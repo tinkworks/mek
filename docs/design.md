@@ -356,8 +356,10 @@ are reused like any other, and its open jobs are cancelled, which is no answer: 
 pull request is opened again, or the branch is set back), they get a new round, which runs those jobs. A merge group's
 files do too. Main's own run gets none: the next push runs its jobs.
 
-What a run's machines do then: one that this mek started goes on until its job ends, then is stopped and paid as always,
-and one of an earlier start is stopped by [the sweep](#the-sweep).
+What a run's machines do then: a [sweep](#the-sweep) follows at once. A machine of an earlier start it stops. A job that
+this mek started it tells to end, and the job's own end then stops the machine and pays for what it ran, as always. A job on
+a warm slot works to its end instead: the slot's volume outlives it, and a stop in the middle of a checkout or a toolchain's
+install would leave a half-made one for the next jobs. So does one this mek took over, whose machine may be a slot's.
 
 ## The monthly limit
 
@@ -996,7 +998,7 @@ booking whose machine has ended by itself is closed the same way, with nothing t
 | --- | --- |
 | of a run this mek took over | the run is open in the database |
 | that another mek waits for, while two run side by side | the same: its run is open, whichever mek has it |
-| that this mek waits for | its job is on this mek's board |
+| that this mek waits for | its job is on this mek's board; if its run has ended, the job is told to end ([above](#when-nobody-waits-for-a-run)) |
 | booked, but on no list yet | its run is open; or it ended less than 15 minutes ago, so the start may still be on its way |
 | an idle warm slot or spare | it is stopped, and the sweep only stops what runs |
 | a slot that has gone on to another job | its label names that job: mek reads it again just before the stop, and no job of this mek can start on that machine in between (another mek's can: see the limits below) |
@@ -1013,7 +1015,8 @@ start, once its machine has ended.
 once, else its pipeline does. If the sweep left a booking for such a run, mek sweeps again when that run ends, and
 never after the last of them, but for one case: a booking whose machine may still be on its way is looked at again
 when the next run of any kind ends, once the 15 minutes are over. What a failed sweep left, or a start since then
-that got no clear answer, is looked at when the next run ends. An idle mek asks nothing. The sweep runs beside the
+that got no clear answer, is looked at when the next run ends. A run that is ended because nobody waits for it, as after a
+newer push, is followed by a sweep at once. An idle mek asks nothing. The sweep runs beside the
 first pull requests, so the start doesn't wait for it. A call that fails is tried again a few times within seconds;
 what still fails is logged and left for the next run's end or the next start.
 

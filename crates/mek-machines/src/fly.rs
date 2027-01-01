@@ -866,6 +866,10 @@ impl<H: Http> Provider for FlyProvider<H> {
         }
     }
 
+    fn keeps_volume(&self, machine: &MachineId) -> bool {
+        self.slots.as_ref().is_some_and(|slots| slots.of_machine(&machine.0).is_some())
+    }
+
     async fn start(&self, job: &Job) -> Result<MachineId, ProviderError> {
         if !is_job_id(&job.id) {
             return Err(ProviderError::Refused(format!("not a job id: {:?}", job.id)));
@@ -1685,6 +1689,13 @@ mod tests {
             assert_eq!(paths(&fly), ["GET /5683d920b1e08e", "POST /5683d920b1e08e/stop", "GET /5683d920b1e08e"]);
             assert!(slots.of_machine(&id.0).is_none());
         }
+    }
+
+    #[test]
+    fn a_slots_machine_keeps_a_volume_and_another_does_not() {
+        let Seated { fly: _fly, p, slots: _slots, board: _board, id } = seated_slot();
+        assert!(p.keeps_volume(&id));
+        assert!(!p.keeps_volume(&MachineId("148e21ea7e5089".to_owned())));
     }
 
     /// What `f` gives if it needn't wait.

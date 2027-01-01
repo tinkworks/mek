@@ -34,6 +34,7 @@ struct Inner {
     fail_stops: u32,
     slow_stops: u32,
     fail_lists: u32,
+    keeps_volumes: bool,
     /// Machines that removed themselves: on no list, and still known by their id.
     destroyed: BTreeMap<MachineId, Machine>,
 }
@@ -108,6 +109,11 @@ impl FakeProvider {
         lock(&self.inner).slow_stops = n;
     }
 
+    /// Every machine is a warm slot's from now on ([`Provider::keeps_volume`]).
+    pub fn keep_volumes(&self) {
+        lock(&self.inner).keeps_volumes = true;
+    }
+
     /// The next `n` listings fail.
     pub fn fail_lists(&self, n: u32) {
         lock(&self.inner).fail_lists = n;
@@ -165,6 +171,10 @@ impl FakeProvider {
 impl Provider for FakeProvider {
     fn note_output_base(&self, machine: &MachineId, holds: bool) {
         lock(&self.inner).noted.push((machine.clone(), holds));
+    }
+
+    fn keeps_volume(&self, _: &MachineId) -> bool {
+        lock(&self.inner).keeps_volumes
     }
 
     fn start(&self, job: &Job) -> impl Future<Output = Result<MachineId, ProviderError>> + Send {

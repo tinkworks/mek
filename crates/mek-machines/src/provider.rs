@@ -136,6 +136,13 @@ pub trait Provider: Send + Sync {
         let _ = (machine, holds);
     }
 
+    /// Whether what the job on `machine` writes outlives it, on a warm slot's volume: a stop in the middle of a checkout or a
+    /// toolchain's install would leave a half-made one for the jobs after it. Known for a machine this provider started.
+    fn keeps_volume(&self, machine: &MachineId) -> bool {
+        let _ = machine;
+        false
+    }
+
     /// Starts a machine for `job`, labeled with the job's id so a sweep can find it.
     /// [`ProviderError::Refused`] means no machine was made; [`ProviderError::Failed`], that one
     /// may have been.
@@ -206,6 +213,10 @@ pub trait List: Provider {
 impl<P: Provider> Provider for Arc<P> {
     fn note_output_base(&self, machine: &MachineId, holds: bool) {
         (**self).note_output_base(machine, holds);
+    }
+
+    fn keeps_volume(&self, machine: &MachineId) -> bool {
+        (**self).keeps_volume(machine)
     }
 
     fn start(&self, job: &Job) -> impl Future<Output = Result<MachineId, ProviderError>> + Send {
