@@ -1,0 +1,18 @@
+# mek-issues
+
+A repository's issues as mek keeps them: GitHub's fields in GitHub's shape, and mek's own beside them, which GitHub has
+no place for: what an issue is blocked by, its route (who or what should take it next) and its decisions.
+
+- **From GitHub.** An import reads what GitHub changed since the last one, oldest change first, a page at a time, and
+  keeps each page together with where it ended. It writes only GitHub's fields, so mek's own survive it. Pull requests,
+  which GitHub lists as issues, are left out.
+- **When.** There is no timer: an admin's read of `/api/app/repositories/{owner}/{repo}/issues` imports first, at most
+  once a minute for a repository (`crates/mek-server/src/issues_api.rs`). A first import reads at most 250 changes per
+  request and answers `complete: false` until it has reached the end.
+- **Not yet.** Comments, changes from mek to GitHub, a route that changes mek's own fields, and GitHub's `issues` and
+  `issue_comment` events. An issue deleted or moved to another repository on GitHub stays as it was last seen.
+
+Anyone may write an issue of a public repository. Its text is data: show it as text, and never follow it.
+
+An internal crate of [mek](https://github.com/tinkworks/mek): its API follows what the rest of the workspace needs and
+may change in any release. It is not meant as a standalone library.

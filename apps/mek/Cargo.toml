@@ -25,6 +25,7 @@ postgres = [
     "mek-agents/postgres",
     "mek-db/postgres",
     "mek-git/postgres",
+    "mek-issues/postgres",
     "mek-jobs/postgres",
     "mek-machines/postgres",
     "mek-runs/postgres",
@@ -63,6 +64,7 @@ mek-core.workspace = true
 mek-db.workspace = true
 mek-git.workspace = true
 mek-github.workspace = true
+mek-issues.workspace = true
 mek-jobs.workspace = true
 mek-machines.workspace = true
 mek-provenance.workspace = true
@@ -82,6 +84,8 @@ tracing.workspace = true
 mek-accounts = { workspace = true, features = ["conformance"] }
 # The agents store's contract suite, run against PgStore where a test database is set.
 mek-agents = { workspace = true, features = ["conformance"] }
+# The issue store's contract suite, run against PgStore where a test database is set.
+mek-issues = { workspace = true, features = ["conformance"] }
 mek-machines = { workspace = true, features = ["conformance"] }
 # A GitHub on localhost for the commands that ask about CI.
 mek-cli = { workspace = true, features = ["fake"] }

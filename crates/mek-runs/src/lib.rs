@@ -540,7 +540,7 @@ pub struct Answer {
     /// What people get, in the job's check.
     pub summary: String,
     /// The part of a machine's log that the check shows after the summary. `None`: it has none, or it is in the summary,
-    /// where the mek before migration 41 kept it.
+    /// where the mek before migration 42 kept it.
     pub log: Option<Log>,
 }
 

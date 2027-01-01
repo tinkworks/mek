@@ -36,6 +36,7 @@ mek-runs = { path = "crates/mek-runs", version = "=0.1.0" }
 mek-provenance = { path = "crates/mek-provenance", version = "=0.1.0" }
 mek-settings = { path = "crates/mek-settings", version = "=0.1.0" }
 mek-agents = { path = "crates/mek-agents", version = "=0.1.0" }
+mek-issues = { path = "crates/mek-issues", version = "=0.1.0" }
 mek-accounts = { path = "crates/mek-accounts", version = "=0.1.0" }
 
 anyhow = "1"
