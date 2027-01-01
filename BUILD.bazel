@@ -43,6 +43,7 @@ filegroup(
         "//app:Cargo.toml",
         "//apps/mek:repo_files",
         "//crates/mek-accounts:repo_files",
+        "//crates/mek-agents:repo_files",
         "//crates/mek-classify:repo_files",
         "//crates/mek-cli:repo_files",
         "//crates/mek-client:repo_files",

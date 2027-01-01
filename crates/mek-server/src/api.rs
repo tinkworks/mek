@@ -205,6 +205,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   the trust ladder and vouches, only when `MEK_API_TOKENS` is set (`people`)
 /// - `POST /api/repos/{owner}/{repo}/requests` takes a stranger's request with no token, for a tenant
 ///   `MEK_API_TOKENS` names; `GET` lists them to its maintainers, never to an agent (`requests`)
+/// - `/api/repos/{owner}/{repo}/agents/...` takes and reads what agents say of a repository, only when
+///   `MEK_API_TOKENS` is set (`agent_api`)
 /// - `GET /api/sessions`, `GET` and `PUT /api/sessions/{id}`: the app's sessions of the person holding
 ///   the token, never an agent's, only when `MEK_API_TOKENS` is set (`sessions`)
 /// - `POST /api/account/signup`, `/signin`, `/signin/code`, `/signout` and `/sudo`, the two-factor
@@ -329,6 +331,7 @@ pub fn router(state: AppState) -> Router {
     if state.0.sessions.is_some() {
         app = app.route("/api/sessions", get(sessions::list)).route("/api/sessions/{id}", get(sessions::get).put(sessions::put));
     }
+    app = crate::agent_api::agent_routes(app, &state);
     app = with_accounts(app, &state);
     app.layer(
         ServiceBuilder::new()

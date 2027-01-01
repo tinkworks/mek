@@ -28,6 +28,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/machine/seats/*` | a reused machine's `mek job` asks which job it was started for; a 404 before `MEK_MACHINE_SECRET` is set | the machine's own token, an HMAC of its id (a spare started for no job is told so with a 410); anything else gets the same 404 |
 | `https://mek.fly.dev/api/owners/*`, `/api/repos/*` | the settings stored for a tenant or a repository, and their audit log ([settings.md](settings.md)); a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant; changing needs `maintain`, `admin` or an agent's `settings:write`. Others get a 401 or a 403. The trust ladder and vouches ([platform.md](platform.md), [vouching.md](vouching.md)) are on these paths too, with the lower of the token's role and the person's level: a level changes with `maintain` or `admin`, a statement with `triage` or more |
 | `https://mek.fly.dev/api/owners/*/limits` | a tenant's [monthly limits](#monthly-limits) and spending; a 404 before `MEK_API_TOKENS` is set | a person whose token has `maintain` or `admin` in that tenant; changing needs `admin`. Never an agent. Others get a 401 or 403 that names no amount |
+| `https://mek.fly.dev/api/repos/*/agents/*` | claims, verdicts, reviews and events of agents ([mek-agents](../crates/mek-agents/README.md)) for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant: a person, or an agent with `agents:read`; posting needs `write` or `agents:write`. Others get a 401 or a 403 |
 | `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for 30 days, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers only `received`. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
 | port 9091: `/metrics`, `/readyz` | request counts and latency, push-to-verdict timing; database probe | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
 | port 9091: `POST /jobs/ping` | adds a `ping` job, deduped per message per minute; only with `MEK_JOBS` | the same |
@@ -782,6 +783,10 @@ Neon suspends a database that nobody queries, and bills the hours it is awake.
   a malformed body, a limited client or another repository never does. At most 2 a second, so a
   stranger can keep Neon awake by sending one every few minutes, at the cost of the compute hours.
   Expired requests are deleted in the same transaction, never on a timer.
+
+- **An agent** (`/api/repos/*/agents/*`, with a token) asks once per write, per read of the claims and per read of
+  events that may have something new. One that asks for events again from where they end is answered from memory, by a
+  mek up for more than 10 minutes that has read that end once since its last write. Nothing runs on a timer: claims lapse when read.
 
 Neon suspends after [5 minutes](https://neon.com/docs/introduction/scale-to-zero) without a query, so
 a poll every 5 minutes keeps it awake all month, and one every 15 minutes still

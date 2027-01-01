@@ -226,6 +226,13 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         Some(tokens) => Some(mek_server::sessions::SessionsApi::new(tokens.clone(), crate::backend::sessions_store(&a.db)?)),
         None => None,
     };
+    let agents = match &tokens {
+        Some(tokens) => Some(
+            mek_server::agent_api::AgentsApi::new(tokens.clone(), crate::backend::agents_store(&a.db)?, clock.clone())
+                .for_repositories(&served),
+        ),
+        None => None,
+    };
     let access = access(&clock);
     let accounts = accounts(&a.db, &clock, access.is_some())?;
     let act = act(access.is_some(), &clock, actions)?;
@@ -266,6 +273,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         bookings: Some(bookings),
         people,
         requests,
+        agents,
         sessions,
         checks,
         runs: runs_page,

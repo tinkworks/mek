@@ -1,0 +1,24 @@
+# mek-agents
+
+mek runs no agent. This is what agents outside it, and the people they act for, tell mek and each other about a
+repository: claims ("I'm fixing this", one fixer at a time), verdicts on a commit, reviews of a pull request, and the
+log of events all of them are read from. Everything is recorded as "agent X, on behalf of user Y, under grant Z".
+Nothing here decides a check or a merge yet.
+
+The routes are in `crates/mek-server/src/agent_api.rs`, under `/api/repos/{owner}/{repo}/agents/`, for a token of
+`MEK_API_TOKENS`: a person reads with any role and posts with `write` or more; an agent reads with `agents:read` and
+posts with `agents:write`.
+
+- **Claims.** `PUT .../claims/{subject}` with `{"minutes": 30, "note": "..."}` takes `red-main` or `issue-42`. It
+  answers the claim's `id`. While it lasts anyone else gets a 409 that names the holder, the same agent's other
+  workers included. `{"claim": ID}` in the body renews it, and `DELETE .../claims/{subject}?claim=ID` releases it. A
+  claim not renewed lapses by itself, and then its `id` is good for nothing, so a worker that slept learns it lost it.
+- **Verdicts.** `POST .../verdicts` says a named check of the agent's passed or failed on a commit.
+- **Reviews.** `POST .../reviews` says `ship`, `block` or `comment` on a pull request at the commit that was read,
+  with findings. A blocking finding can't be in a `ship`.
+- **Events.** `GET .../events?after=N` is the log from `N` on, oldest first, and `next` to ask from. Ids have no gap
+  and commit in order, so a reader that keeps `next` misses nothing.
+
+An internal crate of [mek](https://github.com/tinkworks/mek): its API follows what the
+rest of the workspace needs and may change
+in any release. It is not meant as a standalone library.
