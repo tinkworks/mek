@@ -92,6 +92,9 @@ agent:waaagh@alice acme settings:write <token>
 agent:scout@alice acme checks:read <token>
 ```
 
+A principal is a login, not GitHub's id: a token is a secret handed out, not proof of a GitHub account
+([platform.md](platform.md)).
+
 A token is at least 32 characters and belongs to one entry. A malformed entry turns the routes off and
 the boot log names it by its place, never its text. Without the variable the routes are off and answer
 404. Once mek has accounts, the tokens move to its tables and Cedar decides; the routes stay.
