@@ -229,18 +229,17 @@ pub(crate) async fn advance(
     }
     // Oldest first: the first test pinned the group's base and the job.
     tests.sort_by_key(|test| test.run);
-    let (base, job) = match tests.iter().find(|test| test.of.red == red) {
-        Some(first) => (first.of.base.clone(), first.of.job.clone()),
-        None => {
-            let id = api.repository().await?.id;
-            let nothing = |bisected| Ok(Advanced::To { bisected, job: None, tests: Vec::new() });
-            let Some(base) = main_runs.last_green(id, red).await.map_err(Error::Runs)? else { return nothing(Bisected::NoGreenBefore) };
-            let Some(job) = failed_job(&api, red).await? else { return nothing(Bisected::NoFailedJob) };
-            if tests.iter().any(|test| test.of.base == base && test.of.job == job) {
-                return Ok(Advanced::Already);
-            }
-            (base, job)
+    let (base, job) = if let Some(first) = tests.iter().find(|test| test.of.red == red) {
+        (first.of.base.clone(), first.of.job.clone())
+    } else {
+        let id = api.repository().await?.id;
+        let nothing = |bisected| Ok(Advanced::To { bisected, job: None, tests: Vec::new() });
+        let Some(base) = main_runs.last_green(id, red).await.map_err(Error::Runs)? else { return nothing(Bisected::NoGreenBefore) };
+        let Some(job) = failed_job(&api, red).await? else { return nothing(Bisected::NoFailedJob) };
+        if tests.iter().any(|test| test.of.base == base && test.of.job == job) {
+            return Ok(Advanced::Already);
         }
+        (base, job)
     };
     tests.retain(|test| test.of.red == red && test.of.base == base && test.of.job == job);
     let progress = Progress {
