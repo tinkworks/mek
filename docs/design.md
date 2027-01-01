@@ -588,8 +588,8 @@ await Promise.all([
   beside the required ones, so it adds only what it takes beyond the slowest of them. Posting before it ends would
   need a second write and a check that changes after it was final; a job the program doesn't wait for is cancelled
   at the end, as any. A repository that wants it sooner names a `report`.
-- **The job's name** has the option in it (`test [{"advisory":true,…}]`): an advisory call and the same call without
-  it are two jobs.
+- **The job's name** in mek's API has the option in it (`test [{"advisory":true,…}]`): an advisory call and the same
+  call without it are two jobs. The check's table and the app leave it out of the name and say `advisory` beside it.
 
 The build options of `lint`, `docs` and `check`, most of them also `test`'s, are what auto-mobile-oss/simee's Linux jobs
 pass cargo (#163):

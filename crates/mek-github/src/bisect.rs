@@ -44,7 +44,7 @@ use serde_json::json;
 /// What the bisect's token may do: list main's merges, read a run's jobs and start `ci.yml`.
 pub(crate) const PERMISSIONS: &[(&str, &str)] = &[("actions", "write"), ("contents", "read")];
 
-/// The job of `ci.yml` that only needs the others (`needs: [rust, policy]`): it fails when they do, so
+/// The job of `ci.yml` that only needs the others (`needs: [rust, lint, policy]`): it fails when they do, so
 /// it is never the one bisected.
 pub(crate) const AGGREGATE_JOB: &str = "ci";
 

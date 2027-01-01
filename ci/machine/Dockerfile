@@ -2,13 +2,24 @@
 # A mek machine: what `mek job` runs a job on (docs/machines.md). Built and pushed to Fly's registry
 # by deploy.yml beside the server; FlyProvider starts it with MEK_URL and the job's token.
 
+# As in ci/Dockerfile: `prebuilt` takes ci/prebuilt/mek instead of compiling it.
+ARG MEK_FROM=build
+
+# The same stage as in ci/Dockerfile, which says why: a deploy compiles mek once for both images.
 FROM rust:1.100.1-slim-bookworm AS build
+ARG PROFILE=dist
+ARG FEATURES=full
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=bookworm-target,target=/src/target \
-    cargo build --locked --profile release -p mek && cp target/release/mek /mek
+    cargo build --locked --profile "$PROFILE" -p mek --features "$FEATURES" && cp "target/$PROFILE/mek" /mek
+
+FROM scratch AS prebuilt
+COPY ci/prebuilt/mek /mek
+
+FROM ${MEK_FROM} AS binary
 
 # Ubuntu, as GitHub's runners and simee's: tenants' C dependencies build here as there. Pinned by digest; what apt
 # installs from packages.txt is Ubuntu 24.04's newest at the build. Newer glibc than bookworm's, so /mek runs here.
@@ -172,7 +183,7 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
     && tar xzf "$f" -C /usr/local/bin tlala && rm "$f"
 
-COPY --from=build /mek /usr/local/bin/mek
+COPY --from=binary /mek /usr/local/bin/mek
 RUN mkdir /work
 WORKDIR /work
 # Root, so `mek job` can hand the source to `job` and cut the command off from the network.

@@ -1,6 +1,6 @@
-//! Postgres [`BoxRuns`], over `mek-db`'s pool (migrations `000039_box_runs` and `000042_log_keys`).
+//! Postgres [`BoxRuns`], over `mek-db`'s pool (migrations `000039_box_runs`, `000042_log_keys` and `000046_box_run_who_id`).
 
-use super::runs::{BoxRuns, HERE_MS, KEPT_MS, Kept, Left, NewRun, StoreError};
+use super::runs::{BoxRuns, Developer, HERE_MS, KEPT_MS, Kept, Left, NewRun, StoreError, WITHOUT_ID_MS};
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::Row;
@@ -17,7 +17,8 @@ fn store(e: impl std::fmt::Display) -> StoreError {
 /// The ended runs whose time is over (`runs::over`), by [`over`]'s two moments.
 const OVER: &str = "(ended_ms < $1 OR (ended_ms < $2 AND octet_length(log) > 0))";
 
-const COLUMNS: &str = "run, job, who, request, started_ms, lost, log, masking, log_key, log_masking, report, ended";
+const COLUMNS: &str =
+    "run, job, who, who_id, without_id_until_ms, request, started_ms, lost, log, masking, log_key, log_masking, report, ended";
 
 /// A run that ended before the first is over at `now_ms`, and one with its output here that ended before the second.
 fn over(now_ms: u64) -> Result<(i64, i64), StoreError> {
@@ -40,14 +41,16 @@ fn left(row: &Row) -> Result<Left, StoreError> {
         (None, Some(key)) => (Kept::At(key), row.get("log_masking")),
         (None, None) => (Kept::Here(Vec::new()), None),
     };
+    let id = row.get::<_, Option<i64>>("who_id").map(u64::try_from).transpose().map_err(store)?;
     Ok(Left {
         new: NewRun {
             run: row.get("run"),
             job: row.get("job"),
-            who: row.get("who"),
+            who: row.get::<_, Option<String>>("who").map(|login| Developer { login, id }),
             request: row.get("request"),
             started_ms: u64::try_from(row.get::<_, i64>("started_ms")).map_err(store)?,
         },
+        without_id_until_ms: row.get::<_, Option<i64>>("without_id_until_ms").map(u64::try_from).transpose().map_err(store)?,
         lost: u32::try_from(row.get::<_, i32>("lost")).map_err(store)?,
         log,
         masking,
@@ -72,8 +75,10 @@ impl BoxRuns for PgBoxRuns {
         Box::pin(async move {
             let (started, (any, here)) = (i64::try_from(run.started_ms).map_err(store)?, over(now_ms)?);
             self.write(&format!("DELETE FROM mek_box_run WHERE {OVER}"), &[&any, &here]).await?;
-            let insert = "INSERT INTO mek_box_run (run, job, who, request, started_ms) VALUES ($1, $2, $3, $4, $5)";
-            self.write(insert, &[&run.run, &run.job, &run.who, &run.request, &started]).await
+            let insert = "INSERT INTO mek_box_run (run, job, who, who_id, request, started_ms) VALUES ($1, $2, $3, $4, $5, $6)";
+            let login = run.who.as_ref().map(|who| &who.login);
+            let id = run.who.as_ref().and_then(|who| who.id).map(i64::try_from).transpose().map_err(store)?;
+            self.write(insert, &[&run.run, &run.job, &login, &id, &run.request, &started]).await
         })
     }
 
@@ -117,6 +122,10 @@ impl BoxRuns for PgBoxRuns {
             let lost = "UPDATE mek_box_run SET lost = lost + 1, log_key = NULL, log_masking = NULL
                         WHERE report IS NULL AND ended IS NULL AND log IS NULL AND (log_key IS NULL OR log_lost IS DISTINCT FROM lost)";
             tx.execute(lost, &[]).await.map_err(store)?;
+            let until = i64::try_from(now_ms.saturating_add(WITHOUT_ID_MS)).map_err(store)?;
+            let without_id = "UPDATE mek_box_run SET without_id_until_ms = $1
+                              WHERE ended IS NULL AND who IS NOT NULL AND who_id IS NULL AND without_id_until_ms IS NULL";
+            tx.execute(without_id, &[&until]).await.map_err(store)?;
             let read = format!("SELECT {COLUMNS} FROM mek_box_run WHERE ended IS NULL ORDER BY started_ms, run");
             let rows = tx.query(&read, &[]).await.map_err(store)?;
             let taken = "UPDATE mek_box_run SET log = NULL, masking = NULL, log_key = NULL, log_masking = NULL

@@ -196,7 +196,7 @@ fn blob_id(bytes: &[u8]) -> String {
 }
 
 mod person;
-pub use person::{CLIENT_ID, CLIENT_SECRET, USER};
+pub use person::{CLIENT_ID, CLIENT_SECRET, USER, USER_ID};
 
 /// Something to go wrong with a later request.
 pub enum Trouble {
@@ -293,6 +293,8 @@ struct State {
     tokens: Vec<String>,
     credentials: Vec<String>,
     trouble: VecDeque<Trouble>,
+    /// Refuses a check with a link.
+    no_links: bool,
     /// Only checks that are posted, how many requests still work, and how many after those fail.
     refuse: Option<(bool, usize, usize)>,
     broken: Vec<&'static str>,
@@ -323,6 +325,8 @@ struct State {
     /// Every account, by lowercased login, as GitHub shows it; and the logins the App is installed on, in order.
     accounts: BTreeMap<String, Value>,
     installed: Vec<String>,
+    /// Each login's role in the repository, lowercased; its account is in `accounts`.
+    roles: BTreeMap<String, String>,
     /// The pull request each merge commit came from.
     merged: BTreeMap<String, u64>,
     /// Every issue, oldest first; numbered from 1000 up.
@@ -683,6 +687,11 @@ impl FakeGithub {
         lock(&self.state).accounts.insert(login.to_ascii_lowercase(), json!({"login": login, "id": id, "type": kind}));
     }
 
+    /// The account `login`, which [`FakeGithub::account`] made, has `role` in the repository.
+    pub fn role(&self, login: &str, role: &str) {
+        lock(&self.state).roles.insert(login.to_ascii_lowercase(), role.to_owned());
+    }
+
     /// The App is installed on the account `login`, which [`FakeGithub::account`] made.
     pub fn installed(&self, login: &str) {
         lock(&self.state).installed.push(login.to_ascii_lowercase());
@@ -730,6 +739,11 @@ impl FakeGithub {
     /// Lets `after` more requests work, then fails `times`: all requests, or only the checks that are posted.
     pub fn refuse(&self, only_posted_checks: bool, after: usize, times: usize) {
         lock(&self.state).refuse = Some((only_posted_checks, after, times));
+    }
+
+    /// Refuses every check that has a link, as GitHub does one whose link it can't read.
+    pub fn refuse_links(&self) {
+        lock(&self.state).no_links = true;
     }
 
     /// Every path works again.
@@ -977,7 +991,10 @@ impl FakeGithub {
             if self.is_app(&bearer) { ok(&json!({"id": APP_ID, "slug": APP_SLUG})) } else { refused(StatusCode::UNAUTHORIZED) }
         } else if !state.tokens.contains(&bearer) {
             refused(StatusCode::UNAUTHORIZED)
-        } else if *method == Method::POST && path == format!("/repos/{REPOSITORY}/check-runs") && self.starts_after_now(&body) {
+        } else if *method == Method::POST
+            && path == format!("/repos/{REPOSITORY}/check-runs")
+            && (self.starts_after_now(&body) || (state.no_links && body["details_url"].is_string()))
+        {
             refused(StatusCode::UNPROCESSABLE_ENTITY)
         } else if let Some(rest) = path.strip_prefix(&format!("/repos/{REPOSITORY}")) {
             state.repository(method, rest, headers, body)
@@ -1259,10 +1276,19 @@ impl State {
         Some(ok(&json!({"total_count": listed.len(), name: listed})))
     }
 
+    /// `GET /collaborators/{login}/permission`: the login's account and its role in the repository.
+    fn role_answer(&self, path: &str) -> Option<Answered> {
+        let login = path.strip_prefix("/collaborators/")?.strip_suffix("/permission")?.to_ascii_lowercase();
+        Some(match (self.accounts.get(&login), self.roles.get(&login)) {
+            (Some(account), Some(role)) => ok(&json!({"role_name": role, "user": account})),
+            _ => refused(StatusCode::NOT_FOUND),
+        })
+    }
+
     fn repository(&mut self, method: &Method, path: &str, headers: &HeaderMap, body: Value) -> Answered {
         let missing = || refused(StatusCode::NOT_FOUND);
         if *method == Method::GET
-            && let Some(listed) = self.pull_list(path).or_else(|| self.judging(path))
+            && let Some(listed) = self.pull_list(path).or_else(|| self.judging(path)).or_else(|| self.role_answer(path))
         {
             return listed;
         }

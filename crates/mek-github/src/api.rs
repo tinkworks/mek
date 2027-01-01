@@ -15,7 +15,7 @@ use mek_settings::action::Name;
 use mek_settings::trust::Account;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -767,12 +767,13 @@ impl Github {
         success(what, &self.call(what, Method::POST, &format!("/app/hook/deliveries/{id}/attempts"), &app, false, None).await?)
     }
 
-    /// The GitHub login a person's own token (the App's user token from `mek box login`) belongs to: one
+    /// The GitHub login and id a person's own token (the App's user token from `mek box login`) belongs to: one
     /// `GET /user`, never kept in the answers' cache, so one person's answer is never another's.
-    pub(crate) async fn user_login(&self, token: &str) -> Result<String, Error> {
+    pub(crate) async fn user(&self, token: &str) -> Result<(String, u64), Error> {
         #[derive(Deserialize)]
         struct Answer {
             login: String,
+            id: u64,
         }
         let what = "reading who signed in";
         let mut authorization = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Answer { what })?;
@@ -788,7 +789,7 @@ impl Github {
             return Err(Error::Transport { what, source: mek_client::Error::TooLarge(MAX_ANSWER) });
         }
         let answer: Answer = read(what, &answer)?;
-        if is_login(&answer.login) { Ok(answer.login) } else { Err(Error::Answer { what }) }
+        if is_login(&answer.login) { Ok((answer.login, answer.id)) } else { Err(Error::Answer { what }) }
     }
 
     /// The login of the App's bot, `<slug>[bot]`: who GitHub says opened what the App opened.
@@ -1145,17 +1146,24 @@ impl InstallationApi<'_> {
     }
 
     /// What `login` may do in the repository now, as GitHub's role name (`admin`, `maintain`, `write`,
-    /// `triage`, `read`, or a custom role's name); `none` for a stranger. One call.
-    pub(crate) async fn role_of(&self, login: &str) -> Result<String, Error> {
+    /// `triage`, `read`, or a custom role's name); `none` for a stranger. The role is the account `id`'s:
+    /// `none` unless GitHub answers for it. One call.
+    pub(crate) async fn role_of(&self, login: &str, id: u64) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct User {
+            id: u64,
+        }
         #[derive(Deserialize)]
         struct Answer {
             role_name: String,
+            user: Option<User>,
         }
         let what = "reading a person's role";
         if !is_login(login) {
             return Err(Error::Answer { what });
         }
         match self.get::<Answer>(what, &format!("/collaborators/{login}/permission")).await {
+            Ok(answer) if answer.user.as_ref().map(|user| user.id) != Some(id) => Ok("none".to_owned()),
             Ok(answer) => Ok(answer.role_name),
             // GitHub's answer for a login it doesn't know, or one it won't say about.
             Err(Error::Status { status: StatusCode::NOT_FOUND, .. }) => Ok("none".to_owned()),
@@ -1675,28 +1683,20 @@ impl InstallationApi<'_> {
         verdict: &Verdict,
         started_ms: Option<i64>,
     ) -> Result<(), Error> {
-        let what = "posting the running check";
-        let now = crate::time::unix_ms(&*self.github.clock);
-        let mut body = json!({
+        let body = json!({
             "name": name,
             "head_sha": at.to_string(),
             "external_id": id,
             "status": "in_progress",
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
-        if let Some(started) = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339) {
-            body["started_at"] = json!(started);
-        }
-        let path = format!("/repos/{}/check-runs", self.repository);
-        let token = self.fresh(Tokens::MARGIN_MS).await?;
-        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
+        self.post_run("posting the running check", body, verdict.details.as_deref(), started_ms).await
     }
 
     /// Posts a finished check. With `started_ms`, when its work began (milliseconds since the Unix epoch), it
     /// carries `started_at`, and GitHub shows how long it took. `completed_at` is left to GitHub: it orders
     /// `filter=latest` by it, and the newest check must be the last posted by GitHub's clock, not mek's.
     pub(crate) async fn post_check(&self, at: &Sha, name: &str, id: &str, verdict: &Verdict, started_ms: Option<i64>) -> Result<(), Error> {
-        let what = "posting the check";
         let body = json!({
             "name": name,
             "head_sha": at.to_string(),
@@ -1705,22 +1705,31 @@ impl InstallationApi<'_> {
             "conclusion": verdict.conclusion.as_str(),
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
+        self.post_run("posting the check", body, verdict.details.as_deref(), started_ms).await
+    }
+
+    /// Posts `check` with its link and its start. GitHub refuses a start after its own now, and a link it can't read. The
+    /// check matters more than either: then it is posted without them.
+    async fn post_run(&self, what: &'static str, check: Value, link: Option<&str>, started_ms: Option<i64>) -> Result<(), Error> {
         let path = format!("/repos/{}/check-runs", self.repository);
         let now = crate::time::unix_ms(&*self.github.clock);
         // 0 is a delivery restored without its time; a start after now is mek's clock running ahead.
         let started = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339);
-        if let Some(started) = started {
-            let mut timed = body.clone();
-            timed["started_at"] = json!(started);
+        if started.is_some() || link.is_some() {
+            let mut whole = check.clone();
+            for (key, value) in [("started_at", started.as_deref()), ("details_url", link)] {
+                if let Some(value) = value {
+                    whole[key] = json!(value);
+                }
+            }
             let token = self.fresh(Tokens::MARGIN_MS).await?;
-            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(timed)).await?;
-            // GitHub refuses a start after its own now. The check matters more than its time: post it without.
+            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(whole)).await?;
             if answer.status != StatusCode::UNPROCESSABLE_ENTITY {
                 return success(what, &answer);
             }
         }
         let token = self.fresh(Tokens::MARGIN_MS).await?;
-        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(check)).await?)
     }
 }
 

@@ -22,6 +22,7 @@ pub(super) const SESSION_LIST: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[SERVER],
     fields: &["sessions"],
+    built: true,
     handler: list,
 };
 pub(super) const SESSION_VIEW: Operation = Operation {
@@ -30,6 +31,7 @@ pub(super) const SESSION_VIEW: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[ID, SERVER],
     fields: &["client", "focus", "id", "maximized", "panes", "tabs", "theme", "updatedAt", "url"],
+    built: true,
     handler: view,
 };
 

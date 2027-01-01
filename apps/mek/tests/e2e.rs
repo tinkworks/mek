@@ -268,6 +268,7 @@ async fn serve_without_a_database_is_healthy_though_told_to_migrate() {
     let c = client(ClientOptions::default());
     let (child, log) = serve_with(&[("MEK_MIGRATE_ON_BOOT", "true"), ("MEK_INTERNAL_ADDR", "127.0.0.1:0")]);
     assert!(log.contains("DATABASE_URL is not set"), "{log}");
+    assert!(log.contains("no GitHub App is set up"), "{log}");
     let public = logged_url(&log, "listening on ").unwrap_or_else(|| panic!("mek serve never listened:\n{log}"));
     let internal = logged_url(&log, "metrics and readiness at ").unwrap_or_else(|| panic!("no internal listener:\n{log}"));
     assert_eq!(c.get(&format!("{public}/healthz")).await.expect("healthz").status, 200);
@@ -1082,6 +1083,22 @@ fn hosting_files_agree() {
     assert_eq!((fly.matches("internal_port").count(), fly.matches("[[services").count()), (1, 0), "one public port");
     let dockerfile = fly.lines().find_map(|l| l.trim().strip_prefix("dockerfile = \"")?.strip_suffix('"')).expect("a dockerfile");
     assert!(repo_root().join(dockerfile).is_file(), "fly.toml builds {dockerfile}");
+    // A deploy compiles mek once, on GitHub's runner, and both images take that binary. Where that failed the builder
+    // compiles it, also once: both images have the same `build` stage and arguments, so the second finds it in its cache.
+    assert_eq!(deploy.matches("--build-arg \"MEK_FROM=$MEK_FROM\"").count(), 2, "both images take the runner's binary");
+    let build_stage = |text: &str| -> Vec<String> {
+        let code = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
+        let stage = code.skip_while(|l| !(l.starts_with("FROM ") && l.ends_with(" AS build")));
+        stage.enumerate().take_while(|(n, l)| *n == 0 || !l.starts_with("FROM ")).map(|(_, l)| l.to_owned()).collect()
+    };
+    let build_args = |text: &str| -> toml::Value {
+        let config: toml::Value = toml::from_str(text).expect("a fly.toml");
+        config["build"]["args"].clone()
+    };
+    let stage = build_stage(&repo_file(dockerfile));
+    assert!(stage.iter().any(|l| l.contains("cargo build")), "{dockerfile} has no build stage");
+    assert_eq!(stage, build_stage(&repo_file("ci/machine/Dockerfile")), "the two images' build stages");
+    assert_eq!(build_args(&fly), build_args(&repo_file("ci/machine/fly.toml")), "the two images' build arguments");
     // The image builds the app's web build and serves it under /app/, from the Rune that app/ pins.
     let image = repo_file(dockerfile);
     assert!(image.contains("COPY --from=web /web /app\n") && image.contains("ENV MEK_APP_DIR=/app\n"), "the image serves the app");
@@ -1175,8 +1192,10 @@ fn ci_takes_the_bisects_inputs_and_names_its_runs() {
     }
     for line in [
         "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
-        "    if: ${{ inputs.job != 'policy' }}",
-        "    if: ${{ inputs.job != 'rust' }}",
+        "        options: [all, rust, lint, policy]",
+        "    if: ${{ inputs.job != 'policy' && inputs.job != 'lint' }}",
+        "    if: ${{ inputs.job != 'rust' && inputs.job != 'policy' }}",
+        "    if: ${{ inputs.job != 'rust' && inputs.job != 'lint' }}",
         "    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}",
         "          sha: ${{ inputs.ref }}",
         // ci-verdict's commands send a whole nextest filter.
@@ -4150,6 +4169,56 @@ async fn grotz_assign_says_what_it_needs_and_not_the_shared_name() {
     assert!(!ok && said.contains("GROTZ_APP") && !said.contains("sekrit"), "{said}");
     let (ok, said) = run(&[], "grotz-sekrit").await;
     assert!(!ok && said.contains("--shared") && !said.contains("sekrit"), "{said}");
+}
+
+/// `mek grotz login` asks `grotz` for the key of the checkout's repository, and never shows the address or the key.
+#[cfg(unix)]
+#[test]
+fn grotz_login_asks_grotz_for_the_key() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("grotz-login");
+    let (bin, repo) = (scratch.path().join("bin"), scratch.path().join("repo"));
+    std::fs::create_dir_all(&bin).expect("make bin");
+    std::fs::create_dir_all(&repo).expect("make repo");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&repo).output().expect("run git");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://github.com/acme/widgets.git"]);
+    std::fs::write(repo.join(".gitignore"), "user.bazelrc\n").expect("write .gitignore");
+    let fake = "#!/bin/sh\n[ \"$*\" = 'tenant show acme/widgets' ] || { echo \"no tenant: $*\" >&2; exit 1; }\n\
+                printf 'tenant: acme/widgets\\nkey: sekritkey\\nbuild:fly --remote_executor=grpcs://sekrit-app.fly.dev\\n'\n";
+    std::fs::write(bin.join("grotz"), fake).expect("write the fake grotz");
+    std::fs::set_permissions(bin.join("grotz"), std::fs::Permissions::from_mode(0o755)).expect("make it run");
+    let own = std::env::var("PATH").unwrap_or_default();
+    let login = |args: &[&str]| {
+        let out = std::process::Command::new(mek_bin())
+            .args(["grotz", "login"])
+            .args(args)
+            .current_dir(&repo)
+            .env("PATH", format!("{}:{own}", bin.display()))
+            .env("GROTZ_TENANT_DIR", scratch.path().join("tenants"))
+            .output()
+            .expect("mek runs");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!said.contains("sekrit"), "{said}");
+        (out.status.success(), said)
+    };
+    let (ok, said) = login(&[]);
+    assert!(ok && said.contains("tenant acme/widgets") && said.contains("grotz-tenant"), "{said}");
+    let written = std::fs::read_to_string(repo.join("user.bazelrc")).expect("the file is written");
+    for line in ["--remote_cache=grpcs://sekrit-app.fly.dev", "x-grotz-tenant=acme/widgets", "x-grotz-key=sekritkey"] {
+        assert!(written.contains(line), "{written}");
+    }
+    let (ok, said) = login(&["--tenant", "Acme/Widgets"]);
+    assert!(!ok && said.contains("no tenant: tenant show Acme/Widgets") && said.contains("grotz tenant list"), "{said}");
+    // A name without a slash is a file of `tenant.sh`'s, and grotz isn't asked.
+    let (ok, said) = login(&["--tenant", "widgets"]);
+    assert!(!ok && said.contains("no grotz tenant named widgets") && !said.contains("no tenant:"), "{said}");
+    git(&["remote", "set-url", "origin", "https://elsewhere.example/acme/widgets.git"]);
+    let (ok, said) = login(&[]);
+    assert!(!ok && said.contains("isn't on github.com") && said.contains("--tenant"), "{said}");
 }
 
 /// The transfer's model (docs/platform.md) on the store, from fixed seeds: in memory and on Postgres.

@@ -19,3 +19,5 @@ __pycache__/
 /docs/verification/*.out
 # Lean projects: lake's dependencies and build output.
 .lake/
+# The binary deploy.yml builds for the images (scripts/ci/build-mek.sh).
+/ci/prebuilt/
