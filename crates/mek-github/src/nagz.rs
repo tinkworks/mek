@@ -20,7 +20,7 @@ pub(crate) const NAGZ: &str = "nagz 0.1.0 06c7d635a8eed82c318100ae7100cb0e80cdf9
 
 /// The rules of this file, one of a job's inputs beside [`NAGZ`]: what mek gives nagz and how it judges the report. Move
 /// it with a change to either, so that an answer by the old rules isn't reused. mek's version rarely moves.
-pub(crate) const RULES: &str = "7";
+pub(crate) const RULES: &str = "8";
 
 /// The most findings an answer lists; the count is always whole.
 const MAX_LISTED: usize = 200;
@@ -317,25 +317,24 @@ struct Sizes {
 impl Sizes {
     /// Of `files`, those that would be too much go to `big`, and the rest are kept.
     fn keep(&mut self, files: Vec<(PathBuf, Vec<u8>)>) -> Vec<(PathBuf, Vec<u8>)> {
-        let mut kept = Vec::with_capacity(files.len());
-        for (path, bytes) in files {
-            if !is_rust(&path.to_string_lossy()) {
-                kept.push((path, bytes));
-                continue;
-            }
-            let shown = size(bytes.len());
-            if bytes.len() > MAX_RUST {
-                let why = format!("it is {shown}, over the {} MiB that mek parses of one Rust file", MAX_RUST >> 20);
-                self.big.insert(path, (bytes.len(), why));
-            } else if self.parsed.saturating_add(bytes.len()) > MAX_PARSED {
-                let why = format!("it is {shown}, past the {} MiB of Rust that mek parses for one job", MAX_PARSED >> 20);
-                self.big.insert(path, (bytes.len(), why));
-            } else {
-                self.parsed = self.parsed.saturating_add(bytes.len());
-                kept.push((path, bytes));
-            }
+        files.into_iter().filter_map(|(path, bytes)| self.take(path, bytes)).collect()
+    }
+
+    fn take(&mut self, path: PathBuf, bytes: Vec<u8>) -> Option<(PathBuf, Vec<u8>)> {
+        if !is_rust(&path.to_string_lossy()) {
+            return Some((path, bytes));
         }
-        kept
+        let shown = size(bytes.len());
+        let why = if bytes.len() > MAX_RUST {
+            format!("it is {shown}, over the {} MiB that mek parses of one Rust file", MAX_RUST >> 20)
+        } else if self.parsed.saturating_add(bytes.len()) > MAX_PARSED {
+            format!("it is {shown}, past the {} MiB of Rust that mek parses for one job", MAX_PARSED >> 20)
+        } else {
+            self.parsed = self.parsed.saturating_add(bytes.len());
+            return Some((path, bytes));
+        };
+        self.big.insert(path, (bytes.len(), why));
+        None
     }
 }
 
@@ -383,6 +382,125 @@ fn held_targets(files: &[(PathBuf, Vec<u8>)], links: &BTreeMap<PathBuf, PathBuf>
     found.filter(|(_, real)| held.contains(real)).collect()
 }
 
+/// The manifests in held directories of the members that the root's `Cargo.toml` names, by path or by `dir/*`: nagz asks
+/// for each, and what their crates reach is to be read before the budget is spent.
+fn held_members(files: &[(PathBuf, Vec<u8>)], links: &BTreeMap<PathBuf, PathBuf>, held: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let root = files.iter().find(|(path, _)| path == Path::new("Cargo.toml"));
+    let Some(doc) = root.and_then(|(_, bytes)| String::from_utf8_lossy(bytes).parse::<toml::Table>().ok()) else {
+        return Vec::new();
+    };
+    let members = doc.get("workspace").and_then(|w| w.get("members")).and_then(toml::Value::as_array);
+    let mut out = BTreeSet::new();
+    for member in members.into_iter().flatten().filter_map(toml::Value::as_str) {
+        if let Some(parent) = member.strip_suffix("/*") {
+            let Some(parent) = normalize(Path::new(parent)).and_then(|p| resolve(&p, links)) else { continue };
+            let manifests = held_below(held, &parent)
+                .filter(|path| path.ends_with("Cargo.toml") && path.parent().and_then(Path::parent) == Some(parent.as_path()));
+            out.extend(manifests.cloned());
+        } else if let Some(real) = normalize(&Path::new(member).join("Cargo.toml")).and_then(|p| resolve(&p, links)) {
+            out.extend(held.contains(&real).then_some(real));
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// A file that a crate may reach, by the path it is named with.
+struct Reached {
+    path: PathBuf,
+    /// Its `mod`s are beside it, as a target's, a `mod.rs`'s or a `#[path]` file's; else in the directory of its name.
+    own_dir: bool,
+    /// An `include!` names it. mek doesn't read a held file for one: nagz doesn't lint what it loads.
+    included: bool,
+}
+
+/// The targets that cargo finds by itself among `paths`, beside the manifest in `dir`.
+fn found_targets(dir: &Path, paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for kind in ["benches", "examples", "src/bin", "tests"] {
+        let from = dir.join(kind);
+        out.extend(
+            held_below(paths, &from)
+                .filter(|path| {
+                    let parent = path.parent();
+                    let main = path.ends_with("main.rs") && parent.and_then(Path::parent) == Some(from.as_path());
+                    is_rust(&path.to_string_lossy()) && (parent == Some(from.as_path()) || main)
+                })
+                .cloned(),
+        );
+    }
+    out
+}
+
+/// Where the modules that `file` declares or includes may be, in the order of its text, as rustc looks for them.
+fn reaches(file: &Reached, text: &str) -> Vec<Reached> {
+    let beside = file.path.parent().unwrap_or(Path::new(""));
+    let stem = file.path.file_stem().filter(|_| !file.own_dir);
+    let below = stem.map_or_else(|| beside.to_path_buf(), |stem| beside.join(stem));
+    let mut out = Vec::new();
+    let mut add = |path: PathBuf, own_dir: bool, included: bool| {
+        out.extend(normalize(&path).map(|path| Reached { path, own_dir, included }));
+    };
+    for module in nagz::summarize(text).mods {
+        let mut dir = below.clone();
+        for (at, name) in module.inline.iter().enumerate() {
+            dir.push(module.inline_paths.get(at).and_then(Option::as_deref).unwrap_or(name));
+        }
+        // A `#[path]` outside of every inline module is from the file's own directory.
+        let from = if module.inline.is_empty() { beside } else { &dir };
+        for (path, _) in &module.cfg_paths {
+            add(from.join(path), true, false);
+        }
+        if let Some(path) = &module.path {
+            add(from.join(path), true, false);
+        } else {
+            add(dir.join(format!("{}.rs", module.name)), false, false);
+            add(dir.join(&module.name).join("mod.rs"), true, false);
+        }
+    }
+    for found in includes(&file.path, text) {
+        if let Include::Path(path) = found {
+            add(path, true, true);
+        }
+    }
+    out
+}
+
+/// Spends the budget on what the crates of `manifests` reach, in module order: their targets, then what those declare
+/// and include, and so on. Takes what it reads out of `waiting` and `held`, and gives what is within the caps.
+fn spend_on_crates(
+    sizes: &mut Sizes,
+    manifests: &[(PathBuf, Vec<u8>)],
+    links: &BTreeMap<PathBuf, PathBuf>,
+    waiting: &mut BTreeMap<PathBuf, Vec<u8>>,
+    held: &mut BTreeSet<PathBuf>,
+    load: &mut Load<'_>,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let all: BTreeSet<PathBuf> = waiting.keys().chain(held.iter()).cloned().collect();
+    let dirs = manifests.iter().filter(|(path, _)| path.ends_with("Cargo.toml")).filter_map(|(path, _)| path.parent());
+    let found = dirs.flat_map(|dir| found_targets(dir, &all));
+    let targets = manifest_targets(manifests).into_iter().chain(found);
+    let mut level: Vec<Reached> = targets.map(|path| Reached { path, own_dir: true, included: false }).collect();
+    let mut kept = Vec::new();
+    while !level.is_empty() {
+        let reals: Vec<Option<PathBuf>> = level.iter().map(|file| resolve(&file.path, links)).collect();
+        let asked = level.iter().zip(&reals).filter(|(file, _)| !file.included);
+        let asked: BTreeSet<PathBuf> = asked.filter_map(|(_, real)| real.clone()).filter(|real| held.contains(real)).collect();
+        waiting.extend(load_held(asked.into_iter().collect(), held, load)?);
+        let mut next = Vec::new();
+        for (file, real) in level.into_iter().zip(reals) {
+            // A file that was read before isn't here any more.
+            let Some((real, bytes)) = real.and_then(|real| waiting.remove_entry(&real)) else { continue };
+            let Some((real, bytes)) = sizes.take(real, bytes) else { continue };
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                next.extend(reaches(&file, text));
+            }
+            kept.push((real, bytes));
+        }
+        level = next;
+    }
+    Ok(kept)
+}
+
 /// What the `include!`s of the Rust files `rust` load that nagz didn't read in its last run, as nagz reads every file it
 /// lints: from a link, a left-out directory, a submodule, a directory that the root's `Cargo.toml` excludes, another
 /// workspace or nothing, or by a path that isn't a plain string literal. Each with why, and the file that has it.
@@ -427,39 +545,40 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
     }
     let links: BTreeMap<PathBuf, PathBuf> = links.into_iter().map(|(path, to)| (PathBuf::from(path), PathBuf::from(to))).collect();
     let mut held: BTreeSet<PathBuf> = held.into_iter().map(PathBuf::from).collect();
-    let everything: BTreeSet<PathBuf> = files.iter().map(|(path, _)| PathBuf::from(path)).chain(held.iter().cloned()).collect();
     let mut sizes = Sizes::default();
-    // The budget goes to what crates are built from first: their targets, then what is in a `src/`, then the rest, so that
-    // files no crate uses can't push a crate's own code past it.
-    let mut files: Vec<(PathBuf, Vec<u8>)> = files.into_iter().map(|(path, bytes)| (PathBuf::from(path), bytes)).collect();
-    let roots = manifest_targets(&files);
-    let in_src = |path: &Path| path.components().any(|part| part.as_os_str() == "src");
-    files.sort_by_key(|(path, _)| (!roots.contains(path), !in_src(path)));
-    let mut files = sizes.keep(files);
-    // What the links lead to in held directories, and the targets in them: nagz finds neither by itself.
-    let mut first: BTreeSet<PathBuf> = BTreeSet::new();
+    let (rust, mut files): (Vec<_>, Vec<_>) =
+        files.into_iter().map(|(path, bytes)| (PathBuf::from(path), bytes)).partition(|(path, _)| is_rust(&path.to_string_lossy()));
+    let mut waiting: BTreeMap<PathBuf, Vec<u8>> = rust.into_iter().collect();
+    // What the links lead to in held directories: nagz doesn't find it by itself.
+    let mut linked: BTreeSet<PathBuf> = BTreeSet::new();
     for (link, to) in &links {
         if let Some(real) = normalize(&link.parent().unwrap_or(Path::new("")).join(to)) {
-            first.extend(held_below(&held, &real).cloned());
+            linked.extend(held_below(&held, &real).cloned());
         }
     }
-    let targets = held_targets(&files, &links, &held);
-    first.extend(targets.iter().map(|(_, real)| real.clone()));
-    let loaded = sizes.keep(load_held(first.into_iter().collect(), &mut held, load)?);
-    // Their manifests' targets too, when a link led to them.
-    let more = held_targets(&[files.as_slice(), &loaded].concat(), &links, &held);
-    let loaded = [loaded, sizes.keep(load_held(more.iter().map(|(_, real)| real.clone()).collect(), &mut held, load)?)].concat();
-    let present: BTreeSet<PathBuf> = files.iter().chain(&loaded).map(|(path, _)| path.clone()).collect();
+    // The manifests in held directories come first, as they say what the crates are.
+    let mut manifests: BTreeSet<PathBuf> = linked.iter().filter(|path| !is_rust(&path.to_string_lossy())).cloned().collect();
+    manifests.extend(held_members(&files, &links, &held));
+    files.extend(load_held(manifests.into_iter().collect(), &mut held, load)?);
+    // The budget goes to what the crates reach, in module order, then to what is in a `src/`, then to the rest, so that
+    // files no crate uses can't push a crate's own code past it.
+    let reached = spend_on_crates(&mut sizes, &files, &links, &mut waiting, &mut held, load)?;
+    let mut rest: Vec<(PathBuf, Vec<u8>)> = waiting.into_iter().collect();
+    rest.sort_by_key(|(path, _)| !path.components().any(|part| part.as_os_str() == "src"));
+    files.extend(reached);
+    files.extend(sizes.keep(rest));
+    let linked: Vec<PathBuf> = linked.into_iter().filter(|path| held.contains(path)).collect();
+    files.extend(sizes.keep(load_held(linked, &mut held, load)?));
+    let present: BTreeSet<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
     // nagz lints from the files it lists: a target in a held directory, or behind a link, is one more.
-    let roots: Vec<PathBuf> = held_targets(&[files.as_slice(), &loaded].concat(), &links, &everything)
+    let roots: Vec<PathBuf> = manifest_targets(&files)
         .into_iter()
-        .chain(manifest_targets(&files).into_iter().filter_map(|target| resolve(&target, &links).map(|real| (target, real))))
+        .filter_map(|target| resolve(&target, &links).map(|real| (target, real)))
         .filter(|(target, real)| present.contains(real) && (target != real || !read_first(&target.to_string_lossy())))
         .map(|(target, _)| target)
         .filter(|target| is_rust(&target.to_string_lossy()))
         .collect();
     let mut rust_given: BTreeSet<PathBuf> = present.iter().filter(|path| is_rust(&path.to_string_lossy())).cloned().collect();
-    files.extend(loaded);
     let memory = nagz::Memory::with_links(files, links.clone());
     let mut paths: Vec<PathBuf> = nagz::Files::paths(&memory).iter().cloned().chain(roots).collect();
     paths.sort();
@@ -1102,6 +1221,142 @@ mod tests {
             );
             assert!(answer.value.get("warning").is_none(), "a failure has no warning for the `mek` check's title");
         }
+    }
+
+    /// A comment just under [`MAX_RUST`]: three fit in [`MAX_PARSED`] with a little room, and a fourth doesn't.
+    fn junk() -> String {
+        format!("// {}\n", "x".repeat((4 << 20) - 100))
+    }
+
+    /// A case's name, its files and links, and where the finding is.
+    type Case<'a> = (&'a str, Vec<(&'a str, &'a [u8])>, Vec<(&'a str, &'a str)>, &'a str);
+
+    /// #521: junk in a folder such as `aaa/src/` can't push past the budget a module that a crate reaches: one outside
+    /// `src/`, behind a link, in `vendor/`, by a `#[path]` or an `include!`.
+    #[test]
+    fn the_budget_goes_first_to_what_the_crates_reach() {
+        let junk = junk();
+        let junks = ["aaa/src/a.rs", "aaa/src/b.rs", "aaa/src/c.rs", "aaa/src/d.rs"].map(|path| (path, junk.as_bytes()));
+        let lib = |path: &str| format!("{MANIFEST}[lib]\npath = \"{path}\"\n");
+        let outside = lib("code/lib.rs");
+        let behind = lib("gen/lib.rs");
+        let member = format!("{MANIFEST}[lib]\npath = \"lib.rs\"\n");
+        let cases: [Case<'_>; 7] = [
+            (
+                "a target outside src/",
+                vec![("Cargo.toml", outside.as_bytes()), ("code/lib.rs", b"mod b;\n"), ("code/b.rs", WARNED.as_bytes())],
+                vec![],
+                "code/b.rs",
+            ),
+            (
+                "a link",
+                vec![("Cargo.toml", behind.as_bytes()), ("real/lib.rs", b"mod b;\n"), ("real/b.rs", WARNED.as_bytes())],
+                vec![("gen", "real")],
+                "gen/b.rs",
+            ),
+            (
+                "a link into vendor/",
+                vec![("Cargo.toml", behind.as_bytes()), ("vendor/g/lib.rs", b"mod b;\n"), ("vendor/g/b.rs", WARNED.as_bytes())],
+                vec![("gen", "vendor/g")],
+                "gen/b.rs",
+            ),
+            (
+                "a member in vendor/",
+                vec![
+                    ("Cargo.toml", b"[workspace]\nmembers = [\"vendor/*\"]\n"),
+                    ("vendor/c/Cargo.toml", member.as_bytes()),
+                    ("vendor/c/lib.rs", b"mod b;\n"),
+                    ("vendor/c/b.rs", WARNED.as_bytes()),
+                ],
+                vec![],
+                "vendor/c/b.rs",
+            ),
+            (
+                "a #[path] in an inline module",
+                vec![
+                    ("Cargo.toml", outside.as_bytes()),
+                    ("code/lib.rs", b"mod a {\n    #[path = \"c.rs\"]\n    mod b;\n}\n"),
+                    ("code/a/c.rs", WARNED.as_bytes()),
+                ],
+                vec![],
+                "code/a/c.rs",
+            ),
+            (
+                "an include!",
+                vec![
+                    ("Cargo.toml", outside.as_bytes()),
+                    ("code/lib.rs", b"include!(\"more.rs\");\n"),
+                    ("code/more.rs", b"mod b;\n"),
+                    ("code/b.rs", WARNED.as_bytes()),
+                ],
+                vec![],
+                "code/b.rs",
+            ),
+            (
+                "a test that cargo finds",
+                vec![
+                    ("Cargo.toml", MANIFEST.as_bytes()),
+                    ("src/lib.rs", CLEAN.as_bytes()),
+                    ("tests/t/main.rs", b"mod b;\n"),
+                    ("tests/t/b.rs", WARNED.as_bytes()),
+                ],
+                vec![],
+                "tests/t/b.rs",
+            ),
+        ];
+        for (what, mut files, links, found) in cases {
+            files.extend(junks);
+            let linted = Fixture { files: &files, links: &links, submodules: &[] }.answer();
+            assert!(linted.summary.contains(&format!("`{found}:2:5` error")), "{what}: {}", linted.summary);
+            assert!(linted.summary.contains("`aaa/src/d.rs`: it is 4.0 MiB, past the 12 MiB"), "{what}: {}", linted.summary);
+        }
+    }
+
+    /// Ties: of modules, the one declared first has the budget first; of files that no crate reaches, the first by path.
+    #[test]
+    fn ties_for_the_budget_go_by_declaration_then_by_path() {
+        let junk = junk();
+        let past = |lib: &str, names: [&str; 4]| {
+            let mut files: Vec<(&str, &[u8])> = vec![("Cargo.toml", MANIFEST.as_bytes()), ("src/lib.rs", lib.as_bytes())];
+            files.extend(names.map(|name| (name, junk.as_bytes())));
+            let linted = Fixture { files: &files, links: &[], submodules: &[] }.lint(false).expect("linted");
+            linted.big.into_keys().collect::<Vec<_>>()
+        };
+        let names = ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"];
+        assert_eq!(past("mod d;\nmod c;\nmod b;\nmod a;\n", names), ["src/a.rs"]);
+        assert_eq!(past("mod a;\nmod b;\nmod c;\nmod d;\n", names), ["src/d.rs"]);
+        assert_eq!(past(CLEAN, names), ["src/d.rs"]);
+    }
+
+    /// An answer that another run reuses still carries the warning that the `mek` check says in its title.
+    #[tokio::test]
+    async fn a_reused_answer_carries_its_warning() {
+        use mek_runs::{Call, Commit, Inputs, MemStore, NewRun, Opened, Repository, Scope, Source, Store};
+        let made = of(CLEAN, &[("src/big.rs", format!("// {}\n", "x".repeat(5 << 20)).as_bytes())]);
+        assert!(made.value["warning"].is_string(), "{}", made.value);
+        let store = MemStore::default();
+        let boot = store.boot().await.expect("boot");
+        let inputs = Inputs::new("nagz", &Value::Null, [("rules", RULES)], []);
+        let call = Call::new("nagz", Value::Null, false, Some(inputs)).expect("a call");
+        let mut jobs = Vec::new();
+        for files in ["a", "b"] {
+            let run = NewRun {
+                repository: Repository { id: 1, name: "o/r".to_owned() },
+                scope: Scope::Main,
+                files: Commit::new(&files.repeat(40)).expect("a commit"),
+                head: None,
+                round: 1,
+            };
+            let Opened::New(held) = store.open(boot, &run).await.expect("open") else { panic!("a new run") };
+            let job = store.call(held, &call).await.expect("call");
+            if jobs.is_empty() {
+                jobs.push(store.finish(held, job.id, 1, &made).await.expect("finish"));
+            } else {
+                jobs.push(job);
+            }
+        }
+        assert_eq!(jobs[1].source(), Source::Reused);
+        assert_eq!(jobs[1].answer.as_ref().map(|a| &a.value["warning"]), Some(&made.value["warning"]));
     }
 
     /// Past [`MAX_PARSED`] of Rust in all, the files past it pass with the warning too.
