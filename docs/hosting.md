@@ -16,7 +16,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 
 | Address | What | Who |
 | --- | --- | --- |
-| `https://mek.fly.dev/` | a static page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
+| `https://mek.fly.dev/` | leads to the app under `/app/`; without the app, a page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
 | `/admin/`, `/app/`, `/limits/`, `/runs/` | who is signed in; the app; each tenant's monthly limit and spending; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/`, `/limits/` and `/runs/` are a 404 without it ([access.md](access.md)) |
 | `/auth/github/*`, `/api/app/github*` | signing an admin in to GitHub to act as themselves ([access.md](access.md#acting-as-yourself-on-github)); a 404 before Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET` are set | only an admin signed in through Cloudflare Access |
 | `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, stack landings, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
@@ -76,7 +76,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_ACCOUNTS_KEY` | seals authenticator apps' secrets ([accounts.md](accounts.md)): 32 random bytes in base64 (`openssl rand -base64 32`); a secret, no default. Changing it turns off every account's two-factor in effect, so keep it | two-factor can't be turned on, and an account that has it can't finish signing in; the boot log names `MEK_ACCOUNTS_KEY` |
 | `MEK_BREACH_CHECK` | `off` stops asking Have I Been Pwned whether a new password is in a known breach ([accounts.md](accounts.md#how-it-is-kept-safe)); not a secret | new passwords are checked |
 | `MEK_MAIL_ACCOUNT_ID`, `MEK_MAIL_TOKEN`, `MEK_MAIL_FROM` | mail to people through Cloudflare Email ([accounts.md](accounts.md#mail)): the Cloudflare account's id, an API token that may send email (a secret, no default), and the sender, an address on a domain onboarded in Email Service | no mail: no address can be verified and no password reset; the boot log names the missing variable |
-| `MEK_PUBLIC_URL` | the `https://` address the mailed links lead to and passkeys are bound to; not a secret. Changing its host makes every passkey stop working | on Fly, `https://<app>.fly.dev`; elsewhere no mail and no passkeys. `fly.toml` sets `https://mekkee.com` |
+| `MEK_PUBLIC_URL` | the `https://` address that a check's link and the mailed links lead to and passkeys are bound to; not a secret. Changing its host makes every passkey stop working | on Fly, `https://<app>.fly.dev`; elsewhere no mail, no passkeys and no link to the run in a check (which also needs the app, `MEK_APP_DIR`, and an address without a path). `fly.toml` sets `https://mekkee.com` |
 | `MEK_MACHINE_URL` | the `https://` address machines and runners fetch a job's spec from and send its log and report to; not a secret. Not the public address behind Cloudflare Access, which answers them with a 302 to its sign-in | the Fly app's own address, else `MEK_PUBLIC_URL` |
 | `MEK_PROVENANCE_ORIGIN` | the log's name, in every checkpoint it signs | `mek` |
 
