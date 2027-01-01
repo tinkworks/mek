@@ -77,6 +77,7 @@ pub async fn run_all(s: Arc<dyn Store>) {
             a_job_knows_where_its_answer_came_from(&*s),
             local_answers_stay_in_their_pull_request(&*s),
             a_local_answer_can_be_taken_back(&*s),
+            a_removed_signers_answers_are_revoked(&*s),
             no_copy_escapes_a_take_back(&s),
         )
     })
@@ -552,6 +553,7 @@ fn local(name: &str, scope: Scope, call: &Call, outcome: Outcome, receipt: u8) -
         inputs: call.inputs.expect("inputs"),
         signer: [7; 32],
         receipt: vec![receipt; 3],
+        pull_signature: [1; 64],
         answer: answer(outcome),
     }
 }
@@ -564,6 +566,8 @@ pub async fn local_answers_stay_in_their_pull_request(s: &dyn Store) {
     assert_eq!(s.report_local(&local(name, Scope::Pull(1), &format, Outcome::Passed, 1)).await, Ok(id), "the same receipt again");
     let elsewhere = s.report_local(&local(name, Scope::Pull(2), &format, Outcome::Passed, 1)).await;
     assert!(matches!(elsewhere, Err(Error::Refused(_))), "the same receipt for another pull request: {elsewhere:?}");
+    let signed_again = LocalAnswer { pull_signature: [2; 64], ..local(name, Scope::Pull(1), &format, Outcome::Passed, 1) };
+    assert_eq!(s.report_local(&signed_again).await, Ok(id), "the same pull request, signed again");
     s.report_local(&local(name, Scope::Pull(1), &call("lint", true, Some("local")), Outcome::Failed, 2)).await.expect("report");
     for (scope, outcome) in [(Scope::Main, Outcome::Passed), (Scope::Pull(1), Outcome::NoAnswer), (Scope::Pull(1), Outcome::Skipped)] {
         let refused = s.report_local(&local(name, scope, &format, outcome, 3)).await;
@@ -612,6 +616,41 @@ pub async fn a_local_answer_can_be_taken_back(s: &dyn Store) {
     let third = opened(s, &about(name, Scope::Pull(1), 3)).await;
     assert_eq!(s.call(third, &format).await.expect("call").answer, None, "a taken-back answer is never used again");
     s.end(third, Ending::Cancelled, "").await.expect("end");
+}
+
+pub async fn a_removed_signers_answers_are_revoked(s: &dyn Store) {
+    let name = "conformance/local-signers";
+    // The signer that the other checks' answers have stays.
+    let (kept, removed) = ([7; 32], [8; 32]);
+    let (format, lint) = (call("format", true, Some("signers")).trusting_local(), call("lint", true, Some("signers")).trusting_local());
+    s.report_local(&local(name, Scope::Pull(1), &lint, Outcome::Passed, 21)).await.expect("report");
+    let theirs = LocalAnswer { signer: removed, ..local(name, Scope::Pull(1), &format, Outcome::Passed, 22) };
+    let id = s.report_local(&theirs).await.expect("report");
+    let (ended, open) = (opened(s, &about(name, Scope::Pull(1), 1)).await, opened(s, &about(name, Scope::Pull(1), 2)).await);
+    for held in [ended, open] {
+        assert_eq!(s.call(held, &format).await.expect("call").local_from, Some(id));
+        assert!(s.call(held, &lint).await.expect("call").local_from.is_some());
+    }
+    assert_eq!(s.end(ended, Ending::Done, "").await.expect("end").outcome, Some(Outcome::Passed));
+
+    assert_eq!(s.revoke_signers(&[kept, removed]).await, Ok(vec![]), "every signer is there");
+    assert_eq!(s.revoke_signers(&[kept]).await, Ok(vec![ended.run()]));
+    assert_eq!(s.revoke_signers(&[kept]).await, Ok(vec![]), "asked again");
+
+    let (run, jobs) = seen(s, ended.run()).await;
+    assert_eq!(run.outcome, Some(Outcome::Passed), "what ended stays");
+    assert_eq!(jobs.iter().map(|j| (j.taken_back, j.local_from.is_some())).collect::<Vec<_>>(), [(true, true), (false, true)]);
+    let job = s.call(open, &format).await.expect("call");
+    assert_eq!((job.answer, job.local_from, job.taken_back), (None, None, false), "an open run does the work itself");
+    s.finish(open, job.id, 1, &answer(Outcome::Passed)).await.expect("finish");
+    assert!(s.call(open, &lint).await.expect("call").answer.is_some(), "the kept signer's answer stays");
+    assert_eq!(s.end(open, Ending::Done, "").await.expect("end").outcome, Some(Outcome::Passed));
+
+    // The key comes back, and the same receipt is sent again.
+    assert_eq!(s.report_local(&theirs).await, Ok(id));
+    let other = opened(s, &about(name, Scope::Pull(1), 3)).await;
+    assert_eq!(s.call(other, &format).await.expect("call").local_from, None, "what was revoked stays revoked");
+    s.end(other, Ending::Cancelled, "").await.expect("end");
 }
 
 pub async fn a_run_has_a_limit_of_jobs(s: &dyn Store) {
