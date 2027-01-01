@@ -76,8 +76,20 @@ The verdict a layer lands on is one answer for its files, made from facts mek ca
 
 ## The app (built)
 
-The change page's Stack lists each layer with its verdict and what it reused from the layer below, then either the
-Land button (`change.land`, the same as `mek pr land`) or what holds the stack back, and the command.
+A pull request's Stack (`/app/<owner>/<repo>/pulls/<number>/stack`) lists each layer, the top one first, with its
+verdict, what holds it and how many of its jobs were reused. Then it has either the Land button, for a person signed
+in to GitHub, or the layers that hold the stack back. Land is asked twice and does what `mek pr land` does, with the
+person's own token ([access.md](access.md#acting-as-yourself-on-github)), up to the pull request on screen:
+
+- mek reads and judges the stack again, by the same rules (`crates/mek-github/src/pulls/stack.rs`), and lands nothing
+  if a head, a layer or the branch isn't the one the person saw.
+- mek answers within 8 seconds. A longer landing goes on, and reading the stack again shows how far it is; one that
+  stops then says why only in mek's log and, for what was done, the action log. One landing at a time in a repository.
+  A restart of mek cuts one off between two layers.
+- The App may not read Actions' runs: a commit's check suites say whether a workflow goes on. What it can't read, such
+  as commit statuses, is said over the button and holds nothing, as in `mek pr land`.
+
+The sample change page (`/app/?sample`) shows a made-up stack.
 
 ## Main after a landed stack (built)
 

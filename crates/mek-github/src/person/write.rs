@@ -156,23 +156,35 @@ impl Person {
         self.post("commenting on a line", repository, &format!("/pulls/{number}/comments"), token, comment).await
     }
 
-    /// Merges the pull request if its head is still `head`, which GitHub checks as it merges. The merge commit.
+    /// Merges the pull request if its head is still `head`, which GitHub checks as it merges. The merge commit, whose
+    /// text under its title is `message`, or GitHub's own.
     pub async fn merge(
         &self,
         repository: &Repository,
         number: u64,
         head: &str,
         method: &str,
+        message: Option<&str>,
         token: &UserToken,
     ) -> Result<String, PersonError> {
         #[derive(Deserialize)]
         struct Answer {
             sha: String,
         }
-        let body = json!({ "sha": head, "merge_method": method });
+        let mut body = json!({ "sha": head, "merge_method": method });
+        if let Some(message) = message {
+            body["commit_message"] = json!(message);
+        }
         let rest = format!("/pulls/{number}/merge");
         let answer: Answer = self.ask("merging", Method::PUT, repository, &rest, token, Some(&body)).await?;
         Ok(answer.sha.chars().filter(char::is_ascii_hexdigit).take(64).collect())
+    }
+
+    /// Moves the pull request onto the branch `into`.
+    pub async fn retarget(&self, repository: &Repository, number: u64, into: &str, token: &UserToken) -> Result<(), PersonError> {
+        let rest = format!("/pulls/{number}");
+        let _: Value = self.ask("moving", Method::PATCH, repository, &rest, token, Some(&json!({ "base": into }))).await?;
+        Ok(())
     }
 
     /// Closes or reopens the pull request.

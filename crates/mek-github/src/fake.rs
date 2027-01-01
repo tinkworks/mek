@@ -318,6 +318,14 @@ struct State {
     about: BTreeMap<u64, Value>,
     /// Check runs that other Apps posted, as GitHub lists them.
     others: Vec<Value>,
+    /// The checks the default branch's ruleset requires: each one's name, and its App when the rule names one.
+    required: Vec<(String, Option<u64>)>,
+    /// Check suites and commit statuses as GitHub lists them, each with its `head_sha`.
+    suites: Vec<Value>,
+    statuses: Vec<Value>,
+    /// How many merges of a pull request that was just moved GitHub answers 405, and how many are left for each.
+    settles_after: u32,
+    unsettled: BTreeMap<u64, u32>,
     /// Each pull request's lists, by its number and the list's path: its files and what was said on it.
     listed: BTreeMap<(u64, &'static str), Vec<Value>>,
     /// What every answer says is left of the hour's budget, and when the hour ends (Unix seconds).
@@ -473,6 +481,26 @@ impl FakeGithub {
     /// GitHub answers `GET` of exactly `path`, after `/repos/OWNER/NAME` and with its query, with `answer`.
     pub fn says(&self, path: &str, answer: Value) {
         lock(&self.state).says.insert(path.to_owned(), answer);
+    }
+
+    /// The default branch's ruleset requires the check `name`, of the App `app` when it names one.
+    pub fn require(&self, name: &str, app: Option<u64>) {
+        lock(&self.state).required.push((name.to_owned(), app));
+    }
+
+    /// A check suite as GitHub lists them, with its `head_sha`.
+    pub fn suite(&self, suite: Value) {
+        lock(&self.state).suites.push(suite);
+    }
+
+    /// A commit status as GitHub lists them, with its `head_sha`.
+    pub fn status(&self, status: Value) {
+        lock(&self.state).statuses.push(status);
+    }
+
+    /// After a pull request is moved onto another branch, GitHub answers this many merges of it with 405.
+    pub fn settles_after(&self, merges: u32) {
+        lock(&self.state).settles_after = merges;
     }
 
     /// Pull request `number`'s files, as GitHub lists them.
@@ -987,7 +1015,8 @@ impl State {
         let repo = json!({"default_branch": DEFAULT_BRANCH, "full_name": REPOSITORY, "id": REPOSITORY_ID});
         let base = json!({"ref": pull.target, "sha": pull.base, "repo": repo});
         let from = if pull.fork { "someone/repo" } else { REPOSITORY };
-        let head = json!({"sha": pull.head, "repo": {"full_name": from}});
+        let branch = pull.branch.clone().unwrap_or_else(|| format!("pr-{number}"));
+        let head = json!({"ref": branch, "sha": pull.head, "repo": {"full_name": from}});
         let labels: Vec<Value> = pull.labels.iter().map(|name| json!({"name": name})).collect();
         let (merge, mergeable) = match &pull.merge {
             Merge::Pending => (Value::Null, Value::Null),
@@ -1000,6 +1029,7 @@ impl State {
             "base": base,
             "merge_commit_sha": merge,
             "mergeable": mergeable,
+            "mergeable_state": if matches!(pull.merge, Merge::Conflict) { "dirty" } else { "unknown" },
             "labels": labels,
         });
         self.describe(number.parse().unwrap_or_default(), &mut answer);
@@ -1101,27 +1131,49 @@ impl State {
         {
             return self.list(state == "open", per_page, page);
         }
+        if let Some(base) = rest.strip_prefix("?state=open&base=").and_then(|q| q.strip_suffix("&per_page=100")) {
+            let base = decoded(base);
+            return self.open_pulls(|_, p| p.target == base);
+        }
         let Some(head) = rest.strip_prefix("?state=open&head=").and_then(|q| q.strip_suffix("&per_page=10")) else {
             return refused(StatusCode::NOT_FOUND);
         };
         let owner = REPOSITORY.split('/').next().unwrap_or_default();
         let branch = decoded(head).split_once(':').filter(|(of, _)| *of == owner).map_or_else(String::new, |(_, b)| b.to_owned());
-        let listed: Vec<Value> = self
-            .pulls
-            .iter()
-            .filter(|(n, p)| p.open && p.branch.clone().unwrap_or_else(|| format!("pr-{n}")) == branch)
-            .map(|(n, p)| {
-                let from = if p.fork { "someone/repo" } else { REPOSITORY };
-                json!({"number": n, "head": {"sha": p.head, "repo": {"full_name": from}}, "base": {"ref": p.target}})
-            })
-            .collect();
-        ok(&json!(listed))
+        self.open_pulls(|n, p| p.branch.clone().unwrap_or_else(|| format!("pr-{n}")) == branch)
+    }
+
+    fn open_pulls(&self, which: impl Fn(u64, &Pull) -> bool) -> Answered {
+        let listed = self.pulls.iter().filter(|(n, p)| p.open && which(**n, p)).map(|(n, p)| {
+            let from = if p.fork { "someone/repo" } else { REPOSITORY };
+            let branch = p.branch.clone().unwrap_or_else(|| format!("pr-{n}"));
+            json!({"number": n, "head": {"ref": branch, "sha": p.head, "repo": {"full_name": from}}, "base": {"ref": p.target}})
+        });
+        ok(&listed.collect())
+    }
+
+    /// What a stack's layers are judged by: the default branch's rules, and a commit's suites and statuses.
+    fn judging(&self, path: &str) -> Option<Answered> {
+        if let Some(branch) = path.strip_prefix("/rules/branches/").and_then(|p| p.strip_suffix("?per_page=100")) {
+            let checks: Vec<Value> = self.required.iter().map(|(name, app)| json!({"context": name, "integration_id": app})).collect();
+            let rule = json!({"type": "required_status_checks", "parameters": {"required_status_checks": checks}});
+            let rules = if decoded(branch) == DEFAULT_BRANCH && !self.required.is_empty() { vec![rule] } else { Vec::new() };
+            return Some(ok(&json!(rules)));
+        }
+        let (at, list) = path.strip_prefix("/commits/")?.strip_suffix("?per_page=100")?.split_once('/')?;
+        let (name, all) = match list {
+            "check-suites" => ("check_suites", &self.suites),
+            "status" => ("statuses", &self.statuses),
+            _ => return None,
+        };
+        let listed: Vec<&Value> = all.iter().filter(|one| one["head_sha"] == at).collect();
+        Some(ok(&json!({"total_count": listed.len(), name: listed})))
     }
 
     fn repository(&mut self, method: &Method, path: &str, headers: &HeaderMap, body: Value) -> Answered {
         let missing = || refused(StatusCode::NOT_FOUND);
         if *method == Method::GET
-            && let Some(listed) = self.pull_list(path)
+            && let Some(listed) = self.pull_list(path).or_else(|| self.judging(path))
         {
             return listed;
         }

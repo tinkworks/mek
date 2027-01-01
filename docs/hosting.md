@@ -19,7 +19,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/` | a static page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
 | `/admin/`, `/app/`, `/limits/`, `/runs/` | who is signed in; the app; each tenant's monthly limit and spending; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/`, `/limits/` and `/runs/` are a 404 without it ([access.md](access.md)) |
 | `/auth/github/*`, `/api/app/github*` | signing an admin in to GitHub to act as themselves ([access.md](access.md#acting-as-yourself-on-github)); a 404 before Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET` are set | only an admin signed in through Cloudflare Access |
-| `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
+| `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, stack landings, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
 | `/account`, `/api/account` | people's [accounts](accounts.md): the pages and their API; a 404 before `MEK_ACCOUNTS` is set | only an admin signed in through Cloudflare Access, a 403 otherwise; anyone with `MEK_ACCOUNTS=open` |
 | `https://mek.fly.dev/healthz` | `{"status":"ok"}` | anyone |
 | `https://mek.fly.dev/github/webhook` | takes a delivery, once [the GitHub App](#the-first-check) is set up; a 404 before | whoever has the webhook secret: GitHub. Others get a 401 |
@@ -534,7 +534,9 @@ With Cloudflare Access and the GitHub App, `/api/app/repositories/{owner}/{repo}
 come out of the same hourly budget as the checks', so: an answer is kept in memory for 20 s, GitHub is asked again
 with its `ETag`, four requests read at once, and with fewer than 1,500 calls left in the hour, or while GitHub asks
 to be left alone, only what is kept is answered and the rest is a 503 `github_budget_low` with `Retry-After`.
-Commit statuses (the older API) aren't listed: the App has no permission to read them.
+Commit statuses (the older API) aren't listed: the App has no permission to read them. `pulls/{number}/stack` asks
+for them all the same, since GitHub may answer for a public repository, and says so when it doesn't. It makes two
+calls for the default branch's rules, one to find each layer, and five to eight on each.
 
 ## Git mirrors
 

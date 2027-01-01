@@ -14,6 +14,7 @@ use http::uri::{Authority, Scheme};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use mek_client::{ClientOptions, HttpClient, Response};
 use mek_core::clock::{SharedClock, lock};
+use mek_ux::landing;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::sync::{Arc, Mutex};
@@ -551,10 +552,7 @@ impl Backend for GitHub {
                 let what = "reading the pull request";
                 let answer = self.get(what, &format!("/repos/{repo}/pulls/{pull}"), None).await?;
                 let text: PullText = self.read(what, &answer)?;
-                let text = text.body.unwrap_or_default();
-                let text = text.trim_end();
-                let sep = if text.is_empty() { "" } else { "\n\n" };
-                body["commit_message"] = serde_json::Value::String(format!("{text}{sep}{LANDS_NEXT}: #{next}\nskip-checks: true"));
+                body["commit_message"] = serde_json::Value::String(landing::message(&text.body.unwrap_or_default(), next));
             }
             let answer = self.send(what, Method::PUT, &format!("/repos/{repo}/pulls/{pull}/merge"), &body).await?;
             let merged: MergeAnswer = self.read(what, &answer)?;
@@ -799,9 +797,6 @@ struct StackRepo {
 struct CompareAnswer {
     status: String,
 }
-
-/// The trailer on a stack's lower layer's commit: another layer lands right after it.
-pub(crate) const LANDS_NEXT: &str = "Mek-Lands-Next";
 
 #[derive(Deserialize)]
 struct PullText {
