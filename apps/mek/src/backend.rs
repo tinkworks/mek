@@ -170,6 +170,17 @@ pub(crate) fn people_stores(a: &DbArgs, clock: SharedClock) -> anyhow::Result<Pe
     Ok((trust.clone(), Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust)), actions))
 }
 
+/// Where repositories' issues are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on a
+/// restart). It connects only when an admin reads issues.
+pub(crate) fn issue_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_issues::Store>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Arc::new(mek_issues::PgStore::new(p)));
+    }
+    Ok(Arc::new(mek_issues::MemStore::new()))
+}
+
 /// Where the app's sessions are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on
 /// a restart). It connects only when a session is kept or read.
 pub(crate) fn sessions_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_server::sessions::Sessions>> {

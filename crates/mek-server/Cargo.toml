@@ -38,6 +38,7 @@ mek-core.workspace = true
 mek-db = { workspace = true, optional = true }
 mek-git.workspace = true
 mek-github.workspace = true
+mek-issues.workspace = true
 mek-jobs.workspace = true
 mek-machines.workspace = true
 mek-provenance.workspace = true

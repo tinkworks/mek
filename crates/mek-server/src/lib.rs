@@ -17,6 +17,7 @@ pub mod code_api;
 mod daemon;
 mod error;
 mod health;
+pub mod issues_api;
 pub mod limits;
 pub mod local;
 pub mod machine_jobs;

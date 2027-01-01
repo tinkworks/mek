@@ -1203,6 +1203,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn run_routes(", "public"),
         routes("fn code_routes(", "public"),
         routes("fn pull_routes(", "public"),
+        routes("fn issue_routes(", "public"),
         routes("fn act_routes(", "public"),
         routes("fn write_routes(", "public"),
         routes("pub fn internal_router(", "internal"),
@@ -2742,6 +2743,42 @@ async fn settings_on_test_backend() {
             conn.execute("TRUNCATE mek_setting, mek_setting_audit, mek_setting_owner", &[]).await.expect("truncate");
             drop(conn);
             mek_settings::store::conformance::run(&mek_settings::store::PgStore::new(pool)).await;
+        }
+    }
+}
+
+/// The issue store contract runs in memory always, and on Postgres when a test database is set; there, of eight
+/// imports asked at one place, one is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issues_on_test_backend() {
+    async fn run(store: Arc<dyn mek_issues::Store>) {
+        mek_issues::conformance::run(&*store).await;
+        let here = mek_issues::Scope::repository("acme", "race").expect("a repository");
+        let imports: Vec<_> = (1..=8)
+            .map(|number| {
+                let (store, here) = (store.clone(), here.clone());
+                tokio::spawn(async move {
+                    let issue = mek_issues::Issue { number, state: "open".into(), ..mek_issues::Issue::default() };
+                    let next = mek_issues::Cursor { since_ms: 5, skip: 0 };
+                    let page = mek_issues::Page { issues: vec![(issue, 5)], next, complete: true };
+                    store.import(&here, mek_issues::Cursor::default(), &page).await.expect("import")
+                })
+            })
+            .collect();
+        let mut kept = 0;
+        for import in imports {
+            kept += u32::from(import.await.expect("an import"));
+        }
+        let ask = mek_issues::Ask { limit: 10, ..mek_issues::Ask::default() };
+        assert_eq!((kept, store.list(&here, ask).await.expect("list").len()), (1, 1));
+    }
+    run(Arc::new(mek_issues::MemStore::new())).await;
+    #[cfg(feature = "postgres")]
+    {
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            run(Arc::new(mek_issues::PgStore::new(mek_db::pg::pool(db.url(), 8).expect("pool")))).await;
         }
     }
 }

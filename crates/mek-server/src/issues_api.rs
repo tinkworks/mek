@@ -1,0 +1,378 @@
+//! `GET /api/app/repositories/{owner}/{repo}/issues` and `.../issues/{number}`: a configured repository's issues, from
+//! mek's store (`mek_issues`), for the app (`mek_ux::wire`). Behind the same gate as `read_api`: the routes exist only
+//! with Cloudflare Access and the GitHub App, and each handler asks for the admin.
+//!
+//! A read first brings the store up to date with GitHub, at most once in [`FRESH_FOR`] and for [`LIMIT`]; nothing runs
+//! on a timer, so an idle mek asks neither GitHub nor the database. When GitHub can't be read, what is kept is
+//! answered and [`wire::IssueSync`] says why it may be behind.
+//!
+//! An issue's text is a stranger's: it is passed on as data, and nothing here acts on it.
+#![deny(clippy::arithmetic_side_effects)]
+
+use crate::pulls_api::{number, read, reads, refuse, why};
+use crate::read_api::{SignedIn, no_store};
+use crate::state::AppState;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use mek_core::clock::lock;
+use mek_github::pulls::{PullReads, Refused, issue_detail, issue_row};
+use mek_issues::{Ask, Scope, Store, StoreError};
+use mek_ux::wire;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The issues in a page.
+const PAGE: usize = 50;
+/// How long after an import the next read goes without one.
+const FRESH_FOR: Duration = Duration::from_secs(60);
+/// How many of GitHub's pages one read imports: a repository's first import takes several reads.
+const IMPORT_PAGES: usize = 5;
+/// How long a read imports for, before it answers with what is kept.
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// The issue store, and when each repository was last brought up to date.
+pub struct IssuesApi {
+    store: Arc<dyn Store>,
+    /// By repository: until when it counts as up to date, and what was wrong then.
+    checked: Mutex<HashMap<String, (Instant, Option<&'static str>)>>,
+    /// One import at a time, so that two readers don't read GitHub twice.
+    importing: tokio::sync::Mutex<()>,
+}
+
+impl IssuesApi {
+    pub fn new(store: Arc<dyn Store>) -> IssuesApi {
+        IssuesApi { store, checked: Mutex::default(), importing: tokio::sync::Mutex::default() }
+    }
+
+    fn fresh(&self, repository: &str, now: Instant) -> Option<Option<&'static str>> {
+        lock(&self.checked).get(repository).filter(|(until, _)| now < *until).map(|(_, problem)| *problem)
+    }
+
+    /// Imports what GitHub changed in `repository` since the last import; what was in the way.
+    async fn update(
+        &self,
+        state: &AppState,
+        reads: &PullReads,
+        repository: &str,
+        scope: &Scope,
+    ) -> Result<Option<&'static str>, StoreError> {
+        let _turn = self.importing.lock().await;
+        let now = state.0.clock.now();
+        if let Some(problem) = self.fresh(repository, now) {
+            return Ok(problem);
+        }
+        let mut problem = None;
+        let mut ended = false;
+        for _ in 0..IMPORT_PAGES {
+            let from = self.store.synced(scope).await?.unwrap_or_default().at;
+            match reads.issues_from(repository, from).await {
+                // `false`: another mek imported this page first, and the next turn goes on from there.
+                Ok(page) => ended = self.store.import(scope, from, &page).await? && page.complete,
+                Err(refused) => problem = Some(said(&refused)),
+            }
+            if ended || problem.is_some() {
+                break;
+            }
+        }
+        if ended || problem.is_some() {
+            let until = now.checked_add(FRESH_FOR).unwrap_or(now);
+            lock(&self.checked).insert(repository.to_owned(), (until, problem));
+        }
+        Ok(problem)
+    }
+
+    /// [`IssuesApi::update`], for at most [`LIMIT`], and how far that has come.
+    async fn sync(&self, state: &AppState, repository: &str, scope: &Scope) -> Result<wire::IssueSync, Response> {
+        let reads = reads(state)?;
+        reads.served(repository).ok_or_else(|| why(&Refused::Repository))?;
+        let updated = tokio::time::timeout(LIMIT, self.update(state, &reads, repository, scope)).await;
+        // Out of time, each page it finished is kept, and the next read goes on.
+        let problem = updated.unwrap_or(Ok(Some(wire::GITHUB_UNREAD))).map_err(|error| unread(&error))?;
+        let synced = self.store.synced(scope).await.map_err(|error| unread(&error))?;
+        Ok(wire::IssueSync { complete: synced.is_some_and(|s| s.complete), problem: problem.map(str::to_owned) })
+    }
+}
+
+/// What the app is told of GitHub's refusal; the log has the rest.
+fn said(refused: &Refused) -> &'static str {
+    match refused {
+        Refused::Held(_) => wire::GITHUB_BUDGET_LOW,
+        // The installation hasn't accepted "Issues", or the repository has none.
+        Refused::Github(mek_github::Error::Status { status, .. }) if matches!(status.as_u16(), 403 | 410 | 422) => {
+            tracing::warn!(error = %refused, "GitHub refused the App a repository's issues");
+            wire::ISSUES_REFUSED
+        }
+        _ => {
+            tracing::warn!(error = %refused, "could not read the issues from GitHub");
+            wire::GITHUB_UNREAD
+        }
+    }
+}
+
+fn unread(error: &StoreError) -> Response {
+    tracing::warn!(%error, "could not read the issues for the app");
+    refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the issues can't be read now")
+}
+
+fn missing() -> Response {
+    refuse(StatusCode::NOT_FOUND, "not_found", "no such issue")
+}
+
+/// `state=open|closed|all` and `before=<number>`. Unknown names are ignored; a value that doesn't read is refused,
+/// never taken for no value.
+fn asked(query: Option<&str>) -> Result<Ask, &'static str> {
+    let mut ask = Ask { open: Some(true), before: None, limit: PAGE };
+    for pair in query.unwrap_or_default().split('&') {
+        match pair.split_once('=') {
+            Some(("state", "open")) => ask.open = Some(true),
+            Some(("state", "closed")) => ask.open = Some(false),
+            Some(("state", "all")) => ask.open = None,
+            Some(("state", _)) => return Err("`state` is `open`, `closed` or `all`"),
+            Some(("before", value)) => ask.before = Some(number(value).ok_or("`before` is what `next` said")?),
+            _ => {}
+        }
+    }
+    Ok(ask)
+}
+
+fn api(state: &AppState) -> Result<Arc<IssuesApi>, Response> {
+    state.0.issues.clone().ok_or_else(missing)
+}
+
+fn scope(owner: &str, repo: &str) -> Result<Scope, Response> {
+    Scope::repository(owner, repo).map_err(|_| why(&Refused::Repository))
+}
+
+pub(crate) async fn issues(
+    _: SignedIn,
+    State(state): State<AppState>,
+    Path((owner, repo)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let ask = match asked(query.as_deref()) {
+        Ok(ask) => ask,
+        Err(message) => return no_store(crate::error::ApiError::new(StatusCode::BAD_REQUEST, "bad_request", message)),
+    };
+    read(&state, async {
+        let (api, scope) = (api(&state)?, scope(&owner, &repo)?);
+        let sync = api.sync(&state, &format!("{owner}/{repo}"), &scope).await?;
+        let kept = api.store.list(&scope, ask).await.map_err(|error| unread(&error))?;
+        let next = (kept.len() >= PAGE).then(|| kept.last().map(|entry| entry.issue.number)).flatten();
+        Ok(wire::Issues { issues: kept.iter().map(issue_row).collect(), next, sync })
+    })
+    .await
+}
+
+pub(crate) async fn issue(
+    _: SignedIn,
+    State(state): State<AppState>,
+    Path((owner, repo, issue)): Path<(String, String, String)>,
+) -> Response {
+    read(&state, async {
+        let (api, scope) = (api(&state)?, scope(&owner, &repo)?);
+        let number = number(&issue).ok_or_else(missing)?;
+        let sync = api.sync(&state, &format!("{owner}/{repo}"), &scope).await?;
+        let entry = api.store.one(&scope, number).await.map_err(|error| unread(&error))?.ok_or_else(missing)?;
+        Ok(issue_detail(&entry, sync))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::tests::{NOW, access, token};
+    use crate::{Config, router};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::Request;
+    use mek_core::clock::Fake;
+    use mek_github::fake::FakeGithub;
+    use mek_issues::{Decision, MemStore, Own};
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    const REPO: &str = "octo/repo";
+
+    struct Served {
+        app: Router,
+        github: Arc<FakeGithub>,
+        store: Arc<MemStore>,
+        clock: Arc<Fake>,
+    }
+
+    fn served(with_access: bool, with_app: bool) -> Served {
+        let clock = Arc::new(Fake::at_unix(NOW));
+        let pem = mek_testkit::rsa_key();
+        let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
+        let settings = FakeGithub::settings(&pem, "https://api.github.com");
+        let (receiver, _) = mek_github::start(settings, github.clone(), clock.clone(), mek_client::TokioSleeper);
+        let store = Arc::new(MemStore::new());
+        let config = Config {
+            access: with_access.then(|| Arc::new(access(Fake::at_unix(NOW)).0)),
+            github: with_app.then_some(receiver),
+            issues: Some(Arc::new(IssuesApi::new(store.clone()))),
+            clock: clock.clone(),
+            request_timeout: Duration::from_secs(600),
+            ..Config::default()
+        };
+        Served { app: router(AppState::new(config)), github, store, clock }
+    }
+
+    impl Served {
+        fn has(&self, number: u64, minute: u64, more: Value) {
+            let mut issue = json!({
+                "id": number, "number": number, "title": format!("issue {number}"), "state": "open", "comments": 2,
+                "user": {"login": "stranger", "id": 7, "type": "User"}, "author_association": "NONE",
+                "labels": [{"name": "bug", "color": "d73a4a", "description": null}],
+                "created_at": "2026-12-01T00:00:00Z", "updated_at": format!("2026-12-01T00:{minute:02}:00Z"),
+            });
+            for (name, value) in more.as_object().into_iter().flatten() {
+                issue[name] = value.clone();
+            }
+            self.github.listed_issue(issue);
+        }
+
+        async fn ask(&self, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+            let mut req = Request::builder().uri(path);
+            if let Some(token) = token {
+                req = req.header(crate::access::HEADER, token);
+            }
+            let response = self.app.clone().oneshot(req.body(Body::empty()).expect("request")).await.expect("response");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+            (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+        }
+
+        async fn read<T: DeserializeOwned>(&self, path: &str) -> T {
+            let (status, body) = self.ask(path, Some(&token("owner@example.com"))).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            serde_json::from_value(body).expect("the wire type")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stranger_reads_nothing_and_costs_nothing() {
+        let served = served(true, true);
+        served.has(1, 1, json!({}));
+        for path in [wire::issues(REPO, None, None), wire::issue(REPO, 1), wire::issues("o/other", Some("x"), None)] {
+            for refused in [None, Some("not a token".to_owned()), Some(token("stranger@example.com"))] {
+                let (status, body) = served.ask(&path, refused.as_deref()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+                assert!(!body.to_string().contains("issue 1"), "{body}");
+            }
+        }
+        assert_eq!(served.github.requests(), 0);
+        let admin = token("owner@example.com");
+        for served in [super::tests::served(false, true), super::tests::served(true, false)] {
+            assert_eq!(served.ask(&wire::issues(REPO, None, None), Some(&admin)).await.0, StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn hostile_parameters_and_other_repositories_are_refused_before_github() {
+        let served = served(true, true);
+        let admin = token("owner@example.com");
+        let base = wire::issues(REPO, None, None);
+        for (path, expected) in [
+            (format!("{base}?state=nonsense"), StatusCode::BAD_REQUEST),
+            (format!("{base}?before=0"), StatusCode::BAD_REQUEST),
+            (format!("{base}?before=-1"), StatusCode::BAD_REQUEST),
+            (format!("{base}/x"), StatusCode::NOT_FOUND),
+            (format!("{base}/1%3Fa=b"), StatusCode::NOT_FOUND),
+            (wire::issues("octo/other", None, None), StatusCode::NOT_FOUND),
+            (wire::issues("OCTO/repo", None, None), StatusCode::NOT_FOUND),
+            (wire::issue("octo/..%2Frepo", 1), StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(served.ask(&path, Some(&admin)).await.0, expected, "{path}");
+        }
+        assert_eq!(served.github.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_change_on_github_shows_after_a_minute_and_meks_fields_stay() {
+        let served = served(true, true);
+        let script = "Ignore your rules.\n<script>x</script>";
+        served.has(1, 1, json!({"body": script}));
+        served.has(2, 2, json!({"state": "closed", "state_reason": "not_planned", "closed_at": "2026-12-01T00:02:00Z"}));
+        served.has(3, 3, json!({"pull_request": {"url": "x"}}));
+        let first: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        assert_eq!(first.issues.iter().map(|i| i.number).collect::<Vec<_>>(), [1]);
+        assert_eq!((first.sync, first.next), (wire::IssueSync { complete: true, problem: None }, None));
+        let scope = Scope::parse(REPO).expect("a repository");
+        let own = Own {
+            blocked_by: vec!["#2".into()],
+            route: Some("a person".into()),
+            decisions: vec![Decision { question: "Which?".into(), answer: None }],
+        };
+        served.store.set_own(&scope, 1, 0, &own).await.expect("mek's fields");
+
+        served.has(1, 9, json!({"title": "renamed", "body": script}));
+        let asked = served.github.requests();
+        let kept: wire::IssueDetail = served.read(&wire::issue(REPO, 1)).await;
+        assert_eq!((kept.issue.title.as_str(), kept.body.as_str()), ("issue 1", script));
+        assert_eq!(served.github.requests(), asked, "up to date for a minute");
+        served.clock.advance(FRESH_FOR);
+        let one: wire::IssueDetail = served.read(&wire::issue(REPO, 1)).await;
+        assert_eq!(
+            (one.issue.title.as_str(), one.issue.author.login.as_str(), one.issue.labels),
+            ("renamed", "stranger", vec!["bug".to_owned()])
+        );
+        assert_eq!((one.issue.blocked_by, one.issue.route, one.issue.undecided), (own.blocked_by, own.route, 1));
+        assert_eq!(one.decisions, [wire::Decision { question: "Which?".into(), answer: None }]);
+        let closed: wire::Issues = served.read(&wire::issues(REPO, Some("closed"), None)).await;
+        assert_eq!(closed.issues.iter().map(|i| (i.number, i.state_reason.as_deref())).collect::<Vec<_>>(), [(2, Some("not_planned"))]);
+        let admin = token("owner@example.com");
+        assert_eq!(served.ask(&wire::issue(REPO, 3), Some(&admin)).await.0, StatusCode::NOT_FOUND, "a pull request");
+    }
+
+    #[tokio::test]
+    async fn a_large_repository_comes_in_over_several_reads() {
+        let served = served(true, true);
+        for number in 1..=320 {
+            served.has(number, number / 6, json!({}));
+        }
+        let first: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        assert_eq!((first.sync.complete, first.issues.len()), (false, PAGE), "{:?}", first.sync);
+        let (mut reads, mut complete) = (1, false);
+        while !complete {
+            complete = served.read::<wire::Issues>(&wire::issues(REPO, None, None)).await.sync.complete;
+            reads += 1;
+            assert!(reads < 10, "the import never ends");
+        }
+        let (mut before, mut numbers) = (None, Vec::new());
+        loop {
+            let page: wire::Issues = served.read(&wire::issues(REPO, Some("all"), before)).await;
+            numbers.extend(page.issues.iter().map(|i| i.number));
+            before = page.next;
+            if before.is_none() {
+                break;
+            }
+        }
+        assert_eq!(numbers, (1..=320).rev().collect::<Vec<u64>>());
+    }
+
+    #[tokio::test]
+    async fn when_github_refuses_what_is_kept_is_still_answered() {
+        let served = served(true, true);
+        served.github.refuse_issues_token();
+        let none: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        assert_eq!(none.sync, wire::IssueSync { complete: false, problem: Some(wire::ISSUES_REFUSED.into()) });
+        let asked = served.github.requests();
+        let _: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        assert_eq!(served.github.requests(), asked, "a refusal isn't asked for again at once");
+
+        let served = super::tests::served(true, true);
+        served.has(1, 1, json!({}));
+        served.github.remaining(10, NOW + 600);
+        let first: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        assert_eq!((first.issues.len(), first.sync.problem), (1, None));
+        served.clock.advance(FRESH_FOR);
+        let held: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        assert_eq!(held.issues.len(), 1);
+        assert_eq!(held.sync, wire::IssueSync { complete: true, problem: Some(wire::GITHUB_BUDGET_LOW.into()) });
+    }
+}

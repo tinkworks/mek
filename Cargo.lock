@@ -1433,6 +1433,7 @@ dependencies = [
  "mek-db",
  "mek-git",
  "mek-github",
+ "mek-issues",
  "mek-jobs",
  "mek-machines",
  "mek-provenance",
@@ -1597,6 +1598,7 @@ dependencies = [
  "mek-core",
  "mek-git",
  "mek-github-app",
+ "mek-issues",
  "mek-machines",
  "mek-provenance",
  "mek-runs",
@@ -1630,6 +1632,19 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "serde_json",
+]
+
+[[package]]
+name = "mek-issues"
+version = "0.1.0"
+dependencies = [
+ "mek-core",
+ "mek-db",
+ "mek-settings",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1713,6 +1728,7 @@ dependencies = [
  "mek-db",
  "mek-git",
  "mek-github",
+ "mek-issues",
  "mek-jobs",
  "mek-machines",
  "mek-provenance",

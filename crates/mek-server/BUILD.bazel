@@ -22,6 +22,7 @@ mek_library(
         "//crates/mek-core",
         "//crates/mek-git",
         "//crates/mek-github",
+        "//crates/mek-issues",
         "//crates/mek-jobs",
         "//crates/mek-machines",
         "//crates/mek-provenance",

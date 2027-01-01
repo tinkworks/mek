@@ -91,6 +91,13 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
 }
 
+/// The configured repositories' issues for the app, from mek's store (`issues_api`): only with the GitHub App, and
+/// behind the pages' gate.
+fn issue_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/api/app/repositories/{owner}/{repo}/issues", get(crate::issues_api::issues))
+        .route("/api/app/repositories/{owner}/{repo}/issues/{number}", get(crate::issues_api::issue))
+}
+
 /// The app's routes that depend on what is set up: [`code_routes`] only with mirrors, [`pull_routes`] only with the
 /// GitHub App, [`act_routes`] only with the second one.
 fn repository_routes(mut app: Router<AppState>, state: &AppState) -> Router<AppState> {
@@ -99,6 +106,9 @@ fn repository_routes(mut app: Router<AppState>, state: &AppState) -> Router<AppS
     }
     if state.0.github.is_some() {
         app = pull_routes(app);
+        if state.0.issues.is_some() {
+            app = issue_routes(app);
+        }
     }
     if state.0.act.is_some() {
         app = act_routes(app);
@@ -229,6 +239,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   (`pulls_api`)
 /// - `GET .../pulls/{number}/files`, `.../patch` and `.../conversation` answer its diff (from the git mirror where
 ///   it has the commits, else from GitHub) and what was said on it, behind the same
+/// - `GET /api/app/repositories/{owner}/{repo}/issues` and `.../issues/{number}` answer mek's copy of its issues, brought
+///   up to date with GitHub as they are read, behind the same (`issues_api`)
 ///
 /// - `GET /auth/github/start` and `/auth/github/callback` sign the admin in to GitHub, `GET /api/app/github` says who
 ///   is, and `POST /api/app/github/signout` ends it, only with Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and
