@@ -305,6 +305,22 @@ async fn a_reused_org_login_founds_nothing() {
     assert_eq!(app.trust.level_of_account(&other, &max).await, Err(trust::Refused::OtherTenant(name("acme")).into()));
 }
 
+/// mek#540: a person's login taken by another account gets nothing by a delivery either: an installation its new holder
+/// makes changes nobody's level, and the level stays the first account's.
+#[tokio::test]
+async fn a_reused_person_login_founds_nothing() {
+    let app = app();
+    olive_owns_acme(&app);
+    assert_eq!(app.deliver(&installation_event("created")).await, Answer::Ignored);
+    let mut again = installation_event("created");
+    again["sender"]["id"] = json!(7);
+    assert_eq!(app.deliver(&again).await, Answer::Ignored);
+    let acme = trust::Account::new(name("acme"), id(1));
+    let read = async |who: u64| app.trust.level_of_account(&acme, &trust::Account::new(name("olive"), id(who))).await;
+    assert_eq!(read(7).await, Err(trust::Refused::OtherAccount(name("olive")).into()));
+    assert_eq!(read(2).await, Ok(Level::Owner));
+}
+
 fn id(n: u64) -> trust::GithubId {
     trust::GithubId::new(n).expect("an id")
 }

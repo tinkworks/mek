@@ -190,7 +190,7 @@ mod tests {
     use mek_core::clock::{Fake, SharedClock};
     use mek_settings::action::{self, Principal};
     use mek_settings::trust::conformance::VersionBefore as _;
-    use mek_settings::trust::{MemStore, Refused};
+    use mek_settings::trust::{AccountStore as _, MemStore, Refused};
 
     fn name(text: &str) -> Name {
         Name::new(text).expect("a name")
