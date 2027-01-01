@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use mek_machines::fetch::{Cache, Download, MAX_PARTS, Object, Unpack, inside, manifest, parse_manifest};
+use mek_machines::fetch::{Cache, Download, MAX_PARTS, Object, Unpack, inside, lock_digest, manifest, manifest_of_lock, parse_manifest};
 use ring::digest;
 
 use super::Tools;
@@ -366,8 +366,9 @@ pub(super) async fn download(d: &Download, t: &Tools<'_>) -> anyhow::Result<()> 
 }
 
 /// Saves the cache's directories to the job's own level: parts first, the manifest last. Nothing here fails
-/// the job: a cache that wasn't saved is fetched again next time, and the log says why.
-pub(super) async fn save(cache: &Cache, t: &Tools<'_>) {
+/// the job: a cache that wasn't saved is fetched again next time, and the log says why. Crates are saved as those of the
+/// `Cargo.lock` in `source`.
+pub(super) async fn save(cache: &Cache, source: &Path, t: &Tools<'_>) {
     let Some(level) = &cache.put else { return };
     t.host.end_job_processes();
     let paths: Vec<&String> = cache.paths.iter().filter(|p| inside(p) && t.home.join(p).exists()).collect();
@@ -378,7 +379,8 @@ pub(super) async fn save(cache: &Cache, t: &Tools<'_>) {
     let began = Instant::now();
     // On a slot, the parts go on its volume: a machine's root file system is 8 GB, and a cache can be most of it.
     let dir = super::job_cache().map_or_else(|| t.scratch.join("pack"), |c| c.join("mek-pack"));
-    let saved = pack_and_put(&paths, &dir, level, cache.part_bytes, t);
+    let lock = if cache.crates { std::fs::read(source.join("Cargo.lock")).map(|lock| Some(lock_digest(&lock))) } else { Ok(None) };
+    let saved = lock.context("reading Cargo.lock").and_then(|lock| pack_and_put(&paths, &dir, level, cache.part_bytes, lock.as_deref(), t));
     let _ = std::fs::remove_dir_all(&dir);
     let line = match saved {
         Ok((bytes, parts)) => format!("mek job: cache saved: {} in {parts} parts in {} ms\n", mb(bytes), began.elapsed().as_millis()),
@@ -391,7 +393,14 @@ pub(super) async fn save(cache: &Cache, t: &Tools<'_>) {
     clippy::disallowed_methods,
     reason = "once per saved cache: tar packs it, split cuts it and curl puts it, which no library here does"
 )]
-fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, t: &Tools<'_>) -> anyhow::Result<(u64, usize)> {
+fn pack_and_put(
+    paths: &[&String],
+    dir: &Path,
+    level: &Object,
+    part_bytes: u64,
+    lock: Option<&str>,
+    t: &Tools<'_>,
+) -> anyhow::Result<(u64, usize)> {
     // Whatever is there, a plain file too: a path that isn't a directory would stop every later save.
     super::remove_any(dir)?;
     super::make_private(dir)?;
@@ -445,7 +454,7 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
     }
     let lengths: Vec<u64> = parts.iter().map(|(_, len)| *len).collect();
     let manifest_file = dir.join("manifest");
-    std::fs::write(&manifest_file, manifest(&lengths))?;
+    std::fs::write(&manifest_file, lock.map_or_else(|| manifest(&lengths), |lock| manifest_of_lock(&lengths, lock)))?;
     put(&level.manifest, &manifest_file, t.scratch).context("the manifest")?;
     Ok((bytes, parts.len()))
 }
@@ -495,7 +504,7 @@ fn unzip(zip: &Path, into: &Path) -> anyhow::Result<()> {
 }
 
 /// A file's SHA-256 as lowercase hex, and its length.
-fn sha256(path: &Path) -> anyhow::Result<(String, u64)> {
+pub(super) fn sha256(path: &Path) -> anyhow::Result<(String, u64)> {
     let mut file = std::fs::File::open(path)?;
     let mut ctx = digest::Context::new(&digest::SHA256);
     let mut buf = vec![0u8; 1 << 20];

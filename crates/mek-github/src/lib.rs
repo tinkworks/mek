@@ -25,6 +25,7 @@ mod archive;
 mod bisect;
 pub mod boxes;
 mod commands;
+pub mod crate_cache;
 mod dispatch_key;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;

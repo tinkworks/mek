@@ -189,6 +189,18 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             worker
         }
     });
+    let github_worker =
+        github_worker.map(|worker| match std::env::var("MEK_CRATE_CACHE").ok().map(|list| mek_github::crate_cache::parse(&list)) {
+            Some(Ok(repositories)) => {
+                tracing::info!(?repositories, "what cargo downloads is kept in the fetch cache's bucket for these repositories");
+                worker.with_crate_cache(repositories)
+            }
+            Some(Err(why)) => {
+                tracing::warn!(why, "MEK_CRATE_CACHE isn't read: each machine downloads its crates");
+                worker
+            }
+            None => worker,
+        });
     let github_worker = github_worker.map(|worker| {
         // Each tenant's `grotz` setting names its app and `MEK_GROTZ_ROOT` makes its key; `GROTZ_APP` and
         // `GROTZ_KEY` serve the repositories whose tenant has none. Only variable names are logged.

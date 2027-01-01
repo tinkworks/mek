@@ -891,7 +891,8 @@ only as the rule above says, and writes nothing to main's level.
   every pull request with the same [inputs](#what-shelllint-reads) takes. The rule above is as it was: that answer is
   main's own, from a machine that took no warm slot and ran nothing of the repository's code, a pull request's answer
   still reaches no other, and main's run doesn't take one. It starts a machine only when no run of main has passed with
-  these inputs. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
+  these inputs. For a repository whose [crates are kept](machines.md#crates-and-git-dependencies), also the first call that fetches each workspace's
+  crates, when `Cargo.lock` isn't the one they were kept for. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
   main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
   is where each is added, and `bazel()`'s remote cache is where #269 turns on uploads for a run of main.
 - **What every other call returns there.** The answer of a call whose `when` is false: `{ skipped: true, conclusion:

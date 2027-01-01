@@ -123,7 +123,7 @@ const MAX_MANIFESTS: usize = 300;
 /// The longest file `repoRules()` reads, and the most it reads in one call. A generated source file can be
 /// several MiB (simee's method table is 680 KiB), and a large workspace's Rust is tens of MiB: read from the
 /// mirror, that is well under a second (#217, #218).
-const MAX_TEXT: usize = 8 << 20;
+pub(crate) const MAX_TEXT: usize = 8 << 20;
 const MAX_REPO_TEXT: usize = 128 << 20;
 /// The most files `repoRules()` looks at in one call when it reads them from GitHub's API, one call each.
 const MAX_REPO_FILES: usize = 5_000;
@@ -1053,7 +1053,7 @@ fn validate_call(function: &str, arguments: &Value) -> Result<(), String> {
 }
 
 /// Where a machine function runs, its `on`: [`PLACES`]' names; `None` for Fly, mek's own machines.
-fn place(arguments: &Value) -> Result<Option<&'static str>, String> {
+pub(crate) fn place(arguments: &Value) -> Result<Option<&'static str>, String> {
     let Some(given) = options_of(arguments).and_then(|fields| fields.get("on")) else { return Ok(None) };
     let Some(on) = given.as_str() else { return Err("`on` is where the job runs, as a string".to_owned()) };
     match PLACES.iter().find(|p| **p == on) {
@@ -1068,7 +1068,7 @@ fn place(arguments: &Value) -> Result<Option<&'static str>, String> {
 pub const PLACES: &[&str] = &["fly", "mac"];
 
 /// A machine function's `workspace`: a directory below the repository's root, or the root.
-fn workspace(arguments: &Value) -> Result<String, String> {
+pub(crate) fn workspace(arguments: &Value) -> Result<String, String> {
     let Some(given) = options_of(arguments).and_then(|fields| fields.get("workspace")) else { return Ok(String::new()) };
     let Some(dir) = given.as_str() else { return Err("`workspace` is a directory's path, as a string".to_owned()) };
     let below = !dir.starts_with('/') && dir.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
@@ -1371,6 +1371,8 @@ pub(crate) struct Context<'a> {
     pub(crate) places: BTreeMap<&'static str, Arc<dyn Machines>>,
     /// The bucket a fetch phase's cache is kept in; `None`: jobs fetch everything every time.
     pub(crate) fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
+    /// What cargo downloads is kept in `fetch_cache` for this repository (`MEK_CRATE_CACHE`); `None`: every job fetches it.
+    pub(crate) crates: Option<crate::crate_cache::Crates>,
     /// grotz, `bazel()`'s remote cache (#59); `None`: Bazel jobs build without one.
     pub(crate) grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Asks the store whether a partitioned `test()`'s archive is there already (#478).
@@ -1383,7 +1385,7 @@ pub(crate) struct Context<'a> {
 const HEAD_LIFE: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// `path` below the workspace `dir`, or at the root when `dir` is empty.
-fn join(dir: &str, path: &str) -> String {
+pub(crate) fn join(dir: &str, path: &str) -> String {
     if dir.is_empty() { path.to_owned() } else { format!("{dir}/{path}") }
 }
 
@@ -1567,7 +1569,7 @@ impl Context<'_> {
     /// Whether main's own run leaves this call out: it writes nothing a pull request reads. `plan` runs, with every
     /// file as changed, so that what it gates (a `when` on a job that writes) opens.
     fn left_out(&self, function: &str, arguments: &Value) -> bool {
-        (self.push && function != "plan" && !writes_for_pulls(function, arguments))
+        (self.push && function != "plan" && !writes_for_pulls(function, arguments) && !self.writes_crates(function, arguments))
             || (self.unpushed && crate::unpushed::waits_for_push(function))
     }
 
@@ -1587,6 +1589,10 @@ impl Context<'_> {
             let Some(manifest) = self.presence.text(manifest).await? else { return Ok(false) };
             // One that doesn't read, or a part that is gone, is a cache no job can restore: the job writes it again.
             let Ok(lengths) = fetch::parse_manifest(&manifest, cache.part_bytes) else { return Ok(false) };
+            // One name for every `Cargo.lock`: what is there may be of an earlier one.
+            if cache.crates && !self.crates_are_of(&manifest, &job.arguments).await.map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
             for part in parts.into_iter().take(lengths.len()) {
                 if !self.presence.present(part).await? {
                     return Ok(false);
@@ -1642,7 +1648,9 @@ impl Context<'_> {
         let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
         // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
         // commit with a `.git`, `Spec::git`), takes a spare or a clean machine and leaves the slots free.
-        let pool = pool_for(&self.repository, &job.function, &job.arguments);
+        // Main's job that keeps the crates uses nothing of a slot, so it leaves them free too.
+        let pool = pool_for(&self.repository, &job.function, &job.arguments)
+            .filter(|_| !spec.fetch.cache.as_ref().is_some_and(|cache| cache.crates && cache.clean));
         let (mint, id) = (self.mint.clone(), job.id.to_string());
         // A token made now: the run's own may be near its end, and a second attempt's spec is the first's.
         tokio::spawn(async move { crate::machines::answer(&*machines, tenant, pool, id, size, archive::minted(spec, &mint).await?).await })
@@ -1702,6 +1710,7 @@ impl Context<'_> {
             let key = fetch::key(&BTreeMap::new(), &[], &fills);
             self.fetch_cache_for(&key, &paths, command.limit_secs)
         });
+        let cache = cache.or_else(|| self.crates_for(arguments, &command));
         Spec {
             id: String::new(),
             function: function.to_owned(),
@@ -2001,7 +2010,7 @@ impl Context<'_> {
                 if job.answer.is_none() && job.machine && !self.idle(&job) && !ran.machines.contains_key(&id) {
                     if self.already_kept(&job, prepared.as_ref()).await {
                         ran.kept.insert(id);
-                    } else if let Some(gather) = gather {
+                    } else if let Some(gather) = gather.filter(|_| !self.writes_crates(function, &job.arguments)) {
                         if gather.iter().all(|other| other.id != id) {
                             gather.push(job.clone());
                         }
