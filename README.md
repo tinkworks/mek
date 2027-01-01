@@ -237,6 +237,18 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/account/reset` | public | `{"token": "...", "password": "..."}`: the new password, every device signed out and the owner mailed; it signs no one in, so two-factor still asks for its code |
 | `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` | public | a commit's checks from mek's runs, in GitHub's shape ([docs/github-api.md](docs/github-api.md)); a token from `MEK_API_TOKENS` with a role in the tenant. Answers 501 until it and `DATABASE_URL` are set |
 | `GET /repos/{owner}/{repo}/commits/{ref}/status` | public | the same checks as GitHub's combined status; the same token |
+| `GET /repos/{owner}/{repo}` | public | a configured repository in GitHub's shape, read from GitHub ([docs/github-api.md](docs/github-api.md#repository-reads)); a person's token from `MEK_API_TOKENS` with a role in the tenant, never an agent's. This and the rows below answer 501 until it, `DATABASE_URL` and the GitHub App are set |
+| `GET /repos/{owner}/{repo}/branches/{*branch}` | public | one branch and the checks it requires; the same token |
+| `GET /repos/{owner}/{repo}/commits/{ref}` | public | one commit with its files, without the `email` of its author and committer; the same token |
+| `GET /repos/{owner}/{repo}/commits/{ref}/pulls` | public | the pull requests a commit is in; the same token |
+| `GET /repos/{owner}/{repo}/compare/{*range}` | public | what `BASE...HEAD` changed; the same token |
+| `GET /repos/{owner}/{repo}/contents` | public | the top directory; the same token |
+| `GET /repos/{owner}/{repo}/contents/` | public | the same |
+| `GET /repos/{owner}/{repo}/contents/{*path}` | public | a file or a directory (`?ref=`), the file's bytes with `Accept: application/vnd.github.raw`; the same token |
+| `GET /repos/{owner}/{repo}/git/trees/{*ref}` | public | a tree (`?recursive=1`); the same token |
+| `GET /repos/{owner}/{repo}/pulls` | public | the pull requests (`?state=`, `?head=`, `?base=`, `?per_page=`, `?page=`); the same token |
+| `GET /repos/{owner}/{repo}/pulls/{number}` | public | one pull request; the same token |
+| `GET /repos/{owner}/{repo}/pulls/{number}/{list}` | public | its `files`, `commits`, `reviews` or `comments`, and 501 for any other list; the same token |
 | `GET /app/` | public | the app's web build (Rune, one WebAssembly chunk per surface), with sample data; a 404 unless `mek serve --app-dir` names it |
 | `GET /app/{*path}` | public | a file of that build, or a route of the app, which its page draws; the same. Both only for an admin with Cloudflare Access configured, as `/` |
 
