@@ -515,9 +515,8 @@ impl<P: List> Dispatcher<P> {
             if let Some(holds) = done.report.as_ref().and_then(|r| r.output_base) {
                 self.provider.note_output_base(machine, holds);
             }
-            let _ = self.provider.stop(machine).await;
-            // Gone already: what mek saw.
-            Ok(self.provider.status(machine).await.map_or_else(|_| seen(), |status| status.cost))
+            // Gone already, or another job's by now: what mek saw.
+            Ok(self.provider.leave(machine, id).await.ok().flatten().unwrap_or_else(seen))
         };
         let all = match ended {
             Ok(cost) if attempt != Attempt::First => self.others(id, machine).await.map(|others| sum(cost, others)),
