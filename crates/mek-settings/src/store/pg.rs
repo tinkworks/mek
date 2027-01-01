@@ -43,7 +43,7 @@ fn entry(row: &Row) -> Result<Entry, StoreError> {
 impl Store for PgStore {
     fn stored<'a>(&'a self, scope: &'a Scope) -> BoxFut<'a, Result<super::Stored, StoreError>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(store)?;
+            let client = mek_db::pg::client(&self.pool).await.map_err(store)?;
             let repository = scope.repository.clone().unwrap_or_default();
             let rows = client
                 .query(
@@ -69,7 +69,7 @@ impl Store for PgStore {
             let key = write.key.name();
             let new = write.value.as_ref().map(crate::Value::as_str);
             let at_ms = i64::try_from(write.at_ms).map_err(store)?;
-            let mut client = self.pool.get().await.map_err(store)?;
+            let mut client = mek_db::pg::client(&self.pool).await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
             tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, tenant]).await.map_err(store)?;
             let old: Option<String> = tx
@@ -145,7 +145,7 @@ impl Store for PgStore {
 
     fn log<'a>(&'a self, scope: &'a Scope, limit: usize) -> BoxFut<'a, Result<Vec<Entry>, StoreError>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(store)?;
+            let client = mek_db::pg::client(&self.pool).await.map_err(store)?;
             let limit = i64::try_from(limit.min(MAX_LOG)).map_err(store)?;
             let columns = "id, at_ms, actor, tenant, repository, key, old_value, new_value";
             let rows = match &scope.repository {

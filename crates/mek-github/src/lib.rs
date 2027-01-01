@@ -52,6 +52,7 @@ mod rune_lint;
 mod scrub;
 mod settings;
 mod sources;
+mod split;
 mod stages;
 mod summary;
 mod sweep;

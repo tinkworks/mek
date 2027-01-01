@@ -216,6 +216,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/account/2fa/recovery", post(accounts::recovery_codes))
         .route("/api/account/2fa/totp", post(accounts::totp_start))
         .route("/api/account/2fa/totp/confirm", post(accounts::totp_confirm))
+        .route("/api/account/app-sessions", get(accounts::app_sessions))
+        .route("/api/account/app-sessions/{id}", post(accounts::keep_app_session))
         .route("/api/account/delete", post(accounts::delete))
         .route("/api/account/device/code", post(accounts::device_code))
         .route("/api/account/device/decide", post(accounts::device_decide))
@@ -251,7 +253,7 @@ fn compression() -> CompressionLayer<impl Predicate> {
 
 /// The public router: everything in it answers anyone on the internet, with no secret.
 ///
-/// - `GET /` is a static page that says what mek is
+/// - `GET /` leads to the app at `/app/`; without `--app-dir` it is a static page that says what mek is
 /// - `GET /healthz` says the process is up, and nothing else
 /// - `POST /github/webhook` takes what GitHub signed, only when the App's secrets are set
 /// - `POST /daemon/blobs/missing`, `POST /daemon/blobs/{hash}` and `POST /daemon/changes` take what a
@@ -279,6 +281,7 @@ fn compression() -> CompressionLayer<impl Predicate> {
 /// - `POST /api/account/signup`, `/signin`, `/signin/code`, `/signout` and `/sudo`, the two-factor
 ///   routes under `/api/account/2fa/`, the mailed links' `/verify`, `/verify/resend`, `/reset/start`
 ///   and `/reset`, `/term`, `/delete`, `/events`, the sessions under `/api/account/sessions`, the
+///   app's windows under `/api/account/app-sessions`, the
 ///   passkey routes under `/api/account/passkey/` and `/api/account/passkeys`, and `GET /api/account`:
 ///   people's accounts and their session cookie, only with `MEK_ACCOUNTS` set (`accounts`)
 /// - `GET /account/` and the pages under it: sign-up, sign-in and the security settings, over those
@@ -471,8 +474,13 @@ pub(crate) async fn fallback(uri: axum::http::Uri) -> Response {
     }
 }
 
-/// The page has no script, style or form, so its policy allows nothing.
-async fn index() -> Response {
+/// The app where there is one, else a page about mek. The page has no script, style or form, so its policy allows
+/// nothing.
+async fn index(State(state): State<AppState>) -> Response {
+    if state.0.app.is_some() {
+        // Temporary: a browser that kept it would skip the page of a mek without the app.
+        return (StatusCode::FOUND, [(header::LOCATION, "/app/"), (header::CACHE_CONTROL, "no-cache")]).into_response();
+    }
     let headers = [
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
         (header::CACHE_CONTROL, "no-cache"),
@@ -876,7 +884,8 @@ mod tests {
     #[tokio::test]
     async fn the_app_is_served_from_its_folder_only() {
         let off = router(AppState::new(Config::default()));
-        assert_eq!(status(off, "GET", "/app/").await, StatusCode::NOT_FOUND);
+        assert_eq!(status(off.clone(), "GET", "/app/").await, StatusCode::NOT_FOUND);
+        assert_eq!(status(off, "GET", "/").await, StatusCode::OK, "a page about mek");
 
         let scratch = mek_testkit::Scratch::new("app");
         let build = scratch.path().join("web");
@@ -886,6 +895,8 @@ mod tests {
         std::fs::write(scratch.path().join("secret.html"), "outside").expect("outside");
         let app = router(AppState::new(Config { app: Some(build.clone()), ..Config::default() }));
 
+        let resp = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).expect("request")).await.expect("response");
+        assert_eq!((resp.status(), resp.headers()[header::LOCATION].as_bytes()), (StatusCode::FOUND, &b"/app/"[..]), "the front door");
         let (code, page) = answer(app.clone(), "GET", "/app/").await;
         assert_eq!((code, page.as_str()), (StatusCode::OK, "<canvas data-rune-canvas></canvas>"));
         let (code, page) = answer(app.clone(), "GET", "/app/northwind/ledger/changes/42/review").await;

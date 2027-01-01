@@ -166,7 +166,7 @@ mod pg {
         /// Runs `statement` with `me` as `$1`, and says how many rows it wrote.
         async fn write(&self, statement: &str, me: &str) -> Result<u64, Error> {
             let failed = |e: &dyn std::fmt::Display| Error::Store(e.to_string());
-            let client = self.pool.get().await.map_err(|e| failed(&e))?;
+            let client = mek_db::pg::client(&self.pool).await.map_err(|e| failed(&e))?;
             let params: [&(dyn ToSql + Sync); 1] = [&me];
             // A stalled statement has no timeout of its own, and would keep the gate shut behind a passing health
             // check. Each statement can run again, so one that the database applied after all does no harm.

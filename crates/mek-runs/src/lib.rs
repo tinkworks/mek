@@ -28,6 +28,7 @@ mod mem;
 mod pg;
 pub mod posted;
 pub mod trace;
+mod traced;
 
 #[cfg(feature = "postgres")]
 pub use handover::PgHolder;
@@ -41,6 +42,7 @@ pub use pg::PgStore;
 pub use posted::PgPosted;
 pub use posted::{MemPosted, Place, Posted};
 pub use trace::Trace;
+pub use traced::Traced;
 
 use mek_core::cache::BoxFut;
 use ring::digest::{Context, SHA256};
