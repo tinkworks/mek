@@ -1636,7 +1636,7 @@ mod tests {
     }
 
     /// The slot with job `run1-linux` on its machine, and the board whose seats say so.
-    async fn seated_slot() -> (Arc<Fly>, FlyProvider<Arc<Fly>>, Arc<Slots>, Arc<crate::board::Board>, MachineId) {
+    fn seated_slot() -> (Arc<Fly>, FlyProvider<Arc<Fly>>, Arc<Slots>, Arc<crate::board::Board>, MachineId) {
         let (fly, _, p, slots) = slotted();
         let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
         let p = p.with_seats(board.clone(), "https://mek.example");
@@ -1651,7 +1651,7 @@ mod tests {
     /// that comes late is not for that job, and its run is not the old job's to pay.
     #[tokio::test]
     async fn leaving_a_slot_the_next_job_has_taken_neither_stops_nor_prices_it() {
-        let (fly, p, slots, board, id) = seated_slot().await;
+        let (fly, p, slots, board, id) = seated_slot();
         let gate = p.gate(&id).lock_owned().await;
         let mut leave = std::pin::pin!(p.leave(&id, "run1-linux"));
         assert!(futures_now(leave.as_mut()).is_none());
@@ -1669,7 +1669,7 @@ mod tests {
     #[tokio::test]
     async fn leaving_a_jobs_own_machine_stops_and_prices_it() {
         for label in ["run1-linux", "run0-linux"] {
-            let (fly, p, slots, _board, id) = seated_slot().await;
+            let (fly, p, slots, _board, id) = seated_slot();
             fly.answer(200, slot_of("started", label));
             fly.answer(200, json!({}));
             fly.answer(200, slot_of("stopping", label));
