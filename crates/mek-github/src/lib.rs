@@ -101,7 +101,7 @@ pub const EVENTS: &[&str] = &["pull_request", "push"];
 /// proof that the shares cover every test once, with real nextest; not an interface.
 #[doc(hidden)]
 #[must_use]
-pub fn archive_commands(options: &serde_json::Map<String, serde_json::Value>) -> Option<(Vec<String>, Vec<String>)> {
+pub fn archive_commands(options: &serde_json::Map<String, serde_json::Value>) -> Option<[Vec<String>; 3]> {
     let archived = commands::archived("test", Some(options)).ok().flatten()?;
-    Some((archived.build.argv, archived.run.argv))
+    Some([archived.build.argv, archived.run.argv, archived.list])
 }

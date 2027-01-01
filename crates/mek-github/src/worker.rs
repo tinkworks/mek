@@ -69,6 +69,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let runs: Arc<dyn Store> = Arc::new(Traced(Arc::new(MemStore::default()) as Arc<dyn Store>));
     let main_runs: Arc<dyn MainRuns> = Arc::new(Traced(Arc::new(MemMainRuns::default()) as Arc<dyn MainRuns>));
+    let firsts = Arc::new(mek_runs::MemFirsts::new(clock.clone(), runs.clone()));
     let worker = Worker {
         queue,
         repositories: settings.repositories,
@@ -78,6 +79,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         runs,
         main_runs,
         posted: None,
+        firsts,
         boot: tokio::sync::OnceCell::new(),
         clock,
         metrics: None,
@@ -131,6 +133,8 @@ pub struct Worker<S> {
     main_runs: Arc<dyn MainRuns>,
     /// Which checks mek posted; `None`: GitHub is asked each time.
     posted: Option<Records>,
+    /// What is decided once for a commit, such as how a partitioned `test()`'s tests are split (#407).
+    firsts: Arc<dyn mek_runs::Firsts>,
     /// This start of mek, asked of the store at its first run: an idle mek asks it nothing.
     boot: tokio::sync::OnceCell<Boot>,
     /// The process clock, for stamping a verdict's moment.
@@ -264,10 +268,12 @@ impl<S: Sleeper> Worker<S> {
         Some(format!("{}/{repository}/runs/{run}", self.app.as_ref()?))
     }
 
-    /// Keeps the runs in `store`, the database's when mek has one.
+    /// Keeps the runs in `store`, the database's when mek has one. What is decided once for a commit is then in memory, until
+    /// [`Worker::with_firsts`] is called after this.
     #[must_use]
     pub fn with_runs(mut self, store: Arc<dyn Store>) -> Self {
         self.runs = Arc::new(Traced(store));
+        self.firsts = Arc::new(mek_runs::MemFirsts::new(self.clock.clone(), self.runs.clone()));
         self
     }
 
@@ -283,6 +289,13 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_posted(mut self, store: Arc<dyn Posted>) -> Self {
         self.posted = Some(Records::new(Arc::new(Traced(store))));
+        self
+    }
+
+    /// Keeps what is decided once for a commit in `store`, which must outlive a restart as the runs do (#407).
+    #[must_use]
+    pub fn with_firsts(mut self, store: Arc<dyn mek_runs::Firsts>) -> Self {
+        self.firsts = store;
         self
     }
 
@@ -1042,6 +1055,8 @@ impl<S: Sleeper> Worker<S> {
             grotz: self.grotz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),
+            firsts: self.firsts.clone(),
+            repository_id: subject.repository_id,
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;

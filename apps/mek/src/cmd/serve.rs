@@ -583,6 +583,9 @@ fn github_worker(
     if let Some(posted) = crate::backend::posted_store(db)? {
         worker = worker.with_posted(posted);
     }
+    if let Some(firsts) = crate::backend::firsts_store(db)? {
+        worker = worker.with_firsts(firsts);
+    }
     worker = worker.with_metrics(metrics);
     // The `trust` setting decides whether a change takes answers from the owner's machine (mek#46).
     worker = worker.with_trust(Arc::new(mek_github::trust::SettingsTrust::new(settings_store.clone())));

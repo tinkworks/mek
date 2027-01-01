@@ -8,11 +8,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use mek_machines::fetch::inside;
-use mek_machines::job::{Ending, HANDOFF_FAILED, Handoff, MAX_HANDOFF, Phases, Spec};
+use mek_machines::job::{Ending, HANDOFF_FAILED, Handoff, MAX_HANDOFF, Phases, Spec, Splitting};
+use mek_machines::split::{self, Times};
 
 use super::Tools;
 use super::fetching::{STATUS, config, curl_ended, say};
@@ -100,12 +101,20 @@ fn fetch(url: &str, to: &Path, scratch: &Path) -> anyhow::Result<()> {
     Ok(curl_ended(out.status, &out.stderr)?)
 }
 
-/// After the command: puts its handoff when it passed, and says in the report when that failed, since the run's other jobs
+/// After the command, in `dir`: what becomes of its tests' times ([`tests`]), then puts its handoff when it passed, and says in the report when that failed, since the run's other jobs
 /// would wait for a file that isn't there. So does a command that failed and left the machine's own disk full, which the
 /// archive, and on a machine with no slot `target/` too, are on: mek runs the call as it would without a handoff, and that
 /// says whether the code fails. Anything else ended as it was.
-pub(super) async fn after(spec: &Spec, t: &Tools<'_>, ending: Ending, summary: String, phases: &mut Phases) -> (Ending, String) {
+pub(super) async fn after(
+    spec: &Spec,
+    dir: &Path,
+    t: &Tools<'_>,
+    ending: Ending,
+    summary: String,
+    phases: &mut Phases,
+) -> (Ending, String) {
     let Some(h) = &spec.handoff else { return (ending, summary) };
+    tests(spec, dir, t, ending, phases).await;
     if ending == Ending::Failed && t.host.switches_user() && super::room::is_full(None) {
         return (Ending::Broken, format!("{HANDOFF_FAILED}: {summary}, with the machine's disk full (mek's limit, not the repository's)"));
     }
@@ -114,7 +123,7 @@ pub(super) async fn after(spec: &Spec, t: &Tools<'_>, ending: Ending, summary: S
     }
     let began = Instant::now();
     let put = publish(h, t).await;
-    phases.publish_ms = super::ms(began.elapsed());
+    phases.publish_ms = phases.publish_ms.saturating_add(super::ms(began.elapsed()));
     match put {
         Ok(()) => (ending, summary),
         Err(e) => {
@@ -123,29 +132,148 @@ pub(super) async fn after(spec: &Spec, t: &Tools<'_>, ending: Ending, summary: S
     }
 }
 
+/// nextest's `JUnit` report of a share whose times are recorded, and what asks nextest for it, in the job's home.
+const JUNIT: &str = "mek-junit.xml";
+const JUNIT_CONFIG: &str = "mek-junit.toml";
+
+/// The list of an archive's tests, in the job's home.
+const LIST: &str = "mek-tests.json";
+
+/// The longest `JUnit` report that is read: it has what a failed test printed.
+const MAX_JUNIT: u64 = 256 << 20;
+
+/// How long listing the built tests may take, before the shares split by count.
+const LIST_LIMIT: Duration = Duration::from_secs(60);
+
+/// Before the command of a share whose times are recorded: has nextest write a `JUnit` report too. A failure is only that
+/// nothing is recorded.
+pub(super) fn recording(spec: &mut Spec, home: &Path) {
+    if spec.handoff.as_ref().is_none_or(|h| h.record.is_none()) {
+        return;
+    }
+    let config = home.join(JUNIT_CONFIG);
+    // Never through a link that `prepare` left there.
+    let written = super::remove_any(&config).and_then(|()| {
+        let path = home.join(JUNIT);
+        Ok(std::fs::write(&config, format!("[profile.default.junit]\npath = '{}'\n", path.display()))?)
+    });
+    match written {
+        Ok(()) => spec.argv.extend(["--tool-config-file".to_owned(), format!("mek:{}", config.display())]),
+        Err(error) => tracing::warn!(error = format!("{error:#}"), "no test times are recorded"),
+    }
+}
+
+/// After the command, in `dir`, before its file is put: how a build's tests are split among the shares, and how long a
+/// recorded share's took. Neither fails the job: without the one the shares split by count, without the other the times
+/// of the week before stand.
+async fn tests(spec: &Spec, dir: &Path, t: &Tools<'_>, ending: Ending, phases: &mut Phases) {
+    let Some(h) = &spec.handoff else { return };
+    let began = Instant::now();
+    if let Some(url) = h.record.as_ref().filter(|_| matches!(ending, Ending::Passed | Ending::Failed)) {
+        let said = match record(url, t) {
+            Ok(bytes) => format!("mek job: recorded how long each test took: {bytes} bytes\n"),
+            Err(e) => format!("mek job: how long each test took isn't recorded: {e:#}\n"),
+        };
+        say(t, said).await;
+    }
+    if let Some(s) = h.split.as_ref().filter(|_| ending == Ending::Passed) {
+        let said = match split(s, spec, dir, t).await {
+            Ok(said) => said.to_owned(),
+            Err(e) => format!("by count: {e:#}"),
+        };
+        say(t, format!("mek job: the shares split the tests {said} ({} ms)\n", began.elapsed().as_millis())).await;
+    }
+    phases.publish_ms = phases.publish_ms.saturating_add(super::ms(began.elapsed()));
+}
+
+fn record(url: &str, t: &Tools<'_>) -> anyhow::Result<usize> {
+    t.host.end_job_processes();
+    let xml = read(JUNIT, t.home, MAX_JUNIT)?;
+    let times = Times::of_junit(&String::from_utf8_lossy(&xml));
+    anyhow::ensure!(!times.is_empty(), "nextest's report names no test");
+    let text = times.text();
+    anyhow::ensure!(text.len() <= split::MAX_TIMES, "{} bytes of times are too many", text.len());
+    put_text(url, &text, t.scratch)?;
+    Ok(text.len())
+}
+
+/// Splits the built tests by the newest whole recording and puts the split for the shares. What was done, for the log.
+async fn split(s: &Splitting, spec: &Spec, dir: &Path, t: &Tools<'_>) -> anyhow::Result<&'static str> {
+    super::make_private(t.scratch)?;
+    // First, as the list costs the shares its time and is no use without them.
+    let Some(times) = s.times.iter().find_map(|files| recorded(files, t.scratch).ok()) else {
+        return Ok("by count: main's run has recorded no times");
+    };
+    super::remove_any(&t.home.join(LIST))?;
+    let mut argv = ["sh", "-c", "out=$1; shift; exec \"$@\" > \"$out\"", "sh"].map(str::to_owned).to_vec();
+    argv.push(t.home.join(LIST).display().to_string());
+    argv.extend(s.list.iter().cloned());
+    let (argv, _) = t.host.jailed(&argv);
+    let slot = super::slot_for(spec);
+    let ran =
+        super::run_logged(&argv, &s.list, dir, &spec.env, t.home, "", LIST_LIMIT, t.mek, super::Flush::Later, slot.as_deref()).await?;
+    anyhow::ensure!(ran.exit == Some(0), "listing them failed");
+    t.host.end_job_processes();
+    let tests = split::listed(&read(LIST, t.home, split::MAX_LIST)?).map_err(anyhow::Error::msg)?;
+    let Some(filters) = split::shares(&tests, &times, s.shares) else {
+        return Ok("by count: the recorded times give no better split");
+    };
+    put_text(&s.put, &split::text(Some(&filters)), t.scratch)?;
+    Ok("by how long each took on main")
+}
+
+/// One recording, when all of its files are there.
+fn recorded(files: &[String], scratch: &Path) -> anyhow::Result<Times> {
+    let mut times = Times::default();
+    let to = scratch.join("times");
+    for url in files {
+        fetch(url, &to, scratch)?;
+        anyhow::ensure!(std::fs::metadata(&to)?.len() <= split::MAX_TIMES as u64, "too long");
+        times.read(&String::from_utf8_lossy(&std::fs::read(&to)?));
+    }
+    Ok(times)
+}
+
+/// What the job left at `path` in its home, of at most `most` bytes, read as [`written`] opens it.
+fn read(path: &str, home: &Path, most: u64) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let (file, bytes) = written(path, home)?;
+    anyhow::ensure!(bytes <= most, "{path} is {bytes} bytes");
+    let mut read = Vec::new();
+    file.take(most).read_to_end(&mut read)?;
+    Ok(read)
+}
+
+fn put_text(url: &str, text: &str, scratch: &Path) -> anyhow::Result<()> {
+    super::make_private(scratch)?;
+    let path = scratch.join("put");
+    std::fs::write(&path, text)?;
+    upload(url, std::fs::File::open(&path)?, text.len().try_into()?, scratch)
+}
+
 /// Opens the file the command wrote, as this program (root) must: its directories checked to lead nowhere else, then the
 /// file itself opened once, refusing a link (`O_NOFOLLOW`) and not waiting on a FIFO (`O_NONBLOCK`), and checked on that descriptor to be a regular file. Nothing
 /// of the job runs any more (the caller ended it), so the path can't change between the checks; what is uploaded is what
 /// was opened, never a path looked up again.
 #[cfg(unix)]
-fn written(h: &Handoff, home: &Path) -> anyhow::Result<(std::fs::File, u64)> {
+fn written(path: &str, home: &Path) -> anyhow::Result<(std::fs::File, u64)> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    let source = file(h, home)?;
+    anyhow::ensure!(inside(path), "`{path}` isn't a path inside the job's home");
+    let source = home.join(path);
     // Not found is the command's own doing; everything below is about what it left in the way.
-    std::fs::symlink_metadata(&source).with_context(|| format!("the command passed but wrote no {}", h.path))?;
+    std::fs::symlink_metadata(&source).with_context(|| format!("the command passed but wrote no {path}"))?;
     let parent = source.parent().context("a path with no parent")?;
     let (real, root) = (std::fs::canonicalize(parent)?, std::fs::canonicalize(home)?);
-    anyhow::ensure!(real.starts_with(&root), "{} is reached through a link", h.path);
+    anyhow::ensure!(real.starts_with(&root), "{path} is reached through a link");
     let opened = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&source);
-    let opened =
-        opened.with_context(|| format!("the command passed but left no {} that can be opened without following a link", h.path))?;
+    let opened = opened.with_context(|| format!("the command passed but left no {path} that can be opened without following a link"))?;
     let meta = opened.metadata()?;
-    anyhow::ensure!(meta.is_file(), "{} isn't a regular file", h.path);
+    anyhow::ensure!(meta.is_file(), "{path} isn't a regular file");
     Ok((opened, meta.len()))
 }
 
 #[cfg(not(unix))]
-fn written(_: &Handoff, _: &Path) -> anyhow::Result<(std::fs::File, u64)> {
+fn written(_: &str, _: &Path) -> anyhow::Result<(std::fs::File, u64)> {
     anyhow::bail!("a handoff is put from a Unix machine")
 }
 
@@ -174,7 +302,7 @@ async fn publish(h: &Handoff, t: &Tools<'_>) -> anyhow::Result<()> {
     let Some(url) = &h.put else { return Ok(()) };
     // First: what the job left running could swap the path while it is checked.
     t.host.end_job_processes();
-    let (opened, bytes) = written(h, t.home)?;
+    let (opened, bytes) = written(&h.path, t.home)?;
     anyhow::ensure!(bytes <= MAX_HANDOFF, "{} is {bytes} bytes, over the {MAX_HANDOFF} mek puts in one object", h.path);
     super::make_private(t.scratch)?;
     let began = Instant::now();
@@ -198,8 +326,15 @@ mod tests {
                 "workspace": "", "argv": [], "env": {}, "time_limit_secs": 1,
             }))
             .expect("a spec");
-            spec.handoff =
-                Some(Handoff { key: "k".to_owned(), path: "a".to_owned(), root: root.map(str::to_owned), get: end(get), put: end(!get) });
+            spec.handoff = Some(Handoff {
+                key: "k".to_owned(),
+                path: "a".to_owned(),
+                root: root.map(str::to_owned),
+                get: end(get),
+                put: end(!get),
+                split: None,
+                record: None,
+            });
             spec
         };
         let slot = Some(Path::new("/cache"));

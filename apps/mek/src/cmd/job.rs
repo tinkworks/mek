@@ -144,7 +144,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            return mek.report(&broken(format!("{e:#}"), phases, &host)).await;
+            return mek.report(&broken(format!("{e:#}"), phases, &spec, &host)).await;
         }
     };
 
@@ -168,12 +168,13 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             Ok(proxy) => Some(proxy),
             Err(e) => {
                 let summary = format!("the remote cache's proxy didn't start: {e:#}");
-                return mek.report(&broken(summary, phases, &host)).await;
+                return mek.report(&broken(summary, phases, &spec, &host)).await;
             }
         },
         None => None,
     };
     box_bazel_rc(&spec, &home, &host, &mek).await;
+    handoff::recording(&mut spec, &home);
     let running = Instant::now();
     let killed = memory::kills();
     let ((ending, exit, summary), parts) = asked(&mut spec, &src, &home, &host, &mek).await;
@@ -183,8 +184,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     drop(proxy);
     phases.run_ms = ms(running.elapsed());
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
-    let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
-    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&host) }).await
+    let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
+    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host) }).await
 }
 
 /// Hands the source in `src`, the home and, on a slot, its cache to the job's user; `root` is where a job with a handoff has
@@ -205,17 +206,21 @@ fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&P
 }
 
 /// The report of a job that couldn't run its command, and why.
-fn broken(summary: String, phases: Phases, host: &Host) -> Report {
-    Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(host) }
+fn broken(summary: String, phases: Phases, spec: &Spec, host: &Host) -> Report {
+    Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(spec, host) }
 }
 
 /// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume. What the job's commands
 /// left running there, such as Bazel's server, is ended first: the slot's next job waits until the machine has stopped, and
-/// a process with files open on the volume can hold up its unmount (#461).
-fn output_base(host: &Host) -> Option<bool> {
-    let cache = job_cache()?;
-    host.end_job_processes();
-    Some(room::has_output_base(&cache))
+/// a process with files open on the volume can hold up its unmount (#461). So it is for an archive's build and its shares on a
+/// machine with no volume (#407). Asked once [`handoff::after`] is done: its uploads have ended by then, and run as this
+/// program's user, not the job's.
+fn output_base(spec: &Spec, host: &Host) -> Option<bool> {
+    let cache = job_cache();
+    if cache.is_some() || spec.handoff.is_some() {
+        host.end_job_processes();
+    }
+    cache.map(|cache| room::has_output_base(&cache))
 }
 
 /// Runs what the job asks for, its command or its [`parts`]: how it ended, and how each part did.
@@ -1032,6 +1037,15 @@ async fn prepare(spec: &Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -
     Ok(())
 }
 
+/// The longest argument the log shows whole. A pipeline's own `filter` is shorter; a split of the tests (#407) can be longer.
+const SHOWN: usize = 8 << 10;
+
+/// A command for the log.
+fn in_short(argv: &[String]) -> String {
+    let short = |a: &String| if a.len() > SHOWN { format!("({} bytes)", a.len()) } else { a.clone() };
+    argv.iter().map(short).collect::<Vec<_>>().join(" ")
+}
+
 /// Whether a command's last log is sent when it ends, or left for what comes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flush {
@@ -1566,7 +1580,7 @@ async fn run_logged(
         bazel_out_of_room: bazel::out_of_room(exit, &said),
         lost_input: bazel::lost_input(exit, &said),
     };
-    let line = format!("mek job: `{}` took {:.2} s\n", shown.join(" "), began.elapsed().as_secs_f64());
+    let line = format!("mek job: `{}` took {:.2} s\n", in_short(shown), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
     if flush == Flush::Later {
         // The next command's log, or the report, sends it: one round trip to mek fewer between commands. A piece

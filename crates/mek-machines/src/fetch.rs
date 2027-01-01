@@ -402,8 +402,53 @@ pub fn handoff(
 ) -> (Handoff, Handoff) {
     let name = handoff_object(repository, commit, key);
     let end = |method: &str| Some(bucket.presign(method, &name, now, life));
-    let both = Handoff { key: key.to_owned(), path: path.to_owned(), root: Some(MOUNT.to_owned()), get: None, put: None };
+    let both = Handoff {
+        key: key.to_owned(),
+        path: path.to_owned(),
+        root: Some(MOUNT.to_owned()),
+        get: None,
+        put: None,
+        split: None,
+        record: None,
+    };
     (Handoff { put: end("PUT"), ..both.clone() }, Handoff { get: end("GET"), ..both })
+}
+
+/// Where the split of a handoff's tests goes, beside its archive and as private to the run: what its builder puts, and
+/// what mek gets ([`crate::split`]).
+pub fn split_urls(bucket: &Bucket, repository: &str, commit: &str, key: &str, now: Duration, life: Duration) -> (String, String) {
+    let name = format!("{}.split", handoff_object(repository, commit, key));
+    (bucket.presign("PUT", &name, now, life), bucket.presign("GET", &name, now, life))
+}
+
+/// A recording of test times by main's own run: of `kind`, the tests' build options, in `shares` shares, in one week.
+#[derive(Clone, Copy, Debug)]
+pub struct Recording<'a> {
+    pub repository: &'a str,
+    pub kind: &'a str,
+    pub shares: u8,
+    /// Weeks since the Unix epoch.
+    pub week: u64,
+}
+
+impl Recording<'_> {
+    /// The week of `now`, a time since the Unix epoch.
+    #[must_use]
+    pub fn week_of(now: Duration) -> u64 {
+        now.as_secs() / (7 * 24 * 3600)
+    }
+
+    /// The object that holds the times of share `m`'s tests. Only a job of main's own run is ever given a URL to write one.
+    #[must_use]
+    pub fn object(&self, m: u8) -> String {
+        format!("times/{}/main/{}/{}/{}/{m}", self.repository, self.kind, self.shares, self.week)
+    }
+
+    /// A signed URL for share `m`'s, good for one `method`.
+    #[must_use]
+    pub fn url(&self, bucket: &Bucket, method: &str, m: u8, now: Duration, life: Duration) -> String {
+        bucket.presign(method, &self.object(m), now, life)
+    }
 }
 
 /// The key of a fetch phase: SHA-256 over [`FORMAT`], the files that declare what it fetches (path and

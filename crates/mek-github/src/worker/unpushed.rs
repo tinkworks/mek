@@ -186,6 +186,8 @@ impl<S: Sleeper> Worker<S> {
             grotz: None,
             presence: Arc::new(crate::archive::HttpPresence(read_only.github.http.clone())),
             mint: Arc::new(|| Box::pin(std::future::ready(Err("no machine runs work that isn't pushed".to_owned())))),
+            firsts: Arc::new(mek_runs::MemFirsts::default()),
+            repository_id: 0,
         };
         context.run(&source).await?;
         *lock(open) = None;

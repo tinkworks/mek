@@ -158,7 +158,7 @@ async fn a_failure_that_doesnt_come_again_names_nobody() {
     app.worker.try_group(&job, group, &stages).await.expect("judged");
     assert_eq!(app.checks_named("mek").0.len(), 1);
     app.github.file_at(&sha(0x34), "b.toml", "v = \"1\"\n");
-    app.worker.split_group(&job, group).await;
+    Box::pin(app.worker.split_group(&job, group)).await;
     let (_, summary) = app.checks_named("mek");
     assert!(summary.starts_with("Nothing in this group is named: `repoRules` failed, and didn't when"), "{summary}");
     assert_eq!(app.checks_named(NAMED).0, []);

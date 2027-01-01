@@ -132,6 +132,13 @@ pub(crate) struct Archived {
     pub run: Command,
     /// What the shares that may take one build have in common, as JSON: their build options and `n`.
     pub group: String,
+    /// Lists the tests the build made, as JSON, and compiles nothing.
+    pub list: Vec<String>,
+    /// Which share this call is, and of how many.
+    pub share: (u8, u8),
+    /// Whether it runs its share of every test that runs by default, so that main's times tell how to split them: with a
+    /// `filter` or `ignored`, nextest counts.
+    pub whole: bool,
 }
 
 /// `test`'s call as a build and a run, when it names a `partition` and says `archive: true` (a repository opts in: its
@@ -142,15 +149,19 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     let o = Options { function, fields };
     // Only for a repository that asks: its tests must not read the build machine's paths (see `ARCHIVE`).
     let asked = function == "test" && o.flag("archive")?;
-    let Some((_, n)) = o.share()?.filter(|_| asked) else { return Ok(None) };
+    let Some((m, n)) = o.share()?.filter(|_| asked) else { return Ok(None) };
     let whole = command(function, options)?;
     let mut build_env = BTreeMap::from([("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]);
     o.env(&mut build_env)?;
     o.incremental(&mut build_env)?;
     let home = format!("~/{ARCHIVE}");
     let mut argv = words(&["cargo", "nextest", "archive", "--locked", "--offline"]);
-    argv.extend(o.cargo_options(fields, "--cargo-profile")?);
+    let options = o.cargo_options(fields, "--cargo-profile")?;
+    argv.extend(options.clone());
     argv.extend(["--archive-file".to_owned(), home.clone()]);
+    let mut list = words(&["cargo", "nextest", "list", "--locked", "--offline"]);
+    list.extend(options);
+    list.extend(words(&["--message-format", "json"]));
     let build = Command { prepare: whole.prepare, argv, env: build_env, limit_secs: LIMIT_SECS };
     // The runners keep the call's environment but build nothing: nextest runs the archive's binaries, which
     // `--workspace-remap` points at the checkout for the files the tests read.
@@ -161,13 +172,16 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned(), "--extract-to".to_owned(), MOUNT.to_owned()]);
     argv.push("--extract-overwrite".to_owned());
     argv.extend(o.selection(fields)?);
-    // Split as a call with no archive is: one share may run from the archive while another, which couldn't get it, builds
-    // for itself, and two ways to split one list would lose tests.
+    // As a call with no archive is split: one share may run from the archive while another, which couldn't get it, builds
+    // for itself, and two ways to split one list would lose tests. A split by recorded time takes the place of both
+    // (`archive::Split`).
     argv.extend(o.partition()?);
     let run = Command { prepare: vec![rustup_show()], argv, env: whole.env, limit_secs: LIMIT_SECS };
     let shared: Map<String, Value> =
         fields.iter().filter(|(k, _)| ARCHIVE_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-    Ok(Some(Archived { build, run, group: serde_json::json!({"build": shared, "n": n}).to_string() }))
+    let group = serde_json::json!({"build": shared, "n": n}).to_string();
+    let whole = !fields.contains_key("filter") && !fields.contains_key("ignored");
+    Ok(Some(Archived { build, run, group, list, share: (m, n), whole }))
 }
 
 /// The tools `shellLint` runs, in order; `tools` picks some of them.
