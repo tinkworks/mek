@@ -57,6 +57,17 @@ jobs:
         continue-on-error: true
         timeout-minutes: 25
         run: scripts/ci/build-mek.sh ci/prebuilt/mek
+      # `continue-on-error` shows the step above green. This workflow is main's newest and the checkout is the commit that
+      # CI passed on, which can be older: the script may not be there.
+      - name: Say that mek wasn't built here
+        if: steps.mek.outcome == 'failure'
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          why="scripts/ci/build-mek.sh failed: the log of the step Build mek says why"
+          [[ -e scripts/ci/build-mek.sh ]] || why="$SHA has no scripts/ci/build-mek.sh"
+          echo "::warning title=mek is built on Fly's builder::$why. This deploy takes longer."
+          echo "mek is built on Fly's builder, which takes longer: $why." >> "$GITHUB_STEP_SUMMARY"
       - if: steps.token.outputs.set == 'true'
         uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
         with:
