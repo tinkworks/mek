@@ -35,7 +35,7 @@
 
 use crate::api::{ActionsRun, Error, Github, InstallationApi, Sha};
 use crate::lock::{Conclusion, Verdict};
-use crate::red_main::{code, linked, name, result_text};
+use crate::red_main::{self, Cause, RedMain, code, linked, name, result_text};
 use crate::settings::Repository;
 use mek_runs::bisect::{Bisect, Dispatch, RedJob, Step, Tested, WORKFLOW};
 use mek_runs::{Commit, MainRuns, RunConclusion};
@@ -44,7 +44,7 @@ use serde_json::json;
 /// What the bisect's token may do: list main's merges, read a run's jobs and start `ci.yml`.
 pub(crate) const PERMISSIONS: &[(&str, &str)] = &[("actions", "write"), ("contents", "read")];
 
-/// The job of `ci.yml` that only needs the others (`needs: [rust, policy]`): it fails when they do, so
+/// The job of `ci.yml` that only needs the others (`needs: [rust, lint, policy]`): it fails when they do, so
 /// it is never the one bisected.
 pub(crate) const AGGREGATE_JOB: &str = "ci";
 
@@ -200,7 +200,7 @@ pub(crate) enum Advanced {
     /// The run that ended isn't a test the App started.
     NotOurs,
     /// A bisect from the same base and for the same job was started for an earlier red run.
-    Already,
+    Already { base: Commit, job: String },
     /// As [`step`] answered, with the job and the tests so far.
     To { bisected: Bisected, job: Option<String>, tests: Vec<Test> },
 }
@@ -237,7 +237,7 @@ pub(crate) async fn advance(
         let Some(base) = main_runs.last_green(id, red).await.map_err(Error::Runs)? else { return nothing(Bisected::NoGreenBefore) };
         let Some(job) = failed_job(&api, red).await? else { return nothing(Bisected::NoFailedJob) };
         if tests.iter().any(|test| test.of.base == base && test.of.job == job) {
-            return Ok(Advanced::Already);
+            return Ok(Advanced::Already { base, job });
         }
         (base, job)
     };
@@ -250,6 +250,31 @@ pub(crate) async fn advance(
     };
     let bisected = step(github, main_runs, installation, repository, red, &progress).await?;
     Ok(Advanced::To { bisected, job: Some(job), tests })
+}
+
+/// What an issue about the red run `red` says, as far as the bisect came; `None` while it has no answer, and for
+/// results that disagree: a flaky job has no merge to fix.
+pub(crate) fn evidence(red: u64, advanced: &Advanced) -> Option<RedMain> {
+    match advanced {
+        Advanced::Already { base, job } => {
+            Some(RedMain { run: red, base: Some(base.clone()), job: Some(job.clone()), cause: Cause::Earlier, tested: Vec::new() })
+        }
+        Advanced::To { bisected: Bisected::NoGreenBefore, .. } => {
+            Some(RedMain { run: red, base: None, job: None, cause: Cause::NoGreenBefore, tested: Vec::new() })
+        }
+        Advanced::To { bisected: Bisected::Step { base, step: Step::Found { merge, flaky, red_run_only }, .. }, job, tests } => {
+            let tested =
+                |test: &Test| Some(red_main::Step { at: test.of.at.clone(), result: test.result?, run: test.run, page: test.page.clone() });
+            Some(RedMain {
+                run: red,
+                base: Some(base.clone()),
+                job: job.clone(),
+                cause: Cause::Merge { merge: merge.clone(), flaky: *flaky, red_run_only: *red_run_only },
+                tested: tests.iter().filter_map(tested).collect(),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The check that says what the bisect of `red` found, with each test's run linked; its id names the run and the

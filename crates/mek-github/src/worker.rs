@@ -95,6 +95,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         suites,
         sweeping: crate::sweep::Sweeping::default(),
         unpushed,
+        reporting: tokio::sync::Mutex::default(),
         app: None,
     };
     (receiver, worker)
@@ -162,6 +163,8 @@ pub struct Worker<S> {
     sweeping: crate::sweep::Sweeping,
     /// GitHub as a run of work that isn't pushed has it (#45).
     unpushed: crate::unpushed::ReadOnly,
+    /// Held while main's red run is reported, so that two at once open one issue (#41).
+    reporting: tokio::sync::Mutex<()>,
 }
 
 /// What a look at a pull request came to.

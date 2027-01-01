@@ -56,7 +56,7 @@ crate.from_cargo(
 )
 
 # As Cargo.toml's `[profile.dev.package.erk-scan]`, which Bazel doesn't read: erk reads every log a test of mek-github
-# masks, and unoptimized those tests take most of a small test's 60 s.
+# masks, and unoptimized one of those tests alone took over 60 s on a busy build machine.
 crate.annotation(
     crate = "erk-scan",
     repositories = ["crates"],
