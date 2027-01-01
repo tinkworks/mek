@@ -8,8 +8,8 @@
 //!
 //! A queued report is stored under the kind `queued-report`, which the version before doesn't know: it
 //! skips the row, so it never shows one as a normal report. [`Store::about`] asks for the kinds it knows,
-//! which leaves queued ones out; [`Store::queue`] asks for that one. One author's reports are counted under
-//! an advisory lock of the author, so two at once can't both pass a limit. A statement is judged, and a
+//! which leaves queued ones out; [`Store::queue`] asks for that one. One author's statements are
+//! counted under the tenant's trust lock, so two at once can't both pass a limit. A statement is judged, and a
 //! report hidden, on the level read from `mek_trust` in the same transaction, under the tenant's trust lock
 //! that every change of level takes: the level that counts is the one at the moment it is recorded.
 //!
@@ -17,8 +17,8 @@
 //! is unknown to [`Store::retract`]. While it stands it still holds its author's place.
 
 use super::{
-    Around, Entry, Hidden, Kind, Level, Limit, MAX_REPORTS, MAX_REPORTS_IN_TENANT, Name, Principal, Project, QUEUED, RecordError, Refused,
-    Statement, Store, StoreError, Strictness, author, now_ms, page, person, running,
+    Around, Entry, Hidden, Kind, Level, Limit, Made, Name, Principal, Project, QUEUED, RecordError, Refused, Statement, Store, StoreError,
+    Strictness, author, now_ms, page, person, running,
 };
 use crate::action;
 use crate::store::Scope;
@@ -175,21 +175,23 @@ impl Store for PgStore {
             if let Some(row) = standing {
                 return Err(Refused::Standing(unsigned(&row, "id").map_err(RecordError::Store)?).into());
             }
-            if s.kind == Kind::Report {
-                let counts = tx
-                    .query_one(
-                        "SELECT count(*), count(*) FILTER (WHERE repository = $2) FROM mek_vouch \
-                         WHERE tenant = $1 AND author = $3 AND kind IN ('report', $4)",
-                        &[&s.project.owner(), &s.project.name(), &s.author.as_str(), &QUEUED],
-                    )
-                    .await
-                    .map_err(failed)?;
-                let (in_tenant, in_project) = (counts.get::<_, i64>(0), counts.get::<_, i64>(1));
-                let over = |n: i64, most: usize| usize::try_from(n).map_or(true, |n| n >= most);
-                if over(in_project, MAX_REPORTS) || over(in_tenant, MAX_REPORTS_IN_TENANT) {
-                    return Err(Refused::TooManyReports.into());
-                }
-            }
+            // The author's, of this kind: the trust lock is the whole tenant's, so no other record of theirs, in any
+            // project of it, runs between this count and the insert.
+            let kinds: &[&str] = match s.kind {
+                Kind::Report => &["report", QUEUED],
+                Kind::Vouch => &["vouch"],
+            };
+            let counts = tx
+                .query_one(
+                    "SELECT count(*), count(*) FILTER (WHERE repository = $2), \
+                     count(*) FILTER (WHERE repository = $2 AND retracted_at_ms IS NULL) FROM mek_vouch \
+                     WHERE tenant = $1 AND author = $3 AND kind = ANY($4)",
+                    &[&s.project.owner(), &s.project.name(), &s.author.as_str(), &kinds],
+                )
+                .await
+                .map_err(failed)?;
+            let count = |i: usize| usize::try_from(counts.get::<_, i64>(i)).map_err(failed);
+            Made { in_tenant: count(0)?, in_project: count(1)?, standing: count(2)? }.room_for(s.kind)?;
             let row = tx
                 .query_opt(
                     "INSERT INTO mek_vouch (at_ms, tenant, repository, kind, author, subject, reason, limit_kind) \

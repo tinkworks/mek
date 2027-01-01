@@ -250,6 +250,8 @@ struct Pull {
 
 #[derive(Default)]
 struct State {
+    /// Whole answers to `GET` of a path of the repository's, with its query.
+    says: BTreeMap<String, Value>,
     /// What people signed in through the second App did and hold.
     people: person::People,
     /// The App's deliveries, newest first, as `GET /app/hook/deliveries` lists them.
@@ -466,6 +468,11 @@ impl FakeGithub {
     /// Another App posted `check`, a check run as GitHub lists them, with its `head_sha`.
     pub fn other_check(&self, check: Value) {
         lock(&self.state).others.push(check);
+    }
+
+    /// GitHub answers `GET` of exactly `path`, after `/repos/OWNER/NAME` and with its query, with `answer`.
+    pub fn says(&self, path: &str, answer: Value) {
+        lock(&self.state).says.insert(path.to_owned(), answer);
     }
 
     /// Pull request `number`'s files, as GitHub lists them.
@@ -1063,8 +1070,12 @@ impl State {
         ok(&json!({"total_count": total, "check_runs": runs}))
     }
 
-    /// `/pulls/<n>/files`, `/reviews`, `/comments` and `/issues/<n>/comments` of a pull request, a page of them.
+    /// `/pulls/<n>/files`, `/reviews`, `/comments` and `/issues/<n>/comments` of a pull request, a page of them;
+    /// first, what [`FakeGithub::says`] said.
     fn pull_list(&self, path: &str) -> Option<Answered> {
+        if let Some(answer) = self.says.get(path) {
+            return Some(ok(answer));
+        }
         let (path, query) = path.split_once('?')?;
         let (number, list) = if let Some(rest) = path.strip_prefix("/pulls/") {
             let (number, list) = rest.split_once('/')?;
@@ -1109,6 +1120,11 @@ impl State {
 
     fn repository(&mut self, method: &Method, path: &str, headers: &HeaderMap, body: Value) -> Answered {
         let missing = || refused(StatusCode::NOT_FOUND);
+        if *method == Method::GET
+            && let Some(listed) = self.pull_list(path)
+        {
+            return listed;
+        }
         if *method == Method::GET && path.is_empty() {
             return ok(&json!({"default_branch": DEFAULT_BRANCH, "id": REPOSITORY_ID}));
         }
@@ -1125,11 +1141,6 @@ impl State {
             }
             self.checks.push(body);
             return (StatusCode::CREATED, HeaderMap::new(), b"{}".to_vec());
-        }
-        if *method == Method::GET
-            && let Some(listed) = self.pull_list(path)
-        {
-            return listed;
         }
         if let Some(rest) = path.strip_prefix("/pulls") {
             return self.pulls(rest);

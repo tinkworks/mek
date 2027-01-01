@@ -41,7 +41,11 @@ recorded now and how scoring is meant to work once it comes with tot.
   the limits are looked at). (A retraction frees no place: the report is stored still.) A project is a
   name anyone may give, so the routes take only the repositories mek serves (`MEK_GITHUB_REPOSITORIES`),
   and the per-tenant limit bounds a stranger where that list is not set. Vouches are not reports; they
-  need a vetted person, who a maintainer promoted. No limit on vouches in total: #491.
+  need a vetted person, who a maintainer promoted, and have limits of their own (#491): **at most 100 vouches
+  by one author that stand in one project**, where a retraction makes room, **and 1,000 they ever made in all
+  the projects of a tenant**, retracted or not, since a retracted one is stored still. One more, of either
+  kind, is a 429 (`too_many`) and isn't recorded. The numbers for vouches are our own choice, not the
+  owner's. The version before counts no vouches, so a rollback only lifts that limit.
 - **Pages.** What maintainers read about a person and the queue are read a page at a time, newest
   first: a page has at most 100, and `next` (`mek vouch list|queue --cursor`) is where the following one
   starts, absent on the last.

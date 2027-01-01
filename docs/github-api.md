@@ -3,8 +3,9 @@
 mek plans to let `gh` (through `GH_HOST`) and waaagh's scripts point at a mek instance and work
 unchanged. This is the subset of GitHub's REST and GraphQL API those scripts use (#101).
 
-**A commit's checks are served**, from mek's own runs: [Checks and statuses](#checks-and-statuses).
-Nothing else is yet: mek has no repository mirror (#51) and no issue store (#52). Every other row
+**A commit's checks are served**, from mek's own runs: [Checks and statuses](#checks-and-statuses). **A
+repository, its pull requests, commits, branches, trees and files are served** to a person, read from GitHub:
+[Repository reads](#repository-reads). Nothing is written and there is no issue store (#52): every other row
 below is **not served**, with the one thing that would make it served.
 
 An unserved API shape answers **501 Not Implemented** with the standard error envelope
@@ -24,6 +25,7 @@ GitHub's body, `{"message": "..."}`:
 | a token of another tenant | 404, as GitHub hides a repository from whoever may not read it |
 | an agent's token without `checks:read` (`settings:read` and `settings:write` name settings, not checks) | 403 |
 | an agent's token with `checks:read`, for a repository of its tenant | the answer |
+| an agent's token, for a [repository read](#repository-reads): no grant names them | 403 |
 | a person's token with any role in the tenant | the answer |
 
 `checks:read` is a grant of its own, read-only and off unless the token's entry in `MEK_API_TOKENS`
@@ -38,6 +40,30 @@ Without `MEK_API_TOKENS`, or without a run store (`DATABASE_URL`), the routes st
 design's "only the owner can read it" ([design.md](design.md#the-interface)) is kept by the tokens:
 a stranger has none.
 
+## Repository reads
+
+The rows marked "GitHub" below are asked of GitHub with the App's read-only token and answered in its shape.
+They need the GitHub App beside what the checks need; without it they stay 501.
+
+- **Who.** A person's token with any role in the tenant, as GitHub's `read` role reads code. An agent's token is
+  a 403, whatever its grants, and so is a person's token sent with `x-mek-acting-as: agent`. Only the
+  repositories in `MEK_GITHUB_REPOSITORIES` are read, spelled as there; any other is the 404 of one that doesn't
+  exist. A refused request never reaches GitHub.
+- **Fields.** Only the fields named in `crates/mek-github/src/pulls/as_github.rs` are passed on. Left out: every
+  credential (a private repository's `temp_clone_token`, the token in a file's `download_url`), the
+  `email` of a commit's author and committer, the App's own `permissions`, and the URLs of GitHub's API. Text is
+  passed on as it is: a commit's message (its `Co-authored-by` lines too), a patch or a file may hold an email
+  address. A review still being written is left out.
+- **Parameters** are GitHub's; one the endpoint doesn't have is ignored. `per_page` and `page` page the lists,
+  and a full page carries a `Link` header to the next (no `prev`, `first` or `last`), so `gh api --paginate`
+  reads them all; the last page may be empty.
+- **Media types.** JSON, and for a file's contents `application/vnd.github.raw`, up to 1 MB. `.diff`, `.patch`
+  and the others are a 501.
+- **Budget.** Each read is a call to GitHub, free when nothing changed (its `ETag`), but for one pull request,
+  which is always read anew so that GitHub works out its merge. Below the hourly budget kept
+  for checks the answer is a 503 with `Retry-After`. At most 4 reads run at once. An answer over 8 MiB is a 422.
+- `gh` with `GH_HOST` asks an Enterprise host under `/api/v3/`, which mek doesn't serve: use the base URL.
+
 ## Pull requests
 
 | Endpoint or command | Status | What would make it served |
@@ -51,15 +77,16 @@ a stranger has none.
 | `gh pr review` | not served | a review store and write path |
 | `gh pr comment` | not served | a comment store and write path |
 | `gh pr update-branch` | not served | a branch update path on the mirror |
-| `GET repos/{r}/pulls` | not served | a pull-request store fed by a mirror (#51) |
-| `GET repos/{r}/pulls/{n}` | not served | a pull-request store fed by a mirror (#51) |
-| `GET repos/{r}/pulls/{n}/files` | not served | the mirror's changed-file list for a pull request |
-| `GET repos/{r}/pulls/{n}/commits` | not served | the mirror's commit list for a pull request |
-| `GET repos/{r}/pulls/{n}/reviews` | not served | a review store |
+| `GET repos/{r}/pulls` | served: GitHub | - |
+| `GET repos/{r}/pulls/{n}` | served: GitHub | - |
+| `GET repos/{r}/pulls/{n}/files` | served: GitHub | - |
+| `GET repos/{r}/pulls/{n}/commits` | partial: GitHub, without the `email` of author and committer | - |
+| `GET repos/{r}/pulls/{n}/reviews` | served: GitHub | - |
+| `GET repos/{r}/pulls/{n}/comments` | served: GitHub | - |
 | `POST repos/{r}/pulls/{n}/comments/{id}/replies` | not served | a review-comment store and write path |
 | `PUT repos/{r}/pulls/{n}/merge` | not served | a merge path with GitHub or local git |
 | `POST repos/{r}/pulls/{n}/update-branch` | not served | a branch update path on the mirror |
-| `GET repos/{r}/commits/{sha}/pulls` | not served | an index from commit to its pull requests |
+| `GET repos/{r}/commits/{sha}/pulls` | served: GitHub | - |
 
 ## Issues
 
@@ -86,22 +113,22 @@ a stranger has none.
 
 | Endpoint or command | Status | What would make it served |
 | --- | --- | --- |
-| `GET repos/{r}/commits/{sha}/check-runs` | partial: `app_id` answers 501; no `Link` header | `app_id` (mek's checks all come from one app), a `Link` header |
-| `GET repos/{r}/commits/{sha}/status` | partial: no `Link` header | a `Link` header |
+| `GET repos/{r}/commits/{sha}/check-runs` | partial: `app_id` answers 501 | `app_id` (mek's checks all come from one app) |
+| `GET repos/{r}/commits/{sha}/status` | served: mek's checks | - |
 | `GET repos/{r}/commits/{sha}/statuses` | not served | mek's own status results served over HTTP |
-| `GET repos/{r}/branches/{b}` | not served | a branch mirror (#51) |
+| `GET repos/{r}/branches/{b}` | served: GitHub, without `protection_url` | - |
 | `GET repos/{r}/branches/{b}/protection` | not served | branch-protection rules stored and served |
 | `GET repos/{r}/branches/{b}/protection/required_status_checks` | not served | branch-protection rules stored and served |
 | `GET repos/{r}/rulesets` | not served | repository rulesets stored and served |
 | `GET repos/{r}/rules/branches/{b}` | not served | repository rulesets evaluated for a branch |
-| `GET repos/{r}/compare/{a}...{b}` | not served | a git data mirror holding both refs (#51) |
+| `GET repos/{r}/compare/{a}...{b}` | partial: GitHub, one repository's refs, without the `email` of author and committer | a fork's `owner:branch` |
 
 The two served routes read the runs whose checks go on the commit (at most 20, newest first) and
 answer `mek`, the run's verdict, as on GitHub, then `mek / FUNCTION` for each job, each run's newest
 first. On GitHub the jobs are only rows in the `mek` check's summary (one check per commit, owner,
 2026-12-19); here each is a check of its own.
 
-- `{sha}` is a full commit id. mek keeps no branches or tags (#51), so a branch, tag or short id is a
+- `{sha}` is a full commit id. These two look no branch or tag up, so a branch, tag or short id is a
   404, and so is a commit without a run, as GitHub answers for a commit it doesn't know.
 - **check-runs** answers `total_count` and `check_runs`, each with `id`, `name`, `head_sha`, `status`
   (`in_progress` or `completed`), `conclusion` (`success`, `neutral`, `failure`, or `null` while it
@@ -115,8 +142,8 @@ first. On GitHub the jobs are only rows in the `mek` check's summary (one check 
   `failure` or `pending`). `state` is `failure` if one failed, else `pending` if one runs, else
   `success`. mek posts checks, not statuses, so `GET .../statuses` stays unserved.
 - `per_page` (default 30, at most 100) and `page` (from 1) page both lists, as on GitHub; other values
-  are ignored, as GitHub ignores them. There is no `Link` header yet, so `gh api --paginate` reads the
-  first page only: ask with `per_page=100`, which a commit's checks fit unless it has had many runs.
+  are ignored, as GitHub ignores them. A page with more after it has a `Link` header to the next, which
+  `gh api --paginate` follows.
 - A check's `id` is unique among mek's checks but is not GitHub's: twice the job's number, or twice
   the run's plus one for its verdict.
 
@@ -137,11 +164,11 @@ first. On GitHub the jobs are only rows in the `mek` check's summary (one check 
 
 | Endpoint or command | Status | What would make it served |
 | --- | --- | --- |
-| `GET repos/{r}/contents/{path}` | not served | a git data mirror of the repository (#51) |
+| `GET repos/{r}/contents/{path}` | partial: GitHub, files to 1 MB, without `download_url` | larger files, from the git mirror (#51) |
 | `GET repos/{r}/git/matching-refs/tags/` | not served | a git data mirror holding refs (#51) |
-| `GET repos/{r}/git/trees/{ref}?recursive=1` | not served | a git data mirror holding trees (#51) |
-| `GET repos/{r}/commits/{sha}` | not served | a git data mirror holding commits (#51) |
-| `GET repos/{r}` | not served | a repository record in the mirror (#51) |
+| `GET repos/{r}/git/trees/{ref}?recursive=1` | served: GitHub | - |
+| `GET repos/{r}/commits/{sha}` | partial: GitHub, without the `email` of author and committer | - |
+| `GET repos/{r}` | partial: GitHub, without `permissions` and merge settings | the person's own permissions |
 | `gh repo view` | not served | a repository record in the mirror (#51) |
 
 ## GraphQL

@@ -35,12 +35,14 @@
 //! nor a token shorter than its kind's.
 //!
 //! It masks too much rather than too little, and it is no guarantee.
+//!
+//! What mek keeps of a box run is masked in place instead ([`Masking`]), a `*` for each byte, as its follower goes on
+//! from a byte offset after a restart.
 
 #![deny(clippy::arithmetic_side_effects)]
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use std::borrow::Cow;
 use std::ops::Range;
 
 /// What a masked value is replaced with.
@@ -165,17 +167,41 @@ pub(crate) fn scrub_tail_and_errors(log: &[u8], max: usize, errors: usize) -> Re
 
 /// All of `log`, with what erk and the rules here find replaced with [`MASK`]. Both read the same text.
 fn masked(log: &[u8]) -> Result<String, Unjudged> {
-    let mut text = String::with_capacity(log.len());
-    for line in log.split_inclusive(|b| *b == b'\n') {
-        text.push_str(&readable(line));
+    let text = cleaned(log).text;
+    let mut masker = Masker::default();
+    let marks = marks(&text, 0, &mut masker)?;
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    for Mark { range, gone } in marks {
+        out.push_str(text.get(at..range.start).unwrap_or_default());
+        if !gone {
+            out.push_str(MASK);
+        }
+        at = range.end;
     }
+    out.push_str(text.get(at..).unwrap_or_default());
+    if masker.hidden {
+        out.push_str(UNENDED);
+    }
+    Ok(out)
+}
+
+/// A stretch of a text to hide.
+struct Mark {
+    range: Range<usize>,
+    /// Left out whole, a line within a private key block, rather than shown as [`MASK`].
+    gone: bool,
+}
+
+/// What erk and `masker` find in `text` from `from`, a line's start, in order; none overlaps another. What is before that
+/// only erk reads.
+fn marks(text: &str, from: usize, masker: &mut Masker) -> Result<Vec<Mark>, Unjudged> {
     // One scanner for each text, as erk asks: its placeholders, which aren't shown, would link two of them.
     let scan = erk_scan::Scanner::default().scan(text.as_bytes()).map_err(|error| Unjudged(error.to_string()))?;
     // In order, and none overlaps another.
     let found: Vec<Found> = scan.report.findings().iter().map(|f| Found { random: f.kind().name() == RANDOM, range: f.range() }).collect();
     let mut found = found.as_slice();
-    let mut masker = Masker::default();
-    let mut out = String::with_capacity(text.len());
+    let mut out = Vec::new();
     let mut start = 0usize;
     for line in text.split_inclusive('\n') {
         let end = start.saturating_add(line.len());
@@ -185,13 +211,197 @@ fn masked(log: &[u8]) -> Result<String, Unjudged> {
         let here: Vec<Found> = here
             .map(|f| Found { random: f.random, range: f.range.start.saturating_sub(start)..f.range.end.min(end).saturating_sub(start) })
             .collect();
-        masker.line(line, &here, &mut out);
+        if start >= from {
+            masker.line(line, start, &here, &mut out);
+        }
         start = end;
     }
-    if masker.hidden {
-        out.push_str(UNENDED);
-    }
     Ok(out)
+}
+
+/// The most of a log that is masked at once in place, but for a longer line: between two, masking can stop.
+const PIECE: usize = 256 << 10;
+
+/// How much of what is masked already erk reads again before a piece: the name of a value that is on the next lines.
+const CONTEXT: usize = 2 << 10;
+
+/// How far a log that still grows was masked in place, and what the next of it has to know. Holds no byte of the log
+/// but the start of a PEM header.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Masking {
+    /// The bytes before this are masked.
+    at: usize,
+    /// A private key block is open there.
+    in_key: bool,
+    wrapped: Option<Wrapped>,
+    /// The line there began before it: a secret may be cut in two, so the rest of the line is hidden.
+    cut: bool,
+    /// How that line ended, when that may be the start of a PEM header or is a [`BELOW`].
+    header: String,
+}
+
+impl Masking {
+    /// Of a log whose first `at` bytes are masked and whose next line is whole.
+    #[must_use]
+    pub fn after(at: usize) -> Masking {
+        Masking { at, ..Masking::default() }
+    }
+
+    /// As it is for a log whose first `at` bytes are masked, when what they said about the next ones is lost.
+    #[must_use]
+    pub fn amid(at: usize) -> Masking {
+        Masking { at, cut: true, ..Masking::default() }
+    }
+
+    /// Masks the rest of `log` in place: each byte of what looks like a secret becomes a `*`, and every other byte and
+    /// every line's end stays where it was, so that an offset into the log holds for the masked one. A piece that erk
+    /// can't scan, and all that is left once `late` says so, becomes `*` whole; `false` then.
+    ///
+    /// With `more` the log goes on later: the word it ends within is hidden, as the start of a secret doesn't look like
+    /// one, and so is the rest of that line when it comes.
+    pub fn mask(&mut self, log: &mut [u8], more: bool, late: &dyn Fn() -> bool) -> bool {
+        let mut judged = true;
+        self.finish_line(log);
+        while let Some(rest) = log.get(self.at..).filter(|rest| !rest.is_empty()) {
+            let late = late();
+            let len = if late { rest.len() } else { piece(rest) };
+            let end = self.at.saturating_add(len);
+            let Some(log) = log.get_mut(..end) else { break };
+            let ends = log.ends_with(b"\n");
+            if late || !self.piece(log, more && !ends) {
+                judged = false;
+                let rest = log.get_mut(self.at..).unwrap_or_default();
+                let text = String::from_utf8_lossy(rest).into_owned();
+                hide(rest);
+                self.in_key = open_after(&text, self.in_key);
+                self.wrapped = None;
+                self.header = if ends { String::new() } else { header(&text).to_owned() };
+            }
+            (self.cut, self.at) = (!ends, end);
+        }
+        judged
+    }
+
+    /// Hides what is left of a line that was cut.
+    fn finish_line(&mut self, log: &mut [u8]) {
+        let Some(rest) = log.get_mut(self.at..).filter(|rest| self.cut && !rest.is_empty()) else { return };
+        let end = rest.iter().position(|b| *b == b'\n');
+        let mut len = end.map_or(rest.len(), |end| end.saturating_add(1));
+        let text = cleaned(rest.get(..len).unwrap_or_default()).text;
+        // A YAML value on the lines below, whose name was in this one: they are the indented ones.
+        let joined = format!("{}{text}", self.header);
+        if BELOW.iter().any(|sign| joined.trim_end().ends_with(sign)) {
+            let below = rest.get(len..).unwrap_or_default().split_inclusive(|b| *b == b'\n');
+            let below = below.take_while(|line| matches!(line.first(), Some(b' ' | b'\t' | b'\r' | b'\n')));
+            len = len.saturating_add(below.map(<[u8]>::len).sum());
+        }
+        let (line, _) = rest.split_at_mut(len);
+        self.in_key = open_after(&joined, self.in_key);
+        let word = text.trim();
+        if !word.is_empty() {
+            self.wrapped = word.bytes().all(token_byte).then_some(Wrapped::Base64);
+        }
+        self.cut = !line.ends_with(b"\n");
+        self.header = if self.cut { header(&joined).to_owned() } else { String::new() };
+        hide(line);
+        self.at = self.at.saturating_add(len);
+    }
+
+    /// Masks the rest of `log`, whole lines but perhaps for the last; `false`, and nothing done, when erk can't scan it.
+    fn piece(&mut self, log: &mut [u8], more: bool) -> bool {
+        // From a line's start, at most `CONTEXT` before.
+        let near = self.at.saturating_sub(CONTEXT);
+        let before = log.get(near..self.at).unwrap_or_default();
+        let skip = if near == 0 { 0 } else { before.iter().position(|b| *b == b'\n').map_or(before.len(), |end| end.saturating_add(1)) };
+        let log = log.get_mut(near.saturating_add(skip)..).unwrap_or_default();
+        let from = cleaned(log.get(..self.at.saturating_sub(near).saturating_sub(skip)).unwrap_or_default()).text.len();
+        let clean = cleaned(log);
+        let mut masker = Masker { in_key: self.in_key, hidden: false, wrapped: self.wrapped };
+        let Ok(marks) = marks(&clean.text, from, &mut masker) else { return false };
+        (self.in_key, self.wrapped) = (masker.in_key, masker.wrapped);
+        // erk takes the sign itself for a value, and needs it to know the lines below for one.
+        let sign = |mark: &&Mark| clean.text.get(mark.range.clone()).is_some_and(|text| BELOW.contains(&text.trim()));
+        let mut hidden: Vec<Range<usize>> = marks.iter().filter(|mark| !sign(mark)).map(|mark| clean.raw(&mark.range)).collect();
+        self.header.clear();
+        if more {
+            let line = clean.text.rfind('\n').map_or(0, |end| end.saturating_add(1));
+            let last = clean.text.get(line..).unwrap_or_default();
+            header(last).clone_into(&mut self.header);
+            let word = last.char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(at, c)| at.saturating_add(c.len_utf8()));
+            // A sign alone, such as the `|` before a YAML value, tells erk what the next line is.
+            if last.get(word..).is_some_and(|word| word.len() > 2 || word.contains(char::is_alphanumeric)) {
+                // To the end: a character or an escape may be cut there too.
+                hidden.push(clean.raw(&(line.saturating_add(word)..clean.text.len())).start..log.len());
+            }
+        }
+        for range in hidden.into_iter().chain(clean.unseen) {
+            hide(log.get_mut(range).unwrap_or_default());
+        }
+        true
+    }
+}
+
+/// How much of `log` to mask at once: whole lines, at most [`PIECE`] bytes of them, or one longer line.
+fn piece(log: &[u8]) -> usize {
+    let Some((first, rest)) = log.split_at_checked(PIECE) else { return log.len() };
+    if let Some(end) = first.iter().rposition(|b| *b == b'\n') {
+        return end.saturating_add(1);
+    }
+    rest.iter().position(|b| *b == b'\n').map_or(log.len(), |end| PIECE.saturating_add(end).saturating_add(1))
+}
+
+/// Puts a `*` in place of every byte but a line's end.
+fn hide(bytes: &mut [u8]) {
+    for b in bytes.iter_mut().filter(|b| !matches!(b, b'\r' | b'\n')) {
+        *b = b'*';
+    }
+}
+
+/// Whether a private key block is open after `text`, when `open` says so before it.
+fn open_after(text: &str, open: bool) -> bool {
+    let private = |at: usize| text.get(at..).is_some_and(|rest| rest.contains("PRIVATE KEY"));
+    match (text.rfind("-----BEGIN"), text.rfind("-----END")) {
+        (Some(begin), Some(end)) if begin < end => false,
+        (Some(begin), _) => open || private(begin),
+        (None, Some(_)) => false,
+        (None, None) => open,
+    }
+}
+
+/// What ends a line in YAML whose value is on the lines below.
+const BELOW: &[&str] = &["|", ">", "|-", ">-", "|+", ">+"];
+
+/// The end of `text` that may be the start of a PEM header, and nothing else: capitals, spaces and dashes; or that is a
+/// [`BELOW`].
+fn header(text: &str) -> &str {
+    const LONGEST: usize = 64;
+    if let Some(sign) = BELOW.iter().find(|sign| text.trim_end().ends_with(**sign)) {
+        return sign;
+    }
+    for tag in ["-----BEGIN ", "-----END "] {
+        let whole = text.rfind(tag).and_then(|at| text.get(at..));
+        if let Some(found) = whole.filter(|t| t.len() <= LONGEST && t.bytes().all(|b| b.is_ascii_uppercase() || matches!(b, b' ' | b'-'))) {
+            return found;
+        }
+        let part = (1..tag.len()).rev().filter_map(|len| tag.get(..len)).find(|part| text.ends_with(part));
+        if let Some(found) = part.and_then(|part| text.get(text.len().saturating_sub(part.len())..)) {
+            return found;
+        }
+    }
+    ""
+}
+
+/// Whether anything in `text` looks like a secret, or it can't be told.
+#[must_use]
+pub fn may_hold_secret(text: &str) -> bool {
+    let clean = cleaned(text.as_bytes());
+    !clean.unseen.is_empty() || marks(&clean.text, 0, &mut Masker::default()).map_or(true, |marks| !marks.is_empty())
+}
+
+/// `text` as it may be stored: masked as a job's log is, or only that it couldn't be.
+#[must_use]
+pub fn masked_text(text: &str) -> String {
+    scrub(text).unwrap_or_else(|_| "[hidden: mek couldn't look through this text for secrets]".to_owned())
 }
 
 /// erk's name for what it takes for a secret only because it looks random.
@@ -223,28 +433,76 @@ fn end_from(out: &str, max: usize) -> usize {
     at.saturating_add(next.unwrap_or(0))
 }
 
-/// `line` as [`clean`] leaves it; most lines are plain ASCII and stay as they are.
-fn readable(line: &[u8]) -> Cow<'_, str> {
-    let plain = line.iter().all(|b| matches!(b, b' '..=b'~' | b'\t' | b'\r' | b'\n'));
-    match std::str::from_utf8(line) {
-        Ok(line) if plain => Cow::Borrowed(line),
-        _ => Cow::Owned(clean(&String::from_utf8_lossy(line))),
+/// A log as a reader sees it, and where that was in the log.
+#[derive(Default)]
+struct Cleaned {
+    text: String,
+    /// Where a stretch of the text starts that the log has in one piece, and where it starts there.
+    from: Vec<(usize, usize)>,
+    /// What an escape sequence in the log holds and no reader sees: a title, a link. Nothing looked through it.
+    unseen: Vec<Range<usize>>,
+}
+
+impl Cleaned {
+    /// Adds `text`, which is at `raw` in the log.
+    fn push(&mut self, text: &str, raw: usize) {
+        let goes_on = self.from.last().is_some_and(|(at, from)| self.text.len().saturating_sub(*at).saturating_add(*from) == raw);
+        if !goes_on {
+            self.from.push((self.text.len(), raw));
+        }
+        self.text.push_str(text);
+    }
+
+    /// Where the log has `range` of the text, with all that is between its first and last byte there.
+    fn raw(&self, range: &Range<usize>) -> Range<usize> {
+        let raw = |at: usize| {
+            let before = self.from.partition_point(|(start, _)| *start <= at).checked_sub(1);
+            before.and_then(|i| self.from.get(i)).map_or(0, |(start, from)| at.saturating_sub(*start).saturating_add(*from))
+        };
+        let start = raw(range.start);
+        start..range.end.checked_sub(1).filter(|last| *last >= range.start).map_or(start, |last| raw(last).saturating_add(1))
     }
 }
 
-/// `line` without what a reader doesn't see: terminal escapes, control characters but for tabs and line ends,
-/// characters that are invisible or reorder text, and what stands for bytes that were no UTF-8.
-fn clean(line: &str) -> String {
+/// `log` without what a reader doesn't see; most lines are plain ASCII and stay as they are.
+fn cleaned(log: &[u8]) -> Cleaned {
+    let mut out = Cleaned { text: String::with_capacity(log.len()), ..Cleaned::default() };
+    let mut raw = 0usize;
+    for line in log.split_inclusive(|b| *b == b'\n') {
+        let plain = line.iter().all(|b| matches!(b, b' '..=b'~' | b'\t' | b'\r' | b'\n'));
+        match std::str::from_utf8(line) {
+            Ok(line) if plain => out.push(line, raw),
+            Ok(line) => clean(line, raw, &mut out),
+            Err(_) => clean(&same_length(line), raw, &mut out),
+        }
+        raw = raw.saturating_add(line.len());
+    }
+    out
+}
+
+/// `line` with a NUL, which [`clean`] takes out, for each byte that is no UTF-8.
+fn same_length(line: &[u8]) -> String {
     let mut out = String::with_capacity(line.len());
+    for chunk in line.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().map(|_| '\0'));
+    }
+    out
+}
+
+/// Puts `line`, which is at `raw` in the log, after `out` without what a reader doesn't see: terminal escapes, control
+/// characters but for tabs and line ends, and characters that are invisible or reorder text.
+fn clean(line: &str, raw: usize, out: &mut Cleaned) {
     let mut rest = line;
+    let place = |rest: &str| raw.saturating_add(line.len().saturating_sub(rest.len()));
     // Whether an operating system command (a title, a link) may still end in this line: looked for once in vain.
     let mut ends = true;
     while let Some(at) = rest.find('\x1b') {
-        visible(rest.get(..at).unwrap_or_default(), &mut out);
+        visible(rest.get(..at).unwrap_or_default(), place(rest), out);
         rest = rest.get(at.saturating_add(1)..).unwrap_or_default();
         let bytes = rest.as_bytes();
         let skipped = match bytes.first() {
-            // Colors and cursor moves: parameters, then one letter.
+            // Colors and cursor moves: parameters, which are digits and signs, then one letter.
             Some(b'[') => {
                 let parameters = bytes.iter().skip(1).take_while(|b| (0x20..0x40).contains(*b)).count();
                 let end = parameters.saturating_add(1);
@@ -253,24 +511,34 @@ fn clean(line: &str) -> String {
             Some(b']') if ends => {
                 let bell = rest.find(['\x07', '\x1b']);
                 ends = bell.is_some();
+                if let Some(bell) = bell {
+                    let start = place(rest);
+                    out.unseen.push(start.saturating_add(1)..start.saturating_add(bell));
+                }
                 bell.unwrap_or(1)
             }
             Some(b']' | b'\\' | b'7' | b'8' | b'=' | b'>') => 1,
-            Some(b'(' | b')') => bytes.len().min(2),
+            Some(b'(' | b')') => 1usize.saturating_add(usize::from(bytes.get(1).is_some_and(u8::is_ascii_graphic))),
             _ => 0,
         };
         rest = rest.get(skipped..).unwrap_or_default();
     }
-    visible(rest, &mut out);
-    out
+    visible(rest, place(rest), out);
 }
 
-fn visible(text: &str, out: &mut String) {
+fn visible(text: &str, raw: usize, out: &mut Cleaned) {
     let hidden = |c: char| {
         (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
             || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{fffd}')
     };
-    out.extend(text.chars().filter(|c| !hidden(*c)));
+    let mut at = raw;
+    for seen in text.split_inclusive(hidden) {
+        let shown = seen.strip_suffix(hidden).unwrap_or(seen);
+        if !shown.is_empty() {
+            out.push(shown, at);
+        }
+        at = at.saturating_add(seen.len());
+    }
 }
 
 /// What the lines so far say about the next one.
@@ -284,20 +552,22 @@ struct Masker {
     wrapped: Option<Wrapped>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Wrapped {
     Hex,
     Base64,
 }
 
 impl Masker {
-    /// Puts `line`, its secrets and what erk `found` in it masked, after `out`.
-    fn line(&mut self, line: &str, found: &[Found], out: &mut String) {
-        let (text, end) = line.strip_suffix('\n').map_or((line, ""), |text| (text, "\n"));
+    /// Adds the secrets of `line`, which is at `start` in the text, and what erk `found` in it, to `out`.
+    fn line(&mut self, line: &str, start: usize, found: &[Found], out: &mut Vec<Mark>) {
+        let text = line.strip_suffix('\n').unwrap_or(line);
         if text.len() < SHORTEST && found.is_empty() && !self.in_key && self.wrapped.is_none() {
-            out.push_str(line);
             return;
         }
+        let mut mark = |from: usize, to: usize, gone| {
+            out.push(Mark { range: start.saturating_add(from)..start.saturating_add(to), gone });
+        };
         let last = |what| text.rfind(what);
         // Whether a block that is open in this line is still open after it.
         let open = match (last("-----BEGIN"), last("-----END")) {
@@ -307,13 +577,15 @@ impl Masker {
         if self.in_key {
             self.in_key = open;
             self.hidden = open && (self.hidden || !text.trim().is_empty());
+            mark(0, line.len(), true);
             return;
         }
         let begin = text.find("-----BEGIN").filter(|at| text.get(*at..).is_some_and(|rest| rest.contains("PRIVATE KEY")));
         if let Some(at) = begin {
-            scrub_line(text.get(..at).unwrap_or_default(), found, out);
-            out.push_str(MASK);
-            out.push_str(end);
+            for (from, to) in secrets(text.get(..at).unwrap_or_default(), found) {
+                mark(from, to, false);
+            }
+            mark(at, text.len(), false);
             self.in_key = open;
             self.wrapped = None;
             return;
@@ -326,18 +598,19 @@ impl Masker {
             None => false,
         };
         if goes_on && !word.is_empty() {
-            out.push_str(MASK);
+            mark(0, text.len(), false);
         } else {
             let one_run = word.len() >= MIN_RUN && word.bytes().all(token_byte) && !runs(word).secret.is_empty();
             self.wrapped = one_run.then_some(if hex { Wrapped::Hex } else { Wrapped::Base64 });
-            scrub_line(text, found, out);
+            for (from, to) in secrets(text, found) {
+                mark(from, to, false);
+            }
         }
-        out.push_str(end);
     }
 }
 
-/// Puts one line, its secrets and what erk `found` in it masked, after `out`.
-fn scrub_line(line: &str, found: &[Found], out: &mut String) {
+/// The byte ranges of one line's secrets and of what erk `found` in it, in order; those that touch are one.
+fn secrets(line: &str, found: &[Found]) -> Vec<(usize, usize)> {
     let runs = runs(line);
     let mut masked = named_values(line);
     masked.extend(urls(line));
@@ -349,20 +622,14 @@ fn scrub_line(line: &str, found: &[Found], out: &mut String) {
         }
     }
     masked.sort_unstable();
-    let mut at = 0usize;
-    // Whether what is before `at` was masked: what follows at once is in the same mask.
-    let mut hidden = false;
+    let mut out: Vec<(usize, usize)> = Vec::new();
     for (start, end) in masked {
-        if end <= at {
-            continue;
+        match out.last_mut() {
+            Some((_, last)) if start <= *last => *last = end.max(*last),
+            _ => out.push((start, end)),
         }
-        if start > at || !hidden {
-            out.push_str(line.get(at..start).unwrap_or_default());
-            out.push_str(MASK);
-        }
-        (at, hidden) = (end, true);
     }
-    out.push_str(line.get(at..).unwrap_or_default());
+    out
 }
 
 /// Whether `b` can be part of a token: base64, its URL-safe kind, and `-`, `_`.
@@ -1186,8 +1453,8 @@ mod tests {
             " _RB_",
         ] {
             let line = part.repeat((1 << 20) / part.len());
-            let mut out = String::new();
-            Masker::default().line(&readable(line.as_bytes()), &[], &mut out);
+            let mut out = Vec::new();
+            Masker::default().line(&cleaned(line.as_bytes()).text, 0, &[], &mut out);
             // erk's own time is in proportion too, but many times the rules': a shorter line, for a debug build.
             let line = part.repeat((1 << 16) / part.len());
             assert!(scrub_tail(line.as_bytes(), 1_000).0.len() <= 1_000, "{part}");
@@ -1235,7 +1502,134 @@ mod tests {
                 start.elapsed()
             };
             println!("{size} bytes: best of 5 {:?}", (0..5).map(|_| once()).min().expect("five"));
+            let in_place = || {
+                let mut log = log.clone().into_bytes();
+                let start = std::time::Instant::now();
+                assert!(Masking::default().mask(&mut log, true, &|| false));
+                start.elapsed()
+            };
+            println!("{size} bytes in place: best of 5 {:?}", (0..5).map(|_| in_place()).min().expect("five"));
         }
+    }
+
+    /// `log` masked in place, all of it at once.
+    fn in_place(log: &[u8]) -> Vec<u8> {
+        let mut out = log.to_vec();
+        assert!(Masking::default().mask(&mut out, false, &|| false));
+        out
+    }
+
+    /// Masks `log` as two meks would, the first of which had only the bytes before `cut`.
+    fn in_two(log: &[u8], cut: usize) -> Vec<u8> {
+        let mut out = log[..cut].to_vec();
+        let mut masking = Masking::default();
+        assert!(masking.mask(&mut out, true, &|| false));
+        let text = serde_json::to_string(&masking).expect("json");
+        out.extend_from_slice(&log[cut..]);
+        assert!(serde_json::from_str::<Masking>(&text).expect("json").mask(&mut out, false, &|| false));
+        out
+    }
+
+    fn line_ends(log: &[u8]) -> Vec<usize> {
+        (0..log.len()).filter(|at| log[*at] == b'\n').collect()
+    }
+
+    #[test]
+    fn a_log_masked_in_place_keeps_every_other_byte_where_it_was() {
+        let log = b"\x1b[32mok\x1b[0m \xff a\xc3\xa9\nenv API_KEY=hunter2 done\r\nlast";
+        let shown = b"\x1b[32mok\x1b[0m \xff a\xc3\xa9\nenv API_KEY=******* done\r\nlast";
+        assert_eq!(in_place(log).escape_ascii().to_string(), shown.escape_ascii().to_string());
+        // What is invisible within a secret goes with it, and so does what no reader of the log would see.
+        let log = "env API_KEY=hun\x1b[0mter\u{200b}2 ok\n\x1b]0;a title\x07seen\n";
+        let shown = format!("env API_KEY={} ok\n\x1b]{}\x07seen\n", "*".repeat(14), "*".repeat(9));
+        assert_eq!(String::from_utf8(in_place(log.as_bytes())).expect("text"), shown);
+        for (line, secret) in shapes() {
+            let shown = String::from_utf8(in_place(line.as_bytes())).expect("text");
+            assert_eq!(shown.len(), line.len());
+            assert!(!shown.contains(&secret), "{secret} left in {shown}");
+        }
+    }
+
+    /// Wherever a deploy cuts the log, no more than three characters in a row of a secret are kept.
+    #[test]
+    fn a_secret_cut_in_two_anywhere_is_masked() {
+        let body = "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfnabcdefGHIJKL0123456789abcdefghijk\nshortendOfIt\n";
+        let key = format!("a key:\n-----BEGIN RSA PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\nafter it\n");
+        let logs = shapes().into_iter().map(|(line, secret)| (format!("first\n{line}\nlast line\n"), vec![secret]));
+        let secrets = body.lines().map(str::to_owned).collect();
+        let named = (
+            "password: |\n  hunter2secret\n  more2secret\nname: x\n".to_owned(),
+            vec!["hunter2secret".to_owned(), "more2secret".to_owned()],
+        );
+        for (log, secrets) in logs.chain([(key, secrets), named]) {
+            for cut in 0..=log.len() {
+                let out = in_two(log.as_bytes(), cut);
+                assert_eq!(line_ends(&out), line_ends(log.as_bytes()));
+                let out = String::from_utf8(out).expect("text");
+                assert_eq!(out.len(), log.len());
+                for secret in &secrets {
+                    let at = log.find(secret).expect("in the log");
+                    assert!(out[at..at + secret.len()].split('*').all(|kept| kept.len() <= 3), "cut at {cut}: {out}");
+                }
+                assert!(cut + 20 > log.len() || out.lines().last() == log.lines().last(), "cut at {cut}, the end is hidden: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_masked_in_pieces_is_masked_as_one() {
+        let filler = "   Compiling a crate that says nothing\n".repeat(PIECE / 39 - 2);
+        let body = "abcdefGHIJKLmnop\n".repeat(20);
+        let log = format!("{filler}-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n{filler}{filler}end\n");
+        let out = String::from_utf8(in_place(log.as_bytes())).expect("text");
+        assert_eq!(out.len(), log.len());
+        assert!(!out.contains("abcdef"));
+        assert!(out.ends_with(&format!("{filler}{filler}end\n")));
+    }
+
+    #[test]
+    fn what_cannot_be_judged_in_place_is_hidden_and_the_rest_goes_on() {
+        // Too late after the first piece.
+        let log = "a line of no matter\n".repeat(PIECE / 10);
+        let asked = std::cell::Cell::new(0);
+        let mut out = log.clone().into_bytes();
+        let mut masking = Masking::default();
+        let judged = masking.mask(&mut out, true, &|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        });
+        assert!(!judged);
+        let first = piece(log.as_bytes());
+        assert_eq!(&out[..first], &log.as_bytes()[..first]);
+        assert!(out[first..].iter().all(|b| matches!(b, b'*' | b'\n')));
+        assert_eq!(line_ends(&out), line_ends(log.as_bytes()));
+        // What comes later is judged again.
+        out.extend_from_slice(b"on TOKEN=abc\n");
+        assert!(masking.mask(&mut out, false, &|| false));
+        assert!(out.ends_with(b"\non TOKEN=***\n"));
+        // More hits than erk takes, in a line of their own piece.
+        let many = format!("{}\nplain\n", format!("ghp_{} ", "a1B2".repeat(9)).repeat(erk_scan::Limits::DEFAULT_MAX_HITS + 1));
+        let mut out = many.clone().into_bytes();
+        let judged = Masking::default().mask(&mut out, false, &|| false);
+        assert!(!judged, "erk takes more than that now");
+        assert!(out.ends_with(b"*\nplain\n"));
+    }
+
+    #[test]
+    fn a_log_whose_start_was_lost_hides_its_first_line() {
+        let mut log = b"ter2secret and so on\nplain\n".to_vec();
+        assert!(Masking::amid(0).mask(&mut log, false, &|| false));
+        assert_eq!(log, format!("{}\nplain\n", "*".repeat(20)).into_bytes());
+        let mut log = b"TOKEN=abc\nTOKEN=abc\n".to_vec();
+        assert!(Masking::after(10).mask(&mut log, false, &|| false));
+        assert_eq!(log, b"TOKEN=abc\nTOKEN=***\n");
+    }
+
+    #[test]
+    fn a_command_line_with_a_secret_is_known() {
+        assert!(!may_hold_secret("cargo test --workspace -- --nocapture"));
+        assert!(may_hold_secret("curl -H Authorization: Bearer hunter2 https://a.example"));
+        assert!(may_hold_secret("deploy --token hunter2"));
     }
 
     /// Properties (tear-pbt) over lines made of the pieces that masking looks at.
@@ -1309,6 +1703,19 @@ mod tests {
                 let (out, _) = scrub_tail(log.as_bytes(), max);
                 prop_assert!(out.len() <= max && !out.contains("Zq9"), "{log:?} gave {out:?}");
                 prop_assert!(!scrub(&log).contains("Zq9"), "{log:?}");
+            })
+            .check();
+        }
+
+        /// Nor in a log masked in place, which two meks did one after the other, and nothing in it moves.
+        #[test]
+        fn a_token_is_never_kept_in_place() {
+            let around = || gens::vec(gens::u64_range(0..=u64::MAX), 0..=24);
+            property((around(), around(), gens::u64_range(0..=400)), |_cx, (a, b, cut): (Vec<u64>, Vec<u64>, u64)| {
+                let log = format!("{} ghp_{} {}", text(&a), "Zq9".repeat(12), text(&b)).into_bytes();
+                let out = in_two(&log, usize::try_from(cut).expect("small").min(log.len()));
+                prop_assert!(out.len() == log.len() && !out.windows(3).any(|w| w == b"Zq9"), "{log:?} cut at {cut} gave {out:?}");
+                prop_assert!(out.iter().zip(&log).all(|(o, l)| o == l || (*o == b'*' && *l != b'\n')), "{log:?} gave {out:?}");
             })
             .check();
         }

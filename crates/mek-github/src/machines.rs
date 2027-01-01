@@ -12,7 +12,7 @@ use mek_core::cache::BoxFut;
 use mek_machines::dispatch::{Dispatcher, Done, Earlier, Request};
 use mek_machines::job::Spec;
 use mek_machines::provider::{List, Pool};
-use mek_machines::{RunState, RunnerDispatcher, Size, SweepError, Swept};
+use mek_machines::{Cents, RunState, RunnerDispatcher, Size, SweepError, Swept};
 use tokio::sync::watch;
 
 /// A boxed future that owns what it needs: a machine job outlives the call that started it.
@@ -40,6 +40,29 @@ pub trait Machines: Send + Sync + 'static {
     fn settle_earlier(&self, _tenant: String, _size: Size, _spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(std::future::ready(Ok(())))
     }
+
+    /// Goes on with a job an earlier mek dispatched, and never runs its command twice ([`Dispatcher::resume`]).
+    fn resume(&self, _job: Resumed) -> Running {
+        Box::pin(std::future::ready(Err("these machines can't go on with an earlier job".to_owned())))
+    }
+
+    /// Ends what is left of job `id`, whose answer is known, and gives its cost ([`Dispatcher::settle`]).
+    fn settle(&self, _id: String) -> BoxFuture<'static, Result<Cents, String>> {
+        Box::pin(std::future::ready(Ok(Cents::ZERO)))
+    }
+}
+
+/// A job an earlier mek dispatched, for [`Machines::resume`].
+pub struct Resumed {
+    pub tenant: String,
+    pub pool: Option<Pool>,
+    /// The job's name in its booking.
+    pub job: String,
+    pub size: Size,
+    /// The spec, with the job's id ([`booking_id`]).
+    pub spec: Spec,
+    /// Whether it may still start when no machine was made for it.
+    pub fresh: bool,
 }
 
 /// Tells the run of each job, by the job names of the bookings.
@@ -95,6 +118,20 @@ impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
         let (dispatcher, key) = (self.clone(), dispatch_key(spec, PLACE_FLY, size));
         Box::pin(async move { Dispatcher::settle_earlier(&dispatcher, &tenant, &key).await.map(drop).map_err(|e| e.to_string()) })
     }
+
+    fn resume(&self, job: Resumed) -> Running {
+        let dispatcher = self.clone();
+        Box::pin(async move {
+            let Resumed { tenant, pool, job, size, spec, fresh } = job;
+            let (id, key) = (spec.id.clone(), None);
+            Dispatcher::resume(&dispatcher, id, Request { key, tenant, job, size, spec, pool }, fresh).await.map_err(|e| e.to_string())
+        })
+    }
+
+    fn settle(&self, id: String) -> BoxFuture<'static, Result<Cents, String>> {
+        let dispatcher = self.clone();
+        Box::pin(async move { Dispatcher::settle(&dispatcher, &id).await.map_err(|e| e.to_string()) })
+    }
 }
 
 /// [`Machines`] that stop acting once `stopping` says so: what a job's task still does there (booking, starting,
@@ -117,18 +154,24 @@ impl Stoppable {
             std::future::pending::<()>().await;
         }
     }
-}
 
-impl Machines for Stoppable {
-    fn run(&self, tenant: String, pool: Option<Pool>, job: String, size: Size, spec: Spec) -> Running {
-        let (inner, stopping) = (self.inner.clone(), self.stopping.clone());
+    /// `work`, dropped where it is once `stopping` says to stop: its answer then never comes.
+    fn until_stopped<T: Send + 'static>(&self, work: impl Future<Output = T> + Send + 'static) -> BoxFuture<'static, T> {
+        let stopping = self.stopping.clone();
         Box::pin(async move {
             tokio::select! {
                 biased;
                 () = Stoppable::stopped(stopping) => std::future::pending().await,
-                done = async { inner.run(tenant, pool, job, size, spec).await } => done,
+                done = work => done,
             }
         })
+    }
+}
+
+impl Machines for Stoppable {
+    fn run(&self, tenant: String, pool: Option<Pool>, job: String, size: Size, spec: Spec) -> Running {
+        let inner = self.inner.clone();
+        self.until_stopped(async move { inner.run(tenant, pool, job, size, spec).await })
     }
 
     fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
@@ -140,14 +183,16 @@ impl Machines for Stoppable {
     }
 
     fn settle_earlier(&self, tenant: String, size: Size, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
-        let (settling, stopping) = (self.inner.settle_earlier(tenant, size, spec), self.stopping.clone());
-        Box::pin(async move {
-            tokio::select! {
-                biased;
-                () = Stoppable::stopped(stopping) => std::future::pending().await,
-                settled = settling => settled,
-            }
-        })
+        self.until_stopped(self.inner.settle_earlier(tenant, size, spec))
+    }
+
+    fn resume(&self, job: Resumed) -> Running {
+        let inner = self.inner.clone();
+        self.until_stopped(async move { inner.resume(job).await })
+    }
+
+    fn settle(&self, id: String) -> BoxFuture<'static, Result<Cents, String>> {
+        self.until_stopped(self.inner.settle(id))
     }
 }
 

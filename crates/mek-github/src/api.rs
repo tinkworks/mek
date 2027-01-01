@@ -283,7 +283,8 @@ fn conditional(path: &str) -> bool {
 /// `If-None-Match`, GitHub answers 304 when nothing changed, and a 304 counts nothing against the hour's
 /// budget (docs.github.com, "Rate limits for the REST API", conditional requests). GitHub checks the token
 /// before it compares tags, so an answer is only handed back to a caller GitHub let read it. At most
-/// [`Answers::MAX_BYTES`] of bodies are kept; the oldest go first.
+/// [`Answers::MAX_BYTES`] and [`Answers::MAX_ENTRIES`] answers are kept; the oldest go first. A caller of the
+/// GitHub-shaped API picks part of the URL, so the URL and the headers count too, not the body alone.
 #[derive(Default)]
 pub(crate) struct Answers(std::sync::Mutex<AnswersInner>);
 
@@ -295,8 +296,16 @@ pub(crate) struct AnswersInner {
 }
 
 impl Answers {
-    /// The bodies kept, at most: simee's largest reads are trees of a few MiB.
+    /// The bytes kept, at most: simee's largest reads are trees of a few MiB.
     const MAX_BYTES: usize = 32 << 20;
+    /// The answers kept, at most, however small they are.
+    const MAX_ENTRIES: usize = 4096;
+
+    /// What keeping `answer` takes: its key, which is held twice, its tag, headers and body.
+    fn size(key: &str, tag: &HeaderValue, answer: &Response) -> usize {
+        let headers = answer.headers.iter().map(|(name, value)| name.as_str().len().saturating_add(value.len()));
+        headers.chain([key.len(), key.len(), tag.len(), answer.body.len()]).fold(0, usize::saturating_add)
+    }
 
     fn tag(&self, key: &str) -> Option<HeaderValue> {
         mek_core::clock::lock(&self.0).by_key.get(key).map(|(tag, _)| tag.clone())
@@ -309,19 +318,19 @@ impl Answers {
     }
 
     fn keep(&self, key: String, tag: HeaderValue, answer: &Response) {
-        let size = answer.body.len();
+        let size = Self::size(&key, &tag, answer);
         if size > Self::MAX_BYTES {
             return;
         }
         let mut inner = mek_core::clock::lock(&self.0);
-        if let Some((_, old)) = inner.by_key.remove(&key) {
-            inner.bytes = inner.bytes.saturating_sub(old.body.len());
+        if let Some((tag, old)) = inner.by_key.remove(&key) {
+            inner.bytes = inner.bytes.saturating_sub(Self::size(&key, &tag, &old));
             inner.order.retain(|k| k != &key);
         }
-        while inner.bytes.saturating_add(size) > Self::MAX_BYTES {
+        while inner.bytes.saturating_add(size) > Self::MAX_BYTES || inner.order.len() >= Self::MAX_ENTRIES {
             let Some(oldest) = inner.order.pop_front() else { break };
-            if let Some((_, old)) = inner.by_key.remove(&oldest) {
-                inner.bytes = inner.bytes.saturating_sub(old.body.len());
+            if let Some((tag, old)) = inner.by_key.remove(&oldest) {
+                inner.bytes = inner.bytes.saturating_sub(Self::size(&oldest, &tag, &old));
             }
         }
         inner.bytes = inner.bytes.saturating_add(size);
@@ -1889,5 +1898,40 @@ mod tests {
         answers.keep("huge".to_owned(), tag, &Response { body: Bytes::from(vec![0; Answers::MAX_BYTES + 1]), ..big(3) });
         assert!(answers.kept("huge").is_none(), "one answer past the cap isn't kept");
         assert!(answers.kept("b").is_some());
+    }
+
+    /// Whoever asks picks part of the URL: small answers under ever new URLs must not pile up.
+    #[test]
+    fn small_answers_under_new_urls_stay_under_the_caps() {
+        let small = |header: usize| Response {
+            status: StatusCode::OK,
+            version: http::Version::HTTP_2,
+            headers: http::HeaderMap::from_iter([(header::LINK, HeaderValue::from_str(&"x".repeat(header)).expect("a header"))]),
+            body: Bytes::from_static(b"[]"),
+        };
+        let tag = HeaderValue::from_static("\"t\"");
+        let held = |answers: &Answers| {
+            let inner = mek_core::clock::lock(&answers.0);
+            let size: usize = inner.by_key.iter().map(|(key, (tag, answer))| Answers::size(key, tag, answer)).sum();
+            assert_eq!((inner.order.len(), inner.bytes), (inner.by_key.len(), size), "the count is what is kept");
+            (inner.by_key.len(), inner.bytes)
+        };
+        let answers = Answers::default();
+        for n in 0..Answers::MAX_ENTRIES + 10 {
+            answers.keep(format!("/pulls?head={n}"), tag.clone(), &small(0));
+        }
+        assert_eq!(held(&answers).0, Answers::MAX_ENTRIES);
+        assert!(answers.kept("/pulls?head=9").is_none() && answers.kept("/pulls?head=10").is_some(), "the oldest went");
+        // Asked again, it takes its own place and no other's.
+        answers.keep("/pulls?head=10".to_owned(), tag.clone(), &small(5));
+        assert!(held(&answers).0 == Answers::MAX_ENTRIES && answers.kept("/pulls?head=11").is_some());
+
+        // Long URLs and headers count, though the bodies are two bytes.
+        let (answers, part) = (Answers::default(), Answers::MAX_BYTES / 16);
+        for n in 0..20 {
+            answers.keep(format!("{n}{}", "k".repeat(part)), tag.clone(), &small(part));
+        }
+        let (kept, bytes) = held(&answers);
+        assert!(kept == 5 && bytes <= Answers::MAX_BYTES, "{kept} {bytes}");
     }
 }
