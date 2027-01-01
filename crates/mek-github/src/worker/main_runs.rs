@@ -5,8 +5,10 @@ use super::post::On;
 use crate::api::{Error, Sha};
 use crate::bisect::{self, Advanced, Bisected};
 use crate::queue::{Job, RunEvent};
+use crate::red_main::{self, RedMain, Reported};
 use mek_core::retry::{Sleeper, Verdict as Retry};
 use mek_runs::{MainRun, RunConclusion};
+use std::sync::atomic::AtomicBool;
 
 impl<S: Sleeper> Worker<S> {
     /// Records a run of the repository's default branch, if this run is on it, and logs what came of it. One that
@@ -36,10 +38,34 @@ impl<S: Sleeper> Worker<S> {
             .retry
             .run(|_| self.go_on_with_bisect(job, red, ended), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
             .await;
+        if let Ok(advanced) = &tried
+            && let Some(evidence) = bisect::evidence(red, advanced)
+        {
+            self.look_red_main(job, &evidence).await;
+        }
         match tried {
             Ok(Advanced::To { bisected, .. }) => tracing::info!(%repository, red, ?bisected, "bisected main's red run"),
             Ok(other) => tracing::info!(%repository, red, ?other, "nothing to bisect"),
             Err(error) => tracing::warn!(%repository, red, %error, "could not bisect main's red run (does its ci.yml take the inputs?)"),
+        }
+    }
+
+    /// Reports main's red run in its issue, and logs what came of it. Nothing else waits for it or fails with it.
+    async fn look_red_main(&self, job: &Job, red: &RedMain) {
+        let repository = &job.repository;
+        let unsaid = AtomicBool::new(false);
+        let tried = self
+            .retry
+            .run(
+                |_| self.report_red_main(job.installation, repository, red, &unsaid),
+                |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop },
+            )
+            .await;
+        match tried {
+            Ok(reported) => tracing::info!(%repository, red = red.run, ?reported, "reported main's red run"),
+            Err(error) => {
+                tracing::warn!(%repository, red = red.run, %error, "no issue for main's red run (may the App write to Issues?)");
+            }
         }
     }
 
@@ -92,15 +118,17 @@ impl<S: Sleeper> Worker<S> {
         crate::bisect::step(&self.github, &*self.main_runs, installation, repository, run, progress).await
     }
 
-    /// Opens an issue for main's red run with the evidence, or comments on the one open for its cause
-    /// (`red_main.rs`). Nothing calls it on its own yet: the App may not write to Issues.
-    pub async fn report_red_main(
+    /// Opens an issue for main's red run with the evidence, or comments on the one main has since it was last green
+    /// (`red_main.rs`), one at a time: two runs that end together are one issue.
+    pub(crate) async fn report_red_main(
         &self,
         installation: u64,
         repository: &crate::Repository,
-        red: &crate::RedMain,
-    ) -> Result<crate::Reported, Error> {
-        crate::red_main::report(&self.github, installation, repository, red).await
+        red: &RedMain,
+        unsaid: &AtomicBool,
+    ) -> Result<Reported, Error> {
+        let _alone = self.reporting.lock().await;
+        red_main::report(&self.github, &*self.main_runs, installation, repository, red, unsaid).await
     }
 }
 
@@ -261,6 +289,92 @@ mod tests {
         assert_eq!((main.tested(), main.github.checks().len()), (vec![json!(sha(3))], 0));
         main.test_ends("success").await;
         assert_eq!(main.github.checks().len(), 1, "run again on GitHub, it goes on");
+    }
+
+    /// #41's "Done when": a red main gets one issue, with the merge the bisect named, and each later red run is added
+    /// to it, also once it is closed. Until the bisect has its answer there is none.
+    #[tokio::test]
+    async fn a_red_main_gets_one_issue_and_later_red_runs_are_comments() {
+        let mut main = Main::green(6).await;
+        main.ends(2, 4, "failure").await;
+        main.ends(3, 5, "failure").await;
+        main.test_ends("failure").await;
+        assert_eq!(main.github.issues(), Vec::<Value>::new(), "no answer yet");
+        main.github.merged_as(&sha(3), 12);
+        main.github.failed_logs(2, "2027-01-01T18:48:39.1828670Z error[E0308]: cc @someone\n");
+        main.test_ends("success").await;
+        let issues = main.github.issues();
+        let [issue] = issues.as_slice() else { panic!("one issue: {issues:?}") };
+        assert_eq!(issue["title"], format!("Main is red: rust broke at {}", &sha(3)[..12]));
+        let body = issue["body"].as_str().expect("a body");
+        assert!(body.contains(&format!("names the merge `{}`, from [#12]", sha(3))), "{body}");
+        assert!(body.contains("\nerror[E0308]: cc ＠someone\n"), "{body}");
+        for test in main.github.tests() {
+            assert!(body.contains(test["html_url"].as_str().expect("a page")), "{body}");
+        }
+        main.restart();
+        main.github.close_issue(1000);
+        main.ends(4, 6, "failure").await;
+        main.ends(4, 6, "failure").await;
+        main.test_ends("success").await;
+        let issues = main.github.issues();
+        assert_eq!((issues.len(), issues[0]["comments"].as_array().map(Vec::len)), (1, Some(1)), "{issues:?}");
+    }
+
+    /// Regression (review of #41): the comment came before the edit that records the run, so each retry of a failed
+    /// edit commented again.
+    #[tokio::test]
+    async fn a_failed_edit_or_comment_never_makes_two_comments() {
+        const EDIT: &str = "PATCH /repos/octo/repo/issues/1000";
+        const COMMENT: &str = "POST /repos/octo/repo/issues/1000/comments";
+        let comments = |main: &Main| main.github.issues()[0]["comments"].as_array().map(Vec::len);
+        let main = Main::green(6).await;
+        main.ends(2, 2, "failure").await;
+        main.github.trouble(Trouble::BrokenRequest(EDIT));
+        main.ends(3, 2, "failure").await;
+        assert_eq!(comments(&main), Some(0), "every try failed at the edit");
+        main.github.unbreak();
+        main.ends(3, 2, "failure").await;
+        assert_eq!(comments(&main), Some(1), "the event sent again");
+        main.github.trouble(Trouble::LostAfter(EDIT));
+        main.ends(4, 2, "failure").await;
+        assert_eq!(comments(&main), Some(2), "the edit's answer was lost, not its comment");
+        main.github.trouble(Trouble::LostAfter(COMMENT));
+        main.ends(5, 2, "failure").await;
+        assert_eq!(comments(&main), Some(3), "the comment's answer was lost");
+    }
+
+    /// Main is red, green, then red again: two issues.
+    #[tokio::test]
+    async fn a_red_main_after_a_green_one_gets_an_issue_of_its_own() {
+        let main = Main::green(5).await;
+        main.ends(2, 2, "failure").await;
+        main.ends(3, 3, "success").await;
+        main.ends(2, 2, "failure").await;
+        assert_eq!(main.github.issues().len(), 1);
+        main.ends(4, 4, "failure").await;
+        let issues = main.github.issues();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0]["comments"], json!([]));
+    }
+
+    /// The fix passed before the bisect of the red run had its answer.
+    #[tokio::test]
+    async fn a_main_that_passed_meanwhile_gets_no_issue() {
+        let main = Main::green(4).await;
+        main.ends(2, 3, "failure").await;
+        main.ends(3, 4, "success").await;
+        main.test_ends("failure").await;
+        assert_eq!((main.github.checks().len(), main.github.issues().len()), (1, 0));
+    }
+
+    /// An installation that hasn't accepted Issues write: GitHub gives no token for it, and the check is there.
+    #[tokio::test]
+    async fn without_the_permission_the_check_is_posted_and_no_issue() {
+        let main = Main::green(2).await;
+        main.github.refuse_issues_token();
+        main.ends(2, 2, "failure").await;
+        assert_eq!((main.github.checks().len(), main.github.issues().len()), (1, 0));
     }
 
     /// A test's run is never one of main's: it is on the default branch, at its newest commit.

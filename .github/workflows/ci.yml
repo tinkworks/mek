@@ -3,8 +3,8 @@ name: CI
 # every other run, which keeps GitHub's own name.
 run-name: "${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}"
 
-# Three jobs: `rust` (format, lint, test), `policy` (what needs no compiling) and `ci`, the one to
-# require. What was cut from the template, and what to run by hand instead: docs/ci.md.
+# Four jobs: `rust` (the tests), `lint` (format, clippy, docs), `policy` (what needs no compiling) and `ci`, the one
+# to require. What was cut from the template, and what to run by hand instead: docs/ci.md.
 #
 # This runs a stranger's code on every pull request from a fork, so it uses no secret, no
 # environment and a read-only token (the e2e test a_fork_reaches_no_secret_and_no_environment).
@@ -24,7 +24,7 @@ on:
         description: The one job to run, or all.
         type: choice
         default: all
-        options: [all, rust, policy]
+        options: [all, rust, lint, policy]
       ref:
         description: The full commit id to test. Empty means the branch's newest.
       test:
@@ -50,7 +50,7 @@ env:
 jobs:
   # Job ids are the names of checks in ci-verdict.toml: `ci` compares what they did with the plan.
   rust:
-    if: ${{ inputs.job != 'policy' }}
+    if: ${{ inputs.job != 'policy' && inputs.job != 'lint' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -71,8 +71,6 @@ jobs:
       # In the background: pulled and ready by the time the tests are built.
       - if: steps.plan.outputs.rust == 'true'
         run: scripts/ci/services.sh start 17
-      - if: steps.plan.outputs.rust == 'true' && !inputs.test
-        run: cargo fmt --all --check
       - id: tools
         if: steps.plan.outputs.rust == 'true'
         run: echo "list=$(scripts/ci/tools.sh install-action cargo-nextest)" >> "$GITHUB_OUTPUT"
@@ -80,19 +78,8 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: ${{ steps.tools.outputs.list }}
-      # ci-setup recover: a broken cache gets its narrow fix and one retry (docs/ci.md).
-      - name: Clippy, default features
-        if: steps.plan.outputs.rust == 'true' && !inputs.test
-        run: scripts/ci/ci-setup.sh recover -- cargo clippy --locked --all-targets --profile ci -- -D warnings
-      - name: Clippy, all features
-        if: steps.plan.outputs.rust == 'true' && !inputs.test
-        run: scripts/ci/ci-setup.sh recover -- cargo clippy --locked --all-targets --all-features --profile ci -- -D warnings
-      # Doctests are off, so this is what finds a broken link in the docs.
-      - name: Docs
-        if: steps.plan.outputs.rust == 'true' && !inputs.test
-        run: scripts/ci/ci-setup.sh recover -- cargo doc --locked --workspace --no-deps --all-features --profile ci
-        env:
-          RUSTDOCFLAGS: -D warnings
+      # `ci-setup.sh recover`: a broken cache gets its narrow fix and one retry (docs/ci.md).
+      #
       # The fakes, and the data layer on an embedded pgmem server (feature `postgres`). Property tests use a fixed seed, so a result is reproducible.
       # leak-check.sh fails a run that leaves a test directory or process behind.
       - name: Tests
@@ -154,9 +141,54 @@ jobs:
           path: ${{ steps.setup.outputs.deps-path }}
           key: ${{ steps.setup.outputs.deps-key }}
 
+  # Beside `rust`, not before its tests: clippy and docs read only the dependencies' metadata, and the tests compile
+  # mek's crates themselves, so the two jobs repeat no work of each other's (docs/ci.md).
+  lint:
+    if: ${{ inputs.job != 'rust' && inputs.job != 'policy' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
+        id: setup
+        with:
+          sha: ${{ inputs.ref }}
+          fetch-depth: 2
+      # What `rust` needs, this needs too: one check in ci-verdict.toml (scripts/ci/verdict.sh).
+      - id: plan
+        run: scripts/ci/verdict.sh plan --check rust
+        env:
+          EVENT: ${{ github.event_name }}
+          PINNED_DIR: ${{ runner.temp }}/tools
+      - if: steps.plan.outputs.rust == 'true'
+        run: cargo fmt --all --check
+      # ci-setup recover: a broken cache gets its narrow fix and one retry (docs/ci.md).
+      - name: Clippy, default features
+        if: steps.plan.outputs.rust == 'true'
+        run: scripts/ci/ci-setup.sh recover -- cargo clippy --locked --all-targets --profile ci -- -D warnings
+      - name: Clippy, all features
+        if: steps.plan.outputs.rust == 'true'
+        run: scripts/ci/ci-setup.sh recover -- cargo clippy --locked --all-targets --all-features --profile ci -- -D warnings
+      # Doctests are off, so this is what finds a broken link in the docs.
+      - name: Docs
+        if: steps.plan.outputs.rust == 'true'
+        run: scripts/ci/ci-setup.sh recover -- cargo doc --locked --workspace --no-deps --all-features --profile ci
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # As in `rust`, which saves the toolchain.
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        run: |
+          cargo clean --workspace --profile ci
+          rm -rf target/doc
+          du -sh target
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.deps-path }}
+          key: ${{ steps.setup.outputs.deps-key }}
+
   # Nothing here compiles the workspace.
   policy:
-    if: ${{ inputs.job != 'rust' }}
+    if: ${{ inputs.job != 'rust' && inputs.job != 'lint' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -217,7 +249,7 @@ jobs:
   ci:
     name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}
     if: always()
-    needs: [rust, policy]
+    needs: [rust, lint, policy]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

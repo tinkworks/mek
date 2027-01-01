@@ -295,6 +295,19 @@ pub fn worktree_id(worktree: &Path) -> Result<String, Error> {
 
 /// The repository as `owner/name`, from the git remote: `upstream`, else `origin`, else the only one.
 pub fn remote_repo(worktree: &Path) -> Result<String, Error> {
+    let url = remote_url(worktree)?;
+    repo_from_url(&url).ok_or_else(|| Error::Usage(format!("the remote's URL isn't OWNER/NAME: {url}")))
+}
+
+/// Whether the remote that [`remote_repo`] reads is on GitHub. An ssh alias for it isn't known to be. This finds a mix-up
+/// of hosts; it doesn't make a checkout's code safe to build.
+pub fn remote_is_github(worktree: &Path) -> Result<bool, Error> {
+    let url = remote_url(worktree)?;
+    let github = |host: &str| ["github.com", "www.github.com", "ssh.github.com"].iter().any(|g| host.eq_ignore_ascii_case(g));
+    Ok(host_from_url(&url).is_some_and(github))
+}
+
+fn remote_url(worktree: &Path) -> Result<String, Error> {
     let remotes = git_text(worktree, &["remote"])?;
     let names: Vec<&str> = remotes.lines().collect();
     let pick = names
@@ -306,8 +319,22 @@ pub fn remote_repo(worktree: &Path) -> Result<String, Error> {
     let Some(name) = pick else {
         return Err(Error::Usage("no git remote, and --repo wasn't given; set --repo OWNER/NAME".into()));
     };
-    let url = git_text(worktree, &["remote", "get-url", name])?;
-    repo_from_url(&url).ok_or_else(|| Error::Usage(format!("the remote's URL isn't OWNER/NAME: {url}")))
+    git_text(worktree, &["remote", "get-url", name])
+}
+
+/// The host of a remote URL, without a user or a port. Git reads `git@host:path` up to the first colon. None for a URL
+/// whose host git may read in another way: it ends the host at a `?` or `#`, and decodes `%2F`.
+fn host_from_url(url: &str) -> Option<&str> {
+    let authority = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next()?,
+        None => url.split_once(':')?.0,
+    };
+    if !authority.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@".contains(&b)) {
+        return None;
+    }
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = host.split_once(':').map_or(host, |(host, _)| host);
+    (!host.is_empty()).then_some(host)
 }
 
 /// Reads `owner/name` from a remote URL, in any form git takes.
@@ -632,6 +659,27 @@ mod tests {
     use mek_core::retry::Instant;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_remotes_host_is_read_in_any_form_git_takes() {
+        for (url, host) in [
+            ("https://github.com/acme/widgets.git", Some("github.com")),
+            ("https://user@GitHub.com/acme/widgets", Some("GitHub.com")),
+            ("ssh://git@github.com:22/acme/widgets.git", Some("github.com")),
+            ("git@github.com:acme/widgets.git", Some("github.com")),
+            ("https://github.com@elsewhere.example/acme/widgets", Some("elsewhere.example")),
+            ("https://elsewhere.example/github.com/widgets", Some("elsewhere.example")),
+            ("ssh://git@ssh.github.com:443/acme/widgets.git", Some("ssh.github.com")),
+            // Git connects to elsewhere.example for each of these.
+            ("https://elsewhere.example?@github.com/acme/widgets", None),
+            ("https://elsewhere.example#@github.com/acme/widgets", None),
+            ("ssh://elsewhere.example%2Fx@github.com/acme/widgets", None),
+            ("/srv/git/widgets.git", None),
+            ("file:///srv/git/widgets.git", None),
+        ] {
+            assert_eq!(host_from_url(url), host, "{url}");
+        }
+    }
 
     /// A transport that records what was sent and answers `missing` from a script.
     #[derive(Default)]

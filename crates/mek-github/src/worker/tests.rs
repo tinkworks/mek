@@ -896,6 +896,8 @@ async fn test_runs_on_a_machine_and_its_report_is_the_check() {
 struct Scripted {
     ending: fn(&mek_machines::job::Spec) -> Option<mek_machines::job::Ending>,
     specs: std::sync::Mutex<Vec<mek_machines::job::Spec>>,
+    /// The warm slot each of `specs` may take.
+    pools: std::sync::Mutex<Vec<Option<mek_machines::provider::Pool>>>,
     /// Once set, every machine fails with a log of 100,000 bytes.
     loud: std::sync::atomic::AtomicBool,
 }
@@ -904,11 +906,12 @@ impl crate::Machines for Scripted {
     fn run(
         &self,
         _tenant: String,
-        _pool: Option<mek_machines::provider::Pool>,
+        pool: Option<mek_machines::provider::Pool>,
         _job: String,
         _size: mek_machines::Size,
         spec: mek_machines::job::Spec,
     ) -> crate::Running {
+        mek_core::clock::lock(&self.pools).push(pool);
         let loud = self.loud.load(std::sync::atomic::Ordering::SeqCst);
         let ending = if loud { Some(mek_machines::job::Ending::Failed) } else { (self.ending)(&spec) };
         mek_core::clock::lock(&self.specs).push(spec);
@@ -962,7 +965,8 @@ fn archiving_app(
         };
         app.worker.fetch_cache = Some(Arc::new(mek_machines::store::Bucket::from_env(env).expect("a bucket")));
     }
-    let machines = Arc::new(Scripted { ending, specs: std::sync::Mutex::default(), loud: false.into() });
+    let machines =
+        Arc::new(Scripted { ending, specs: std::sync::Mutex::default(), pools: std::sync::Mutex::default(), loud: false.into() });
     app.worker.machines = Some(machines.clone());
     (app, machines)
 }
@@ -983,6 +987,11 @@ async fn a_partitioned_test_builds_once_and_its_shares_run_from_the_archive() {
     let put = specs[0].handoff.as_ref().and_then(|h| h.put.as_deref()).expect("the build puts the archive");
     assert!(put.contains(&format!("/handoff/octo/repo/{}/", sha(9))), "{put}");
     assert!(specs[0].handoff.as_ref().is_some_and(|h| h.get.is_none() && h.path == "mek-tests.tar.zst"));
+    assert!(specs.iter().all(|s| s.handoff.as_ref().is_some_and(|h| h.root.as_deref() == Some("/cache"))), "one place on every machine");
+    let pools = mek_core::clock::lock(&machines.pools).clone();
+    let kind = pools[0].as_ref().map(|p| (p.repo.as_str(), p.kind.as_str()));
+    assert_eq!(kind, Some(("octo/repo", "test")), "the build takes the slot a whole `test()` keeps warm");
+    assert_eq!(pools[1..], [None, None], "a share takes no slot");
     assert!(specs[0].argv.windows(2).any(|w| w == ["--archive-file", "~/mek-tests.tar.zst"]), "{:?}", specs[0].argv);
     let mut shares = Vec::new();
     for run in &specs[1..] {
@@ -1295,8 +1304,12 @@ async fn a_fork_or_a_merge_group_gets_no_archive_build_and_no_share() {
     assert!(app.named().contains(&"mek failure".to_owned()), "{:?}", app.named());
     let mut app = group_app(&lockfile("three"));
     app.github.file_at(&sha(3), crate::pipeline::FILE, TWO_SHARES);
-    let machines =
-        Arc::new(Scripted { ending: |_| Some(mek_machines::job::Ending::Passed), specs: std::sync::Mutex::default(), loud: false.into() });
+    let machines = Arc::new(Scripted {
+        ending: |_| Some(mek_machines::job::Ending::Passed),
+        specs: std::sync::Mutex::default(),
+        pools: std::sync::Mutex::default(),
+        loud: false.into(),
+    });
     app.worker.machines = Some(machines.clone());
     app.worker.fetch_cache = Some(Arc::new(
         mek_machines::store::Bucket::from_env(|n| {
@@ -3632,6 +3645,24 @@ async fn the_real_pipeline_holds_repo_rules_and_gates_lockrules_on_rust() {
     assert_eq!(app.started("mek / lockRules").1, "neutral", "{:?}", app.named());
     assert_eq!(app.started("mek / nagz").1, "neutral", "{:?}", app.named());
     assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
+}
+
+/// The first pipeline that README.md shows passes as it is written there, with its jobs skipped for a change to docs alone.
+#[tokio::test]
+async fn the_readmes_first_pipeline_runs() {
+    let readme = include_str!("../../mek-README");
+    let (_, section) = readme.split_once("## A first pipeline\n").expect("README has the section");
+    let (_, after) = section.split_once("```js\n").expect("the section has a pipeline");
+    let (pipeline, _) = after.split_once("```").expect("the pipeline ends");
+    for (changed, lock_rules) in [("docs/guide.md", "neutral"), ("Cargo.lock", "success"), (crate::pipeline::FILE, "success")] {
+        let app = pipeline_app(pipeline, &lockfile("three"));
+        app.github.changed(5, &[(changed, None)]);
+        app.deliver("opened");
+        app.work().await;
+        let (_, result, text) = app.started("mek / lockRules");
+        assert_eq!(result, lock_rules, "{changed}: {text}");
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{changed}: {:?}", app.named());
+    }
 }
 
 /// Places this repository's `repo-rules.toml`, and the files that satisfy it, at the fake's commits.

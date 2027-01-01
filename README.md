@@ -51,7 +51,45 @@ How the tools mek links release, from the newest green `main`: [docs/releasing.m
 How it is hosted, what a stranger can reach, and the one-time setup:
 [docs/hosting.md](docs/hosting.md).
 
+## A first pipeline
+
+The repository needs a mek server ([one-time setup](docs/hosting.md#one-time-setup)). Its GitHub App has to be installed
+on the repository, and `MEK_GITHUB_REPOSITORIES` has to name it: mek ignores any other
+([switching it on](docs/hosting.md#switching-it-on)). Then add `mek/pull-request.js` on a branch and open a pull request. This
+one is for a Rust project, and starts no machine:
+
+```js
+const { rust } = await plan({
+  full: ["mek/**"], // a change here runs every check, and so does a file that nothing below covers
+  nothing: ["*.md", "docs/**"],
+  check: { rust: { paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock"] } },
+});
+
+await Promise.all([
+  lockRules({ when: rust }), // what changed in Cargo.lock
+  nagz({ when: rust }), // lints every Rust file without compiling; warnings fail
+]);
+```
+
+A check named `mek` appears on the pull request, with a row for each job. From a branch in the repository the file
+is used as the pull request leaves it, so you see what it does before you merge it. To compile and test, add
+`lint({ when: rust })` and `test({ when: rust })`. They need [machines](docs/machines.md), which the server starts only
+with their settings and a [monthly limit](docs/hosting.md#monthly-limits). Everything that a pipeline can call:
+[docs/design.md](docs/design.md#what-a-pipeline-can-call).
+
+## The command line
+
+```bash
+cargo install --locked --git https://github.com/tinkworks/mek mek
+gh auth login      # mek asks GitHub with gh's token
+mek run list       # in a checkout: its newest GitHub Actions runs; `mek run why <run>` says why one is red
+```
+
+It doesn't show the runs of pipelines yet: those are in the `mek` check and the app.
+
 ## Quick start
+
+To run the server from this checkout:
 
 ```bash
 cargo run -p mek -- serve                             # http://127.0.0.1:8080, no database
@@ -93,7 +131,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek jobs ping\|counts\|work` | enqueue a ping on a `mek serve --jobs` through its internal address (`--server`, `MEK_INTERNAL_ADDR`); count and run background jobs |
 | `mek get`, `mek loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
 | `mek cert` | self-signed certificates for development |
-| `mek grotz login` | let this checkout's Bazel use a tenant's grotz: writes the address and key that grotz's `tenant.sh` keeps on this computer to `user.bazelrc`, which git must ignore, and prints neither (`--tenant`, `--client laptop\|lane`, `--output FILE`; [docs/bazel.md](docs/bazel.md#using-grotz)) |
+| `mek grotz login` | let this checkout's Bazel use its repository's grotz: writes the address and key that `grotz tenant show` gives on this computer to `user.bazelrc`, which git must ignore, and prints neither (`--tenant` for another, or for one that grotz's `tenant.sh` made, `--client laptop\|lane`, `--output FILE`; [docs/bazel.md](docs/bazel.md#using-grotz)) |
 | `mek grotz assign` | for mek's operator, where the server runs: make a grotz app a tenant's own and its `grotz` setting (`--tenant`, then `--app APP`, or `--shared` for the one `GROTZ_APP` names; it never prints the name; [docs/settings.md](docs/settings.md#whose-a-grotz-name-is)) |
 | `mek hook keygen\|pre\|post` | the agent harness's hooks: sign a record of each edit and send it to mek's provenance log (`--key`, `--server`) |
 | `mek settings list\|get\|set\|delete\|log` | the settings mek's server stores for a repository (`-R OWNER/NAME`) or a tenant (`--owner OWNER`), and who changed them; the token is `MEK_TOKEN` |

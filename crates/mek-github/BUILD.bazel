@@ -4,7 +4,7 @@ exports_files(["Cargo.toml"])
 
 mek_library(
     name = "mek-github",
-    # lock.rs's and nagz.rs's tests include_str! the workspace lock, and worker/tests.rs's this repository's rules and
+    # lock.rs's and nagz.rs's tests include_str! the workspace lock, and worker/tests.rs's this repository's rules, README and
     # pipeline (with ci-verdict.toml to pin the plan), through these links, so all are in the package.
     compile_data = [
         "ci-verdict.toml",
@@ -19,6 +19,7 @@ mek_library(
         "machine/tools.sha256",
         "machine/tools.txt",
         "machine/unnamed-package.sh",
+        "mek-README",
         "mek-pull-request.js",
         "repo-rules.toml",
         "workspace-Cargo.lock",
@@ -26,6 +27,8 @@ mek_library(
     # The e2e suite uses the fake; Cargo turns this on for every test build too.
     crate_features = ["fake"],
     dev_deps = ["//crates/mek-testkit"],
+    # Over 600 tests that take a minute of CPU between them: on a busy build machine they pass 60 s, with no test slow.
+    test_timeout = "moderate",
     deps = [
         "//crates/mek-client",
         "//crates/mek-core",

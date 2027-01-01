@@ -1651,9 +1651,9 @@ impl Context<'_> {
         let bucket = self.fetch_cache.as_deref()?;
         let archived = commands::archived(&job.function, options_of(&job.arguments)).ok().flatten()?;
         let workspace = workspace(&job.arguments).unwrap_or_default();
-        // An archive built with other packages isn't this one.
-        let group =
-            format!("{} packages:{}", archived.group, mek_core::packages::text(&mek_core::packages::seen(self.packages.as_deref())));
+        // An archive built with other packages isn't this one, nor is one whose paths lead elsewhere, as an earlier mek's did.
+        let packages = mek_core::packages::text(&mek_core::packages::seen(self.packages.as_deref()));
+        let group = format!("{} packages:{packages} root:{}", archived.group, mek_machines::slots::MOUNT);
         let key = archive::key(&group, self.merge.as_str(), &workspace, self.round);
         // Lives from the build's start to the last share's, wherever it waits for a machine: both limits and the boot.
         let life = fetch::url_life(std::time::Duration::from_secs(archived.build.limit_secs.saturating_add(archived.run.limit_secs)));
@@ -1662,8 +1662,8 @@ impl Context<'_> {
         let build = Spec { handoff: Some(put), ..self.spec(&job.function, &job.arguments, archived.build) };
         let run = Spec { handoff: Some(get), ..self.spec(&job.function, &job.arguments, archived.run) };
         let fallback = self.spec(&job.function, &job.arguments, commands::command(&job.function, options_of(&job.arguments)).ok()?);
-        let fallback_pool = pool_for(&self.repository, &job.function, &job.arguments);
-        Some(archive::Plan { key, build, run, fallback, fallback_pool, head, mint: self.mint.clone() })
+        let pool = pool_for(&self.repository, &job.function, &job.arguments);
+        Some(archive::Plan { key, build, run, fallback, pool, head, mint: self.mint.clone() })
     }
 
     /// The fetch phase's cache under `key` holding `paths` (relative to the job's home), when mek has a bucket: a pull
