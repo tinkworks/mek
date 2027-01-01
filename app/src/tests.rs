@@ -1194,6 +1194,87 @@ fn the_pipeline_graph_inspects_folds_and_zooms_in_place() {
     assert!(rt.state.pipe_slowest);
 }
 
+/// The arrow keys move the pipeline graph, from the graph or a node in it. A modified arrow and
+/// the pane chord's arrow are not the graph's.
+#[test]
+fn the_arrow_keys_pan_the_pipeline_graph() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.update(|s, tx| s.go_at(Scope::Repo, "pipeline", tx));
+    settle(&mut rt);
+    let press = |rt: &mut Runtime<State>, key: Key, mods: Mods| {
+        rt.key(KeyEvent { key, mods });
+        settle(rt);
+    };
+    let node = |rt: &Runtime<State>| {
+        let r = rect(rt, "node-test-postgres").expect("the node");
+        (r[0], r[1])
+    };
+    rt.click("node-test-postgres");
+    settle(&mut rt);
+    assert!(rt.state.pipe.is_none(), "pressing a node leaves the fitted view");
+    let start = node(&rt);
+    press(&mut rt, Key::Left, Mods::default());
+    let left = node(&rt);
+    assert!(left.0 > start.0 && left.1 == start.1, "the view goes left: {start:?} {left:?}");
+    press(&mut rt, Key::Right, Mods::default());
+    press(&mut rt, Key::Up, Mods::default());
+    let up = node(&rt);
+    assert!(up.0 == start.0 && up.1 > start.1, "the view goes up: {start:?} {up:?}");
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(node(&rt), start);
+    let camera = rt.state.pipe;
+    press(&mut rt, Key::Right, Mods { cmd: true, ..Mods::default() });
+    assert_eq!(rt.state.pipe, camera, "a modified arrow is not the graph's");
+    press(&mut rt, Key::Text("\\".into()), Mods { cmd: true, ..Mods::default() });
+    press(&mut rt, Key::Right, Mods::default());
+    assert_eq!(rt.state.pipe, camera, "the chord's arrow splits the pane");
+    assert_eq!(rt.state.panes.len(), 2);
+}
+
+/// Two fingers on a touch screen zoom the pipeline graph about the point between them and move
+/// it together. Ctrl with the wheel, which a host sends as a pinch, zooms too.
+#[test]
+fn a_pinch_zooms_the_pipeline_graph() {
+    use rune::{MagnifyEvent, TouchPhase};
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.update(|s, tx| s.go_at(Scope::Repo, "pipeline", tx));
+    settle(&mut rt);
+    let [gx, gy, gw, gh] = rect(&rt, "pipeline-graph").expect("the graph");
+    let (x, y) = (gx + gw / 2.0, gy + gh / 2.0);
+    let width = |rt: &Runtime<State>| rect(rt, "node-build").expect("the node")[2];
+    let start = width(&rt);
+    rt.touch(1, TouchPhase::Started, x - 40.0, y, 0.0);
+    rt.touch(2, TouchPhase::Started, x + 40.0, y, 0.01);
+    rt.touch(1, TouchPhase::Moved, x - 90.0, y, 0.02);
+    rt.touch(2, TouchPhase::Moved, x + 90.0, y, 0.02);
+    settle(&mut rt);
+    let spread = width(&rt);
+    assert!(spread > start * 1.5, "spreading zooms in: {start} {spread}");
+    rt.touch(1, TouchPhase::Moved, x - 50.0, y, 0.04);
+    rt.touch(2, TouchPhase::Moved, x + 50.0, y, 0.04);
+    rt.touch(1, TouchPhase::Ended, x - 50.0, y, 0.05);
+    rt.touch(2, TouchPhase::Ended, x + 50.0, y, 0.05);
+    settle(&mut rt);
+    let pinched = width(&rt);
+    assert!(pinched < spread, "pinching zooms out: {spread} {pinched}");
+    rt.click("zoom-fit");
+    settle(&mut rt);
+    let at = |rt: &Runtime<State>| rect(rt, "node-build").expect("the node");
+    let before = at(&rt);
+    rt.touch(1, TouchPhase::Started, x - 40.0, y, 1.0);
+    rt.touch(2, TouchPhase::Started, x + 40.0, y, 1.01);
+    rt.touch(1, TouchPhase::Moved, x - 10.0, y, 1.02);
+    rt.touch(2, TouchPhase::Moved, x + 70.0, y, 1.02);
+    rt.touch(1, TouchPhase::Ended, x - 10.0, y, 1.05);
+    rt.touch(2, TouchPhase::Ended, x + 70.0, y, 1.05);
+    settle(&mut rt);
+    let after = at(&rt);
+    assert!(after[0] > before[0] && after[2] == before[2], "two fingers move it: {before:?} {after:?}");
+    rt.magnify_event(MagnifyEvent::new(0.2).wheel(true).at(x, y));
+    settle(&mut rt);
+    assert!(at(&rt)[2] > after[2], "Ctrl with the wheel zooms");
+}
+
 /// The breadcrumb names org, directory and repository, each a way to its scope; with
 /// directories hidden it skips them and the switcher searches.
 #[test]

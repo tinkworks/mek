@@ -1,4 +1,4 @@
-//! Postgres [`Store`], over `mek-db`'s pool (migration `000040_issues`). An import moves its repository's row of
+//! Postgres [`Store`], over `mek-db`'s pool (migration `000041_issues`). An import moves its repository's row of
 //! `mek_issue_sync` from where it asked, and writes its issues in the same transaction: of two at once, the second
 //! waits for that row, finds it moved and writes nothing.
 

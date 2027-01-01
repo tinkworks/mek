@@ -22,6 +22,7 @@ otel = ["mek-telemetry/otel", "mek-server/otel", "mek-client/otel"]
 # Postgres migrations, job store and readiness probe (`--database-url`).
 postgres = [
     "mek-accounts/postgres",
+    "mek-agents/postgres",
     "mek-db/postgres",
     "mek-git/postgres",
     "mek-issues/postgres",
@@ -56,6 +57,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 mek-accounts.workspace = true
+mek-agents.workspace = true
 mek-cli.workspace = true
 mek-client.workspace = true
 mek-core.workspace = true
@@ -80,6 +82,8 @@ tracing.workspace = true
 [dev-dependencies]
 # The accounts store's contract suite, run against PgStore where a test database is set.
 mek-accounts = { workspace = true, features = ["conformance"] }
+# The agents store's contract suite, run against PgStore where a test database is set.
+mek-agents = { workspace = true, features = ["conformance"] }
 # The issue store's contract suite, run against PgStore where a test database is set.
 mek-issues = { workspace = true, features = ["conformance"] }
 mek-machines = { workspace = true, features = ["conformance"] }

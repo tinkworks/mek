@@ -66,7 +66,8 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(35, "git_manifests", "000035_git_manifests"),
     migration!(36, "account_grants", "000036_account_grants"),
     migration!(37, "local_pull_signature", "000037_local_pull_signature"),
-    migration!(40, "issues", "000040_issues"),
+    migration!(38, "agents", "000038_agents"),
+    migration!(41, "issues", "000041_issues"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

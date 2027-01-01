@@ -1,9 +1,10 @@
 //! Pipeline: rendered from `mek/pull-request.js` as a graph of jobs in stages, each joined to the
-//! jobs it waits on (`mek_ux::graph`). Scroll pans, Ctrl or ⌘ with the wheel (or a pinch) zooms
-//! about the pointer, a drag moves it, and a stage folds to one node. A job opens a quick inspect
+//! jobs it waits on (`mek_ux::graph`). A drag, the arrow keys or Shift with the wheel pan it, Ctrl
+//! or ⌘ with the wheel zooms about the pointer, a pinch zooms about the fingers, and a stage folds
+//! to one node. A job opens a quick inspect
 //! on the side, without leaving the graph; its steps, log and spans unfold in place from there.
 
-use rune::{Cx, El, Shape, Tx, canvas_with, col, el, row};
+use rune::{Cx, El, Key, KeyEvent, Mods, Shape, Tx, canvas_with, col, el, row};
 
 use crate::State;
 use crate::activity::Status;
@@ -70,6 +71,9 @@ const STEPS: &[(&str, &[Step], &[&str])] = &[
         &["    PASS [  2.004s] e2e::merge_queue_lands_in_order", "    PASS [  3.210s] e2e::refund_rounds_per_line", "  … running"],
     ),
 ];
+
+/// How far one press of an arrow key moves the view, in points.
+const KEY_PAN: f32 = 48.0;
 
 /// The graph's height in its pane.
 fn graph_h() -> f32 {
@@ -214,21 +218,48 @@ fn graph_view(s: &State, p: &Pal) -> El {
     let mut g = el()
         .key("pipeline-graph")
         .role("group")
-        .label("Pipeline graph: drag or Shift with the wheel to pan, Ctrl or ⌘ with the wheel to zoom")
+        .label("Pipeline graph: drag, arrow keys or Shift with the wheel to pan; pinch, or Ctrl or ⌘ with the wheel, to zoom")
+        .focusable(true)
+        // From the graph or a node in it. A modified arrow is someone else's.
+        .on_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+            if ev.mods != Mods::default() {
+                return false;
+            }
+            // The view moves the way the arrow points, so the graph moves the other way.
+            let d = match ev.key {
+                Key::Left => [KEY_PAN, 0.0],
+                Key::Right => [-KEY_PAN, 0.0],
+                Key::Up => [0.0, KEY_PAN],
+                Key::Down => [0.0, -KEY_PAN],
+                _ => return false,
+            };
+            s.pipe = Some(camera(s).pan_by(d));
+            true
+        })
+        // A pinch on a touch screen or trackpad; Rune sends Ctrl with the wheel here too.
+        .on_magnify(|s: &mut State, e: rune::MagnifyEvent, _tx: &mut Tx| {
+            // A pinch's first and last events change nothing, and keep the fitted view.
+            if e.delta != 0.0 {
+                s.pipe = Some(camera(s).zoom_at((1.0 + e.delta).clamp(0.5, 2.0), [e.x, e.y]));
+            }
+            true
+        })
         .w_full()
         .h(graph_h())
         .radius(ui::RADIUS)
         .fill(p.raised)
         .clip_rounded(ui::RADIUS)
         .on_wheel(|s: &mut State, e: rune::WheelEvent, _tx: &mut Tx| {
-            // A plain scroll is the page's; with a modifier it is the graph's.
+            // A plain scroll is the page's; with a modifier it is the graph's. Two fingers on a
+            // touch screen move the graph, so what they pinch stays under them.
             let cam = camera(s);
             if e.mods.cmd || e.mods.ctrl {
                 s.pipe = Some(cam.zoom_at((1.0 + e.dy * 0.01).clamp(0.5, 2.0), [e.x, e.y]));
-            } else if e.mods.shift {
+            } else if e.mods.shift || (e.touch && (e.dx != 0.0 || e.dy != 0.0)) {
                 s.pipe = Some(cam.pan_by([e.dx, e.dy]));
             } else {
-                return false;
+                // A touch pan's first and last events move nothing, and are still the graph's.
+                return e.touch;
             }
             true
         })

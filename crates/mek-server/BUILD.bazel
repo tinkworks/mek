@@ -18,6 +18,7 @@ mek_library(
     dev_deps = ["//crates/mek-testkit"],
     deps = [
         "//crates/mek-accounts",
+        "//crates/mek-agents",
         "//crates/mek-client",
         "//crates/mek-core",
         "//crates/mek-git",

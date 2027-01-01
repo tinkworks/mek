@@ -105,7 +105,7 @@ impl Asker<'_> {
         Ok(Some(match grant {
             Grant::Role(role) if acting => {
                 let access = if role >= Role::Maintain { Access::Write } else { Access::Read };
-                (Grant::Agent(May { settings: Some(access), checks: false }), format!("agent:mek for {name}"))
+                (Grant::Agent(May { settings: Some(access), ..May::default() }), format!("agent:mek for {name}"))
             }
             grant => (grant, name),
         }))
