@@ -121,7 +121,7 @@ impl Inner {
     fn report_local(&mut self, answer: &LocalAnswer) -> Result<LocalId, Error> {
         answer.check()?;
         if let Some((id, (known, _))) = self.locals.iter().find(|(_, (known, _))| known.receipt == answer.receipt) {
-            return if known == answer { Ok(*id) } else { Err(crate::same_receipt_other_answer()) };
+            return if known.says_the_same(answer) { Ok(*id) } else { Err(crate::same_receipt_other_answer()) };
         }
         let id = self.locals.last_key_value().map_or(1, |(id, _)| id + 1);
         self.locals.insert(id, (answer.clone(), false));
@@ -274,6 +274,32 @@ impl Inner {
         Ok(runs)
     }
 
+    fn revoke_signers(&mut self, keep: &[[u8; 32]]) -> Vec<RunId> {
+        let mut revoked = Vec::new();
+        for (id, (local, taken_back)) in &mut self.locals {
+            if !keep.contains(&local.signer) {
+                *taken_back = true;
+                revoked.push(*id);
+            }
+        }
+        let mut ended = Vec::new();
+        for (run, row) in &mut self.runs {
+            let open = row.run.outcome.is_none();
+            for entry in row.jobs.iter_mut().filter(|e| e.job.local_from.is_some_and(|local| revoked.contains(&local))) {
+                let job = &mut entry.job;
+                if open {
+                    (job.answer, job.local_from, job.taken_back) = (None, None, false);
+                    entry.times.ended_ms = None;
+                } else if !job.taken_back {
+                    job.taken_back = true;
+                    ended.push(*run);
+                }
+            }
+        }
+        ended.dedup();
+        ended
+    }
+
     fn take_over(&mut self, boot: Boot) -> Found {
         let open = self.runs.values_mut().filter(|row| row.run.outcome.is_none() && row.epoch <= boot.0);
         let take = |row: &mut Row| {
@@ -393,6 +419,10 @@ impl Store for MemStore {
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
         ready(lock(&self.inner).take_back(job))
+    }
+
+    fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> BoxFut<'a, Result<Vec<RunId>, Error>> {
+        ready(Ok(lock(&self.inner).revoke_signers(keep)))
     }
 
     fn look(&self, run: RunId) -> BoxFut<'_, Result<Option<Seen>, Error>> {

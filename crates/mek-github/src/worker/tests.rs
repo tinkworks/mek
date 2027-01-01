@@ -12,6 +12,7 @@ use mek_core::retry::Instant;
 
 mod amounts;
 mod mask;
+mod release;
 mod rerun;
 mod shared_level;
 mod shell_inputs;
@@ -1641,6 +1642,7 @@ async fn a_trusting_change_takes_a_local_answer_instead_of_a_machine() {
             inputs,
             signer: [7; 32],
             receipt: vec![1, 2, 3],
+            pull_signature: [7; 64],
             answer: mek_runs::Answer::new(mek_runs::Outcome::Passed, serde_json::Value::Null, "Formatted.").expect("an answer"),
         };
         store.report_local(&local).await.expect("reported");

@@ -299,6 +299,10 @@ async fn a_stopped_look_keeps_its_trace() {
 struct HangsOnTraces(MemStore);
 
 impl Store for HangsOnTraces {
+    fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> mek_core::cache::BoxFut<'a, Result<Vec<mek_runs::RunId>, mek_runs::Error>> {
+        self.0.revoke_signers(keep)
+    }
+
     fn boot(&self) -> mek_core::cache::BoxFut<'_, Result<mek_runs::Boot, mek_runs::Error>> {
         self.0.boot()
     }
