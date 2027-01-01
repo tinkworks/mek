@@ -11,6 +11,7 @@ use mek_core::clock::{Clock as _, Fake};
 use mek_core::retry::Instant;
 
 mod amounts;
+mod left_open;
 mod mask;
 mod merge_queue;
 mod posted;
@@ -1535,7 +1536,7 @@ async fn a_push_to_another_branch_runs_nothing() {
 }
 
 /// A restart in the middle of main's run continues it, when the branch is still at its commit, and ends it when
-/// the branch has moved on: the newest commit is run instead. Merge groups' runs are left alone.
+/// the branch has moved on: the newest commit is run instead. Merge groups' runs aren't gone on with: they end.
 #[tokio::test]
 async fn a_main_run_left_open_is_continued_or_ended_at_start() {
     for (open_at, expected) in [(3, [(3, "Passed")].as_slice()), (1, [(1, "Cancelled"), (3, "Passed")].as_slice())] {
@@ -1550,7 +1551,7 @@ async fn a_main_run_left_open_is_continued_or_ended_at_start() {
             round,
         };
         assert!(matches!(store.open(earlier, &about(open_at, mek_runs::PUSH_ROUND)).await, Ok(Opened::New(_))));
-        // A merge group's run is not main's push, and stays as it was.
+        // A merge group's run, as an older mek had them, is not main's push.
         assert!(matches!(store.open(earlier, &about(0x30, 1)).await, Ok(Opened::New(_))));
         let App { worker, .. } = app;
         worker.run(std::future::ready(())).await;
@@ -1567,8 +1568,7 @@ async fn a_main_run_left_open_is_continued_or_ended_at_start() {
         assert_eq!(runs, expected, "open at {open_at}");
         assert_eq!(mek_core::clock::lock(&machines.specs).len(), 1, "one machine in all");
         let later = store.boot().await.expect("a boot");
-        let left: Vec<_> = store.take_over(later).await.expect("found").runs.iter().map(|(_, r)| r.about.round).collect();
-        assert_eq!(left, [1], "only the merge group's run is open");
+        assert_eq!(store.take_over(later).await.expect("found").runs, [], "nothing is left open");
     }
 }
 

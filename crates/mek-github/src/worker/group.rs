@@ -26,6 +26,7 @@ impl<S: Sleeper> Worker<S> {
             Err(error) => {
                 tracing::error!(%repository, head, %error, "could not check a merge group");
                 stages.answered(&*self.clock);
+                self.end_group(repository, &group.candidate.head).await;
                 match self.give_up_group(job, group).await {
                     Ok(posted) => tracing::warn!(%repository, head, posted, "gave up on a merge group"),
                     Err(error) => tracing::error!(%repository, head, %error, "could not settle what the merge group shows"),

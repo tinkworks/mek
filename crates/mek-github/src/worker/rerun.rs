@@ -170,13 +170,23 @@ impl<S: Sleeper> Worker<S> {
                     opened = self.runs.open(boot, about).await.map_err(Error::Runs)?;
                 }
             }
+        } else if let Scope::Group(_) = subject.scope {
+            // A group is judged once, but a run that was stopped before its end is no judgement.
+            while let mek_runs::Opened::Known(run) = opened
+                && let Some((seen, _)) = self.runs.look(run).await.map_err(Error::Runs)?
+                && seen.outcome == Some(mek_runs::Outcome::Cancelled)
+                && let Some(next) = about.round.checked_add(1)
+            {
+                about.round = next;
+                opened = self.runs.open(boot, about).await.map_err(Error::Runs)?;
+            }
         }
         Ok((opened, again))
     }
 
     /// The round of `about`'s files to run, when there is a first one already, and what it keeps of the one before:
     /// the newest, or the next if the newest has ended and there is a question that has no answer yet, or a lockfile that
-    /// another judge answered for.
+    /// another judge answered for, or it was stopped before its end.
     pub(super) async fn round(&self, repository: &str, number: u64, head: &Sha, about: &NewRun) -> Result<(i32, Option<Again>), Error> {
         let Some(at) = &about.head else { return Ok((1, None)) };
         let same = |l: &Listed| l.run.about.scope == about.scope && l.run.about.files == about.files;
@@ -186,13 +196,23 @@ impl<S: Sleeper> Worker<S> {
         let last = newest.map_or(1, |l| l.run.about.round);
         let ended = newest.is_some_and(|l| l.run.outcome.is_some());
         let mut asked = self.reruns.asked(repository, number, head);
+        // Nobody waited for its end, so its open jobs have no answer. Now somebody does.
+        if newest.is_some_and(|l| l.run.outcome == Some(mek_runs::Outcome::Cancelled))
+            && asked.as_ref().is_none_or(|asked| asked.round == Some(last))
+            && let Some(next) = last.checked_add(1)
+        {
+            // What was asked of a later round is asked again. The first round answers for no press.
+            let what = asked.map_or_default(|asked| asked.what).and(if last > 1 { What::lost() } else { What::default() });
+            self.reruns.begins(repository, number, head, next, what);
+            asked = self.reruns.asked(repository, number, head);
+        }
         // A look that goes on with an open round has its answer once that round has ended.
         if asked.as_ref().is_none_or(|asked| asked.round == Some(last))
             && ended
             && let Some(next) = last.checked_add(1)
             && newest.is_some_and(|l| l.jobs.iter().any(|(job, _)| judged_by_another(job)))
         {
-            self.reruns.begins(repository, number, head, next);
+            self.reruns.begins(repository, number, head, next, What::default());
             asked = self.reruns.asked(repository, number, head);
         }
         let round = match &asked {
@@ -233,8 +253,8 @@ impl<S: Sleeper> Worker<S> {
         let shown = crate::lock::Verdict::new(
             crate::lock::Conclusion::Neutral,
             "Running again",
-            "Someone asked for this again, or mek has a new judge for `Cargo.lock`. mek runs the jobs this is about and keeps \
-             the other answers.",
+            "Someone asked for this again, or an earlier run was stopped before its end, or mek has a new judge for `Cargo.lock`. \
+             mek runs the jobs this is about and keeps the other answers.",
         );
         let on = On { repository: about.repository.id, at: head, name: VERDICT };
         self.recorded(on, &id, github.post_running(head, VERDICT, &id, &shown, began)).await
