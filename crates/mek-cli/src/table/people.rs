@@ -509,7 +509,7 @@ fn transfer(answer: &Value) -> String {
     let open = &answer["transfer"];
     if open.is_object() {
         out.push_str(&format!(
-            "{} hands the org to {} ({}, keyed as `{}`), who accepts it with `mek transfer accept`; action {}\n",
+            "{} hands the org to {} ({}, keyed as `{}`), who accepts it with `mek transfer accept --owner ORG`; action {}\n",
             text(&open["from"]),
             text(&open["to"]["name"]),
             text(&open["to"]["level"]),
@@ -641,7 +641,7 @@ mod tests {
         assert_eq!(
             transfer(&open),
             "action 9: user:olive trust.transfer.start transfer/acme\n\
-             olive hands the org to max (maintainer, keyed as `max`), who accepts it with `mek transfer accept`; action 9\n"
+             olive hands the org to max (maintainer, keyed as `max`), who accepts it with `mek transfer accept --owner ORG`; action 9\n"
         );
         assert_eq!(
             transfer(&json!({"entry": entry, "transfer": null})),
