@@ -225,15 +225,24 @@ impl BoxApi {
             let mut read = lock(&self.read_again);
             read.retain(|(at, _)| now.saturating_sub(*at) < READ_FOR);
             if let Some((_, run)) = read.iter().find(|(_, run)| run.id == id) {
-                return Ok(Some(run.clone()).filter(|run| who.may_follow(run)));
+                return Ok(Some(run.clone()).filter(|run| who.may_follow(run, now)));
             }
         }
         let Some(left) = store.find(id, ms(now)).await.map_err(|error| error.to_string())? else { return Ok(None) };
-        let Left { new, lost, log, ended, .. } = left;
+        let Left { new, without_id_until_ms, lost, log, ended, .. } = left;
         let (ended_as, _) = watch::channel(None);
         let started = Duration::from_millis(new.started_ms);
-        let run = Run { id: new.run, job: new.job, who: new.who, ended: ended_as, started, lost, masking: Masking::default() };
-        if !who.may_follow(&run) {
+        let run = Run {
+            id: new.run,
+            job: new.job,
+            who: new.who,
+            without_id_until_ms,
+            ended: ended_as,
+            started,
+            lost,
+            masking: Masking::default(),
+        };
+        if !who.may_follow(&run, now) {
             return Ok(None);
         }
         let Some(log) = self.read(log, LOG_FOR).await? else { return Ok(None) };
@@ -285,7 +294,8 @@ impl BoxApi {
     }
 
     fn take_over(self: &Arc<Self>, left: Left, log: Vec<u8>, now: Duration) {
-        let Left { new: NewRun { run: id, job, who, request, started_ms }, lost, log: whole, masking, report, .. } = left;
+        let Left { new: NewRun { run: id, job, who, request, started_ms }, without_id_until_ms, lost, log: whole, masking, report, .. } =
+            left;
         if lock(&self.runs).contains_key(&id) {
             return tracing::warn!(run = id, "a box run is this mek's own already: not taken over");
         }
@@ -297,7 +307,7 @@ impl BoxApi {
             // Without it the log was lost, or can't be gone on with for sure: what comes next may begin within a secret.
             masking.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_else(|| Masking::amid(log.len()))
         };
-        let run = Arc::new(Run { id: id.clone(), job: job.clone(), who, ended: tell, started, lost, masking });
+        let run = Arc::new(Run { id: id.clone(), job: job.clone(), who, without_id_until_ms, ended: tell, started, lost, masking });
         tracing::info!(run = id, job, reported = report.is_some(), lost, "going on with a box run of the mek before");
         let api = self.clone();
         if let Some(report) = report {
@@ -540,7 +550,7 @@ pub fn developer_token(secret: &[u8], login: &str, id: u64, expires: u64) -> Str
 }
 
 /// Who `presented` signs in, if it is a box token under `secret` that hasn't expired at `now`. One from before tokens
-/// had the id, `mekbox_<login>_<expires>_<hmac>`, still does: a `mek box run` follows its run with the token it began with.
+/// had the id, `mekbox_<login>_<expires>_<hmac>`, does too, without an id: [`Who::may_follow`] says what it still opens.
 fn verify_developer(secret: &[u8], presented: &str, now: Duration) -> Option<Developer> {
     let parts: Vec<&str> = presented.strip_prefix("mekbox_")?.split('_').collect();
     let (login, id, expires, tag) = match parts[..] {
@@ -575,13 +585,22 @@ enum Who {
 }
 
 impl Who {
-    /// A developer follows only their own runs.
-    fn may_follow(&self, run: &Run) -> bool {
+    /// A developer follows only their own runs, by id. A token without an id opens nothing but this: a run its login
+    /// started without one and that went on as a mek took it over, for a day from then ([`runs::WITHOUT_ID_MS`]). A
+    /// `mek box run` keeps the token it began with, so it gets its result over the deploy that began to want an id.
+    fn may_follow(&self, run: &Run, now: Duration) -> bool {
         match self {
             Who::Operator => true,
-            Who::Developer(developer) => run.who.as_ref().is_some_and(|who| who.is(developer)),
+            Who::Developer(Developer { id: Some(id), .. }) => run.who.as_ref().is_some_and(|who| who.id == Some(*id)),
+            Who::Developer(without) => run.who.as_ref() == Some(without) && run.without_id_until_ms.is_some_and(|until| ms(now) < until),
         }
     }
+}
+
+/// The answer for a box token without an id where it opens nothing.
+pub(crate) fn sign_in_again() -> Response {
+    let why = "this box token is from before tokens had GitHub's id: run `mek box login` again";
+    ApiError::new(StatusCode::UNAUTHORIZED, "sign_in_again", why).into_response()
 }
 
 fn who<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<(&'a Daemon, Who), Response> {
@@ -696,6 +715,8 @@ struct Run {
     job: String,
     /// The developer who started it; `None` for the operator, who may follow every run.
     who: Option<Developer>,
+    /// [`Left::without_id_until_ms`].
+    without_id_until_ms: Option<u64>,
     ended: watch::Sender<Option<Arc<Ended>>>,
     started: Duration,
     /// How many times a restart lost its log so far: a follower that knows of fewer reads from the start again.
@@ -780,6 +801,9 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
         Ok(found) => found,
         Err(response) => return response,
     };
+    if matches!(&who, Who::Developer(developer) if developer.id.is_none()) {
+        return sign_in_again();
+    }
     if !daemon.limiter.allow() {
         return rate_limited();
     }
@@ -860,6 +884,7 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
         id: run.clone(),
         job: job.clone(),
         who: developer.clone(),
+        without_id_until_ms: None,
         ended,
         started: now,
         lost: 0,
@@ -879,7 +904,8 @@ async fn may(api: &BoxApi, repository: &str, developer: &Developer) -> Result<()
         let why = format!("boxes are off for {repository}: its tenant turns them on with `mek settings set boxes write`");
         return Err(ApiError::new(StatusCode::FORBIDDEN, "boxes_off", why).into_response());
     }
-    let role = match api.boxes.role(repository, &developer.login, developer.id).await {
+    let Some(id) = developer.id else { return Err(sign_in_again()) };
+    let role = match api.boxes.role(repository, &developer.login, id).await {
         Ok(role) => role,
         Err(e) => {
             tracing::warn!(error = %e, "a box run couldn't read a developer's role");
@@ -954,7 +980,7 @@ pub(crate) async fn log(State(state): State<AppState>, Path(id): Path<String>, R
     let taking_over = api.taking_over.load(Ordering::Acquire);
     let found = lock(&api.runs).get(&id).cloned();
     // Another developer's run is answered as one that doesn't exist.
-    let found = match found.filter(|run| who.may_follow(run)) {
+    let found = match found.filter(|run| who.may_follow(run, state.0.clock.unix())) {
         Some(run) => Some(run),
         None if taking_over => {
             let why = "mek is taking over from the instance before; ask again in a moment";
@@ -970,6 +996,9 @@ pub(crate) async fn log(State(state): State<AppState>, Path(id): Path<String>, R
         },
     };
     let Some(run) = found else {
+        if matches!(&who, Who::Developer(developer) if developer.id.is_none()) {
+            return sign_in_again();
+        }
         return ApiError::new(StatusCode::NOT_FOUND, "no_run", "no such run, or it ended too long ago: mek keeps logs for 7 days")
             .into_response();
     };

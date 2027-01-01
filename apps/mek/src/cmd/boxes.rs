@@ -266,7 +266,15 @@ async fn send_tree(a: &RunArgs, began: Instant) -> anyhow::Result<Tree> {
         Err(why) => anyhow::bail!("{why}; nothing was sent"),
     }
     let scanned = began.elapsed();
-    daemon.send(&scan, &manifest).await.context("sending the working tree")?;
+    daemon.send(&scan, &manifest).await.map_err(|error| {
+        let refused = matches!(error, mek_cli::Error::Status { status: 401, .. });
+        let what = if refused {
+            "sending the working tree: mek didn't take the token; run `mek box login` again"
+        } else {
+            "sending the working tree"
+        };
+        anyhow::Error::from(error).context(what)
+    })?;
     let sent = began.elapsed();
     if !scan.skipped.is_empty() {
         eprintln!("mek box: {} changed files left out (over 4 MiB or unreadable)", scan.skipped.len());

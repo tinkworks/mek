@@ -147,7 +147,7 @@ impl Boxes {
     ///
     /// # Errors
     /// [`Refused::NoBox`] for a repository without a box, [`Refused::Github`] when GitHub doesn't answer.
-    pub async fn role(&self, repository: &str, login: &str, id: Option<u64>) -> Result<String, Refused> {
+    pub async fn role(&self, repository: &str, login: &str, id: u64) -> Result<String, Refused> {
         if !self.has(repository) {
             return Err(Refused::NoBox(repository.to_owned()));
         }

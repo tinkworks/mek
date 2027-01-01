@@ -119,7 +119,9 @@ At every run mek asks two things before it books anything:
    does. Someone who loses write access can't start another run.
 
 A person is identified by the id; the login is shown, and GitHub is asked with it. After a change of login, `mek box login`
-again. A token from before tokens had the id works by its login until it expires.
+again. A token from before tokens had the id is refused with a 401 that says to sign in again. It opens one thing: the log of
+a run that its login started without an id and that was going on when a mek took it over, for 24 hours from then, so that
+a `mek box run` gets its result over that deploy.
 
 A developer follows only their own runs; another's is answered as one that doesn't exist. A token's blob uploads go
 through the daemon's blob routes, scanned with erk as the daemon's are; a box token opens nothing else of the daemon's.
