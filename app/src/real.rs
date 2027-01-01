@@ -809,10 +809,24 @@ fn repositories(real: &Real, all: &wire::Repositories, p: &Pal) -> El {
     let mut c = col().key("real-repositories").w_full().gap(ui::sp::X1);
     for r in &all.repositories {
         let run = &r.latest;
-        let line = joined([Some(run.what.clone()), Some(run.title.clone()), ago(real.now_ms, run.started_ms)]);
+        let line = joined([Some(run.what.clone()), Some(run.title.clone()), ago(real.now_ms, run.started_ms), r.mirror.as_ref().map(copy)]);
         c = c.child(link(format!("repo-{}", r.name), &run.conclusion, r.name.clone(), line, Page::Runs { repo: r.name.clone() }, p));
     }
     c
+}
+
+/// What the list of repositories says of mek's git mirror of one.
+fn copy(mirror: &wire::Mirror) -> String {
+    if mirror.failing {
+        return format!("mek's copy failed to fetch {} times in a row", mirror.failed_in_a_row);
+    }
+    match mirror.state.as_str() {
+        "current" => "mek's copy is current",
+        "behind" => "mek's copy is behind",
+        "missing" => "mek has no copy yet",
+        _ => "mek hasn't checked its copy",
+    }
+    .to_owned()
 }
 
 fn runs(real: &Real, repo: &str, page: &wire::Runs, p: &Pal) -> El {

@@ -616,6 +616,11 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
   default branch's push named. It is kept in memory since the start, where every mirror is fetched, and asks the database nothing.
   `mek_mirrors_behind` counts the repositories whose mirror isn't known to be current (all of them for a moment after a start) and
   `mek_mirror_fetches_failed_total` the tries that failed, retries included.
+- **Failing.** A fetch that fails after its retries, for want of a token too, is one failure in a row. At 3 the
+  repository's mirror is `failing`: mek logs the error `the git mirror is failing`, `mek_mirrors_failing` counts it, and
+  the app's list of repositories says so until a fetch succeeds. There is no inbox on mek's server to put it in yet.
+- **Runs that did without it.** A run that read from GitHub's API although mek keeps mirrors says why at the top of its
+  check and of its page in the app.
 - **Room.** After a fetch that leaves the disk at least 80% full, mek logs the warning `the git mirrors' disk is filling up`.
   The disk is the machine's own, so there is no volume to extend: serve fewer repositories, or give the machine more room in `fly.toml`.
 

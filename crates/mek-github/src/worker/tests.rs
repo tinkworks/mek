@@ -4241,3 +4241,43 @@ async fn a_merge_group_verdict_is_timed_and_its_github_requests_counted() {
     assert!(text.contains("mek_push_to_verdict_seconds_count 0"), "a group is not a pull request's push: {text}");
     assert!(text.contains(r#"mek_github_api_calls_count{kind="group"} 1"#), "{text}");
 }
+
+/// A run that mek keeps mirrors for, but has none of this repository's yet, reads through the API and says so: on its
+/// check and in its trace (#542).
+#[tokio::test]
+async fn a_run_that_read_from_the_api_says_so() {
+    let scratch = mek_testkit::Scratch::new("run-no-mirror");
+    let mut app = app();
+    app.github.file_at(&sha(9), crate::pipeline::FILE, "await lockRules();");
+    app.github.merge(5, &sha(9));
+    app.github.lock_at(&sha(9), &lockfile("three"));
+    app.worker = app.worker.with_mirror(mek_git::Store::new(scratch.join("mirror")));
+    app.deliver("opened");
+    app.work().await;
+    let summary = app.github.checks().pop().expect("a check")["output"]["summary"].as_str().unwrap_or_default().to_owned();
+    assert!(summary.starts_with("mek has no git mirror of this repository yet"), "{summary}");
+    let traces = app.worker.runs.traces(1).await.expect("traces");
+    let noted = traces.iter().flat_map(mek_runs::Trace::spans).find_map(|(_, s)| s.attributes.get(crate::MIRROR_FALLBACK));
+    assert!(noted.is_some_and(|why| summary.starts_with(why.as_str())), "{noted:?}");
+}
+
+/// A fetch's retries are one failure in a row, and a token that can't be had is one too (#542).
+#[tokio::test]
+async fn a_fetch_with_no_token_counts_once_however_often_it_is_tried() {
+    let scratch = mek_testkit::Scratch::new("mirror-no-token");
+    let store = mek_git::Store::new(scratch.join("mirror"));
+    let watch = store.watch().clone();
+    let mut app = app();
+    app.worker = app.worker.with_mirror(store);
+    let repository = app.worker.repositories[0].clone();
+    let name = mek_git::Name::parse(&repository.to_string()).expect("a name");
+    app.github.refuse(false, 0, usize::MAX);
+    for failures in 1..=mek_git::status::ALERT_AFTER {
+        app.worker.queue.push(Job { repository: repository.clone(), kind: Kind::Mirror, installation: 1 });
+        app.work().await;
+        let status = watch.status(&name);
+        assert_eq!((status.failed_in_a_row, status.current), (failures, Some(false)));
+        assert!(status.fetched.and_then(|f| f.error).is_some_and(|e| e.starts_with("no token: ")));
+    }
+    assert!(watch.failed() >= u64::from(mek_git::status::ALERT_AFTER), "every try is counted in the metric");
+}
