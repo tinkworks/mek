@@ -3307,6 +3307,32 @@ async fn actions_from_a_newer_mek_are_skipped_on_test_backend() {
     store.append(&Action::confirm(alice, &other)).await.expect("a thread without them is judged as before");
 }
 
+/// Records `statements` at once: how many were recorded, the others being refused as `why`.
+#[cfg(feature = "postgres")]
+async fn recorded_at_once(
+    store: &Arc<mek_settings::vouch::PgStore>,
+    statements: Vec<mek_settings::vouch::Statement>,
+    why: &mek_settings::vouch::Refused,
+) -> usize {
+    use mek_settings::vouch::{RecordError, Store as _};
+    let tries: Vec<_> = statements
+        .into_iter()
+        .map(|statement| {
+            let store = Arc::clone(store);
+            tokio::spawn(async move { store.record(&statement).await })
+        })
+        .collect();
+    let mut passed = 0;
+    for t in tries {
+        match t.await.expect("task") {
+            Ok(_) => passed += 1,
+            Err(RecordError::Refused(refused)) if refused == *why => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    passed
+}
+
 /// Vouches and reports keep one contract on memory and on Postgres. On Postgres, too: the same vouch
 /// recorded eight times at once stands once, the others refused with the one that won; and a row of a
 /// kind a newer mek wrote is skipped by the maintainers' read and unknown to a retraction.
@@ -3389,20 +3415,7 @@ async fn vouches_on_test_backend() {
             for i in 0..MAX_REPORTS - 1 {
                 store.record(&report(i)).await.expect("recorded");
             }
-            let tries: Vec<_> = (100..106)
-                .map(|i| {
-                    let (store, report) = (Arc::clone(&store), report(i));
-                    tokio::spawn(async move { store.record(&report).await })
-                })
-                .collect();
-            let mut passed = 0;
-            for t in tries {
-                match t.await.expect("task") {
-                    Ok(_) => passed += 1,
-                    Err(RecordError::Refused(Refused::TooManyReports)) => {}
-                    Err(e) => panic!("{e}"),
-                }
-            }
+            let passed = recorded_at_once(&store, (100..106).map(report).collect(), &Refused::TooManyReports).await;
             assert_eq!(passed, 1, "{author}: exactly one more");
         }
         // And at the limit of vouches that stand (mek#491).
@@ -3412,20 +3425,7 @@ async fn vouches_on_test_backend() {
         for i in 0..MAX_VOUCHES - 1 {
             store.record(&vouch(i)).await.expect("recorded");
         }
-        let tries: Vec<_> = (200..206)
-            .map(|i| {
-                let (store, vouch) = (Arc::clone(&store), vouch(i));
-                tokio::spawn(async move { store.record(&vouch).await })
-            })
-            .collect();
-        let mut passed = 0;
-        for t in tries {
-            match t.await.expect("task") {
-                Ok(_) => passed += 1,
-                Err(RecordError::Refused(Refused::TooManyVouches)) => {}
-                Err(e) => panic!("{e}"),
-            }
-        }
+        let passed = recorded_at_once(&store, (200..206).map(vouch).collect(), &Refused::TooManyVouches).await;
         assert_eq!(passed, 1, "exactly one more vouch");
     }
 }
@@ -4162,6 +4162,38 @@ async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
     );
 }
 
+/// Past the vouches one person may have standing in a repository, one more is a 429 that says what makes room
+/// (mek#491).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vouch_past_the_limit_is_refused_through_the_api() {
+    use mek_settings::action::{self, Name, Principal};
+    use mek_settings::trust::{self, Store as _};
+    use mek_settings::vouch::{self, MAX_VOUCHES, Project, Statement, Store as _};
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+    let actions = Arc::new(action::MemStore::new(clock.clone()));
+    let trust = Arc::new(trust::MemStore::new(actions.clone()));
+    let vouches = Arc::new(vouch::MemStore::new(clock, actions.clone(), trust.clone()));
+    let named = |n: &str| Name::new(n).expect("name");
+    trust.found(&trust_account(&named("acme")), &trust_account(&named("olive"))).await.expect("the first owner");
+    let (widgets, olive) = (Project::parse("acme/widgets").expect("project"), Principal::person(named("olive")));
+    for i in 0..MAX_VOUCHES {
+        let vouch = Statement::vouch(widgets.clone(), &olive, &named(&format!("v{i}")), None).expect("ok");
+        vouches.record(&vouch).await.expect("recorded");
+    }
+    let tokens = mek_server::settings::ApiTokens::parse(&format!("user:olive acme admin {PEOPLE_OLIVE}")).expect("tokens");
+    let api = mek_server::people::PeopleApi::new(tokens, trust, vouches, actions);
+    let state = AppState::new(Config { people: Some(api), ..Config::default() });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let around = mek_cli::fake::Around::default().var("MEK_URL", &srv.url("http", "")).var("MEK_TOKEN", PEOPLE_OLIVE).at_a_terminal();
+    let asked = mek_cli::Asked { host: Some("mek".to_owned()), repo: Some("acme/widgets".to_owned()) };
+    let ctx = mek_cli::connect(&asked, &around, mek_cli::Limits::TERMINAL, None, |_| ()).expect("connected");
+    let add = mek_cli::OPERATIONS.iter().find(|o| o.command == ("vouch", "add")).expect("an operation");
+    let args = [("about".to_owned(), Value::from("one-more"))].into_iter().collect();
+    let many = add.call(&ctx, args).await.map(|a| a.text(0)).expect_err("too many").to_string();
+    assert!(many.contains("429") && many.contains("retract one to make room"), "{many}");
+    srv.shutdown().await;
+}
+
 /// A maintainer changes a level and hides a report, through the API and through `mek` as a person at a
 /// terminal, and both are in the action log; an agent's `mek` refuses before any request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4182,7 +4214,7 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
         "user:olive acme admin {PEOPLE_OLIVE}\nuser:max acme maintain {PEOPLE_MAX}\nuser:nick acme triage {PEOPLE_NICK}"
     ))
     .expect("tokens");
-    let api = mek_server::people::PeopleApi::new(tokens, trust.clone(), vouches.clone(), actions.clone());
+    let api = mek_server::people::PeopleApi::new(tokens, trust.clone(), vouches, actions.clone());
     let state = AppState::new(Config { people: Some(api), ..Config::default() });
     let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
     let server = srv.url("http", "");
@@ -4281,18 +4313,6 @@ async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek
     mek(PEOPLE_NICK, ("vouch", "add"), json!({"about": "lee"})).await.expect("vouches again");
     let said = mek(PEOPLE_MAX, ("vouch", "log"), json!({"id": 3})).await.expect("log");
     assert!(said.contains("vouch.lift") && said.contains("user:max"), "{said}");
-    // Past the vouches one person may have standing in a repository, one more is refused, with why (mek#491).
-    {
-        use mek_settings::vouch::{MAX_VOUCHES, Project, Statement, Store as _};
-        let widgets = Project::parse("acme/widgets").expect("project");
-        let max = Principal::person(Name::new("max").expect("name"));
-        for i in 0..MAX_VOUCHES {
-            let about = Name::new(&format!("v{i}")).expect("name");
-            vouches.record(&Statement::vouch(widgets.clone(), &max, &about, None).expect("ok")).await.expect("recorded");
-        }
-    }
-    let many = mek(PEOPLE_MAX, ("vouch", "add"), json!({"about": "one-more"})).await.expect_err("too many");
-    assert!(many.contains("429") && many.contains("retract one to make room"), "{many}");
     srv.shutdown().await;
 }
 
