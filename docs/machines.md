@@ -134,16 +134,17 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   seen): on simee a warm slot's clippy answers in 1.4 s and a clean machine's in about 2 minutes. So a clean machine
   starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, or its
   machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it tries another free slot at
-  once, and with none it gets a spare or a clean machine.
+  once, and with none it gets a spare or a clean machine. So that the machine stops soon, `mek job` ends what the job's
+  commands left running on a slot, such as Bazel's server, before it reports.
   A `bazel` job or a box, which a clean machine's disk can't hold (`commands::needs_room`, `Wait::Always`), never does:
-  it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 60 s, an
+  it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 25 s, an
   update or a start Fly refuses) it tries another free slot at once, and with none it takes one again after 5 s,
   this slot or another but never one refused for its volume's size. All its tries together wait at
   most 5 minutes (`fly::SLOT_LIMIT`, a choice: simee's own check waits 900 s). Past it the job has no machine and its
   check says "no slot came in 5 minutes: mek's own limit", not a failure of the repository. A repository with no slots
   gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
   machine and no second try, whatever its `Wait`. The log's `the slot's machine was still running` line has the
-  machine's state and how long it waited.
+  machine's state and how long it waited, and `waited for the slot's machine to stop` the same of one that stopped in time.
 - **Fly makes no machine for now:** it refuses a new one when the organization has as many as it may ("Your organization
   has reached its machine limit"; 40 jobs of simee in a minute on 2026-12-27), or when too many are asked for at once
   (429). The job then waits up to 2 minutes (`fly::LIMIT_WAIT`, a choice) for the first of its repository's slots or the
@@ -599,7 +600,12 @@ So mek keeps `MEK_MACHINE_SPARES` spare machines: slots with no volume, stopped 
 moved to each new image then by running `/bin/true` on them (`FlyProvider::prewarm`), three at a time and each free for a
 job as soon as it is ready; at most 32. A job with no free slot
 takes a free spare (an update of its config, then a start, as a slot's), and only when every spare is busy gets
-a new machine. A spare's root filesystem is the image's again at each start: nothing of one job is left for the
+a new machine. Spares are all alike, so a job takes one that has stopped before one that still stops after its last
+job, and waits (15 s at most) only when no other is free. A running spare that had no job of this mek's works for the mek
+before it, as just after a deploy: a job doesn't wait for that one. In 1,337 starts of 135 `mek` checks of five
+repositories (their `Time:` lines, 2026-12-27 to 2027-01-01) 13 jobs waited 15 s for a machine that still ran and then
+took a clean one, all in checks that began within 4 minutes of a deploy's end. A spare's root filesystem is the image's
+again at each start: nothing of one job is left for the
 next. A stopped spare costs only its root filesystem.
 
 ## Machines nobody waits for
