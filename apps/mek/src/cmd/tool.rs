@@ -19,6 +19,7 @@ mod rustdoc;
 mod shallow_fetch;
 mod shell_lint;
 mod shell_test;
+mod verify;
 
 pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
 
@@ -63,6 +64,10 @@ pub(crate) enum Command {
         #[arg(long = "tool")]
         tools: Vec<String>,
     },
+    /// tlala on each `<Spec>.cfg` in `docs/verification/`.
+    Tla,
+    /// The `loom_tests` of every package that depends on loom, under `--cfg loom`.
+    Loom,
     /// `gofmt` over every Go file below the current directory: fails with the diff of each one it would change.
     GoFormat,
     /// `go vet ./...`, then `go test ./...`, in the module of the current directory. The tests run whatever vet says.
@@ -164,6 +169,8 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
         })?,
         Command::PythonTest { dirs } => python_test(&dirs)?,
         Command::PythonLint { tools } => python_lint::run(Path::new("."), &tools)?,
+        Command::Tla => verify::tla(Path::new("."), "tlala")?,
+        Command::Loom => verify::loom()?,
         Command::GoFormat => go::Module { root: Path::new("."), env: &[] }.format()?,
         Command::GoTest => go::Module { root: Path::new("."), env: &[] }.test()?,
         Command::Coverage { floor, runs } => coverage(floor, &runs)?,
