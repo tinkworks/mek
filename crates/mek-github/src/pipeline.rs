@@ -1208,7 +1208,11 @@ fn on_slot(s: &machine::OnSlot) -> String {
     let free = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_owned(), gib);
     let mut parts = vec![s.rewritten.map_or_else(|| "its checkout failed".to_owned(), |n| format!("files rewritten {n}"))];
     if s.rewritten.is_some() {
-        parts.push(s.differ.map_or_else(|| "no build of this command known".to_owned(), |n| format!("changed since this command {n}")));
+        parts.push(match (s.differ, s.known) {
+            (Some(n), _) => format!("changed since this command {n}"),
+            (None, true) => "couldn't compare with this command's last build".to_owned(),
+            (None, false) => "no build of this command known".to_owned(),
+        });
     }
     if s.dropped > 0 {
         parts.push(format!("dropped for room {}", gib(s.dropped)));
@@ -3464,6 +3468,7 @@ mod tests {
         let slot = machine::OnSlot {
             n: Some(3),
             rewritten: Some(12),
+            known: true,
             differ: Some(310),
             dropped: 3 << 30,
             free_before: Some(5 << 30),
@@ -3477,6 +3482,8 @@ mod tests {
             "{}",
             of(Some(slot))
         );
+        let unsure = |known| of(Some(machine::OnSlot { known, differ: None, ..slot }));
+        assert!(unsure(true).contains("couldn't compare") && unsure(false).contains("no build of this command known"));
         assert!(of(Some(machine::OnSlot::default())).ends_with(" Slot: its checkout failed, free unknown before, unknown after."));
         assert!(of(None).ends_with("command 0.00 s."));
     }

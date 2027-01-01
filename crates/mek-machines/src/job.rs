@@ -334,7 +334,9 @@ pub struct OnSlot {
     pub n: Option<u8>,
     /// How many files the checkout wrote; `None` when it failed and the source came another way.
     pub rewritten: Option<u32>,
-    /// How many files differ from the commit at which the slot last ran the same command; `None` when it never did.
+    /// Whether the slot has run the same command to its end before.
+    pub known: bool,
+    /// How many files differ from the commit at which it last did; `None` when it never did, or git couldn't say.
     pub differ: Option<u32>,
     /// The bytes that dropping kept state for room made free.
     pub dropped: u64,

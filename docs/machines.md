@@ -153,12 +153,13 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   must have one is waiting for too.
 - **How warm was it:** one line of the job's log, `mek job: slot <n>:`, says what the job found
   (`apps/mek/src/cmd/job/slot.rs`): the slot's last job (its commit, its function and eight digits of its command's digest) and
-  its last one with this same command, each with how many files differ from this job's commit, and `cut off` when its
-  command didn't end; how many files the checkout rewrote; how long git took; what was dropped for room; the free space.
+  its last one with this same command (a filter aside) that ran to its end, each with how many files differ from this
+  job's commit, and `cut off` when the last job's command didn't end; how many files the checkout rewrote; how long git took; what was dropped for room; the free space.
   The numbers are at the end of the check's `Time:` line too (`Slot <n>: ...`). The checkout leaves the modification time
   of every file that is the same in the slot's last commit, whosever that was. One that went to another content and back
   gets a new time, and its crates are built again: with its old time cargo would take the build of the content in between
-  for its own. A lock that a machine stopped in the middle of a checkout left in `/cache/git` is removed first.
+  for its own. A lock that a machine stopped in the middle of a checkout left in `/cache/git` is removed first,
+  and a repository there that git still refuses is made again once.
 - **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
   (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
   kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state
