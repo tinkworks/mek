@@ -4,7 +4,7 @@ use super::{App, app, lockfile, pipeline_app};
 
 const PROGRAM: &str = "await a11yLint({ root: 'app' });";
 /// The job's check: its name has the call's arguments.
-const JOB: &str = r#"mek / a11yLint [{"root":"app"}]"#;
+const JOB: &str = "mek / a11yLint root=app";
 const UNNAMED: &str = "fn view() -> El {\n    col().child(row().on_press(save))\n}\n";
 
 /// Pull request 5 adds `app/src/ui.rs`, a control without a name, and `other/ui.rs`, which is outside the root.

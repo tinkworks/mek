@@ -17,6 +17,7 @@ use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
 use crate::rerun::{Again, KEPT, with_round, without_round};
 use crate::scrub::{UNJUDGED, Unjudged, scrub, scrub_tail_and_errors};
+use crate::shown;
 use crate::summary;
 use crate::time;
 use crate::together;
@@ -329,6 +330,12 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>)
     if let Some(warning) = &warned {
         verdict.title = format!("Passed with warnings: {warning}");
     }
+    // Which jobs failed is in the title: GitHub shows it in the pull request's list of checks, without a click.
+    if run.outcome == Some(Outcome::Failed)
+        && let Some(title) = shown::failed_title(jobs)
+    {
+        verdict.title = title;
+    }
     // An advisory job's failure doesn't turn the check red, so its title says there was one.
     match jobs.iter().filter(|job| advisory_failed(job)).count() {
         0 => {}
@@ -336,8 +343,7 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>)
         n => verdict.title.push_str(&format!(", {n} advisory jobs failed")),
     }
     let (mut rows, mut failed, mut passed) = (Vec::new(), Vec::new(), Vec::new());
-    for job in jobs {
-        let name = summary::small(&job_name(job), NAME_MAX);
+    for (job, name) in jobs.iter().zip(shown::job_names(jobs)) {
         let shown = job_verdict(job);
         let title = summary::small(&shown.title, NAME_MAX);
         let time = job_time(job).unwrap_or_default();
@@ -355,6 +361,8 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>)
         };
         if is_failed { failed.push(part) } else { passed.push(part) }
     }
+    // What failed comes first, as it does below the table.
+    rows.sort_by_key(|row| !row.failed);
     // The table says more than the run's short list of jobs, so it takes its place.
     let short = job_list(jobs.iter());
     let said = verdict.summary.strip_suffix(short.as_str()).unwrap_or(&verdict.summary).trim_end();
@@ -425,12 +433,6 @@ pub fn job_time_line(job: &Job) -> Option<String> {
         }
     });
     Some(time_line(&timing, phases.as_ref()))
-}
-
-/// A job's name in the verdict: its check's name without the verdict's.
-pub(crate) fn job_name(job: &Job) -> String {
-    let name = check_name(job);
-    name.strip_prefix(&format!("{VERDICT} / ")).map_or(name.clone(), str::to_owned)
 }
 
 /// A table cell: one line, with no `|` that would end it.
@@ -3518,7 +3520,7 @@ mod tests {
         assert!(summary.contains("\\|x"), "a `|` in a name doesn't end its cell");
         assert!(summary.find("### `").expect("a failed job's part") < summary.find("<details>").unwrap_or(usize::MAX));
         assert!(summary.ends_with("Every job's answer is in mek's app."), "cut with a note");
-        assert_eq!(verdict.title, "Failed");
+        assert_eq!(verdict.title, "2 jobs failed: lockRules");
     }
 
     /// An advisory job's failure is shown as such, never as red: its own check is neutral, `mek`'s table marks it
@@ -3566,7 +3568,7 @@ mod tests {
         assert!(verdict.summary.contains("| advisory: failed | Advisory: failed |"), "{}", verdict.summary);
         assert!(!verdict.summary.contains("### `"), "an advisory failure is folded, not opened as the reason: {}", verdict.summary);
         let both = [job(1, Outcome::Passed, true), job(2, Outcome::Failed, false)];
-        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both, None).title, "Failed");
+        assert_eq!(run_verdict_with_jobs(&run(Outcome::Failed), &both, None).title, "Failed: test");
         assert!(job_list(jobs.iter()).contains("test (advisory): failed"));
         let only = BTreeMap::from([(1, job(1, Outcome::Passed, true))]);
         assert!(summary(None, &[], &only).starts_with("Every job the pipeline called for is advisory"), "red, and says why");
