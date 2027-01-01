@@ -18,12 +18,12 @@ pub(crate) enum Command {
         #[arg(long, env = "MEK_INTERNAL_ADDR")]
         server: Option<String>,
     },
-    /// Show job counts by state.
+    /// Show a database's job counts by state.
     Counts {
         #[command(flatten)]
         db: DbArgs,
     },
-    /// Run workers until Ctrl-C (Postgres-backed with --database-url).
+    /// Work a database's jobs until Ctrl-C. Without a database, only with --heartbeat.
     Work {
         /// Also enqueue a `ping` every interval (a periodic job).
         #[arg(long, value_parser = super::duration)]
@@ -63,10 +63,15 @@ pub(crate) async fn run(c: Command) -> anyhow::Result<()> {
             }
         }
         Command::Counts { db } => {
+            need_database(&db, "counts the jobs in")?;
             let counts = crate::backend::job_store(&db, clock)?.counts().await?;
             println!("{}", serde_json::to_string_pretty(&counts)?);
         }
         Command::Work { heartbeat, db } => {
+            // Without one it can only work its own heartbeat, as a demonstration.
+            if heartbeat.is_none() {
+                need_database(&db, "works the jobs of")?;
+            }
             let store = crate::backend::job_store(&db, clock.clone())?;
             let mut r = runner(store, clock);
             if let Some(every) = heartbeat {
@@ -76,6 +81,12 @@ pub(crate) async fn run(c: Command) -> anyhow::Result<()> {
             r.run(mek_server::shutdown_signal()).await;
         }
     }
+    Ok(())
+}
+
+/// Refuses without a database, where the store would be a new and empty one that no other process sees.
+fn need_database(db: &DbArgs, does: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(db.database_url.is_some(), "this {does} a database: set --database-url or DATABASE_URL to the server's");
     Ok(())
 }
 

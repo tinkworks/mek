@@ -15,7 +15,7 @@
 //! re-scan finds nothing. A scan error holds too: nothing unscanned is ever sent.
 
 use crate::backend::BoxFut;
-use crate::error::Error;
+use crate::error::{Error, why_unreachable};
 use crate::wait::Sleep;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method};
@@ -91,9 +91,12 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// Whether `url` is a server mek may send a token to: `https://` anywhere, or plain `http://` only to a
-/// loopback host. Returns the URL without a trailing slash.
+/// loopback host. Returns the URL without a trailing slash. Errors name that URL, so it can't hold a password.
 pub fn server_url(url: &str) -> Result<String, Error> {
-    let uri: http::Uri = url.parse().map_err(|_| Error::Usage(format!("--server isn't a URL: {url}")))?;
+    let uri: http::Uri = url.parse().map_err(|_| Error::Usage("the server isn't a URL: write https://HOST".into()))?;
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) || uri.query().is_some() {
+        return Err(Error::Usage("the server's URL has a user, a password or a query, which mek doesn't use: write https://HOST".into()));
+    }
     let host = uri.host().unwrap_or_default();
     let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
     let ok = uri.scheme_str() == Some("https") || (uri.scheme_str() == Some("http") && loopback);
@@ -183,11 +186,10 @@ impl Transport for HttpTransport {
             let body = serde_json::to_vec(&json!({"hashes": hashes})).map_err(|e| Error::Usage(e.to_string()))?;
             let mut headers = Self::headers(token);
             headers.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
-            let answer = self
-                .http
-                .send(Method::POST, &format!("{server}/daemon/blobs/missing"), &headers, Some(body.into()))
-                .await
-                .map_err(|e| Error::Unreachable { what: "asking for missing blobs", host: server.to_owned(), why: e.to_string() })?;
+            let answer =
+                self.http.send(Method::POST, &format!("{server}/daemon/blobs/missing"), &headers, Some(body.into())).await.map_err(
+                    |e| Error::Unreachable { what: "asking for missing blobs", host: server.to_owned(), why: why_unreachable(&e) },
+                )?;
             if !answer.status.is_success() {
                 return Err(Error::Status { what: "asking for missing blobs", host: server.to_owned(), status: answer.status.as_u16() });
             }
@@ -211,7 +213,7 @@ impl Transport for HttpTransport {
                 .http
                 .send(Method::POST, &url, &Self::headers(token), Some(bytes.to_vec().into()))
                 .await
-                .map_err(|e| Error::Unreachable { what: "uploading a blob", host: server.to_owned(), why: e.to_string() })?;
+                .map_err(|e| Error::Unreachable { what: "uploading a blob", host: server.to_owned(), why: why_unreachable(&e) })?;
             if answer.status.is_success() {
                 Ok(())
             } else {
@@ -229,7 +231,7 @@ impl Transport for HttpTransport {
                 .http
                 .send(Method::POST, &format!("{server}/daemon/changes"), &headers, Some(body.into()))
                 .await
-                .map_err(|e| Error::Unreachable { what: "recording the change", host: server.to_owned(), why: e.to_string() })?;
+                .map_err(|e| Error::Unreachable { what: "recording the change", host: server.to_owned(), why: why_unreachable(&e) })?;
             if answer.status.is_success() {
                 Ok(())
             } else {

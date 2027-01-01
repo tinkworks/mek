@@ -1187,7 +1187,10 @@ pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<
     } else {
         parts.push(format!("waiting {}", secs(timing.report_ms)));
     }
-    parts.push(format!("settle {}", secs(timing.settle_ms)));
+    // An answer that didn't wait for it has none (#408).
+    if timing.settle_ms > 0 {
+        parts.push(format!("settle {}", secs(timing.settle_ms)));
+    }
     let total = timing.start_ms.saturating_add(timing.report_ms).saturating_add(timing.settle_ms);
     format!("Time: {} in all: {}.", secs(total), parts.join(", "))
 }
@@ -1642,7 +1645,7 @@ impl Context<'_> {
         let pool = pool_for(&self.repository, &job.function, &job.arguments);
         let (mint, id) = (self.mint.clone(), job.id.to_string());
         // A token made now: the run's own may be near its end, and a second attempt's spec is the first's.
-        tokio::spawn(async move { machines.run(tenant, pool, id, size, archive::minted(spec, &mint).await?).await })
+        tokio::spawn(async move { crate::machines::answer(&*machines, tenant, pool, id, size, archive::minted(spec, &mint).await?).await })
     }
 
     /// A partitioned `test()` call as a build its shares take between them and its own run from the archive; `None`
@@ -1885,9 +1888,10 @@ impl Context<'_> {
                 Ok(spec) => {
                     let tenant = self.repository.split('/').next().unwrap_or_default().to_ascii_lowercase();
                     let (mint, id) = (self.mint.clone(), jobs.first().map_or_default(|job| job.id.to_string()));
-                    tokio::spawn(
-                        async move { machines.run(tenant, None, id, Size::PERFORMANCE_8X, archive::minted(spec, &mint).await?).await },
-                    )
+                    tokio::spawn(async move {
+                        let spec = archive::minted(spec, &mint).await?;
+                        crate::machines::answer(&*machines, tenant, None, id, Size::PERFORMANCE_8X, spec).await
+                    })
                 }
                 Err(why) => tokio::spawn(async move { Err(why) }),
             },
@@ -2782,7 +2786,9 @@ impl Context<'_> {
         // Whether the mirror failed, which says nothing of the code.
         let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let broke = Arc::clone(&unread);
-        let work = tokio::task::spawn_blocking(move || -> Result<crate::nagz::Linted, String> {
+        let running = crate::parser::Running::default();
+        let _ends = running.ends_with_run();
+        let work = tokio::task::spawn_blocking(move || -> Result<Answer, crate::parser::Unjudged> {
             let _turn = turn;
             // Every byte read for this call, held files read later too, counts towards one limit.
             let mut total = 0usize;
@@ -2824,15 +2830,14 @@ impl Context<'_> {
                     paths.iter().filter_map(|path| ids.get(path).map(|id| (path.clone(), id.clone()))).collect();
                 read(&wanted)
             };
-            let threads = std::thread::available_parallelism().map_or(1, usize::from);
-            crate::nagz::lint(merge, &mut load, allow, threads)
+            crate::parser::nagz(&running, merge, &mut load, allow)
         });
         let done = work.await;
         let unread = unread.load(std::sync::atomic::Ordering::Relaxed);
         match done {
-            Ok(Err(why)) if !unread => failed(why),
-            Ok(Ok(linted)) if !unread => crate::nagz::answer(&linted).map_err(Error::Runs),
-            Ok(Err(why)) => unanswered("Not linted", &why),
+            Ok(Err(crate::parser::Unjudged::Files(why))) if !unread => failed(why),
+            Ok(Ok(answer)) if !unread => Ok(answer),
+            Ok(Err(crate::parser::Unjudged::Files(why) | crate::parser::Unjudged::Stopped(why))) => unanswered("Not linted", &why),
             Ok(Ok(_)) => unanswered("Not linted", "the mirror couldn't read every file"),
             Err(_) => unanswered("Not linted", "mek's nagz run stopped"),
         }

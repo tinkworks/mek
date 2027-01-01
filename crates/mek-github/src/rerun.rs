@@ -46,7 +46,7 @@ impl What {
         Some(What { names: BTreeSet::from([report.to_owned()]), ..What::default() })
     }
 
-    fn and(mut self, other: What) -> What {
+    pub(crate) fn and(mut self, other: What) -> What {
         self.names.extend(other.names);
         What { all: self.all || other.all, names: self.names, lost: self.lost || other.lost }
     }
@@ -261,6 +261,13 @@ impl Reruns {
         pulls.get(&(repository.to_owned(), number))?.doing.clone().filter(|asked| asked.head == *head)
     }
 
+    /// Whether the last look at `number` was at a round after the first, which has no answer yet.
+    pub(crate) fn in_later_round(&self, repository: &str, number: u64) -> bool {
+        let pulls = lock(&self.0);
+        let doing = pulls.get(&(repository.to_owned(), number)).and_then(|pull| pull.doing.as_ref());
+        doing.is_some_and(|asked| asked.round.is_some_and(|round| round > 1))
+    }
+
     /// `round` answers what was asked.
     pub(crate) fn answers(&self, repository: &str, number: u64, round: i32) {
         if let Some(asked) = lock(&self.0).get_mut(&(repository.to_owned(), number)).and_then(|pull| pull.doing.as_mut()) {
@@ -268,12 +275,12 @@ impl Reruns {
         }
     }
 
-    /// The look goes on with `round`, which nobody asked for: a new judge did. A look tried again finds it here, and
-    /// so knows that no job was asked for.
-    pub(crate) fn begins(&self, repository: &str, number: u64, head: &Sha, round: i32) {
+    /// The look goes on with `round`, which nobody asked for: a new judge did, or the round before was stopped. A look
+    /// tried again finds it here, and so knows `what` was asked for, if anything.
+    pub(crate) fn begins(&self, repository: &str, number: u64, head: &Sha, round: i32, what: What) {
         let mut pulls = lock(&self.0);
         let pull = pulls.entry((repository.to_owned(), number)).or_default();
-        pull.doing = Some(Asked { head: head.clone(), what: What::default(), round: Some(round) });
+        pull.doing = Some(Asked { head: head.clone(), what, round: Some(round) });
     }
 
     /// Forgets what waits, when no look will come for it.
@@ -350,12 +357,14 @@ pub(crate) fn names(id: &str, files: &Commit) -> bool {
 }
 
 /// Whether the verdict with this `id` speaks for its files: `runs`, the store's at that commit, has no newer round of
-/// them, nor one that hasn't ended or that another judge answered in. Without a run of them there is only the check to go by.
+/// them, nor one that hasn't come to its end or that another judge answered in. Without a run of them there is only the check to go by.
 pub(crate) fn speaks(runs: &[Listed], id: &str) -> bool {
     let newest = runs.iter().filter(|l| names(id, &l.run.about.files)).max_by_key(|l| l.run.about.round);
     newest.is_none_or(|l| {
         let stale = l.jobs.iter().any(|(job, _)| judged_by_another(job));
-        l.run.outcome.is_some() && !stale && with_round(without_round(id), l.run.about.round) == id
+        l.run.outcome.is_some_and(|outcome| outcome != Outcome::Cancelled)
+            && !stale
+            && with_round(without_round(id), l.run.about.round) == id
     })
 }
 

@@ -308,7 +308,8 @@ inputs (`bisect`, `job`, `ref`, `test`) and the `run-name` of this repository's 
 GitHub shows it, and a choice, so that GitHub refuses one the workflow doesn't have. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
 tell: a job that fails at an older merge for another reason (a broken download) counts as failed there.
 
-Once the bisect names a merge, or when main was never green, mek opens an issue (#41): the run and its failed job, the
+Once the bisect names a merge, or when main was never green, mek opens an issue (#41): the run and its failed job (each of
+up to four failed jobs of that name, as the halves of `rust` are), the
 merge and its pull request, the bisect's runs and the part of the job's log around the error, masked and with no
 mention in it. One issue stays main's until a run passes: each later red run is a comment there, also if the issue was
 closed. Nothing is opened when the results disagree, or when main passed meanwhile. The report asks for a token of its
@@ -791,8 +792,8 @@ So a deploy asks little of that builder:
   took 4 min 8 s on `ubuntu-latest` (4 vCPUs) at 916e314, and 2 min 30 s over the target directory of 25 merges before
   (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). No cache is kept: GitHub's 10 GB for the
   repository are full of CI's. The compiler runs in a container that has the source read-only and nothing else of the job, because a
-  dependency's build script must not reach the deploy token. When this build fails, the builder compiles mek as before, and
-  once: the two Dockerfiles' `build` stages are the same.
+  dependency's build script must not reach the deploy token. When this build fails, the run says so
+  in a warning, and the builder compiles mek as before, and once: the two Dockerfiles' `build` stages are the same.
 - **The web app is built only when it changed** ([below](#the-web-apps-build)). It is still built on Fly's builder, and is now
   most of what that does.
 

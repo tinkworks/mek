@@ -85,6 +85,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     if let Some(code) = cmd::tool::rustdoc_wrapper() {
         return Ok(std::process::ExitCode::from(code));
     }
+    // The server starts this binary once more for each parse, with a limit on its size.
+    if let Some(code) = mek_github::parser::child() {
+        return Ok(std::process::ExitCode::from(code));
+    }
     let cli = Cli::parse();
     let telemetry = mek_telemetry::Config {
         filter: cli.log.clone(),

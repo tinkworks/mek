@@ -597,7 +597,12 @@ impl Answer {
 
     /// Of a job that was open when its run ended.
     fn cancelled() -> Answer {
-        Answer { outcome: Outcome::Cancelled, value: Value::Null, summary: "The run ended before this job did.".to_owned(), log: None }
+        Answer::cancelled_for("The run ended before this job did.")
+    }
+
+    /// Of a job whose run ended before it, and `why` that was.
+    fn cancelled_for(why: &str) -> Answer {
+        Answer { outcome: Outcome::Cancelled, value: Value::Null, summary: shown(why), log: None }
     }
 }
 
@@ -791,6 +796,20 @@ pub trait Store: Send + Sync {
     /// It has [`NoAnswer`](Outcome::NoAnswer) if nothing is wrong with the code, as far as anybody knows, but a job
     /// has no answer or one that was taken back.
     fn end<'a>(&'a self, held: Held, ending: Ending, summary: &'a str) -> BoxFut<'a, Result<Run, Error>>;
+
+    /// Ends, as [`Outcome::Cancelled`] and with `why`, every open run of `scope` in the repository that was named `name`
+    /// (in any case) when they were opened, but those about the files `current`: nobody waits for them any more. Their
+    /// open jobs are cancelled with them, and the answers they have stay, for whoever may reuse them. Returns the runs it
+    /// ended, oldest first. A later start's runs are left alone; whoever had one of an earlier start gets
+    /// [`Error::Lost`] from then on.
+    fn end_others<'a>(
+        &'a self,
+        boot: Boot,
+        name: &'a str,
+        scope: Scope,
+        current: Option<&'a Commit>,
+        why: &'a str,
+    ) -> BoxFut<'a, Result<Vec<RunId>, Error>>;
 
     /// Takes an answer back that was found to be wrong, given the job that has it, the first or a copy: no job gets
     /// it any more, and no open run passes with it. Returns the runs that have it, oldest first, also those that

@@ -150,7 +150,8 @@ async fn name(asked: &queues::Asked<'_>, head: &Commit, hinted: Option<u64>, mer
 }
 
 /// The newest finished run of pull request `number`'s `head`, if it passed, on files that are GitHub's merge of `head`
-/// and have `tree`. Only the newest counts: a head that passed and then failed when run again proves nothing. A run, its
+/// and have `tree`. Only the newest counts: a head that passed and then failed when run again proves nothing. A cancelled
+/// run has no word: it was stopped, and says nothing of the code. A run, its
 /// files and their tree don't change, so this is the same whatever GitHub shows of the merge now.
 async fn proof(
     github: &InstallationApi<'_>,
@@ -163,8 +164,8 @@ async fn proof(
     let Some(at) = Commit::new(head.as_str()) else { return Ok(None) };
     for listed in runs.at_head(repository, &at).await.map_err(Error::Runs)? {
         let run = listed.run;
-        // An open run has no word yet.
-        if run.about.scope != Scope::Pull(number) || run.outcome.is_none() {
+        // An open run has no word yet, and a cancelled one never will.
+        if run.about.scope != Scope::Pull(number) || matches!(run.outcome, None | Some(Outcome::Cancelled)) {
             continue;
         }
         if run.outcome != Some(Outcome::Passed) {
