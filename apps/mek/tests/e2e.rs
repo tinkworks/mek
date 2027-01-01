@@ -268,6 +268,7 @@ async fn serve_without_a_database_is_healthy_though_told_to_migrate() {
     let c = client(ClientOptions::default());
     let (child, log) = serve_with(&[("MEK_MIGRATE_ON_BOOT", "true"), ("MEK_INTERNAL_ADDR", "127.0.0.1:0")]);
     assert!(log.contains("DATABASE_URL is not set"), "{log}");
+    assert!(log.contains("no GitHub App is set up"), "{log}");
     let public = logged_url(&log, "listening on ").unwrap_or_else(|| panic!("mek serve never listened:\n{log}"));
     let internal = logged_url(&log, "metrics and readiness at ").unwrap_or_else(|| panic!("no internal listener:\n{log}"));
     assert_eq!(c.get(&format!("{public}/healthz")).await.expect("healthz").status, 200);
@@ -1082,6 +1083,23 @@ fn hosting_files_agree() {
     assert_eq!((fly.matches("internal_port").count(), fly.matches("[[services").count()), (1, 0), "one public port");
     let dockerfile = fly.lines().find_map(|l| l.trim().strip_prefix("dockerfile = \"")?.strip_suffix('"')).expect("a dockerfile");
     assert!(repo_root().join(dockerfile).is_file(), "fly.toml builds {dockerfile}");
+    // A deploy compiles mek once, on GitHub's runner, and both images take that binary. Where that failed the builder
+    // compiles it, also once: both images have the same `build` stage and arguments, so the second finds it in its cache.
+    assert_eq!(deploy.matches("--build-arg \"MEK_FROM=$MEK_FROM\"").count(), 2, "both images take the runner's binary");
+    assert!(deploy.contains("if: steps.mek.outcome == 'failure'\n"), "a build that failed on the runner leaves a warning");
+    let build_stage = |text: &str| -> Vec<String> {
+        let code = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
+        let stage = code.skip_while(|l| !(l.starts_with("FROM ") && l.ends_with(" AS build")));
+        stage.enumerate().take_while(|(n, l)| *n == 0 || !l.starts_with("FROM ")).map(|(_, l)| l.to_owned()).collect()
+    };
+    let build_args = |text: &str| -> toml::Value {
+        let config: toml::Value = toml::from_str(text).expect("a fly.toml");
+        config["build"]["args"].clone()
+    };
+    let stage = build_stage(&repo_file(dockerfile));
+    assert!(stage.iter().any(|l| l.contains("cargo build")), "{dockerfile} has no build stage");
+    assert_eq!(stage, build_stage(&repo_file("ci/machine/Dockerfile")), "the two images' build stages");
+    assert_eq!(build_args(&fly), build_args(&repo_file("ci/machine/fly.toml")), "the two images' build arguments");
     // The image builds the app's web build and serves it under /app/, from the Rune that app/ pins.
     let image = repo_file(dockerfile);
     assert!(image.contains("COPY --from=web /web /app\n") && image.contains("ENV MEK_APP_DIR=/app\n"), "the image serves the app");
@@ -1175,12 +1193,18 @@ fn ci_takes_the_bisects_inputs_and_names_its_runs() {
     }
     for line in [
         "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
-        "    if: ${{ inputs.job != 'policy' }}",
-        "    if: ${{ inputs.job != 'rust' }}",
+        "        options: [all, rust, lint, policy]",
+        "    if: ${{ inputs.job != 'policy' && inputs.job != 'lint' }}",
+        "    if: ${{ inputs.job != 'rust' && inputs.job != 'policy' }}",
+        "    if: ${{ inputs.job != 'rust' && inputs.job != 'lint' }}",
         "    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}",
         "          sha: ${{ inputs.ref }}",
         // ci-verdict's commands send a whole nextest filter.
-        "          if [[ -n \"$TEST\" ]]; then only=(-E \"$TEST\" --no-tests=pass); fi",
+        "          if [[ -n \"$TEST\" ]]; then only+=(-E \"$TEST\" --no-tests=pass); fi",
+        // Both halves of the tests run, and the bisect can start the one that failed by its job's name.
+        "    name: ${{ matrix.half && 'rust' }}",
+        "        half: [1, 2]",
+        "          only=(--partition \"hash:$HALF/2\")",
     ] {
         assert!(ci.lines().any(|l| l == line), "ci.yml lost: {line}");
     }
@@ -1418,6 +1442,40 @@ fn leak_check_fails_a_run_that_leaves_a_dir_or_a_process() {
 fn mek_bin() -> std::path::PathBuf {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_mek"));
     if bin.is_absolute() { bin.to_path_buf() } else { std::env::current_dir().expect("cwd").join(bin) }
+}
+
+/// The process that parses gives the answer within its limits. Past one, which it looks for while it is at work, it says
+/// that nothing was judged.
+#[test]
+fn a_parse_has_a_size_and_a_time_limit() {
+    use mek_github::parser::{LIMITS, Limits, Unjudged, nagz_by, nagz_sent};
+    let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let files = [("Cargo.toml", manifest), ("src/lib.rs", "pub fn f() -> u8 {\n    1\n}\n")]
+        .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
+        .to_vec();
+    let within = nagz_by(&mek_bin(), LIMITS, files).expect("an answer");
+    assert_eq!((within.outcome, &within.value["title"]), (mek_runs::Outcome::Passed, &serde_json::json!("No findings")));
+
+    // It reads files until it is past the limit: no time is waited for.
+    let past = |limits: Limits| {
+        let paths: Vec<String> = (0..2_000).map(|n| format!("{n}.rs")).collect();
+        let mut sent = 0;
+        let bytes = paths.iter().map(|_| {
+            sent += 1;
+            vec![b' '; 1 << 20]
+        });
+        let why = nagz_sent(&mek_bin(), limits, &paths, bytes).expect_err("past a limit");
+        // More than a pipe holds: it was at work, and its first look was within the limits.
+        assert!((3..2_000).contains(&sent), "{sent} files sent: {why:?}");
+        why
+    };
+    let size = past(Limits { mib: 64, ..LIMITS });
+    assert!(matches!(&size, Unjudged::Files(why) if why.contains("more than 64 MiB")), "{size:?}");
+    let work = past(Limits { mib: 4_096, work: Duration::from_millis(60), ..LIMITS });
+    assert!(matches!(&work, Unjudged::Files(why) if why.contains("more than 0.06 s of processor time")), "{work:?}");
+    // The clock says nothing of the files.
+    let wait = past(Limits { mib: 4_096, wait: Duration::from_millis(60), ..LIMITS });
+    assert!(matches!(&wait, Unjudged::Stopped(why) if why.contains("too busy")), "{wait:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2003,6 +2061,7 @@ async fn mek_job_hands_a_file_to_another_job_of_the_run() {
     let end = |get: bool, put: bool| Handoff {
         key: "k".to_owned(),
         path: "archive/tests.tar.zst".to_owned(),
+        root: None,
         get: get.then(|| server.url("http", "/bucket/handoff")),
         put: put.then(|| server.url("http", "/bucket/handoff")),
     };
@@ -2077,6 +2136,25 @@ async fn mek_job_hands_a_file_to_another_job_of_the_run() {
     assert_eq!(report.ending, Ending::Broken, "{report:?}");
     assert!(report.summary.contains("reached through a link"), "{report:?}");
     assert!(mek_core::clock::lock(&objects).is_empty(), "a file outside the home is never put");
+    // With a root, a machine with no slot has the source and cargo's target directory there, as a slot does.
+    let cache = scratch.join("cache");
+    let rooted = |put: bool| Handoff { root: Some(cache.display().to_string()), ..end(!put, put) };
+    let script = "mkdir -p ~/archive && printf '%s %s' \"$(pwd -P)\" \"$CARGO_TARGET_DIR\" > ~/archive/tests.tar.zst";
+    let posted = board.post(job("aaaaaab5", script, rooted(true)));
+    run_job(&server, &scratch, "aaaaaab5", &posted.token.clone()).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Passed, "{report:?}");
+    let said = mek_core::clock::lock(&objects).get("handoff").map(|b| String::from_utf8_lossy(b).into_owned());
+    let src = std::fs::canonicalize(cache.join("src")).expect("the source is there");
+    assert_eq!(said, Some(format!("{} {}", src.display(), cache.join("target").display())));
+    // A job that gets the file refuses a slot, before its command, and says so for mek to run it another way.
+    let posted = board.post(job("aaaaaab6", "echo the command ran", rooted(false)));
+    run_job_on(&server, &scratch, "aaaaaab6", &posted.token.clone(), Some(&cache)).await;
+    let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+    assert_eq!(report.ending, Ending::Broken, "{report:?}");
+    assert!(report.summary.starts_with(mek_machines::job::HANDOFF_FAILED), "{report:?}");
+    let (log, _) = board.log("aaaaaab6").unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&log).contains("the command ran"));
     server.shutdown().await;
 }
 
@@ -2084,15 +2162,19 @@ fn objects_clear(objects: &Objects) {
     mek_core::clock::lock(objects).clear();
 }
 
-/// The command of `cmd` as a process in `dir`, with `~/` as `home`, as `mek job` runs it: not the outer cargo's
-/// environment, and the nextest profile of nobody's.
+/// The command of `cmd` as a process in `<cache>/src`, with `~/` as `home` and `cache` as the directory a warm slot has at
+/// `/cache`, `target` in it, as `mek job` runs it: not the outer cargo's environment, and the nextest profile of nobody's.
 #[cfg(unix)]
-fn real(cmd: &[String], dir: &std::path::Path, home: &std::path::Path) -> std::process::Output {
-    let argv: Vec<String> = cmd.iter().map(|a| a.replace("~/", &format!("{}/", home.display()))).collect();
+fn real(cmd: &[String], cache: &std::path::Path, home: &std::path::Path) -> std::process::Output {
+    let place = |a: &String| match a.as_str() {
+        mek_machines::slots::MOUNT => cache.display().to_string(),
+        a => a.replace("~/", &format!("{}/", home.display())),
+    };
+    let argv: Vec<String> = cmd.iter().map(place).collect();
     #[expect(clippy::disallowed_methods, reason = "runs the cargo nextest that a machine runs, on a fixture")]
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
-    in_fixture(&mut command, dir);
+    in_fixture(&mut command, &cache.join("src")).env("CARGO_TARGET_DIR", cache.join("target"));
     // Not the outer nextest's profile, run id or archive: the fixture's own run is another.
     for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
         command.env_remove(name);
@@ -2138,22 +2220,22 @@ fn write_archive_fixture(built: &std::path::Path) {
 }
 
 /// No test is lost or run twice (#407), and the paths compiled into tests lead where they did: a workspace built once
-/// into an archive at one path, its build directory then moved away, and each share run in a fresh checkout at the same
-/// path. Its tests read `CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*` and `OUT_DIR` at compile time; together the shares run
+/// into an archive on a warm slot, which compiles nothing that a `test()` there has built, its directories then moved away,
+/// and each share run in a fresh checkout at the same path. Its tests read `CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*` and `OUT_DIR` at compile time; together the shares run
 /// exactly the tests `nextest list` names, each once. The commands are the ones a machine runs, apart from `cargo
 /// fetch` (the fixture has no dependency).
 #[cfg(unix)]
 #[test]
 fn the_shares_of_an_archive_run_every_test_once() {
     let scratch = mek_testkit::Scratch::new("archive-shares");
-    // The build and the shares see the source here, as two identical machines see `/work/src`.
-    let (built, share, moved) = (scratch.join("machine/src"), scratch.join("machine/src"), scratch.join("build-machine-src"));
-    let home = scratch.join("home");
-    for dir in [&built, &home] {
+    // The build and the shares see the source and `target/` here, as a slot and a machine with none see `/cache`.
+    let (cache, moved, home) = (scratch.join("cache"), scratch.join("build-machine"), scratch.join("home"));
+    let share = cache.join("src");
+    for dir in [&share, &home] {
         std::fs::create_dir_all(dir).expect("dir");
     }
-    write_archive_fixture(&built);
-    let lock = real(&to_strings(&["cargo", "generate-lockfile", "--offline"]), &built, &home);
+    write_archive_fixture(&share);
+    let lock = real(&to_strings(&["cargo", "generate-lockfile", "--offline"]), &cache, &home);
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
     let options = |m: usize| serde_json::json!({"partition": format!("{m}/3"), "archive": true});
     let shares: Vec<(Vec<String>, Vec<String>)> =
@@ -2163,22 +2245,26 @@ fn the_shares_of_an_archive_run_every_test_once() {
         mek_github::archive_commands(without.as_object().expect("an object")).is_none(),
         "a repository that didn't ask builds as before"
     );
-    let build = real(&shares[0].0, &built, &home);
-    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    // What a whole `test()` compiled in the slot's `target/` is the archive's build too.
+    let warm = real(&to_strings(&["cargo", "nextest", "run", "--locked", "--offline", "--no-run", "--workspace"]), &cache, &home);
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("Compiling"), "{}", String::from_utf8_lossy(&warm.stderr));
+    let build = real(&shares[0].0, &cache, &home);
+    let said = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success() && !said.contains("Compiling"), "{said}");
     assert!(home.join("mek-tests.tar.zst").is_file(), "the archive is where the shares read it");
-    // The share machine: the same path, the sources and no `target/`; the build machine's directory is gone.
-    std::fs::rename(&built, &moved).expect("the build machine's source moves away");
+    // The share machine: the same path, the sources and no `target/`; the build machine's directories are gone.
+    std::fs::rename(&cache, &moved).expect("the build machine's directories move away");
     std::fs::create_dir_all(&share).expect("share");
     for entry in ["Cargo.toml", "Cargo.lock", "a", "b", "c"] {
-        let from = moved.join(entry);
+        let from = moved.join("src").join(entry);
         let to = share.join(entry);
         let copied = std::process::Command::new("cp").arg("-r").arg(&from).arg(&to).status().expect("cp");
         assert!(copied.success());
-        let _ = std::fs::remove_dir_all(to.join("target"));
     }
-    assert!(!share.join("target").exists(), "a share starts with no target/");
-    let ran = |share_dir: &std::path::Path, run: &[String]| -> Vec<String> {
-        let out = real(run, share_dir, &home);
+    let ran = |run: &[String]| -> Vec<String> {
+        // Each share is a machine of its own.
+        let _ = std::fs::remove_dir_all(cache.join("target"));
+        let out = real(run, &cache, &home);
         let text = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{text}");
         assert!(!text.contains("Compiling"), "a share builds nothing: {text}");
@@ -2188,7 +2274,7 @@ fn the_shares_of_an_archive_run_every_test_once() {
             .map(|(_, t)| t.trim().split_once(") ").map_or(t.trim(), |(_, name)| name).to_owned())
             .collect()
     };
-    let mut union: Vec<String> = shares.iter().flat_map(|(_, run)| ran(&share, run)).collect();
+    let mut union: Vec<String> = shares.iter().flat_map(|(_, run)| ran(run)).collect();
     union.sort();
     let listed = real(
         &to_strings(&[
@@ -2202,7 +2288,7 @@ fn the_shares_of_an_archive_run_every_test_once() {
             "--message-format",
             "oneline",
         ]),
-        &share,
+        &cache,
         &home,
     );
     assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
@@ -2218,12 +2304,12 @@ fn the_shares_of_an_archive_run_every_test_once() {
     // The same shares without putting `target/` back fail the tests that read a compiled-in path: the check can fail.
     let mut failed = String::new();
     for (_, run) in &shares {
-        let _ = std::fs::remove_dir_all(share.join("target"));
+        let _ = std::fs::remove_dir_all(cache.join("target"));
         let mut bare = run.clone();
         let at = bare.iter().position(|a| a == "--extract-to").expect("the share extracts into the source");
         bare.drain(at..=at + 1);
         bare.retain(|a| a != "--extract-overwrite");
-        failed.push_str(&String::from_utf8_lossy(&real(&bare, &share, &home).stderr));
+        failed.push_str(&String::from_utf8_lossy(&real(&bare, &cache, &home).stderr));
     }
     assert!(failed.contains("FAIL") && (failed.contains("bin_exe") || failed.contains("out_dir")), "{failed}");
 }
@@ -2863,7 +2949,7 @@ async fn issues_on_test_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grotz_name_without_an_owner_on_test_backend() {
     use mek_settings::Key;
-    use mek_settings::store::{Actor, MemStore, Scope, Store, StoreError, Write};
+    use mek_settings::store::{Actor, Claim, Holder, MemStore, Scope, Store, StoreError, Write};
 
     async fn run(store: &dyn Store) {
         let owner = Actor::new("user:alice").expect("an actor");
@@ -2873,6 +2959,12 @@ async fn a_grotz_name_without_an_owner_on_test_backend() {
         assert_eq!(store.write(&set("other", "grotz-by-hand")).await, Err(StoreError::Taken), "acme has it, with no owner's row");
         store.write(&unset).await.expect("unset");
         assert_eq!(store.write(&set("other", "grotz-by-hand")).await, Err(StoreError::Taken), "once held");
+        // Held isn't proven: the tenant gets it back once the operator, or the app mek makes, says it is its own.
+        assert_eq!(store.write(&set("acme", "grotz-by-hand")).await, Err(StoreError::NotClaimed));
+        let claim = |tenant: &str| Claim::grotz(&scope(tenant), "grotz-by-hand").expect("a claim");
+        assert_eq!(store.holder(&claim("acme")).await, Ok(Holder::Tenant { claimed_at_ms: None }));
+        assert_eq!(store.claim(&claim("other"), 3).await, Err(StoreError::Taken));
+        assert_eq!(store.claim(&claim("acme"), 3).await, Ok(3));
         store.write(&set("acme", "grotz-by-hand")).await.expect("its own back");
     }
 
@@ -2897,11 +2989,14 @@ async fn a_grotz_name_without_an_owner_on_test_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grotz_on_test_backend() {
     use mek_settings::Key;
-    use mek_settings::store::{Actor, Scope, Store, StoreError, Write};
+    use mek_settings::store::{Actor, Claim, Scope, Store, StoreError, Write};
 
     async fn run(store: Arc<dyn Store>) {
         let owner = Actor::new("user:alice").expect("an actor");
         let set = |tenant: &str, app: &str| Write::set(Scope::tenant(tenant).expect("tenant"), Key::Grotz, app, owner.clone(), 1);
+        let claim = |tenant: &str, app: &str| Claim::grotz(&Scope::tenant(tenant).expect("tenant"), app).expect("a claim");
+        store.claim(&claim("acme", "grotz-acme"), 1).await.expect("claimed");
+        store.claim(&claim("other", "grotz-other"), 1).await.expect("claimed");
         store.write(&set("acme", "grotz-acme").expect("write")).await.expect("stored");
         store.write(&set("other", "grotz-other").expect("write")).await.expect("stored");
         // One tenant's app is never another's, so no key opens two tenants' caches.
@@ -2911,12 +3006,12 @@ async fn grotz_on_test_backend() {
         assert_eq!(store.write(&set("third", "grotz-other").expect("write")).await, Err(StoreError::Taken));
         store.write(&set("other", "grotz-other").expect("write")).await.expect("its own back");
         let race = |tenant: &'static str| {
-            let (store, write) = (store.clone(), set(tenant, "grotz-race").expect("write"));
-            tokio::spawn(async move { store.write(&write).await })
+            let (store, claim) = (store.clone(), claim(tenant, "grotz-race"));
+            tokio::spawn(async move { store.claim(&claim, 2).await })
         };
         let (one, two) = (race("racer-one"), race("racer-two"));
         let results = [one.await.expect("task"), two.await.expect("task")];
-        assert_eq!(results.iter().filter(|r| matches!(r, Ok(Some(_)))).count(), 1, "one wins: {results:?}");
+        assert_eq!(results.iter().filter(|r| **r == Ok(2)).count(), 1, "one wins: {results:?}");
         assert_eq!(results.iter().filter(|r| **r == Err(StoreError::Taken)).count(), 1, "one is refused: {results:?}");
         let root = "0123456789abcdef0123456789abcdef";
         let env = |name: &str| match name {
@@ -3146,7 +3241,7 @@ async fn hold_trust_lock(tx: &mek_db::pg::tokio_postgres::Transaction<'_>, tenan
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_trust_founds_at_once_one_wins_on_test_backend() {
     use mek_settings::action::Name;
-    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    use mek_settings::trust::{AccountStore, ChangeError, Level, Refused, Store};
     let Some((_db, pool, trust, _)) = trust_on_test_backend().await else { return };
     let acme = Name::new("acme").expect("name");
     let mut holder = pool.get().await.expect("conn");
@@ -3173,7 +3268,7 @@ async fn two_trust_founds_at_once_one_wins_on_test_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_trust_undos_at_once_one_wins_on_test_backend() {
     use mek_settings::action::{Name, Principal, State, Store as _};
-    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    use mek_settings::trust::{AccountStore, ChangeError, Level, Refused, Store};
     let Some((_db, pool, trust, actions)) = trust_on_test_backend().await else { return };
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
     trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("found");
@@ -3204,7 +3299,7 @@ async fn two_trust_undos_at_once_one_wins_on_test_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trust_change_and_a_plain_append_at_once_on_test_backend() {
     use mek_settings::action::{self, Action, AppendError, Name, Principal, State, Store as _};
-    use mek_settings::trust::{Level, Store, VERB, target};
+    use mek_settings::trust::{AccountStore, Level, Store, VERB, target};
     let Some((_db, pool, trust, actions)) = trust_on_test_backend().await else { return };
     let actions = Arc::new(actions);
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
@@ -3248,7 +3343,7 @@ async fn a_trust_change_and_a_plain_append_at_once_on_test_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trust_level_from_a_newer_mek_on_test_backend() {
     use mek_settings::action::{Name, Principal};
-    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    use mek_settings::trust::{AccountStore, ChangeError, Level, Refused, Store};
     let Some((_db, pool, trust, _)) = trust_on_test_backend().await else { return };
     let name = |n: &str| Name::new(n).expect("name");
     let (acme, olive, sam) = (name("acme"), name("olive"), name("sam"));
@@ -4109,6 +4204,74 @@ async fn trust_ids_backfill_says_what_it_needs() {
     }
 }
 
+/// `mek grotz assign` needs the server's database, and never shows the shared app's name, a secret.
+#[tokio::test]
+async fn grotz_assign_says_what_it_needs_and_not_the_shared_name() {
+    let run = async |args: &[&str], shared: &str| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mek"));
+        command.args(["grotz", "assign", "--tenant", "acme"]).args(args).env_remove("DATABASE_URL").env("GROTZ_APP", shared);
+        let out = command.output().await.expect("mek runs");
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, said) = run(&["--shared"], "grotz-sekrit").await;
+    assert!(!ok && said.contains("DATABASE_URL") && !said.contains("sekrit"), "{said}");
+    let db = ["--shared", "--database-url", "postgres://u:p@127.0.0.1:1/x"];
+    let (ok, said) = run(&db, "sekrit-not-grotz").await;
+    assert!(!ok && said.contains("GROTZ_APP") && !said.contains("sekrit"), "{said}");
+    let (ok, said) = run(&[], "grotz-sekrit").await;
+    assert!(!ok && said.contains("--shared") && !said.contains("sekrit"), "{said}");
+}
+
+/// `mek grotz login` asks `grotz` for the key of the checkout's repository, and never shows the address or the key.
+#[cfg(unix)]
+#[test]
+fn grotz_login_asks_grotz_for_the_key() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("grotz-login");
+    let (bin, repo) = (scratch.path().join("bin"), scratch.path().join("repo"));
+    std::fs::create_dir_all(&bin).expect("make bin");
+    std::fs::create_dir_all(&repo).expect("make repo");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&repo).output().expect("run git");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://github.com/acme/widgets.git"]);
+    std::fs::write(repo.join(".gitignore"), "user.bazelrc\n").expect("write .gitignore");
+    let fake = "#!/bin/sh\n[ \"$*\" = 'tenant show acme/widgets' ] || { echo \"no tenant: $*\" >&2; exit 1; }\n\
+                printf 'tenant: acme/widgets\\nkey: sekritkey\\nbuild:fly --remote_executor=grpcs://sekrit-app.fly.dev\\n'\n";
+    std::fs::write(bin.join("grotz"), fake).expect("write the fake grotz");
+    std::fs::set_permissions(bin.join("grotz"), std::fs::Permissions::from_mode(0o755)).expect("make it run");
+    let own = std::env::var("PATH").unwrap_or_default();
+    let login = |args: &[&str]| {
+        let out = std::process::Command::new(mek_bin())
+            .args(["grotz", "login"])
+            .args(args)
+            .current_dir(&repo)
+            .env("PATH", format!("{}:{own}", bin.display()))
+            .env("GROTZ_TENANT_DIR", scratch.path().join("tenants"))
+            .output()
+            .expect("mek runs");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!said.contains("sekrit"), "{said}");
+        (out.status.success(), said)
+    };
+    let (ok, said) = login(&[]);
+    assert!(ok && said.contains("tenant acme/widgets") && said.contains("grotz-tenant"), "{said}");
+    let written = std::fs::read_to_string(repo.join("user.bazelrc")).expect("the file is written");
+    for line in ["--remote_cache=grpcs://sekrit-app.fly.dev", "x-grotz-tenant=acme/widgets", "x-grotz-key=sekritkey"] {
+        assert!(written.contains(line), "{written}");
+    }
+    let (ok, said) = login(&["--tenant", "Acme/Widgets"]);
+    assert!(!ok && said.contains("no tenant: tenant show Acme/Widgets") && said.contains("grotz tenant list"), "{said}");
+    // A name without a slash is a file of `tenant.sh`'s, and grotz isn't asked.
+    let (ok, said) = login(&["--tenant", "widgets"]);
+    assert!(!ok && said.contains("no grotz tenant named widgets") && !said.contains("no tenant:"), "{said}");
+    git(&["remote", "set-url", "origin", "https://elsewhere.example/acme/widgets.git"]);
+    let (ok, said) = login(&[]);
+    assert!(!ok && said.contains("isn't on github.com") && said.contains("--tenant"), "{said}");
+}
+
 /// The transfer's model (docs/platform.md) on the store, from fixed seeds: in memory and on Postgres.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_model_on_test_backend() {
@@ -4167,7 +4330,7 @@ const PEOPLE_NICK: &str = "e2e-nick-token-cccccccccccccccccccccccccccccccc";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
     use mek_settings::action::{self, Name, Principal, Store as _};
-    use mek_settings::trust::{self, Level, Store as _};
+    use mek_settings::trust::{self, AccountStore as _, Level, Store as _};
     use serde_json::json;
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
     let actions = Arc::new(action::MemStore::new(clock.clone()));
@@ -4248,7 +4411,7 @@ async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vouch_past_the_limit_is_refused_through_the_api() {
     use mek_settings::action::{self, Name, Principal};
-    use mek_settings::trust::{self, Store as _};
+    use mek_settings::trust::{self, AccountStore as _};
     use mek_settings::vouch::{self, MAX_VOUCHES, Project, Statement, Store as _};
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
     let actions = Arc::new(action::MemStore::new(clock.clone()));
@@ -4280,7 +4443,7 @@ async fn a_vouch_past_the_limit_is_refused_through_the_api() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek() {
     use mek_settings::action::{self, Name, Principal, Store as _};
-    use mek_settings::trust::{self, Level, Store as _};
+    use mek_settings::trust::{self, AccountStore as _, Level, Store as _};
     use serde_json::json;
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
     let actions = Arc::new(action::MemStore::new(clock.clone()));

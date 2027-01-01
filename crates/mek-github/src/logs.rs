@@ -230,6 +230,17 @@ impl Store for LoggedRuns {
         self.store.end(held, ending, summary)
     }
 
+    fn end_others<'a>(
+        &'a self,
+        boot: Boot,
+        name: &'a str,
+        scope: mek_runs::Scope,
+        current: Option<&'a Commit>,
+        why: &'a str,
+    ) -> BoxFut<'a, Result<Vec<RunId>, Error>> {
+        self.store.end_others(boot, name, scope, current, why)
+    }
+
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
         self.store.take_back(job)
     }

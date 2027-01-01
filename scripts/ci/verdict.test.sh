@@ -42,12 +42,19 @@ for event in push workflow_dispatch ""; do
   [[ "$out" == "ran plan --all --check tla" ]] || fail "${event:-no event} runs everything: $out"
 done
 
-needs='{"rust":{"result":"success","outputs":{}},"policy":{"result":"failure","outputs":{}}}'
+needs='{"rust":{"result":"success","outputs":{}},"lint":{"result":"success","outputs":{}},"policy":{"result":"failure","outputs":{}}}'
 summary="$tmp/summary.md"
 out=$(EVENT=push NEEDS=$needs GITHUB_STEP_SUMMARY=$summary scripts/ci/verdict.sh result) || fail "result: $out"
 grep -q '^ran result --plan .* --needs ' <<<"$out" || fail "result wasn't asked: $out"
 grep -qx '{"rust":"success","policy":"failure","tla":"failure","lean":"failure","migrations":"failure","loom":"success"}' <<<"$out" ||
   fail "tla, lean and migrations end as policy, loom as rust: $out"
+for lint in '{"result":"failure"}' '{"result":"cancelled"}' '{"result":"skipped"}' null; do
+  out=$(EVENT=push NEEDS=$(jq -c --argjson lint "$lint" '.lint = $lint' <<<"$needs") scripts/ci/verdict.sh result) || fail "result: $out"
+  ! grep -q '"rust":"success"' <<<"$out" || fail "the check rust passes only if lint did: $lint: $out"
+done
+red_rust=$(jq -c '.rust.result = "failure"' <<<"$needs")
+out=$(EVENT=push NEEDS=$red_rust scripts/ci/verdict.sh result) || fail "result: $out"
+grep -q '"rust":"failure"' <<<"$out" || fail "a green lint hides no red tests: $out"
 grep -q '^ran result' "$summary" || fail "the summary has no verdict"
 ! out=$(EVENT=push NEEDS=$needs FAKE_RED=1 scripts/ci/verdict.sh result) || fail "red must fail: $out"
 ! out=$(scripts/ci/verdict.sh 2>&1) || fail "no command must fail: $out"

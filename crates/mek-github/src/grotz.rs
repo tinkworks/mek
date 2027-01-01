@@ -1,6 +1,8 @@
 //! Which grotz app a repository's tenant has: the `grotz` setting (mek-settings, docs/settings.md), read for each
 //! `bazel()` job with its repository's other settings. The key is not here: `mek_machines::grotz` derives it.
 
+pub mod claims;
+
 use mek_core::cache::BoxFut;
 use mek_machines::grotz::Apps;
 use mek_settings::store::{Scope, Store};
@@ -38,13 +40,13 @@ impl Apps for SettingsApps {
 mod tests {
     use super::*;
     use mek_machines::grotz::{Grotz, ROOT_ENV};
-    use mek_settings::store::{Actor, MemStore, Write};
+    use mek_settings::store::{Actor, MemStore};
 
     const ROOT: &str = "0123456789abcdef0123456789abcdef";
 
     async fn set(store: &MemStore, owner: &str, app: &str) {
-        let write = Write::set(Scope::tenant(owner).expect("a tenant"), Key::Grotz, app, Actor::new("owner").expect("an actor"), 1);
-        store.write(&write.expect("a write")).await.expect("stored");
+        let (tenant, operator) = (Scope::tenant(owner).expect("a tenant"), Actor::new("operator").expect("an actor"));
+        claims::assign(store, &tenant, app, &operator, 1).await.expect("assigned");
     }
 
     #[tokio::test]

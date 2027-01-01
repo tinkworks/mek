@@ -8,7 +8,12 @@ mod tlsargs;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "mek", version, about = "mek: server, client, load generator")]
+#[command(
+    name = "mek",
+    version,
+    about = "Ask about a repository's CI, or host mek yourself",
+    after_help = "Start here: `gh auth login`, then `mek run list` in a checkout. To host mek: `mek serve` (docs/hosting.md)."
+)]
 struct Cli {
     /// Log filter, e.g. `info`, `mek_server=debug` (also `RUST_LOG`).
     #[arg(long, global = true, help_heading = "Logging", env = "RUST_LOG", default_value = "info")]
@@ -36,7 +41,7 @@ enum Command {
     Serve(cmd::serve::Args),
     /// Make an HTTP request and print the response.
     Get(cmd::get::Args),
-    /// Let this checkout's Bazel use a tenant's grotz, with the address and key this computer keeps.
+    /// A tenant's grotz: let this checkout's Bazel use it; for mek's operator, make an app a tenant's own.
     #[command(subcommand)]
     Grotz(cmd::grotz::Command),
     /// Generate load against a URL and report throughput and latency percentiles.
@@ -80,6 +85,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     if let Some(code) = cmd::tool::rustdoc_wrapper() {
         return Ok(std::process::ExitCode::from(code));
     }
+    // The server starts this binary once more for each parse, with a limit on its size.
+    if let Some(code) = mek_github::parser::child() {
+        return Ok(std::process::ExitCode::from(code));
+    }
     let cli = Cli::parse();
     let telemetry = mek_telemetry::Config {
         filter: cli.log.clone(),
@@ -89,12 +98,12 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     };
 
     // Synchronous commands skip building a runtime entirely (and never export traces).
-    if matches!(cli.command, Command::Cert(_) | Command::Devup(_) | Command::Grotz(_) | Command::Scaffold(_)) {
+    if matches!(cli.command, Command::Cert(_) | Command::Devup(_) | Command::Grotz(cmd::grotz::Command::Login(_)) | Command::Scaffold(_)) {
         let _guard = mek_telemetry::init(&mek_telemetry::Config { otlp_endpoint: None, ..telemetry })?;
         match cli.command {
             Command::Cert(a) => cmd::cert::run(a)?,
             Command::Devup(a) => cmd::devup::run(a)?,
-            Command::Grotz(c) => cmd::grotz::run(c)?,
+            Command::Grotz(cmd::grotz::Command::Login(a)) => cmd::grotz::login(a)?,
             Command::Scaffold(a) => cmd::scaffold::run(a)?,
             _ => unreachable!("matched above"),
         }
@@ -113,6 +122,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             Command::Get(a) => cmd::get::run(a).await?,
             Command::Loadgen(a) => cmd::loadgen::run(a).await?,
             Command::Migrate(a) => cmd::migrate::run(a).await?,
+            Command::Grotz(cmd::grotz::Command::Assign(a)) => cmd::grotz::assign(a).await?,
             Command::TrustIds(c) => cmd::trust_ids::run(c).await?,
             Command::Jobs(c) => cmd::jobs::run(c).await?,
             Command::Box(c) => return cmd::boxes::run(c).await,
@@ -122,7 +132,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             Command::Runner(c) => cmd::runner::run(c).await?,
             Command::Hook(c) => cmd::hook::run(c).await?,
             Command::Inspect(a) => cmd::inspect::run(a).await?,
-            Command::Cert(_) | Command::Devup(_) | Command::Grotz(_) | Command::Scaffold(_) => {
+            Command::Cert(_) | Command::Devup(_) | Command::Grotz(cmd::grotz::Command::Login(_)) | Command::Scaffold(_) => {
                 unreachable!("handled above")
             }
         }

@@ -7,6 +7,7 @@
 //! argv is `mek tool …`, mek's own code in the machine's image (`apps/mek/src/cmd/tool.rs`), never a script of
 //! the repository's.
 
+use mek_machines::slots::MOUNT;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -93,6 +94,10 @@ pub(crate) const TARGETS: &[&str] =
 /// this target compiles no C ([`Options::xwin`]).
 const XWIN: &str = "x86_64-pc-windows-msvc";
 
+/// What cargo-xwin downloads the libraries for: [`XWIN`]'s processor alone. Its default is ARM64's too, which no target here
+/// builds for. A cache that holds both still serves: cargo-xwin downloads only when one it is asked for is missing.
+const XWIN_ARCH: &str = "x86_64";
+
 /// What cargo-xwin keeps of the MSVC CRT and Windows SDK, relative to the job's home: `cargo xwin cache xwin` took
 /// 1,064 s of a 20-minute Windows lint on a machine without it (simee, 2026-12-19), so it goes in the fetch phase's cache.
 const XWIN_CACHE: &str = ".cache/cargo-xwin";
@@ -145,11 +150,14 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     // The runners keep the call's environment but build nothing: nextest runs the archive's binaries, which
     // `--workspace-remap` points at the checkout for the files the tests read.
     let mut argv = words(&["cargo", "nextest", "run", "--no-fail-fast", "--archive-file"]);
-    // The archive's `target/` goes back where the build had it, in the source at the same path on an identical machine, so
-    // the paths compiled into the tests (`CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*`, `OUT_DIR`) lead to what they name.
-    argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned(), "--extract-to".to_owned(), ".".to_owned()]);
+    // The archive's `target/` goes back where the build had it, beside the source at the same path
+    // (`mek_machines::job::Handoff::root`), so the paths compiled into the tests (`CARGO_MANIFEST_DIR`,
+    // `CARGO_BIN_EXE_*`, `OUT_DIR`) lead to what they name.
+    argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned(), "--extract-to".to_owned(), MOUNT.to_owned()]);
     argv.push("--extract-overwrite".to_owned());
     argv.extend(o.selection(fields)?);
+    // Split as a call with no archive is: one share may run from the archive while another, which couldn't get it, builds
+    // for itself, and two ways to split one list would lose tests.
     argv.extend(o.partition()?);
     let run = Command { prepare: vec![rustup_show()], argv, env: whole.env, limit_secs: LIMIT_SECS };
     let shared: Map<String, Value> =
@@ -503,6 +511,10 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         }
         _ => return Err(format!("mek has no machine function {function:.100}")),
     };
+    // The download and every build read it: a build that asked for more than the download got would download again.
+    if kept(&prepare).is_some() {
+        env.insert("XWIN_ARCH".to_owned(), XWIN_ARCH.to_owned());
+    }
     Ok(Command { prepare, argv, env, limit_secs })
 }
 
@@ -1097,6 +1109,18 @@ mod tests {
         );
     }
 
+    /// A share that can't get the archive builds for itself while the others run from it: both take the same tests.
+    #[test]
+    fn a_share_has_the_same_tests_with_the_archive_and_without() {
+        for share in ["1/3", "2/3", "3/3"] {
+            let archived = archived_of(json!({"partition": share})).expect("allowed").expect("partitioned");
+            let alone = argv("test", json!({"partition": share, "archive": true}));
+            let split = |argv: &str| argv.split(" --partition ").nth(1).map(str::to_owned);
+            assert_eq!(split(&archived.run.argv.join(" ")), Some(format!("count:{share}")));
+            assert_eq!(split(&alone), Some(format!("count:{share}")));
+        }
+    }
+
     /// A partitioned test is one build and a run from its archive (#407): the build is `cargo nextest archive` with the
     /// call's build options and none of its run options, the run has the run options and the share and no build options.
     #[test]
@@ -1114,7 +1138,7 @@ mod tests {
         );
         assert_eq!(
             run,
-            "cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite --test-threads 4 --run-ignored all -E test(t) \
+            "cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst --workspace-remap . --extract-to /cache --extract-overwrite --test-threads 4 --run-ignored all -E test(t) \
              --partition count:2/3"
         );
         assert!(both.build.prepare.iter().any(|p| p.join(" ").contains("cargo fetch")), "the build fetches the crates");
@@ -1246,9 +1270,14 @@ mod tests {
         assert_eq!(cmd.prepare.last(), Some(&words(&["cargo", "xwin", "cache", "xwin"])));
         assert_eq!(kept(&cmd.prepare).map(|(paths, _)| paths), Some(vec![XWIN_CACHE]), "the SDK is kept between machines");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
+        // Every function that can download it asks for the same, whichever of them filled the cache.
+        for function in ["check", "docs", "lint", "rustdoc"] {
+            let cmd = run(function, json!({"target": "x86_64-pc-windows-msvc"})).expect(function);
+            assert_eq!(cmd.env.get("XWIN_ARCH").map(String::as_str), Some("x86_64"), "{function}");
+        }
         let arm = run("lint", json!({"target": "aarch64-unknown-linux-gnu"})).expect("arm");
         assert!(arm.argv.starts_with(&words(&["cargo", "clippy"])));
-        assert!(!arm.env.contains_key("XWIN_ACCEPT_LICENSE"));
+        assert!(!arm.env.contains_key("XWIN_ACCEPT_LICENSE") && !arm.env.contains_key("XWIN_ARCH"));
     }
 
     #[test]
@@ -1539,6 +1568,7 @@ mod tests {
         assert!(prepare.contains(&"cargo xwin cache xwin".to_owned()));
         assert!(prepare.iter().any(|p| p.contains("--key desktop/Cargo.lock") && p.ends_with("desktop")), "{prepare:?}");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
+        assert_eq!(cmd.env.get("XWIN_ARCH").map(String::as_str), Some("x86_64"));
         let text = cmd.argv.join(" ");
         assert!(
             text.contains(r#""program":["cargo","xwin"]"#)

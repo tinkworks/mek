@@ -15,7 +15,7 @@ use mek_settings::action::Name;
 use mek_settings::trust::Account;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -213,6 +213,7 @@ pub(crate) struct Actor {
 
 /// A job of an Actions run that failed: its name, as a stranger may have written it, and its page.
 pub(crate) struct FailedJob {
+    pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) url: Option<String>,
 }
@@ -258,8 +259,9 @@ const MAX_LISTED_ISSUE: usize = 65_536 * 12 + 128 * 1024;
 /// 2,097,152 / 917,504 is 2.
 const ISSUES_PER_PAGE: usize = MAX_ANSWER / MAX_LISTED_ISSUE;
 
-/// The most pages of the App's own issues read. Past them mek fails rather than open a second issue.
-const MAX_ISSUE_PAGES: usize = 100;
+/// The most pages of the App's own issues read, newest first: the one of a red main that goes on is among the
+/// newest, however many earlier ones there are.
+const MAX_ISSUE_PAGES: usize = 5;
 
 /// Whether `listed` is the App's own: opened as the App's bot, `login`, a `Bot`. That is the proof: GitHub
 /// leaves `performed_via_github_app` null for what the App does with its installation token, and sets it
@@ -328,6 +330,7 @@ const WORDS: &[&str] = &[
     "issues",
     "jobs",
     "labels",
+    "logs",
     "memberships",
     "merge",
     "orgs",
@@ -767,12 +770,13 @@ impl Github {
         success(what, &self.call(what, Method::POST, &format!("/app/hook/deliveries/{id}/attempts"), &app, false, None).await?)
     }
 
-    /// The GitHub login a person's own token (the App's user token from `mek box login`) belongs to: one
+    /// The GitHub login and id a person's own token (the App's user token from `mek box login`) belongs to: one
     /// `GET /user`, never kept in the answers' cache, so one person's answer is never another's.
-    pub(crate) async fn user_login(&self, token: &str) -> Result<String, Error> {
+    pub(crate) async fn user(&self, token: &str) -> Result<(String, u64), Error> {
         #[derive(Deserialize)]
         struct Answer {
             login: String,
+            id: u64,
         }
         let what = "reading who signed in";
         let mut authorization = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Answer { what })?;
@@ -788,7 +792,7 @@ impl Github {
             return Err(Error::Transport { what, source: mek_client::Error::TooLarge(MAX_ANSWER) });
         }
         let answer: Answer = read(what, &answer)?;
-        if is_login(&answer.login) { Ok(answer.login) } else { Err(Error::Answer { what }) }
+        if is_login(&answer.login) { Ok((answer.login, answer.id)) } else { Err(Error::Answer { what }) }
     }
 
     /// The login of the App's bot, `<slug>[bot]`: who GitHub says opened what the App opened.
@@ -1145,17 +1149,24 @@ impl InstallationApi<'_> {
     }
 
     /// What `login` may do in the repository now, as GitHub's role name (`admin`, `maintain`, `write`,
-    /// `triage`, `read`, or a custom role's name); `none` for a stranger. One call.
-    pub(crate) async fn role_of(&self, login: &str) -> Result<String, Error> {
+    /// `triage`, `read`, or a custom role's name); `none` for a stranger. The role is the account `id`'s:
+    /// `none` unless GitHub answers for it. One call.
+    pub(crate) async fn role_of(&self, login: &str, id: u64) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct User {
+            id: u64,
+        }
         #[derive(Deserialize)]
         struct Answer {
             role_name: String,
+            user: Option<User>,
         }
         let what = "reading a person's role";
         if !is_login(login) {
             return Err(Error::Answer { what });
         }
         match self.get::<Answer>(what, &format!("/collaborators/{login}/permission")).await {
+            Ok(answer) if answer.user.as_ref().map(|user| user.id) != Some(id) => Ok("none".to_owned()),
             Ok(answer) => Ok(answer.role_name),
             // GitHub's answer for a login it doesn't know, or one it won't say about.
             Err(Error::Status { status: StatusCode::NOT_FOUND, .. }) => Ok("none".to_owned()),
@@ -1377,6 +1388,7 @@ impl InstallationApi<'_> {
     pub(crate) async fn failed_job_list(&self, run: u64) -> Result<Vec<FailedJob>, Error> {
         #[derive(Deserialize)]
         struct Job {
+            id: u64,
             name: String,
             conclusion: Option<String>,
             #[serde(default)]
@@ -1397,7 +1409,7 @@ impl InstallationApi<'_> {
             let answer: Answer = self.get(what, &format!("/actions/runs/{run}/jobs?filter=latest&per_page=100&page={page}")).await?;
             let listed = answer.jobs.len();
             seen = u64::try_from(listed).ok().and_then(|listed| seen.checked_add(listed)).ok_or(Error::Answer { what })?;
-            names.extend(answer.jobs.into_iter().filter(failed).map(|job| FailedJob { name: job.name, url: job.html_url }));
+            names.extend(answer.jobs.into_iter().filter(failed).map(|job| FailedJob { id: job.id, name: job.name, url: job.html_url }));
             if listed < 100 || seen >= answer.total_count {
                 return Ok(names);
             }
@@ -1507,13 +1519,13 @@ impl InstallationApi<'_> {
         Ok(answer.into_iter().filter(|pull| pull.state == "open" && pull.head.sha == at.as_str()).map(|pull| pull.number).collect())
     }
 
-    /// The open issues with `label` that the App's bot `login` opened, newest first. GitHub filters them:
+    /// The newest issues with `label` that the App's bot `login` opened, open or closed, newest first. GitHub filters them:
     /// anyone may open an issue in a public repository and write anything in it, but setting a label takes
     /// triage, and the creator is who opened it, so a stranger's text is never downloaded. Each is checked
-    /// again ([`own`]). [`ISSUES_PER_PAGE`] to a page; past [`MAX_ISSUE_PAGES`] an error, never a miss.
-    pub(crate) async fn own_open_issues(&self, label: &str, login: &str) -> Result<Vec<Written>, Error> {
-        let what = "listing the open issues";
-        let query = format!("/issues?state=open&labels={}&creator={}&per_page={ISSUES_PER_PAGE}", encoded(label), encoded(login));
+    /// again ([`own`]). [`ISSUES_PER_PAGE`] to a page, at most [`MAX_ISSUE_PAGES`].
+    pub(crate) async fn own_issues(&self, label: &str, login: &str) -> Result<Vec<Written>, Error> {
+        let what = "listing mek's issues";
+        let query = format!("/issues?state=all&labels={}&creator={}&per_page={ISSUES_PER_PAGE}", encoded(label), encoded(login));
         let mut out = Vec::new();
         for page in 1..=MAX_ISSUE_PAGES {
             let listed: Vec<Listed> = self.get(what, &format!("{query}&page={page}")).await?;
@@ -1521,10 +1533,24 @@ impl InstallationApi<'_> {
             let issues = listed.into_iter().filter(|issue| issue.pull_request.is_none());
             out.extend(issues.filter_map(|issue| own(issue, self.github.app_id, login)));
             if count < ISSUES_PER_PAGE {
-                return Ok(out);
+                break;
             }
         }
-        Err(Error::Answer { what })
+        Ok(out)
+    }
+
+    /// Where GitHub keeps the log of job `job`: a URL on its storage host that lets anyone who has it read the log,
+    /// for a minute. So it is never logged, nor put in an error.
+    pub(crate) async fn job_log_url(&self, job: u64) -> Result<String, Error> {
+        let what = "asking for the job's log";
+        let path = format!("/repos/{}/actions/jobs/{job}/logs", self.repository);
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        let answer = self.counted().call(what, Method::GET, &path, &token, false, None).await?;
+        if answer.status != StatusCode::FOUND {
+            return Err(Error::Status { what, status: answer.status });
+        }
+        let to = answer.headers.get(header::LOCATION).and_then(|to| to.to_str().ok()).filter(|to| to.starts_with("https://"));
+        to.map(str::to_owned).ok_or(Error::Answer { what })
     }
 
     /// Makes the label `name`, unless the repository has it.
@@ -1675,28 +1701,20 @@ impl InstallationApi<'_> {
         verdict: &Verdict,
         started_ms: Option<i64>,
     ) -> Result<(), Error> {
-        let what = "posting the running check";
-        let now = crate::time::unix_ms(&*self.github.clock);
-        let mut body = json!({
+        let body = json!({
             "name": name,
             "head_sha": at.to_string(),
             "external_id": id,
             "status": "in_progress",
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
-        if let Some(started) = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339) {
-            body["started_at"] = json!(started);
-        }
-        let path = format!("/repos/{}/check-runs", self.repository);
-        let token = self.fresh(Tokens::MARGIN_MS).await?;
-        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
+        self.post_run("posting the running check", body, verdict.details.as_deref(), started_ms).await
     }
 
     /// Posts a finished check. With `started_ms`, when its work began (milliseconds since the Unix epoch), it
     /// carries `started_at`, and GitHub shows how long it took. `completed_at` is left to GitHub: it orders
     /// `filter=latest` by it, and the newest check must be the last posted by GitHub's clock, not mek's.
     pub(crate) async fn post_check(&self, at: &Sha, name: &str, id: &str, verdict: &Verdict, started_ms: Option<i64>) -> Result<(), Error> {
-        let what = "posting the check";
         let body = json!({
             "name": name,
             "head_sha": at.to_string(),
@@ -1705,22 +1723,31 @@ impl InstallationApi<'_> {
             "conclusion": verdict.conclusion.as_str(),
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
+        self.post_run("posting the check", body, verdict.details.as_deref(), started_ms).await
+    }
+
+    /// Posts `check` with its link and its start. GitHub refuses a start after its own now, and a link it can't read. The
+    /// check matters more than either: then it is posted without them.
+    async fn post_run(&self, what: &'static str, check: Value, link: Option<&str>, started_ms: Option<i64>) -> Result<(), Error> {
         let path = format!("/repos/{}/check-runs", self.repository);
         let now = crate::time::unix_ms(&*self.github.clock);
         // 0 is a delivery restored without its time; a start after now is mek's clock running ahead.
         let started = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339);
-        if let Some(started) = started {
-            let mut timed = body.clone();
-            timed["started_at"] = json!(started);
+        if started.is_some() || link.is_some() {
+            let mut whole = check.clone();
+            for (key, value) in [("started_at", started.as_deref()), ("details_url", link)] {
+                if let Some(value) = value {
+                    whole[key] = json!(value);
+                }
+            }
             let token = self.fresh(Tokens::MARGIN_MS).await?;
-            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(timed)).await?;
-            // GitHub refuses a start after its own now. The check matters more than its time: post it without.
+            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(whole)).await?;
             if answer.status != StatusCode::UNPROCESSABLE_ENTITY {
                 return success(what, &answer);
             }
         }
         let token = self.fresh(Tokens::MARGIN_MS).await?;
-        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(check)).await?)
     }
 }
 
@@ -1853,6 +1880,8 @@ mod tests {
             ("/repos/o/r/git/trees/abc?recursive=1", "/repos/{owner}/{repo}/git/trees/{id}"),
             ("/repos/o/r/actions/workflows/runs/dispatches", "/repos/{owner}/{repo}/actions/workflows/{id}/dispatches"),
             ("/repos/o/r/collaborators/user/permission", "/repos/{owner}/{repo}/collaborators/{login}/permission"),
+            ("/repos/o/r/actions/jobs/7/logs", "/repos/{owner}/{repo}/actions/jobs/{id}/logs"),
+            ("/repos/o/r/issues/7/comments", "/repos/{owner}/{repo}/issues/{id}/comments"),
             ("/repos/o/r/unheard-of/thing", "/repos/{owner}/{repo}/{id}/{id}"),
             ("/app/installations/7/access_tokens", "/app/installations/{id}/access_tokens"),
             ("/app/hook/deliveries?per_page=100", "/app/hook/deliveries"),

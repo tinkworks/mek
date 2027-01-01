@@ -221,7 +221,11 @@ async fn a_runs_trace_has_every_call_in_order() {
     let traced = calls(trace, "github ");
     assert_eq!(traced, asked[..traced.len()], "{trace}");
     assert_eq!(traced.last(), Some(&"github POST /repos/{owner}/{repo}/check-runs"), "the verdict is the last: {trace}");
-    assert_eq!(calls(trace, "runs."), ["runs.boot", "runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"], "{trace}");
+    assert_eq!(
+        calls(trace, "runs."),
+        ["runs.boot", "runs.end_others", "runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"],
+        "{trace}"
+    );
     assert_eq!(calls(trace, "github.merge_wait"), ["github.merge_wait"], "{trace}");
     for (id, span) in trace.spans() {
         assert_eq!(trace.unattributed(id), Some(0), "{}: {trace}", span.name);
@@ -421,6 +425,17 @@ impl Store for HangsOnTraces {
         summary: &'a str,
     ) -> mek_core::cache::BoxFut<'a, Result<mek_runs::Run, mek_runs::Error>> {
         self.0.end(held, ending, summary)
+    }
+
+    fn end_others<'a>(
+        &'a self,
+        boot: mek_runs::Boot,
+        name: &'a str,
+        scope: Scope,
+        current: Option<&'a mek_runs::Commit>,
+        why: &'a str,
+    ) -> mek_core::cache::BoxFut<'a, Result<Vec<mek_runs::RunId>, mek_runs::Error>> {
+        self.0.end_others(boot, name, scope, current, why)
     }
 
     fn take_back(&self, job: mek_runs::JobId) -> mek_core::cache::BoxFut<'_, Result<Vec<mek_runs::RunId>, mek_runs::Error>> {

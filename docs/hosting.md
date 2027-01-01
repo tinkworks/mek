@@ -5,7 +5,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | What | Where |
 | --- | --- |
 | App | Fly app `mek`, <https://mek.fly.dev>, one `shared-cpu-1x` machine with 1 GB in `iad`, always running ([fly.toml](../fly.toml)) |
-| Image | [ci/Dockerfile](../ci/Dockerfile) with the `postgres` feature, built on Fly's builder |
+| Image | [ci/Dockerfile](../ci/Dockerfile) with the `postgres` feature, put together on Fly's builder from the `mek` that the deploy job compiled ([below](#how-long-a-deploy-takes)) |
 | Machine image | [ci/machine/Dockerfile](../ci/machine/Dockerfile): what `mek job` runs a job on ([machines.md](machines.md)); built on Fly's builder by each deploy and pushed to the app's registry as `machine-<commit>` |
 | Database | Neon Postgres in AWS us-east-1, next to `iad`. No Fly Postgres |
 | Git mirrors | bare repositories under `MEK_GIT_DIR` on the machine's own disk, a cache of [what is kept in object storage](#the-mirrors-in-object-storage) (`MEK_GIT_BUCKET`) ([below](#git-mirrors)); no volume |
@@ -16,7 +16,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 
 | Address | What | Who |
 | --- | --- | --- |
-| `https://mek.fly.dev/` | a static page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
+| `https://mek.fly.dev/` | leads to the app under `/app/`; without the app, a page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
 | `/admin/`, `/app/`, `/limits/`, `/runs/` | who is signed in; the app; each tenant's monthly limit and spending; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/`, `/limits/` and `/runs/` are a 404 without it ([access.md](access.md)) |
 | `/auth/github/*`, `/api/app/github*` | signing an admin in to GitHub to act as themselves ([access.md](access.md#acting-as-yourself-on-github)); a 404 before Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET` are set | only an admin signed in through Cloudflare Access |
 | `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, stack landings, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
@@ -76,7 +76,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_ACCOUNTS_KEY` | seals authenticator apps' secrets ([accounts.md](accounts.md)): 32 random bytes in base64 (`openssl rand -base64 32`); a secret, no default. Changing it turns off every account's two-factor in effect, so keep it | two-factor can't be turned on, and an account that has it can't finish signing in; the boot log names `MEK_ACCOUNTS_KEY` |
 | `MEK_BREACH_CHECK` | `off` stops asking Have I Been Pwned whether a new password is in a known breach ([accounts.md](accounts.md#how-it-is-kept-safe)); not a secret | new passwords are checked |
 | `MEK_MAIL_ACCOUNT_ID`, `MEK_MAIL_TOKEN`, `MEK_MAIL_FROM` | mail to people through Cloudflare Email ([accounts.md](accounts.md#mail)): the Cloudflare account's id, an API token that may send email (a secret, no default), and the sender, an address on a domain onboarded in Email Service | no mail: no address can be verified and no password reset; the boot log names the missing variable |
-| `MEK_PUBLIC_URL` | the `https://` address the mailed links lead to and passkeys are bound to; not a secret. Changing its host makes every passkey stop working | on Fly, `https://<app>.fly.dev`; elsewhere no mail and no passkeys. `fly.toml` sets `https://mekkee.com` |
+| `MEK_PUBLIC_URL` | the `https://` address that a check's link and the mailed links lead to and passkeys are bound to; not a secret. Changing its host makes every passkey stop working | on Fly, `https://<app>.fly.dev`; elsewhere no mail, no passkeys and no link to the run in a check (which also needs the app, `MEK_APP_DIR`, and an address without a path). `fly.toml` sets `https://mekkee.com` |
 | `MEK_MACHINE_URL` | the `https://` address machines and runners fetch a job's spec from and send its log and report to; not a secret. Not the public address behind Cloudflare Access, which answers them with a 302 to its sign-in | the Fly app's own address, else `MEK_PUBLIC_URL` |
 | `MEK_PROVENANCE_ORIGIN` | the log's name, in every checkpoint it signs | `mek` |
 
@@ -270,7 +270,7 @@ Actions are limited to chosen ones, allow `superfly/flyctl-actions`, `tinkworks/
 mek can post one check, `mek / Cargo.lock`, on the pull requests of the repositories in
 `MEK_GITHUB_REPOSITORIES` that are for the default branch. At deploy that is the repository variable
 of the same name (`fly.toml`'s value is tinkworks' default). It does that as a GitHub App, which needs
-three secrets. Without them `/github/webhook` is a 404 and everything else works. The same if one of them
+three secrets. Without them `/github/webhook` is a 404, a warning in the log says so, and everything else works. The same if one of them
 is missing or malformed; then the log also has an error, "the GitHub App is off", with the variable's name
 and never its value.
 
@@ -308,10 +308,14 @@ inputs (`bisect`, `job`, `ref`, `test`) and the `run-name` of this repository's 
 GitHub shows it, and a choice, so that GitHub refuses one the workflow doesn't have. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
 tell: a job that fails at an older merge for another reason (a broken download) counts as failed there.
 
-Writing to Issues comes with the issue for a red
-main (#41): its report asks for a token of its own, with Actions read, Issues write and Pull requests read,
-and nothing calls it until the owner grants the App Issues write. It makes the label `mek: red main` if the
-repository lacks it, and lists only the open issues with that label its bot opened.
+Once the bisect names a merge, or when main was never green, mek opens an issue (#41): the run and its failed job, the
+merge and its pull request, the bisect's runs and the part of the job's log around the error, masked and with no
+mention in it. One issue stays main's until a run passes: each later red run is a comment there, also if the issue was
+closed. Nothing is opened when the results disagree, or when main passed meanwhile. The report asks for a token of its
+own, with Actions read, Issues write and Pull requests read. Where the installation hasn't accepted Issues write,
+GitHub refuses it: mek's log has one warning for each red run, and the check is posted as before. It makes the label
+`mek: red main` if the repository lacks it, and lists only the issues with that label its bot opened. mek never closes
+the issue.
 
 Watching main's Actions runs (milestone 2, #39) needs more, which the owner added by hand in the App's
 settings on 2026-12-15 and accepted on the organization's installation — mek must not ask for them until
@@ -358,11 +362,29 @@ costs nothing. The machine answers a group makes are its own (`group/<number>` i
 reads them, main's included. A group of several, a pull request pushed to or closed since, one that mek or
 GitHub can't say anything of, or code other than the pull request passed with (main moved on since its last run)
 is not known: no machine, and each machine job in it has no answer, so `mek` is red and the group fails unless every
-answer is reused. Naming the members of a group of several is still to be built. Nothing of this runs while the
+answer is reused. Naming every member of a group of several is still to be built; who broke one is named (below). Nothing of this runs while the
 merge queue is off. A deploy that rolls back leaves `group/<number>` runs in the database, as the migrations' rule
 allows for a scope the mek before doesn't know: it reports such a run when it takes runs over and leaves it, and
 never writes to it. But its runs page and `Store::recent` fail while one is among the newest runs, until newer runs
 push it out (measured by no test: the mek before isn't in this repository).
+
+**A red group of several says what broke it** (#423). The verdict is posted red at once. Then mek judges parts of the group,
+the commits the queue made on the way to the group's own, and halves what is in doubt until one commit is left: the job
+passed on the part before it and fails with it, twice, the second time with no earlier answer reused. The verdict is
+posted again with that at the top, and where GitHub says whose commit it is, that pull request's newest commit gets a grey
+check, `mek: merge queue`. Nothing is posted on the parts.
+
+- Nothing is named when the job fails on the queue's base too (main is red by itself), has no answer on a part, doesn't
+  fail the second time, or the split takes over 5 minutes. A part gets no machine, as no group of several does, so only a
+  job that needs none, or whose answer is reused, can name. A file that mek can't read is no answer, never a failure.
+- Each part is judged as if it changed what the whole group does, so that `plan` asks for the same jobs.
+- A pull request is named only by GitHub's own data: a merge commit's second parent is the newest commit of one open pull
+  request for the default branch, or the commit is the group's own, whose pull request the `merge_group` event names. The
+  message isn't asked, as its author can have written it. So where the queue squashes or rebases, a commit in the middle of
+  the group is named alone; GitHub's list of the queue's entries would say whose it is, and isn't read yet. In a queue that
+  rebases, a commit can also be a part of a pull request that a later commit of it mends.
+- If mek stops in the middle, or GitHub keeps failing, the group stays red with nothing named, and a delivery sent again
+  doesn't start the split again.
 
 **Other queues** go behind the same interface, `MergeQueue` in `crates/mek-github/src/group/queues.rs`: which delivery
 is a candidate of the queue's, what it was made on and whose pull requests it holds, where the answer is posted, and how
@@ -742,6 +764,38 @@ know the `grotz` setting, so after a rollback to it a tenant with a grotz builds
 The same for `packages`: a version that doesn't know the setting, or a package it names, lets that repository's jobs see
 every package its image has.
 
+### How long a deploy takes
+
+Fly's builder is a `shared-cpu-8x` machine. Such a machine may use 6.25% of its vCPUs' time, half a core here, and more
+only from a [balance](https://docs.fly.io/machines/cpu-performance) that grows while it idles. One deploy used
+the balance up, and the next ones, each starting as the one before ended, had half a core. Measured on 2027-01-01 (UTC) from
+the deploy runs' step times (`gh api repos/tinkworks/mek/actions/runs/<run>/jobs`) and logs (`gh run view <run> --log`):
+
+| Run | Started | "Machine image" | "Deploy" | Web app | The crate `mek` alone, for the machines |
+| --- | --- | --- | --- | --- | --- |
+| 53162926612 | 16:03 | 102 s | 1,065 s | built | 35 s |
+| 53166749569 | 16:34 | 127 s | 569 s | reused | 40 s |
+| 53167723609 | 16:46 | 527 s | 721 s | reused | 321 s |
+| 53170105370 | 17:07 | 562 s | 1,358 s | built | 328 s |
+| 53173051569 | 17:39 | 660 s | 799 s | reused | 324 s |
+| 53177547217 | 18:04 | 758 s | 1,578 s | built | 311 s |
+| 53182330919 | 18:43 | 679 s | 1,550 s | built | 323 s |
+
+That the balance was empty is read from these times; Fly's own metric for it (`fly_instance_cpu_throttle`) wasn't.
+All but about 70 s of "Deploy" was the image: blue/green took 45 s and `watch-public.sh` watches for 20 s more.
+
+So a deploy asks little of that builder:
+
+- **mek is compiled once, on GitHub's runner** (`scripts/ci/build-mek.sh`), where it was compiled twice on the builder,
+  once for each image. With nothing cached that
+  took 4 min 8 s on `ubuntu-latest` (4 vCPUs) at 916e314, and 2 min 30 s over the target directory of 25 merges before
+  (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). No cache is kept: GitHub's 10 GB for the
+  repository are full of CI's. The compiler runs in a container that has the source read-only and nothing else of the job, because a
+  dependency's build script must not reach the deploy token. When this build fails, the run says so
+  in a warning, and the builder compiles mek as before, and once: the two Dockerfiles' `build` stages are the same.
+- **The web app is built only when it changed** ([below](#the-web-apps-build)). It is still built on Fly's builder, and is now
+  most of what that does.
+
 ### The web app's build
 
 `ci/Dockerfile`'s `first` and `web` stages build the app (app/README.md, "Build"); deploy.yml skips both
@@ -749,9 +803,11 @@ when the live machine has the same `MEK_APP_KEY`. `scripts/ci/web-key.sh` comput
 stages copy (`COPY . .`: every tracked file) less the files `scripts/ci/web-key.ignore` names, each with its
 reason (prose, Bazel's files, lint settings, scripts, the crates only the server uses), and the Dockerfile's text
 from its first line to the end of the `app` stage, without the `build` stage. So `rust-toolchain.toml`,
-`.cargo/config.toml`, `.dockerignore`, `fly.toml` (its `[build.args]` override the stages' ARGs) and the whole root
-`Cargo.toml` are inputs, and so is a new file, a new server crate included, until the list names it: some
-server-only changes rebuild the app. The script refuses a pattern that covers a family of files in a crate the app
+`.cargo/config.toml`, `.dockerignore` and `fly.toml` (its `[build.args]` override the stages' ARGs) are inputs. Of the root
+`Cargo.toml` the key has what the app's crates can read: not the profiles, nor a dependency none of them inherits. A new
+file, a new server crate included, is an input until the list names it. Of the 35 merges from a54f802 to 5c32708 (2026-12-31 to
+2027-01-01) the whole `Cargo.toml` and two unnamed server crates moved the key at 14, and this key moves at 9
+(`scripts/ci/web-key.sh` run at each, with the list of today). The script refuses a pattern that covers a family of files in a crate the app
 compiles, a `COPY` of a source a pattern covers, and `ADD`, a bind `--mount` or a `COPY --from` of another image
 in those stages. If git or the script fails it prints nothing and exits 1, and deploy.yml then builds the web app
 and sets no key. Before 2026-12-20 the key was

@@ -48,11 +48,31 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.workflow_run.head_sha }}
+      # mek for both images, once, on this runner: the Fly builder's shared CPUs have an allowance that a few deploys in a
+      # row use up, and the same build then took 8 to 15 min instead of 1 (docs/hosting.md, "How long a deploy takes").
+      # If this fails, MEK_FROM stays `build` and the Fly builder compiles it as before.
+      - name: Build mek
+        id: mek
+        if: steps.token.outputs.set == 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        run: scripts/ci/build-mek.sh ci/prebuilt/mek
+      # `continue-on-error` shows the step above green. This workflow is main's newest and the checkout is the commit that
+      # CI passed on, which can be older: the script may not be there.
+      - name: Say that mek wasn't built here
+        if: steps.mek.outcome == 'failure'
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          why="scripts/ci/build-mek.sh failed: the log of the step Build mek says why"
+          [[ -e scripts/ci/build-mek.sh ]] || why="$SHA has no scripts/ci/build-mek.sh"
+          echo "::warning title=mek is built on Fly's builder::$why. This deploy takes longer."
+          echo "mek is built on Fly's builder, which takes longer: $why." >> "$GITHUB_STEP_SUMMARY"
       - if: steps.token.outputs.set == 'true'
         uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
         with:
           version: 0.5.33
-      # Built on Fly's builder, so the image never passes through this runner.
+      # The images are put together on Fly's builder, so they never pass through this runner.
       # The Fly app, public URL and repositories are repository variables (docs/hosting.md, Settings),
       # falling back to tinkworks' names; `--app` overrides fly.toml's `app`, and `-e` overrides
       # fly.toml's MEK_GITHUB_REPOSITORIES, so another install sets names and edits nothing.
@@ -65,13 +85,14 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           FLY_APP: ${{ vars.FLY_APP || 'mek' }}
           SHA: ${{ github.event.workflow_run.head_sha }}
+          MEK_FROM: ${{ steps.mek.outcome == 'success' && 'prebuilt' || 'build' }}
         # Depot's builder went silent mid-build four times on 2026-12-19 (12:55, 13:06, 13:32 and 13:50 UTC, for 9 to
         # 22 min, where a warm build takes 70 s): builds go to Fly's own builder (a machine in the org that
         # `flyctl` can inspect) first, and to Depot only when that fails or runs past its `timeout`.
         run: |
           build() {
             timeout 30m flyctl deploy --app "$FLY_APP" --remote-only --build-only --push \
-              --config ci/machine/fly.toml --image-label "machine-$SHA" "$@"
+              --config ci/machine/fly.toml --image-label "machine-$SHA" --build-arg "MEK_FROM=$MEK_FROM" "$@"
           }
           build --depot=false || build --depot=true
       - name: Deploy
@@ -81,6 +102,7 @@ jobs:
           FLY_APP: ${{ vars.FLY_APP || 'mek' }}
           REPOSITORIES: ${{ vars.MEK_GITHUB_REPOSITORIES || 'tinkworks/mek' }}
           SHA: ${{ github.event.workflow_run.head_sha }}
+          MEK_FROM: ${{ steps.mek.outcome == 'success' && 'prebuilt' || 'build' }}
         # As above; a cold build of the server compiles Rune natively and for wasm, so it gets longer: on a new
         # shared-cpu-8x Fly builder (2026-12-19) it was still compiling after 28 min, with most of the web stage left.
         #
@@ -107,12 +129,12 @@ jobs:
           # --yes: flyctl asks before it leaves a machine's volume behind, and a job has no terminal to ask at.
           deploy() {
             timeout 75m flyctl deploy --app "$FLY_APP" --remote-only --ha=false --yes -e MEK_GITHUB_REPOSITORIES="$REPOSITORIES" \
-              -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" "${appkey[@]}" "${reuse[@]}" "$@"
+              -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" "${appkey[@]}" --build-arg "MEK_FROM=$MEK_FROM" "${reuse[@]}" "$@"
           }
           # watch-public.sh asks the public address for as long as this runs and fails on any failed request: a
           # deploy must take nothing down. Fly's own address: MEK_URL may be behind a sign-in page.
           scripts/ci/watch-public.sh "https://$FLY_APP.fly.dev/healthz" bash -c "set -e
-            $(declare -p FLY_APP REPOSITORIES SHA appkey reuse)
+            $(declare -p FLY_APP REPOSITORIES SHA MEK_FROM appkey reuse)
             $(declare -f deploy)
             deploy --depot=false || deploy --depot=true"
       - name: The public address answers

@@ -109,7 +109,12 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
 
     let host = Host { mac_network: a.host_network, ..Host::here() };
     host.refusal(spec.network).map_or(Ok(()), |why| Err(anyhow::anyhow!("mek job: {why}")))?;
-    let (src, home) = (a.dir.join("src"), a.dir.join("home"));
+    // A job with a handoff has its source and `target` at one path on every machine: a slot's, made here when this is none.
+    let root = handoff::root(&spec, job_cache().as_deref());
+    if let Some(root) = &root {
+        spec.env.entry("CARGO_TARGET_DIR".to_owned()).or_insert_with(|| root.join("target").display().to_string());
+    }
+    let (src, home) = (root.as_deref().unwrap_or(&a.dir).join("src"), a.dir.join("home"));
     // A job that writes main's level starts in directories made for it, whatever a runner or a slot left in them.
     if a.clean || writes_main {
         empty(&[&src, &home])?;
@@ -120,10 +125,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let fetched = match sourced {
         Ok(src) => {
             let readying = Instant::now();
-            let ready = packages::here(&spec, &mek).and_then(|()| host.hand_over(&a.dir, &home)).and_then(|()| match job_cache() {
-                Some(c) => host.ready_cache(&c, &spec).and_then(|note| host.keep_home_cache(&c, &home).map(|()| note)),
-                None => Ok(String::new()),
-            });
+            let ready = hand_to_job(&spec, &src, &a.dir, &home, root.as_deref(), &host, &mek);
             phases.ready_ms = ms(readying.elapsed());
             let cache = job_cache().filter(|_| host.switches_user());
             let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
@@ -186,6 +188,22 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base() }).await
+}
+
+/// Hands the source in `src`, the home and, on a slot, its cache to the job's user; `root` is where a job with a handoff has
+/// its source on a machine with no slot ([`handoff::root`]). What to say of it in the job's log.
+fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&Path>, host: &Host, mek: &Mek) -> anyhow::Result<String> {
+    let slot = job_cache();
+    handoff::placed(spec, src, slot.as_deref())?;
+    packages::here(spec, mek)?;
+    host.hand_over(dir, home)?;
+    if let Some(root) = root {
+        host.give(root)?;
+    }
+    let Some(cache) = slot else { return Ok(String::new()) };
+    let note = host.ready_cache(&cache, spec)?;
+    host.keep_home_cache(&cache, home)?;
+    Ok(note)
 }
 
 /// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume.
@@ -753,7 +771,8 @@ async fn fetch_with_figures(spec: &Spec, dir: &Path, t: &Tools<'_>, cache: Optio
     let done = fetch_phase(spec, dir, t, phases).await;
     fetching::say(t, room::figures("after the fetch phase", cache)).await;
     match done {
-        Err(e) if room::is_full(cache) => {
+        // A handoff that failed has to say so first, for mek to run the call without one: its own text has the reason.
+        Err(e) if room::is_full(cache) && !e.to_string().starts_with(mek_machines::job::HANDOFF_FAILED) => {
             Err(e.context("the machine's disk filled during the fetch phase (mek's limit, not the repository's; the log has the figures)"))
         }
         done => done,

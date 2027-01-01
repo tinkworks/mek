@@ -316,7 +316,7 @@ async fn the_http_client_stops_at_its_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trust_ids_backfill_on_test_backend() {
     use mek_settings::trust::conformance::VersionBefore as _;
-    use mek_settings::trust::{Level, Store as _};
+    use mek_settings::trust::{AccountStore as _, Level, Store as _};
     let Some((db, _pool, trust, _)) = super::trust_on_test_backend().await else { return };
     let name = |text: &str| mek_settings::action::Name::new(text).expect("a name");
     let account = |login: &str, id| mek_settings::trust::conformance::account_with(&name(login), id);
@@ -399,7 +399,7 @@ async fn a_runs_trace(db: Option<&super::TestDb>) {
     assert!(run.outcome.is_some(), "{run:?}");
     let trace = store.traces(run.id).await.expect("its traces").remove(0);
     let names = |of: &str| trace.spans().map(|(_, s)| s.name.as_str()).filter(|name| name.starts_with(of)).collect::<Vec<_>>();
-    assert_eq!(names("runs."), ["runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"], "{trace}");
+    assert_eq!(names("runs."), ["runs.end_others", "runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"], "{trace}");
     assert!(names("posted.").ends_with(&["posted.begin", "posted.end"]), "{trace}");
     assert_eq!(names("github ").last(), Some(&"github POST /repos/{owner}/{repo}/check-runs"), "{trace}");
     for (id, query) in trace.spans().filter(|(_, s)| s.name.starts_with("runs.") || s.name.starts_with("posted.")) {

@@ -19,7 +19,10 @@ impl<S: Sleeper> Worker<S> {
             self.retry.run(|_| self.try_push(job, stages), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop }).await;
         match tried {
             Ok(outcome) => tracing::info!(%repository, ?outcome, "looked at a push to the default branch"),
-            Err(error) => tracing::error!(%repository, %error, "could not run main's jobs; the next push does"),
+            Err(error) => {
+                tracing::error!(%repository, %error, "could not run main's jobs; the next push does");
+                self.end_others(repository, Scope::Main, None, "mek gave up on it. The next push runs main's jobs.").await;
+            }
         }
     }
 
@@ -36,6 +39,7 @@ impl<S: Sleeper> Worker<S> {
         let github = self.github.installation(job.installation, &job.repository).await?;
         let repository = github.repository().await?;
         let head = github.branch_sha(&repository.default_branch).await?;
+        self.end_superseded(&job.repository, Scope::Main, &head, Some(&head)).await;
         let file = github.file("reading the pipeline", &head, pipeline::FILE, pipeline::MAX_SOURCE).await?;
         let source = match pipeline::source(file) {
             None => return Ok(Outcome::NothingToRun),
@@ -56,6 +60,7 @@ impl<S: Sleeper> Worker<S> {
             proof: None,
             note: None,
             push: true,
+            part: None,
         };
         self.pipeline(&github, job, &subject, &files, stages).await?;
         Ok(Outcome::Ran)

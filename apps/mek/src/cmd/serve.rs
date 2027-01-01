@@ -36,14 +36,30 @@ pub(crate) struct Args {
     tls: ServerTls,
 }
 
+/// The GitHub App's settings. Without them, or with wrong ones, mek serves the rest and says so.
+fn github_settings() -> Option<mek_github::Settings> {
+    match mek_github::Settings::from_env(|name| std::env::var(name).ok()) {
+        Ok(None) => {
+            tracing::warn!(
+                "no GitHub App is set up, so mek checks no pull requests and /github/webhook is a 404: see docs/hosting.md, \"The first check\""
+            );
+            None
+        }
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::error!(%error, "the GitHub App is off, and /github/webhook is a 404, until this is corrected");
+            None
+        }
+    }
+}
+
 pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
+    // Without its own path mek can't parse within a limit: the empty one starts nothing, and those jobs say so.
+    mek_github::parser::use_program(std::env::current_exe().unwrap_or_default());
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
     // A wrong secret costs the checks, not the server: Fly replaces the one machine in place, so a mek that
     // doesn't start is a mek that is gone (docs/hosting.md).
-    let github = mek_github::Settings::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|error| {
-        tracing::error!(%error, "the GitHub App is off, and /github/webhook is a 404, until this is corrected");
-        None
-    });
+    let github = github_settings();
     // The repositories mek acts on are the ones that take strangers' requests.
     let served: Vec<String> = github.iter().flat_map(|s| s.repositories().iter().map(ToString::to_string)).collect();
     let tls = a.tls.config(&[mek_tls::ALPN_H2, mek_tls::ALPN_HTTP11])?;
@@ -86,6 +102,9 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             let repositories: Vec<String> = settings.repositories().iter().map(ToString::to_string).collect();
             tracing::info!(?repositories, "GitHub App: taking deliveries at /github/webhook");
             let (mut receiver, mut worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
+            if let Some(address) = a.app_dir.as_ref().and_then(|_| public_url()) {
+                worker = worker.with_app(&address);
+            }
             // The git mirrors (#51): on the machine's disk in production (fly.toml), off without the variable.
             if let (Some(store), Some(dir)) = (&git, &git_dir) {
                 tracing::info!(dir = %dir.display(), "git mirrors: fetched on each push");
@@ -808,7 +827,7 @@ fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-/// Where people reach mek, for mailed links and passkeys: `MEK_PUBLIC_URL`, else the Fly app's own address.
+/// Where people reach mek, for a check's link, mailed links and passkeys: `MEK_PUBLIC_URL`, else the Fly app's own address.
 fn public_url() -> Option<String> {
     public_url_from(env_var)
 }

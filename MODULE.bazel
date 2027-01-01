@@ -54,6 +54,14 @@ crate.from_cargo(
         "//crates/mek-ux:Cargo.toml",
     ],
 )
+
+# As Cargo.toml's `[profile.dev.package.erk-scan]`, which Bazel doesn't read: erk reads every log a test of mek-github
+# masks, and unoptimized one of those tests alone took over 60 s on a busy build machine.
+crate.annotation(
+    crate = "erk-scan",
+    repositories = ["crates"],
+    rustc_flags = ["--codegen=opt-level=3"],
+)
 use_repo(crate, "crates")
 
 # The remote machines (--config=rbe): Ubuntu 24.04 with GCC 13. A digest, not `latest`: the image is

@@ -5,7 +5,7 @@
 
 use crate::{
     Answer, Boot, Call, Commit, Coverage, Dated, Ending, Error, Found, Held, Job, JobId, Listed, LocalAnswer, LocalId, Log, MainRun,
-    MainRuns, NewRun, Opened, Place, Posted, Run, RunId, RunOf, Seen, Store, Timing, Trace, posted::Turn,
+    MainRuns, NewRun, Opened, Place, Posted, Run, RunId, RunOf, Scope, Seen, Store, Timing, Trace, posted::Turn,
 };
 use mek_core::cache::BoxFut;
 use mek_core::span;
@@ -72,6 +72,17 @@ impl Store for Traced<dyn Store> {
 
     fn end<'a>(&'a self, held: Held, ending: Ending, summary: &'a str) -> BoxFut<'a, Result<Run, Error>> {
         query("runs.end", self.0.end(held, ending, summary), one)
+    }
+
+    fn end_others<'a>(
+        &'a self,
+        boot: Boot,
+        name: &'a str,
+        scope: Scope,
+        current: Option<&'a Commit>,
+        why: &'a str,
+    ) -> BoxFut<'a, Result<Vec<RunId>, Error>> {
+        query("runs.end_others", self.0.end_others(boot, name, scope, current, why), Vec::len)
     }
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
