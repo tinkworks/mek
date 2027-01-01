@@ -171,7 +171,7 @@ impl<S: Sleeper> Worker<S> {
                 }
             }
         } else if let Scope::Group(_) = subject.scope {
-            // A group is judged once, but a run that was stopped before its end is no judgement.
+            // A group is judged once, but a run that was stopped before its end is no verdict.
             while let mek_runs::Opened::Known(run) = opened
                 && let Some((seen, _)) = self.runs.look(run).await.map_err(Error::Runs)?
                 && seen.outcome == Some(mek_runs::Outcome::Cancelled)
