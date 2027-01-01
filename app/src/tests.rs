@@ -4695,3 +4695,145 @@ mod server {
         }
     }
 }
+
+/// An app whose account answered `body`, as `GET /api/account` does.
+fn signed_in(body: &str) -> Runtime<State> {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.account = account::Account::default();
+        s.open_account(None);
+    });
+    account_says(&mut rt, real::Reply::Body(body.to_owned()));
+    rt
+}
+
+/// The answer to the last request sent for the account.
+fn account_says(rt: &mut Runtime<State>, reply: real::Reply) {
+    rt.update(move |s, tx| {
+        let number = s.account.requests.len() as u64;
+        s.account.inbox.lock().expect("inbox").push((number, reply));
+        s.take_account(tx);
+    });
+    settle(rt);
+}
+
+fn posted(status: u16) -> real::Reply {
+    real::Reply::Posted { status, body: String::new(), wait: None }
+}
+
+/// The word is the account's: read as the app opens, and sent when it is switched, the last one last.
+#[test]
+fn the_word_is_kept_on_the_account() {
+    use mek_ux::term::Term;
+    let mut rt = signed_in(r#"{"term": "pull-request"}"#);
+    assert_eq!((rt.state.term, rt.state.welcome), (Some(Term::PullRequest), false));
+    assert_eq!(rt.state.account.requests, [("/api/account".to_owned(), None)], "reading it sends nothing back");
+    rt.update(|s, _| {
+        s.switch_term();
+        s.switch_term();
+        s.switch_term();
+    });
+    let sent = |rt: &Runtime<State>| rt.state.account.requests.last().cloned().expect("a request");
+    let change = ("/api/account/term".to_owned(), Some(r#"{"term":"change-request"}"#.to_owned()));
+    assert_eq!((rt.state.account.requests.len(), sent(&rt)), (2, change), "one at a time");
+    rt.update(|s, _| s.switch_term());
+    account_says(&mut rt, posted(204));
+    assert_eq!(sent(&rt).1.as_deref(), Some(r#"{"term":"pull-request"}"#), "the last one picked follows");
+    account_says(&mut rt, posted(503));
+    assert_eq!(rt.state.account.requests.len(), 3, "not sent again by itself");
+    assert!(rt.state.toast.as_deref().is_some_and(|t| t.contains("only this window")), "{:?}", rt.state.toast);
+}
+
+/// An account with no word yet is asked, over the screen its person opened, and the answer is kept.
+#[test]
+fn an_account_without_a_word_is_asked_once() {
+    use mek_ux::term::Term;
+    let mut rt = runtime();
+    open(&mut rt, "queue");
+    rt.update(|s, _| {
+        s.account = account::Account::default();
+        s.open_account(None);
+    });
+    account_says(&mut rt, real::Reply::Body(r#"{"term": null}"#.to_owned()));
+    assert!(rt.find("welcome").is_some());
+    rt.click("welcome-pull-request");
+    settle(&mut rt);
+    assert_eq!((rt.state.term, rt.state.welcome, rt.state.chunk()), (Some(Term::PullRequest), false, "queue"));
+    assert_eq!(rt.state.account.requests.last().and_then(|r| r.1.as_deref()), Some(r#"{"term":"pull-request"}"#));
+}
+
+/// Signed out, or with accounts off, nothing is sent: the word and the window stay here.
+#[test]
+fn signed_out_nothing_is_sent() {
+    for reply in [real::Reply::SignedOut, real::Reply::answered(404, String::new())] {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.account = account::Account::default();
+            s.open_account(None);
+        });
+        account_says(&mut rt, reply);
+        rt.update(|s, tx| {
+            s.switch_term();
+            s.go_chunk("queue", tx);
+            s.keep_window();
+            perform(s, "inbox.resume", tx);
+        });
+        assert_eq!(rt.state.account.requests.len(), 1);
+        assert!(!rt.state.welcome);
+    }
+}
+
+/// The window is kept when it changed since it opened or was last kept, and only then.
+#[test]
+fn a_hidden_window_is_kept_when_it_changed() {
+    let mut rt = signed_in(r#"{"term": "pull-request"}"#);
+    rt.update(|s, _| s.keep_window());
+    assert_eq!(rt.state.account.requests.len(), 1, "as it was opened");
+    open(&mut rt, "queue");
+    rt.update(|s, _| {
+        s.keep_window();
+        s.keep_window();
+    });
+    let (path, body) = rt.state.account.requests.last().cloned().expect("a request");
+    assert_eq!((rt.state.account.requests.len(), path.as_str()), (2, "/api/account/app-sessions/w-1"), "once");
+    let body: mek_ux::wire::Window = serde_json::from_str(&body.expect("a body")).expect("a window");
+    assert_eq!((body.client.as_str(), body.session), ("web", session::session_of(&rt.state).encode()));
+    account_says(&mut rt, posted(503));
+    rt.update(|s, _| s.keep_window());
+    assert_eq!(rt.state.account.requests.len(), 3, "not kept: sent when the page is next hidden");
+    account_says(&mut rt, posted(200));
+    rt.update(|s, _| s.keep_window());
+    assert_eq!(rt.state.account.requests.len(), 3, "kept as it is");
+}
+
+/// Another device's window opens here: the last one by "Resume", any by "Your sessions".
+#[test]
+fn a_kept_window_opens_on_another_device() {
+    let mut rt = signed_in(r#"{"term": "pull-request"}"#);
+    let kept = |id: &str, session: String| mek_ux::wire::KeptWindow { id: id.into(), client: "web".into(), updated_at: 0, session };
+    let list = mek_ux::wire::Windows {
+        sessions: vec![
+            kept("w-9", "mek-session 99\n".to_owned()),
+            kept("w-3", session::session_of(&rt.state).encode()),
+            kept("w-2", mek_ux::session::Session::single("/northwind/ledger/changes/9").encode()),
+        ],
+    };
+    let list = real::Reply::Body(serde_json::to_string(&list).expect("json"));
+    rt.update(|s, tx| {
+        perform(s, "inbox.resume", tx);
+    });
+    assert_eq!(rt.state.account.requests.last().map(|r| r.0.as_str()), Some("/api/account/app-sessions"));
+    account_says(&mut rt, list.clone());
+    assert_eq!((rt.state.chunk(), rt.state.number), ("change", 9), "the newest that isn't this window as it is");
+
+    open(&mut rt, "queue");
+    rt.update(|s, tx| {
+        perform(s, "inbox.sessions", tx);
+    });
+    account_says(&mut rt, list);
+    assert_eq!(rt.state.sheet, Some(Sheet::Sessions));
+    assert!(rt.find("session-1").is_some() && rt.find("session-2").is_none(), "one a later version kept isn't offered");
+    rt.click("session-1");
+    settle(&mut rt);
+    assert_eq!((rt.state.chunk(), rt.state.sheet), ("change", None));
+}

@@ -410,7 +410,7 @@ impl Runner {
     }
 
     async fn execute(&self, job: RawJob) {
-        let span = tracing::info_span!("job", kind = %job.kind, queue = %job.queue, id = job.id, attempt = job.attempt);
+        let span = tracing::info_span!("job", kind = %job.kind, queue = %job.queue, id = job.id, attempt = job.attempt, waited_ms = job.waited.as_millis());
         let entered = span.enter();
         let last_attempt = job.attempt >= job.max_attempts;
         let Some(worker) = self.workers.get(job.kind.as_str()).cloned() else {
@@ -421,6 +421,9 @@ impl Runner {
             return;
         };
         drop(entered);
+        if let Some(m) = &self.metrics {
+            m.claimed(&job.kind, job.waited);
+        }
         let started = self.clock.now();
         let result = tokio::time::timeout(worker.timeout, (worker.handler)(job.clone())).await;
         if let Some(m) = &self.metrics {
@@ -687,6 +690,7 @@ mod tests {
             r#"mek_jobs_completed_total{kind="flaky"} 1"#,
             r#"mek_jobs_failed_total{kind="flaky"} 2"#,
             r#"mek_jobs_run_duration_seconds_count{kind="flaky"} 3"#,
+            r#"mek_jobs_claim_wait_seconds_count{kind="flaky"} 3"#,
         ] {
             assert!(out.contains(want), "missing {want} in:\n{out}");
         }

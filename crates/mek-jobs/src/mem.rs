@@ -122,6 +122,7 @@ impl Store for MemStore {
                     attempt: r.attempt,
                     max_attempts: r.job.max_attempts,
                     keep_unique: r.job.keep_unique,
+                    waited: now.duration_since(r.scheduled_at).unwrap_or_default(),
                 });
             }
         }
