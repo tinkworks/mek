@@ -1115,6 +1115,9 @@ fn a_fork_reaches_no_secret_and_no_environment() {
             ] {
                 assert!(lines.contains(&guard), "deploy.yml lost its guard: {guard}");
             }
+            // On the workflow, a CI run whose deploy is skipped would replace the deploy that waits.
+            assert!(!text.lines().any(|l| l.starts_with("concurrency")), "deploy.yml: the concurrency group goes on the job");
+            assert!(lines.contains(&"group: deploy-production"), "deploy.yml deploys one at a time");
             assert!(!has("pull_request") && !has("workflow_dispatch"), "deploy.yml runs after CI on main and no other way");
         } else if name == "bazel.yml" {
             // Its two secrets reach grotz's cache; GitHub gives none of them to a fork's pull request.
@@ -1147,7 +1150,8 @@ fn a_fork_reaches_no_secret_and_no_environment() {
 }
 
 /// mek starts `ci.yml` with these inputs when main is red, and reads the run's name back (`bisect.rs` in mek-github).
-/// A run of one job never posts the check `ci`: a green one would pass for the required check.
+/// A run of less than everything, or at another commit, never posts the check `ci`: a green one would pass for the
+/// required check.
 #[test]
 fn ci_takes_the_bisects_inputs_and_names_its_runs() {
     let ci = repo_file(".github/workflows/ci.yml");
@@ -1159,8 +1163,10 @@ fn ci_takes_the_bisects_inputs_and_names_its_runs() {
         "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
         "    if: ${{ inputs.job != 'policy' }}",
         "    if: ${{ inputs.job != 'rust' }}",
-        "    name: ${{ inputs.job && inputs.job != 'all' && 'one job' || 'ci' }}",
+        "    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}",
         "          sha: ${{ inputs.ref }}",
+        // ci-verdict's commands send a whole nextest filter.
+        "          if [[ -n \"$TEST\" ]]; then only=(-E \"$TEST\" --no-tests=pass); fi",
     ] {
         assert!(ci.lines().any(|l| l == line), "ci.yml lost: {line}");
     }

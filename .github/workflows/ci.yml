@@ -28,7 +28,7 @@ on:
       ref:
         description: The full commit id to test. Empty means the branch's newest.
       test:
-        description: The one test of the job rust to run, by its full name. Empty runs the whole job.
+        description: "The tests of the job rust to run, as a nextest filter: test(=module::name). Empty runs the whole job."
       bisect:
         description: "For mek only: the red run it bisects."
 
@@ -97,10 +97,10 @@ jobs:
       # leak-check.sh fails a run that leaves a test directory or process behind.
       - name: Tests
         if: steps.plan.outputs.rust == 'true'
-        # One test may be newer than the commit: then none runs, and that passes.
+        # A test may be newer than the commit: then none runs, and that passes.
         run: |
           only=()
-          if [[ -n "$TEST" ]]; then only=(-E "test(=$TEST)" --no-tests=pass); fi
+          if [[ -n "$TEST" ]]; then only=(-E "$TEST" --no-tests=pass); fi
           scripts/leak-check.sh scripts/ci/ci-setup.sh recover -- cargo nextest run --locked --workspace \
             --features mek/full --cargo-profile ci --profile ci "${only[@]}"
         env:
@@ -112,7 +112,7 @@ jobs:
         run: |
           scripts/ci/services.sh wait
           only=(-E 'binary(e2e) & test(/postgres|valkey|on_test_backend/)')
-          if [[ -n "$TEST" ]]; then only=(-E "binary(e2e) & test(=$TEST)" --no-tests=pass); fi
+          if [[ -n "$TEST" ]]; then only=(-E "binary(e2e) & ($TEST)" --no-tests=pass); fi
           cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci "${only[@]}"
         env:
           TEST: ${{ inputs.test }}
@@ -212,10 +212,10 @@ jobs:
 
   # The one check to require: red unless each check the plan needs passed. A red push to main also
   # lists the merges since the last green one, and how to find the one that broke it.
-  # A run of one job has another name here: a green one must never pass for the required check. It only says that
-  # the job ran, so the run's conclusion is the job's.
+  # A run by hand of one job, of one test or at another commit has another name here: a green one must never pass
+  # for the required check. For one job it only says that the job ran, so the run's conclusion is the job's.
   ci:
-    name: ${{ inputs.job && inputs.job != 'all' && 'one job' || 'ci' }}
+    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}
     if: always()
     needs: [rust, policy]
     runs-on: ubuntu-latest
