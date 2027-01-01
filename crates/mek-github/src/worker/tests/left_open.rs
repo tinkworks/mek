@@ -218,3 +218,112 @@ async fn a_look_that_panics_ends_its_run_and_not_the_worker() {
     let runs = store.recent(None).await.expect("runs");
     assert_eq!(runs.iter().map(|l| (l.run.about.round, l.run.outcome)).collect::<Vec<_>>(), [(2, None), (1, Some(Outcome::Cancelled))]);
 }
+
+/// Only GitHub's word that the App is gone ends a run that the start could go on with. One error is tried again, and
+/// while GitHub doesn't say, the run stays open for the next event.
+#[tokio::test]
+async fn a_run_is_not_ended_because_github_didnt_answer_at_the_start() {
+    let unanswered = || Trouble::Broken("/repos/octo/repo/installation");
+    let cases = [
+        ("one error", Trouble::Status(500), false, Some(Outcome::Passed)),
+        ("no answer, and no event", unanswered(), false, None),
+        ("no answer, and an event", unanswered(), true, Some(Outcome::Passed)),
+        ("the App is gone", Trouble::Status(404), false, Some(Outcome::Cancelled)),
+    ];
+    for (name, trouble, event, outcome) in cases {
+        let app = pipeline_app("await lockRules();", &lockfile("three"));
+        let store = Arc::new(MemStore::default());
+        let about = NewRun {
+            repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: Scope::Pull(5),
+            files: commit(&sha(9)),
+            head: Some(commit(&sha(2))),
+            round: 1,
+        };
+        let earlier = store.boot().await.expect("a boot");
+        assert!(matches!(store.open(earlier, &about).await, Ok(Opened::New(_))));
+        app.github.trouble(trouble);
+        if event {
+            app.deliver("edited");
+        }
+        app.worker.with_runs(store.clone()).run(std::future::ready(())).await;
+        let runs = store.recent(None).await.expect("runs");
+        assert_eq!(runs.iter().map(|l| (l.run.about.round, l.run.outcome)).collect::<Vec<_>>(), [(1, outcome)], "{name}");
+    }
+}
+
+/// Machines whose bookkeeping panics once a job has asked for a machine.
+#[derive(Default)]
+struct PanicsAfterAJob(std::sync::atomic::AtomicBool);
+
+impl crate::Machines for PanicsAfterAJob {
+    fn run(
+        &self,
+        _: String,
+        _: Option<mek_machines::provider::Pool>,
+        _: String,
+        _: mek_machines::Size,
+        _: mek_machines::job::Spec,
+    ) -> crate::Running {
+        self.0.store(true, Ordering::SeqCst);
+        Box::pin(std::future::ready(Err("no machine".to_owned())))
+    }
+
+    /// Asked in the look itself, once its run is over and before the verdict.
+    fn unsettled(&self) -> bool {
+        assert!(!self.0.swap(false, Ordering::SeqCst), "a bug");
+        false
+    }
+}
+
+/// A look at a merge group panics: the queue gets the red check at once, not its own time limit.
+#[tokio::test]
+async fn a_panic_in_a_merge_groups_look_gives_the_queue_a_red_check() {
+    let (mut app, _) = queued_app("await shellTest();").await;
+    app.worker = app.worker.with_machines(Arc::new(PanicsAfterAJob::default()));
+    app.deliver_group_of(5);
+    let github = app.github.clone();
+    app.worker.run(std::future::ready(())).await;
+    let checks = github.checks();
+    let check = checks.iter().rev().find(|c| c["name"] == VERDICT && c["head_sha"] == sha(0x30).as_str()).expect("the group's check");
+    assert_eq!((&check["conclusion"], &check["external_id"]), (&json!("failure"), &json!(format!("{} gave up", crate::lock::JUDGE))));
+}
+
+/// A try that failed took the group for another pull request's: once a later try has judged it, that run ends too.
+#[tokio::test]
+async fn a_group_judged_again_in_another_scope_leaves_no_run_open() {
+    let (app, machines) = queued_app("await shellTest();").await;
+    let store = app.worker.runs.clone();
+    let boot = *app.worker.boot.get_or_try_init(|| store.boot()).await.expect("a boot");
+    let about = NewRun {
+        repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+        scope: Scope::Group(0),
+        files: commit(&sha(0x30)),
+        head: Some(commit(&sha(0x30))),
+        round: 1,
+    };
+    let Ok(Opened::New(held)) = store.open(boot, &about).await else { panic!("a new run") };
+    app.github.trouble(Trouble::Status(502));
+    assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 1);
+    assert_eq!(store.look(held.run()).await.expect("look").expect("the run").0.outcome, Some(Outcome::Cancelled));
+    let newest = store.recent(None).await.expect("runs").remove(0).run;
+    assert_eq!((newest.about.scope, newest.outcome), (Scope::Group(5), Some(Outcome::Passed)));
+}
+
+/// A cancelled run says nothing of the code, so it doesn't hide the pass before it from the merge queue.
+#[tokio::test]
+async fn a_cancelled_run_hides_no_older_pass_from_a_group() {
+    let (app, machines) = queued_app("await shellTest();").await;
+    let store = app.worker.runs.clone();
+    let boot = *app.worker.boot.get_or_try_init(|| store.boot()).await.expect("a boot");
+    let about = NewRun {
+        repository: mek_runs::Repository { id: REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+        scope: Scope::Pull(5),
+        files: commit(&sha(10)),
+        head: Some(commit(&sha(2))),
+        round: 1,
+    };
+    let Ok(Opened::New(held)) = store.open(boot, &about).await else { panic!("a new run") };
+    store.end(held, mek_runs::Ending::Cancelled, "").await.expect("end");
+    assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 1);
+}

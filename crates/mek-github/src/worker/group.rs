@@ -17,13 +17,24 @@ impl<S: Sleeper> Worker<S> {
     pub(super) async fn look_group(&self, job: &Job, group: &GroupJob, stages: &Stages) {
         let repository = &job.repository;
         let head = group.candidate.head.as_str();
+        let retried = std::sync::atomic::AtomicBool::new(false);
         let tried = self
             .retry
-            .run(|_| self.try_group(job, group, stages), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
+            .run(
+                |attempt| {
+                    retried.store(attempt > 0, std::sync::atomic::Ordering::Relaxed);
+                    self.try_group(job, group, stages)
+                },
+                |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop },
+            )
             .await;
         match tried {
             Ok(outcome) => {
                 tracing::info!(%repository, head, ?outcome, "looked at a merge group");
+                // A try that failed can have taken the group for another pull request's, whose scope has a run of its own.
+                if retried.into_inner() {
+                    self.end_group(repository, &group.candidate.head, "Judged again after an error.").await;
+                }
                 // The queue has its answer; who broke the group is said once it is found.
                 if outcome == Outcome::Posted(Conclusion::Failure) {
                     self.split_group(job, group).await;
@@ -32,7 +43,7 @@ impl<S: Sleeper> Worker<S> {
             Err(error) => {
                 tracing::error!(%repository, head, %error, "could not check a merge group");
                 stages.answered(&*self.clock);
-                self.end_group(repository, &group.candidate.head).await;
+                self.end_group(repository, &group.candidate.head, super::GAVE_UP).await;
                 match self.give_up_group(job, group).await {
                     Ok(posted) => tracing::warn!(%repository, head, posted, "gave up on a merge group"),
                     Err(error) => tracing::error!(%repository, head, %error, "could not settle what the merge group shows"),
@@ -109,7 +120,7 @@ impl<S: Sleeper> Worker<S> {
     }
 
     /// Posts a red "not judged" on the group's commit, once, unless a check of that name is there.
-    async fn give_up_group(&self, job: &Job, group: &GroupJob) -> Result<bool, Error> {
+    pub(super) async fn give_up_group(&self, job: &Job, group: &GroupJob) -> Result<bool, Error> {
         let github = self.github.installation(job.installation, &job.repository).await?;
         let head = Sha::of(&group.candidate.head);
         // Only for which check is due: where the delivery doesn't say the base, the group's own files tell.

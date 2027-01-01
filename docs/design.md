@@ -347,8 +347,8 @@ A run that nobody works on any more is ended as cancelled, with why in its summa
 | --- | --- |
 | A newer push stopped it, or its target moved | At the look at the newer files: "Superseded by" its commit |
 | The pull request was closed, or goes into another branch | At the next look at it |
-| mek gave up on it, or a bug stopped the look | Then. A later round that mek gave up on stays open: the next event goes on with it, as what was asked is known only there |
-| A deploy or a crash | The next start goes on with it. A merge group's run, or one it can't go on with, ends there |
+| mek gave up on it, or a bug stopped the look | Then, and the commit gets a red check. A later round that mek gave up on stays open: the next event goes on with it, as what was asked is known only there |
+| A deploy or a crash | The next start goes on with it. A merge group's run, or one it can't go on with, ends there. While GitHub doesn't say whether the App is installed, the run stays open for the next event or start |
 
 `Store::end_others` ends every open run of the pull request (or of main's pushes) but the newest files', whichever start
 of mek opened it, so one that an earlier version left is found too. Nothing asks for them on a timer. The answers it has
@@ -1043,7 +1043,7 @@ with that key already, the open booking is too small for the attempt, or the key
   stop, the other mek can start a job there, and that job is stopped. The look is the call right before the stop, so the
   gap is one call to Fly. Fly's lease on a machine might close it, at two more calls for each stop and with a start that
   has to handle a refusal; that was not built or tried. Production replaces its one Fly machine in place.
-- A run stays open when its repository is no longer in mek's list or the App's installation can't be read. Its booking
+- A run stays open while GitHub doesn't say whether the App is still installed, until the next event or start. Its booking
   stays open too, at the most it could cost.
 - A booking with no machine, or with a slot that can't be told yet, waits for the next run that ends after the 15
   minutes, or the next start. Until then it counts at the most it could cost, and after it too if no machine is found. So

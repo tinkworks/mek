@@ -82,7 +82,7 @@ impl<S: Sleeper> Worker<S> {
             Ok(Some(said)) => tracing::info!(%repository, head, said, "split a red merge group"),
             Err(error) => {
                 tracing::warn!(%repository, head, %error, "could not split a red merge group");
-                self.end_group(repository, &group.candidate.head).await;
+                self.end_group(repository, &group.candidate.head, super::GAVE_UP).await;
             }
         }
     }

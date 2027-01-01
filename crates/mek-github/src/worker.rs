@@ -410,7 +410,8 @@ impl<S: Sleeper> Worker<S> {
                     // A bug that one look meets must not end the worker: nothing would be looked at until the next start.
                     let look = std::panic::AssertUnwindSafe(me.look_until(&job, registration));
                     if futures_util::FutureExt::catch_unwind(look).await.is_err() {
-                        me.panicked(&job).await;
+                        // Nor may the same bug met again.
+                        let _ = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(me.panicked(&job))).await;
                     }
                     job
                 });
@@ -468,6 +469,8 @@ impl<S: Sleeper> Worker<S> {
             }
         };
         let receipt = time::unix_ms(&*self.clock);
+        // Asked once for each repository, however many runs it has.
+        let mut installations = std::collections::BTreeMap::new();
         for (held, run) in found.runs {
             let number = match run.about.scope {
                 mek_runs::Scope::Pull(number) => number,
@@ -488,17 +491,27 @@ impl<S: Sleeper> Worker<S> {
                 self.end_left(held, "mek no longer acts on this repository.").await;
                 continue;
             };
-            let installation = match self.github.installation_of(repository).await {
-                Ok(id) => id,
-                Err(error) => {
-                    tracing::warn!(%repository, number, %error, "couldn't find the App's installation to resume a run");
-                    self.end_left(
-                        held,
-                        "mek restarted, and GitHub didn't say that the App is still installed. The next event runs it again.",
-                    )
+            let name = repository.to_string();
+            if !installations.contains_key(&name) {
+                let found = self
+                    .retry
+                    .run(|_| self.github.installation_of(repository), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
                     .await;
+                installations.insert(name.clone(), found);
+            }
+            let installation = match installations.get(&name) {
+                Some(Ok(id)) => *id,
+                Some(Err(Error::Status { status: http::StatusCode::NOT_FOUND, .. })) => {
+                    self.end_left(held, "The App is no longer installed on this repository.").await;
                     continue;
                 }
+                // GitHub doesn't say: the run stays open with its machines, and the next event, or the next start, goes
+                // on with it.
+                Some(Err(error)) => {
+                    tracing::warn!(%repository, number, run = run.id, %error, "couldn't find the App's installation: a run waits for the next event");
+                    continue;
+                }
+                None => continue,
             };
             let kind = if number == PUSH { Kind::Push } else { Kind::Pull(PullJob { number, push_time: None, receipt }) };
             let queued = self.queue.push(Job { repository: repository.clone(), kind, installation });
@@ -613,14 +626,31 @@ impl<S: Sleeper> Worker<S> {
         self.sweeping.ended(run, self.clock.unix(), unsettled);
     }
 
-    /// A look at `job` panicked: its run ends, as nobody works on it.
+    /// A look at `job` panicked: its run ends, as nobody works on it, and the commit gets the red check of a look that gave
+    /// up, which a merge queue would otherwise wait for.
     async fn panicked(&self, job: &Job) {
         let repository = &job.repository;
         tracing::error!(%repository, "a look panicked: this is a bug in mek");
+        let give_up = async {
+            match &job.kind {
+                Kind::Pull(pull) => {
+                    let stages = Stages::picked("gave up", None, &*self.clock);
+                    self.give_up(job, pull.number, &stages).await
+                }
+                Kind::Group(group) => self.give_up_group(job, group).await,
+                _ => Ok(false),
+            }
+        };
+        // The same bug may be met here too.
+        match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(Box::pin(give_up))).await {
+            Ok(Ok(posted)) => tracing::warn!(%repository, posted, "gave up after a panic"),
+            Ok(Err(error)) => tracing::error!(%repository, %error, "could not settle what the commit shows after a panic"),
+            Err(_) => tracing::error!(%repository, "giving up after a panic panicked too"),
+        }
         match &job.kind {
             Kind::Pull(pull) => self.end_others(repository, Scope::Pull(pull.number), None, GAVE_UP).await,
             Kind::Push => self.end_others(repository, Scope::Main, None, GAVE_UP).await,
-            Kind::Group(group) => self.end_group(repository, &group.candidate.head).await,
+            Kind::Group(group) => self.end_group(repository, &group.candidate.head, GAVE_UP).await,
             Kind::Unpushed(unpushed) => self.end_others(repository, unpushed.change.scope(), None, GAVE_UP).await,
             Kind::Run(_) | Kind::Mirror | Kind::Rerun(_) => {}
         }
@@ -634,8 +664,8 @@ impl<S: Sleeper> Worker<S> {
         self.run_ended(held.run());
     }
 
-    /// Ends the open runs of the merge group `head`, which mek gives up on: its own, and those of its parts ([`split`]).
-    async fn end_group(&self, repository: &crate::settings::Repository, head: &mek_runs::Commit) {
+    /// Ends the open runs of the merge group `head`, which no look goes on with: its own, and those of its parts ([`split`]).
+    async fn end_group(&self, repository: &crate::settings::Repository, head: &mek_runs::Commit, why: &str) {
         let name = repository.to_string();
         let ended = async {
             let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await?;
@@ -658,7 +688,7 @@ impl<S: Sleeper> Worker<S> {
             }
             for about in &left {
                 if let Opened::Mine(held) = self.runs.open(boot, about).await? {
-                    self.end_left(held, GAVE_UP).await;
+                    self.end_left(held, why).await;
                 }
             }
             Ok::<_, mek_runs::Error>(())
