@@ -117,7 +117,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 
 | Route | Listener | |
 | --- | --- | --- |
-| `GET /` | public | a static page that says what this is; with Cloudflare Access configured, only for an admin signed in through it ([docs/access.md](docs/access.md)) |
+| `GET /` | public | leads to the app at `/app/`; without `--app-dir`, a static page that says what this is; with Cloudflare Access configured, only for an admin signed in through it ([docs/access.md](docs/access.md)) |
 | `GET /admin/` | public | which admin is signed in through Cloudflare Access; a 404 until `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD` and `MEK_ADMIN_EMAILS` are set |
 | `GET /limits/` | public | every tenant's monthly spending limit and what of it is spent or booked, for an admin signed in through Cloudflare Access; a 404 without Access |
 | `GET /runs/` | public | mek's newest runs (`?repo=owner/name` for one repository) with their jobs, verdicts and times, for an admin signed in through Cloudflare Access; a 404 without Access or without `DATABASE_URL` |
