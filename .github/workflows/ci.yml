@@ -21,10 +21,10 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: The one job to run. Empty runs all.
+        description: The one job to run, or all.
         type: choice
-        default: ""
-        options: ["", rust, policy]
+        default: all
+        options: [all, rust, policy]
       ref:
         description: The full commit id to test. Empty means the branch's newest.
       test:
@@ -50,7 +50,7 @@ env:
 jobs:
   # Job ids are the names of checks in ci-verdict.toml: `ci` compares what they did with the plan.
   rust:
-    if: ${{ !inputs.job || inputs.job == 'rust' }}
+    if: ${{ inputs.job != 'policy' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -156,7 +156,7 @@ jobs:
 
   # Nothing here compiles the workspace.
   policy:
-    if: ${{ !inputs.job || inputs.job == 'policy' }}
+    if: ${{ inputs.job != 'rust' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -215,7 +215,7 @@ jobs:
   # A run of one job has another name here: a green one must never pass for the required check. It only says that
   # the job ran, so the run's conclusion is the job's.
   ci:
-    name: ${{ inputs.job && 'one job' || 'ci' }}
+    name: ${{ inputs.job && inputs.job != 'all' && 'one job' || 'ci' }}
     if: always()
     needs: [rust, policy]
     runs-on: ubuntu-latest
@@ -229,11 +229,11 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 2
-      - if: inputs.job
+      - if: inputs.job && inputs.job != 'all'
         run: jq -e 'any(.[]; .result == "success")' <<<"$NEEDS"
         env:
           NEEDS: ${{ toJSON(needs) }}
-      - if: ${{ !inputs.job }}
+      - if: ${{ !inputs.job || inputs.job == 'all' }}
         run: scripts/ci/verdict.sh result
         env:
           NEEDS: ${{ toJSON(needs) }}

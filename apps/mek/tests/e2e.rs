@@ -1157,9 +1157,9 @@ fn ci_takes_the_bisects_inputs_and_names_its_runs() {
     }
     for line in [
         "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
-        "    if: ${{ !inputs.job || inputs.job == 'rust' }}",
-        "    if: ${{ !inputs.job || inputs.job == 'policy' }}",
-        "    name: ${{ inputs.job && 'one job' || 'ci' }}",
+        "    if: ${{ inputs.job != 'policy' }}",
+        "    if: ${{ inputs.job != 'rust' }}",
+        "    name: ${{ inputs.job && inputs.job != 'all' && 'one job' || 'ci' }}",
         "          sha: ${{ inputs.ref }}",
     ] {
         assert!(ci.lines().any(|l| l == line), "ci.yml lost: {line}");
