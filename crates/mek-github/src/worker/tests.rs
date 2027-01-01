@@ -32,7 +32,7 @@ fn git_reads_from_the_host_the_api_belongs_to() {
 
 impl<S: Sleeper> Worker<S> {
     /// A look that nothing stops.
-    async fn look_all(&self, job: &Job) {
+    pub(super) async fn look_all(&self, job: &Job) {
         self.look_until(job, futures_util::future::AbortHandle::new_pair().1).await;
     }
 }

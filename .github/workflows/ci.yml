@@ -1,4 +1,7 @@
 name: CI
+# mek reads this name back to go on with its bisect of a red main (crates/mek-github/src/bisect.rs). Empty for
+# every other run, which keeps GitHub's own name.
+run-name: "${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}"
 
 # Three jobs: `rust` (format, lint, test), `policy` (what needs no compiling) and `ci`, the one to
 # require. What was cut from the template, and what to run by hand instead: docs/ci.md.
@@ -13,7 +16,21 @@ on:
     branches: [main]
   pull_request:
   merge_group:
+  # Without inputs: everything, at the branch. mek's bisect and ci-verdict's commands for a red main run one job
+  # at one commit (docs/ci.md, "Main is red").
   workflow_dispatch:
+    inputs:
+      job:
+        description: The one job to run, or all.
+        type: choice
+        default: all
+        options: [all, rust, policy]
+      ref:
+        description: The full commit id to test. Empty means the branch's newest.
+      test:
+        description: "The tests of the job rust to run, as a nextest filter: test(=module::name). Empty runs the whole job."
+      bisect:
+        description: "For mek only: the red run it bisects."
 
 concurrency:
   group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
@@ -33,6 +50,7 @@ env:
 jobs:
   # Job ids are the names of checks in ci-verdict.toml: `ci` compares what they did with the plan.
   rust:
+    if: ${{ inputs.job != 'policy' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -41,6 +59,7 @@ jobs:
       - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
         id: setup
         with:
+          sha: ${{ inputs.ref }}
           fetch-depth: 2
       # A pull request runs only the steps its files need (ci-verdict.toml); main runs them all. The
       # binary goes outside target/, which main saves as the dependencies' cache.
@@ -52,7 +71,7 @@ jobs:
       # In the background: pulled and ready by the time the tests are built.
       - if: steps.plan.outputs.rust == 'true'
         run: scripts/ci/services.sh start 17
-      - if: steps.plan.outputs.rust == 'true'
+      - if: steps.plan.outputs.rust == 'true' && !inputs.test
         run: cargo fmt --all --check
       - id: tools
         if: steps.plan.outputs.rust == 'true'
@@ -63,14 +82,14 @@ jobs:
           tool: ${{ steps.tools.outputs.list }}
       # ci-setup recover: a broken cache gets its narrow fix and one retry (docs/ci.md).
       - name: Clippy, default features
-        if: steps.plan.outputs.rust == 'true'
+        if: steps.plan.outputs.rust == 'true' && !inputs.test
         run: scripts/ci/ci-setup.sh recover -- cargo clippy --locked --all-targets --profile ci -- -D warnings
       - name: Clippy, all features
-        if: steps.plan.outputs.rust == 'true'
+        if: steps.plan.outputs.rust == 'true' && !inputs.test
         run: scripts/ci/ci-setup.sh recover -- cargo clippy --locked --all-targets --all-features --profile ci -- -D warnings
       # Doctests are off, so this is what finds a broken link in the docs.
       - name: Docs
-        if: steps.plan.outputs.rust == 'true'
+        if: steps.plan.outputs.rust == 'true' && !inputs.test
         run: scripts/ci/ci-setup.sh recover -- cargo doc --locked --workspace --no-deps --all-features --profile ci
         env:
           RUSTDOCFLAGS: -D warnings
@@ -78,24 +97,32 @@ jobs:
       # leak-check.sh fails a run that leaves a test directory or process behind.
       - name: Tests
         if: steps.plan.outputs.rust == 'true'
-        run: scripts/leak-check.sh scripts/ci/ci-setup.sh recover -- cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci
+        # A test may be newer than the commit: then none runs, and that passes.
+        run: |
+          only=()
+          if [[ -n "$TEST" ]]; then only=(-E "$TEST" --no-tests=pass); fi
+          scripts/leak-check.sh scripts/ci/ci-setup.sh recover -- cargo nextest run --locked --workspace \
+            --features mek/full --cargo-profile ci --profile ci "${only[@]}"
         env:
+          TEST: ${{ inputs.test }}
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
       - name: Data layer on real Postgres and Valkey
         if: steps.plan.outputs.rust == 'true'
         run: |
           scripts/ci/services.sh wait
-          cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci \
-            -E 'binary(e2e) & test(/postgres|valkey|on_test_backend/)'
+          only=(-E 'binary(e2e) & test(/postgres|valkey|on_test_backend/)')
+          if [[ -n "$TEST" ]]; then only=(-E "binary(e2e) & ($TEST)" --no-tests=pass); fi
+          cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci "${only[@]}"
         env:
+          TEST: ${{ inputs.test }}
           MEK_TEST_DATABASE_URL: postgres://mek:mek@localhost:5417/mek?sslmode=disable
           MEK_TEST_VALKEY_URL: redis://localhost:6379/0
           # The crash model of the runs: one seed on a pull request, all of them on main and by hand.
           MEK_TEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '' }}
       # The test that needs tlala, already built with the others (docs/verification/provenance.md).
       - name: The provenance log's runs against its spec
-        if: steps.plan.outputs.rust == 'true'
+        if: steps.plan.outputs.rust == 'true' && !inputs.test
         run: |
           tlala=$(scripts/ci/pinned-binary.sh tinkworks/tlala)
           TLALA="$tlala" cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci \
@@ -106,7 +133,7 @@ jobs:
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
       - name: loom
-        if: steps.plan.outputs.rust == 'true' && steps.plan.outputs.loom == 'true'
+        if: steps.plan.outputs.rust == 'true' && steps.plan.outputs.loom == 'true' && !inputs.test
         run: scripts/verify.sh --require loom
       # Only main saves, so a stranger's pull request never fills a cache that main reads.
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
@@ -129,11 +156,13 @@ jobs:
 
   # Nothing here compiles the workspace.
   policy:
+    if: ${{ inputs.job != 'rust' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 2
       # The v0.4.3 action puts ci-verdict on PATH from its release (checksum checked); `workflows`
@@ -183,7 +212,10 @@ jobs:
 
   # The one check to require: red unless each check the plan needs passed. A red push to main also
   # lists the merges since the last green one, and how to find the one that broke it.
+  # A run by hand of one job, of one test or at another commit has another name here: a green one must never pass
+  # for the required check. For one job it only says that the job ran, so the run's conclusion is the job's.
   ci:
+    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}
     if: always()
     needs: [rust, policy]
     runs-on: ubuntu-latest
@@ -194,9 +226,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 2
-      - run: scripts/ci/verdict.sh result
+      - if: inputs.job && inputs.job != 'all'
+        run: jq -e 'any(.[]; .result == "success")' <<<"$NEEDS"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+      - if: ${{ !inputs.job || inputs.job == 'all' }}
+        run: scripts/ci/verdict.sh result
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}

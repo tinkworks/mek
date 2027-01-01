@@ -299,7 +299,7 @@ fn neutral(line: &str) -> String {
 }
 
 /// A job's name as shown: plain, pinging no one, linking to no issue, at most [`MAX_NAME`] characters.
-fn name(raw: &str) -> String {
+pub(crate) fn name(raw: &str) -> String {
     let plain = no_references(&neutral(raw));
     let mut chars = plain.chars();
     let mut out: String = chars.by_ref().take(MAX_NAME).collect();
@@ -330,13 +330,13 @@ fn no_references(text: &str) -> String {
 }
 
 /// `text` as a code span no backtick in it can end.
-fn code(text: &str) -> String {
+pub(crate) fn code(text: &str) -> String {
     let fence = "`".repeat(longest_run(text, '`').saturating_add(1));
     format!("{fence} {text} {fence}")
 }
 
 /// `text`, linked to `url` when GitHub gave one that can't break out of the link.
-fn linked(text: &str, to: Option<&str>) -> String {
+pub(crate) fn linked(text: &str, to: Option<&str>) -> String {
     match to.and_then(url) {
         Some(to) => format!("[{text}]({to})"),
         None => text.to_owned(),
@@ -352,7 +352,7 @@ fn short(merge: &Commit) -> &str {
     merge.as_str().get(..12).unwrap_or(merge.as_str())
 }
 
-fn result_text(result: Tested) -> &'static str {
+pub(crate) fn result_text(result: Tested) -> &'static str {
     match result {
         Tested::Passed => "passed",
         Tested::Failed => "failed",

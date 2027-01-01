@@ -298,9 +298,17 @@ The App has these permissions and one event, `Pull request`:
 | Pull requests | read | the event, and whether the pull request is open and at which commit |
 
 GitHub adds Metadata, read, to every App. mek asks for each token with exactly these, for one repository.
-`actions()` in a pipeline asks for the same token as the bisect, Actions write and Contents read, to start a workflow and read its run; until the App may write to Actions, its job has no answer and says so. Writing to Actions comes with the step that starts `ci.yml`: the bisect of a red main (#40) asks for a
-token of its own, with Actions write and Contents read, and nothing calls it until the App may write to
-Actions and `ci.yml` takes `job`, `ref` and `test` inputs. Writing to Issues comes with the issue for a red
+`actions()` in a pipeline asks for the same token as the bisect, Actions write and Contents read, to start a workflow and read its run; where the App may not write to Actions, its job has no answer and says so.
+
+The bisect of a red main (#40) starts by itself when a push's run of `ci.yml` on the default branch ends red. It starts
+`ci.yml` at the middle merge since the last green run, for the first job that failed, and goes on at each
+`workflow_run` event that ends one of its runs. The answer is a neutral check, `mek: red main`, on the red run's commit.
+mek stores nothing of it: the runs' names say what was tested. A repository opts in with four `workflow_dispatch`
+inputs (`bisect`, `job`, `ref`, `test`) and the `run-name` of this repository's `ci.yml`; `job` is the job's name as
+GitHub shows it, and a choice, so that GitHub refuses one the workflow doesn't have. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
+tell: a job that fails at an older merge for another reason (a broken download) counts as failed there.
+
+Writing to Issues comes with the issue for a red
 main (#41): its report asks for a token of its own, with Actions read, Issues write and Pull requests read,
 and nothing calls it until the owner grants the App Issues write. It makes the label `mek: red main` if the
 repository lacks it, and lists only the open issues with that label its bot opened.
