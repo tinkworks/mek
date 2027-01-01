@@ -323,6 +323,7 @@ impl<S: Sleeper> Worker<S> {
     }
 
     pub async fn run(self, stop: impl Future<Output = ()>) {
+        self.clear_unpushed().await;
         self.resume().await;
         self.redeliver_missed().await;
         self.seed_mirrors().await;

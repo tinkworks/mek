@@ -7,7 +7,8 @@
 //!
 //! The same files on the same commits make the same ids: names and dates in the commits are constants.
 
-use crate::{Error, Name, Store, git, hex, run, run_with_input};
+use crate::{Error, Name, Store, git, hex, run, run_with_writer};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -33,8 +34,20 @@ pub struct Overlay {
 }
 
 impl Store {
+    /// Deletes every overlay, those a mek that stopped left behind: for its start, before it makes one.
+    ///
+    /// # Errors
+    /// [`Error::Dir`] if they couldn't be deleted.
+    pub fn clear_overlays(&self) -> Result<(), Error> {
+        let path = self.root.join(DIR);
+        match std::fs::remove_dir_all(&path) {
+            Err(source) if source.kind() != std::io::ErrorKind::NotFound => Err(Error::Dir { path, source }),
+            _ => Ok(()),
+        }
+    }
+
     /// An empty overlay over `name`'s mirror. `key` (letters and digits) names it: one left there by a mek that
-    /// stopped is replaced, so a caller uses one key once at a time.
+    /// stopped is replaced, so a caller uses one key of a repository once at a time.
     ///
     /// # Errors
     /// [`Error::Id`] for another key; [`Error`] if the directory couldn't be made or git failed.
@@ -42,7 +55,8 @@ impl Store {
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(Error::Id(key.escape_debug().to_string()));
         }
-        let root = self.root.join(DIR).join(key);
+        // `+` is in no name and no key, so two repositories never share one.
+        let root = self.root.join(DIR).join(format!("{}+{}+{key}", name.owner, name.repo));
         let dir = |source| Error::Dir { path: root.clone(), source };
         match std::fs::remove_dir_all(&root) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(dir(error)),
@@ -69,29 +83,38 @@ impl Overlay {
         &self.store
     }
 
-    /// The commit of `base`'s files with `edits` made to them. One `git fast-import`.
+    /// The commit of `base`'s files with `edits` made to them. One `git fast-import`, which reads the
+    /// contents as they are written: no copy of them is made.
     ///
     /// # Errors
     /// [`Error::Id`] for a base that isn't hex or a path with a line break; [`Error`] if git failed, as it does
     /// without `base`.
     pub fn commit(&self, base: &str, edits: &[(String, Edit)]) -> Result<String, Error> {
-        let mut input = format!("commit {BRANCH}\ncommitter {WHO} <{EMAIL}> 0 +0000\ndata 0\nfrom {}\n", hex(base)?).into_bytes();
+        let mut start = format!("commit {BRANCH}\ncommitter {WHO} <{EMAIL}> 0 +0000\ndata 0\nfrom {}\n", hex(base)?);
         // Deletions first: a directory may have become a file.
         for (path, edit) in edits {
             if *edit == Edit::Delete {
-                input.extend_from_slice(format!("D {}\n", quoted(path)?).as_bytes());
+                start.push_str(&format!("D {}\n", quoted(path)?));
             }
         }
+        let mut writes = Vec::new();
         for (path, edit) in edits {
             if let Edit::Write { mode, bytes } = edit {
-                input.extend_from_slice(format!("M {mode} inline {}\ndata {}\n", quoted(path)?, bytes.len()).as_bytes());
-                input.extend_from_slice(bytes);
-                input.push(b'\n');
+                writes.push((format!("M {mode} inline {}\ndata {}\n", quoted(path)?, bytes.len()), bytes));
             }
         }
-        input.extend_from_slice(b"done\n");
         let path = self.store.path(&self.name);
-        run_with_input("fast-import", git(&path).args(["fast-import", "--quiet", "--done", "--date-format=raw"]), &input)?;
+        let mut import = git(&path);
+        import.args(["fast-import", "--quiet", "--done", "--date-format=raw"]);
+        run_with_writer("fast-import", &mut import, |stdin| {
+            stdin.write_all(start.as_bytes())?;
+            for (head, bytes) in writes {
+                stdin.write_all(head.as_bytes())?;
+                stdin.write_all(bytes)?;
+                stdin.write_all(b"\n")?;
+            }
+            stdin.write_all(b"done\n")
+        })?;
         id(&run("rev-parse", git(&path).args(["rev-parse", "--verify", BRANCH]))?.stdout)
     }
 
@@ -224,6 +247,19 @@ mod tests {
         overlay.commit(base, &[("d.txt".to_owned(), write("four"))]).expect("commit")
     }
 
+    /// One worktree's id can come with two repositories: neither takes the other's overlay away.
+    #[test]
+    fn two_repositories_have_their_own_overlays() {
+        let scratch = Scratch::new("overlay-two");
+        let (store, name, base) = mirror(&scratch);
+        let other = Name::parse("o/other").expect("a name");
+        store.fetch(&System, &other, scratch.join("remote").to_str().expect("UTF-8"), None).expect("mirror");
+        let first = store.overlay(&name, "k").expect("overlay");
+        let change = first.commit(&base, &[("b.txt".to_owned(), write("b"))]).expect("commit");
+        drop(store.overlay(&other, "k").expect("overlay"));
+        assert_eq!(paths(first.store(), &name, &change), ["100644 a.txt", "100644 b.txt"]);
+    }
+
     #[test]
     fn a_conflict_is_no_merge() {
         let scratch = Scratch::new("overlay-conflict");
@@ -249,7 +285,11 @@ mod tests {
             (change, merge)
         };
         assert_eq!(made(), made());
-        drop(store.overlay(&name, "k").expect("overlay"));
+        let left = || std::fs::read_dir(scratch.join("git").join(DIR)).map_or(0, Iterator::count);
+        assert_eq!(left(), 1);
+        store.clear_overlays().expect("clear");
+        assert_eq!(left(), 0);
+        store.clear_overlays().expect("nothing to clear");
     }
 
     #[test]

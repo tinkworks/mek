@@ -10,7 +10,7 @@ use mek_testkit::Scratch;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PIPELINE: &str = "const all = [repoRules(), lockRules(), test(), actions({ workflow: 'ci.yml' })]; await Promise.all(all);";
 const RULES: &str = "[[forbid]]\nid = \"calls\"\nwhy = \"no\"\nfiles = [\"**/*.rs\"]\npattern = 'forbidden_call'\n";
@@ -170,6 +170,29 @@ async fn a_worktrees_newest_files_are_checked_once() {
     assert_eq!(world.listed().await.len(), 1, "the same files");
     world.send(world.change(&[("src/lib.rs", None)])).await;
     assert_eq!(world.listed().await.len(), 2);
+}
+
+/// Many paths may name one stored content. Each counts toward the limit on a change's size, and nothing more is read
+/// once it is reached; a few such paths are judged as any.
+#[tokio::test]
+async fn a_repeated_content_counts_for_each_file() {
+    /// One content of 4 MiB, whatever is asked, and how often it was.
+    #[derive(Default)]
+    struct Same(AtomicUsize);
+    impl Blobs for Same {
+        fn blob<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<Vec<u8>>, String>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(Some(vec![b'x'; 4 << 20]))))
+        }
+    }
+    let world = World::new("unpushed-repeated");
+    // 32 MiB: eight fit, and the ninth is the one that doesn't.
+    for (files, read, runs) in [(1_000, 9, 0), (9, 9, 0), (8, 8, 1)] {
+        let blobs = Arc::new(Same::default());
+        let files = (0..files).map(|n| (format!("big/{n}"), Some(("100644", "ab".repeat(32))))).collect();
+        world.send(Unpushed { files, blobs: blobs.clone(), ..world.change(&[]) }).await;
+        assert_eq!((blobs.0.load(Ordering::SeqCst), world.listed().await.len()), (read, runs));
+    }
 }
 
 /// What can't be merged or read makes no run, and its push is judged as any.

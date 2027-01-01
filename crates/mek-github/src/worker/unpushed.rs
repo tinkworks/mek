@@ -25,11 +25,16 @@ pub(super) enum Looked {
     NoMirror,
     /// A file's content was pruned meanwhile.
     Gone,
+    /// The files have more than [`MAX_BYTES`] together.
+    TooLarge,
     Conflict,
     NoPipeline,
 }
 
-/// One change's contents in memory at a time, whatever the number of worktrees: one may have 64 MiB.
+/// The most bytes the files of one change may have together, each file counted, also when several have the same content.
+const MAX_BYTES: usize = 32 << 20;
+
+/// One change's contents in memory at a time, whatever the number of worktrees.
 static LOADING: Semaphore = Semaphore::const_new(1);
 
 fn git(error: mek_git::Error) -> Error {
@@ -66,6 +71,14 @@ impl<S: Sleeper> Worker<S> {
         }
     }
 
+    /// Deletes what a mek that stopped left of its runs of unpushed work. Once, at start, before the first job.
+    pub(super) async fn clear_unpushed(&self) {
+        let Some(store) = self.mirror.clone() else { return };
+        if let Err(error) = blocking(move || store.clear_overlays()).await {
+            tracing::warn!(%error, "couldn't delete what an earlier start left of unpushed files");
+        }
+    }
+
     /// Ends a run of unpushed work that has no end of its own. The answers it has stay.
     pub(super) async fn end_unpushed(&self, held: Held) {
         if let Err(error) = self.runs.end(held, Ending::Cancelled, "mek stopped before the run's end.").await {
@@ -92,7 +105,10 @@ impl<S: Sleeper> Worker<S> {
 
         let made = {
             let _one = LOADING.acquire().await.map_err(|_| Error::Busy)?;
-            let Some(edits) = edits(change).await? else { return Ok(Looked::Gone) };
+            let edits = match edits(change).await? {
+                Ok(edits) => edits,
+                Err(looked) => return Ok(looked),
+            };
             let (name, key) = (name.clone(), change.worktree.clone());
             let (base, target) = (change.base.clone(), target.as_str().to_owned());
             blocking(move || {
@@ -174,8 +190,9 @@ impl<S: Sleeper> Worker<S> {
     }
 }
 
-/// The change's files with their contents; `None` when one is gone.
-async fn edits(change: &Unpushed) -> Result<Option<Vec<(String, Edit)>>, Error> {
+/// The change's files with their contents, or why it has no run: one is gone, or they are too large together.
+async fn edits(change: &Unpushed) -> Result<Result<Vec<(String, Edit)>, Looked>, Error> {
+    let mut room = MAX_BYTES;
     let mut edits = Vec::with_capacity(change.files.len());
     for (path, content) in &change.files {
         let edit = match content {
@@ -183,12 +200,16 @@ async fn edits(change: &Unpushed) -> Result<Option<Vec<(String, Edit)>>, Error> 
             Some((mode, sha256)) => {
                 let blob = change.blobs.blob(sha256).await;
                 match blob.map_err(|e| Error::Runs(mek_runs::Error::Store(format!("unpushed files: {e}"))))? {
-                    Some(bytes) => Edit::Write { mode, bytes },
-                    None => return Ok(None),
+                    Some(bytes) => {
+                        let Some(left) = room.checked_sub(bytes.len()) else { return Ok(Err(Looked::TooLarge)) };
+                        room = left;
+                        Edit::Write { mode, bytes }
+                    }
+                    None => return Ok(Err(Looked::Gone)),
                 }
             }
         };
         edits.push((path.clone(), edit));
     }
-    Ok(Some(edits))
+    Ok(Ok(edits))
 }

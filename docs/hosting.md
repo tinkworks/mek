@@ -477,7 +477,9 @@ from `MEK_DAEMON_TOKEN` only, never a flag.
   ([design.md](design.md#work-that-isnt-pushed)). The commits it makes are in `.unpushed/` under the mirrors' root,
   apart from the mirror, and are deleted when the run ends. A deploy that rolls back leaves `unpushed/<number>` runs in
   the database, with the same cost as `group/<number>`: the mek before can't list the newest runs while one is among
-  them.
+  them, and `POST /daemon/local/*`, which looks a repository up in that list, fails as long.
+  The files of a change may have 32 MiB together, each file counted, also when several have the same content; over it
+  nothing runs before the push.
 - **Scanning and quarantine (#68).** After the token and the limits, before storing, the server scans
   every blob's bytes and the raw manifest JSON (so a secret in a path string or the ref counts too)
   with `erk-scan`. Clean content is stored exactly as above. A finding stores nothing of it: the blob
