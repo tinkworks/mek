@@ -324,8 +324,39 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
 10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line is on its
    check ("built once for every share"). What they cost is in mek's database, never in a check.
 
-**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list, and a
-share that builds for itself (point 6) takes the same tests as it would from the archive. `the_shares_of_an_archive_run_every_test_once` builds a 17-test workspace as a
+### Split by recorded time
+
+`count:m/n` deals each binary's tests in turn, so a slow test lands where it falls. When main's own run has recorded how long
+each test takes, the shares are split by that instead (`crates/mek-machines/src/split.rs`):
+
+1. **Who records.** Only [main's own run](design.md#mains-own-run), once a week: the first push to main of the week runs the
+   call too, on machines with no warm slot, as a slot holds what pull requests' jobs left. nextest writes a JUnit report there
+   (`--tool-config-file`), and each share puts its tests' names and milliseconds to
+   `times/<owner>/<repo>/main/<build options>/<n>/<week>/<m>`. That it tried is kept (`mek_first_value`), so a machine that
+   fails isn't started again by every push. A pull request's job gets a URL to read those files and none to write one. A
+   repository that sets its own `junit.path` in nextest's default profile records nothing.
+2. **Who splits.** The machine that built the archive gets this week's times, or last week's. With none it stops there, for the
+   price of a request or two. Otherwise it lists the built tests (`cargo nextest list`), gives each its time, an unknown one
+   the median, and deals them out, the longest first, each to the share with the least so far. Most binaries go whole. Only the
+   longest tests of a long one are named alone, as a command's arguments hold 128 KiB each. The shares wait for the list: how
+   long it takes on simee's 18,405 tests is **not measured**, and the build's log says it ("the shares split the tests … (… ms)").
+3. **What each share runs.** One nextest filterset (`-E`) in place of `--partition`. The last share's is "all but the others'",
+   so a test that no list had still runs once.
+4. **One split for a commit.** mek keeps the first split under the commit in its database (`mek_runs::Firsts`) before a share
+   starts. Every share runs by what is kept: one that builds for itself (point 6 above), a second attempt, one after a
+   restart, and one of a later round, where another share may keep its answer of this one. "By count" is kept the same way. A
+   split is at most 128 KiB, mostly far less, one for each commit, and nothing deletes them yet. A
+   database that doesn't answer leaves the share with no answer, as a guess could lose a test.
+5. **By count, as before:** nothing recorded, fewer than half of the tests known (a list that doesn't match), a share that would
+   get no test, a list that fails or takes over 60 s, times that give no better split, no archive, or a call with `filter` or
+   `ignored`.
+
+Not measured: what it saves on simee, and whether simee's build fits a clean machine's disk in main's run. If it doesn't, nothing
+is recorded and the shares go on by count.
+
+**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, or its filterset of one split, so
+they split one list, and a share that builds for itself (point 6) takes the same tests as it would from the archive. A property
+test holds that of any list and any times (`every_test_is_in_exactly_one_share`). `the_shares_of_an_archive_run_every_test_once` builds a 17-test workspace as a
 whole `test()` does, then into an archive with the command a machine runs, which compiles nothing more. It
 moves the build's directories away and runs the three shares in fresh checkouts at the same path with no `target/`: the union
 of what they ran is the `nextest list` of the archive, each once, and the output has no "Compiling".
@@ -358,8 +389,7 @@ nothing. Open with its machine running: stopped and paid at what it cost. Ended:
 most it could cost. Open and naming no machine: left to the [sweep](design.md#the-sweep), as one may have started all the same. A failure (the store of bookings, the provider) is logged and fails no share; the next share of
 the key tries again, and nothing does on a timer. An archive deleted between the question and a share's `GET` makes that share run as
 a call with no `archive` (point 6), never a green check without its tests. Not measured: the live cost of the `HEAD` on R2.
-The split is by count in each binary, so a slow test lands where it falls and the first share gets the test of every binary that has one, and the
-archive is one file, not binaries stored by hash: both are what is left of #407. A build that got no slot has its machine's
+The archive is one file, not binaries stored by hash, and a share unpacks it only after its source: both are what is left of #407. A build that got no slot has its machine's
 8 GB disk for the source, the crates, `target/` and the archive, and a share has the same for the source, the archive and what
 is in it: one that fills it costs its time, and then the call builds on each share's machine (point 6). `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
 

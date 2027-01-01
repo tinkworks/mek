@@ -177,6 +177,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         None => None,
     };
     box_bazel_rc(&spec, &home, &host, &mek).await;
+    handoff::recording(&mut spec, &home);
     let running = Instant::now();
     let killed = memory::kills();
     let ((ending, exit, summary), parts) = asked(&mut spec, &src, &home, &host, &mek).await;
@@ -186,7 +187,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     drop(proxy);
     phases.run_ms = ms(running.elapsed());
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
-    let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
+    let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base() }).await
 }
 
@@ -993,6 +994,15 @@ async fn prepare(spec: &Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -
     Ok(())
 }
 
+/// The longest argument the log shows whole. A pipeline's own `filter` is shorter; a split of the tests (#407) can be longer.
+const SHOWN: usize = 8 << 10;
+
+/// A command for the log.
+fn in_short(argv: &[String]) -> String {
+    let short = |a: &String| if a.len() > SHOWN { format!("({} bytes)", a.len()) } else { a.clone() };
+    argv.iter().map(short).collect::<Vec<_>>().join(" ")
+}
+
 /// Whether a command's last log is sent when it ends, or left for what comes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flush {
@@ -1527,7 +1537,7 @@ async fn run_logged(
         bazel_out_of_room: bazel::out_of_room(exit, &said),
         lost_input: bazel::lost_input(exit, &said),
     };
-    let line = format!("mek job: `{}` took {:.2} s\n", shown.join(" "), began.elapsed().as_secs_f64());
+    let line = format!("mek job: `{}` took {:.2} s\n", in_short(shown), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
     if flush == Flush::Later {
         // The next command's log, or the report, sends it: one round trip to mek fewer between commands. A piece

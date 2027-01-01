@@ -175,6 +175,26 @@ pub struct Handoff {
     /// A signed URL to put it to once the command has passed. A command that fails puts nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub put: Option<String>,
+    /// For the job that builds an archive of tests: how to split them among the shares that run from it, which it puts
+    /// before the archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<Splitting>,
+    /// For a share in main's own run: a signed URL to put how long each of its tests took ([`crate::split::Times`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+}
+
+/// What a machine needs to split an archive's tests by recorded time ([`crate::split`]). Its URLs are signed: secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Splitting {
+    /// The command that lists the built tests as JSON, which compiles nothing after the build.
+    pub list: Vec<String>,
+    /// How many shares.
+    pub shares: u8,
+    /// Where to get what main's run recorded, the newest recording first: each is whole when all of its files are there.
+    pub times: Vec<Vec<String>>,
+    /// Where to put the split ([`crate::split::text`]); with nothing there the shares split by count.
+    pub put: String,
 }
 
 /// What a report's summary starts with when a job could not put or get its [`Handoff`]: not the command's fault, so mek
@@ -416,6 +436,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), spec);
         let handed = Spec {
             handoff: Some(Handoff {
+                split: None,
+                record: None,
                 key: "k".to_owned(),
                 path: "a.tar.zst".to_owned(),
                 root: None,

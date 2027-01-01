@@ -78,6 +78,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         runs,
         main_runs,
         posted: None,
+        firsts: Arc::new(mek_runs::MemFirsts::default()),
         boot: tokio::sync::OnceCell::new(),
         clock,
         metrics: None,
@@ -130,6 +131,8 @@ pub struct Worker<S> {
     main_runs: Arc<dyn MainRuns>,
     /// Which checks mek posted; `None`: GitHub is asked each time.
     posted: Option<Records>,
+    /// What is decided once for a commit, such as how a partitioned `test()`'s tests are split (#407).
+    firsts: Arc<dyn mek_runs::Firsts>,
     /// This start of mek, asked of the store at its first run: an idle mek asks it nothing.
     boot: tokio::sync::OnceCell<Boot>,
     /// The process clock, for stamping a verdict's moment.
@@ -282,6 +285,13 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_posted(mut self, store: Arc<dyn Posted>) -> Self {
         self.posted = Some(Records::new(Arc::new(Traced(store))));
+        self
+    }
+
+    /// Keeps what is decided once for a commit in `store`, which must outlive a restart as the runs do (#407).
+    #[must_use]
+    pub fn with_firsts(mut self, store: Arc<dyn mek_runs::Firsts>) -> Self {
+        self.firsts = store;
         self
     }
 
@@ -911,6 +921,8 @@ impl<S: Sleeper> Worker<S> {
             grotz: self.grotz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),
+            firsts: self.firsts.clone(),
+            repository_id: subject.repository_id,
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;

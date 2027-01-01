@@ -116,6 +116,16 @@ pub(crate) fn posted_store(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_runs
     Ok(None)
 }
 
+/// What is decided once for a commit (#407), or `None` without a database: the worker's own memory, as the runs then are.
+pub(crate) fn firsts_store(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_runs::Firsts>>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Some(Arc::new(mek_runs::PgFirsts::new(p))));
+    }
+    Ok(None)
+}
+
 /// Where machine bookings are kept: Postgres when `DATABASE_URL` is set, otherwise in memory.
 pub(crate) fn bookings_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_machines::Bookings>> {
     require_postgres(a)?;

@@ -18,6 +18,7 @@ mod release;
 mod rerun;
 mod rune_lint;
 mod shared_level;
+mod shares;
 mod shell_inputs;
 mod split;
 mod sweep;

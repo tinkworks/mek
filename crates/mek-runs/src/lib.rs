@@ -21,6 +21,7 @@
 pub mod bisect;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+pub mod first;
 pub mod handover;
 pub mod main_runs;
 mod mem;
@@ -30,6 +31,9 @@ pub mod posted;
 pub mod trace;
 mod traced;
 
+#[cfg(feature = "postgres")]
+pub use first::PgFirsts;
+pub use first::{Firsts, MemFirsts};
 #[cfg(feature = "postgres")]
 pub use handover::PgHolder;
 #[cfg(feature = "postgres")]

@@ -39,6 +39,7 @@ pub mod net;
 pub mod provider;
 pub mod runner;
 pub mod slots;
+pub mod split;
 pub use mek_client::s3 as store;
 pub mod sweep;
 
