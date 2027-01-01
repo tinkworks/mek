@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_repositorys_own_changes_go_before_its_forks() {
+    async fn own_changes_go_before_those_of_forks() {
         assert_eq!(order_of(turns(), &["a", "a?", "a?", "a", "b?", "a"]).await, ["b?3", "a2", "a4", "a?0", "a?1"]);
     }
 
@@ -206,7 +206,7 @@ mod tests {
         let turns = turns();
         let first = turns.turn("a", true, PATIENCE).await.expect("free");
         let mut gone = Box::pin(turns.turn("b", true, PATIENCE));
-        assert!(futures_util::poll!(&mut gone).is_pending());
+        assert!(gone.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
         drop(first);
         drop(gone);
         drop(turns.turn("a", true, Duration::ZERO).await.expect("free"));
