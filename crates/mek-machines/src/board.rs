@@ -51,6 +51,8 @@ struct Entry {
     spec: Spec,
     log: Vec<u8>,
     dropped: usize,
+    /// What comes next may begin in the middle of a line whose start no mek has any more: it is left out to the line's end.
+    amid: bool,
     report: watch::Sender<Option<Report>>,
 }
 
@@ -100,17 +102,29 @@ impl Board {
 
     /// Posts `spec` for a machine to take, replacing a job with the same id.
     pub fn post(&self, spec: Spec) -> Posted {
+        self.posted(spec, false)
+    }
+
+    /// [`Board::post`], for a job that may be on its machine already. When the mek before handed over nothing of its log, as
+    /// one that crashed doesn't, the log here begins with the next whole line. Unless the machine first asks for the spec
+    /// here ([`Board::ask`]), as it does before it logs anything: then it is the whole log.
+    pub(crate) fn post_again(&self, spec: Spec) -> Posted {
+        self.posted(spec, true)
+    }
+
+    fn posted(&self, spec: Spec, again: bool) -> Posted {
         let token = job::token(&self.secret, &spec.id);
         let (tx, rx) = watch::channel(None);
         let kept = self.take_kept(&spec.id);
         let mut jobs = lock(&self.jobs);
         let handed = lock(&self.handed).remove(&spec.id);
+        let amid = again && kept.is_none() && handed.is_none();
         let (log, dropped) = match (kept, handed) {
             (Some(log), _) => (log, 0),
             (None, Some(left)) => (left.log, left.dropped),
             (None, None) => (Vec::new(), 0),
         };
-        jobs.insert(spec.id.clone(), Entry { spec, log, dropped, report: tx });
+        jobs.insert(spec.id.clone(), Entry { spec, log, dropped, amid, report: tx });
         drop(jobs);
         Posted { token, report: rx }
     }
@@ -146,10 +160,25 @@ impl Board {
         lock(&self.jobs).get(id).map(|e| e.spec.clone())
     }
 
-    /// Adds `piece` to job `id`'s log, dropping what is past [`MAX_LOG`]; `false` for an unknown job.
+    /// Job `id`'s spec, for its machine, which asks before it logs anything.
+    pub fn ask(&self, id: &str) -> Option<Spec> {
+        let mut jobs = lock(&self.jobs);
+        let e = jobs.get_mut(id)?;
+        e.amid = false;
+        Some(e.spec.clone())
+    }
+
+    /// Adds `piece` to job `id`'s log, dropping what is past [`MAX_LOG`] and the rest of a line whose start is lost
+    /// ([`Board::post_again`]); `false` for an unknown job.
     pub fn append(&self, id: &str, piece: &[u8]) -> bool {
         let mut jobs = lock(&self.jobs);
         let Some(e) = jobs.get_mut(id).filter(|_| !self.is_closed()) else { return false };
+        let mut piece = piece;
+        if e.amid {
+            let end = piece.iter().position(|b| *b == b'\n');
+            e.amid = end.is_none();
+            piece = end.and_then(|end| piece.get(end.saturating_add(1)..)).unwrap_or_default();
+        }
         let room = if e.dropped > 0 { 0 } else { MAX_LOG.saturating_sub(e.log.len()) };
         let take = room.min(piece.len());
         e.log.extend_from_slice(&piece[..take]);
@@ -286,7 +315,7 @@ impl Board {
             return None;
         }
         let id = lock(&self.seats).get(machine).cloned()?;
-        let spec = self.spec(&id)?;
+        let spec = self.ask(&id)?;
         Some(job::Seat { token: job::token(&self.secret, &id), job: id, spec })
     }
 }
@@ -333,6 +362,39 @@ mod tests {
         assert!(!board.known("machine:m1", &token) || board.spec("machine:m1").is_none(), "a machine token opens no job");
         board.forget("job1");
         assert_eq!(board.seated("m1", &token), None, "the job is gone, and its seat with it");
+    }
+
+    /// The mek before crashed: what the machine sends next can begin anywhere.
+    #[test]
+    fn a_log_whose_start_is_lost_begins_with_the_next_whole_line() {
+        let board = || Board::new(b"a secret of thirty-two characters".to_vec());
+        let log = |board: &Board| board.log("job1").map(|(log, _)| String::from_utf8_lossy(&log).into_owned()).expect("posted");
+        let adopted = board();
+        let _posted = adopted.post_again(spec("job1"));
+        for (piece, so_far) in [("half a", ""), (" line\nwhole\n", "whole\n"), ("next", "whole\nnext")] {
+            assert!(adopted.append("job1", piece.as_bytes()));
+            assert_eq!(log(&adopted), so_far);
+        }
+
+        // A machine that asks for its spec here has logged nothing before, as its own or as a reused one.
+        let asked = board();
+        let _posted = asked.post_again(spec("job1"));
+        assert!(asked.ask("job1").is_some() && asked.append("job1", b"first\n"));
+        assert_eq!(log(&asked), "first\n");
+        let seated = board();
+        let _posted = seated.post_again(spec("job1"));
+        seated.seat("m1", "job1");
+        assert!(seated.seated("m1", &seated.machine_token("m1")).is_some() && seated.append("job1", b"first\n"));
+        assert_eq!(log(&seated), "first\n");
+
+        // With what the mek before had, also when that was nothing yet, the log goes on where it was.
+        for before in ["before, ", ""] {
+            let handed = board();
+            handed.hand("job1".to_owned(), Left { log: before.into(), dropped: 0, kept_ms: None });
+            let _posted = handed.post_again(spec("job1"));
+            assert!(handed.append("job1", b"after\n"));
+            assert_eq!(log(&handed), format!("{before}after\n"));
+        }
     }
 
     #[tokio::test]

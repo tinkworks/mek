@@ -398,7 +398,8 @@ impl RunnerDispatcher {
         let id = key.map_or_else(|| self.ids.next_id(), |key| crate::dispatch::stable_id(tenant, key));
         let limit = Duration::from_secs(spec.time_limit_secs).saturating_add(crate::dispatch::GRACE);
         spec.id.clone_from(&id);
-        let posted = self.board.post(spec);
+        // One with a key may run already, and its runner says so only in its next claim.
+        let posted = if key.is_some() { self.board.post_again(spec) } else { self.board.post(spec) };
         let env = vec![("MEK_URL".to_owned(), self.server.clone()), ("MEK_JOB_TOKEN".to_owned(), posted.token.clone())];
         let provider = RunnerProvider::new(self.runners.clone(), tenant);
         let job = Job { id: id.clone(), size: crate::money::Size::OWN, time_limit: limit, env, pool: None };
@@ -668,7 +669,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(board.known(&got.id, &token), "the job's old token opens the new board");
-        assert!(board.append(&got.id, b"tests\n"));
+        assert!(board.append(&got.id, b"half a line\ntests\n"));
         let report = crate::job::Report {
             ending: crate::job::Ending::Passed,
             exit: Some(0),
@@ -680,6 +681,7 @@ mod tests {
         assert!(board.finish(&got.id, report.clone()));
         let done = running.await.expect("join").expect("done");
         assert_eq!((done.id, done.report), (got.id, Some(report)));
+        assert_eq!(done.log, b"tests\n", "from the first whole line on, as the log's start is lost");
     }
 
     /// A deploy: the run is resumed before the runner, whose last claim failed, asks the new mek for the first time.
