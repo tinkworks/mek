@@ -345,6 +345,34 @@ impl PgStore {
         Ok(run)
     }
 
+    async fn end_other_runs(&self, boot: Boot, name: &str, scope: Scope, current: Option<&Commit>, why: &str) -> Result<Vec<RunId>, Error> {
+        let left = "ended_at IS NULL AND epoch <= $1 AND lower(name) = lower($2) AND scope = $3 AND ($4::text IS NULL OR files <> $4)";
+        let (scope, current) = (scope.to_string(), current.map(Commit::as_str));
+        let which: [&(dyn ToSql + Sync); 4] = [&boot.0, &name, &scope, &current];
+        let mut c = self.client().await?;
+        // Nearly always there is none, and then this is the one query.
+        let any = format!("SELECT EXISTS (SELECT 1 FROM mek_run WHERE {left})");
+        if !c.query_one(&any, &which).await.map_err(err)?.get::<_, bool>(0) {
+            return Ok(Vec::new());
+        }
+        let tx = c.transaction().await.map_err(err)?;
+        let rest = Answer::cancelled_for(why);
+        // The runs first, which waits for whoever is writing to one, so that the next statement sees its jobs.
+        let end = format!("UPDATE mek_run SET outcome = $5, summary = $6, ended_at = now(), epoch = $1 WHERE {left} RETURNING id");
+        let cancelled = rest.outcome.as_str();
+        let ended = tx.query(&end, &[which[0], which[1], which[2], which[3], &cancelled, &rest.summary]).await.map_err(err)?;
+        let mut ended: Vec<RunId> = ended.iter().map(|row| row.get(0)).collect();
+        ended.sort_unstable();
+        tx.execute(
+            "UPDATE mek_run_job SET outcome = $2, value = $3, summary = $4, ended_at = now() WHERE run_id = ANY($1) AND outcome IS NULL",
+            &[&ended, &cancelled, &rest.value, &rest.summary],
+        )
+        .await
+        .map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        Ok(ended)
+    }
+
     async fn report_local_answer(&self, local: &LocalAnswer) -> Result<LocalId, Error> {
         local.check()?;
         let c = self.client().await?;
@@ -575,6 +603,17 @@ impl Store for PgStore {
 
     fn end<'a>(&'a self, held: Held, ending: Ending, summary: &'a str) -> BoxFut<'a, Result<Run, Error>> {
         Box::pin(self.end_run(held, ending, summary))
+    }
+
+    fn end_others<'a>(
+        &'a self,
+        boot: Boot,
+        name: &'a str,
+        scope: Scope,
+        current: Option<&'a Commit>,
+        why: &'a str,
+    ) -> BoxFut<'a, Result<Vec<RunId>, Error>> {
+        Box::pin(self.end_other_runs(boot, name, scope, current, why))
     }
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {

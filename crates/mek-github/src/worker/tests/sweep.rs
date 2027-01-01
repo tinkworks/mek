@@ -144,6 +144,50 @@ fn a_resumed_run_keeps_its_machine() {
     assert!(posted_in(&github, VERDICT).last().expect("a verdict").starts_with("completed success "));
 }
 
+/// mek stops while a merge group's machine works. No look goes on with the group's run, so the next start ends it, stops
+/// the machine and closes its booking: left open, the run kept the booking at the most it could cost, for good.
+#[test]
+fn a_restart_leaves_no_machine_for_a_merge_group() {
+    let (w, app) = (Outside::new(), pipeline_app("await lockRules();", &lockfile("three")));
+    let booking = std::cell::OnceCell::new();
+    let earlier = app.another();
+    w.mek(earlier, Arc::new(w.start().machines), async {
+        // The start's own takeover is over: what this mek opens from here is what it leaves.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let about = mek_runs::NewRun {
+            repository: mek_runs::Repository { id: crate::fake::REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: mek_runs::Scope::Group(5),
+            files: super::commit(&sha(0x30)),
+            head: Some(super::commit(&sha(0x30))),
+            round: 1,
+        };
+        let boot = w.runs.boot().await.expect("a boot");
+        let Ok(mek_runs::Opened::New(held)) = w.runs.open(boot, &about).await else { panic!("a new run") };
+        let call = mek_runs::Call::new("test", serde_json::json!([]), true, None).expect("a call");
+        let job = w.runs.call(held, &call).await.expect("the job").id.to_string();
+        let (size, time_limit) = (mek_machines::Size::PERFORMANCE_8X, Duration::from_hours(1));
+        let id = "groups01".to_owned();
+        let ask = mek_machines::Ask {
+            id: id.clone(),
+            tenant: "octo".to_owned(),
+            job,
+            size,
+            time_limit,
+            now: mek_core::clock::Clock::unix(&*w.clock),
+        };
+        w.bookings.book(&ask).await.expect("booked");
+        let job = mek_machines::provider::Job { id: id.clone(), size, time_limit, env: Vec::new(), pool: None };
+        let machine = mek_machines::provider::Provider::start(&*w.provider, &job).await.expect("started");
+        w.bookings.placed(&id, &machine.0).await.expect("placed");
+        let _ = booking.set(id);
+    });
+    w.clock.advance(Duration::from_mins(10));
+    w.mek(app, Arc::new(w.start().machines), async {
+        assert_eq!(w.closed(booking.get().expect("the booking")).await, Some(ten_minutes()));
+    });
+    assert_eq!(w.provider.running(), Vec::<MachineId>::new());
+}
+
 /// #408: the verdict is posted once the machine has reported, and never before: it doesn't wait for the machine's stop,
 /// which goes on after it. If mek ends before that, the next start stops the machine and closes its booking.
 #[test]

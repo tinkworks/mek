@@ -80,7 +80,10 @@ impl<S: Sleeper> Worker<S> {
         match tried {
             Ok(None) => {}
             Ok(Some(said)) => tracing::info!(%repository, head, said, "split a red merge group"),
-            Err(error) => tracing::warn!(%repository, head, %error, "could not split a red merge group"),
+            Err(error) => {
+                tracing::warn!(%repository, head, %error, "could not split a red merge group");
+                self.end_group(repository, &group.candidate.head, super::GAVE_UP).await;
+            }
         }
     }
 
@@ -99,7 +102,9 @@ impl<S: Sleeper> Worker<S> {
         }
         let runs = self.runs.at_head(&name, &candidate.head).await.map_err(Error::Runs)?;
         let red = runs.into_iter().map(|listed| listed.run).find(|run| {
-            matches!(run.about.scope, Scope::Group(_)) && run.about.files == candidate.head && run.about.round == 1 && run.outcome.is_some()
+            matches!(run.about.scope, Scope::Group(_))
+                && run.about.files == candidate.head
+                && run.outcome.is_some_and(|outcome| outcome != mek_runs::Outcome::Cancelled)
         });
         // None for the check on `Cargo.lock` alone, which has no run.
         let Some(red) = red else { return Ok(None) };
@@ -235,7 +240,7 @@ impl<S: Sleeper> Worker<S> {
 
 /// The rounds of the two kinds of runs of the parts of the group whose red run is `red`: after the first, and no other
 /// group's.
-fn rounds(red: RunId) -> Option<(i32, i32)> {
+pub(super) fn rounds(red: RunId) -> Option<(i32, i32)> {
     let first = i32::try_from(red).ok()?.checked_mul(2)?;
     Some((first, first.checked_add(1)?))
 }
