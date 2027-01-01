@@ -121,6 +121,8 @@ pub struct Metrics {
     pub queue_run: Histogram,
     pub queue_job_compute: Histogram,
     pub api_calls: Family<LookLabels, Histogram>,
+    pub mirrors_behind: Gauge,
+    pub mirror_fetches_failed: Counter,
 }
 
 impl Metrics {
@@ -173,6 +175,11 @@ impl Metrics {
             api_calls.clone(),
         );
 
+        let mirrors_behind = Gauge::default();
+        let mirror_fetches_failed = Counter::default();
+        root.register("mirrors_behind", "Repositories whose git mirror isn't known to be current", mirrors_behind.clone());
+        root.register("mirror_fetches_failed", "Tries at fetching a git mirror that failed", mirror_fetches_failed.clone());
+
         Metrics {
             registry: Mutex::new(root),
             http_requests,
@@ -189,6 +196,8 @@ impl Metrics {
             queue_run,
             queue_job_compute,
             api_calls,
+            mirrors_behind,
+            mirror_fetches_failed,
         }
     }
 
@@ -240,6 +249,14 @@ impl Metrics {
     /// Records one part of a push-to-verdict time.
     pub fn observe_part(&self, part: Part, millis: i64) {
         self.verdict_part.get_or_create(&PartLabels { part: part.as_str().to_owned() }).observe(seconds(millis));
+    }
+
+    /// Takes the git mirrors' counts as they are now: how many aren't known to be current, and every try at a fetch
+    /// that failed since the start.
+    pub fn set_mirrors(&self, behind: usize, failed: u64) {
+        self.mirrors_behind.set(i64::try_from(behind).unwrap_or(i64::MAX));
+        // The mirrors keep the count, which only grows.
+        self.mirror_fetches_failed.inner().fetch_max(failed, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Registers extra application metrics.
@@ -302,6 +319,16 @@ mod tests {
         assert!(text.contains("mek_webhook_delivery_seconds_count 1"), "{text}");
         assert!(text.contains("mek_run_seconds_count 1"), "{text}");
         assert!(text.contains("mek_job_compute_seconds_count 1"), "{text}");
+    }
+
+    #[test]
+    fn the_mirrors_are_counted_without_a_label() {
+        let m = Metrics::new("mek", "1.2.3");
+        m.set_mirrors(2, 5);
+        m.set_mirrors(1, 5);
+        let text = m.render();
+        assert!(text.contains("mek_mirrors_behind 1\n"), "{text}");
+        assert!(text.contains("mek_mirror_fetches_failed_total 5\n"), "{text}");
     }
 
     #[test]

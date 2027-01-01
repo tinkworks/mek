@@ -4,12 +4,13 @@
 //! writes the level, and commits both or neither. A level this build doesn't know, written by a newer
 //! mek, reads as [`Level::Unknown`]: it grants nothing, its person is not changed here, and its tenant
 //! is not founded again. GitHub's ids (migration `000032_trust_github_ids`) are written by `found` on the
-//! first owner's row, in its transaction, and kept by every later write of that row, which sets `level`
-//! alone; the version before writes rows without them.
+//! first owner's row, in its transaction, by a grant that names the account (`change_as`, `accept_transfer_as`)
+//! on that person's, in the grant's, and by an operator's `bind_owner`; any other write of a row sets `level`
+//! alone and keeps them. The version before writes rows without them.
 
 use super::{
-    Accepted, Account, ChangeError, GithubId, Level, Plan, Refused, Rows, Seen, Store, StoreError, Transfer, VERB, agents_of, capped,
-    judge_account, plan_change, plan_found, plan_undo, split, target, transfer,
+    Accepted, Account, Bind, ChangeError, GithubId, Ladder, Level, Plan, Refused, Rows, Seen, Store, StoreError, Transfer, VERB, agents_of,
+    capped, judge_account, judge_bind, plan_change, plan_found, plan_undo, split, target, transfer,
 };
 use crate::action::{self, Entry, Name, Principal};
 use mek_core::cache::BoxFut;
@@ -201,6 +202,36 @@ async fn rows_of(c: &impl GenericClient, tenant: &Name, who: &Name) -> Result<Ro
     Ok(out)
 }
 
+/// Stores `id` as `who`'s account; the tenant's id on the row stays.
+async fn bind(c: &impl GenericClient, tenant: &Name, who: &Name, id: GithubId) -> Result<(), String> {
+    let sql = "UPDATE mek_trust SET github_id = $3 WHERE tenant = $1 AND subject = $2";
+    c.execute(sql, &[&tenant.as_str(), &who.as_str(), &id.get()]).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Stores both accounts' ids on the owner's row.
+async fn bind_both(c: &impl GenericClient, tenant: &Account, owner: &Account) -> Result<(), String> {
+    let sql = "UPDATE mek_trust SET github_id = $3, tenant_github_id = $4 WHERE tenant = $1 AND subject = $2";
+    let (owner_id, tenant_id) = (owner.id.get(), tenant.id.get());
+    c.execute(sql, &[&tenant.login.as_str(), &owner.login.as_str(), &owner_id, &tenant_id]).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The rows of `tenant`, or of every tenant, as [`Store::ladders`] gives them. Sorted here: the database's
+/// collation may order names otherwise.
+async fn ladders_of(c: &impl GenericClient, tenant: Option<&Name>) -> Result<Vec<Ladder>, String> {
+    let sql = "SELECT subject, level, github_id, tenant_github_id, tenant FROM mek_trust WHERE $1::text IS NULL OR tenant = $1";
+    let rows = c.query(sql, &[&tenant.map(Name::as_str)]).await.map_err(|e| e.to_string())?;
+    let name = |text: &str| Name::new(text).map_err(|e| e.to_string());
+    let mut all = BTreeMap::new();
+    for r in &rows {
+        all.insert((name(r.get(4))?, name(r.get(0))?), (Level::stored(r.get(1)), id_in(r, 2), id_in(r, 3)));
+    }
+    let mut out: BTreeMap<Name, Ladder> = BTreeMap::new();
+    for ((tenant, who), (level, id, tenant_id)) in all {
+        out.entry(tenant.clone()).or_insert_with(|| Ladder::new(tenant)).add(who, level, id, tenant_id);
+    }
+    Ok(out.into_values().collect())
+}
+
 /// Whether anyone in `tenant` has a level stored, known or not.
 async fn any_in(c: &impl GenericClient, tenant: &Name) -> Result<bool, String> {
     let row = c.query_opt("SELECT 1 FROM mek_trust WHERE tenant = $1 LIMIT 1", &[&tenant.as_str()]).await.map_err(|e| e.to_string())?;
@@ -241,21 +272,34 @@ impl Store for PgStore {
                 return Err(Refused::Founded(tenant.login.clone()).into());
             }
             let entry = self.write(tx, &tenant.login, plan_found(&tenant.login, &owner.login)?).await?;
-            let sql = "UPDATE mek_trust SET github_id = $3, tenant_github_id = $4 WHERE tenant = $1 AND subject = $2";
-            let (owner_id, tenant_id) = (owner.id.get(), tenant.id.get());
-            tx.execute(sql, &[&tenant.login.as_str(), &owner.login.as_str(), &owner_id, &tenant_id])
-                .await
-                .map_err(|e| failed(e.to_string()))?;
+            bind_both(tx, tenant, owner).await.map_err(failed)?;
             Ok(entry)
         }))
     }
 
-    fn change<'a>(&'a self, tenant: &'a Name, by: &'a Principal, who: &'a Name, to: Level) -> BoxFut<'a, Result<Entry, ChangeError>> {
-        Box::pin(self.changing(tenant, async move |tx| {
-            let by_level = level_of(tx, tenant, by.user()).await.map_err(ChangeError::Store)?;
-            let from = level_of(tx, tenant, who).await.map_err(ChangeError::Store)?;
-            let seen = seen_of(tx, tenant, who).await.map_err(ChangeError::Store)?;
-            plan_change(tenant, by, by_level, who, from, to, &seen)
+    fn change_as<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        who: &'a Name,
+        to: Level,
+        ids: Option<Bind>,
+    ) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        Box::pin(self.locked(tenant, async move |tx| {
+            let failed = ChangeError::Store;
+            let by_level = level_of(tx, tenant, by.user()).await.map_err(failed)?;
+            let from = level_of(tx, tenant, who).await.map_err(failed)?;
+            let seen = seen_of(tx, tenant, who).await.map_err(failed)?;
+            let plan = plan_change(tenant, by, by_level, who, from, to, &seen)?;
+            let ids = ids.filter(|_| to > from);
+            if let Some(ids) = ids {
+                judge_bind(tenant, who, &rows_of(tx, tenant, who).await.map_err(failed)?, ids)?;
+            }
+            let entry = self.write(tx, tenant, plan).await?;
+            if let Some(ids) = ids {
+                bind(tx, tenant, who, ids.who).await.map_err(failed)?;
+            }
+            Ok(entry)
         }))
     }
 
@@ -313,7 +357,12 @@ impl Store for PgStore {
         }))
     }
 
-    fn accept_transfer<'a>(&'a self, tenant: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Accepted, ChangeError>> {
+    fn accept_transfer_as<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        ids: Option<Bind>,
+    ) -> BoxFut<'a, Result<Accepted, ChangeError>> {
         Box::pin(self.locked(tenant, async move |tx| {
             let failed = ChangeError::Store;
             let by_level = level_of(tx, tenant, by.user()).await.map_err(failed)?;
@@ -325,6 +374,9 @@ impl Store for PgStore {
                 None => None,
             };
             let plan = transfer::plan_accept(tenant, by, by_level, open.as_ref(), owner.as_ref(), later)?;
+            if let Some(ids) = ids {
+                judge_bind(tenant, by.user(), &rows_of(tx, tenant, by.user()).await.map_err(failed)?, ids)?;
+            }
             let entry = action::pg::append_in(tx, self.clock.as_ref(), &plan.entry).await?;
             let demoted = action::pg::append_in(tx, self.clock.as_ref(), &plan.demote.1).await?;
             let promoted = action::pg::append_in(tx, self.clock.as_ref(), &plan.promote.1).await?;
@@ -332,8 +384,26 @@ impl Store for PgStore {
             // the new one is raised only once the old one is not an owner.
             set_level(tx, tenant, &plan.demote.0, Level::Maintainer).await.map_err(failed)?;
             set_level(tx, tenant, &plan.promote.0, Level::Owner).await.map_err(failed)?;
+            if let Some(ids) = ids {
+                bind(tx, tenant, by.user(), ids.who).await.map_err(failed)?;
+            }
             delete_transfer(tx, tenant).await.map_err(failed)?;
             Ok(Accepted { entry, demoted, promoted })
+        }))
+    }
+
+    fn ladders(&self) -> BoxFut<'_, Result<Vec<Ladder>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(|e| StoreError::Store(e.to_string()))?;
+            ladders_of(&**client, None).await.map_err(StoreError::Store)
+        })
+    }
+
+    fn bind_owner<'a>(&'a self, tenant: &'a Account, owner: &'a Account) -> BoxFut<'a, Result<(), ChangeError>> {
+        Box::pin(self.locked(&tenant.login, async |tx| {
+            let ladder = ladders_of(tx, Some(&tenant.login)).await.map_err(ChangeError::Store)?.pop();
+            ladder.unwrap_or_else(|| Ladder::new(tenant.login.clone())).may_bind_owner(tenant, owner)?;
+            bind_both(tx, tenant, owner).await.map_err(ChangeError::Store)
         }))
     }
 }

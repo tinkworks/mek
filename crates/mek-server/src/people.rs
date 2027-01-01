@@ -24,6 +24,10 @@
 //! rest, and are stricter or equal: above both levels, never one's own (but a person's own agent's, up to
 //! their own level), and nobody is made the tenant's one owner or has the owner's level changed.
 //!
+//! With a GitHub App, a level granted to a person (raised here, or an accepted transfer) is stored with the id
+//! of the GitHub account that has the login then (mek#540). The tokens stay by login: a token is a secret an
+//! operator handed to someone, and proves no GitHub account (docs/platform.md).
+//!
 //! - `GET /api/owners/{owner}/people`: everyone with a level, agents included (`agent@person`).
 //! - `GET /api/owners/{owner}/people/{who}`: one person's level and their agents'; also their own.
 //! - `PUT /api/owners/{owner}/people/{who}` `{"level": "vetted"}`: change a level. A person only.
@@ -59,9 +63,10 @@ use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use mek_github::accounts::{Accounts, Looked};
 use mek_settings::action::{self, Name, Principal, Step};
 use mek_settings::store::{self as settings_store, Scope};
-use mek_settings::trust::{self, ChangeError, Level, Refused as Trust};
+use mek_settings::trust::{self, Bind, ChangeError, Level, Refused as Trust};
 use mek_settings::vouch::{self, Project, RecordError, Refused as Vouch, Statement};
 use serde_json::{Value as JsonValue, json};
 use std::collections::BTreeSet;
@@ -89,6 +94,9 @@ pub struct PeopleApi {
     /// Where an organization's `limit` setting is read, when a vetted person's report limits someone. Without
     /// it, the server's default: a stranger's limits.
     settings: Option<Arc<dyn settings_store::Store>>,
+    /// Who a login is on GitHub, asked when a level is granted. Without it (no GitHub App), a level is granted to
+    /// the login alone.
+    accounts: Option<Accounts>,
 }
 
 pub use crate::settings::ACTING_AS;
@@ -105,7 +113,7 @@ impl PeopleApi {
         vouches: Arc<dyn vouch::Store>,
         actions: Arc<dyn action::Store>,
     ) -> Self {
-        PeopleApi { tokens: tokens.into(), trust, vouches, actions, repositories: None, settings: None }
+        PeopleApi { tokens: tokens.into(), trust, vouches, actions, repositories: None, settings: None, accounts: None }
     }
 
     /// Serves statements about the people of these repositories only (`MEK_GITHUB_REPOSITORIES`, `owner/name`
@@ -123,6 +131,35 @@ impl PeopleApi {
     pub fn with_settings(mut self, settings: Arc<dyn settings_store::Store>) -> Self {
         self.settings = Some(settings);
         self
+    }
+
+    /// Binds each level granted here to the GitHub account that has the login then, as the App sees it (mek#540).
+    #[must_use]
+    pub fn with_accounts(mut self, accounts: Accounts) -> Self {
+        self.accounts = Some(accounts);
+        self
+    }
+
+    /// The accounts to bind a grant to `who` to. `None`: there is no App, or it isn't installed on the tenant, so
+    /// the level is the login's alone, and counts for nothing that names an account. A login nobody has, or a
+    /// GitHub that doesn't answer, refuses the grant: nothing was changed yet.
+    async fn identify(&self, tenant: &Name, who: &Name) -> Result<Option<Bind>, Response> {
+        let Some(accounts) = &self.accounts else { return Ok(None) };
+        match accounts.look_up(tenant, who).await {
+            Ok(Looked::Both(ids)) => Ok(Some(ids)),
+            Ok(Looked::NoInstallation) => {
+                tracing::info!("the App is not installed on this tenant: a level is granted to a login with no account stored");
+                Ok(None)
+            }
+            Ok(Looked::NoPerson) => {
+                Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "no_account", format!("no person on GitHub has the login {who}")))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "GitHub can't say whose login it is: no level is granted");
+                let why = "GitHub can't say whose login it is now; nothing was changed, try again";
+                Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", why))
+            }
+        }
     }
 
     /// How strict the limit is that a report in `tenant` puts on the reported person: its organization's `limit`
@@ -352,7 +389,10 @@ fn change_error(e: &ChangeError) -> Response {
         | Trust::Overtaken { .. }
         | Trust::Unchanged { .. }
         | Trust::StaleTransfer { .. }
-        | Trust::OutlivedTransfer { .. } => (StatusCode::CONFLICT, "conflict"),
+        | Trust::OutlivedTransfer { .. }
+        // A grant that names GitHub accounts, when the tenant's login or the person's is another account's now.
+        | Trust::OtherTenant(_)
+        | Trust::OtherAccount(_) => (StatusCode::CONFLICT, "conflict"),
         Trust::NotAChange(_) | Trust::NoTransfer => (StatusCode::NOT_FOUND, "not_found"),
         Trust::NotARung
         | Trust::NotAPersonName
@@ -370,8 +410,6 @@ fn change_error(e: &ChangeError) -> Response {
         | Trust::NotTheNewOwner
         | Trust::NotAbove { .. }
         // A read that names GitHub accounts, which no route makes (their tokens name a login): never here.
-        | Trust::OtherTenant(_)
-        | Trust::OtherAccount(_)
         | Trust::Unbound(_)
         | Trust::Action(_) => (StatusCode::FORBIDDEN, "refused"),
     };
@@ -458,6 +496,20 @@ struct Put {
     level: String,
 }
 
+/// The accounts to store with a change of `subject` to `to`. Only a grant to a person is bound: a level that goes
+/// down needs no account, so it works while GitHub doesn't, and an agent has none. What the ladder's rules
+/// refuse anyway is left to the store to refuse, and GitHub isn't asked.
+async fn grant_ids(asked: &Asked<'_>, subject: &Name, to: Level) -> Result<Option<Bind>, Response> {
+    if asked.api.accounts.is_none() || subject.as_str().contains('@') {
+        return Ok(None);
+    }
+    let now = asked.api.trust.level(&asked.tenant, subject).await.map_err(|e| failed(&e))?;
+    if to <= now || trust::check(&asked.actor, asked.level, subject, now, to, false).is_err() {
+        return Ok(None);
+    }
+    asked.api.identify(&asked.tenant, subject).await
+}
+
 /// A change of level of `subject`, which is a person's or `agent@person`'s name.
 async fn change(asked: Asked<'_>, subject: Name, request: Body) -> Response {
     // A maintainer or the owner, with a token of `maintain` or more; or a person for their own agent, with
@@ -478,7 +530,11 @@ async fn change(asked: Asked<'_>, subject: Name, request: Body) -> Response {
         let known: Vec<&str> = Level::ALL.iter().map(|l| l.name()).collect();
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "bad_level", format!("a level is one of: {}", known.join(", ")));
     };
-    match asked.api.trust.change(&asked.tenant, &asked.actor, &subject, to).await {
+    let ids = match grant_ids(&asked, &subject, to).await {
+        Ok(ids) => ids,
+        Err(r) => return r,
+    };
+    match asked.api.trust.change_as(&asked.tenant, &asked.actor, &subject, to, ids).await {
         Ok(entry) => {
             tracing::info!(id = entry.id, actor = %entry.action.principal, target = %entry.action.target, "level changed");
             let now = asked.api.trust.level(&asked.tenant, &subject).await;
@@ -649,7 +705,16 @@ pub(crate) async fn accept_transfer(State(s): State<AppState>, headers: HeaderMa
     if asked.is_agent() || !asked.granted(Role::Maintain) {
         return denied();
     }
-    match asked.api.trust.accept_transfer(&asked.tenant, &asked.actor).await {
+    // GitHub is asked only for the one named: anyone else gets the store's refusal, the same as ever.
+    let ids = match asked.api.trust.transfer(&asked.tenant).await {
+        Ok(Some(open)) if open.to == *asked.actor.user() => match asked.api.identify(&asked.tenant, &open.to).await {
+            Ok(ids) => ids,
+            Err(r) => return r,
+        },
+        Ok(_) => None,
+        Err(e) => return failed(&e),
+    };
+    match asked.api.trust.accept_transfer_as(&asked.tenant, &asked.actor, ids).await {
         Ok(done) => {
             tracing::info!(id = done.entry.id, actor = %done.entry.action.principal, "transfer accepted");
             let (new, old) = (asked.actor.user(), done.demoted.action.target.rsplit('/').next().and_then(|n| Name::new(n).ok()));
@@ -1060,6 +1125,11 @@ mod tests {
 
     /// As [`app`], with the organizations' settings in `settings`.
     async fn app_with(settings: Option<Arc<dyn settings_store::Store>>) -> (Router, Stores) {
+        app_on(settings, None).await
+    }
+
+    /// As [`app_with`], on a mek whose GitHub App is `accounts`.
+    async fn app_on(settings: Option<Arc<dyn settings_store::Store>>, accounts: Option<Accounts>) -> (Router, Stores) {
         let clock = Arc::new(Fake::at_unix(1_000));
         let actions = Arc::new(action::MemStore::new(clock.clone()));
         let trust = Arc::new(trust::MemStore::new(actions.clone()));
@@ -1082,6 +1152,10 @@ mod tests {
             PeopleApi::new(tokens(), trust.clone(), vouches.clone(), actions.clone()).for_repositories(["acme/widgets", "acme/gadgets"]);
         let api = match settings {
             Some(settings) => api.with_settings(settings),
+            None => api,
+        };
+        let api = match accounts {
+            Some(accounts) => api.with_accounts(accounts),
             None => api,
         };
         let state = AppState::new(Config { people: Some(api), clock: clock.clone(), ..Config::default() });
@@ -1345,6 +1419,97 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "the old owner is a maintainer now");
         let (status, _) = call(&app, "POST", "/api/owners/acme/transfer/accept", Some(MAX), "").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "accepted once");
+    }
+
+    /// A GitHub with the App installed on `acme` (1), whose people are `sam` (4) and `max` (3).
+    fn github() -> (Accounts, Arc<mek_github::fake::FakeGithub>) {
+        use mek_github::fake::FakeGithub;
+        static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let pem = KEY.get_or_init(mek_testkit::rsa_key);
+        let clock: mek_core::clock::SharedClock = Arc::new(Fake::at_unix(1_000));
+        let github = Arc::new(FakeGithub::new(pem, clock.clone()));
+        for (login, id, kind) in [("acme", 1, "Organization"), ("sam", 4, "User"), ("max", 3, "User")] {
+            github.account(login, id, kind);
+        }
+        github.installed("acme");
+        (Accounts::new(FakeGithub::settings(pem, "https://api.github.com"), github.clone(), clock), github)
+    }
+
+    fn account(login: &str, id: u64) -> trust::Account {
+        trust::Account::new(Name::new(login).expect("name"), trust::GithubId::new(id).expect("an id"))
+    }
+
+    /// mek#540: a level granted over the route is the account's that has the login then, and a login that changed
+    /// hands isn't raised from the old holder's level. Going down asks GitHub nothing.
+    #[tokio::test]
+    async fn a_grant_is_bound_to_the_github_account() {
+        let (accounts, github) = github();
+        let (app, stores) = app_on(None, Some(accounts)).await;
+        let acme = account("acme", 1);
+        let read = async |login: &str, id: u64| stores.trust.level_of_account(&acme, &account(login, id)).await;
+        assert_eq!(put(&app, "sam", MAX, "vetted").await.0, StatusCode::OK);
+        assert_eq!(read("sam", 4).await, Ok(Level::Vetted));
+        assert_eq!(read("sam", 5).await, Err(Trust::OtherAccount(Name::new("sam").expect("name")).into()));
+
+        // Nobody's login, and a refusal of the ladder's own, which asks GitHub nothing.
+        let (status, why) = put(&app, "nobody", MAX, "vetted").await;
+        assert_eq!((status, why.contains("no person on GitHub")), (StatusCode::UNPROCESSABLE_ENTITY, true), "{why}");
+        let asked = github.requests();
+        assert_eq!(put(&app, "sam", MAX, "maintainer").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(put(&app, "max", MAX, "owner").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(put(&app, "sam", NICK, "contributor").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(github.requests(), asked);
+
+        // sam's login is another account's now.
+        github.account("sam", 5, "User");
+        let (status, why) = put(&app, "sam", MAX, "contributor").await;
+        assert_eq!((status, why.contains("another GitHub account")), (StatusCode::CONFLICT, true), "{why}");
+        assert_eq!(read("sam", 4).await, Ok(Level::Vetted), "nothing changed");
+
+        // GitHub down: nothing is granted, and a level still goes down.
+        github.trouble(mek_github::fake::Trouble::Broken("/"));
+        let (status, why) = put(&app, "sam", MAX, "contributor").await;
+        assert_eq!((status, why.contains("nothing was changed")), (StatusCode::SERVICE_UNAVAILABLE, true), "{why}");
+        assert_eq!(put(&app, "sam", MAX, "stranger").await.0, StatusCode::OK);
+        github.unbreak();
+        assert_eq!(put(&app, "sam", MAX, "vetted").await.0, StatusCode::OK);
+        assert_eq!(read("sam", 5).await, Ok(Level::Vetted), "granted to the new holder, from stranger");
+    }
+
+    /// Without an App, or with one that isn't installed on the tenant, a level is granted to the login as before, and
+    /// counts for nothing that names an account.
+    #[tokio::test]
+    async fn without_an_installation_a_grant_names_the_login_alone() {
+        let pem = mek_testkit::rsa_key();
+        let clock: mek_core::clock::SharedClock = Arc::new(Fake::at_unix(1_000));
+        let nowhere = Arc::new(mek_github::fake::FakeGithub::new(&pem, clock.clone()));
+        let settings = mek_github::fake::FakeGithub::settings(&pem, "https://api.github.com");
+        for accounts in [None, Some(Accounts::new(settings, nowhere, clock))] {
+            let (app, stores) = app_on(None, accounts).await;
+            assert_eq!(put(&app, "sam", MAX, "vetted").await.0, StatusCode::OK);
+            let sam = account("sam", 4);
+            assert_eq!(stores.trust.level(&account("acme", 1).login, &sam.login).await, Ok(Level::Vetted));
+            assert_eq!(stores.trust.level_of_account(&account("acme", 1), &sam).await, Err(Trust::Unbound(sam.login.clone()).into()));
+        }
+    }
+
+    /// Accepting a transfer grants Owner: it is bound to the account of the person named, and GitHub is asked about
+    /// nobody else, whose refusal is the same as ever.
+    #[tokio::test]
+    async fn an_accepted_transfer_is_bound_to_the_github_account() {
+        let (accounts, github) = github();
+        let (app, stores) = app_on(None, Some(accounts)).await;
+        let accept = "/api/owners/acme/transfer/accept";
+        assert_eq!(call(&app, "PUT", "/api/owners/acme/transfer", Some(OLIVE), r#"{"to":"max"}"#).await.0, StatusCode::OK);
+        let (status, body) = call(&app, "POST", accept, Some(OLIVE), "").await;
+        assert_eq!((status, body.to_string().contains(DENIED)), (StatusCode::FORBIDDEN, true), "{body}");
+        assert_eq!(github.requests(), 0);
+        github.trouble(mek_github::fake::Trouble::Broken("/"));
+        assert_eq!(call(&app, "POST", accept, Some(MAX), "").await.0, StatusCode::SERVICE_UNAVAILABLE);
+        github.unbreak();
+        assert_eq!(call(&app, "POST", accept, Some(MAX), "").await.0, StatusCode::OK, "the offer still stood");
+        assert_eq!(stores.trust.level_of_account(&account("acme", 1), &account("max", 3)).await, Ok(Level::Owner));
+        assert_eq!(stores.trust.level_of_account(&account("acme", 1), &account("olive", 2)).await, Ok(Level::Maintainer));
     }
 
     /// The owner withdraws until it is accepted; a second start replaces the first; an agent starts and
