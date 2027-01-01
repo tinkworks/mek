@@ -144,6 +144,51 @@ fn a_resumed_run_keeps_its_machine() {
     assert!(posted_in(&github, VERDICT).last().expect("a verdict").starts_with("completed success "));
 }
 
+/// #408: the verdict is posted once the machine has reported, and never before: it doesn't wait for the machine's stop,
+/// which goes on after it. If mek ends before that, the next start stops the machine and closes its booking.
+#[test]
+fn the_verdict_is_posted_while_the_machine_still_stops() {
+    for (ending, conclusion) in [(Ending::Passed, "success"), (Ending::Failed, "failure")] {
+        for dies in [false, true] {
+            let (w, app) = (Outside::new(), pipeline_app("await test();", &lockfile("three")));
+            let (github, later) = (app.github.clone(), app.another());
+            app.deliver("opened");
+            w.provider.hold_stops();
+            let start = w.start();
+            let left = std::cell::OnceCell::new();
+            w.mek(app, Arc::new(start.machines.clone()), async {
+                let (machine, booking) = w.running(None).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let early = posted_in(&github, VERDICT);
+                assert!(early.iter().all(|check| !check.starts_with("completed")), "no verdict before the report: {early:?}");
+                w.clock.advance(Duration::from_mins(10));
+                assert!(start.board.finish(&booking, report(ending)));
+                while !posted_in(&github, VERDICT).last().is_some_and(|check| check.starts_with("completed ")) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(w.provider.running(), vec![machine.clone()], "it still stops");
+                assert!(!w.bookings.get(&booking).await.expect("the store").expect("a booking").closed);
+                if !dies {
+                    w.provider.let_stops();
+                    assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+                }
+                let _ = left.set(booking);
+            });
+            let booking = left.into_inner().expect("a booking");
+            if dies {
+                w.mek(later, Arc::new(w.start().machines), async {
+                    assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+                });
+            }
+            assert_eq!(w.provider.running(), vec![]);
+            let posted = posted_in(&github, VERDICT);
+            let verdicts: Vec<_> = posted.iter().filter(|check| check.starts_with("completed ")).collect();
+            assert_eq!(verdicts.len(), 1, "{posted:?}");
+            assert!(verdicts[0].starts_with(&format!("completed {conclusion} ")), "{posted:?}");
+        }
+    }
+}
+
 /// An older mek, which knows no rounds: it gives a later round's job the first round's key.
 struct Older(Machines);
 

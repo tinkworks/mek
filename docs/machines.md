@@ -20,8 +20,14 @@ When the kernel killed processes for want of memory while the command ran, the l
 Every machine check says where its time went, from dispatch to answer, in one line: `start` (booking and the
 provider's calls), `boot and report` (what the machine's own phases leave: its boot and the report's way back),
 `spec`, `source` (a slot's checkout or the tarball), `ready` (handing the files to `job`, a slot's cache), the
-`fetch phase`, the `command`, and `settle` (stopping the machine and settling its booking). The check's value has
-the same numbers as `phases` and `timing`.
+`fetch phase` and the `command`. The check's value has the same numbers as `phases` and `timing`.
+
+The answer doesn't wait for the machine to be stopped and its booking settled
+([#408](https://github.com/tinkworks/mek/issues/408)): both go on after it, and mek's log says how long they took
+(`settle_ms`). The booking holds its maximum until then, which counts against the month's limit for a job that starts in
+that moment. If mek stops in between, the next start's [sweep](design.md#the-sweep) does both. The line has a `settle`
+part only for what did wait: a job whose machine never reported, and the build that a partitioned `test()`'s shares
+wait for.
 
 What looks like a secret in a job's log or in its report's summary shows as `[masked]`: mek masks both before it
 stores the answer, and cuts the log to its last 48 KiB after that. What is left of the log is in
@@ -283,18 +289,21 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
 1. **The build** is a job of its own, started by the first share's call: `cargo nextest archive --locked --offline <the
    call's build options> --archive-file ~/mek-tests.tar.zst`, with the fetch phase's `rustup show` and `cargo fetch`. When it
    passes, `mek job` puts the file to the store (`Spec::handoff`, `apps/mek/src/cmd/job/handoff.rs`) with one `PUT`, at most 4
-   GiB (R2's single upload is 5). The report says how long that took (`publish_ms`, "publish" in the time line).
+   GiB (R2's single upload is 5). The report says how long that took (`publish_ms`, "publish" in the time line). It asks for
+   a warm slot as a whole `test()` with the same options does, the same kind: cargo compiles the same for both, so what
+   either left in the slot's `target/` is fresh for the other. With no free slot it gets a spare or a clean machine.
 2. **The shares** are the call's other copies. Each waits for the build, then starts a machine that gets the archive before its
    command, runs `rustup show` only and then `cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst
-   --workspace-remap . --extract-to . --extract-overwrite --partition count:m/n`, with the call's `threads`, `ignored`,
-   `filter` and `env`. Nothing is compiled and no crate is fetched.
+   --workspace-remap . --extract-to /cache --extract-overwrite --partition count:m/n`, with the call's `threads`, `ignored`,
+   `filter` and `env`. Nothing is compiled and no crate is fetched. A share takes no slot.
 3. **Same paths:** paths compiled into tests (`env!("CARGO_MANIFEST_DIR")`, `env!("CARGO_BIN_EXE_*")`, `env!("OUT_DIR")`) lead
-   where the build had them: the build and every share run on a clean machine (a spare or a new one, never a warm slot),
-   whose source is `/work/src` on all of them, and the share puts the archive's `target/` back in the source (`--extract-to .`)
-   where the build wrote it. A job with a handoff that lands on a warm slot refuses to run (`/cache/src` is not `/work/src`).
-   So a build with `archive: true` **doesn't get a slot's warm `target/`**: the price of the same paths; compare it with the
-   per-share builds it replaces before you turn it on. A repository that sets `target-dir` or `build.target-dir` in its cargo
-   config, or `CARGO_TARGET_DIR` in `env`, moves `target/` where the share does not look: don't.
+   where the build had them: every machine of the call has the source in `/cache/src` and cargo's target directory in
+   `/cache/target`, where a warm slot has them (`Handoff::root`). A machine with no slot has no volume there, so `mek job`
+   makes the directory on its own disk, unpacks the source in it and sets `CARGO_TARGET_DIR`; no mount is needed. The slots
+   stay as they were, so this rebuilds nothing on them: moving theirs to `/work/src` would have cost each slot one cold
+   build. A job whose source isn't there (a slot's checkout failed, and the tarball went to `/work/src`) ends with "mek
+   handoff failed" before its command (point 6). `CARGO_TARGET_DIR` in the call's `env` moves `target/` where the share does
+   not look: don't.
    The e2e test `the_shares_of_an_archive_run_every_test_once` has a test of each of the three kinds, which pass
    with the archive extracted and fail without it.
 4. **Which shares take one build:** the same build options (`packages`, `features`, `noDefaultFeatures`, `profile`, `env`,
@@ -305,7 +314,8 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    they did not run because of it and start no machine. A build with no answer (its machine failed, not the code) is built
    again by the next share that asks, which is how a share's second attempt gets one; a share's own machine failing is tried
    again on the same archive.
-6. **When the archive can't be handed over:** the store refuses the `PUT`, the file is over 4 GiB, or a share can't get it. The
+6. **When the archive can't be handed over:** the store refuses the `PUT`, the file is over 4 GiB, a share can't get it, or the
+   build or a share fails with less than 1 GiB free on its machine's own disk. The
    report says "mek handoff failed" and the call runs as it would without `archive`: its own machine builds and runs (on a
    warm slot, as before). The build's cost is then spent for nothing.
 7. **A run that ends** (a newer push replaced it) while the build is on its machine starts no share. The build ends as it was.
@@ -314,9 +324,10 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
 10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line is on its
    check ("built once for every share"). What they cost is in mek's database, never in a check.
 
-**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list.
-`the_shares_of_an_archive_run_every_test_once` builds a 16-test workspace into an archive with the commands a machine runs,
-moves the build's directory away and runs the three shares in fresh checkouts at the same path with no `target/`: the union
+**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list, and a
+share that builds for itself (point 6) takes the same tests as it would from the archive. `the_shares_of_an_archive_run_every_test_once` builds a 16-test workspace as a
+whole `test()` does, then into an archive with the command a machine runs, which compiles nothing more. It
+moves the build's directories away and runs the three shares in fresh checkouts at the same path with no `target/`: the union
 of what they ran is the `nextest list` of the archive, each once, and the output has no "Compiling".
 
 **Who may read it:** the object is `handoff/<owner>/<repo>/<merge commit>/<key>` and is signed for that one object, so only the
@@ -328,7 +339,8 @@ does, as for `fetch/*/*/pr-*` (the owner's setting in the bucket).
 
 **What it costs:** machines are performance-8x, 37 cents an hour, at least a cent a job. For n shares the build is paid once
 instead of n times, and one more machine runs (the build's) with a transfer between machines: it saves `(n - 1)` builds and
-adds one machine's start and source, the archive's `PUT` and `GET`, and a clean machine's cold build where a slot's was warm.
+adds one machine's start and source, and the archive's packing, `PUT`, `GET` and unpacking. Before its first test a share
+pays its start, the source's tarball, the `GET` (one stream), `rustup show` and the unpacking, which is in its `command`.
 Which is more is a measurement after a deploy: a build's `command` plus `publish` against `start` + `source` + `fetch phase` of
 the share's check, on the same pull request (the `Time:` line of each check).
 
@@ -346,10 +358,10 @@ nothing. Open with its machine running: stopped and paid at what it cost. Ended:
 most it could cost. Open and naming no machine: left to the [sweep](design.md#the-sweep), as one may have started all the same. A failure (the store of bookings, the provider) is logged and fails no share; the next share of
 the key tries again, and nothing does on a timer. An archive deleted between the question and a share's `GET` makes that share run as
 a call with no `archive` (point 6), never a green check without its tests. Not measured: the live cost of the `HEAD` on R2.
-The split is by count, so a slow test lands where it falls, and the
-archive is one file, not binaries stored by hash: both are what is left of #407. An `archive: true` build runs on a clean
-machine, with its 8 GB root disk for `target/` and the archive and never a slot's volume; a full disk there is a red check
-with no fallback to building per share. `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
+The split is by count in each binary, so a slow test lands where it falls and the first share gets the test of every binary that has one, and the
+archive is one file, not binaries stored by hash: both are what is left of #407. A build that got no slot has its machine's
+8 GB disk for the source, the crates, `target/` and the archive, and a share has the same for the source, the archive and what
+is in it: one that fills it costs its time, and then the call builds on each share's machine (point 6). `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
 
 ## Several checks on one machine
 

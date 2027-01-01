@@ -189,6 +189,18 @@ pub trait List: Provider {
     /// starts no job on it between the look at its label and the stop. [`ProviderError::NotStopped`] when it was asked to
     /// stop and still hasn't.
     fn end(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send;
+
+    /// Job `job`, which this mek started on machine `id`, is over: frees the machine's slot for the next job at once,
+    /// and asks the machine to stop if it still works for `job`. Gives what the job cost by now, without waiting for the
+    /// machine to stop; `None` when the machine has gone on to another job, which is left alone: its run's cost isn't
+    /// `job`'s. Needed only where a machine is reused; else a stop, whatever it answers, and the status.
+    fn leave(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Option<Cents>, ProviderError>> + Send {
+        let _ = job;
+        async move {
+            let _ = self.stop(id).await;
+            Ok(Some(self.status(id).await?.cost))
+        }
+    }
 }
 
 impl<P: Provider> Provider for Arc<P> {
@@ -219,5 +231,8 @@ impl<P: List> List for Arc<P> {
     }
     fn end(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send {
         (**self).end(id, job)
+    }
+    fn leave(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Option<Cents>, ProviderError>> + Send {
+        (**self).leave(id, job)
     }
 }

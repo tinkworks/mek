@@ -38,7 +38,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
     // - `fetch.remote_cache`: its upstream and headers have the app's name and the key, and are new for each
     //   dispatch; the flags that say whether the job uses it and may write are in `argv` and `action_results`.
     // - `handoff`'s `get` and `put` URLs: signed for each dispatch. Which end the job is follows from its
-    //   `argv` (the build, a share), and the archive's name and path are in.
+    //   `argv` (the build, a share), and the archive's name, path and root are in.
     // - `Cache::part_bytes`: how the store is cut, not what the job does.
     let Spec {
         id: _,
@@ -104,9 +104,10 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
     });
     // The archive a job builds or runs from is part of what it is: shares of other builds have the same command.
     hash.option(handoff.as_ref(), |h, handoff| {
-        let Handoff { key, path, get: _, put: _ } = handoff;
+        let Handoff { key, path, root, get: _, put: _ } = handoff;
         h.str(key);
         h.str(path);
+        h.option(root.as_ref(), |h, root| h.str(root));
     });
     // A later round does the work again: never the machine of an earlier one.
     hash.u64(u64::from(round.unsigned_abs()));
@@ -282,7 +283,7 @@ mod tests {
             f(&mut spec);
             spec
         };
-        let handoff = |key: &str, path: &str| Handoff { key: key.to_owned(), path: path.to_owned(), get: None, put: None };
+        let handoff = |key: &str, path: &str| Handoff { key: key.to_owned(), path: path.to_owned(), root: None, get: None, put: None };
         vec![
             ("function", with(&|s| s.function = "docs".to_owned())),
             (
@@ -330,6 +331,7 @@ mod tests {
             ("handoff", with(&|s| s.handoff = Some(handoff("one", "a")))),
             ("handoff key", with(&|s| s.handoff = Some(handoff("two", "a")))),
             ("handoff path", with(&|s| s.handoff = Some(handoff("one", "b")))),
+            ("handoff root", with(&|s| s.handoff = Some(Handoff { root: Some("/cache".to_owned()), ..handoff("one", "a") }))),
             ("round", with(&|s| s.round = 2)),
             ("first round", with(&|s| s.round = 0)),
             ("parts", with(&|s| s.parts = vec![part()])),
@@ -376,7 +378,7 @@ mod tests {
         other.handoff = None;
         assert_eq!(dispatch_key(&base()), dispatch_key(&other));
         let signed = |get: &str| Spec {
-            handoff: Some(Handoff { key: "a".to_owned(), path: "p".to_owned(), get: Some(get.to_owned()), put: None }),
+            handoff: Some(Handoff { key: "a".to_owned(), path: "p".to_owned(), root: None, get: Some(get.to_owned()), put: None }),
             ..base()
         };
         assert_eq!(dispatch_key(&signed("https://x/1")), dispatch_key(&signed("https://x/2")), "a new signature is the same job");
