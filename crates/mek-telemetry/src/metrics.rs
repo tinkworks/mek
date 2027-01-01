@@ -56,6 +56,45 @@ impl Part {
     }
 }
 
+/// How a parse of a merge's files ended. A closed set: these are the only label values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// It gave its answer.
+    Judged,
+    /// The files were refused.
+    Refused,
+    /// Over the limit on memory.
+    Size,
+    /// Over the limit on processor time.
+    Work,
+    /// Over the limit on the clock.
+    Wait,
+    /// It ended for another reason.
+    Stopped,
+    /// Its turn didn't come.
+    Busy,
+}
+
+impl Parsed {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Parsed::Judged => "judged",
+            Parsed::Refused => "refused",
+            Parsed::Size => "size",
+            Parsed::Work => "work",
+            Parsed::Wait => "wait",
+            Parsed::Stopped => "stopped",
+            Parsed::Busy => "busy",
+        }
+    }
+}
+
+/// How a parse ended, as [`Parsed`] says it.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ParseLabels {
+    pub outcome: String,
+}
+
 /// A span of a run's trace that has children. Bounded: span names are mek's own, never a path or an id.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct SpanLabels {
@@ -121,6 +160,8 @@ pub struct Metrics {
     pub queue_run: Histogram,
     pub queue_job_compute: Histogram,
     pub api_calls: Family<LookLabels, Histogram>,
+    pub parses: Family<ParseLabels, Counter>,
+    pub parse_work: Family<ParseLabels, Histogram>,
     pub mirrors_behind: Gauge,
     pub mirrors_failing: Gauge,
     pub mirror_fetches_failed: Counter,
@@ -176,6 +217,11 @@ impl Metrics {
             api_calls.clone(),
         );
 
+        let parses = Family::<ParseLabels, Counter>::default();
+        let parse_work = Family::<ParseLabels, Histogram>::new_with_constructor(span_histogram as fn() -> Histogram);
+        root.register("parses", "Parses of a merge's files by nagz and a11yLint, by how they ended", parses.clone());
+        root.register("parse_cpu_seconds", "Processor time of a parse, by how it ended", parse_work.clone());
+
         let mirrors_behind = Gauge::default();
         let mirror_fetches_failed = Counter::default();
         let mirrors_failing = Gauge::default();
@@ -199,6 +245,8 @@ impl Metrics {
             queue_run,
             queue_job_compute,
             api_calls,
+            parses,
+            parse_work,
             mirrors_behind,
             mirrors_failing,
             mirror_fetches_failed,
@@ -238,6 +286,15 @@ impl Metrics {
     /// Records the GitHub API requests of the look that posted a verdict. `kind` is `pull` or `group`.
     pub fn observe_api_calls(&self, kind: &str, calls: i64) {
         self.api_calls.get_or_create(&LookLabels { kind: kind.to_owned() }).observe(calls.max(0) as f64);
+    }
+
+    /// Records one parse of a merge's files, with the processor time it used when that is known.
+    pub fn observe_parse(&self, outcome: Parsed, worked: Option<Duration>) {
+        let labels = ParseLabels { outcome: outcome.as_str().to_owned() };
+        self.parses.get_or_create(&labels).inc();
+        if let Some(worked) = worked {
+            self.parse_work.get_or_create(&labels).observe(worked.as_secs_f64());
+        }
     }
 
     /// Records one span of a run's trace.
@@ -295,6 +352,18 @@ mod tests {
         assert!(text.contains(r#"mek_http_request_duration_seconds_count{method="GET",route="/healthz"} 2"#), "{text}");
         assert!(text.contains("mek_http_requests_in_flight 1"), "{text}");
         assert!(text.trim_end().ends_with("# EOF"));
+    }
+
+    #[test]
+    fn parses_are_counted_by_how_they_ended() {
+        let m = Metrics::new("mek", "1.2.3");
+        m.observe_parse(Parsed::Judged, Some(Duration::from_secs(2)));
+        m.observe_parse(Parsed::Busy, None);
+        let text = m.render();
+        assert!(text.contains(r#"mek_parses_total{outcome="judged"} 1"#), "{text}");
+        assert!(text.contains(r#"mek_parses_total{outcome="busy"} 1"#), "{text}");
+        assert!(text.contains(r#"mek_parse_cpu_seconds_sum{outcome="judged"} 2.0"#), "{text}");
+        assert!(!text.contains(r#"mek_parse_cpu_seconds_count{outcome="busy"}"#), "{text}");
     }
 
     #[test]

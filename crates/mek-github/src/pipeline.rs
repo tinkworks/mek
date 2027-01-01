@@ -21,6 +21,7 @@ use crate::shown;
 use crate::summary;
 use crate::time;
 use crate::together;
+use crate::turns::{BUSY, PARSING, PATIENCE};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use mek_core::clock::{Clock, lock};
@@ -2782,11 +2783,12 @@ impl Context<'_> {
             return failed(format!("The merge has over {} symbolic links, more than mek follows.", crate::nagz::MAX_LINKS));
         }
         // One parse at a time with `a11yLint()`'s, held until this one ends.
-        let turn = crate::rune_lint::turn().await;
+        let repository = self.github.repository_name();
+        let Some(turn) = PARSING.turn(&repository, PATIENCE).await else { return unanswered("Not linted", BUSY) };
         // Whether the mirror failed, which says nothing of the code.
         let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let broke = Arc::clone(&unread);
-        let running = crate::parser::Running::default();
+        let running = crate::parser::Running::of(&repository);
         let _ends = running.ends_with_run();
         let work = tokio::task::spawn_blocking(move || -> Result<Answer, crate::parser::Unjudged> {
             let _turn = turn;

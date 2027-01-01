@@ -10,6 +10,7 @@
 use crate::nagz::{Load, Merge};
 use mek_core::clock::lock;
 use mek_runs::{Answer, Outcome};
+use mek_telemetry::metrics::{Metrics, Parsed};
 use serde_json::{Value, json};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,8 +33,7 @@ pub struct Limits {
     pub wait: Duration,
 }
 
-/// Half the memory of the server's machine (fly.toml), and times under the minute that the next parse waits for its turn
-/// (`rune_lint::turn`). mek's own 8.2 MiB of Rust takes 70 MB on one thread (peak resident size of an example that calls
+/// Half the memory of the server's machine (fly.toml), and times that the others wait for their turn (`turns.rs`). mek's own 8.2 MiB of Rust takes 70 MB on one thread (peak resident size of an example that calls
 /// `nagz::lint` on this repository's files, release build on a Mac, 2027-01-01).
 pub const LIMITS: Limits = Limits { mib: 512, work: Duration::from_secs(45), wait: Duration::from_secs(55) };
 
@@ -57,10 +57,14 @@ const MAX_FRAME: u64 = 256 << 20;
 /// The program to start; without one the parse runs in this process, as in the tests.
 static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
 
-/// Parses in a process of `program`, which is this binary, from now on. The server calls it as it starts.
-pub fn use_program(program: PathBuf) {
+/// Where each parse is counted, with the time it took.
+static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
+
+/// Parses in a process of `program`, which is this binary, from now on, and counts each in `metrics`. The server calls it as it
+/// starts.
+pub fn use_program(program: PathBuf, metrics: Arc<Metrics>) {
     // A second call changes nothing: the binary is the same.
-    let _ = PROGRAM.set(program);
+    let _ = (PROGRAM.set(program), METRICS.set(metrics));
 }
 
 /// The exit code of the process that parses, once it is done; `None` at once when this process was started as anything
@@ -149,7 +153,6 @@ fn taken() -> Option<(u64, Duration)> {
 
 /// The processor time, in the program and in the system, in the text of `/proc/self/stat`: its 14th and 15th fields, in
 /// hundredths of a second. The second field is the program's name, in parentheses, and may hold any character.
-#[cfg(any(test, target_os = "linux"))]
 fn worked_of(stat: &str) -> Option<Duration> {
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
     let mut ticks = || fields.next()?.parse::<u64>().ok();
@@ -301,7 +304,11 @@ fn ask(
 
 /// The process of one call, for the run that waits for it: the run may be dropped while the parse goes on.
 #[derive(Clone, Default)]
-pub(crate) struct Running(Arc<Mutex<Process>>);
+pub(crate) struct Running {
+    process: Arc<Mutex<Process>>,
+    /// Whose files they are, for the log.
+    repository: String,
+}
 
 #[derive(Default)]
 struct Process {
@@ -315,7 +322,7 @@ pub(crate) struct EndsWithRun(Running);
 
 impl Drop for EndsWithRun {
     fn drop(&mut self) {
-        let mut process = lock(&self.0.0);
+        let mut process = lock(&self.0.process);
         process.dropped = true;
         // Whoever reads from it waits for it.
         if let Some(child) = &mut process.child {
@@ -325,12 +332,16 @@ impl Drop for EndsWithRun {
 }
 
 impl Running {
+    pub(crate) fn of(repository: &str) -> Running {
+        Running { process: Arc::default(), repository: repository.to_owned() }
+    }
+
     pub(crate) fn ends_with_run(&self) -> EndsWithRun {
         EndsWithRun(self.clone())
     }
 
     fn start(&self, command: &mut Command) -> io::Result<Started<'_>> {
-        let mut process = lock(&self.0);
+        let mut process = lock(&self.process);
         if process.dropped {
             return Err(io::Error::other("nobody waits for its answer"));
         }
@@ -351,11 +362,13 @@ type Started<'a> = (std::process::ChildStdin, std::process::ChildStdout, Ends<'a
 struct Ends<'a>(&'a Running);
 
 impl Ends<'_> {
-    /// Ends it if it still runs, and gives how it ended.
-    fn end(&self) -> Option<std::process::ExitStatus> {
-        let mut child = lock(&self.0.0).child.take()?;
+    /// Ends it if it still runs, and gives how it ended and the processor time it used.
+    fn end(&self) -> (Option<std::process::ExitStatus>, Option<Duration>) {
+        let Some(mut child) = lock(&self.0.process).child.take() else { return (None, None) };
         let _ = child.kill();
-        child.wait().ok()
+        // The system keeps its account until it is waited for.
+        let worked = worked_by(child.id());
+        (child.wait().ok(), worked)
     }
 }
 
@@ -365,22 +378,62 @@ impl Drop for Ends<'_> {
     }
 }
 
+/// The processor time that the process `id` has used. Only Linux says it without another process.
+fn worked_by(id: u32) -> Option<Duration> {
+    worked_of(&std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?)
+}
+
+/// The processor time that the machine's host gave to others while this machine had work, since its start.
+fn stolen() -> Option<Duration> {
+    stolen_of(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+/// The same from the text of `/proc/stat`: the eighth number of its first line, in hundredths of a second.
+fn stolen_of(stat: &str) -> Option<Duration> {
+    let mut fields = stat.lines().next()?.split_whitespace();
+    let ticks = (fields.next()? == "cpu").then(|| fields.nth(7))??;
+    Some(Duration::from_millis(ticks.parse::<u64>().ok()?.checked_mul(10)?))
+}
+
+/// What a process that exited with `code` before its answer counts as.
+fn parsed(code: Option<i32>) -> Parsed {
+    let is = |known: u8| code == Some(i32::from(known));
+    if is(OVER) {
+        Parsed::Size
+    } else if is(LONG) {
+        Parsed::Work
+    } else if is(LATE) {
+        Parsed::Wait
+    } else {
+        Parsed::Stopped
+    }
+}
+
+/// Counts a call whose turn to parse didn't come.
+pub(crate) fn count_busy() {
+    count(Parsed::Busy, None);
+}
+
+fn count(outcome: Parsed, worked: Option<Duration>) {
+    if let Some(metrics) = METRICS.get() {
+        metrics.observe_parse(outcome, worked);
+    }
+}
+
 /// Why nothing was judged when the process exited with `code` within `limits`. Only its own word says that it is the files:
 /// the system may end a process that holds little.
 fn unjudged(code: Option<i32>, limits: Limits) -> Unjudged {
-    let is = |known: u8| code == Some(i32::from(known));
-    if is(OVER) {
-        let most = limits.mib;
-        Unjudged::Files(format!("nothing was judged: parsing these files takes more than {most} MiB of memory, the most mek gives one run"))
-    } else if is(LONG) {
-        let most = limits.work.as_secs_f64();
-        Unjudged::Files(format!(
-            "nothing was judged: checking these files takes more than {most} s of processor time, the most mek gives one run"
-        ))
-    } else if is(LATE) {
-        Unjudged::Stopped("nothing was judged: mek was too busy to check these files in time".to_owned())
-    } else {
-        Unjudged::Stopped("nothing was judged: the process that parses stopped before its answer".to_owned())
+    match parsed(code) {
+        Parsed::Size => Unjudged::Files(format!(
+            "nothing was judged: parsing these files takes more than {} MiB of memory, the most mek gives one run",
+            limits.mib
+        )),
+        Parsed::Work => Unjudged::Files(format!(
+            "nothing was judged: checking these files takes more than {} s of processor time, the most mek gives one run",
+            limits.work.as_secs_f64()
+        )),
+        Parsed::Wait => Unjudged::Stopped("nothing was judged: mek was too busy to check these files in time".to_owned()),
+        _ => Unjudged::Stopped("nothing was judged: the process that parses stopped before its answer".to_owned()),
     }
 }
 
@@ -394,17 +447,44 @@ fn ask_process(
     #[expect(clippy::disallowed_methods, reason = "only a process can be bounded and ended, whatever it parses")]
     let mut command = Command::new(program);
     command.arg(ARGUMENT).args(arguments(limits)).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped());
+    let (began, stolen_before) = (Instant::now(), stolen());
     let (input, output, process) = running.start(&mut command).map_err(|error| {
         tracing::error!(%error, "the process that parses didn't start");
+        count(Parsed::Stopped, None);
         Unjudged::Stopped("nothing was judged: mek couldn't start the process that parses".to_owned())
     })?;
-    match ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files, load) {
-        Ok(answer) => Ok(answer),
-        Err(Stopped::Said(why)) => Err(Unjudged::Files(why)),
+    let bytes = std::cell::Cell::new(0usize);
+    let sent = |file: &Vec<u8>| bytes.set(bytes.get().saturating_add(file.len()));
+    let mut load = |paths: &[String]| load(paths).inspect(|files| files.iter().for_each(sent));
+    let asked = ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files.inspect(sent), &mut load);
+    let (status, worked) = process.end();
+    match asked {
+        Ok(answer) => {
+            count(Parsed::Judged, worked);
+            Ok(answer)
+        }
+        Err(Stopped::Said(why)) => {
+            count(Parsed::Refused, worked);
+            Err(Unjudged::Files(why))
+        }
         Err(Stopped::Broke(error)) => {
-            let status = process.end();
-            tracing::warn!(?status, %error, "the process that parses stopped");
-            Err(unjudged(status.and_then(|status| status.code()), limits))
+            let code = status.and_then(|status| status.code());
+            count(parsed(code), worked);
+            // `worked_ms` near `took_ms` with much of `stolen_ms`, or far below it, is a slow machine and not much work.
+            let took = began.elapsed();
+            let stolen = stolen().zip(stolen_before).map(|(after, before)| after.saturating_sub(before));
+            tracing::warn!(
+                repository = running.repository,
+                outcome = parsed(code).as_str(),
+                bytes = bytes.get(),
+                worked_ms = worked.map(|time| time.as_millis()),
+                took_ms = took.as_millis(),
+                stolen_ms = stolen.map(|time| time.as_millis()),
+                ?status,
+                %error,
+                "the process that parses stopped before its answer"
+            );
+            Err(unjudged(code, limits))
         }
     }
 }
@@ -549,6 +629,7 @@ mod tests {
         for code in [None, Some(1), Some(i32::from(UNWATCHED)), Some(i32::from(LATE))] {
             assert!(!files(code), "{code:?}");
         }
+        assert_eq!([OVER, LONG, LATE, UNWATCHED].map(|code| parsed(Some(i32::from(code))).as_str()), ["size", "work", "wait", "stopped"]);
         assert!(unjudged(Some(i32::from(LONG)), LIMITS).why().contains("more than 45 s"));
     }
 
@@ -572,7 +653,9 @@ mod tests {
         drop(run);
         // The end of what it writes, with its input still open.
         assert_eq!(output.read_to_end(&mut Vec::new()).expect("its end"), 0);
-        assert_eq!(process.end().expect("waited for").code(), None, "a signal ended it");
+        let (status, worked) = process.end();
+        assert_eq!(status.expect("waited for").code(), None, "a signal ended it");
+        assert_eq!(worked.is_some(), cfg!(target_os = "linux"), "its time is read before it is forgotten");
         drop(input);
         assert!(running.start(&mut waits).is_err(), "nothing starts for a run that is gone");
     }
@@ -581,6 +664,8 @@ mod tests {
     fn the_time_is_read_from_the_stat_file() {
         assert_eq!(worked_of("7 (a) b) S 1 2 3 4 5 6 7 8 9 10 150 25 9 9"), Some(Duration::from_millis(1_750)));
         assert_eq!(worked_of("7 (mek) S 1 2"), None);
+        assert_eq!(stolen_of("cpu  1 2 3 4 5 6 7 250 9 10\ncpu0 1 2 3 4 5 6 7 8 9 10\n"), Some(Duration::from_millis(2_500)));
+        assert_eq!(stolen_of("intr 1"), None);
     }
 
     /// Of this process, on whatever system the test runs.

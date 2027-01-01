@@ -13,12 +13,13 @@ use crate::lock::findings;
 use crate::mirrored::Mirror;
 use crate::parser::Running;
 use crate::pipeline::{Context, digest, options_of};
+use crate::turns::{BUSY, PARSING, PATIENCE};
 use mek_runs::{Answer, Inputs, Job, Kind, Outcome};
 use rune_a11y_lint::{Names, read_files, rules};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
+use tokio::sync::oneshot;
 
 /// The linter mek links, one of a job's inputs: it has no release, so the commit says which. A test compares it with
 /// `Cargo.lock`'s.
@@ -43,29 +44,11 @@ const AT_ONCE: usize = 16;
 const MAX_LISTED: usize = 200;
 const MAX_ROOT: usize = 200;
 
-/// How long a call waits for its turn, and then for the rules.
+/// How long a call waits for the rules once it has its turn.
 const TIME_LIMIT: Duration = Duration::from_mins(1);
 
 /// The rules' stack: the reader lets through code nested 2,000 levels deep. Only what is used takes memory.
 const STACK: usize = 1 << 26;
-
-/// The process's limit on parsing and judging, here and in `nagz()`, so that their memory peaks don't add: one at a
-/// time, whatever the number of runs. Held while the work runs, also after mek gave up on it.
-static PARSING: Semaphore = Semaphore::const_new(1);
-
-/// `nagz()`'s turn at [`PARSING`], to hold while it parses. A run of these rules can't be stopped, and nagz's check
-/// mustn't wait for one that doesn't end: after [`TIME_LIMIT`] it goes without.
-pub(crate) async fn turn() -> Option<SemaphorePermit<'static>> {
-    turn_of(&PARSING, TIME_LIMIT).await
-}
-
-async fn turn_of(limit: &'static Semaphore, wait: Duration) -> Option<SemaphorePermit<'static>> {
-    let permit = tokio::time::timeout(wait, limit.acquire()).await.ok().and_then(Result::ok);
-    if permit.is_none() {
-        tracing::warn!("nagz parses beside another parse that didn't end in time");
-    }
-    permit
-}
 
 /// The `root` option: a directory's path from the repository's root, or "" for all of it.
 pub(crate) fn root_option(fields: Option<&Map<String, Value>>) -> Result<String, String> {
@@ -176,20 +159,17 @@ fn read_and_lint(running: &Running, mirror: &Mirror, root: &str, wanted: &[(Stri
     crate::parser::a11y(running, root, files).or_else(|unjudged| unchecked(unjudged.why()))
 }
 
-/// Runs `work` on a thread of its own, as one of at most the permits of `limit`, and waits at most `wait` for a permit
-/// and then for the work. The permit goes with the work, so it is held until the work ends, also when nobody waits.
+/// Runs `work` on a thread of its own and waits at most `wait` for it. `turn` goes with the work, so it is held until the
+/// work ends, also when nobody waits.
 async fn limited<T: Send + 'static>(
-    limit: &'static Semaphore,
+    turn: impl Send + 'static,
     wait: Duration,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, &'static str> {
-    let Ok(Ok(permit)) = tokio::time::timeout(wait, limit.acquire()).await else {
-        return Err("mek is still busy with another call's files");
-    };
     let (answer, answered) = oneshot::channel();
     // Not tokio's blocking threads: at shutdown it waits for those, and this one may have long to go.
     let started = std::thread::Builder::new().name("rune-lint".to_owned()).stack_size(STACK).spawn(move || {
-        let _permit = permit;
+        let _turn = turn;
         let _ = answer.send(work());
     });
     if started.is_err() {
@@ -249,9 +229,15 @@ impl Context<'_> {
             } else if wanted.len() > MAX_FILES {
                 unchecked(format!("there are over {MAX_FILES} `.rs` files, the most mek reads for one call"))
             } else {
-                let running = Running::default();
+                let repository = self.github.repository_name();
+                let running = Running::of(&repository);
                 let _ends = running.ends_with_run();
-                limited(&PARSING, TIME_LIMIT, move || read_and_lint(&running, &mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
+                match PARSING.turn(&repository, PATIENCE).await {
+                    Some(turn) => {
+                        limited(turn, TIME_LIMIT, move || read_and_lint(&running, &mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
+                    }
+                    None => unchecked(BUSY),
+                }
             }
         } else {
             neutral("No mirror", &["mek keeps no mirror of this repository, and doesn't read its files one by one.".to_owned()])
@@ -338,17 +324,18 @@ mod tests {
         }
     }
 
-    /// Paused time passes while nothing else can run, so the waits end at once and in order.
+    /// Paused time passes while nothing else can run, so the wait ends at once.
     #[tokio::test(start_paused = true)]
-    async fn the_limit_holds_while_the_work_runs_even_after_mek_gave_up() {
-        static ONE: Semaphore = Semaphore::const_new(1);
+    async fn the_turn_is_held_while_the_work_runs_even_after_mek_gave_up() {
+        static ONE: crate::turns::Turns = crate::turns::Turns::new();
         let (end, ended) = std::sync::mpsc::channel::<()>();
-        let slow = limited(&ONE, TIME_LIMIT, move || ended.recv().is_ok()).await;
+        let turn = ONE.turn("a", PATIENCE).await.expect("free");
+        let slow = limited(turn, TIME_LIMIT, move || ended.recv().is_ok()).await;
         assert_eq!(slow, Err("the rules took too long on these files"));
-        assert_eq!(limited(&ONE, TIME_LIMIT, || true).await, Err("mek is still busy with another call's files"));
-        assert!(turn_of(&ONE, TIME_LIMIT).await.is_none(), "nagz goes without");
+        assert!(ONE.turn("a", PATIENCE).await.is_none(), "nothing starts beside it");
+        // On a clock that goes: the thread ends in its own time.
+        tokio::time::resume();
         end.send(()).expect("the work still waits");
-        let permit = ONE.acquire().await.expect("the work ends and gives it back");
-        drop(permit);
+        assert!(ONE.turn("a", PATIENCE).await.is_some(), "the work ends and gives it back");
     }
 }
