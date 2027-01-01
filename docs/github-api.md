@@ -132,7 +132,7 @@ first. On GitHub the jobs are only rows in the `mek` check's summary (one check 
   404, and so is a commit without a run, as GitHub answers for a commit it doesn't know.
 - **check-runs** answers `total_count` and `check_runs`, each with `id`, `name`, `head_sha`, `status`
   (`in_progress` or `completed`), `conclusion` (`success`, `neutral`, `failure`, or `null` while it
-  runs), `started_at`, `completed_at`, `details_url` (`null`: mek has no page for a run yet),
+  runs), `started_at`, `completed_at`, `details_url` (`null` here; the check on GitHub links to its run in the app),
   `external_id`, `output.title`, `output.summary`, `app.slug` (`mek`) and `pull_requests` (empty).
   `filter=latest`, the default, keeps the newest check of each name, `filter=all` every one;
   `check_name` and `status` filter as on GitHub. `app_id` is a 501 naming it, not ignored: it would

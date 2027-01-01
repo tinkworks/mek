@@ -223,21 +223,27 @@ struct Subject<'a> {
 }
 
 impl<S: Sleeper> Worker<S> {
-    /// Links each verdict to its run in the app, which is served under `/app/` of `address`. One that isn't the http(s)
-    /// address of a host gives no link: GitHub refuses a check with a link it can't read.
+    /// Links each verdict to its run in the app, which is served under `/app/` of `address`: `https://host`, which may have
+    /// a port. Any other address gives no link, and the log says so.
     #[must_use]
     pub fn with_app(mut self, address: &str) -> Self {
-        let uri = address.parse::<http::Uri>().ok();
-        let good =
-            uri.is_some_and(|uri| matches!(uri.scheme_str(), Some("https" | "http")) && uri.host().is_some() && uri.query().is_none());
-        self.app = good.then(|| format!("{}/app", address.trim_end_matches('/')));
+        let address = address.trim_end_matches('/');
+        let host = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://")).unwrap_or_default();
+        let (name, port) = host.split_once(':').map_or((host, None), |(name, port)| (name, Some(port)));
+        let good = !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+        if !good {
+            // Not the address: it could hold a password.
+            tracing::warn!("mek's public address isn't https://host, so its checks have no link to the app");
+        }
+        self.app = good.then(|| format!("{address}/app"));
         self
     }
 
-    /// The app's page of a run of `repository`, or of all its runs.
-    fn run_page(&self, repository: &str, run: Option<RunId>) -> Option<String> {
-        let runs = format!("{}/{repository}/runs", self.app.as_ref()?);
-        Some(run.map_or(runs.clone(), |run| format!("{runs}/{run}")))
+    /// The app's page of a run of `repository`.
+    fn run_page(&self, repository: &str, run: RunId) -> Option<String> {
+        Some(format!("{}/{repository}/runs/{run}", self.app.as_ref()?))
     }
 
     /// Keeps the runs in `store`, the database's when mek has one.
@@ -741,7 +747,7 @@ impl<S: Sleeper> Worker<S> {
         let note: Vec<&str> = subject.note.as_deref().into_iter().chain(fell_back).collect();
         let note = (!note.is_empty()).then(|| note.join("\n\n"));
         let mut verdict = pipeline::run_verdict_with_jobs(&run, &jobs, note.as_deref());
-        verdict.details = self.run_page(&job.repository.to_string(), Some(run_id));
+        verdict.details = self.run_page(&job.repository.to_string(), run_id);
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
@@ -822,7 +828,7 @@ impl<S: Sleeper> Worker<S> {
         stages.opened(held.run());
         supersede(held.run()).await;
         if let Scope::Pull(_) = subject.scope {
-            self.show_running(github, subject.head, &about, shown, receipt(job)).await?;
+            self.show_running(github, subject.head, (held.run(), &about), shown, receipt(job)).await?;
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),

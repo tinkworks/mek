@@ -221,7 +221,7 @@ impl<S: Sleeper> Worker<S> {
         &self,
         github: &InstallationApi<'_>,
         head: &Sha,
-        about: &NewRun,
+        (run, about): (mek_runs::RunId, &NewRun),
         shown: Option<&str>,
         began: Option<i64>,
     ) -> Result<(), Error> {
@@ -236,8 +236,7 @@ impl<S: Sleeper> Worker<S> {
             "Someone asked for this again, or mek has a new judge for `Cargo.lock`. mek runs the jobs this is about and keeps \
              the other answers.",
         );
-        // The round has no run yet.
-        shown.details = self.run_page(&about.repository.name, None);
+        shown.details = self.run_page(&about.repository.name, run);
         let on = On { repository: about.repository.id, at: head, name: VERDICT };
         self.recorded(on, &id, github.post_running(head, VERDICT, &id, &shown, began)).await
     }

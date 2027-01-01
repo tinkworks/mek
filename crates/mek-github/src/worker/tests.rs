@@ -663,8 +663,14 @@ async fn a_pipeline_gives_each_job_a_check_and_mek_the_verdict() {
 async fn a_verdict_links_to_its_run_in_the_app() {
     for (address, base) in [
         (Some("https://mek.example/"), Some("https://mek.example/app")),
+        (Some("http://localhost:8080"), Some("http://localhost:8080/app")),
         (Some("mek.example"), None),
         (Some("ftp://mek.example"), None),
+        (Some("https://"), None),
+        (Some("https://mek.example:80a"), None),
+        (Some("https://mek.example:99999"), None),
+        (Some("https://user:secret@mek.example"), None),
+        (Some("https://mek.example/#x"), None),
         (None, None),
     ] {
         let store: Arc<dyn Store> = Arc::new(MemStore::default());
@@ -680,6 +686,18 @@ async fn a_verdict_links_to_its_run_in_the_app() {
         let page = base.map(|base| format!("{base}/{}/runs/{run}", crate::fake::REPOSITORY));
         assert_eq!(check["details_url"].as_str(), page.as_deref(), "{address:?}");
     }
+}
+
+/// The check matters more than its link.
+#[tokio::test]
+async fn a_check_whose_link_is_refused_is_posted_without_it() {
+    let mut app = pipeline_app("await lockRules();", &lockfile("three"));
+    app.worker = app.worker.with_app("https://mek.example");
+    app.github.refuse_links();
+    app.deliver("opened");
+    app.work().await;
+    assert_eq!(app.named(), ["mek / lockRules success", "mek success"]);
+    assert!(app.github.checks().iter().all(|check| check["details_url"].is_null()));
 }
 
 /// `actions()` starts the repository's workflow at the merge from the default branch, waits for the run, and
