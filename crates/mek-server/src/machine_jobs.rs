@@ -109,6 +109,9 @@ pub(crate) async fn report(State(state): State<AppState>, Path(id): Path<String>
     let Ok(report) = serde_json::from_slice::<Report>(&bytes) else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": "malformed"}))).into_response();
     };
+    if let Some(boxes) = &state.0.boxes {
+        boxes.reported(&id, &report).await;
+    }
     if !board.finish(&id, report) {
         return refused();
     }

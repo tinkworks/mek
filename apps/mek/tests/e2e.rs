@@ -4451,6 +4451,19 @@ async fn stranger_requests_on_test_backend() {
     }
 }
 
+/// Box runs kept for the next mek (mek#387): in memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_runs_on_test_backend() {
+    use mek_server::boxes::runs::{MemBoxRuns, conformance};
+    conformance::run(&MemBoxRuns::default()).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = &test_database().await {
+        test_migrator(Some(db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+        conformance::run(&mek_server::boxes::PgBoxRuns::new(pool)).await;
+    }
+}
+
 /// What a stranger wrote, to look for in every answer.
 const STRANGER_MARK: &str = "stranger-mark-4f1c";
 

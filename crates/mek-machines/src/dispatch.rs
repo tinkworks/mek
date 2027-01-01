@@ -28,6 +28,10 @@ use crate::sweep::{RunState, SweepError, Swept};
 /// commands. Paid for, so kept short.
 pub const GRACE: Duration = Duration::from_mins(5);
 
+/// How often [`Dispatcher::resume`] asks the provider about a machine before it gives up, and the pause between.
+const LOOKS: u32 = 5;
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
+
 /// What a job asks for.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -227,8 +231,84 @@ impl<P: List> Dispatcher<P> {
     /// holds; one that names no machine is left to the sweep, as one may have started. A failure (the store, the
     /// provider) leaves the booking as it was, to be tried again by the next call; nothing here retries on its own.
     pub async fn settle_earlier(&self, tenant: &str, key: &str) -> Result<Earlier, DispatchError> {
-        let id = stable_id(tenant, key);
-        let Some(booked) = self.bookings.get(&id).await? else { return Ok(Earlier::NoBooking) };
+        self.settle_left(&stable_id(tenant, key)).await
+    }
+
+    /// Goes on with job `id`, which an earlier start of mek dispatched and somebody still waits for, such as a box
+    /// run's developer. Unlike [`Self::run`] it never runs the command twice, which may have done things outside its
+    /// machine: a job whose machine has ended, or whose booking is closed, is [`Done`] with no report. One for which no
+    /// machine was made starts now if `fresh`, and otherwise is given up like that too.
+    ///
+    /// # Errors
+    /// The store or the provider doesn't say what became of it: the booking is left as it is.
+    pub async fn resume(&self, id: String, request: Request, fresh: bool) -> Result<Done, DispatchError> {
+        let limit = Duration::from_secs(request.spec.time_limit_secs).saturating_add(GRACE);
+        let Some(booked) = self.bookings.get(&id).await? else {
+            return if fresh { self.start(id, request, limit).await } else { Ok(self.gone(id, None, Cents::ZERO)) };
+        };
+        if booked.closed {
+            return Ok(self.gone(id, booked.machine, booked.cost.unwrap_or(Cents::ZERO)));
+        }
+        let made = match &booked.machine {
+            Some(machine) => vec![MachineId(machine.clone())],
+            None => self.provider.made_for(&id).await.map_err(DispatchError::Start)?,
+        };
+        for machine in &made {
+            if matches!(self.look_again(machine, &id).await?, Some(Work::Going { stopping: false })) {
+                return Ok(self.adopt(id, machine.clone(), request, limit).await);
+            }
+        }
+        if made.is_empty() {
+            if fresh {
+                return self.launch(id, request, limit, None, Attempt::Next).await;
+            }
+            // One may still have started: the booking is the sweep's.
+            return Ok(self.gone(id, None, booked.most));
+        }
+        let cost = self.settle(&id).await.unwrap_or(booked.most);
+        Ok(self.gone(id, booked.machine, cost))
+    }
+
+    /// What `machine` does for job `id`; `None` when the provider has no such machine. Asked again while the provider
+    /// fails: an answer that didn't come is no sign that the machine ended.
+    async fn look_again(&self, machine: &MachineId, id: &str) -> Result<Option<Work>, DispatchError> {
+        let mut looked: u32 = 1;
+        loop {
+            match self.provider.look(machine, id).await {
+                Ok(work) => return Ok(Some(work)),
+                Err(ProviderError::Unknown(_)) => return Ok(None),
+                Err(error) if looked >= LOOKS => return Err(DispatchError::Start(error)),
+                Err(_) => tokio::time::sleep(LOOK_AGAIN).await,
+            }
+            looked = looked.saturating_add(1);
+        }
+    }
+
+    /// The end of job `id`, whose machine is done and whose report no mek took.
+    fn gone(&self, id: String, machine: Option<String>, cost: Cents) -> Done {
+        let log = self.board.take_kept(&id).unwrap_or_default();
+        let machine = MachineId(machine.unwrap_or_default());
+        Done { id, machine, report: None, log, dropped: 0, cost, over: None, timing: Timing::default() }
+    }
+
+    /// Ends what is left of job `id`, whose answer mek has already, and gives what it cost: the machine is stopped if it
+    /// still works for it, and the booking is closed. One that names no machine is left to the sweep and costs the most it
+    /// could.
+    ///
+    /// # Errors
+    /// The store or the provider failed: the booking is left as it is, for the sweep.
+    pub async fn settle(&self, id: &str) -> Result<Cents, DispatchError> {
+        match self.settle_left(id).await? {
+            Earlier::Ended(cost) | Earlier::Stopped(cost) | Earlier::Gone(cost) => Ok(cost),
+            Earlier::NoBooking => Ok(Cents::ZERO),
+            Earlier::Closed => Ok(self.bookings.get(id).await?.and_then(|b| b.cost).unwrap_or(Cents::ZERO)),
+            Earlier::Unnamed => Ok(self.bookings.get(id).await?.map_or(Cents::ZERO, |b| b.most)),
+        }
+    }
+
+    /// [`Self::settle_earlier`] for booking `id`.
+    async fn settle_left(&self, id: &str) -> Result<Earlier, DispatchError> {
+        let Some(booked) = self.bookings.get(id).await? else { return Ok(Earlier::NoBooking) };
         if booked.closed {
             return Ok(Earlier::Closed);
         }
@@ -236,8 +316,8 @@ impl<P: List> Dispatcher<P> {
             return Ok(Earlier::Unnamed);
         };
         // Its job is done (the archive is there), so it is not paid for any longer than it takes to stop it.
-        let ended = self.provider.end(&machine, &id).await;
-        let others = self.others(&id, &machine).await.map_err(DispatchError::Start)?;
+        let ended = self.provider.end(&machine, id).await;
+        let others = self.others(id, &machine).await.map_err(DispatchError::Start)?;
         let (earlier, cost): (fn(Cents) -> Earlier, Cents) = match ended {
             Ok(Work::Over { cost, stopped: true }) => (Earlier::Stopped, cost),
             Ok(Work::Over { cost, stopped: false }) => (Earlier::Ended, cost),
@@ -246,7 +326,7 @@ impl<P: List> Dispatcher<P> {
             Err(error) => return Err(DispatchError::Start(error)),
         };
         let cost = sum(cost, others);
-        self.bookings.settle(&id, cost).await?;
+        self.bookings.settle(id, cost).await?;
         Ok(earlier(cost))
     }
 
@@ -693,6 +773,68 @@ mod tests {
         w.provider.forget(&MachineId(booked.machine.clone().expect("placed")));
         assert_eq!(w.dispatcher.settle_earlier("tinkworks", "k").await.expect("settled"), Earlier::Gone(booked.most));
         assert!(w.bookings.get(&id).await.expect("store").expect("booked").closed);
+    }
+
+    /// A mek that starts after the one of `w` stopped: the same database and provider, and a board of its own.
+    fn next_mek(w: &World) -> (Arc<Board>, Arc<Dispatcher<Arc<FakeProvider>>>) {
+        let board = Arc::new(Board::new(b"a secret of thirty-two characters".to_vec()));
+        let ids: Arc<dyn IdGen> = Arc::new(Sequence::new("job"));
+        let d = Dispatcher::new(w.provider.clone(), w.bookings.clone(), board.clone(), w.clock.clone(), ids, "https://mek.example");
+        (board, Arc::new(d))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_job_goes_on_with_its_machine_and_its_log() {
+        let w = world(100).await;
+        let id = left_running(&w, "k").await;
+        let (board, next) = next_mek(&w);
+        board.keep_log(&id, b"before\n".to_vec());
+        let run = tokio::spawn({
+            let (next, id) = (next.clone(), id.clone());
+            async move { next.resume(id, request(600), false).await }
+        });
+        while !board.has(&id) {
+            tokio::task::yield_now().await;
+        }
+        assert!(board.append(&id, b"after\n"));
+        assert!(board.finish(&id, passed()));
+        let done = run.await.expect("joined").expect("resumed");
+        assert_eq!((done.id.as_str(), done.report, done.log), (id.as_str(), Some(passed()), b"before\nafter\n".to_vec()));
+        assert_eq!(w.provider.list().await.expect("list").len(), 1, "no second machine");
+        assert!(w.bookings.get(&id).await.expect("store").expect("booked").closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_job_whose_machine_ended_is_not_run_again() {
+        let w = world(100).await;
+        let id = left_running(&w, "k").await;
+        w.clock.advance(Duration::from_mins(30));
+        let machine = MachineId(w.bookings.get(&id).await.expect("store").expect("booked").machine.expect("placed"));
+        w.provider.stop(&machine).await.expect("stopped");
+        let cost = w.provider.status(&machine).await.expect("status").cost;
+        let (board, next) = next_mek(&w);
+        board.keep_log(&id, b"before\n".to_vec());
+        let done = next.resume(id.clone(), request(600), true).await.expect("resumed");
+        assert_eq!((done.report, done.log, done.cost), (None, b"before\n".to_vec(), cost));
+        assert!(w.bookings.get(&id).await.expect("store").expect("booked").closed);
+        let again = next.resume(id, request(600), true).await.expect("resumed");
+        assert_eq!((again.report, again.cost), (None, cost), "nor once its booking is closed");
+        assert_eq!(w.provider.running(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_job_that_never_started_starts_only_while_it_is_fresh() {
+        let w = world(100).await;
+        let stale = w.dispatcher.resume("job00007".to_owned(), request(600), false).await.expect("given up");
+        assert_eq!((stale.report, stale.cost), (None, Cents::ZERO));
+        assert_eq!(w.provider.running(), []);
+        let run = tokio::spawn({
+            let d = w.dispatcher.clone();
+            async move { d.resume("job00007".to_owned(), request(600), true).await }
+        });
+        machine(&w, Duration::from_mins(1), Some(passed())).await;
+        let done = run.await.expect("joined").expect("resumed");
+        assert_eq!((done.id.as_str(), done.report), ("job00007", Some(passed())));
     }
 
     /// mek died between the machine's start and the write that names it, or before the start: these look alike, so a
