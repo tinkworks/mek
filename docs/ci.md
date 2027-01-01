@@ -105,7 +105,8 @@ the run's conclusion is the job's.
 
 mek runs the same search by itself ([hosting.md](hosting.md)): it starts the failed job at the middle merge, goes on
 from each result, and posts the check `mek: red main` on the red commit with the merge that broke it and each
-run linked. Its runs are named `mek bisect ...`. Fix forward on a branch. A red main deploys nothing, and
+run linked. Then it opens one issue with the evidence, labeled `mek: red main`, and adds each later red run to it. Its
+runs are named `mek bisect ...`. Fix forward on a branch. A red main deploys nothing, and
 neither does a run of the bisect.
 
 ## Caches
