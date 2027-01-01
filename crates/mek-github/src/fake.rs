@@ -196,7 +196,7 @@ fn blob_id(bytes: &[u8]) -> String {
 }
 
 mod person;
-pub use person::{CLIENT_ID, CLIENT_SECRET, USER};
+pub use person::{CLIENT_ID, CLIENT_SECRET, USER, USER_ID};
 
 /// Something to go wrong with a later request.
 pub enum Trouble {
@@ -323,6 +323,8 @@ struct State {
     /// Every account, by lowercased login, as GitHub shows it; and the logins the App is installed on, in order.
     accounts: BTreeMap<String, Value>,
     installed: Vec<String>,
+    /// Each login's role in the repository, lowercased; its account is in `accounts`.
+    roles: BTreeMap<String, String>,
     /// The pull request each merge commit came from.
     merged: BTreeMap<String, u64>,
     /// Every issue, oldest first; numbered from 1000 up.
@@ -681,6 +683,11 @@ impl FakeGithub {
     /// An account: a `User`'s or an `Organization`'s (`kind`).
     pub fn account(&self, login: &str, id: u64, kind: &str) {
         lock(&self.state).accounts.insert(login.to_ascii_lowercase(), json!({"login": login, "id": id, "type": kind}));
+    }
+
+    /// The account `login`, which [`FakeGithub::account`] made, has `role` in the repository.
+    pub fn role(&self, login: &str, role: &str) {
+        lock(&self.state).roles.insert(login.to_ascii_lowercase(), role.to_owned());
     }
 
     /// The App is installed on the account `login`, which [`FakeGithub::account`] made.
@@ -1259,10 +1266,19 @@ impl State {
         Some(ok(&json!({"total_count": listed.len(), name: listed})))
     }
 
+    /// `GET /collaborators/{login}/permission`: the login's account and its role in the repository.
+    fn role_answer(&self, path: &str) -> Option<Answered> {
+        let login = path.strip_prefix("/collaborators/")?.strip_suffix("/permission")?.to_ascii_lowercase();
+        Some(match (self.accounts.get(&login), self.roles.get(&login)) {
+            (Some(account), Some(role)) => ok(&json!({"role_name": role, "user": account})),
+            _ => refused(StatusCode::NOT_FOUND),
+        })
+    }
+
     fn repository(&mut self, method: &Method, path: &str, headers: &HeaderMap, body: Value) -> Answered {
         let missing = || refused(StatusCode::NOT_FOUND);
         if *method == Method::GET
-            && let Some(listed) = self.pull_list(path).or_else(|| self.judging(path))
+            && let Some(listed) = self.pull_list(path).or_else(|| self.judging(path)).or_else(|| self.role_answer(path))
         {
             return listed;
         }

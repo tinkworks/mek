@@ -767,12 +767,13 @@ impl Github {
         success(what, &self.call(what, Method::POST, &format!("/app/hook/deliveries/{id}/attempts"), &app, false, None).await?)
     }
 
-    /// The GitHub login a person's own token (the App's user token from `mek box login`) belongs to: one
+    /// The GitHub login and id a person's own token (the App's user token from `mek box login`) belongs to: one
     /// `GET /user`, never kept in the answers' cache, so one person's answer is never another's.
-    pub(crate) async fn user_login(&self, token: &str) -> Result<String, Error> {
+    pub(crate) async fn user(&self, token: &str) -> Result<(String, u64), Error> {
         #[derive(Deserialize)]
         struct Answer {
             login: String,
+            id: u64,
         }
         let what = "reading who signed in";
         let mut authorization = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Answer { what })?;
@@ -788,7 +789,7 @@ impl Github {
             return Err(Error::Transport { what, source: mek_client::Error::TooLarge(MAX_ANSWER) });
         }
         let answer: Answer = read(what, &answer)?;
-        if is_login(&answer.login) { Ok(answer.login) } else { Err(Error::Answer { what }) }
+        if is_login(&answer.login) { Ok((answer.login, answer.id)) } else { Err(Error::Answer { what }) }
     }
 
     /// The login of the App's bot, `<slug>[bot]`: who GitHub says opened what the App opened.
@@ -1145,17 +1146,24 @@ impl InstallationApi<'_> {
     }
 
     /// What `login` may do in the repository now, as GitHub's role name (`admin`, `maintain`, `write`,
-    /// `triage`, `read`, or a custom role's name); `none` for a stranger. One call.
-    pub(crate) async fn role_of(&self, login: &str) -> Result<String, Error> {
+    /// `triage`, `read`, or a custom role's name); `none` for a stranger. With `id`, the role is that account's:
+    /// `none` unless GitHub answers for it. One call.
+    pub(crate) async fn role_of(&self, login: &str, id: Option<u64>) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct User {
+            id: u64,
+        }
         #[derive(Deserialize)]
         struct Answer {
             role_name: String,
+            user: Option<User>,
         }
         let what = "reading a person's role";
         if !is_login(login) {
             return Err(Error::Answer { what });
         }
         match self.get::<Answer>(what, &format!("/collaborators/{login}/permission")).await {
+            Ok(answer) if id.is_some() && id != answer.user.as_ref().map(|user| user.id) => Ok("none".to_owned()),
             Ok(answer) => Ok(answer.role_name),
             // GitHub's answer for a login it doesn't know, or one it won't say about.
             Err(Error::Status { status: StatusCode::NOT_FOUND, .. }) => Ok("none".to_owned()),

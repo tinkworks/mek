@@ -104,8 +104,8 @@ sums to the wall time, and a slow step shows up by name.
 
 A developer signs in with `mek box login` (#284): GitHub's device flow for mek's App, approved on GitHub's own page.
 The App's user token goes to mek once, in `POST /api/v1/box/token`; mek asks GitHub whose it is (one `GET /user`),
-keeps it nowhere, and answers a box token for that login, good for 30 days, signed with an HMAC under
-`MEK_MACHINE_SECRET` with a prefix of its own, so it is never a job's or a machine's token. The command line keeps it
+keeps it nowhere, and answers a box token for that login and GitHub's numeric id for it, good for 30 days,
+signed with an HMAC under `MEK_MACHINE_SECRET` with a prefix of its own, so it is never a job's or a machine's token. The command line keeps it
 in `box-hosts.toml` beside `mek auth`'s `hosts.toml`, a file only its user can read. `MEK_DAEMON_TOKEN`, when set, wins:
 the operator runs every box and follows every run.
 
@@ -114,9 +114,12 @@ At every run mek asks two things before it books anything:
 1. The repository's `boxes` setting ([settings.md](settings.md)): `off` (the server's default), `maintain` or `write`,
    set for a tenant or one repository, audit-logged, never by a commit's trailer. A tenant turns boxes on with
    `mek settings set boxes write --owner <owner>`.
-2. The login's role in the repository, from GitHub now (one call with the App's installation token): `admin` and
-   `maintain` pass `maintain`; those and `write` pass `write`. A custom role, `triage`, `read` or a stranger never
+2. The person's role in the repository, from GitHub now (one call with the App's installation token, for the login, whose
+   answer must be for the token's id): `admin` and `maintain` pass `maintain`; those and `write` pass `write`. A custom role, `triage`, `read` or a stranger never
    does. Someone who loses write access can't start another run.
+
+A person is identified by the id; the login is shown, and GitHub is asked with it. After a change of login, `mek box login`
+again. A token from before tokens had the id works by its login until it expires.
 
 A developer follows only their own runs; another's is answered as one that doesn't exist. A token's blob uploads go
 through the daemon's blob routes, scanned with erk as the daemon's are; a box token opens nothing else of the daemon's.

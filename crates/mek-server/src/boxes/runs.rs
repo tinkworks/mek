@@ -23,6 +23,23 @@ use mek_core::clock::lock;
 #[error("box runs store: {0}")]
 pub struct StoreError(pub String);
 
+/// A developer: who a box token signs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Developer {
+    /// GitHub's login, to show and to ask GitHub with.
+    pub login: String,
+    /// GitHub's numeric id, which says who it is. `None` with a token from before tokens had it.
+    pub id: Option<u64>,
+}
+
+impl Developer {
+    /// Whether `other` is the same person: by id, or by login when neither has one.
+    #[must_use]
+    pub fn is(&self, other: &Developer) -> bool {
+        self.id == other.id && (self.id.is_some() || self.login == other.login)
+    }
+}
+
 /// A run as it starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewRun {
@@ -30,7 +47,7 @@ pub struct NewRun {
     /// Its job's id on the machine, which is its booking's.
     pub job: String,
     /// The developer who started it; `None` for the operator.
-    pub who: Option<String>,
+    pub who: Option<Developer>,
     /// What was asked for, as text only `boxes` reads.
     pub request: String,
     pub started_ms: u64,
@@ -216,10 +233,12 @@ impl BoxRuns for MemBoxRuns {
 /// The [`BoxRuns`] contract, for the e2e suite to run on memory and on Postgres. It expects an empty store.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{BoxRuns, HERE_MS, KEPT_MS, Kept, Left, NewRun};
+    use super::{BoxRuns, Developer, HERE_MS, KEPT_MS, Kept, Left, NewRun};
 
     fn new(run: &str, started_ms: u64) -> NewRun {
-        NewRun { run: run.into(), job: format!("job{run}"), who: (run != "a").then(|| "olive".into()), request: "{}".into(), started_ms }
+        // The operator's, one from before runs had an id, and the others.
+        let who = (run != "a").then(|| Developer { login: "olive".into(), id: (run != "b").then_some(2) });
+        NewRun { run: run.into(), job: format!("job{run}"), who, request: "{}".into(), started_ms }
     }
 
     fn here(log: &[u8]) -> Kept {
