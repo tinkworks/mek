@@ -132,7 +132,7 @@ async fn a_rerun_of_one_job_runs_that_job_and_the_verdict() {
     assert!(app.verdict().starts_with("completed failure "), "{}", app.verdict());
     app.press("mek / tests").await;
     assert_eq!(machines.ran(), ["test"], "nothing else, though `docs` failed too");
-    assert_eq!(app.jobs(), ["test passed", "docs failed", "lockRules passed"]);
+    assert_eq!(app.jobs(), ["docs failed", "test passed", "lockRules passed"]);
     let verdict = app.verdict();
     assert!(verdict.starts_with("completed failure ") && verdict.ends_with(" round 2"), "one green job isn't all: {verdict}");
     let shown = app.posted(VERDICT);
@@ -183,7 +183,7 @@ async fn a_failure_is_judged_again_not_reused() {
     app.press("mek / locks").await;
     assert!(app.github.files_read().len() > read, "the lockfiles were read again");
     assert_eq!(machines.ran(), Vec::<String>::new());
-    assert_eq!(app.jobs(), ["test passed", "docs passed", "lockRules failed"]);
+    assert_eq!(app.jobs(), ["lockRules failed", "test passed", "docs passed"]);
 }
 
 /// The second round's answer stays, whatever event comes after it.
@@ -983,7 +983,13 @@ async fn a_new_judge_judges_the_lockfile_of_an_ended_run_again() {
                     later.deliver(action);
                     later.work().await;
                 }
-                assert_eq!(later.jobs(), ["test failed", "docs passed", &format!("lockRules {now}")]);
+                // What failed comes first.
+                let jobs = if now == "failed" {
+                    ["test failed", "lockRules failed", "docs passed"]
+                } else {
+                    ["test failed", "docs passed", "lockRules passed"]
+                };
+                assert_eq!(later.jobs(), jobs);
                 assert!(later.verdict().ends_with(" round 2"), "{}", later.verdict());
                 // Without its check, the round's own answer is posted again and nothing is judged.
                 later.never_posted().await;
@@ -1013,7 +1019,7 @@ async fn a_new_judge_judges_again_what_a_deploy_interrupted() {
         later.work().await;
         let runs = store.recent(None).await.expect("runs");
         assert!(runs.len() == 2 && runs.iter().all(|l| l.run.outcome.is_some()), "{runs:?}");
-        assert_eq!(later.jobs(), ["test failed", "docs passed", "lockRules failed"]);
+        assert_eq!(later.jobs(), ["test failed", "lockRules failed", "docs passed"]);
     }
     assert_eq!(machines.ran(), Vec::<String>::new());
     let ended: Vec<String> = later.posted(VERDICT).into_iter().filter(|v| v.starts_with("completed ")).collect();

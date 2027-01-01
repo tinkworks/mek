@@ -187,11 +187,17 @@ async fn fell_back(state: &AppState, run: i64) -> Option<String> {
 /// A run with its jobs, as the app has it.
 pub(crate) fn run_detail(listed: &Listed) -> wire::RunDetail {
     let open = listed.run.outcome.is_none();
+    let names = names(listed);
     wire::RunDetail {
         run: run_row(&listed.run, listed.times),
         summary: listed.run.summary.clone().unwrap_or_default(),
-        jobs: listed.jobs.iter().map(|(job, times)| job_row(job, *times, open)).collect(),
+        jobs: listed.jobs.iter().zip(names).map(|((job, times), name)| job_row(job, name, *times, open)).collect(),
     }
+}
+
+/// Its jobs' names, in order, as the check `mek` has them.
+fn names(listed: &Listed) -> Vec<String> {
+    mek_github::job_names(listed.jobs.iter().map(|(job, _)| job))
 }
 
 pub(crate) async fn log(_: SignedIn, State(state): State<AppState>, Path((run, job)): Path<(String, String)>) -> Response {
@@ -199,7 +205,8 @@ pub(crate) async fn log(_: SignedIn, State(state): State<AppState>, Path((run, j
         Ok(listed) => listed,
         Err(response) => return response,
     };
-    let Some((job, times)) = job.parse::<i64>().ok().and_then(|id| listed.jobs.iter().find(|(job, _)| job.id == id)) else {
+    let asked = job.parse::<i64>().ok();
+    let Some(((job, times), name)) = listed.jobs.iter().zip(names(&listed)).find(|((job, _), _)| Some(job.id) == asked) else {
         return missing();
     };
     let open = listed.run.outcome.is_none();
@@ -211,7 +218,7 @@ pub(crate) async fn log(_: SignedIn, State(state): State<AppState>, Path((run, j
     let job = &mek_runs::with_log(&*runs, job.clone()).await;
     json(wire::Log {
         run: listed.run.id,
-        job: job_row(job, *times, open),
+        job: job_row(job, name, *times, open),
         // The check's own summary: masked, and without amounts.
         text: (!going).then(|| mek_github::job_verdict(job).summary),
     })
@@ -245,11 +252,9 @@ fn run_row(run: &Run, times: Times) -> wire::Run {
 }
 
 /// A job as its run's table has it; `open` while the run goes on.
-fn job_row(job: &Job, times: Times, open: bool) -> wire::Job {
+fn job_row(job: &Job, name: String, times: Times, open: bool) -> wire::Job {
     let going = open && job.answer.is_none();
     let (conclusion, title) = mek_github::job_title(job);
-    let name = mek_github::check_name(job);
-    let name = name.strip_prefix(mek_github::VERDICT).and_then(|rest| rest.strip_prefix(" / ")).unwrap_or(&name).to_owned();
     wire::Job {
         id: job.id,
         name,
