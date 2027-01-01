@@ -47,6 +47,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "http2"
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
+# A git client's gzipped request (mek-server's git routes). The backend tower-http's compression already brings.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
 http-body-util = "0.1"

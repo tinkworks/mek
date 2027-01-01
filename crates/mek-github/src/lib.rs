@@ -71,6 +71,7 @@ pub use red_main::{Cause, RedMain, Reported};
 pub use rerun::{KEPT as KEPT_NOTE, with_round};
 pub use scrub::{Masking, masked_text, may_hold_secret};
 pub use settings::{Repository, Settings, SettingsError};
+pub use stages::MIRROR_FALLBACK;
 pub use webhook::{Answer, MAX_DELIVERY, Receiver, Signature};
 pub use worker::{Worker, start};
 

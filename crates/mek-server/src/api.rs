@@ -25,6 +25,7 @@ use serde::Serialize;
 use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::request_id::{MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -97,6 +98,12 @@ fn code_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/tree", get(crate::code_api::tree))
         .route("/api/app/repositories/{owner}/{repo}/file", get(crate::code_api::file))
         .route("/api/app/repositories/{owner}/{repo}/commits", get(crate::code_api::commits))
+}
+
+/// `git clone` and `git fetch` (`git_http`), only with mirrors and `MEK_API_TOKENS`. `{repo}` is `name.git` or `name`.
+fn git_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/{owner}/{repo}/info/refs", get(crate::git_http::info_refs))
+        .route("/{owner}/{repo}/git-upload-pack", post(crate::git_http::upload_pack))
 }
 
 /// The configured repositories' pull requests and milestones (`milestones_api`) for the app, read from GitHub (`pulls_api`): only with the GitHub
@@ -239,6 +246,11 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/account/verify/resend", post(accounts::verify_resend))
 }
 
+/// Zips answers, but not git's: a pack is compressed already.
+fn compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().gzip(true).compress_when(DefaultPredicate::new().and(NotForContentType::new("application/x-git")))
+}
+
 /// The public router: everything in it answers anyone on the internet, with no secret.
 ///
 /// - `GET /` is a static page that says what mek is
@@ -275,6 +287,9 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   routes, only with `MEK_ACCOUNTS` set (`account_pages`)
 /// - `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` and `.../status` answer a commit's checks in
 ///   GitHub's shapes, from mek's runs, only when `MEK_API_TOKENS` is set and there is a run store
+/// - `GET /{owner}/{repo}.git/info/refs` and `POST /{owner}/{repo}.git/git-upload-pack` serve `git clone` and `git
+///   fetch` of a configured repository to a person with a role in its tenant, only when `MEK_API_TOKENS` is set and
+///   there are mirrors (`git_http`)
 /// - `GET /repos/{owner}/{repo}` and, under it, `/pulls`, `/commits/{ref}`, `/branches/{branch}`, `/compare/{range}`,
 ///   `/git/trees/{ref}` and `/contents/{path}` answer a configured repository in GitHub's shapes to a person of its
 ///   tenant, with the same and the GitHub App (`github_api`)
@@ -372,6 +387,9 @@ pub fn router(state: AppState) -> Router {
     if state.0.checks.is_some() {
         app = github_routes(app, state.0.github.is_some());
     }
+    if state.0.git.is_some() {
+        app = git_routes(app);
+    }
     if state.0.settings.is_some() {
         app = settings_routes(app);
         if state.0.accounts.as_ref().is_some_and(accounts::AccountsApi::is_open) {
@@ -402,7 +420,7 @@ pub fn router(state: AppState) -> Router {
             // Before the deadline starts, for the writes that must answer within it (`act::write`).
             .layer(middleware::map_request(arrived))
             .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))
-            .layer(CompressionLayer::new().gzip(true))
+            .layer(compression())
             .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
             .layer(SetResponseHeaderLayer::if_not_present(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))
             .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))),
@@ -674,8 +692,8 @@ async fn jobs_ping(State(s): State<AppState>, Json(req): Json<PingRequest>) -> R
 
 async fn metrics(State(s): State<AppState>) -> Response {
     if let Some(code) = &s.0.code {
-        let (behind, failed) = code.behind();
-        s.metrics().set_mirrors(behind, failed);
+        let (behind, failing, failed) = code.behind();
+        s.metrics().set_mirrors(behind, failing, failed);
     }
     ([(header::CONTENT_TYPE, mek_telemetry::metrics::CONTENT_TYPE)], s.metrics().render()).into_response()
 }

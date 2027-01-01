@@ -71,6 +71,7 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(40, "run_trace", "000040_run_trace"),
     migration!(41, "issues", "000041_issues"),
     migration!(42, "log_keys", "000042_log_keys"),
+    migration!(43, "account_event_count", "000043_account_event_count"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

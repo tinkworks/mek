@@ -94,12 +94,14 @@ impl Accounts {
         if self.since_ms(c.created_ms) > self.policy.challenge_life {
             return Err(Refused::Expired);
         }
-        let Some(account) = self.store.by_id(&c.account).await? else { return Err(Refused::Expired) };
+        let Some(account) = self.account_at(&c.account, c.generation).await? else { return Err(Refused::Expired) };
         match self.code_is(&account, code).await {
             Ok(true) => self.start(account).await,
             refused => {
                 // Another try with the same challenge, still bound to when it began.
-                self.store.challenge(&c).await?;
+                if let Err(e) = self.store.challenge(&c).await {
+                    return Err(if e == crate::store::StoreError::Superseded { Refused::Expired } else { e.into() });
+                }
                 Err(refused.err().unwrap_or(Refused::Code))
             }
         }
@@ -148,7 +150,8 @@ impl Accounts {
         let Some(step) = totp.check(code, self.now_secs(), None) else { return Err(Refused::Code) };
         self.codes.give_back(&account.id);
         let (codes, digests) = recovery::generate().map_err(failed)?;
-        self.store.enable_totp(&account.id, &key.seal(totp.bytes(), &account.id).map_err(failed)?, step, self.now_ms(), &digests).await?;
+        let sealed = key.seal(totp.bytes(), &account.id).map_err(failed)?;
+        self.store.enable_totp(&account.id, &sealed, step, self.now_ms(), &digests, account.generation).await?;
         self.notify(|l| l.two_factor_on(&account.email));
         self.record(&account.id, crate::store::EventKind::TwoFactorOn, None, None).await;
         Ok(codes)
@@ -157,7 +160,7 @@ impl Accounts {
     /// Turns two-factor off.
     pub async fn two_factor_off(&self, token: &str) -> Result<(), Refused> {
         let (account, _) = self.in_sudo(token).await?;
-        self.store.disable_two_factor(&account.id).await?;
+        self.store.disable_two_factor(&account.id, account.generation).await?;
         self.notify(|l| l.two_factor_off(&account.email));
         self.record(&account.id, crate::store::EventKind::TwoFactorOff, None, None).await;
         Ok(())
@@ -170,7 +173,7 @@ impl Accounts {
             return Err(Refused::NotOn);
         }
         let (codes, digests) = recovery::generate().map_err(failed)?;
-        self.store.set_recovery(&account.id, &digests).await?;
+        self.store.set_recovery(&account.id, &digests, account.generation).await?;
         self.notify(|l| l.recovery_codes(&account.email));
         self.record(&account.id, crate::store::EventKind::RecoveryCodes, None, None).await;
         Ok(codes)

@@ -440,8 +440,11 @@ pub struct Mirror {
     pub delivered: Option<MirrorPush>,
     /// The newest try at a fetch.
     pub fetched: Option<MirrorFetch>,
-    /// Tries that failed since the last that didn't.
+    /// Fetches given up on, their retries included, since the last try that didn't fail.
     pub failed_in_a_row: u32,
+    /// Whether that is so many that the mirror is failing.
+    #[serde(default)]
+    pub failing: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +483,9 @@ pub struct Repository {
     pub name: String,
     /// Its newest run.
     pub latest: Run,
+    /// mek's git mirror of it; `None` when mek keeps none of it or couldn't look.
+    #[serde(default)]
+    pub mirror: Option<Mirror>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

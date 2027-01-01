@@ -3150,7 +3150,7 @@ mod server {
     }
 
     fn repositories() -> wire::Repositories {
-        wire::Repositories { repositories: vec![wire::Repository { name: "octo/repo".into(), latest: run(7) }] }
+        wire::Repositories { repositories: vec![wire::Repository { name: "octo/repo".into(), latest: run(7), mirror: None }] }
     }
 
     #[test]
@@ -3202,6 +3202,21 @@ mod server {
         assert_eq!(Reply::answered(403, String::new()), Reply::SignedOut);
         assert!(matches!(Reply::answered(404, String::new()), Reply::Failed(_)));
         assert!(matches!(Reply::answered(503, String::new()), Reply::Failed(why) if why.contains("503")));
+    }
+
+    #[test]
+    fn the_list_says_how_mek_s_copy_of_a_repository_is() {
+        for (state, failing, said) in [
+            ("current", false, "mek's copy is current"),
+            ("behind", false, "mek's copy is behind"),
+            ("behind", true, "mek's copy failed to fetch 3 times in a row"),
+        ] {
+            let mut rt = open_at((1440.0, 900.0), Page::Repositories);
+            let mut all = repositories();
+            all.repositories[0].mirror = Some(wire::Mirror { state: state.into(), failing, failed_in_a_row: 3, ..Default::default() });
+            answer(&mut rt, body(&all));
+            assert!(texts(&rt).contains(said), "{said}: {}", texts(&rt));
+        }
     }
 
     #[test]
@@ -3307,7 +3322,9 @@ mod server {
         let screens = [
             (
                 Page::Repositories,
-                body(&wire::Repositories { repositories: vec![wire::Repository { name: repo.clone(), latest: named.clone() }] }),
+                body(&wire::Repositories {
+                    repositories: vec![wire::Repository { name: repo.clone(), latest: named.clone(), mirror: None }],
+                }),
             ),
             (Page::Runs { repo: repo.clone() }, body(&wire::Runs { runs: vec![named.clone()], next: Some(1) })),
             (
