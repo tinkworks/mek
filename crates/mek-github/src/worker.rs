@@ -1385,6 +1385,7 @@ pub(crate) mod tests {
 
     mod amounts;
     mod mask;
+    mod release;
     mod rerun;
     mod shared_level;
     mod shell_inputs;

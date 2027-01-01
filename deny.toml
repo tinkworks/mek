@@ -42,6 +42,8 @@ exceptions = [
     # A sibling tinkworks tool: its library answers `nagz()` (#367).
     { crate = "nagz", allow = ["FSL-1.1-ALv2"] },
     { crate = "one-unit", allow = ["FSL-1.1-ALv2"] },
+    # A sibling tinkworks tool: its library answers `release()` (#522).
+    { crate = "release-plan", allow = ["FSL-1.1-ALv2"] },
     # A sibling tinkworks tool: its library answers `repoRules()`; 0.5 moved it to mek's own license, as ci-verdict.
     { crate = "repo-rules", allow = ["FSL-1.1-ALv2"] },
 ]

@@ -76,6 +76,7 @@ const FUNCTIONS: &[(&str, &[&str])] = &[
     ("nagz", &["advisory", "allowWarnings", "report", "when"]),
     ("plan", &["check", "full", "nothing", "reach", "strict"]),
     ("provenance", &["advisory", "report", "when"]),
+    ("release", &["advisory", "changelog", "report", "when"]),
     ("repoRules", &["advisory", "report", "when"]),
 ];
 
@@ -609,7 +610,7 @@ fn without_advisory(arguments: &Value) -> Value {
 }
 
 /// The one object of options a call took, or none when it took none.
-fn options_of(arguments: &Value) -> Option<&Map<String, Value>> {
+pub(crate) fn options_of(arguments: &Value) -> Option<&Map<String, Value>> {
     match arguments.as_array().map(Vec::as_slice) {
         Some([Value::Object(fields)]) => Some(fields),
         _ => None,
@@ -1017,6 +1018,7 @@ fn validate_call(function: &str, arguments: &Value) -> Result<(), String> {
         "plan" => plan_config(arguments).map(|_| ()),
         "lockRules" => lock_options(function, arguments).map(|_| ()),
         "actions" => crate::actions::options(options_of(arguments)).map(|_| ()),
+        "release" => crate::release::changelog_option(options_of(arguments)).map(|_| ()),
         f if commands::is_machine(f) => {
             workspace(arguments)
                 .and_then(|_| place(arguments))
@@ -1245,7 +1247,7 @@ pub(crate) fn machine_tools() -> String {
 }
 
 /// [`Inputs::new`] over owned facts and files, as naming a job's inputs gathers them.
-fn digest(function: &str, arguments: &Value, facts: &[(String, String)], files: &[(String, Kind, String)]) -> Inputs {
+pub(crate) fn digest(function: &str, arguments: &Value, facts: &[(String, String)], files: &[(String, Kind, String)]) -> Inputs {
     Inputs::new(
         function,
         arguments,
@@ -2041,6 +2043,7 @@ impl Context<'_> {
                 "repoRules" => self.repo_rules().await,
                 "nagz" => self.nagz(&job).await,
                 "provenance" => self.provenance().await,
+                "release" => self.release(&job).await,
                 "actions" => self.actions(&job).await,
                 f if commands::is_machine(f) => match ran.machines.remove(&job.id) {
                     Some(running) => {
@@ -2112,6 +2115,7 @@ impl Context<'_> {
             "lockRules" => self.lock_inputs(arguments).await,
             "repoRules" => self.repo_inputs(arguments).await,
             "nagz" => self.nagz_inputs(arguments).await,
+            "release" => self.release_inputs(arguments).await,
             // `plan`'s answer is ci-verdict on its config (already in the arguments) and the pull request's
             // changed files, which are names only. They are facts here: `changed_files` bounds them (100
             // pages of 100, each page within the largest answer mek reads), and the digest streams them.
@@ -2272,7 +2276,7 @@ impl Context<'_> {
     }
 
     /// The tree of `at`, listed once in this run.
-    async fn tree_entries(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
+    pub(crate) async fn tree_entries(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
         if let Some(entries) = lock(&self.trees).get(at.as_str()).cloned() {
             return Ok(entries);
         }
@@ -2322,7 +2326,7 @@ impl Context<'_> {
 
     /// The file at `path` in `at`, if it has at most `max` bytes: from the mirror, or from GitHub's API when
     /// there is none or it failed.
-    async fn file(&self, what: &'static str, at: &Sha, path: &str, max: usize) -> Result<File, Error> {
+    pub(crate) async fn file(&self, what: &'static str, at: &Sha, path: &str, max: usize) -> Result<File, Error> {
         if let Some(mirror) = &self.mirror {
             match mirror.file(at, path, max).await {
                 Ok(file) => return Ok(file),
