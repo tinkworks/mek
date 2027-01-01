@@ -11,10 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// How long a call waits for its turn. A turn takes seconds, and about a minute and a half at the most: 30 s to read the
-/// files (`mirrored.rs`) and 55 s to parse them (`parser.rs`). So some 20 of the longest turns go by in this time, and that
-/// is fewer than there can be: mek looks at 24 runs at once, and each may have several calls. A call whose turn hasn't come
-/// says [`BUSY`]. A job's two attempts stay within the two hours that a pipeline has.
+/// How long a call waits for its turn. A call whose turn hasn't come by then says [`BUSY`].
 pub(crate) const PATIENCE: Duration = Duration::from_mins(30);
 
 /// What a job says when its turn didn't come.
