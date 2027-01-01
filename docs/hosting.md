@@ -354,6 +354,12 @@ allows for a scope the mek before doesn't know: it reports such a run when it ta
 never writes to it. But its runs page and `Store::recent` fail while one is among the newest runs, until newer runs
 push it out (measured by no test: the mek before isn't in this repository).
 
+**Other queues** go behind the same interface, `MergeQueue` in `crates/mek-github/src/group/queues.rs`: which delivery
+is a candidate of the queue's, what it was made on and whose pull requests it holds, where the answer is posted, and how
+a pull request is taken out. Plugins are mek's own code. Besides `merge_group`, a push of a branch other than the default
+one, and a pull request that a bot opened from a branch of the repository itself, are offered to each queue. GitHub's is
+the only one so far, and it takes neither. Nothing calls for a pull request to be taken out yet (#427).
+
 Recording an organization's first owner (#481) needs one more, which the owner adds in the App's settings. It
 can be added at any time, because no other token asks for it: the only request that does asks for a token of
 its own, `members: read` and no repository, and never `PERMISSIONS`'. GitHub refuses a token that asks for more
