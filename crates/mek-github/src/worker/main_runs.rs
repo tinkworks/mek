@@ -8,6 +8,7 @@ use crate::queue::{Job, RunEvent};
 use crate::red_main::{self, RedMain, Reported};
 use mek_core::retry::{Sleeper, Verdict as Retry};
 use mek_runs::{MainRun, RunConclusion};
+use std::sync::atomic::AtomicBool;
 
 impl<S: Sleeper> Worker<S> {
     /// Records a run of the repository's default branch, if this run is on it, and logs what came of it. One that
@@ -52,10 +53,11 @@ impl<S: Sleeper> Worker<S> {
     /// Reports main's red run in its issue, and logs what came of it. Nothing else waits for it or fails with it.
     async fn look_red_main(&self, job: &Job, red: &RedMain) {
         let repository = &job.repository;
+        let unsaid = AtomicBool::new(false);
         let tried = self
             .retry
             .run(
-                |_| self.report_red_main(job.installation, repository, red),
+                |_| self.report_red_main(job.installation, repository, red, &unsaid),
                 |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop },
             )
             .await;
@@ -123,9 +125,10 @@ impl<S: Sleeper> Worker<S> {
         installation: u64,
         repository: &crate::Repository,
         red: &RedMain,
+        unsaid: &AtomicBool,
     ) -> Result<Reported, Error> {
         let _alone = self.reporting.lock().await;
-        red_main::report(&self.github, &*self.main_runs, installation, repository, red).await
+        red_main::report(&self.github, &*self.main_runs, installation, repository, red, unsaid).await
     }
 }
 
@@ -316,6 +319,29 @@ mod tests {
         main.test_ends("success").await;
         let issues = main.github.issues();
         assert_eq!((issues.len(), issues[0]["comments"].as_array().map(Vec::len)), (1, Some(1)), "{issues:?}");
+    }
+
+    /// Regression (review of #41): the comment came before the edit that records the run, so each retry of a failed
+    /// edit commented again.
+    #[tokio::test]
+    async fn a_failed_edit_or_comment_never_makes_two_comments() {
+        const EDIT: &str = "PATCH /repos/octo/repo/issues/1000";
+        const COMMENT: &str = "POST /repos/octo/repo/issues/1000/comments";
+        let comments = |main: &Main| main.github.issues()[0]["comments"].as_array().map(Vec::len);
+        let main = Main::green(6).await;
+        main.ends(2, 2, "failure").await;
+        main.github.trouble(Trouble::BrokenRequest(EDIT));
+        main.ends(3, 2, "failure").await;
+        assert_eq!(comments(&main), Some(0), "every try failed at the edit");
+        main.github.unbreak();
+        main.ends(3, 2, "failure").await;
+        assert_eq!(comments(&main), Some(1), "the event sent again");
+        main.github.trouble(Trouble::LostAfter(EDIT));
+        main.ends(4, 2, "failure").await;
+        assert_eq!(comments(&main), Some(2), "the edit's answer was lost, not its comment");
+        main.github.trouble(Trouble::LostAfter(COMMENT));
+        main.ends(5, 2, "failure").await;
+        assert_eq!(comments(&main), Some(3), "the comment's answer was lost");
     }
 
     /// Main is red, green, then red again: two issues.

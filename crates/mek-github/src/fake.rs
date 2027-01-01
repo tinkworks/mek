@@ -210,6 +210,8 @@ pub enum Trouble {
     Overtaken(Value),
     /// Every request for a path that starts like this fails, until [`FakeGithub::unbreak`].
     Broken(&'static str),
+    /// Every request for this method and path fails with no effect, until [`FakeGithub::unbreak`].
+    BrokenRequest(&'static str),
     /// Every request for a path that starts like this is refused with 403, until [`FakeGithub::unbreak`].
     Forbidden(&'static str),
     /// The next token comes as bare text, which a careless error message would quote.
@@ -298,6 +300,7 @@ struct State {
     /// Only checks that are posted, how many requests still work, and how many after those fail.
     refuse: Option<(bool, usize, usize)>,
     broken: Vec<&'static str>,
+    broken_requests: Vec<&'static str>,
     forbidden: Vec<&'static str>,
     /// The tokens that may write to Actions.
     actions_tokens: Vec<String>,
@@ -735,6 +738,7 @@ impl FakeGithub {
         let mut state = lock(&self.state);
         match trouble {
             Trouble::Broken(path) => state.broken.push(path),
+            Trouble::BrokenRequest(request) => state.broken_requests.push(request),
             Trouble::Forbidden(path) => state.forbidden.push(path),
             trouble => state.trouble.push_back(trouble),
         }
@@ -755,6 +759,7 @@ impl FakeGithub {
         let mut state = lock(&self.state);
         state.broken.clear();
         state.forbidden.clear();
+        state.broken_requests.clear();
         state.refuse = None;
     }
 
@@ -968,7 +973,9 @@ impl FakeGithub {
         let bearer = bearer.unwrap_or_default().to_owned();
         let mut state = lock(&self.state);
         state.credentials.push(bearer.clone());
-        if state.broken.iter().any(|start| path.starts_with(start)) {
+        if state.broken.iter().any(|start| path.starts_with(start))
+            || state.broken_requests.iter().any(|request| *request == format!("{method} {path}"))
+        {
             return Some(refused(StatusCode::INTERNAL_SERVER_ERROR));
         }
         if state.forbidden.iter().any(|start| path.starts_with(start)) {

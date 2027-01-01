@@ -14,7 +14,7 @@
 //! Each issue listed is checked again: opened by the App's bot, and by no other App. The issue is found by a
 //! marker, never by its title: the body's first line names the green run's commit and the cause in an HTML
 //! comment, which GitHub doesn't show, and its second line the runs reported, newest last. mek writes that
-//! line anew after each comment, so it never reads the comments, where anyone may write.
+//! line anew before each comment, so it never reads the comments, where anyone may write.
 //!
 //! **What strangers wrote stays text.** A job's name and its log are chosen by whoever opened a pull
 //! request: each line is written with its control characters and those that hide or reorder text as
@@ -34,6 +34,7 @@ use crate::scrub::{UNJUDGED, scrub};
 use crate::settings::Repository;
 use mek_runs::bisect::Tested;
 use mek_runs::{Commit, MainRuns};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How a line starts where GitHub says a step failed.
 const STEP_FAILED: &str = "##[error]";
@@ -122,12 +123,18 @@ pub(crate) enum Reported {
 
 /// Opens the issue for `red`, or comments on the one main has since it was last green. Two at once could both open
 /// one: the caller lets one in at a time.
+///
+/// `unsaid` starts false and is the same for each try of one report. The run is written into the issue's body before
+/// the comment, so a try after a failed edit has no comment to repeat; while `unsaid`, a run the body has already
+/// still gets its comment, as the answer to the edit may have been lost. A comment that failed isn't sent again unless
+/// GitHub refused it for its rate limit: it may be there.
 pub(crate) async fn report(
     github: &Github,
     main_runs: &dyn MainRuns,
     installation: u64,
     repository: &Repository,
     red: &RedMain,
+    unsaid: &AtomicBool,
 ) -> Result<Reported, Error> {
     let api = github.installation_with(installation, repository, PERMISSIONS).await?;
     let id = api.repository().await?.id;
@@ -147,7 +154,7 @@ pub(crate) async fn report(
         None if red.cause == Cause::Earlier => return Ok(Reported::NoIssueYet),
         None => Vec::new(),
     };
-    if let Some(issue) = issue.filter(|_| runs.contains(&red.run)) {
+    if let Some(issue) = issue.filter(|_| runs.contains(&red.run) && !unsaid.load(Ordering::Relaxed)) {
         return Ok(Reported::Already(issue.number));
     }
     let marker = format!("{since}{} -->", cause_marker(&red.cause));
@@ -166,12 +173,16 @@ pub(crate) async fn report(
             _ => "Main is still red, and the bisect of this run has another answer.",
         };
         let found = if same { String::new() } else { found(red, pull) };
-        // The comment first: lost between the two, a run is reported twice rather than not at all.
-        api.comment(issue.number, &with_log(&format!("{why} {failed}\n{found}"), &log, "", MAX_BODY)).await?;
-        runs.push(red.run);
-        if let Some(body) = with_runs(&issue.body, &runs) {
-            api.edit_issue_body(issue.number, &body).await?;
+        if !runs.contains(&red.run) {
+            runs.push(red.run);
+            if let Some(body) = with_runs(&issue.body, &runs) {
+                unsaid.store(true, Ordering::Relaxed);
+                api.edit_issue_body(issue.number, &body).await?;
+            }
         }
+        let said = api.comment(issue.number, &with_log(&format!("{why} {failed}\n{found}"), &log, "", MAX_BODY)).await;
+        unsaid.store(matches!(said, Err(Error::RateLimited { .. })), Ordering::Relaxed);
+        said?;
         return Ok(Reported::Commented(issue.number));
     }
     api.ensure_label(LABEL, "b60205", "mek opened this issue: main is red").await?;
@@ -466,7 +477,7 @@ mod tests {
 
     async fn report(github: &FakeGithub, worker: &Worker<Instant>, (red, log): &(RedMain, String)) -> Reported {
         github.failed_logs(red.run, log);
-        worker.report_red_main(INSTALLATION, &repository(), red).await.expect("a report")
+        worker.report_red_main(INSTALLATION, &repository(), red, &AtomicBool::new(false)).await.expect("a report")
     }
 
     fn body_of(issue: &Value) -> &str {
