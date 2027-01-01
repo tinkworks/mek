@@ -33,7 +33,7 @@ pub mod welcome;
 use mek_ux::{ACTIONS, SURFACES, Scope, TABS};
 use rune::lazy::{LazyError, LazyState, LazyView};
 use rune::split::{SplitError, SplitSlot, slot};
-use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Keymap, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, row, text_input};
+use rune::{Align, App, AppSpec, Cx, El, Key, KeyEvent, Keymap, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, row, text_input};
 
 use panes::{Dir, Node, PaneId};
 use surfaces::Surface;
@@ -1045,7 +1045,7 @@ fn repos_view(s: &State, p: &Pal) -> El {
         .w_full()
         .h(ui::hit(36.0))
         .px(ui::sp::X3)
-        .center_y()
+        .align_y(Align::Center)
         .single_line()
         .radius(ui::RADIUS)
         .border(1.0, p.line)
@@ -2514,7 +2514,7 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
                 .w_full()
                 .h(if phone { 52.0 } else { 36.0 })
                 .px(12.0)
-                .center_y()
+                .align_y(Align::Center)
                 .single_line()
                 .placeholder("Type a command, an action id or `mek …`", p.faint)
                 .autofocus()

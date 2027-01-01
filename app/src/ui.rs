@@ -578,7 +578,7 @@ pub fn head(s: &State, title_text: &str, context: &str, surface: &str, p: &Pal) 
                 // Opened, a long set of actions takes more lines of the room beside the title,
                 // not more width than the window. The title stays at the first of them.
                 r.items_start()
-                    .child(row().gap(sp::X3).h(hit(28.0)).center_y().shrink().children(name))
+                    .child(row().gap(sp::X3).h(hit(32.0)).center_y().shrink().children(name))
                     .child(toolbar(s, surface, p).flex_wrap().justify_end().w(0.0).min_w(240.0).grow(1.0))
             } else {
                 r.center_y().children(name).child(spacer()).children(has_actions.then(|| toolbar(s, surface, p)))
