@@ -755,7 +755,7 @@ A pull request, from a fork or not, can't deploy or read the token: CI has no se
 runs only after a push to this repository's main, and the `production` environment refuses every
 other branch. An e2e test keeps the first two true.
 
-To roll back, re-run the Deploy run of the last good commit: it deploys that commit again. The
+To roll back, re-run the Deploy run of the last good commit, which its name gives: it deploys that commit again. The
 next merge to main deploys forward. Migrations are not rolled back, so a migration must leave the
 previous version working. A commit from before blue/green mounts the volume `mek_git`: keep that volume, or the
 rollback has nothing to mount. Such a rollback stops the running machine before it starts the next, so it has

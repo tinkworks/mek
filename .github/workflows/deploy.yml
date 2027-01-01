@@ -1,4 +1,10 @@
 name: Deploy
+# GitHub lists these runs under main's newest commit, so the name says which one is deployed. The condition is the job's
+# `if`: a run for any other CI run deploys nothing. Only the commit's id goes in: a branch or a title is a stranger's text.
+run-name: >-
+  ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+  && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
+  && format('Deploy {0}', github.event.workflow_run.head_sha) || 'Deploy: nothing to deploy' }}
 
 # After CI passes on a push to main, deploys exactly that commit to Fly and checks that it answers.
 # Never a pull request, a fork or a manual CI run. The only secret is FLY_API_TOKEN, in the
@@ -43,6 +49,13 @@ jobs:
             echo "::notice title=deployed nothing::FLY_API_TOKEN is not set in the production environment (docs/hosting.md)"
             echo "Deployed nothing: FLY_API_TOKEN is not set in the \`production\` environment." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Which commit
+        if: steps.token.outputs.set == 'true'
+        env:
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.html_url }}
+        run: |
+          echo "Deploys [\`${COMMIT:0:12}\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT), which [CI]($CI_RUN) passed on." >> "$GITHUB_STEP_SUMMARY"
       - if: steps.token.outputs.set == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
