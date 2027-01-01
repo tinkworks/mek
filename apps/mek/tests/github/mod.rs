@@ -316,7 +316,7 @@ async fn the_http_client_stops_at_its_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trust_ids_backfill_on_test_backend() {
     use mek_settings::trust::conformance::VersionBefore as _;
-    use mek_settings::trust::{Level, Store as _};
+    use mek_settings::trust::{AccountStore as _, Level, Store as _};
     let Some((db, _pool, trust, _)) = super::trust_on_test_backend().await else { return };
     let name = |text: &str| mek_settings::action::Name::new(text).expect("a name");
     let account = |login: &str, id| mek_settings::trust::conformance::account_with(&name(login), id);
@@ -353,4 +353,59 @@ async fn trust_ids_backfill_on_test_backend() {
     assert!(trust.level_of_account(&acme, &account("olive", 7)).await.is_err(), "a reused login");
     let again = run(&[]).await;
     assert!(again.contains("bound 0, already bound 1, left without an id 1"), "{again}");
+}
+
+/// A run's trace on the fake GitHub and the run stores: each request and each query is there, and in Postgres the wait for a
+/// connection apart from the query it is for (mek#191).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runs_trace_has_its_requests_and_queries_on_test_backend() {
+    a_runs_trace(None).await;
+    if let Some(db) = super::test_database().await {
+        a_runs_trace(Some(&db)).await;
+    }
+}
+
+async fn a_runs_trace(db: Option<&super::TestDb>) {
+    let (store, posted): (Arc<dyn mek_runs::Store>, Arc<dyn mek_runs::Posted>) = match db {
+        None => (Arc::new(mek_runs::MemStore::default()), Arc::new(mek_runs::MemPosted::default())),
+        #[cfg(feature = "postgres")]
+        Some(db) => {
+            super::test_migrator(Some(db)).up_all().await.expect("migrate");
+            let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+            (Arc::new(mek_runs::PgStore::new(pool.clone())), Arc::new(mek_runs::PgPosted::new(pool)))
+        }
+        #[cfg(not(feature = "postgres"))]
+        Some(db) => match *db {},
+    };
+    let pem = mek_testkit::rsa_key();
+    let github = Arc::new(FakeGithub::new(&pem, Arc::new(System)));
+    for at in [3, 9] {
+        github.lock_at(&sha(at), "version = 4\n");
+        github.file_at(&sha(at), "mek/pull-request.js", "await lockRules();");
+    }
+    github.pull(5, &sha(2), &sha(3), &sha(1));
+    github.merge(5, &sha(9));
+    let settings = FakeGithub::settings(&pem, "https://api.github.com");
+    let (receiver, worker) = mek_github::start(settings, github, Arc::new(System), mek_client::TokioSleeper);
+    let worker = worker.with_runs(store.clone()).with_posted(posted);
+    let body = delivery("opened", 5);
+    let signature = mek_github::Signature::parse(sign(&body).as_bytes()).expect("a signature");
+    let answer = receiver.deliver(&signature, Some(b"pull_request"), None, &body).await;
+    assert_eq!(answer, mek_github::Answer::Queued);
+    // It works until the queue is empty.
+    worker.run(std::future::ready(())).await;
+
+    let run = store.recent(None).await.expect("the runs").remove(0).run;
+    assert!(run.outcome.is_some(), "{run:?}");
+    let trace = store.traces(run.id).await.expect("its traces").remove(0);
+    let names = |of: &str| trace.spans().map(|(_, s)| s.name.as_str()).filter(|name| name.starts_with(of)).collect::<Vec<_>>();
+    assert_eq!(names("runs."), ["runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"], "{trace}");
+    assert!(names("posted.").ends_with(&["posted.begin", "posted.end"]), "{trace}");
+    assert_eq!(names("github ").last(), Some(&"github POST /repos/{owner}/{repo}/check-runs"), "{trace}");
+    for (id, query) in trace.spans().filter(|(_, s)| s.name.starts_with("runs.") || s.name.starts_with("posted.")) {
+        let waits = trace.children(id).filter(|(_, wait)| wait.name == "postgres.connection").count();
+        assert_eq!(waits, usize::from(db.is_some()), "{}: {trace}", query.name);
+        assert!(query.attributes.contains_key("rows"), "{query:?}");
+        assert_eq!(trace.unattributed(id), Some(0), "the rest is the query: {trace}");
+    }
 }

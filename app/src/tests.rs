@@ -618,6 +618,27 @@ fn each_screen(mut f: impl FnMut(&Runtime<State>, &str, (f32, f32))) {
     }
 }
 
+/// Opened, "Actions" takes more lines, not more width than the window.
+#[test]
+fn opened_actions_stay_inside_the_window() {
+    for &size in SIZES {
+        let mut rt = runtime_at(size);
+        for s in SURFACES {
+            open(&mut rt, s.chunk);
+            if rt.find("actions-more").is_none() {
+                continue;
+            }
+            if !rt.state.is_open("actions-more") {
+                rt.click("actions-more");
+                settle(&mut rt);
+            }
+            assert_eq!(overflow(&rt, size.0), Vec::<String>::new(), "{} at {size:?}", s.chunk);
+            rt.click("actions-more");
+            settle(&mut rt);
+        }
+    }
+}
+
 /// One filled button per screen (owner, 2026-12-17); the rest are quiet.
 #[test]
 fn at_most_one_primary_button_per_screen() {
@@ -3257,6 +3278,17 @@ mod server {
             real(&rt).requests,
             [wire::REPOSITORIES.to_owned(), runs(None), runs(Some(7)), runs(Some(7)), wire::run(7), wire::log(7, 2), runs(None)]
         );
+    }
+
+    #[test]
+    fn enter_opens_the_focused_row() {
+        let mut rt = open_at((1440.0, 900.0), Page::Repositories);
+        answer(&mut rt, body(&repositories()));
+        rt.update(|_, tx| tx.focus("repo-octo/repo", true));
+        settle(&mut rt);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        settle(&mut rt);
+        assert_eq!(real(&rt).page, Page::Runs { repo: "octo/repo".into() });
     }
 
     /// Nothing is asked for until a person asks: not with time passing, nor on coming back.

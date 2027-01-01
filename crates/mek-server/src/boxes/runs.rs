@@ -23,6 +23,15 @@ use mek_core::clock::lock;
 #[error("box runs store: {0}")]
 pub struct StoreError(pub String);
 
+/// A developer: who a box token signs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Developer {
+    /// GitHub's login, to show and to ask GitHub with.
+    pub login: String,
+    /// GitHub's numeric id, which says who it is. `None` with a token from before tokens had it.
+    pub id: Option<u64>,
+}
+
 /// A run as it starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewRun {
@@ -30,7 +39,7 @@ pub struct NewRun {
     /// Its job's id on the machine, which is its booking's.
     pub job: String,
     /// The developer who started it; `None` for the operator.
-    pub who: Option<String>,
+    pub who: Option<Developer>,
     /// What was asked for, as text only `boxes` reads.
     pub request: String,
     pub started_ms: u64,
@@ -49,6 +58,9 @@ pub enum Kept {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Left {
     pub new: NewRun,
+    /// Until when a token without an id may follow it: set by the first [`BoxRuns::take`] that finds it going on, and only
+    /// for a developer's run without an id.
+    pub without_id_until_ms: Option<u64>,
     /// How many times its log was lost: the developer's command line then reads the log from its start again.
     pub lost: u32,
     /// Its log so far; empty after a loss.
@@ -66,6 +78,9 @@ pub const HERE_MS: u64 = 60 * 60 * 1000;
 
 /// How long any ended run is kept, in milliseconds: as long as object storage has its log.
 pub const KEPT_MS: u64 = 7 * 24 * HERE_MS;
+
+/// How long a run whose developer has no id is still followed once a mek took it over, in milliseconds.
+pub const WITHOUT_ID_MS: u64 = 24 * HERE_MS;
 
 /// Whether the time of a run that ended at `ended_ms`, with `here` bytes of output in the store, is over at `now_ms`.
 fn over(ended_ms: u64, here: usize, now_ms: u64) -> bool {
@@ -90,7 +105,7 @@ pub trait BoxRuns: Send + Sync {
     fn lose<'a>(&'a self, run: &'a str) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Every run that hasn't ended, for the mek that takes over, by start; drops the ended ones whose time is over at
-    /// `now_ms`. A log handed over is given once: a mek that crashes after this leaves none.
+    /// `now_ms`. Sets [`Left::without_id_until_ms`] to [`WITHOUT_ID_MS`] from now where it isn't set. A log handed over is given once: a mek that crashes after this leaves none.
     fn take(&self, now_ms: u64) -> BoxFut<'_, Result<Vec<Left>, StoreError>>;
 
     /// `run`, if it has ended and its time isn't over at `now_ms`.
@@ -100,6 +115,7 @@ pub trait BoxRuns: Send + Sync {
 #[derive(Clone)]
 struct Row {
     new: NewRun,
+    without_id_until_ms: Option<u64>,
     lost: u32,
     log: Option<Kept>,
     masking: Option<String>,
@@ -120,6 +136,7 @@ impl Row {
     fn left(&self) -> Left {
         Left {
             new: self.new.clone(),
+            without_id_until_ms: self.without_id_until_ms,
             lost: self.lost,
             log: self.log.clone().unwrap_or(Kept::Here(Vec::new())),
             masking: self.masking.clone(),
@@ -142,6 +159,13 @@ impl MemBoxRuns {
         lock(&self.rows).values().map(Row::left).collect()
     }
 
+    /// Says that `login` started `run`, with a token without an id.
+    #[cfg(test)]
+    pub(super) fn without_id(&self, run: &str, login: &str) {
+        let who = Developer { login: login.to_owned(), id: None };
+        lock(&self.rows).get_mut(run).expect("a run").new.who = Some(who);
+    }
+
     /// Changes `run`'s row, if it is kept.
     fn change(&self, run: &str, change: impl FnOnce(&mut Row)) -> BoxFut<'_, Result<(), StoreError>> {
         if let Some(row) = lock(&self.rows).get_mut(run) {
@@ -155,7 +179,10 @@ impl BoxRuns for MemBoxRuns {
     fn add<'a>(&'a self, run: &'a NewRun, now_ms: u64) -> BoxFut<'a, Result<(), StoreError>> {
         let mut rows = lock(&self.rows);
         rows.retain(|_, row| !row.over(now_ms));
-        rows.insert(run.run.clone(), Row { new: run.clone(), lost: 0, log: None, masking: None, report: None, ended: None });
+        rows.insert(
+            run.run.clone(),
+            Row { new: run.clone(), without_id_until_ms: None, lost: 0, log: None, masking: None, report: None, ended: None },
+        );
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -192,6 +219,9 @@ impl BoxRuns for MemBoxRuns {
             .values_mut()
             .filter(|row| row.ended.is_none())
             .map(|row| {
+                if row.new.who.as_ref().is_some_and(|who| who.id.is_none()) {
+                    row.without_id_until_ms.get_or_insert(now_ms.saturating_add(WITHOUT_ID_MS));
+                }
                 if row.open() && row.log.is_none() {
                     row.lost = row.lost.saturating_add(1);
                 }
@@ -216,10 +246,12 @@ impl BoxRuns for MemBoxRuns {
 /// The [`BoxRuns`] contract, for the e2e suite to run on memory and on Postgres. It expects an empty store.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{BoxRuns, HERE_MS, KEPT_MS, Kept, Left, NewRun};
+    use super::{BoxRuns, Developer, HERE_MS, KEPT_MS, Kept, Left, NewRun, WITHOUT_ID_MS};
 
     fn new(run: &str, started_ms: u64) -> NewRun {
-        NewRun { run: run.into(), job: format!("job{run}"), who: (run != "a").then(|| "olive".into()), request: "{}".into(), started_ms }
+        // The operator's, one from before runs had an id, and the others.
+        let who = (run != "a").then(|| Developer { login: "olive".into(), id: (!run.starts_with('b')).then_some(2) });
+        NewRun { run: run.into(), job: format!("job{run}"), who, request: "{}".into(), started_ms }
     }
 
     fn here(log: &[u8]) -> Kept {
@@ -239,7 +271,15 @@ pub mod conformance {
         store.reported("jobc", "second", &here(b"none")).await.expect("report again");
         store.hand_over("c", &here(b""), "").await.expect("hand over");
         store.reported("no such job", "x", &here(b"")).await.expect("nobody's");
-        let left = |run: &str, at, lost, log: Kept| Left { new: new(run, at), lost, log, masking: None, report: None, ended: None };
+        let left = |run: &str, at, lost, log: Kept| Left {
+            new: new(run, at),
+            without_id_until_ms: (run == "b").then_some(WITHOUT_ID_MS),
+            lost,
+            log,
+            masking: None,
+            report: None,
+            ended: None,
+        };
         let a = Left { masking: Some("how".into()), ..left("a", 1, 0, here(b"so far \0\xff")) };
         let c = Left { report: Some("first".into()), ..left("c", 3, 0, at("logs/1/c")) };
         let d = Left { masking: Some("how else".into()), ..left("d", 4, 0, at("logs/1/d")) };
@@ -273,6 +313,15 @@ pub mod conformance {
         let runs: Vec<String> = store.take(51 + KEPT_MS).await.expect("take").into_iter().map(|left| left.new.run).collect();
         assert_eq!(runs, ["b", "d", "e"]);
         assert_eq!(store.find("c", 50).await, Ok(None));
+
+        // A later take moves no end, and a run that ended before its first take gets none.
+        let now = 52 + KEPT_MS;
+        store.add(&new("b2", 6), now).await.expect("add");
+        store.ended("b2", "passed", &at("logs/2/b2"), now).await.expect("end");
+        let b = store.take(now).await.expect("take").into_iter().find(|left| left.new.run == "b").expect("b");
+        assert_eq!(b.without_id_until_ms, Some(WITHOUT_ID_MS));
+        let b2 = store.find("b2", now).await.expect("find").expect("b2");
+        assert_eq!((b2.new.who.and_then(|who| who.id), b2.without_id_until_ms), (None, None));
     }
 }
 

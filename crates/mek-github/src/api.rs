@@ -9,12 +9,13 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::{ClientOptions, HttpClient, Response};
 use mek_core::clock::SharedClock;
+use mek_core::span;
 use mek_github_app::{AppKey, Secret};
 use mek_settings::action::Name;
 use mek_settings::trust::Account;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -303,6 +304,92 @@ fn conditional(path: &str) -> bool {
     !pull && !path.starts_with("/orgs/") && !path.starts_with("/users/")
 }
 
+/// The words of GitHub's paths that mek asks for. Any other part of a path is a name or a number.
+const WORDS: &[&str] = &[
+    "access_tokens",
+    "actions",
+    "app",
+    "attempts",
+    "branches",
+    "check-runs",
+    "check-suites",
+    "collaborators",
+    "comments",
+    "commits",
+    "compare",
+    "contents",
+    "deliveries",
+    "dispatches",
+    "files",
+    "git",
+    "hook",
+    "installation",
+    "installations",
+    "issues",
+    "jobs",
+    "labels",
+    "memberships",
+    "merge",
+    "orgs",
+    "permission",
+    "pulls",
+    "ref",
+    "replies",
+    "repos",
+    "reviews",
+    "rules",
+    "runs",
+    "status",
+    "tags",
+    "trees",
+    "user",
+    "users",
+    "workflows",
+];
+
+/// `path` without what it names, for a trace and a metric's label: `/repos/{owner}/{repo}/pulls/{id}`. What isn't one of
+/// [`WORDS`] in its place is left out, and so is the query: a branch's or a file's name can be private.
+pub(crate) fn template(path: &str) -> String {
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    let mut parts = path.split('/').skip(1);
+    let mut out = String::new();
+    let mut say = |part: &str| {
+        out.push('/');
+        out.push_str(part);
+    };
+    let mut before = "";
+    while let Some(part) = parts.next() {
+        match before {
+            "repos" => {
+                say("{owner}");
+                if parts.next().is_some() {
+                    say("{repo}");
+                }
+                before = "";
+                continue;
+            }
+            "collaborators" | "memberships" | "orgs" | "users" => say("{login}"),
+            // A name that can have a `/` in it: the rest of the path.
+            "branches" | "compare" | "contents" | "tags" => {
+                say("{name}");
+                break;
+            }
+            // The one that follows is a name or a number, whatever it looks like.
+            "workflows" | "trees" | "labels" => say("{id}"),
+            _ => match WORDS.iter().find(|word| **word == part) {
+                Some(word) => {
+                    say(word);
+                    before = word;
+                    continue;
+                }
+                None => say("{id}"),
+            },
+        }
+        before = "";
+    }
+    out
+}
+
 /// Earlier GET answers by URL and `Accept`, each with the `ETag` GitHub gave it. Asked again with
 /// `If-None-Match`, GitHub answers 304 when nothing changed, and a 304 counts nothing against the hour's
 /// budget (docs.github.com, "Rate limits for the REST API", conditional requests). GitHub checks the token
@@ -585,8 +672,7 @@ impl Github {
             headers.push((header::IF_NONE_MATCH, tag.clone()));
         }
         let body = body.map(|b| Bytes::from(b.to_string()));
-        let answer = self.http.send(method, &format!("{}{path}", self.api), &headers, body).await;
-        let mut answer = answer.map_err(|source| Error::Transport { what, source })?;
+        let mut answer = self.ask(what, method, path, &headers, body).await?;
         budget(&answer);
         // From this answer's own headers: a 304 is swapped below for the answer kept, whose headers are old.
         let now = self.clock.unix();
@@ -614,6 +700,38 @@ impl Github {
             Some(wait) => Err(Error::RateLimited { what, wait }),
             None => Ok(answer),
         }
+    }
+
+    /// One request, as a [span]: every request to GitHub's API goes through here. The span has the path's [`template`] and
+    /// numbers, and nothing of the headers or bodies but their length.
+    async fn ask(
+        &self,
+        what: &'static str,
+        method: Method,
+        path: &str,
+        headers: &[(HeaderName, HeaderValue)],
+        body: Option<Bytes>,
+    ) -> Result<Response, Error> {
+        let span = span::open(&format!("github {method} {}", template(path)));
+        span.note("sent", body.as_ref().map_or(0, Bytes::len));
+        let url = format!("{}{path}", self.api);
+        let answer = span.around(self.http.send(method, &url, headers, body)).await;
+        let answer = answer.map_err(|source| {
+            span.note("failed", true);
+            Error::Transport { what, source }
+        })?;
+        span.note("status", answer.status.as_u16());
+        span.note("received", answer.body.len());
+        let header = |name: &str| answer.headers.get(name)?.to_str().ok();
+        if let Some(left) = header("x-ratelimit-remaining").and_then(|left| left.trim().parse::<u64>().ok()) {
+            span.note("remaining", left);
+        }
+        // What GitHub's support asks for.
+        let id = |id: &&str| (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
+        if let Some(id) = header("x-github-request-id").filter(id) {
+            span.note("request_id", id);
+        }
+        Ok(answer)
     }
 
     /// Asks for a token for `repository` alone, with [`PERMISSIONS`] alone, also when the App may do
@@ -649,12 +767,13 @@ impl Github {
         success(what, &self.call(what, Method::POST, &format!("/app/hook/deliveries/{id}/attempts"), &app, false, None).await?)
     }
 
-    /// The GitHub login a person's own token (the App's user token from `mek box login`) belongs to: one
+    /// The GitHub login and id a person's own token (the App's user token from `mek box login`) belongs to: one
     /// `GET /user`, never kept in the answers' cache, so one person's answer is never another's.
-    pub(crate) async fn user_login(&self, token: &str) -> Result<String, Error> {
+    pub(crate) async fn user(&self, token: &str) -> Result<(String, u64), Error> {
         #[derive(Deserialize)]
         struct Answer {
             login: String,
+            id: u64,
         }
         let what = "reading who signed in";
         let mut authorization = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Answer { what })?;
@@ -665,13 +784,12 @@ impl Github {
             (header::USER_AGENT, HeaderValue::from_static("mek")),
             (HeaderName::from_static("x-github-api-version"), HeaderValue::from_static("2022-11-28")),
         ];
-        let answer = self.http.send(Method::GET, &format!("{}/user", self.api), &headers, None).await;
-        let answer = answer.map_err(|source| Error::Transport { what, source })?;
+        let answer = self.ask(what, Method::GET, "/user", &headers, None).await?;
         if answer.body.len() > MAX_ANSWER {
             return Err(Error::Transport { what, source: mek_client::Error::TooLarge(MAX_ANSWER) });
         }
         let answer: Answer = read(what, &answer)?;
-        if is_login(&answer.login) { Ok(answer.login) } else { Err(Error::Answer { what }) }
+        if is_login(&answer.login) { Ok((answer.login, answer.id)) } else { Err(Error::Answer { what }) }
     }
 
     /// The login of the App's bot, `<slug>[bot]`: who GitHub says opened what the App opened.
@@ -781,8 +899,23 @@ impl Github {
     }
 
     /// A token for `repository` that may do exactly `permissions` and has more than `left_ms` left: a kept one, or a
-    /// new one; and whether GitHub was asked for it.
+    /// new one; and whether GitHub was asked for it. A span says which.
     async fn installation_token(
+        &self,
+        id: u64,
+        repository: &Repository,
+        permissions: &serde_json::Map<String, serde_json::Value>,
+        left_ms: i64,
+    ) -> Result<(Held, bool), Error> {
+        let span = span::open("github.token");
+        let token = span.around(self.kept_or_new_token(id, repository, permissions, left_ms)).await;
+        if let Ok((_, new)) = &token {
+            span.note("kept", !new);
+        }
+        token
+    }
+
+    async fn kept_or_new_token(
         &self,
         id: u64,
         repository: &Repository,
@@ -1013,17 +1146,24 @@ impl InstallationApi<'_> {
     }
 
     /// What `login` may do in the repository now, as GitHub's role name (`admin`, `maintain`, `write`,
-    /// `triage`, `read`, or a custom role's name); `none` for a stranger. One call.
-    pub(crate) async fn role_of(&self, login: &str) -> Result<String, Error> {
+    /// `triage`, `read`, or a custom role's name); `none` for a stranger. The role is the account `id`'s:
+    /// `none` unless GitHub answers for it. One call.
+    pub(crate) async fn role_of(&self, login: &str, id: u64) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct User {
+            id: u64,
+        }
         #[derive(Deserialize)]
         struct Answer {
             role_name: String,
+            user: Option<User>,
         }
         let what = "reading a person's role";
         if !is_login(login) {
             return Err(Error::Answer { what });
         }
         match self.get::<Answer>(what, &format!("/collaborators/{login}/permission")).await {
+            Ok(answer) if answer.user.as_ref().map(|user| user.id) != Some(id) => Ok("none".to_owned()),
             Ok(answer) => Ok(answer.role_name),
             // GitHub's answer for a login it doesn't know, or one it won't say about.
             Err(Error::Status { status: StatusCode::NOT_FOUND, .. }) => Ok("none".to_owned()),
@@ -1543,28 +1683,20 @@ impl InstallationApi<'_> {
         verdict: &Verdict,
         started_ms: Option<i64>,
     ) -> Result<(), Error> {
-        let what = "posting the running check";
-        let now = crate::time::unix_ms(&*self.github.clock);
-        let mut body = json!({
+        let body = json!({
             "name": name,
             "head_sha": at.to_string(),
             "external_id": id,
             "status": "in_progress",
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
-        if let Some(started) = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339) {
-            body["started_at"] = json!(started);
-        }
-        let path = format!("/repos/{}/check-runs", self.repository);
-        let token = self.fresh(Tokens::MARGIN_MS).await?;
-        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
+        self.post_run("posting the running check", body, verdict.details.as_deref(), started_ms).await
     }
 
     /// Posts a finished check. With `started_ms`, when its work began (milliseconds since the Unix epoch), it
     /// carries `started_at`, and GitHub shows how long it took. `completed_at` is left to GitHub: it orders
     /// `filter=latest` by it, and the newest check must be the last posted by GitHub's clock, not mek's.
     pub(crate) async fn post_check(&self, at: &Sha, name: &str, id: &str, verdict: &Verdict, started_ms: Option<i64>) -> Result<(), Error> {
-        let what = "posting the check";
         let body = json!({
             "name": name,
             "head_sha": at.to_string(),
@@ -1573,22 +1705,31 @@ impl InstallationApi<'_> {
             "conclusion": verdict.conclusion.as_str(),
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
+        self.post_run("posting the check", body, verdict.details.as_deref(), started_ms).await
+    }
+
+    /// Posts `check` with its link and its start. GitHub refuses a start after its own now, and a link it can't read. The
+    /// check matters more than either: then it is posted without them.
+    async fn post_run(&self, what: &'static str, check: Value, link: Option<&str>, started_ms: Option<i64>) -> Result<(), Error> {
         let path = format!("/repos/{}/check-runs", self.repository);
         let now = crate::time::unix_ms(&*self.github.clock);
         // 0 is a delivery restored without its time; a start after now is mek's clock running ahead.
         let started = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339);
-        if let Some(started) = started {
-            let mut timed = body.clone();
-            timed["started_at"] = json!(started);
+        if started.is_some() || link.is_some() {
+            let mut whole = check.clone();
+            for (key, value) in [("started_at", started.as_deref()), ("details_url", link)] {
+                if let Some(value) = value {
+                    whole[key] = json!(value);
+                }
+            }
             let token = self.fresh(Tokens::MARGIN_MS).await?;
-            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(timed)).await?;
-            // GitHub refuses a start after its own now. The check matters more than its time: post it without.
+            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(whole)).await?;
             if answer.status != StatusCode::UNPROCESSABLE_ENTITY {
                 return success(what, &answer);
             }
         }
         let token = self.fresh(Tokens::MARGIN_MS).await?;
-        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(check)).await?)
     }
 }
 
@@ -1709,6 +1850,31 @@ fn read<T: DeserializeOwned>(what: &'static str, answer: &Response) -> Result<T,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_template_has_nothing_that_a_path_names() {
+        for (path, expected) in [
+            ("/repos/octo/secret/pulls/12?per_page=100", "/repos/{owner}/{repo}/pulls/{id}"),
+            ("/repos/pulls/issues/contents/plans/merge/app.rs?ref=abc", "/repos/{owner}/{repo}/contents/{name}"),
+            ("/repos/o/r/branches/release/git", "/repos/{owner}/{repo}/branches/{name}"),
+            ("/repos/o/r/rules/branches/issues", "/repos/{owner}/{repo}/rules/branches/{name}"),
+            ("/repos/o/r/compare/pulls...user", "/repos/{owner}/{repo}/compare/{name}"),
+            ("/repos/o/r/git/ref/tags/app", "/repos/{owner}/{repo}/git/ref/tags/{name}"),
+            ("/repos/o/r/git/trees/abc?recursive=1", "/repos/{owner}/{repo}/git/trees/{id}"),
+            ("/repos/o/r/actions/workflows/runs/dispatches", "/repos/{owner}/{repo}/actions/workflows/{id}/dispatches"),
+            ("/repos/o/r/collaborators/user/permission", "/repos/{owner}/{repo}/collaborators/{login}/permission"),
+            ("/repos/o/r/unheard-of/thing", "/repos/{owner}/{repo}/{id}/{id}"),
+            ("/app/installations/7/access_tokens", "/app/installations/{id}/access_tokens"),
+            ("/app/hook/deliveries?per_page=100", "/app/hook/deliveries"),
+            ("/orgs/app/memberships/user", "/orgs/{login}/memberships/{login}"),
+            ("/users/orgs/installation", "/users/{login}/installation"),
+            ("/user", "/user"),
+            ("/repos", "/repos"),
+            ("", ""),
+        ] {
+            assert_eq!(super::template(path), expected, "{path}");
+        }
+    }
+
     use super::*;
 
     /// A token is handed out until 5 minutes before it expires, never without an expiry, and not after a 401.

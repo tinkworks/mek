@@ -250,7 +250,7 @@ impl<S: Sleeper> Worker<S> {
                     }
                     if let Some(trace) = trace {
                         stages::observe_parts(metrics, trace);
-                        tracing::info!(run, %trace, "push to verdict");
+                        tracing::info!(run, trace = %trace.stages(), "push to verdict");
                     }
                 }
             }

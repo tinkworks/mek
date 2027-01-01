@@ -19,7 +19,7 @@
 //!   or undo sets anyone to owner, and nobody changes the owner's level: there is no exception to the
 //!   rule above, since nobody is above the owner. Moving ownership to someone else is a transfer
 //!   ([`Store::start_transfer`]).
-//! - A tenant's first owner is recorded once, by [`Store::found`], before anyone else has a level:
+//! - A tenant's first owner is recorded once, by [`AccountStore::found`], before anyone else has a level:
 //!   whoever installs the App. A second `found`, at once or later, is refused ([`Refused::Founded`]).
 //! - Each agent has a level of its own, kept under [`agent_subject`] (`agent@person`) and changed by
 //!   the same rules. It is never above its person's: not when set, and not after the person's level is
@@ -44,8 +44,8 @@
 //! **GitHub's ids (mek#509, owner's decision of 2026-12-21: store the id, refuse on mismatch).** The
 //! store keys on lowercased logins, which GitHub lets an account rename and, after a rename or a
 //! deletion, lets another account take. So beside a login a row may hold its account's numeric id
-//! ([`GithubId`]), and the tenant's: [`Store::found`] writes both on the first owner's row, from the
-//! `installation` delivery. A read that comes with ids, [`Store::level_of_account`] (a delivery's), is
+//! ([`GithubId`]), and the tenant's: [`AccountStore::found`] writes both on the first owner's row, from the
+//! `installation` delivery. A read that comes with ids, [`AccountStore::level_of_account`] (a delivery's), is
 //! refused when a stored id is another account's ([`Refused::OtherTenant`], [`Refused::OtherAccount`]),
 //! and when a level above stranger has no id stored ([`Refused::Unbound`]): a row written before the ids
 //! were, by the version before, or by a change of level that named a login only. Such a row is never
@@ -575,7 +575,7 @@ struct Rows {
     who: Option<(Level, Option<GithubId>)>,
 }
 
-/// `who`'s level in `tenant` for a read that names both accounts ([`Store::level_of_account`]), from the rows.
+/// `who`'s level in `tenant` for a read that names both accounts ([`AccountStore::level_of_account`]), from the rows.
 fn judge_account(tenant: &Account, who: &Account, rows: &Rows) -> Result<Level, Refused> {
     if split(&who.login).is_some() {
         return Err(Refused::NotAPersonName);
@@ -616,15 +616,10 @@ fn judge_bind(tenant: &Name, who: &Name, rows: &Rows, ids: Bind) -> Result<(), R
     }
 }
 
-/// Where each person's level in a tenant lives. Every change also appends to the action log, which
-/// is where its history is read ([`action::Store::log`] on [`target`]).
-pub trait Store: Send + Sync {
-    /// `who`'s level in `tenant`: [`Level::Stranger`] if none is stored.
-    fn level<'a>(&'a self, tenant: &'a Name, who: &'a Name) -> BoxFut<'a, Result<Level, StoreError>>;
-
-    /// Everyone in `tenant` at a level other than stranger, by name: [`Level::Unknown`] included.
-    fn members<'a>(&'a self, tenant: &'a Name) -> BoxFut<'a, Result<Vec<(Name, Level)>, StoreError>>;
-
+/// What a webhook delivery may do with the ladder: every call names GitHub accounts, by login and id, so a login
+/// that another account holds now never gets the level of the one before (mek#540). The receiver of deliveries is
+/// given this and not [`Store`], whose reads by login alone it then can't make.
+pub trait AccountStore: Send + Sync {
     /// `who`'s level in `tenant`, for a caller that names both GitHub accounts (a webhook delivery): as
     /// [`Store::level`], but refused, with nothing written, when a stored id is another account's
     /// ([`Refused::OtherTenant`], [`Refused::OtherAccount`]) or a level above stranger has none
@@ -635,6 +630,17 @@ pub trait Store: Send + Sync {
     /// not (an install), with both accounts' ids. A tenant that has levels is [`Refused::Founded`], or
     /// [`Refused::OtherTenant`] when its stored id is another account's.
     fn found<'a>(&'a self, tenant: &'a Account, owner: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>>;
+}
+
+/// Where each person's level in a tenant lives. Every change also appends to the action log, which
+/// is where its history is read ([`action::Store::log`] on [`target`]).
+pub trait Store: AccountStore {
+    /// `who`'s level in `tenant`: [`Level::Stranger`] if none is stored. By login alone, whichever account holds it
+    /// now: for a token's holder and for showing the ladder, never for a caller that knows the account.
+    fn level<'a>(&'a self, tenant: &'a Name, who: &'a Name) -> BoxFut<'a, Result<Level, StoreError>>;
+
+    /// Everyone in `tenant` at a level other than stranger, by name: [`Level::Unknown`] included.
+    fn members<'a>(&'a self, tenant: &'a Name) -> BoxFut<'a, Result<Vec<(Name, Level)>, StoreError>>;
 
     /// `by` moves `who` to `to` ([`check`]), and the action log records it with its undo.
     /// Names a login only: a stored id stays, and none is written.
@@ -838,6 +844,19 @@ fn effective_in(levels: &BTreeMap<(Name, Name), Level>, tenant: &Name, who: &Nam
     person_in(levels, tenant, who).map_or(stored, |person| capped(stored, person))
 }
 
+impl AccountStore for MemStore {
+    fn level_of_account<'a>(&'a self, tenant: &'a Account, who: &'a Account) -> BoxFut<'a, Result<Level, ChangeError>> {
+        Box::pin(async move {
+            let levels = self.levels();
+            Ok(judge_account(tenant, who, &self.rows(&levels, &tenant.login, &who.login))?)
+        })
+    }
+
+    fn found<'a>(&'a self, tenant: &'a Account, owner: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        Box::pin(async move { self.found_as(&tenant.login, &owner.login, Some((tenant.id, owner.id))) })
+    }
+}
+
 impl Store for MemStore {
     fn level<'a>(&'a self, tenant: &'a Name, who: &'a Name) -> BoxFut<'a, Result<Level, StoreError>> {
         Box::pin(async move { Ok(effective_in(&self.levels(), tenant, who)) })
@@ -849,17 +868,6 @@ impl Store for MemStore {
             let members = levels.keys().filter(|(t, _)| t == tenant).map(|(_, w)| (w.clone(), effective_in(&levels, tenant, w)));
             Ok(members.filter(|(_, l)| *l != Level::Stranger).collect())
         })
-    }
-
-    fn level_of_account<'a>(&'a self, tenant: &'a Account, who: &'a Account) -> BoxFut<'a, Result<Level, ChangeError>> {
-        Box::pin(async move {
-            let levels = self.levels();
-            Ok(judge_account(tenant, who, &self.rows(&levels, &tenant.login, &who.login))?)
-        })
-    }
-
-    fn found<'a>(&'a self, tenant: &'a Account, owner: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>> {
-        Box::pin(async move { self.found_as(&tenant.login, &owner.login, Some((tenant.id, owner.id))) })
     }
 
     fn change_as<'a>(
@@ -1010,7 +1018,7 @@ pub mod conformance {
 
     /// A store that can also write as the version before migration 30 or 32 does, which a rollback brings back.
     pub trait VersionBefore: Store {
-        /// [`Store::found`] as the version before migration 32 makes it: the owner's level and its entry, no ids.
+        /// [`found`](super::AccountStore::found) as the version before migration 32 makes it: the owner's level and its entry, no ids.
         fn found_before<'a>(&'a self, tenant: &'a Name, owner: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>>;
 
         /// [`Store::change`] as that version makes it: the level and its entry, with no look at the open

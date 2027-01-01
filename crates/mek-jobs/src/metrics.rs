@@ -39,6 +39,8 @@ pub struct JobMetrics {
     /// Jobs that used up their attempts.
     pub discarded: Family<KindLabels, Counter>,
     pub run_duration: Family<KindLabels, Histogram>,
+    /// From when a job was due to its claim.
+    pub claim_wait: Family<KindLabels, Histogram>,
     /// Jobs by state, refreshed at start, while busy and when the work is done: not while idle.
     pub depth: Family<StateLabels, Gauge>,
     /// 1 while the runner has jobs running (it listens for other processes' jobs and polls), 0
@@ -54,6 +56,7 @@ impl Default for JobMetrics {
             failed: Family::default(),
             discarded: Family::default(),
             run_duration: Family::new_with_constructor(run_histogram as fn() -> Histogram),
+            claim_wait: Family::new_with_constructor(run_histogram as fn() -> Histogram),
             depth: Family::default(),
             busy: Gauge::default(),
         }
@@ -70,6 +73,11 @@ impl JobMetrics {
         r.register("failed", "Job attempts that failed or timed out, by kind", m.failed.clone());
         r.register("discarded", "Jobs discarded after their last attempt, by kind", m.discarded.clone());
         r.register("run_duration_seconds", "Job run time per attempt, by kind", m.run_duration.clone());
+        r.register(
+            "claim_wait_seconds",
+            "From when a job was due (enqueued, if not scheduled) to its claim, by kind",
+            m.claim_wait.clone(),
+        );
         r.register("depth", "Jobs by state (available includes scheduled and retrying)", m.depth.clone());
         r.register("busy", "1 while the runner has jobs running and asks the database, 0 while idle", m.busy.clone());
         m
@@ -81,6 +89,10 @@ impl JobMetrics {
 
     pub(crate) fn enqueued(&self, kind: &str) {
         self.enqueued.get_or_create(&Self::kind(kind)).inc();
+    }
+
+    pub(crate) fn claimed(&self, kind: &str, waited: Duration) {
+        self.claim_wait.get_or_create(&Self::kind(kind)).observe(waited.as_secs_f64());
     }
 
     pub(crate) fn ran(&self, kind: &str, elapsed: Duration) {

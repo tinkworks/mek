@@ -2803,6 +2803,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     ui::set_tabs_on_top(s.tab_place == TabPlace::Top);
     ui::set_term(s.term());
     if let Some(real) = &s.real {
+        // Enter opens the focused link or presses the focused button, as on any web page.
+        cx.press_on_return();
         return real::view(s, real, cx);
     }
     if s.welcome {
