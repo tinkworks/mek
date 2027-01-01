@@ -67,7 +67,7 @@ impl PgStore {
     }
 
     async fn client(&self) -> Result<PooledClient, JobError> {
-        self.pool.get().await.map_err(err)
+        mek_db::pg::client(&self.pool).await.map_err(err)
     }
 
     /// Whether the `LISTEN` connection is open.
@@ -138,7 +138,8 @@ impl Store for PgStore {
                      UPDATE mek_job j
                      SET state = 'running', attempt = j.attempt + 1, attempted_at = now(), attempted_by = $3
                      FROM next WHERE j.id = next.id
-                     RETURNING j.id, j.kind, j.queue, j.args, j.attempt, j.max_attempts, j.unique_keep",
+                     RETURNING j.id, j.kind, j.queue, j.args, j.attempt, j.max_attempts, j.unique_keep,
+                         extract(epoch FROM now() - j.scheduled_at)::float8",
                     &[&queue, &i64::from(limit), &worker],
                 )
                 .await
@@ -153,6 +154,7 @@ impl Store for PgStore {
                     attempt: r.get(4),
                     max_attempts: r.get(5),
                     keep_unique: r.get(6),
+                    waited: wait(Some(r.get(7))).unwrap_or_default(),
                 })
                 .collect())
         })
