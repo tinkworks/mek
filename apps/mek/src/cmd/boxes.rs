@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use base64::Engine as _;
 use http::{HeaderValue, Method, header};
-use mek_client::{ClientOptions, HttpClient};
+use mek_client::{ClientOptions, HttpClient, Response};
+use mek_core::clock::Clock;
+use mek_core::retry::Sleeper;
 use serde_json::{Value, json};
 
 mod trace;
@@ -194,6 +196,33 @@ fn no_run(body: &[u8]) -> bool {
         == Some(true)
 }
 
+/// How long the command line waits for a mek that restarts: one that takes over from a mek that crashed waits 3 minutes
+/// before it acts (docs/hosting.md, "Handover").
+const RESTART: Duration = Duration::from_mins(5);
+
+/// Makes `ask`, which changes nothing at mek, until mek answers it: while one mek hands over to the next, nothing
+/// answers, or the one that does can't say yet (a 5xx). The last answer or error once [`RESTART`] has passed.
+async fn across_restart<S, F>(clock: &dyn Clock, sleeper: &S, mut ask: impl FnMut() -> F) -> Result<Response, mek_client::Error>
+where
+    S: Sleeper,
+    F: Future<Output = Result<Response, mek_client::Error>>,
+{
+    let began = clock.now();
+    let mut said = false;
+    loop {
+        let answer = ask().await;
+        let again = answer.as_ref().map_or(true, |r| r.status.is_server_error());
+        if !again || clock.now().saturating_duration_since(began) >= RESTART {
+            return answer;
+        }
+        if !said {
+            said = true;
+            eprintln!("mek box: mek doesn't answer, perhaps for a deploy; the run goes on, and this waits for mek");
+        }
+        sleeper.sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Scans the working tree against its base and sends its blobs, as the daemon does.
 async fn send_tree(a: &RunArgs, began: Instant) -> anyhow::Result<Tree> {
     let worktree = match a.worktree.clone() {
@@ -278,7 +307,8 @@ async fn run_box(a: RunArgs) -> anyhow::Result<ExitCode> {
         "limit_secs": a.limit.as_secs(),
         "network": a.net,
     });
-    let headers = [(header::AUTHORIZATION, auth.clone()), (header::CONTENT_TYPE, HeaderValue::from_static("application/json"))];
+    let follow = (header::AUTHORIZATION, auth.clone());
+    let headers = [(header::AUTHORIZATION, auth), (header::CONTENT_TYPE, HeaderValue::from_static("application/json"))];
     let r = http.send(Method::POST, &format!("{server}/api/v1/box/runs"), &headers, Some(serde_json::to_vec(&body)?.into())).await?;
     if !r.status.is_success() {
         anyhow::bail!("mek answered {} for the run: {}", r.status, String::from_utf8_lossy(&r.body));
@@ -288,19 +318,31 @@ async fn run_box(a: RunArgs) -> anyhow::Result<ExitCode> {
     let asked = began.elapsed();
 
     let mut from = 0usize;
+    let mut lost = 0u64;
     let mut first_byte = None;
     let mut out = std::io::stdout();
     loop {
-        let url = format!("{server}/api/v1/box/runs/{run}/log?from={from}");
-        let r = http.send(Method::GET, &url, &[(header::AUTHORIZATION, auth.clone())], None).await?;
+        let url = format!("{server}/api/v1/box/runs/{run}/log?from={from}&lost={lost}");
+        let r = across_restart(&mek_core::clock::System, &mek_client::TokioSleeper, || {
+            http.send(Method::GET, &url, std::slice::from_ref(&follow), None)
+        })
+        .await?;
         if r.status == http::StatusCode::NOT_FOUND && no_run(&r.body) {
-            // Runs are followed in mek's memory: a deploy or a restart while one runs forgets it.
-            anyhow::bail!("mek no longer knows run {run}: it most likely restarted (a deploy) while the run went on. Run it again");
+            anyhow::bail!(
+                "mek no longer knows run {run}: it restarted without a record of it, or the run ended over an hour ago. Run it again"
+            );
         }
         anyhow::ensure!(r.status.is_success(), "mek answered {} for the log: {}", r.status, String::from_utf8_lossy(&r.body));
         let piece: Value = r.json()?;
         let text = |k: &str| piece.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
         let data = base64::engine::general_purpose::STANDARD.decode(text("data").as_bytes()).context("the log's piece isn't base64")?;
+        let now_lost = piece.get("lost").and_then(Value::as_u64).unwrap_or(0);
+        if now_lost != lost {
+            lost = now_lost;
+            if from > 0 {
+                eprintln!("mek box: mek stopped without warning, and some of the output is lost; the run goes on");
+            }
+        }
         if !data.is_empty() {
             first_byte.get_or_insert_with(|| began.elapsed());
             out.write_all(&data)?;
@@ -326,5 +368,47 @@ async fn run_box(a: RunArgs) -> anyhow::Result<ExitCode> {
                 _ => ExitCode::from(125),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::StatusCode;
+    use mek_core::clock::Fake;
+
+    /// A sleep that moves the fake clock.
+    struct Moves(Fake);
+
+    impl Sleeper for Moves {
+        fn sleep(&self, d: Duration) -> impl Future<Output = ()> + Send {
+            self.0.advance(d);
+            std::future::ready(())
+        }
+    }
+
+    fn answer(status: StatusCode) -> Response {
+        Response { status, version: http::Version::HTTP_11, headers: http::HeaderMap::new(), body: bytes::Bytes::new() }
+    }
+
+    /// Asks a mek that answers with `status` from the nth ask on and a 503 before: how it ended, and after how long.
+    async fn asked(nth: u32, status: StatusCode) -> (StatusCode, Duration) {
+        let moves = Moves(Fake::at_unix(0));
+        let mut asks = 0;
+        let got = across_restart(&moves.0, &moves, || {
+            asks += 1;
+            let status = if asks < nth { StatusCode::SERVICE_UNAVAILABLE } else { status };
+            std::future::ready(Ok(answer(status)))
+        });
+        let status = got.await.expect("an answer").status;
+        (status, moves.0.unix())
+    }
+
+    #[tokio::test]
+    async fn a_follower_waits_for_a_mek_that_restarts_and_takes_a_plain_no_at_once() {
+        assert_eq!(asked(1, StatusCode::OK).await, (StatusCode::OK, Duration::ZERO));
+        assert_eq!(asked(200, StatusCode::OK).await, (StatusCode::OK, Duration::from_secs(199)), "over a whole handover");
+        assert_eq!(asked(1, StatusCode::NOT_FOUND).await, (StatusCode::NOT_FOUND, Duration::ZERO), "a run nobody knows");
+        assert_eq!(asked(u32::MAX, StatusCode::OK).await, (StatusCode::SERVICE_UNAVAILABLE, RESTART), "not for ever");
     }
 }

@@ -105,6 +105,9 @@ and no wait.
   so this has to be live before the deploy strategy changes, and again after a rollback past it.
 - A `mek job` asks for its seat and spec for up to 3 minutes, as it does for its report.
 
+A box run goes on over a handover: once nothing reaches the old one's routes it stores the runs' logs, for at most 3 s and
+before it releases, and the new one goes on with them when it holds ([boxes.md](boxes.md#over-a-deploy)).
+
 Before it asks to hold, a new machine fills its git mirrors from object storage, for at most 3 minutes, when
 [they are kept there](#the-mirrors-in-object-storage): that writes only its own disk.
 
