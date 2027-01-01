@@ -197,8 +197,18 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
     a level granted where GitHub can't be asked (below): refused when above stranger, and never bound to the
     first delivery that comes with the login, which could be the login's next holder.
 
-  Nothing in production reads a level for a delivery yet; the first one to do so reads it with
-  `trust::Store::level_of_account`.
+  A delivery can't read a level by login: the receiver is given `trust::AccountStore`, whose two calls
+  (`found` and `level_of_account`) take accounts with their ids, and not `trust::Store`, which also reads by login
+  (mek#540). Founding is the only thing a delivery does with the ladder today. These reads stay by login:
+  - The level of a token's holder, in the people, transfer and vouch routes and in the stores' own steps: a token
+    names a login and no account (below).
+  - The level of the person a request names (the subject of a change, a transfer, a vouch or a report), and the list
+    of everyone: the ladder is keyed by login. Raising that person, or making them the owner, checks the id
+    where GitHub can be asked.
+  - An agent's level, `agent@person`, which is no GitHub account.
+
+  The people routes take no signed-in session. A session's role in a tenant is the mek account's, by its own id
+  ([accounts.md](accounts.md)), and acting on GitHub as yourself uses GitHub's own rights: neither reads the ladder.
 
   **A grant binds the grantee (mek#540).** When a route raises a person's level, or a transfer is accepted, mek
   asks GitHub who has the login (`GET /orgs/{org}/installation` or `/users/{username}/installation` for the

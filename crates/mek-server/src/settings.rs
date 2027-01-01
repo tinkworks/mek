@@ -470,6 +470,14 @@ async fn change(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option
         Err(StoreError::Taken) => {
             return refuse(StatusCode::CONFLICT, "taken", format!("that value of `{}` can't be used: choose another", key.name()));
         }
+        // The same for the shared grotz's name, which is a secret: the answer doesn't say what the name is of.
+        Err(StoreError::NotClaimed) => {
+            let why = format!(
+                "that value of `{}` isn't this owner's: mek claims it once it makes the app, or its operator assigns it",
+                key.name()
+            );
+            return refuse(StatusCode::CONFLICT, "not_claimed", why);
+        }
         Err(e) => return store_failed(&e),
     };
     if let Some(e) = &logged {
@@ -609,14 +617,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tenants_grotz_is_an_app_named_grotz_that_no_other_tenant_holds() {
-        let (app, _) = app();
+    async fn a_tenants_grotz_is_an_app_claimed_for_it_that_no_other_tenant_holds() {
+        let store = Arc::new(MemStore::new());
+        let api = SettingsApi::new(tokens(), store.clone());
+        let app = crate::router(AppState::new(Config { settings: Some(api), ..Config::default() }));
         let put = |owner: &'static str, token: &'static str, value: &'static str| {
             let app = app.clone();
             async move {
                 call(&app, "PUT", &format!("/api/owners/{owner}/settings/grotz"), Some(token), &json!({ "value": value }).to_string()).await
             }
         };
+        // Writing a name doesn't make it the tenant's.
+        let (status, body) = put("acme", ALICE, "grotz-acme").await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("not_claimed")));
+        let claim = mek_settings::store::Claim::grotz(&Scope::tenant("acme").expect("a tenant"), "grotz-acme").expect("a claim");
+        store.claim(&claim, 1).await.expect("claimed");
         let (status, body) = put("acme", ALICE, "grotz-acme").await;
         assert_eq!(
             (status, body["setting"]["value"].as_str(), body["setting"]["source"].as_str()),
