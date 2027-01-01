@@ -855,7 +855,17 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         handoff::restore(h, t).await?;
         phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
     }
-    prepare(spec, dir, t.home, t.host, t.mek).await?;
+    let prepared = prepare(spec, dir, t.home, t.host, t.mek).await;
+    match prepared {
+        Err(why) if restored.is_some() && cache.is_some_and(|c| c.crates) => {
+            fetching::say(t, format!("mek job: {why:#}\nmek job: once more, without the restored crates\n")).await;
+            // All of cargo's home: what it unpacked from them, and the stamps that say the fetch is done.
+            t.host.end_job_processes();
+            remove_any(&t.home.join(".cargo"))?;
+            prepare(spec, dir, t.home, t.host, t.mek).await?;
+        }
+        prepared => prepared?,
+    }
     if let Some(cache) = cache {
         let saving = Instant::now();
         let save = match kept {
@@ -873,13 +883,13 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
     Ok(())
 }
 
-/// Checks the crates a restore brought against the `Cargo.lock` in `dir`, and says so; whether they are of use. When they
-/// can't be checked all of them go, and the job downloads its own.
+/// Checks what a restore brought, its crates against the `Cargo.lock` in `dir`, and says so; whether it is of use. When it
+/// can't be checked all of it goes, and the job downloads its own.
 async fn check_crates(cache: &mek_machines::fetch::Cache, dir: &Path, t: &Tools<'_>) -> anyhow::Result<bool> {
-    let checked = crates::keep_named(t.home, &dir.join("Cargo.lock"));
+    let checked = crates::tidy(t.home).and_then(|()| crates::keep_named(t.home, &dir.join("Cargo.lock")));
     let line = match &checked {
         Ok((stayed, went)) => format!("mek job: {stayed} restored crates are as Cargo.lock names them, {went} others removed\n"),
-        Err(why) => format!("mek job: the restored crates can't be checked, so none is used: {why:#}\n"),
+        Err(why) => format!("mek job: the restored crates are of no use, so none is used: {why:#}\n"),
     };
     if checked.is_err() {
         for p in cache.paths.iter().filter(|p| mek_machines::fetch::inside(p)) {

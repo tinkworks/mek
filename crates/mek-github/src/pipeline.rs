@@ -1384,7 +1384,7 @@ pub(crate) struct Context<'a> {
 }
 
 /// How long the signed `HEAD` that asks for a partitioned `test()`'s archive is good: it is used at once.
-const HEAD_LIFE: std::time::Duration = std::time::Duration::from_mins(5);
+pub(crate) const HEAD_LIFE: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// `path` below the workspace `dir`, or at the root when `dir` is empty.
 pub(crate) fn join(dir: &str, path: &str) -> String {
@@ -1595,15 +1595,17 @@ impl Context<'_> {
             Some(self.spec(&job.function, &job.arguments, command))
         };
         let Some(cache) = spec.cloned().or_else(made).and_then(|spec| spec.fetch.cache) else { return false };
+        if cache.crates {
+            return self.crates_kept(bucket, &cache.key, &job.arguments).await.unwrap_or_else(|why| {
+                tracing::warn!(why, function = job.function, "asking whether main's crates are kept");
+                true
+            });
+        }
         let (manifest, parts) = fetch::cache_looks(bucket, &self.repository, fetch::Level::Main, &cache.key, self.clock.unix(), HEAD_LIFE);
         let whole = async {
             let Some(manifest) = self.presence.text(manifest).await? else { return Ok(false) };
             // One that doesn't read, or a part that is gone, is a cache no job can restore: the job writes it again.
             let Ok(lengths) = fetch::parse_manifest(&manifest, cache.part_bytes) else { return Ok(false) };
-            // One name for every `Cargo.lock`: what is there may be of an earlier one.
-            if cache.crates && !self.crates_are_of(&manifest, &job.arguments).await.map_err(|e| e.to_string())? {
-                return Ok(false);
-            }
             for part in parts.into_iter().take(lengths.len()) {
                 if !self.presence.present(part).await? {
                     return Ok(false);
@@ -2121,7 +2123,7 @@ impl Context<'_> {
             let why = if when_false(&job) {
                 "`when` is false, so mek did no work for this call."
             } else if kept {
-                "Main's cache already holds what this call would write for pull requests, so mek did no work for it."
+                "Main's cache already holds what this call would write for pull requests, or mek tried to write it, so mek did no work for it."
             } else if self.unpushed {
                 "These files aren't pushed, and this call's work starts at the push."
             } else {

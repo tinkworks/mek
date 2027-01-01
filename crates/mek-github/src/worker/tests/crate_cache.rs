@@ -10,12 +10,26 @@ use std::sync::Arc;
 /// machine, one of another workspace's, one that downloads none.
 const PROGRAM: &str = "await Promise.all([format(), lint(), test(), check({ workspace: \"desktop\" })]);";
 
+/// A store with this manifest, and every part.
+struct Says(Option<String>);
+impl crate::archive::Presence for Says {
+    fn present(&self, _url: String) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
+        Box::pin(std::future::ready(Ok(true)))
+    }
+
+    fn text(&self, _url: String) -> futures_util::future::BoxFuture<'static, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Ok(self.0.clone())))
+    }
+}
+
 fn app(machines: &Arc<Machined>, program: &str, repositories: &str) -> (App, Arc<mek_runs::MemStore>) {
     let (mut app, store) = main_app(machines);
     for at in [sha(3), sha(9)] {
         app.github.file_at(&at, crate::pipeline::FILE, program);
     }
     app.github.lock_at(&sha(3), &lockfile("three"));
+    app.github.file_at(&sha(3), "desktop/Cargo.lock", "version = 4\n");
+    app.worker.presence = Some(Arc::new(Says(None)));
     app.worker.crate_cache = crate::crate_cache::parse(repositories).expect("names");
     (app, store)
 }
@@ -31,10 +45,10 @@ fn object(url: &str) -> &str {
     url.split('?').next().unwrap_or_default()
 }
 
-/// A pull request's jobs and a merge group's have no URL that writes, and read what main's run writes: one job of it for
+/// A pull request's jobs have no URL that writes, and read what main's run writes: one job of it for
 /// each workspace, made clean. The other calls of main's run stay left out.
 #[tokio::test]
-async fn only_mains_run_writes_crates_and_every_other_run_reads_them() {
+async fn mains_run_writes_crates_and_a_pull_requests_reads_them() {
     let machines = passing();
     let (app, store) = app(&machines, PROGRAM, "Octo/Repo");
     app.deliver_push("refs/heads/trunk");
@@ -66,16 +80,6 @@ async fn only_mains_run_writes_crates_and_every_other_run_reads_them() {
 /// Main's run starts a machine for the crates only when what is kept is of another `Cargo.lock`, or isn't there.
 #[tokio::test]
 async fn mains_run_keeps_crates_again_only_for_another_lockfile() {
-    struct Says(Option<String>);
-    impl crate::archive::Presence for Says {
-        fn present(&self, _url: String) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
-            Box::pin(std::future::ready(Ok(true)))
-        }
-
-        fn text(&self, _url: String) -> futures_util::future::BoxFuture<'static, Result<Option<String>, String>> {
-            Box::pin(std::future::ready(Ok(self.0.clone())))
-        }
-    }
     let of = |lock: &str| Some(manifest_of_lock(&[5], &lock_digest(lock.as_bytes())));
     for (kept, machines_started) in [(of(&lockfile("three")), 0), (of(&lockfile("two")), 1), (Some(manifest(&[5])), 1), (None, 1)] {
         let machines = passing();
@@ -84,7 +88,34 @@ async fn mains_run_keeps_crates_again_only_for_another_lockfile() {
         app.deliver_push("refs/heads/trunk");
         app.work().await;
         assert_eq!(mek_core::clock::lock(&machines.specs).len(), machines_started, "{kept:?}");
+        // The next push, with the store as it was: the save failed, and isn't tried again for the same lockfile.
+        app.github.move_branch("trunk", &sha(0x31));
+        app.github.file_at(&sha(0x31), crate::pipeline::FILE, "await lint(); await test();");
+        app.github.lock_at(&sha(0x31), &lockfile("three"));
+        app.deliver_push("refs/heads/trunk");
+        app.work().await;
+        assert_eq!(mek_core::clock::lock(&machines.specs).len(), machines_started, "{kept:?}: the push after");
     }
+}
+
+/// A merge group's job reads main's crates and has no URL that writes.
+#[tokio::test]
+async fn a_merge_group_reads_mains_crates_and_writes_none() {
+    let machines = passing();
+    let (app, _) = app(&machines, "await shellTest();", "octo/repo");
+    // The group runs the base's pipeline: it asks for what the pull request's run has no answer to.
+    app.github.file_at(&sha(3), crate::pipeline::FILE, "await lint();");
+    app.github.main_line(&[sha(3), sha(0x30)]);
+    app.github.lock_at(&sha(0x30), &lockfile("three"));
+    app.github.same_tree(&sha(9), &sha(0x30));
+    app.deliver("opened");
+    app.work().await;
+    app.deliver_group_of(5);
+    app.work().await;
+    let group = with_crates(&machines);
+    assert_eq!(group.len(), 1, "the group's lint");
+    assert!(group[0].1.put.is_none() && !group[0].1.clean, "{:?}", group[0].1);
+    assert!(object(&group[0].1.levels[0].manifest).contains("/fetch/octo/repo/main/crates-"));
 }
 
 /// A check that `together` would run beside others gets a machine of its own when main keeps its crates: theirs saves none.

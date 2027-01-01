@@ -321,16 +321,44 @@ pub const CRATE_PATHS: [&str; 3] = [".cargo/git/db", ".cargo/registry/cache", ".
 pub fn crates(bucket: &Bucket, repository: &str, workspace: &str, main: bool, now: Duration, life: Duration) -> Cache {
     let name = digest::digest(&digest::SHA256, format!("mek crates {FORMAT}\n{workspace:?}\n").as_bytes());
     let key = format!("crates-{}", hex(name.as_ref()));
-    let object = object(repository, Level::Main, &key);
+    let name = object(repository, Level::Main, &key);
+    let signed = |method: &str| Object {
+        manifest: bucket.presign(method, &format!("{name}.manifest"), now, life),
+        parts: SLOTS.chars().map(|slot| bucket.presign(method, &crates_part(&name, slot), now, life)).collect(),
+    };
     Cache {
-        levels: if main { Vec::new() } else { vec![signed(bucket, "GET", &object, now, life)] },
-        put: main.then(|| signed(bucket, "PUT", &object, now, life)),
+        levels: if main { Vec::new() } else { vec![signed("GET")] },
+        put: main.then(|| signed("PUT")),
         part_bytes: PART_BYTES,
         paths: CRATE_PATHS.iter().map(|p| (*p).to_owned()).collect(),
         clean: main,
         crates: true,
         key,
     }
+}
+
+/// The first digits a [`lock_digest`] can have. Crates are one part, named by its lock's: the parts of two lockfiles whose
+/// saves interleave have names of their own, a reader has a URL for each without knowing the lock, and no more than these are kept.
+const SLOTS: &str = "0123456789abcdef";
+
+fn crates_part(name: &str, slot: char) -> String {
+    format!("{name}.{slot}.tar.zst")
+}
+
+impl Object {
+    /// The object with the one part that holds the crates of the `Cargo.lock` whose [`lock_digest`] is `lock`.
+    #[must_use]
+    pub fn of_lock(&self, lock: &str) -> Option<Object> {
+        let part = self.parts.get(SLOTS.find(lock.chars().next()?)?)?;
+        Some(Object { manifest: self.manifest.clone(), parts: vec![part.clone()] })
+    }
+}
+
+/// [`cache_looks`] for the crates under `key` of the `Cargo.lock` whose [`lock_digest`] is `lock`.
+pub fn crates_looks(bucket: &Bucket, repository: &str, key: &str, lock: &str, now: Duration, life: Duration) -> (String, Vec<String>) {
+    let name = object(repository, Level::Main, key);
+    let part = lock.chars().next().map(|slot| bucket.presign("HEAD", &crates_part(&name, slot), now, life));
+    (bucket.presign("GET", &format!("{name}.manifest"), now, life), part.into_iter().collect())
 }
 
 /// What a manifest names a `Cargo.lock` by: the SHA-256 of its bytes.
@@ -599,7 +627,11 @@ mod tests {
         let pull = of("o/r", "", false);
         assert!(main.clean && main.levels.is_empty(), "main keeps what it downloaded itself: {main:?}");
         assert!(pull.put.is_none() && !pull.clean, "{pull:?}");
-        let written = object(main.put.as_ref().expect("main writes"));
+        let put = main.put.as_ref().expect("main writes");
+        let written = object(put);
+        let part = |lock: &str| put.of_lock(lock).expect("a part").parts;
+        assert!(part("3f").len() == 1 && part("3f")[0].contains(".3.tar.zst?") && part("3f") != part("4f"), "{:?}", part("3f"));
+        assert!(put.of_lock("").is_none() && put.of_lock("x").is_none());
         assert!(written.contains("/fetch/o/r/main/crates-"), "{written}");
         assert_eq!(pull.levels.iter().map(object).collect::<Vec<_>>(), std::slice::from_ref(&written), "what main wrote, and nothing else");
         for other in [of("o/private", "", false), of("o/r", "desktop", false)] {

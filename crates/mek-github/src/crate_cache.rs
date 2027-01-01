@@ -6,15 +6,15 @@
 //! that writes. docs/machines.md, "Crates and git dependencies".
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mek_core::clock::lock;
-use mek_machines::fetch;
+use mek_machines::{fetch, store::Bucket};
 use serde_json::Value;
 
-use crate::api::{Error, File};
+use crate::api::File;
 use crate::commands::{self, Command};
-use crate::pipeline::{Context, MAX_TEXT, join, options_of, place, workspace};
+use crate::pipeline::{Context, HEAD_LIFE, MAX_TEXT, join, options_of, place, workspace};
 
 /// The repositories a list names, `owner/name` separated by commas, in lower case. Empty: none.
 ///
@@ -32,11 +32,21 @@ pub fn parse(list: &str) -> Result<BTreeSet<String>, String> {
         .collect()
 }
 
+/// The `Cargo.lock` main's run last started a job to keep the crates of, by the copy's key, since mek started: saving that
+/// fails isn't tried again at every push, only for another lockfile or after a restart.
+pub(crate) type Tried = Arc<Mutex<BTreeMap<String, String>>>;
+
 /// The crate cache of one run.
-#[derive(Default)]
 pub(crate) struct Crates {
+    tried: Tried,
     /// In main's own run, the call that writes each workspace's: the first that asked.
     writers: Mutex<BTreeMap<String, String>>,
+}
+
+impl Crates {
+    pub(crate) fn new(tried: Tried) -> Crates {
+        Crates { tried, writers: Mutex::default() }
+    }
 }
 
 /// Whether `command`, called with `arguments`, gains from kept crates: it runs on mek's own machines, downloads the crates
@@ -72,13 +82,24 @@ impl Context<'_> {
         *lock(&crates.writers).entry(workspace).or_insert_with(|| call.clone()) == call
     }
 
-    /// Whether the crates whose manifest is `manifest` are of main's own `Cargo.lock`, so there is nothing new to keep.
-    pub(crate) async fn crates_are_of(&self, manifest: &str, arguments: &Value) -> Result<bool, Error> {
-        let path = join(&workspace(arguments).unwrap_or_default(), "Cargo.lock");
-        Ok(match self.file("reading Cargo.lock", self.merge, &path, MAX_TEXT).await? {
-            File::Bytes(bytes) => fetch::manifest_lock(manifest) == Some(fetch::lock_digest(&bytes).as_str()),
-            File::Missing | File::TooLarge => false,
-        })
+    /// Whether main's run has no crates to keep under `key`: the copy is of main's `Cargo.lock`, a job was started for that
+    /// one already, or there is no telling, when another push is soon enough.
+    pub(crate) async fn crates_kept(&self, bucket: &Bucket, key: &str, arguments: &Value) -> Result<bool, String> {
+        let Some(crates) = &self.crates else { return Ok(true) };
+        let path = join(&workspace(arguments)?, "Cargo.lock");
+        let digest = match self.file("reading Cargo.lock", self.merge, &path, MAX_TEXT).await.map_err(|e| e.to_string())? {
+            File::Bytes(bytes) => fetch::lock_digest(&bytes),
+            File::Missing | File::TooLarge => return Ok(true),
+        };
+        let (manifest, parts) = fetch::crates_looks(bucket, &self.repository, key, &digest, self.clock.unix(), HEAD_LIFE);
+        let manifest = self.presence.text(manifest).await?;
+        let mut whole = manifest.is_some_and(|text| fetch::manifest_lock(&text) == Some(digest.as_str()));
+        for part in parts {
+            whole = whole && self.presence.present(part).await?;
+        }
+        // The workspace's key is the same in each repository.
+        let tried = lock(&crates.tried).insert(format!("{} {key}", self.repository), digest.clone());
+        Ok(whole || tried == Some(digest))
     }
 }
 

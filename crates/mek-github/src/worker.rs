@@ -88,6 +88,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         places: std::collections::BTreeMap::new(),
         fetch_cache: None,
         crate_cache: std::collections::BTreeSet::new(),
+        crates_tried: crate::crate_cache::Tried::default(),
         presence: None,
         grotz: None,
         trust: None,
@@ -150,6 +151,7 @@ pub struct Worker<S> {
     fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
     /// The repositories whose crates and git dependencies are kept there, `owner/name` in lower case.
     crate_cache: std::collections::BTreeSet<String>,
+    crates_tried: crate::crate_cache::Tried,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
@@ -1033,7 +1035,10 @@ impl<S: Sleeper> Worker<S> {
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
-            crates: self.crate_cache.contains(&job.repository.to_string().to_ascii_lowercase()).then(Default::default),
+            crates: self
+                .crate_cache
+                .contains(&job.repository.to_string().to_ascii_lowercase())
+                .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
             grotz: self.grotz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),
