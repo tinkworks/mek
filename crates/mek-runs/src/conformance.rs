@@ -3,7 +3,7 @@
 
 use crate::{
     Answer, Boot, Call, Commit, Ending, Error, Held, Inputs, Job, JobId, LocalAnswer, MAX_ATTEMPTS, MAX_JOBS, NewRun, Opened, Outcome,
-    Repository, Run, RunId, Scope, Seen, Source, Store, Timing,
+    Repository, Run, RunId, Scope, Seen, Source, Store, Timing, Trace,
 };
 use mek_core::random::{Pcg32, Random as _};
 use serde_json::{Value, json};
@@ -69,6 +69,7 @@ pub async fn run_all(s: Arc<dyn Store>) {
             a_run_has_a_limit_of_jobs(&*s),
             work_that_begins_again_has_new_inputs(&*s),
             timing_round_trips(&*s),
+            each_attempts_trace_is_kept(&*s),
             what_a_job_started_is_kept_per_attempt(&*s),
             a_job_names_its_run_and_whether_it_goes_on(&*s),
             the_runs_at_a_commit_are_listed(&*s),
@@ -768,6 +769,34 @@ pub async fn timing_round_trips(s: &dyn Store) {
     assert_eq!(s.record_timing(held.run(), Timing::default()).await, Ok(false), "a later write loses");
     assert_eq!(s.record_timing(RunId::MAX, timing.clone()).await, Ok(false), "no run, no timing");
     assert_eq!(seen(s, held.run()).await.0.timing, Some(timing), "the first timing stays");
+}
+
+/// Each attempt at a run keeps its own trace, whole and in order, also after the run has ended. The same one again is no
+/// new attempt.
+pub async fn each_attempts_trace_is_kept(s: &dyn Store) {
+    let trace = |end: i64| {
+        let mut trace = Trace::new("push to verdict", 1_700_000_000_000);
+        let plan = trace.record(trace.root(), "plan", 1_700_000_000_000, 1_700_000_000_250);
+        trace.note(plan, "merge_polls", 3);
+        trace.own(trace.root(), 2);
+        trace.close(trace.root(), 1_700_000_000_000 + end);
+        trace
+    };
+    let (first, second) = (trace(300), trace(900));
+    let held = opened(s, &about("conformance/trace", Scope::Pull(5), 1)).await;
+    let other = opened(s, &about("conformance/trace", Scope::Pull(6), 1)).await;
+    let run = held.run();
+    assert_eq!(s.traces(run).await, Ok(vec![]));
+    assert_eq!(s.record_trace(run, &first).await, Ok(1));
+    s.end(held, Ending::Done, "").await.expect("end");
+    assert_eq!(s.record_trace(run, &second).await, Ok(2));
+    assert_eq!(s.record_trace(run, &first).await, Ok(1), "its reply was lost");
+    assert_eq!(s.record_trace(other.run(), &second).await, Ok(1), "each run counts its own");
+    assert_eq!(s.traces(run).await, Ok(vec![first.clone(), second]));
+    let open = Trace::new("push to verdict", 0);
+    assert!(matches!(s.record_trace(run, &open).await, Err(Error::Refused(_))), "an open span");
+    assert!(matches!(s.record_trace(RunId::MAX, &first).await, Err(Error::Refused(_))), "no run");
+    assert_eq!(s.traces(RunId::MAX).await, Ok(vec![]));
 }
 
 /// What a job started outside mek is kept per attempt: the first note stays, a later start of mek reads it,

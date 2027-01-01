@@ -762,15 +762,16 @@ route. The labels are the four fixed names below, never a repository, a pull req
 | `jobs` | the pipeline's program starts | its jobs answered (reused or computed) |
 | `checks` | the jobs answered | the `mek` verdict, with every job in its summary, posted |
 
-The push to the delivery's receipt is `mek_webhook_delivery_seconds`. A retry after a failure counts
-in `plan`, `jobs` or `checks`, not `queue`: the clock for `queue` stops at the first take-up. A run
-that another mek already ended has no parts here.
+The push to the delivery's receipt is `mek_webhook_delivery_seconds`. The time of a failed
+try counts in the part it was in, added to the next try's. The wait between two tries is in no part: it is
+the span `retry`. A run that another mek already ended has no parts here.
 
 The parts are the spans of the run's trace (`mek_runs::trace`, #190), and the log line `push to
 verdict` prints that tree for each verdict. Whatever time in a span its children don't cover is
 `mek_unattributed_seconds{span=...}`: the owner's rule is that every millisecond of a run is
 attributed (#189), so anything above the first bucket there is a gap to name. Its labels are mek's own
-span names.
+span names. `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
+attempt at a run, main's own runs included; an attempt that a stopping mek left in the middle has none.
 
 Per-repository numbers are not yet measured: the labels carry no repository, so a per-repository
 table needs another way to read them.
