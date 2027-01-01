@@ -3200,8 +3200,7 @@ mod server {
         ] {
             let mut rt = open_at((1440.0, 900.0), Page::Repositories);
             let mut all = repositories();
-            all.repositories[0].mirror =
-                Some(wire::Mirror { state: state.into(), failing, failed_in_a_row: 3, ..Default::default() });
+            all.repositories[0].mirror = Some(wire::Mirror { state: state.into(), failing, failed_in_a_row: 3, ..Default::default() });
             answer(&mut rt, body(&all));
             assert!(texts(&rt).contains(said), "{said}: {}", texts(&rt));
         }
@@ -3310,7 +3309,9 @@ mod server {
         let screens = [
             (
                 Page::Repositories,
-                body(&wire::Repositories { repositories: vec![wire::Repository { name: repo.clone(), latest: named.clone(), mirror: None }] }),
+                body(&wire::Repositories {
+                    repositories: vec![wire::Repository { name: repo.clone(), latest: named.clone(), mirror: None }],
+                }),
             ),
             (Page::Runs { repo: repo.clone() }, body(&wire::Runs { runs: vec![named.clone()], next: Some(1) })),
             (

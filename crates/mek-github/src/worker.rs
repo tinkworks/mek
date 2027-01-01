@@ -11,7 +11,7 @@ use crate::lock::{Conclusion, Judge, Verdict};
 use crate::pipeline::{self, VERDICT};
 use crate::queue::{Job, Kind, PullJob, Queue};
 use crate::settings::Settings;
-use crate::stages::{self, Stages};
+use crate::stages::Stages;
 use crate::time;
 use crate::webhook::Receiver;
 use mek_core::clock::SharedClock;
@@ -742,13 +742,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Group(group) => (group.candidate.made, group.receipt),
             Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => (None, 0),
         };
-        let change = subject.change.clone();
-        let (mirror, no_mirror) = match self.run_mirror(github, job, files).await {
-            Ok(mirror) => (mirror, None),
-            Err(why) => (None, Some(why)),
-        };
-        // Shares what the run's reads note.
-        let read_from = mirror.clone();
+        let mirror = self.run_mirror(github, job, files).await;
         let nap = |wait| -> futures_util::future::BoxFuture<'_, ()> { Box::pin(self.retry.sleeper().sleep(wait)) };
         let workflows = crate::actions::Workflows {
             github: &self.github,
@@ -791,7 +785,7 @@ impl<S: Sleeper> Worker<S> {
             base: &files.base,
             merge: &files.merge,
             head: subject.head,
-            change,
+            change: subject.change.clone(),
             trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_file: std::sync::Mutex::new(None),
             released: crate::release::Gathered::default(),
@@ -801,7 +795,7 @@ impl<S: Sleeper> Worker<S> {
             clock: &*self.clock,
             repository: job.repository.to_string(),
             provenance: self.provenance.as_deref(),
-            mirror,
+            mirror: mirror.clone().ok().flatten(),
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
@@ -811,11 +805,7 @@ impl<S: Sleeper> Worker<S> {
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
-        let fell_back = no_mirror.or_else(|| read_from.as_ref().and_then(crate::mirrored::Mirror::fell_back));
-        if let Some(why) = fell_back {
-            // Kept with the run's trace, where the app reads it.
-            stages.note(stages::MIRROR_FALLBACK, why);
-        }
+        let fell_back = mirror::note_fallback(mirror, stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
         ran.map(|(run, timing)| (run.id, Some(timing), fell_back))

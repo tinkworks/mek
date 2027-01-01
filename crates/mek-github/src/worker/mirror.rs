@@ -26,6 +26,22 @@ async fn mirrored(store: &Arc<mek_git::Store>, name: &mek_git::Name) -> bool {
 pub(super) const NO_MIRROR: &str = "mek has no git mirror of this repository yet, so this run read its files from GitHub's API.";
 const NOT_FETCHED: &str = "mek's git mirror couldn't fetch this run's commits, so this run read its files from GitHub's API.";
 
+/// Why a run read from GitHub's API although mek keeps mirrors, if it did: it had none to read, or a read of the one
+/// it had failed. Noted on the run's trace, where the app reads it.
+pub(super) fn note_fallback(
+    mirror: Result<Option<crate::mirrored::Mirror>, &'static str>,
+    stages: &crate::stages::Stages,
+) -> Option<&'static str> {
+    let why = match mirror {
+        Ok(mirror) => mirror.and_then(|mirror| mirror.fell_back()),
+        Err(why) => Some(why),
+    };
+    if let Some(why) = why {
+        stages.note(crate::stages::MIRROR_FALLBACK, why);
+    }
+    why
+}
+
 /// How often a mirror is fetched and published again after someone else changed the manifest first.
 const PUBLISH_TRIES: usize = 3;
 

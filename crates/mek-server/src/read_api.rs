@@ -76,7 +76,7 @@ pub(crate) async fn repositories(_: SignedIn, State(state): State<AppState>) -> 
     };
     // Without a turn for git, the list comes all the same, without the mirrors.
     let mirrors = match &state.0.code {
-        Some(code) => code.mirrors().await.map(|all| all.mirrors).unwrap_or_default(),
+        Some(code) => code.mirrors().await.map_or_else(Vec::new, |all| all.mirrors),
         None => Vec::new(),
     };
     let repositories = newest

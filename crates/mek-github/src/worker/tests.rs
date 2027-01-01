@@ -4257,7 +4257,7 @@ async fn a_run_that_read_from_the_api_says_so() {
     let summary = app.github.checks().pop().expect("a check")["output"]["summary"].as_str().unwrap_or_default().to_owned();
     assert!(summary.starts_with("mek has no git mirror of this repository yet"), "{summary}");
     let traces = app.worker.runs.traces(1).await.expect("traces");
-    let noted = traces.iter().flat_map(|trace| trace.spans()).find_map(|(_, s)| s.attributes.get(crate::MIRROR_FALLBACK));
+    let noted = traces.iter().flat_map(mek_runs::Trace::spans).find_map(|(_, s)| s.attributes.get(crate::MIRROR_FALLBACK));
     assert!(noted.is_some_and(|why| summary.starts_with(why.as_str())), "{noted:?}");
 }
 

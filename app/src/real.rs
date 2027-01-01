@@ -809,8 +809,7 @@ fn repositories(real: &Real, all: &wire::Repositories, p: &Pal) -> El {
     let mut c = col().key("real-repositories").w_full().gap(ui::sp::X1);
     for r in &all.repositories {
         let run = &r.latest;
-        let line =
-            joined([Some(run.what.clone()), Some(run.title.clone()), ago(real.now_ms, run.started_ms), r.mirror.as_ref().map(copy)]);
+        let line = joined([Some(run.what.clone()), Some(run.title.clone()), ago(real.now_ms, run.started_ms), r.mirror.as_ref().map(copy)]);
         c = c.child(link(format!("repo-{}", r.name), &run.conclusion, r.name.clone(), line, Page::Runs { repo: r.name.clone() }, p));
     }
     c
