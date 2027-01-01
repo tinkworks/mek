@@ -21,7 +21,10 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: The one job to run, rust or policy. Empty runs all.
+        description: The one job to run. Empty runs all.
+        type: choice
+        default: ""
+        options: ["", rust, policy]
       ref:
         description: The full commit id to test. Empty means the branch's newest.
       test:
@@ -209,9 +212,11 @@ jobs:
 
   # The one check to require: red unless each check the plan needs passed. A red push to main also
   # lists the merges since the last green one, and how to find the one that broke it.
-  # Not for a run of one job: that run's own conclusion is the job's.
+  # A run of one job has another name here: a green one must never pass for the required check. It only says that
+  # the job ran, so the run's conclusion is the job's.
   ci:
-    if: ${{ always() && !inputs.job }}
+    name: ${{ inputs.job && 'one job' || 'ci' }}
+    if: always()
     needs: [rust, policy]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -224,7 +229,12 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 2
-      - run: scripts/ci/verdict.sh result
+      - if: inputs.job
+        run: jq -e 'any(.[]; .result == "success")' <<<"$NEEDS"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+      - if: ${{ !inputs.job }}
+        run: scripts/ci/verdict.sh result
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}

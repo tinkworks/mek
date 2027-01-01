@@ -1147,7 +1147,7 @@ fn a_fork_reaches_no_secret_and_no_environment() {
 }
 
 /// mek starts `ci.yml` with these inputs when main is red, and reads the run's name back (`bisect.rs` in mek-github).
-/// A run of one job leaves out the job `ci`, so that the run's conclusion is the job's.
+/// A run of one job never posts the check `ci`: a green one would pass for the required check.
 #[test]
 fn ci_takes_the_bisects_inputs_and_names_its_runs() {
     let ci = repo_file(".github/workflows/ci.yml");
@@ -1159,7 +1159,7 @@ fn ci_takes_the_bisects_inputs_and_names_its_runs() {
         "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
         "    if: ${{ !inputs.job || inputs.job == 'rust' }}",
         "    if: ${{ !inputs.job || inputs.job == 'policy' }}",
-        "    if: ${{ always() && !inputs.job }}",
+        "    name: ${{ inputs.job && 'one job' || 'ci' }}",
         "          sha: ${{ inputs.ref }}",
     ] {
         assert!(ci.lines().any(|l| l == line), "ci.yml lost: {line}");

@@ -300,7 +300,7 @@ The bisect of a red main (#40) starts by itself when a push's run of `ci.yml` on
 `workflow_run` event that ends one of its runs. The answer is a neutral check, `mek: red main`, on the red run's commit.
 mek stores nothing of it: the runs' names say what was tested. A repository opts in with four `workflow_dispatch`
 inputs (`bisect`, `job`, `ref`, `test`) and the `run-name` of this repository's `ci.yml`; `job` is the job's name as
-GitHub shows it. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
+GitHub shows it, and a choice, so that GitHub refuses one the workflow doesn't have. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
 tell: a job that fails at an older merge for another reason (a broken download) counts as failed there.
 
 Writing to Issues comes with the issue for a red
