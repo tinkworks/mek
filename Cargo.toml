@@ -207,6 +207,10 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# erk reads every log a test of mek-github masks: unoptimized, those tests take up to 30 s each.
+[profile.dev.package.erk-scan]
+opt-level = 3
+
 # The in-process Postgres the data-layer tests run on computes the whole time: unoptimized, the runs
 # store's contract took 202 s and takes 75 s optimized (2026-12-23, 4 cores, `cargo test -p mek --features postgres --test e2e runs_survive`).
 # With pgmem 0.2.1, `runs_survive_crashes_on_test_backend` took 8.9 and 9.6 s, and with 0.2.4, whose SELECTs look rows

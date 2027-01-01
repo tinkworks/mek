@@ -38,16 +38,7 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedClock, sleeper: S) -> (Receiver, Worker<S>) {
     let queue = Arc::new(Queue::default());
     let suites = Arc::new(crate::rerun::Remembered::default());
-    let github = Arc::new(Github {
-        http,
-        api: settings.api,
-        app_id: settings.app_id,
-        key: settings.key,
-        clock: clock.clone(),
-        tokens: crate::api::Tokens::default(),
-        answers: crate::api::Answers::default(),
-        budget: crate::api::Budget::default(),
-    });
+    let github = Arc::new(Github::new(http, settings.api, settings.app_id, settings.key, clock.clone()));
     let pulls = Arc::new(crate::pulls::PullReads::new(github.clone(), settings.repositories.clone()));
     let receiver = Receiver {
         secret: settings.webhook_secret,
@@ -56,6 +47,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         clock: clock.clone(),
         app_id: settings.app_id,
         suites: suites.clone(),
+        mirrors: mek_git::status::Watch::default(),
         founding: None,
         github: github.clone(),
         pulls,

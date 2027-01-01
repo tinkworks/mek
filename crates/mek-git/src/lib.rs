@@ -18,6 +18,9 @@
 //! **Reading for a person** ([`browse`]): refs, one directory, one file and a page of commits, each with a
 //! deadline and a cap on what git may print.
 //!
+//! **Whether a mirror is current** ([`status`]): every [`Store::fetch`] records how it ended, beside the pushes mek
+//! was told of.
+//!
 //! **One writer per repository.** Two fetches into the same repository at once can fail on git's ref
 //! locks; the caller runs one at a time per repository, as mek's worker does.
 #![deny(clippy::arithmetic_side_effects)]
@@ -25,6 +28,7 @@
 pub mod browse;
 pub mod manifest;
 pub mod remote;
+pub mod status;
 mod transfer;
 
 #[cfg(any(test, feature = "fake"))]
@@ -182,13 +186,20 @@ impl Fetched {
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    watch: status::Watch,
 }
 
 impl Store {
     /// The repositories under `root`, which mek's settings name (a Fly volume in production).
     #[must_use]
     pub fn new(root: PathBuf) -> Store {
-        Store { root }
+        Store { root, watch: status::Watch::default() }
+    }
+
+    /// What is known of the mirrors, shared by this store's clones.
+    #[must_use]
+    pub fn watch(&self) -> &status::Watch {
+        &self.watch
     }
 
     /// Where `name`'s bare repository is, whether or not it exists yet.
@@ -204,12 +215,26 @@ impl Store {
     }
 
     /// Brings `name`'s repository up to date with `remote`, creating it first if there is none. Blocks
-    /// for as long as git takes: call it off the async runtime.
+    /// for as long as git takes: call it off the async runtime. How it ended goes in [`Store::watch`], and a disk
+    /// that is [`status::DISK_WARNING`] percent full is logged as a warning.
     ///
     /// # Errors
     /// [`Error`]: git couldn't run or failed, or the directory couldn't be made. A fetch that failed
     /// leaves the refs as they were: git updates them only after the pack is in.
     pub fn fetch(&self, clock: &dyn Clock, name: &Name, remote: &str, token: Option<&Token>) -> Result<Fetched, Error> {
+        let begun = self.watch.begin(name);
+        let started = clock.now();
+        let fetched = self.fetch_unwatched(clock, name, remote, token);
+        let total = clock.now().saturating_duration_since(started);
+        let result = fetched.as_ref().map(|f| f.after.as_slice()).map_err(ToString::to_string);
+        self.watch.end(self, clock, name, &begun, total, result);
+        if let Some(disk) = self.disk().filter(|disk| disk.percent() >= status::DISK_WARNING) {
+            tracing::warn!(percent = disk.percent(), used = disk.used, total = disk.total, "the git mirrors' disk is filling up");
+        }
+        fetched
+    }
+
+    fn fetch_unwatched(&self, clock: &dyn Clock, name: &Name, remote: &str, token: Option<&Token>) -> Result<Fetched, Error> {
         let path = self.path(name);
         let created = !path.join("HEAD").is_file();
         let mut init = Duration::ZERO;
@@ -585,7 +610,7 @@ mod tests {
     use mek_testkit::Scratch;
 
     /// A working repository at `dir` with one commit on `main`, as the remote.
-    fn remote(dir: &Path) -> String {
+    pub(crate) fn remote(dir: &Path) -> String {
         let work = |args: &[&str]| {
             let mut command = git(&dir.join(".git"));
             command.arg("--work-tree").arg(dir).args(args);
@@ -600,7 +625,7 @@ mod tests {
         dir.to_str().expect("a UTF-8 path").to_owned()
     }
 
-    fn commit(dir: &Path, message: &str) {
+    pub(crate) fn commit(dir: &Path, message: &str) {
         let mut command = git(&dir.join(".git"));
         command.arg("--work-tree").arg(dir).args(["commit", "--quiet", "--allow-empty", "-m", message]);
         command.env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com");
@@ -608,7 +633,7 @@ mod tests {
         run("test", &mut command).expect("commit");
     }
 
-    fn head(dir: &Path, rev: &str) -> String {
+    pub(crate) fn head(dir: &Path, rev: &str) -> String {
         let output = run("test", git(&dir.join(".git")).args(["rev-parse", rev])).expect("rev-parse");
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }

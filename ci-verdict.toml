@@ -24,7 +24,6 @@ nothing = [
     "_typos.toml",
     "bazel/**",
     "docs/**",
-    "scripts/repo/**",
     "scripts/template/**",
 ]
 

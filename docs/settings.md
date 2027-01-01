@@ -41,7 +41,7 @@ keeps them in memory (a server without a database, and tests); `PgStore` keeps t
 - A write (`store::Write`) is checked when it is made: a known key, one of its choices, a layer in the
   key's scope, and an actor. Unsetting is always allowed, so a value another version of mek left can be
   cleared.
-- A key whose values are unique across tenants (`Key::unique_across_tenants`: `grotz`) is refused with `StoreError::Taken` when another tenant holds, or once held, the value. The first tenant to write a value owns it, in a row unsetting or changing the setting doesn't delete (`mek_setting_owner`, migration `000027_grotz_app`, which the version before ignores, as it never writes the key): the same tenant may take it back, no other may, until the issue that destroys the app (#270) releases it. mek doesn't check that the app is the tenant's: the first to write a name gets it, to be settled with #270. `MemStore` checks; Postgres takes a lock and the table's primary key is the last word.
+- A key whose values are unique across tenants (`Key::unique_across_tenants`: `grotz`) is refused with `StoreError::Taken` when another tenant holds, or once held, the value. The first tenant to write a value owns it, in a row unsetting or changing the setting doesn't delete (`mek_setting_owner`, migration `000027_grotz_app`, which the version before ignores, as it never writes the key): the same tenant may take it back, no other may, until the issue that destroys the app (#270) releases it. mek doesn't check that the app is the tenant's: the first to write a name gets it, to be settled with #270. A value that a tenant has with no owner's row, stored by hand or kept through a migration down and up, is refused to others too, and becomes the tenant's own at its next write (#489). `MemStore` checks; Postgres takes a lock and the table's primary key is the last word.
 - A store changes the value and appends the log entry in one transaction: both or neither. Postgres
   takes an advisory lock per tenant, so two writers never log the same old value.
 - A write that changes nothing (the same value, or unsetting what isn't set) writes nothing, the log
@@ -92,14 +92,18 @@ agent:waaagh@alice acme settings:write <token>
 agent:scout@alice acme checks:read <token>
 ```
 
+A principal is a login, not GitHub's id: a token is a secret handed out, not proof of a GitHub account
+([platform.md](platform.md)).
+
 A token is at least 32 characters and belongs to one entry. A malformed entry turns the routes off and
 the boot log names it by its place, never its text. Without the variable the routes are off and answer
-404. Once mek has accounts, the tokens move to its tables and Cedar decides; the routes stay.
+404. With `MEK_ACCOUNTS=open` the routes also take the session `mek auth login` got, with the role its account has
+in the tenant ([accounts.md](accounts.md#roles-in-a-tenant)). Cedar is to decide later; the routes stay.
 
 ## The API
 
-On the public router, each behind a bearer token from `MEK_API_TOKENS`, which is checked before anything
-else (401), then the names (400), then the grant (403):
+On the public router, each behind a bearer token from `MEK_API_TOKENS` or `mek auth login`, which is checked before
+anything else (401), then the names (400), then the grant (403):
 
 | Route | |
 | --- | --- |
@@ -115,9 +119,10 @@ The values resolve without a CR: what a CR's trailers would change is the CR's o
 ## The CLI
 
 `mek settings`, shaped like `gh config` and `gh variable`. `-R OWNER/NAME` names a repository,
-`--owner OWNER` a tenant; one of them is required. The token is `MEK_TOKEN`, never an argument; the
+`--owner OWNER` a tenant; one of them is required. The token is `MEK_TOKEN`, else what `mek auth login`
+kept for that server, never an argument; the
 server is `--server` or `MEK_URL`; an agent, or a caller with no terminal, may only name `MEK_URL`'s
-server with `--server`, so `MEK_TOKEN` goes nowhere else. `--json` prints the server's answer.
+server with `--server`, so the token goes nowhere else. `--json` prints the server's answer.
 
 ```
 mek settings list -R tinkworks/mek

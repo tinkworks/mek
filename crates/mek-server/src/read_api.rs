@@ -80,6 +80,20 @@ pub(crate) async fn repositories(_: SignedIn, State(state): State<AppState>) -> 
     }
 }
 
+/// The git mirrors' state, for an admin.
+pub(crate) async fn mirrors(_: SignedIn, state: State<AppState>) -> Response {
+    all_mirrors(state).await
+}
+
+/// The same on the internal listener, which the network guards.
+pub(crate) async fn all_mirrors(State(state): State<AppState>) -> Response {
+    let Some(code) = state.0.code.clone() else { return no_store(ApiError::not_found()) };
+    match code.mirrors().await {
+        Some(mirrors) => json(mirrors),
+        None => no_store(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many reads at once: ask again")),
+    }
+}
+
 /// What a page of runs is asked by.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Asked {

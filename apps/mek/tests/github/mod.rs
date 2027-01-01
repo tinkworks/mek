@@ -308,3 +308,49 @@ async fn the_http_client_stops_at_its_limit() {
     let error = with(Some(length - 1)).get(&url).await.expect_err("one byte too many");
     assert!(matches!(error, mek_client::Error::TooLarge(_)), "{error}");
 }
+
+/// `mek trust-ids backfill`, the built command over HTTP and on the test database (mek#540): the dry run writes
+/// nothing, the real one binds the owner GitHub confirms and lists the rest, and again it changes nothing. No
+/// credential is printed.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_ids_backfill_on_test_backend() {
+    use mek_settings::trust::conformance::VersionBefore as _;
+    use mek_settings::trust::{Level, Store as _};
+    let Some((db, _pool, trust, _)) = super::trust_on_test_backend().await else { return };
+    let name = |text: &str| mek_settings::action::Name::new(text).expect("a name");
+    let account = |login: &str, id| mek_settings::trust::conformance::account_with(&name(login), id);
+    for tenant in ["acme", "elsewhere"] {
+        trust.found_before(&name(tenant), &name("olive")).await.expect("found by the version before");
+    }
+    let pem = mek_testkit::rsa_key();
+    let github = Arc::new(FakeGithub::new(&pem, Arc::new(System)));
+    github.account("acme", 1, "Organization");
+    github.account("olive", 2, "User");
+    github.installed("acme");
+    github.member("acme", "olive", "admin", "active");
+    let api = listen(github.clone()).await;
+    let run = async |args: &[&str]| {
+        let mut command = std::process::Command::new(super::mek_bin());
+        command.args(["trust-ids", "backfill"]).args(args).env("DATABASE_URL", db.url()).envs(FakeGithub::env(&pem, &api));
+        let out = tokio::task::spawn_blocking(move || command.output()).await.expect("join").expect("mek runs");
+        let (said, log) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+        assert!(out.status.success(), "{said}{log}");
+        assert!(github.credentials().iter().all(|c| !said.contains(c) && !log.contains(c)), "no credential");
+        said
+    };
+    let (acme, olive) = (account("acme", 1), account("olive", 2));
+
+    let dry = run(&["--dry-run"]).await;
+    assert!(
+        dry.contains("would bind: acme (1), owner olive (2)") && dry.contains("no id: elsewhere, owner olive: the App is not"),
+        "{dry}"
+    );
+    assert!(trust.ladders().await.expect("ladders").iter().all(|l| l.tenant_ids.is_empty()), "nothing written");
+    let done = run(&[]).await;
+    assert!(done.contains("bound 1, already bound 0, left without an id 1"), "{done}");
+    assert_eq!(trust.level_of_account(&acme, &olive).await, Ok(Level::Owner));
+    assert!(trust.level_of_account(&acme, &account("olive", 7)).await.is_err(), "a reused login");
+    let again = run(&[]).await;
+    assert!(again.contains("bound 0, already bound 1, left without an id 1"), "{again}");
+}

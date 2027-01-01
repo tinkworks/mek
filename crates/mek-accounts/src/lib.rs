@@ -10,6 +10,7 @@
 //! - [`two_factor`]: an authenticator app, recovery codes and sudo mode.
 //! - [`webauthn`], [`cbor`] and [`passkeys`]: passkeys, checked on `ring`.
 //! - [`security`] and [`device`]: devices and their sign-out, the security log, account deletion.
+//! - [`grants`]: the role an account has in a tenant.
 //! - [`mail`] and [`links`]: the letters mek mails, and the links in them that verify an address and
 //!   reset a password.
 //!
@@ -19,6 +20,7 @@ pub mod address;
 pub mod cbor;
 pub mod cli_login;
 pub mod device;
+pub mod grants;
 pub mod limit;
 pub mod links;
 pub mod mail;

@@ -1,11 +1,50 @@
 # This repository's labels: name, color (hex, no #), description; tab-separated, sorted by name.
-# scripts/repo/labels.sh creates or updates them (never deletes a label). docs/triage.md says when
-# to use each.
+# `repo-upkeep labels` compares this file with GitHub and, with `--apply`, creates or updates (never
+# deletes) labels. docs/triage.md says when to use them. Left out, as bots own them: `dependencies`,
+# `github_actions`, `rust_toolchain_package_manager` (Dependabot) and `hive: in progress` (Hive).
+accessibility	f143ab	Barrier affecting people with disabilities
+area:agent-api	c5def5	The API outside agents use: events, claims, verdicts, reviews
+area:client	c5def5	mek's CLI, MCP server, local daemon and Rune interface
+area:forge	c5def5	Git mirror, issues, change requests, self-hosting
+area:governance	c5def5	Tenants, authorization, trust ladder, operator, terms and license
+area:machines	c5def5	Fly machines, result reuse, spending, grotz and Bazel
+area:pipeline	c5def5	Pipeline files, mek functions, runs, jobs, the queue and settings
+area:red-main	c5def5	Watching main's CI, bisecting a red main, opening its issue
+area:repo	c5def5	The repository itself: README, labels, templates and scripts
+area:security	c5def5	erk scrubbing, quarantine, provenance and reseetz receipts
 blocked	b60205	Waits on another issue (link it as blocked-by) or an outside event, named in the issue
 bug	d73a4a	Something doesn't work as documented
+ci	1d76db	GitHub Actions, runners, build and release
+cloud-ready	0e8a16	Suitable for a Linux cloud worker (no Mac, no device, no owner secrets)
+code-only	c2e0c6	Buildable and verifiable without any external service
+cross-repo	7057ff	Needs work in another tinkworks repository (see blocked-by)
+decided	0e8a16	The owner decided; the decision is recorded in the issue
+documentation	0075ca	Improvements or additions to documentation
+duplicate	cfd3d7	This issue or pull request already exists
 enhancement	a2eeef	New capability, or a change to how mek works
+from-decision	0e8a16	Implements a recorded owner decision
+good first issue	7057ff	Good for newcomers
+help wanted	008672	Extra attention is needed
+invalid	e4e669	This doesn't seem right
 likely-done	0e8a16	Code or a merged PR seems to do it: verify against done-when, then close or narrow
 needs-decision	fbca04	An owner choice blocks it; the question is written in the issue
 needs-evidence	fef2c0	No measurement or reproduction yet; the issue says which is missing
+needs-human	d93f0b	A person must act (account, payment, secret, physical step)
+needs-local:macos	fef2c0	Needs verification on a macOS host
 needs-plan	c5def5	The goal is clear but there are no steps or no done-when yet
+needs:lawyer	d93f0b	Needs review by a lawyer before it ships
+performance	fbca04	A measured speed, CPU, memory or latency goal
+priority:p1	b60205	Hot path: something else in tinkworks needs it first
+priority:p2	d93f0b	Next after the hot path
+priority:p3	fbca04	Later
+question	d876e3	Further information is requested
+queued	bfdadc	Ready, dispatch after the current wave
+research	5319e7	The deliverable is findings or a design
+size:L	5319e7	Large: should probably be an epic
+size:M	bfd4f2	Medium: a few days
+size:S	c2e0c6	Small: under a day
+test	c5def5	Tests, flakes, harnesses, benchmark scripts
 tracking	5319e7	An epic: its parts are sub-issues
+upstream	006b75	Depends on or tracks an upstream project
+verification	0e8a16	Proves a property: fuzzing, model checking, formal proof, live check
+wontfix	ffffff	This will not be worked on
