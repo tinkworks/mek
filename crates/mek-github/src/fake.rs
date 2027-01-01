@@ -1095,16 +1095,8 @@ impl State {
             let branch = decoded(branch);
             return self.branches.get(&branch).map_or_else(missing, |sha| ok(&json!({"commit": {"sha": sha}})));
         }
-        if let Some(tag) = path.strip_prefix("/git/ref/tags/") {
-            let tag = decoded(tag);
-            return if self.tags.contains(&tag) { ok(&json!({"ref": format!("refs/tags/{tag}")})) } else { missing() };
-        }
-        if let Some(at) = path.strip_prefix("/git/commits/") {
-            return self.parents.get(at).map_or_else(missing, |parents| {
-                let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
-                let tree = self.trees.get(at).map_or(at, String::as_str);
-                ok(&json!({"sha": at, "parents": parents, "tree": {"sha": tree}}))
-            });
+        if let Some(answered) = self.git_object(path) {
+            return answered;
         }
         if let Some(tree) = path.strip_prefix("/git/trees/").and_then(|p| p.strip_suffix("?recursive=1")) {
             self.reads.push(format!("tree@{tree}"));
@@ -1173,6 +1165,21 @@ impl State {
             return self.all_checks(at, per_page, page);
         }
         self.check_runs(path)
+    }
+
+    /// `/git/ref/tags/{tag}` and `/git/commits/{sha}`.
+    fn git_object(&self, path: &str) -> Option<Answered> {
+        let missing = || refused(StatusCode::NOT_FOUND);
+        if let Some(tag) = path.strip_prefix("/git/ref/tags/") {
+            let tag = decoded(tag);
+            return Some(if self.tags.contains(&tag) { ok(&json!({"ref": format!("refs/tags/{tag}")})) } else { missing() });
+        }
+        let at = path.strip_prefix("/git/commits/")?;
+        Some(self.parents.get(at).map_or_else(missing, |parents| {
+            let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
+            let tree = self.trees.get(at).map_or(at, String::as_str);
+            ok(&json!({"sha": at, "parents": parents, "tree": {"sha": tree}}))
+        }))
     }
 
     /// `/commits/{sha}/check-runs`: the App's checks on a commit, newest first.
