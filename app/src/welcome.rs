@@ -2,9 +2,8 @@
 //! at `/app/welcome`, and the switch in their settings, the "You" menu and the palette. The app then
 //! says their word wherever a label names one ([`crate::ui::say`]).
 //!
-//! The account keeps the answer (`POST /api/account/term`, docs/accounts.md). Until the app signs in
-//! (#63) it is this window's, and the welcome opens by its address; once it does, it opens whenever
-//! `GET /api/account` answers `"term": null`.
+//! The signed-in account keeps the answer ([`crate::account`], docs/accounts.md), and one without an answer
+//! opens the question. Signed out, the word is this window's, and the welcome opens by its address.
 
 use mek_ux::Scope;
 use mek_ux::term::Term;
@@ -118,13 +117,17 @@ impl State {
     pub fn switch_term(&mut self) {
         self.term = Some(self.term().other());
         self.toast = Some(format!("mek says \"{}\" now", self.term().one()));
+        self.keep_term();
     }
 
-    /// Answers the welcome's question, then opens the inbox.
+    /// Answers the welcome's question, then opens the inbox, or what the address shows if the account asked.
     pub fn answer_welcome(&mut self, term: Term, tx: &mut Tx) {
         self.term = Some(term);
         self.welcome = false;
-        self.go_at(Scope::You, "inbox", tx);
+        self.keep_term();
+        if !std::mem::take(&mut self.account.asks) {
+            self.go_at(Scope::You, "inbox", tx);
+        }
     }
 }
 
