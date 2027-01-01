@@ -1146,6 +1146,26 @@ fn a_fork_reaches_no_secret_and_no_environment() {
     assert!(seen >= 2, "found {seen} workflows");
 }
 
+/// mek starts `ci.yml` with these inputs when main is red, and reads the run's name back (`bisect.rs` in mek-github).
+/// A run of one job leaves out the job `ci`, so that the run's conclusion is the job's.
+#[test]
+fn ci_takes_the_bisects_inputs_and_names_its_runs() {
+    let ci = repo_file(".github/workflows/ci.yml");
+    let inputs = ci.split("workflow_dispatch:\n    inputs:\n").nth(1).expect("the inputs of a run by hand");
+    for input in ["bisect", "job", "ref", "test"] {
+        assert!(inputs.contains(&format!("\n      {input}:\n")) || inputs.starts_with(&format!("      {input}:\n")), "{input}");
+    }
+    for line in [
+        "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
+        "    if: ${{ !inputs.job || inputs.job == 'rust' }}",
+        "    if: ${{ !inputs.job || inputs.job == 'policy' }}",
+        "    if: ${{ always() && !inputs.job }}",
+        "          sha: ${{ inputs.ref }}",
+    ] {
+        assert!(ci.lines().any(|l| l == line), "ci.yml lost: {line}");
+    }
+}
+
 /// A fresh directory for one test, removed when it drops, on a failed assertion too (mek-testkit).
 #[cfg(target_os = "linux")]
 fn scratch(name: &str) -> mek_testkit::Scratch {
