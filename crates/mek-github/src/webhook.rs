@@ -209,6 +209,12 @@ impl Receiver {
         self.pulls.clone()
     }
 
+    /// Who the logins of the trust ladder are on GitHub, asked over this App's client and budget.
+    #[must_use]
+    pub fn accounts(&self) -> crate::accounts::Accounts {
+        crate::accounts::Accounts::of(self.github.clone())
+    }
+
     /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder"). `sleeper` times
     /// the limit on the store (4 seconds): the tokio timer in production, a fake in tests.
     #[must_use]
@@ -454,7 +460,7 @@ mod tests {
     use mek_core::cache::BoxFut;
     use mek_settings::action::Entry;
     use mek_settings::action::{Name, Principal};
-    use mek_settings::trust::{Accepted, Account, ChangeError, Level, StoreError, Transfer};
+    use mek_settings::trust::{Accepted, Account, Bind, ChangeError, Ladder, Level, StoreError, Transfer};
     use serde_json::json;
 
     fn receiver() -> Receiver {
@@ -498,7 +504,20 @@ mod tests {
         fn found<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>> {
             if self.fails { Box::pin(async { Err(ChangeError::Store("down".to_owned())) }) } else { Box::pin(std::future::pending()) }
         }
-        fn change<'a>(&'a self, _: &'a Name, _: &'a Principal, _: &'a Name, _: Level) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        fn change_as<'a>(
+            &'a self,
+            _: &'a Name,
+            _: &'a Principal,
+            _: &'a Name,
+            _: Level,
+            _: Option<Bind>,
+        ) -> BoxFut<'a, Result<Entry, ChangeError>> {
+            unimplemented!("not used")
+        }
+        fn ladders(&self) -> BoxFut<'_, Result<Vec<Ladder>, StoreError>> {
+            unimplemented!("not used")
+        }
+        fn bind_owner<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<(), ChangeError>> {
             unimplemented!("not used")
         }
         fn undo<'a>(&'a self, _: &'a Name, _: &'a Principal, _: u64) -> BoxFut<'a, Result<Entry, ChangeError>> {
@@ -513,7 +532,7 @@ mod tests {
         fn withdraw_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal) -> BoxFut<'a, Result<Entry, ChangeError>> {
             unimplemented!("not used")
         }
-        fn accept_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal) -> BoxFut<'a, Result<Accepted, ChangeError>> {
+        fn accept_transfer_as<'a>(&'a self, _: &'a Name, _: &'a Principal, _: Option<Bind>) -> BoxFut<'a, Result<Accepted, ChangeError>> {
             unimplemented!("not used")
         }
     }

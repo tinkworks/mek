@@ -48,10 +48,12 @@
 //! `installation` delivery. A read that comes with ids, [`Store::level_of_account`] (a delivery's), is
 //! refused when a stored id is another account's ([`Refused::OtherTenant`], [`Refused::OtherAccount`]),
 //! and when a level above stranger has no id stored ([`Refused::Unbound`]): a row written before the ids
-//! were, by the version before, or by a change of level, which names a login only. Such a row is never
-//! bound to the first account that comes with its login, since that may be the next holder. A refusal
+//! were, by the version before, or by a change of level that named a login only. Such a row is never
+//! bound to the first account that comes with its login, since that may be the next holder. What binds it
+//! (mek#540): a grant that names the account ([`Store::change_as`], [`Store::accept_transfer_as`]), with the
+//! level in one step, and for an owner from before the ids an operator's [`Store::bind_owner`]. A refusal
 //! writes nothing, to the levels or to the action log. [`Store::level`], which the routes read for a token's
-//! holder (`MEK_API_TOKENS` names a login, no id), is the login's level as before. A renamed account is
+//! holder (`MEK_API_TOKENS` names a login, no id, on purpose: docs/platform.md), is the login's level as before. A renamed account is
 //! a stranger under its new login: nothing is moved to it, and its old login's row keeps its id, so the
 //! next holder of the old login gets nothing from it.
 //!
@@ -131,6 +133,57 @@ pub struct Account {
 impl Account {
     pub fn new(login: Name, id: GithubId) -> Self {
         Account { login, id }
+    }
+}
+
+/// The accounts a grant is for, as GitHub names them when it is made: the ids behind the tenant's login and
+/// the person's (mek#540).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bind {
+    pub tenant: GithubId,
+    pub who: GithubId,
+}
+
+/// A tenant's rows as they are stored, for the operator's backfill of ids (mek#540).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ladder {
+    pub tenant: Name,
+    /// The tenant's ids on any of its rows: one id, unless the rows were edited by hand.
+    pub tenant_ids: Vec<GithubId>,
+    /// Every person with a row, by name, with the id stored for them. No agents: they have no account.
+    pub people: Vec<(Name, Level, Option<GithubId>)>,
+}
+
+impl Ladder {
+    fn new(tenant: Name) -> Self {
+        Ladder { tenant, tenant_ids: Vec::new(), people: Vec::new() }
+    }
+
+    fn add(&mut self, who: Name, level: Level, id: Option<GithubId>, tenant_id: Option<GithubId>) {
+        self.tenant_ids.extend(tenant_id.filter(|id| !self.tenant_ids.contains(id)));
+        if split(&who).is_none() {
+            self.people.push((who, level, id));
+        }
+    }
+
+    /// The tenant's owner and the id stored for them.
+    pub fn owner(&self) -> Option<(&Name, Option<GithubId>)> {
+        self.people.iter().find(|(_, level, _)| *level == Level::Owner).map(|(who, _, id)| (who, *id))
+    }
+
+    /// Whether [`Store::bind_owner`] may write these two accounts' ids: `owner` is the owner now, and no other
+    /// id is stored for either.
+    pub fn may_bind_owner(&self, tenant: &Account, owner: &Account) -> Result<(), Refused> {
+        if self.tenant_ids.iter().any(|id| *id != tenant.id) {
+            return Err(Refused::OtherTenant(tenant.login.clone()));
+        }
+        match self.owner() {
+            Some((who, id)) if *who == owner.login => match id {
+                Some(id) if id != owner.id => Err(Refused::OtherAccount(owner.login.clone())),
+                _ => Ok(()),
+            },
+            _ => Err(Refused::NotTheOwner { by: owner.login.clone() }),
+        }
     }
 }
 
@@ -252,7 +305,9 @@ pub enum Refused {
     Founded(Name),
     #[error("tenant {0} is another GitHub account's: a renamed or reused login founds nothing and has no level there")]
     OtherTenant(Name),
-    #[error("{0}'s level is another GitHub account's: a renamed or reused login has no level until it is granted to it")]
+    #[error(
+        "{0}'s level is another GitHub account's: a renamed or reused login has no level until this one is lowered to stranger and granted again"
+    )]
     OtherAccount(Name),
     #[error(
         "{0}'s level has no GitHub account stored, so it counts for nothing that names one: it is never given to whoever holds the login now"
@@ -544,6 +599,23 @@ fn judge_account(tenant: &Account, who: &Account, rows: &Rows) -> Result<Level, 
     }
 }
 
+/// Whether a grant to `who` may store `ids` beside the level: not when the tenant is another account's, nor over
+/// another account's level, which would be a step up from a level this one was never given. A stranger's row
+/// gives nothing, so a new holder of the login can be granted one. A level with no id is bound: whoever grants
+/// names the level it becomes.
+fn judge_bind(tenant: &Name, who: &Name, rows: &Rows, ids: Bind) -> Result<(), Refused> {
+    if split(who).is_some() {
+        return Err(Refused::NotAPersonName);
+    }
+    if rows.tenant_ids.iter().any(|id| *id != ids.tenant) {
+        return Err(Refused::OtherTenant(tenant.clone()));
+    }
+    match rows.who {
+        Some((level, Some(id))) if id != ids.who && level > Level::Stranger => Err(Refused::OtherAccount(who.clone())),
+        _ => Ok(()),
+    }
+}
+
 /// Where each person's level in a tenant lives. Every change also appends to the action log, which
 /// is where its history is read ([`action::Store::log`] on [`target`]).
 pub trait Store: Send + Sync {
@@ -565,7 +637,24 @@ pub trait Store: Send + Sync {
     fn found<'a>(&'a self, tenant: &'a Account, owner: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>>;
 
     /// `by` moves `who` to `to` ([`check`]), and the action log records it with its undo.
-    fn change<'a>(&'a self, tenant: &'a Name, by: &'a Principal, who: &'a Name, to: Level) -> BoxFut<'a, Result<Entry, ChangeError>>;
+    /// Names a login only: a stored id stays, and none is written.
+    fn change<'a>(&'a self, tenant: &'a Name, by: &'a Principal, who: &'a Name, to: Level) -> BoxFut<'a, Result<Entry, ChangeError>> {
+        self.change_as(tenant, by, who, to, None)
+    }
+
+    /// [`Store::change`], and when it raises `who`, a person, and `ids` says which accounts the two logins are
+    /// now, `who`'s id is stored in the same step. Refused, with nothing written, when the tenant is another
+    /// account's ([`Refused::OtherTenant`]) or the level to raise is ([`Refused::OtherAccount`]: lower it to
+    /// stranger first). The tenant's own id is not written: only `found` and [`Store::bind_owner`] do. A
+    /// change that lowers ignores `ids`.
+    fn change_as<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        who: &'a Name,
+        to: Level,
+        ids: Option<Bind>,
+    ) -> BoxFut<'a, Result<Entry, ChangeError>>;
 
     /// `by` reverses the change (or the undo) in entry `id`, restoring the level before it.
     fn undo<'a>(&'a self, tenant: &'a Name, by: &'a Principal, id: u64) -> BoxFut<'a, Result<Entry, ChangeError>>;
@@ -582,7 +671,25 @@ pub trait Store: Send + Sync {
 
     /// `by`, the person the open transfer names, accepts it: the old owner becomes a maintainer and `by` the
     /// owner, in one step, and the action log has the transfer's entry and the two changes of level.
-    fn accept_transfer<'a>(&'a self, tenant: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Accepted, ChangeError>>;
+    fn accept_transfer<'a>(&'a self, tenant: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Accepted, ChangeError>> {
+        self.accept_transfer_as(tenant, by, None)
+    }
+
+    /// [`Store::accept_transfer`], which stores the new owner's id with the level, as [`Store::change_as`] does.
+    fn accept_transfer_as<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        ids: Option<Bind>,
+    ) -> BoxFut<'a, Result<Accepted, ChangeError>>;
+
+    /// Every tenant's rows, by name: for the operator's backfill, never for a request.
+    fn ladders(&self) -> BoxFut<'_, Result<Vec<Ladder>, StoreError>>;
+
+    /// Stores both accounts' ids on the row of the tenant's owner, for an operator who had GitHub confirm
+    /// them (mek#540): a row from before the ids. Changes no level, and writes nothing when
+    /// [`Ladder::may_bind_owner`] refuses. Again with the same accounts, it changes nothing.
+    fn bind_owner<'a>(&'a self, tenant: &'a Account, owner: &'a Account) -> BoxFut<'a, Result<(), ChangeError>>;
 }
 
 /// [`Store`] in memory, writing to an [`action::MemStore`]: lost at a restart.
@@ -629,6 +736,39 @@ impl MemStore {
     /// The tenant ids stored on `tenant`'s rows.
     fn tenant_ids(&self, tenant: &Name) -> Vec<GithubId> {
         self.ids().iter().filter(|((t, _), _)| t == tenant).filter_map(|(_, ids)| ids.tenant).collect()
+    }
+
+    /// What a read or a grant with ids sees of `tenant` and `who`.
+    fn rows(&self, levels: &BTreeMap<(Name, Name), Level>, tenant: &Name, who: &Name) -> Rows {
+        let key = (tenant.clone(), who.clone());
+        let id = self.ids().get(&key).and_then(|i| i.subject);
+        Rows {
+            any: levels.keys().any(|(t, _)| t == tenant),
+            tenant_ids: self.tenant_ids(tenant),
+            who: levels.get(&key).map(|level| (*level, id)),
+        }
+    }
+
+    /// Stores `id` as `who`'s account; the tenant's id on the row stays.
+    fn bind(&self, tenant: &Name, who: &Name, id: GithubId) {
+        self.ids().entry((tenant.clone(), who.clone())).or_default().subject = Some(id);
+    }
+
+    /// The rows of every tenant, as [`Store::ladders`] gives them.
+    fn ladders_in(&self, levels: &BTreeMap<(Name, Name), Level>) -> Vec<Ladder> {
+        let ids = self.ids();
+        let mut out: Vec<Ladder> = Vec::new();
+        for (key, level) in levels {
+            let (tenant, who) = key;
+            let held = ids.get(key).copied().unwrap_or_default();
+            if out.last().is_none_or(|l| l.tenant != *tenant) {
+                out.push(Ladder::new(tenant.clone()));
+            }
+            if let Some(ladder) = out.last_mut() {
+                ladder.add(who.clone(), *level, held.subject, held.tenant);
+            }
+        }
+        out
     }
 
     /// The first owner's entry, written as `found` writes it; with `ids`, which the version before doesn't write.
@@ -714,12 +854,7 @@ impl Store for MemStore {
     fn level_of_account<'a>(&'a self, tenant: &'a Account, who: &'a Account) -> BoxFut<'a, Result<Level, ChangeError>> {
         Box::pin(async move {
             let levels = self.levels();
-            let (t, w) = (&tenant.login, &who.login);
-            let ids = self.ids();
-            let stored = levels.get(&(t.clone(), w.clone())).map(|l| (*l, ids.get(&(t.clone(), w.clone())).and_then(|i| i.subject)));
-            drop(ids);
-            let rows = Rows { any: levels.keys().any(|(x, _)| x == t), tenant_ids: self.tenant_ids(t), who: stored };
-            Ok(judge_account(tenant, who, &rows)?)
+            Ok(judge_account(tenant, who, &self.rows(&levels, &tenant.login, &who.login))?)
         })
     }
 
@@ -727,10 +862,18 @@ impl Store for MemStore {
         Box::pin(async move { self.found_as(&tenant.login, &owner.login, Some((tenant.id, owner.id))) })
     }
 
-    fn change<'a>(&'a self, tenant: &'a Name, by: &'a Principal, who: &'a Name, to: Level) -> BoxFut<'a, Result<Entry, ChangeError>> {
+    fn change_as<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        who: &'a Name,
+        to: Level,
+        ids: Option<Bind>,
+    ) -> BoxFut<'a, Result<Entry, ChangeError>> {
         Box::pin(async move {
             let mut levels = self.levels();
             let by_level = level_in(&levels, tenant, by.user());
+            let ids = ids.filter(|_| to > level_in(&levels, tenant, who));
             let plan = plan_change(
                 tenant,
                 by,
@@ -740,7 +883,14 @@ impl Store for MemStore {
                 to,
                 &seen_in(&levels, tenant, who, self.transfers().get(tenant).cloned()),
             )?;
-            self.apply(&mut levels, tenant, plan)
+            if let Some(ids) = ids {
+                judge_bind(tenant, who, &self.rows(&levels, tenant, who), ids)?;
+            }
+            let entry = self.apply(&mut levels, tenant, plan)?;
+            if let Some(ids) = ids {
+                self.bind(tenant, who, ids.who);
+            }
+            Ok(entry)
         })
     }
 
@@ -782,7 +932,12 @@ impl Store for MemStore {
         })
     }
 
-    fn accept_transfer<'a>(&'a self, tenant: &'a Name, by: &'a Principal) -> BoxFut<'a, Result<Accepted, ChangeError>> {
+    fn accept_transfer_as<'a>(
+        &'a self,
+        tenant: &'a Name,
+        by: &'a Principal,
+        ids: Option<Bind>,
+    ) -> BoxFut<'a, Result<Accepted, ChangeError>> {
         Box::pin(async move {
             let mut levels = self.levels();
             let open = self.transfers().get(tenant).cloned();
@@ -790,13 +945,34 @@ impl Store for MemStore {
             let by_level = level_in(&levels, tenant, by.user());
             let later = open.as_ref().and_then(|t| self.actions.later_now(VERB, &target(tenant, by.user()), t.entry));
             let plan = transfer::plan_accept(tenant, by, by_level, open.as_ref(), owner.as_ref(), later)?;
+            if let Some(ids) = ids {
+                judge_bind(tenant, by.user(), &self.rows(&levels, tenant, by.user()), ids)?;
+            }
             let entry = self.actions.append_now(&plan.entry)?;
             let demoted = self.actions.append_now(&plan.demote.1)?;
             let promoted = self.actions.append_now(&plan.promote.1)?;
             levels.insert((tenant.clone(), plan.demote.0), Level::Maintainer);
             levels.insert((tenant.clone(), plan.promote.0), Level::Owner);
+            if let Some(ids) = ids {
+                self.bind(tenant, by.user(), ids.who);
+            }
             self.transfers().remove(tenant);
             Ok(Accepted { entry, demoted, promoted })
+        })
+    }
+
+    fn ladders(&self) -> BoxFut<'_, Result<Vec<Ladder>, StoreError>> {
+        Box::pin(async move { Ok(self.ladders_in(&self.levels())) })
+    }
+
+    fn bind_owner<'a>(&'a self, tenant: &'a Account, owner: &'a Account) -> BoxFut<'a, Result<(), ChangeError>> {
+        Box::pin(async move {
+            let levels = self.levels();
+            let ladder = self.ladders_in(&levels).into_iter().find(|l| l.tenant == tenant.login);
+            ladder.unwrap_or_else(|| Ladder::new(tenant.login.clone())).may_bind_owner(tenant, owner)?;
+            let ids = Ids { subject: Some(owner.id), tenant: Some(tenant.id) };
+            self.ids().insert((tenant.login.clone(), owner.login.clone()), ids);
+            Ok(())
         })
     }
 }
@@ -1488,6 +1664,117 @@ pub mod conformance {
         assert_eq!(refused(store.found_before(&acme, &max).await), Refused::Founded(acme.clone()));
     }
 
+    /// Decided on mek#509, built with mek#540: a grant that names the accounts binds the person's with the level, in
+    /// one step, and from then on only that account has it. A reused login can't be raised from the old
+    /// holder's level, only from stranger; lowering and undoing ask for no id and keep the one stored; a refusal
+    /// writes nothing. Accepting a transfer binds the new owner the same way.
+    pub async fn a_grant_binds_the_account(store: &dyn Store, actions: &dyn action::Store) {
+        let (acme, olive, max, sam) = (name("grants"), name("olive"), name("max"), name("sam"));
+        let (tenant, owner) = (account_with(&acme, 1), account_with(&olive, 2));
+        let (olive_p, max_p) = (Principal::person(olive.clone()), Principal::person(max.clone()));
+        let read = async |w: &Name, id: u64| store.level_of_account(&tenant, &account_with(w, id)).await;
+        let bind = |who: u64| Some(super::Bind { tenant: tenant.id, who: GithubId::new(who).expect("an id") });
+        store.found(&tenant, &owner).await.expect("found");
+
+        let granted = store.change_as(&acme, &olive_p, &sam, Level::Vetted, bind(4)).await.expect("granted");
+        assert_eq!(actions.log(&target(&acme, &sam), action::MAX_LOG).await.expect("log"), [granted], "one entry, as any change");
+        assert_eq!(read(&sam, 4).await, Ok(Level::Vetted));
+        assert_eq!(refused(read(&sam, 5).await), Refused::OtherAccount(sam.clone()), "a reused login");
+
+        // Another account holds the login now: it isn't raised from a level it was never given.
+        let up = store.change_as(&acme, &olive_p, &sam, Level::Contributor, bind(5)).await;
+        assert_eq!(refused(up), Refused::OtherAccount(sam.clone()));
+        // The tenant's login is another account's: nobody is granted anything there.
+        let elsewhere = Some(super::Bind { tenant: GithubId::new(9).expect("an id"), who: GithubId::new(4).expect("an id") });
+        let other = store.change_as(&acme, &olive_p, &sam, Level::Contributor, elsewhere).await;
+        assert_eq!(refused(other), Refused::OtherTenant(acme.clone()));
+        // The ladder's rules come first, and an agent has no account.
+        let skips = store.change_as(&acme, &olive_p, &sam, Level::Maintainer, bind(4)).await;
+        assert!(matches!(refused(skips), Refused::Skips { .. }));
+        let bot = name("waaagh@sam");
+        assert_eq!(refused(store.change_as(&acme, &olive_p, &bot, Level::Vetted, bind(4)).await), Refused::NotAPersonName);
+        assert_eq!(read(&sam, 4).await, Ok(Level::Vetted));
+        assert_eq!(actions.log(&target(&acme, &sam), action::MAX_LOG).await.expect("log").len(), 1, "a refusal writes nothing");
+
+        // Lowering needs no id and ignores one; the id stays, so undoing it gives the level back to the same account.
+        let lowered = store.change_as(&acme, &olive_p, &sam, Level::Stranger, bind(5)).await.expect("lowered");
+        store.undo(&acme, &olive_p, lowered.id).await.expect("undone");
+        assert_eq!(read(&sam, 4).await, Ok(Level::Vetted));
+        // From stranger the login's new holder is granted a level of its own, and the old one has none.
+        store.change(&acme, &olive_p, &sam, Level::Stranger).await.expect("lowered");
+        store.change_as(&acme, &olive_p, &sam, Level::Vetted, bind(5)).await.expect("granted to the new holder");
+        assert_eq!(read(&sam, 5).await, Ok(Level::Vetted));
+        assert_eq!(refused(read(&sam, 4).await), Refused::OtherAccount(sam.clone()));
+
+        // A level granted by login alone is bound by the next grant that names the account.
+        for to in [Level::Vetted, Level::Contributor, Level::Collaborator] {
+            store.change(&acme, &olive_p, &max, to).await.expect("one step");
+        }
+        assert_eq!(refused(read(&max, 3).await), Refused::Unbound(max.clone()));
+        store.change_as(&acme, &olive_p, &max, Level::Maintainer, bind(3)).await.expect("one step");
+        assert_eq!(read(&max, 3).await, Ok(Level::Maintainer));
+
+        // Accepting: refused for another holder of the login, with the offer left; then bound.
+        store.start_transfer(&acme, &olive_p, &max).await.expect("start");
+        assert_eq!(refused(store.accept_transfer_as(&acme, &max_p, bind(7)).await), Refused::OtherAccount(max.clone()));
+        assert!(store.transfer(&acme).await.expect("transfer").is_some(), "the offer stands");
+        assert_eq!(store.level(&acme, &olive).await, Ok(Level::Owner));
+        store.accept_transfer_as(&acme, &max_p, bind(3)).await.expect("accept");
+        assert_eq!((read(&max, 3).await, read(&olive, 2).await), (Ok(Level::Owner), Ok(Level::Maintainer)));
+
+        // And it binds a maintainer who had no id.
+        let (second, zed) = (name("grants-two"), name("zed"));
+        let tenant = account_with(&second, 11);
+        store.found(&tenant, &owner).await.expect("found");
+        for to in [Level::Vetted, Level::Contributor, Level::Collaborator, Level::Maintainer] {
+            store.change(&second, &olive_p, &zed, to).await.expect("one step");
+        }
+        store.start_transfer(&second, &olive_p, &zed).await.expect("start");
+        let ids = super::Bind { tenant: tenant.id, who: GithubId::new(12).expect("an id") };
+        store.accept_transfer_as(&second, &Principal::person(zed.clone()), Some(ids)).await.expect("accept");
+        assert_eq!(store.level_of_account(&tenant, &account_with(&zed, 12)).await, Ok(Level::Owner));
+    }
+
+    /// The operator's backfill (mek#540) on the store: an owner from before the ids is bound once GitHub confirmed
+    /// them, keeps Owner for a read that names accounts, and is never bound over another account's id, nor is
+    /// anyone who isn't the owner. It changes no level and logs nothing, and running it again changes nothing.
+    pub async fn an_owner_from_before_the_ids_is_bound(store: &dyn VersionBefore, actions: &dyn action::Store) {
+        let (acme, olive, max) = (name("backfill"), name("olive"), name("max"));
+        let (tenant, owner) = (account_with(&acme, 1), account_with(&olive, 2));
+        store.found_before(&acme, &olive).await.expect("found by the version before");
+        store.change(&acme, &Principal::person(olive.clone()), &max, Level::Vetted).await.expect("granted by login");
+        store.change(&acme, &Principal::person(olive.clone()), &name("waaagh@olive"), Level::Vetted).await.expect("an agent");
+        let ladder = async || {
+            let all = store.ladders().await.expect("ladders");
+            all.into_iter().find(|l| l.tenant == acme).expect("the tenant")
+        };
+        let before = ladder().await;
+        assert_eq!(before.tenant_ids, []);
+        assert_eq!(before.people, [(max.clone(), Level::Vetted, None), (olive.clone(), Level::Owner, None)], "people only, no agent");
+
+        assert_eq!(refused(store.bind_owner(&tenant, &account_with(&max, 3)).await), Refused::NotTheOwner { by: max.clone() });
+        let nowhere = account_with(&name("backfill-none"), 5);
+        assert_eq!(refused(store.bind_owner(&nowhere, &owner).await), Refused::NotTheOwner { by: olive.clone() });
+        assert_eq!(ladder().await, before, "a refusal writes nothing");
+        assert_eq!(refused(store.level_of_account(&tenant, &owner).await), Refused::Unbound(olive.clone()));
+
+        let entries = actions.log(&target(&acme, &olive), action::MAX_LOG).await.expect("log").len();
+        for _ in 0..2 {
+            store.bind_owner(&tenant, &owner).await.expect("bound, and again");
+            assert_eq!(store.level_of_account(&tenant, &owner).await, Ok(Level::Owner));
+        }
+        assert_eq!(actions.log(&target(&acme, &olive), action::MAX_LOG).await.expect("log").len(), entries, "no change of level");
+        let after = ladder().await;
+        assert_eq!(after.tenant_ids, [tenant.id]);
+        assert_eq!(after.people, [(max.clone(), Level::Vetted, None), (olive.clone(), Level::Owner, Some(owner.id))]);
+
+        // Never over another account's id, the owner's or the tenant's.
+        assert_eq!(refused(store.bind_owner(&tenant, &account_with(&olive, 7)).await), Refused::OtherAccount(olive.clone()));
+        assert_eq!(refused(store.bind_owner(&account_with(&acme, 8), &owner).await), Refused::OtherTenant(acme.clone()));
+        assert_eq!(refused(store.level_of_account(&tenant, &account_with(&olive, 7)).await), Refused::OtherAccount(olive.clone()));
+        assert_eq!(ladder().await, after);
+    }
+
     /// Review of mek#516: the version before doesn't end a transfer when it lowers the person named, so after
     /// a rollback the offer is still there. It is refused by the log, whoever raises them again and with
     /// whichever version; a new start is accepted. A change of anyone else, or in another tenant, by
@@ -2064,10 +2351,22 @@ mod tests {
         conformance::a_login_is_its_account(&store, actions.as_ref()).await;
     }
 
+    #[tokio::test]
+    async fn a_grant_binds_the_account() {
+        let (store, actions) = stores();
+        conformance::a_grant_binds_the_account(&store, actions.as_ref()).await;
+    }
+
+    #[tokio::test]
+    async fn an_owner_from_before_the_ids_is_bound() {
+        let (store, actions) = stores();
+        conformance::an_owner_from_before_the_ids_is_bound(&store, actions.as_ref()).await;
+    }
+
     /// Random foundings, promotions and reads that name accounts, with two logins of tenants and people and two
     /// ids each, so that logins are reused and accounts renamed, against a model: a read gets a level above
-    /// stranger only for the two accounts `found` recorded under those logins; a level granted by login alone
-    /// counts for no account; a tenant founded by one account is never founded or read by another.
+    /// stranger only for the two accounts that `found` or a grant recorded under those logins; a level granted by
+    /// login alone counts for no account; a grant never raises another account's level; a tenant founded by one account is never founded or read by another.
     mod ids_model {
         use super::*;
         use tear_pbt::prelude::*;
@@ -2083,8 +2382,20 @@ mod tests {
                 who: u8,
                 who_id: u8,
             },
-            /// The tenant's owner (by login) promotes `who` a step.
+            /// The tenant's owner (by login) promotes `who` a step, by login alone.
             Promote {
+                tenant: u8,
+                who: u8,
+            },
+            /// The same, naming the accounts.
+            Grant {
+                tenant: u8,
+                tenant_id: u8,
+                who: u8,
+                who_id: u8,
+            },
+            /// The owner lowers `who` to stranger.
+            Lower {
                 tenant: u8,
                 who: u8,
             },
@@ -2102,6 +2413,8 @@ mod tests {
             let op = gens::frequency([
                 (2, quad().map(|(tenant, tenant_id, who, who_id)| Op::Found { tenant, tenant_id, who, who_id })),
                 (2, gens::tuple((small(), small())).map(|(tenant, who)| Op::Promote { tenant, who })),
+                (4, quad().map(|(tenant, tenant_id, who, who_id)| Op::Grant { tenant, tenant_id, who, who_id })),
+                (1, gens::tuple((small(), small())).map(|(tenant, who)| Op::Lower { tenant, who })),
                 (5, quad().map(|(tenant, tenant_id, who, who_id)| Op::Read { tenant, tenant_id, who, who_id })),
             ]);
             gens::vec(op, 0..=40)
@@ -2111,11 +2424,11 @@ mod tests {
             conformance::account_with(&name(LOGINS[usize::from(login)]), base + u64::from(id) + 1)
         }
 
-        /// A founded tenant: its id, its owner's login and id, and each login's level.
+        /// A founded tenant: its id, its owner's login, and each login's level and the account it is bound to.
         struct Tenant {
             id: GithubId,
-            owner: Account,
-            levels: BTreeMap<Name, Level>,
+            owner: Name,
+            levels: BTreeMap<Name, (Level, Option<GithubId>)>,
         }
 
         #[test]
@@ -2136,19 +2449,46 @@ mod tests {
                             };
                             prop_assert_eq!(&got, &want, "{op:?}");
                             if got.is_ok() {
-                                let levels = BTreeMap::from([(w.login.clone(), Level::Owner)]);
-                                model.insert(t.login.clone(), Tenant { id: t.id, owner: w, levels });
+                                let levels = BTreeMap::from([(w.login.clone(), (Level::Owner, Some(w.id)))]);
+                                model.insert(t.login.clone(), Tenant { id: t.id, owner: w.login, levels });
                                 cx.collect("founded");
                             }
                         }
                         Op::Promote { tenant, who } => {
                             let (t, w) = (name(LOGINS[usize::from(tenant)]), name(LOGINS[usize::from(who)]));
                             let Some(m) = model.get_mut(&t) else { continue };
-                            let from = m.levels.get(&w).copied().unwrap_or(Level::Stranger);
-                            let Some(to) = from.up().filter(|to| *to <= Level::Maintainer && w != m.owner.login) else { continue };
-                            rt.block_on(store.change(&t, &Principal::person(m.owner.login.clone()), &w, to))
-                                .expect("a promotion by the owner");
-                            m.levels.insert(w, to);
+                            let (from, id) = m.levels.get(&w).copied().unwrap_or((Level::Stranger, None));
+                            let Some(to) = from.up().filter(|to| *to <= Level::Maintainer && w != m.owner) else { continue };
+                            rt.block_on(store.change(&t, &Principal::person(m.owner.clone()), &w, to)).expect("a promotion by the owner");
+                            m.levels.insert(w, (to, id));
+                        }
+                        Op::Grant { tenant, tenant_id, who, who_id } => {
+                            let (t, w) = (acct(tenant, tenant_id, 10), acct(who, who_id, 20));
+                            let Some(m) = model.get_mut(&t.login) else { continue };
+                            let (from, id) = m.levels.get(&w.login).copied().unwrap_or((Level::Stranger, None));
+                            let Some(to) = from.up().filter(|to| *to <= Level::Maintainer && w.login != m.owner) else { continue };
+                            let ids = Some(Bind { tenant: t.id, who: w.id });
+                            let got =
+                                rt.block_on(store.change_as(&t.login, &Principal::person(m.owner.clone()), &w.login, to, ids)).map(|_| ());
+                            let want = if m.id != t.id {
+                                Err(Refused::OtherTenant(t.login.clone()))
+                            } else if from > Level::Stranger && id.is_some_and(|id| id != w.id) {
+                                Err(Refused::OtherAccount(w.login.clone()))
+                            } else {
+                                m.levels.insert(w.login.clone(), (to, Some(w.id)));
+                                Ok(())
+                            };
+                            cx.collect(if want.is_ok() { "granted to an account" } else { "a grant refused" });
+                            prop_assert_eq!(got, want.map_err(ChangeError::from), "{op:?}");
+                        }
+                        Op::Lower { tenant, who } => {
+                            let (t, w) = (name(LOGINS[usize::from(tenant)]), name(LOGINS[usize::from(who)]));
+                            let Some(m) = model.get_mut(&t) else { continue };
+                            let Some((level, _)) = m.levels.get_mut(&w).filter(|(l, _)| *l > Level::Stranger && w != m.owner) else {
+                                continue;
+                            };
+                            rt.block_on(store.change(&t, &Principal::person(m.owner.clone()), &w, Level::Stranger)).expect("lowered");
+                            *level = Level::Stranger;
                         }
                         Op::Read { tenant, tenant_id, who, who_id } => {
                             let (t, w) = (acct(tenant, tenant_id, 10), acct(who, who_id, 20));
@@ -2157,12 +2497,10 @@ mod tests {
                                 None => Ok(Level::Stranger),
                                 Some(m) if m.id != t.id => Err(Refused::OtherTenant(t.login.clone())),
                                 Some(m) => match m.levels.get(&w.login).copied() {
-                                    None | Some(Level::Stranger) if m.owner.login != w.login => Ok(Level::Stranger),
-                                    Some(_) if m.owner.login == w.login && m.owner.id != w.id => {
-                                        Err(Refused::OtherAccount(w.login.clone()))
-                                    }
-                                    Some(level) if m.owner == w => Ok(level),
-                                    _ => Err(Refused::Unbound(w.login.clone())),
+                                    Some((_, Some(id))) if id != w.id => Err(Refused::OtherAccount(w.login.clone())),
+                                    Some((level, Some(_))) => Ok(level),
+                                    None | Some((Level::Stranger, None)) => Ok(Level::Stranger),
+                                    Some((_, None)) => Err(Refused::Unbound(w.login.clone())),
                                 },
                             };
                             cx.collect(match &want {
@@ -2181,6 +2519,8 @@ mod tests {
             .cover("another tenant", 5.0)
             .cover("another account", 5.0)
             .cover("unbound", 2.0)
+            .cover("granted to an account", 5.0)
+            .cover("a grant refused", 5.0)
             .check();
         }
     }

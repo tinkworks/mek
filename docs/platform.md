@@ -194,11 +194,40 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
     its id, so whoever takes the old login gets nothing from it. A renamed org's installer founds its new
     login as any new tenant.
   - A level with no id stored: rows from before migration 32, from the version before after a rollback, and
-    every level a route sets (a route knows a login only): refused when above stranger, and never bound to the
-    first delivery that comes with the login, which could be the login's next holder. Today that leaves the
-    first owner as the only level that counts for a delivery; binding a level granted by a route is to come.
-  The routes read a token's holder by login as before: an operator names a login in `MEK_API_TOKENS`, not an
-  id. Nothing but `found` reads a level from a delivery yet.
+    a level granted where GitHub can't be asked (below): refused when above stranger, and never bound to the
+    first delivery that comes with the login, which could be the login's next holder.
+
+  Nothing in production reads a level for a delivery yet; the first one to do so reads it with
+  `trust::Store::level_of_account`.
+
+  **A grant binds the grantee (mek#540).** When a route raises a person's level, or a transfer is accepted, mek
+  asks GitHub who has the login (`GET /orgs/{org}/installation` or `/users/{username}/installation` for the
+  tenant, then `GET /users/{username}` with a token that may read metadata alone), and the id is stored in the
+  transaction that changes the level.
+  - A login no person has is refused (422). When GitHub doesn't answer, nothing is granted (503).
+  - A tenant whose login is another account's now is refused (409), and so is raising a level whose stored id
+    is another account's: lower it to stranger first, then grant it again, so the login's new holder starts
+    from nothing.
+  - Lowering a level asks nothing, so it works while GitHub doesn't. An undo asks nothing either: it restores
+    the level of the account that is stored. An agent's level has no account.
+  - Without a GitHub App, or with one not installed on the tenant, the level is granted to the login alone, as
+    before, and has no id.
+
+  **The ids of owners from before migration 32** come from an operator's command, never from a delivery:
+  `mek trust-ids backfill`, run where the server runs (it needs `DATABASE_URL` and the App's variables).
+  `--dry-run` asks GitHub the same and writes nothing. For each tenant whose owner has no id it takes the
+  tenant's from `GET /app/installations` and the owner's from `GET /users/{username}`, and writes both only if the owner is an
+  active `admin` of the organization, or is the personal account itself. What it can't confirm, and each level
+  granted to a login alone, stays without an id and is listed with the reason; the latter is bound by lowering it a
+  step and granting it again. It changes no level, adds nothing to the action log, and can be run again. It exits with
+  an error when GitHub or the database failed for a row. On Fly:
+  `fly ssh console --app mek -C "/mek trust-ids backfill --dry-run"`, then the same without `--dry-run`.
+
+  **`MEK_API_TOKENS` names a login, on purpose, and no id.** A token is a secret an operator handed to someone: it
+  proves that the holder has the token, and nothing about a GitHub account. An id beside it would be one the
+  operator typed, checked against nothing when the token is used. So the routes read the holder's level by login
+  (`trust::Store::level`), whoever has that login on GitHub now. A reused login gives its new holder no token;
+  to end someone's access, remove their token.
 
   **An organization's first owner is who GitHub confirms (owner decision of 2026-12-20: only organization
   owners).** The `sender` of an installation on an organization is only who clicked, and by GitHub's
@@ -311,7 +340,8 @@ other state.
   and can't be named. That doesn't cover a login that changed hands: the routes read levels by login (a
   token names a login, not GitHub's id, mek#509), so whoever holds a maintainer's login after them, renamed or
   given up and taken again, has that maintainer's level, can be named and, with a token from
-  `MEK_API_TOKENS` for that login, can accept. The owner is therefore shown that key, with the level it holds, when
+  `MEK_API_TOKENS` for that login, can accept, unless the level's stored id is another account's: accepting
+  then is refused (mek#540). The owner is therefore shown that key, with the level it holds, when
   starting (`mek transfer start` and the app say it; the answer to `PUT` has it): the person who
   accepts is the token's holder under exactly that key. Not oneself, not an agent's name.
 - **What ends it.** Accept; withdraw; a second start (replaces it); the new owner losing the maintainer level
