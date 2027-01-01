@@ -8,10 +8,14 @@
 mod as_github;
 mod conversation;
 mod files;
+mod issues;
 mod stack;
 
 pub use as_github::{Answered, Ask};
 pub use files::{FILE_PAGES, FILES_PAGE, MAX_PATCH, MAX_PATCH_LINES};
+#[cfg(any(test, feature = "fake"))]
+pub(crate) use issues::ISSUE_PERMISSIONS;
+pub use issues::{issue_detail, issue_row};
 pub use stack::Stack;
 
 use crate::READ_PERMISSIONS;
@@ -313,6 +317,11 @@ impl PullReads {
 
     /// GitHub for `repository`, with a token that only reads.
     async fn api<'a>(&'a self, repository: &'a Repository) -> Result<InstallationApi<'a>, Refused> {
+        self.api_for(repository, READ_PERMISSIONS).await
+    }
+
+    /// GitHub for `repository`, with a token that may do exactly `permissions`.
+    async fn api_for<'a>(&'a self, repository: &'a Repository, permissions: &[(&str, &str)]) -> Result<InstallationApi<'a>, Refused> {
         self.spare(repository)?;
         let name = repository.to_string();
         let known = lock(&self.installations).get(&name).copied();
@@ -323,7 +332,7 @@ impl PullReads {
             lock(&self.installations).insert(name.clone(), id);
             id
         };
-        self.github.installation_with(id, repository, READ_PERMISSIONS).await.map_err(|error| {
+        self.github.installation_with(id, repository, permissions).await.map_err(|error| {
             // The App may have been installed again, under another number.
             lock(&self.installations).remove(&name);
             Refused::Github(error)
