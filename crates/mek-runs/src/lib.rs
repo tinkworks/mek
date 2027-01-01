@@ -36,6 +36,7 @@ pub use main_runs::{Coverage, MainRun, MainRuns, MemMainRuns, RunConclusion, Run
 pub use mem::MemStore;
 #[cfg(feature = "postgres")]
 pub use pg::PgStore;
+pub use trace::Trace;
 
 use mek_core::cache::BoxFut;
 use ring::digest::{Context, SHA256};
@@ -768,6 +769,14 @@ pub trait Store: Send + Sync {
     /// `Ok(true)` when it stored `timing`, `Ok(false)` when the run already had one.
     fn record_timing(&self, run: RunId, timing: Timing) -> BoxFut<'_, Result<bool, Error>>;
 
+    /// Keeps where the time of an attempt at the run went, and returns which attempt that is: 1, or the one after the
+    /// last kept. The same trace again is the same attempt. Any mek may say it, also one that lost the run: its time
+    /// was spent all the same. Refuses a trace with an open span, and a run the store doesn't know.
+    fn record_trace<'a>(&'a self, run: RunId, trace: &'a Trace) -> BoxFut<'a, Result<i32, Error>>;
+
+    /// The run's traces, in the order of its attempts. One that this version of mek can't read is left out.
+    fn traces(&self, run: RunId) -> BoxFut<'_, Result<Vec<Trace>, Error>>;
+
     /// The runs whose checks go on `head`, of the repository that was named `name` (`owner/name`, in
     /// any case) when they were opened: newest first, at most [`MAX_AT_HEAD`]. GitHub's API names a
     /// repository, not its number; a commit is in one repository's history, so a name given to
@@ -797,6 +806,15 @@ fn same_receipt_other_answer() -> Error {
 
 fn no_such_job(job: JobId) -> Error {
     Error::Refused(format!("the run has no job {job}"))
+}
+
+fn no_such_run(run: RunId) -> Error {
+    Error::Refused(format!("there is no run {run}"))
+}
+
+/// The trace as JSON, if both stores can keep it.
+fn stored_trace(trace: &Trace) -> Result<Value, Error> {
+    trace.stored().map_err(|why| Error::Refused(format!("a run's trace {why}")))
 }
 
 /// The longest note [`Store::note_started`] keeps.

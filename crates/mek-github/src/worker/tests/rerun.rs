@@ -252,7 +252,7 @@ async fn a_push_wins_over_a_rerun() {
     let (app, machines) = ran(&[("test", &[Ending::Failed])], "three").await;
     press(&app.receiver, &app.github, "mek / tests");
     let asked = app.worker.queue.take(false).expect("the re-run");
-    app.worker.look(&asked).await;
+    app.worker.look_all(&asked).await;
     app.github.pull(5, &sha(4), &sha(3), &sha(1));
     app.github.file_at(&sha(10), crate::pipeline::FILE, PROGRAM);
     app.github.lock_at(&sha(10), &lockfile("three"));
