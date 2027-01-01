@@ -148,12 +148,14 @@ mod pg {
     const SETTLE: &str = "INSERT INTO mek_first_value (repository, files, name, value) VALUES ($1, $2, $3, $4)
         ON CONFLICT (repository, name) DO NOTHING";
     const KNOWN: &str = "SELECT value FROM mek_first_value WHERE repository = $1 AND name = $2";
-    /// The 30 days are [`FIRST_LIFE`](super::FIRST_LIFE).
-    const FORGET: &str = "DELETE FROM mek_first_value WHERE (repository, name) IN (
-        SELECT f.repository, f.name FROM mek_first_value f WHERE f.created_at <= now() - interval '30 days' AND NOT EXISTS (
-            SELECT 1 FROM mek_run r WHERE r.repository = f.repository AND r.files = f.files
-                AND (r.ended_at IS NULL OR r.ended_at > now() - interval '30 days'))
-        ORDER BY f.created_at LIMIT $1 FOR UPDATE OF f SKIP LOCKED)";
+    /// The 30 days are [`FIRST_LIFE`](super::FIRST_LIFE). Materialized, so that the rows are picked once: a plan that ran the
+    /// subquery again would skip the locked ones and delete more than the limit.
+    const FORGET: &str = "WITH old AS MATERIALIZED (
+            SELECT f.repository, f.name FROM mek_first_value f WHERE f.created_at <= now() - interval '30 days' AND NOT EXISTS (
+                SELECT 1 FROM mek_run r WHERE r.repository = f.repository AND r.files = f.files
+                    AND (r.ended_at IS NULL OR r.ended_at > now() - interval '30 days'))
+            ORDER BY f.created_at LIMIT $1 FOR UPDATE OF f SKIP LOCKED)
+        DELETE FROM mek_first_value WHERE (repository, name) IN (SELECT repository, name FROM old)";
 
     fn err(e: impl std::fmt::Display) -> Error {
         Error::Store(e.to_string())
