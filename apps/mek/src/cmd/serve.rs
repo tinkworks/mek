@@ -229,7 +229,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let access = access(&clock);
     let accounts = accounts(&a.db, &clock, access.is_some())?;
     let act = act(access.is_some(), &clock, actions)?;
-    let local = local_intake(daemon.is_some(), runs.as_ref());
+    let signers = local_signers();
+    let local = signers.as_ref().and_then(|signers| local_intake(signers.clone(), daemon.is_some(), runs.as_ref()));
+    let signers: Option<Vec<[u8; 32]>> = signers.map(|signers| signers.into_iter().map(|signer| signer.key).collect());
+    let local_answers = runs.clone();
     let runs_page = runs.clone();
     let checks = match (&tokens, runs) {
         (Some(tokens), Some(runs)) => {
@@ -325,6 +328,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             if !gate.opened().await || *signaled.borrow() {
                 return;
             }
+            // After the mek before has stopped taking answers, and before this one takes its runs over.
+            let w = if only_listed_signers(local_answers.as_deref(), signers.as_deref()).await { w } else { w.without_trust() };
             let looks = w.run(async {
                 let _ = github_stopped.await;
             });
@@ -917,27 +922,55 @@ fn with_mail(accounts: mek_accounts::Accounts, public: Option<&str>) -> mek_acco
     }
 }
 
-/// `POST /daemon/local/*`: answers from the owner's machine, as reseetz check receipts signed by a key in
-/// `MEK_LOCAL_SIGNERS` (`name=key` entries, Ed25519 public keys in hex, separated by commas): the owner's and their agents'. It needs the daemon's token and a run store;
-/// without either, or with a malformed list, the route stays off and answers 404.
-fn local_intake(daemon: bool, runs: Option<&Arc<dyn mek_runs::Store>>) -> Option<mek_server::local::LocalIntake> {
-    let text = std::env::var("MEK_LOCAL_SIGNERS").ok().filter(|v| !v.trim().is_empty());
-    let Some(text) = text else {
+/// The keys whose check receipts count, from `MEK_LOCAL_SIGNERS`: `name=key` entries, Ed25519 public keys in hex,
+/// separated by commas, the owner's and their agents'. Empty without the variable; `None` when it doesn't read.
+fn local_signers() -> Option<Vec<mek_server::local::Signer>> {
+    let text = std::env::var("MEK_LOCAL_SIGNERS").unwrap_or_default();
+    let signers = mek_server::local::LocalIntake::parse_signers(&text);
+    if signers.is_none() {
+        tracing::error!(
+            "MEK_LOCAL_SIGNERS is not a list of name=key entries with 64-digit hex keys and no name or key twice: /daemon/local/* is off and answers 404, and no local answer counts, until it is corrected"
+        );
+    }
+    signers
+}
+
+/// `POST /daemon/local/*`: answers from the owner's machine, as reseetz check receipts signed by one of `signers`. It
+/// needs the daemon's token and a run store; without either, or without a signer, the route stays off and answers 404.
+fn local_intake(
+    signers: Vec<mek_server::local::Signer>,
+    daemon: bool,
+    runs: Option<&Arc<dyn mek_runs::Store>>,
+) -> Option<mek_server::local::LocalIntake> {
+    if signers.is_empty() {
         tracing::info!("MEK_LOCAL_SIGNERS is not set: no answer from the owner's machine counts, and /daemon/local/* answers 404");
         return None;
-    };
-    let Some(signers) = mek_server::local::LocalIntake::parse_signers(&text).filter(|keys| !keys.is_empty()) else {
-        tracing::warn!(
-            "MEK_LOCAL_SIGNERS is not a list of name=key entries with 64-digit hex keys and no name or key twice: /daemon/local/* is off, and answers 404"
-        );
-        return None;
-    };
+    }
     let (true, Some(runs)) = (daemon, runs) else {
         tracing::warn!("MEK_LOCAL_SIGNERS needs MEK_DAEMON_TOKEN and DATABASE_URL: /daemon/local/* is off, and answers 404");
         return None;
     };
     tracing::info!(signers = signers.len(), "answers from the owner's machine on /daemon/local/*, signed by MEK_LOCAL_SIGNERS");
     Some(mek_server::local::LocalIntake::new(signers, runs.clone()))
+}
+
+/// Revokes the stored local answers of every key that `signers` doesn't list (mek#432), and says whether those left may
+/// count: not when the list doesn't read, which revokes nothing, for a typing error shouldn't; nor when the store fails.
+async fn only_listed_signers(runs: Option<&dyn mek_runs::Store>, signers: Option<&[[u8; 32]]>) -> bool {
+    let Some(signers) = signers else { return false };
+    let Some(runs) = runs else { return true };
+    match runs.revoke_signers(signers).await {
+        Ok(ended) => {
+            if !ended.is_empty() {
+                tracing::warn!(runs = ?ended, "these runs ended with an answer from a key that MEK_LOCAL_SIGNERS no longer lists");
+            }
+            true
+        }
+        Err(error) => {
+            tracing::error!(%error, "couldn't revoke the answers of removed keys: no local answer counts until mek starts again");
+            false
+        }
+    }
 }
 
 fn provenance(db: &crate::backend::DbArgs) -> anyhow::Result<Option<mek_server::provenance::Provenance>> {

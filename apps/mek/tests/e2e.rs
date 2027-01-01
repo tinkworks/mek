@@ -789,6 +789,49 @@ async fn postgres_runs_stand_what_mek_didnt_write() {
     assert_eq!(store.end(copy, Ending::Done, "").await.expect("end").outcome, Some(Outcome::NoAnswer));
 }
 
+/// A local answer that the mek before kept, whose pull request nobody signed (mek#432): it answers no job, and its
+/// signer's word on the pull request replaces the sender's.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_unsigned_local_answers_wait_for_a_signature() {
+    use mek_runs::{Answer, Call, Commit, Inputs, LocalAnswer, NewRun, Opened, Outcome, PgStore, Repository, Scope, Store};
+
+    let Some(db) = test_database().await else { return };
+    test_migrator(Some(&db)).up_all().await.expect("migrate");
+    let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+    let store = PgStore::new(pool.clone());
+    let boot = store.boot().await.expect("boot");
+    let repository = Repository { id: 432, name: "a/b".to_owned() };
+    let inputs = Inputs::new("format", &serde_json::Value::Null, [], []);
+    let format = Call::new("format", serde_json::Value::Null, true, Some(inputs)).expect("a call").trusting_local();
+    let called = async |pull: u64, n: u8| {
+        let files = Commit::new(&format!("{n:02x}").repeat(20)).expect("a commit");
+        let run = NewRun { repository: repository.clone(), scope: Scope::Pull(pull), files, head: None, round: 1 };
+        let Opened::New(held) = store.open(boot, &run).await.expect("open") else { panic!("a new run") };
+        store.call(held, &format).await.expect("call").local_from
+    };
+
+    let c = pool.get().await.expect("a connection");
+    let (key, receipt) = ([7u8; 32], [1u8, 2, 3]);
+    let before = "INSERT INTO mek_run_local (repository, scope, inputs, signer, receipt, outcome, value, summary)
+                  VALUES (432, 'pull/1', $1, $2, $3, 'passed', 'null', '') RETURNING id";
+    let id: i64 = c.query_one(before, &[&inputs.digest().as_slice(), &key.as_slice(), &receipt.as_slice()]).await.expect("insert").get(0);
+    assert_eq!(called(1, 1).await, None, "nobody signed for pull request 1");
+
+    let signed = |pull| LocalAnswer {
+        repository: repository.clone(),
+        scope: Scope::Pull(pull),
+        inputs,
+        signer: key,
+        receipt: receipt.to_vec(),
+        pull_signature: [9; 64],
+        answer: Answer::new(Outcome::Passed, serde_json::Value::Null, "").expect("an answer"),
+    };
+    assert_eq!(store.report_local(&signed(2)).await, Ok(id), "its signer sends it for pull request 2");
+    assert_eq!((called(1, 2).await, called(2, 3).await), (None, Some(id)));
+    assert!(matches!(store.report_local(&signed(1)).await, Err(mek_runs::Error::Refused(_))), "once signed it stays");
+}
+
 #[cfg(feature = "valkey")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn valkey_cache_get_set_incr() {
