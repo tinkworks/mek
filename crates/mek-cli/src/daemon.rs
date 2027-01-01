@@ -15,7 +15,7 @@
 //! re-scan finds nothing. A scan error holds too: nothing unscanned is ever sent.
 
 use crate::backend::BoxFut;
-use crate::error::Error;
+use crate::error::{Error, why_unreachable};
 use crate::wait::Sleep;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method};
@@ -183,11 +183,10 @@ impl Transport for HttpTransport {
             let body = serde_json::to_vec(&json!({"hashes": hashes})).map_err(|e| Error::Usage(e.to_string()))?;
             let mut headers = Self::headers(token);
             headers.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
-            let answer = self
-                .http
-                .send(Method::POST, &format!("{server}/daemon/blobs/missing"), &headers, Some(body.into()))
-                .await
-                .map_err(|e| Error::Unreachable { what: "asking for missing blobs", host: server.to_owned(), why: e.to_string() })?;
+            let answer =
+                self.http.send(Method::POST, &format!("{server}/daemon/blobs/missing"), &headers, Some(body.into())).await.map_err(
+                    |e| Error::Unreachable { what: "asking for missing blobs", host: server.to_owned(), why: why_unreachable(&e) },
+                )?;
             if !answer.status.is_success() {
                 return Err(Error::Status { what: "asking for missing blobs", host: server.to_owned(), status: answer.status.as_u16() });
             }
@@ -211,7 +210,7 @@ impl Transport for HttpTransport {
                 .http
                 .send(Method::POST, &url, &Self::headers(token), Some(bytes.to_vec().into()))
                 .await
-                .map_err(|e| Error::Unreachable { what: "uploading a blob", host: server.to_owned(), why: e.to_string() })?;
+                .map_err(|e| Error::Unreachable { what: "uploading a blob", host: server.to_owned(), why: why_unreachable(&e) })?;
             if answer.status.is_success() {
                 Ok(())
             } else {
@@ -229,7 +228,7 @@ impl Transport for HttpTransport {
                 .http
                 .send(Method::POST, &format!("{server}/daemon/changes"), &headers, Some(body.into()))
                 .await
-                .map_err(|e| Error::Unreachable { what: "recording the change", host: server.to_owned(), why: e.to_string() })?;
+                .map_err(|e| Error::Unreachable { what: "recording the change", host: server.to_owned(), why: why_unreachable(&e) })?;
             if answer.status.is_success() {
                 Ok(())
             } else {

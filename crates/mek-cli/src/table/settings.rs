@@ -8,7 +8,7 @@
 use super::{Context, Kind, Need, Operation, Param, Params, Safety};
 use crate::answer::Answer;
 use crate::backend::BoxFut;
-use crate::error::Error;
+use crate::error::{Error, why_unreachable};
 use crate::token::MekToken;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method};
@@ -204,7 +204,8 @@ pub(super) async fn call(
     what: &'static str,
 ) -> Result<Map<String, Value>, Error> {
     let server = server(ctx, given)?;
-    send(ctx, &server, ctx.mek.token()?, method, path, body, what).await
+    let asked = send(ctx, &server, ctx.mek.token()?, method, path, body, what).await;
+    asked.map_err(|e| unknown_token(e, &server, "set MEK_TOKEN to your mek API token there"))
 }
 
 /// [`call`] for the routes that take an account's session too: without `MEK_TOKEN`, with the token `mek auth login` got.
@@ -218,7 +219,22 @@ pub(super) async fn call_signed_in(
 ) -> Result<Map<String, Value>, Error> {
     let server = server(ctx, given)?;
     let token = ctx.mek.token_or_login(&server)?;
-    send(ctx, &server, &token, method, path, body, what).await
+    let next_step = if ctx.mek.has_token() {
+        "set MEK_TOKEN to your mek API token there, or unset it and run `mek auth login`"
+    } else {
+        "run `mek auth login` again"
+    };
+    send(ctx, &server, &token, method, path, body, what).await.map_err(|e| unknown_token(e, &server, next_step))
+}
+
+/// A server's 401 with what to do about it, which depends on where the token came from. The server can't tell.
+fn unknown_token(error: Error, server: &str, next_step: &str) -> Error {
+    match error {
+        Error::Refused { host, status: 401, .. } => {
+            Error::Refused { host, status: 401, why: format!("{server} doesn't know this token: {next_step}") }
+        }
+        other => other,
+    }
 }
 
 async fn send(
@@ -242,10 +258,9 @@ async fn send(
     if body.is_some() {
         headers.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
     }
-    let unreachable = |why: String| Error::Unreachable { what, host: server.to_owned(), why };
-    let http = HttpClient::new(ClientOptions::default()).map_err(|e| unreachable(e.to_string()))?;
-    let answer =
-        http.send(method, &format!("{server}{path}"), &headers, body.map(Into::into)).await.map_err(|e| unreachable(e.to_string()))?;
+    let unreachable = |e: mek_client::Error| Error::Unreachable { what, host: server.to_owned(), why: why_unreachable(&e) };
+    let http = HttpClient::new(ClientOptions::default()).map_err(unreachable)?;
+    let answer = http.send(method, &format!("{server}{path}"), &headers, body.map(Into::into)).await.map_err(unreachable)?;
     let value: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !answer.status.is_success() {
         let why = value["error"]["message"].as_str().unwrap_or("no reason given").to_owned();

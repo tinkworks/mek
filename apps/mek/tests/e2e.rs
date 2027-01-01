@@ -4153,6 +4153,42 @@ async fn grotz_assign_says_what_it_needs_and_not_the_shared_name() {
     assert!(!ok && said.contains("--shared") && !said.contains("sekrit"), "{said}");
 }
 
+/// Errors of the command line name the cause and the next step, and no answer is made up.
+#[tokio::test]
+async fn command_line_errors_say_what_to_do() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port").local_addr().expect("its address");
+    // One that answers 401 to whatever it is asked.
+    let strict = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let strict_at = strict.local_addr().expect("its address");
+    let answers = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        while let Ok((mut peer, _)) = strict.accept().await {
+            let _ = peer.read(&mut [0; 4096]).await;
+            let body = r#"{"error":{"code":"unauthorized","message":"no"}}"#;
+            let head = format!("HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            let _ = peer.write_all(format!("{head}{body}").as_bytes()).await;
+        }
+    });
+    let run = async |args: &[&str], url: String| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mek"));
+        command.args(args).env_remove("DATABASE_URL").env("MEK_URL", url).env("MEK_TOKEN", "sekrit-token");
+        let out = command.output().await.expect("mek runs");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && !said.contains("sekrit"), "{said}");
+        said
+    };
+    let settings = ["settings", "list", "-R", "acme/widgets"];
+    let said = run(&settings, format!("http://{closed}")).await;
+    assert!(said.contains("didn't answer") && said.to_lowercase().contains("refused"), "{said}");
+    let said = run(&settings, format!("http://{strict_at}")).await;
+    assert!(said.contains("(401)") && said.contains("MEK_TOKEN") && said.contains("mek auth login"), "{said}");
+    answers.abort();
+    for args in [&["jobs", "counts"][..], &["jobs", "work"]] {
+        let said = run(args, String::new()).await;
+        assert!(said.contains("DATABASE_URL"), "{said}");
+    }
+}
+
 /// `mek grotz login` asks `grotz` for the key of the checkout's repository, and never shows the address or the key.
 #[cfg(unix)]
 #[test]
