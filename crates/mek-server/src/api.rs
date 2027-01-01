@@ -939,6 +939,8 @@ mod tests {
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "a bare address may change");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
         assert_eq!(&body[..], b"\0asm plain");
+        let resp = get("/app/index.html?v=af98dc541b643a39", None).await.expect("response");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "the page is rewritten, so its hash isn't what is served");
         let resp = get("/app/", Some("br")).await.expect("response");
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none(), "the page is rewritten, never a copy");
         assert_eq!(status(app.clone(), "GET", "/app/app_bg.wasm.br").await, StatusCode::NOT_FOUND);

@@ -276,7 +276,7 @@ mod tests {
         // printf 'run()' | shasum -a 256 | cut -c1-16
         assert!(is_stamp_of("02fcae88bd120f59", &file) && is_stamp_of("02FCAE88BD120F59", &file));
         assert!(!is_stamp_of("0123456789abcdef", &file), "another build's");
-        std::fs::write(&file, "go(1)").expect("a file");
+        std::fs::write(&file, "run(1)").expect("a file");
         assert!(!is_stamp_of("02fcae88bd120f59", &file), "written anew");
         assert!(!is_stamp_of("02fcae88bd120f59", &build.path().join("none.js")));
     }
