@@ -5,6 +5,9 @@
 //!   as it is now. The text is `mek_ux::session`'s format, checked strictly before anything is kept.
 //! - `GET /api/sessions`: yours, newest first. `GET /api/sessions/{id}`: one.
 //!
+//! The app itself keeps and lists its windows under `/api/account/app-sessions`, with the browser's sign-in
+//! (`accounts`), in the same store.
+//!
 //! Every route checks its bearer token first, against `MEK_API_TOKENS`, then as the session of an account that
 //! `mek auth login` signed in (`grants`); without that secret the routes aren't registered. A session is its
 //! person's own: an agent's token is refused, and no one reads another's. Each person keeps at most
@@ -301,7 +304,12 @@ pub(crate) async fn list(State(s): State<AppState>, headers: HeaderMap) -> Respo
         Ok(owner) => owner,
         Err(refused) => return refused,
     };
-    match api.store.list(&owner).await {
+    listed(api.store.as_ref(), &owner).await
+}
+
+/// `owner`'s sessions, newest first.
+pub(crate) async fn listed(store: &dyn Sessions, owner: &Owner) -> Response {
+    match store.list(owner).await {
         Ok(all) => Json(json!({ "sessions": all.iter().map(shown).collect::<Vec<_>>() })).into_response(),
         Err(e) => store_failed(&e),
     }
@@ -324,9 +332,9 @@ pub(crate) async fn get(State(s): State<AppState>, headers: HeaderMap, Path(id):
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct Sent {
+pub(crate) struct Sent {
     client: String,
     session: String,
 }
@@ -351,6 +359,14 @@ pub(crate) async fn put(State(s): State<AppState>, Path(id): Path<String>, reque
     let Ok(sent) = serde_json::from_slice::<Sent>(&bytes) else {
         return refuse(StatusCode::BAD_REQUEST, "malformed", "the body is `{\"client\": \"web\" or \"desktop\", \"session\": \"...\"}`");
     };
+    keep(&s, api.store.as_ref(), &owner, id, &sent).await
+}
+
+/// Keeps the window `sent` as `owner`'s session `id`, once the id, the client and the text are checked (400).
+pub(crate) async fn keep(s: &AppState, store: &dyn Sessions, owner: &Owner, id: String, sent: &Sent) -> Response {
+    if !plain_id(&id) {
+        return refuse(StatusCode::BAD_REQUEST, "bad_id", "a session's id is lowercase letters, digits and `-`");
+    }
     let Some(client) = Client::parse(&sent.client) else {
         return refuse(StatusCode::BAD_REQUEST, "bad_client", "`client` is `web` or `desktop`");
     };
@@ -359,8 +375,8 @@ pub(crate) async fn put(State(s): State<AppState>, Path(id): Path<String>, reque
         Err(e) => return refuse(StatusCode::BAD_REQUEST, "bad_session", e.to_string()),
     };
     // Kept as written again, so what is stored is always this format's own text.
-    let kept = Kept { id, client, updated_ms: now_ms(&s), text: session.encode() };
-    match api.store.put(&owner, &kept).await {
+    let kept = Kept { id, client, updated_ms: now_ms(s), text: session.encode() };
+    match store.put(owner, &kept).await {
         Ok(()) => Json(shown(&kept)).into_response(),
         Err(e) => store_failed(&e),
     }
