@@ -5,7 +5,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | What | Where |
 | --- | --- |
 | App | Fly app `mek`, <https://mek.fly.dev>, one `shared-cpu-1x` machine with 1 GB in `iad`, always running ([fly.toml](../fly.toml)) |
-| Image | [ci/Dockerfile](../ci/Dockerfile) with the `postgres` feature, built on Fly's builder |
+| Image | [ci/Dockerfile](../ci/Dockerfile) with the `postgres` feature, put together on Fly's builder from the `mek` that the deploy job compiled ([below](#how-long-a-deploy-takes)) |
 | Machine image | [ci/machine/Dockerfile](../ci/machine/Dockerfile): what `mek job` runs a job on ([machines.md](machines.md)); built on Fly's builder by each deploy and pushed to the app's registry as `machine-<commit>` |
 | Database | Neon Postgres in AWS us-east-1, next to `iad`. No Fly Postgres |
 | Git mirrors | bare repositories under `MEK_GIT_DIR` on the machine's own disk, a cache of [what is kept in object storage](#the-mirrors-in-object-storage) (`MEK_GIT_BUCKET`) ([below](#git-mirrors)); no volume |
@@ -742,6 +742,38 @@ know the `grotz` setting, so after a rollback to it a tenant with a grotz builds
 The same for `packages`: a version that doesn't know the setting, or a package it names, lets that repository's jobs see
 every package its image has.
 
+### How long a deploy takes
+
+Fly's builder is a `shared-cpu-8x` machine. Such a machine may use 6.25% of its vCPUs' time, half a core here, and more
+only from a [balance](https://docs.fly.io/machines/cpu-performance) that grows while it idles. One deploy used
+the balance up, and the next ones, each starting as the one before ended, had half a core. Measured on 2027-01-01 (UTC) from
+the deploy runs' step times (`gh api repos/tinkworks/mek/actions/runs/<run>/jobs`) and logs (`gh run view <run> --log`):
+
+| Run | Started | "Machine image" | "Deploy" | Web app | The crate `mek` alone, for the machines |
+| --- | --- | --- | --- | --- | --- |
+| 53162926612 | 16:03 | 102 s | 1,065 s | built | 35 s |
+| 53166749569 | 16:34 | 127 s | 569 s | reused | 40 s |
+| 53167723609 | 16:46 | 527 s | 721 s | reused | 321 s |
+| 53170105370 | 17:07 | 562 s | 1,358 s | built | 328 s |
+| 53173051569 | 17:39 | 660 s | 799 s | reused | 324 s |
+| 53177547217 | 18:04 | 758 s | 1,578 s | built | 311 s |
+| 53182330919 | 18:43 | 679 s | 1,550 s | built | 323 s |
+
+That the balance was empty is read from these times; Fly's own metric for it (`fly_instance_cpu_throttle`) wasn't.
+All but about 70 s of "Deploy" was the image: blue/green took 45 s and `watch-public.sh` watches for 20 s more.
+
+So a deploy asks little of that builder:
+
+- **mek is compiled once, on GitHub's runner** (`scripts/ci/build-mek.sh`), where it was compiled twice on the builder,
+  once for each image. With nothing cached that
+  took 4 min 8 s on `ubuntu-latest` (4 vCPUs) at 916e314, and 2 min 30 s over the target directory of 25 merges before
+  (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). No cache is kept: GitHub's 10 GB for the
+  repository are full of CI's. The compiler runs in a container that has the source read-only and nothing else of the job, because a
+  dependency's build script must not reach the deploy token. When this build fails, the builder compiles mek as before, and
+  once: the two Dockerfiles' `build` stages are the same.
+- **The web app is built only when it changed** ([below](#the-web-apps-build)). It is still built on Fly's builder, and is now
+  most of what that does.
+
 ### The web app's build
 
 `ci/Dockerfile`'s `first` and `web` stages build the app (app/README.md, "Build"); deploy.yml skips both
@@ -749,9 +781,11 @@ when the live machine has the same `MEK_APP_KEY`. `scripts/ci/web-key.sh` comput
 stages copy (`COPY . .`: every tracked file) less the files `scripts/ci/web-key.ignore` names, each with its
 reason (prose, Bazel's files, lint settings, scripts, the crates only the server uses), and the Dockerfile's text
 from its first line to the end of the `app` stage, without the `build` stage. So `rust-toolchain.toml`,
-`.cargo/config.toml`, `.dockerignore`, `fly.toml` (its `[build.args]` override the stages' ARGs) and the whole root
-`Cargo.toml` are inputs, and so is a new file, a new server crate included, until the list names it: some
-server-only changes rebuild the app. The script refuses a pattern that covers a family of files in a crate the app
+`.cargo/config.toml`, `.dockerignore` and `fly.toml` (its `[build.args]` override the stages' ARGs) are inputs. Of the root
+`Cargo.toml` the key has what the app's crates can read: not the profiles, nor a dependency none of them inherits. A new
+file, a new server crate included, is an input until the list names it. Of the 35 merges from a54f802 to 5c32708 (2026-12-31 to
+2027-01-01) the whole `Cargo.toml` and two unnamed server crates moved the key at 14, and this key moves at 9
+(`scripts/ci/web-key.sh` run at each, with the list of today). The script refuses a pattern that covers a family of files in a crate the app
 compiles, a `COPY` of a source a pattern covers, and `ADD`, a bind `--mount` or a `COPY --from` of another image
 in those stages. If git or the script fails it prints nothing and exits 1, and deploy.yml then builds the web app
 and sets no key. Before 2026-12-20 the key was
