@@ -187,6 +187,29 @@ pub(crate) struct TreeEntry {
     pub(crate) sha: String,
 }
 
+/// An Actions run as GitHub shows it.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ActionsRun {
+    pub(crate) id: u64,
+    pub(crate) event: String,
+    /// The run's name, from the workflow's `run-name`.
+    #[serde(default)]
+    pub(crate) display_title: String,
+    #[serde(default)]
+    pub(crate) html_url: Option<String>,
+    /// The latest attempt's; `None` until it has ended.
+    #[serde(default)]
+    pub(crate) conclusion: Option<String>,
+    /// Who started the run: not who ran it again.
+    #[serde(default)]
+    pub(crate) actor: Option<Actor>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Actor {
+    pub(crate) login: String,
+}
+
 /// A job of an Actions run that failed: its name, as a stranger may have written it, and its page.
 pub(crate) struct FailedJob {
     pub(crate) name: String,
@@ -260,7 +283,8 @@ pub(crate) struct Github {
     pub(crate) http: Arc<dyn Http>,
     pub(crate) api: String,
     pub(crate) app_id: u64,
-    pub(crate) key: AppKey,
+    /// Shared with the client for work that isn't pushed ([`crate::unpushed`]).
+    pub(crate) key: Arc<AppKey>,
     pub(crate) clock: SharedClock,
     /// Installation tokens still good, so a look doesn't wait ~190 ms for a new one (#211).
     pub(crate) tokens: Tokens,
@@ -423,9 +447,9 @@ fn in_url(name: &Name) -> bool {
 }
 
 impl Github {
-    pub(crate) fn new(http: Arc<dyn Http>, api: String, app_id: u64, key: AppKey, clock: SharedClock) -> Github {
+    pub(crate) fn new(http: Arc<dyn Http>, api: String, app_id: u64, key: impl Into<Arc<AppKey>>, clock: SharedClock) -> Github {
         let (tokens, answers, budget) = (Tokens::default(), Answers::default(), Budget::default());
-        Github { http, api, app_id, key, clock, tokens, answers, budget }
+        Github { http, api, app_id, key: key.into(), clock, tokens, answers, budget }
     }
 
     /// Everywhere the App is installed, as users' and organizations' accounts.
@@ -1293,6 +1317,23 @@ impl InstallationApi<'_> {
         Ok((answer.status, answer.conclusion))
     }
 
+    /// The newest 100 runs of `workflow` that `login` started by hand or through the API, newest first.
+    pub(crate) async fn dispatched_runs(&self, workflow: &str, login: &str) -> Result<Vec<ActionsRun>, Error> {
+        #[derive(Deserialize)]
+        struct Answer {
+            workflow_runs: Vec<ActionsRun>,
+        }
+        let (workflow, login) = (encoded(workflow).replace('/', "%2F"), encoded(login));
+        let path = format!("/actions/workflows/{workflow}/runs?event=workflow_dispatch&actor={login}&per_page=100");
+        let answer: Answer = self.get("listing the started runs", &path).await?;
+        Ok(answer.workflow_runs)
+    }
+
+    /// An Actions run.
+    pub(crate) async fn actions_run(&self, run: u64) -> Result<ActionsRun, Error> {
+        self.get("reading the run", &format!("/actions/runs/{run}")).await
+    }
+
     /// An Actions run's page on GitHub.
     pub(crate) async fn run_url(&self, run: u64) -> Result<Option<String>, Error> {
         #[derive(Deserialize)]
@@ -1736,7 +1777,7 @@ mod tests {
             http: http.clone(),
             api: "https://api.github.test".to_owned(),
             app_id: 1,
-            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key"),
+            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key").into(),
             clock: clock.clone(),
             tokens: Tokens::default(),
             answers: Answers::default(),
@@ -1834,7 +1875,7 @@ mod tests {
             http: http.clone(),
             api: "https://api.github.test".to_owned(),
             app_id: 1,
-            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key"),
+            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key").into(),
             clock: Arc::new(mek_core::clock::Fake::default()),
             tokens: Tokens::default(),
             answers: Answers::default(),
@@ -1866,7 +1907,7 @@ mod tests {
             http: Arc::new(Tagged::default()),
             api: "https://api.github.test".to_owned(),
             app_id: 1,
-            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key"),
+            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key").into(),
             clock: clock.clone(),
             tokens: Tokens::default(),
             answers: Answers::default(),

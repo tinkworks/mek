@@ -23,6 +23,53 @@ pub const RUNS: &str = "/api/app/runs";
 /// `GET`: whether mek's git mirror of each repository it serves is there and current.
 pub const MIRRORS: &str = "/api/app/mirrors";
 
+/// `GET`: the signed-in account (docs/accounts.md), by the browser's cookie; 401 without one.
+pub const ACCOUNT: &str = "/api/account";
+/// `POST` a [`Pick`]: what the signed-in person calls a proposed change.
+pub const ACCOUNT_TERM: &str = "/api/account/term";
+/// `GET`: [`Windows`], the account's kept windows, newest first; `POST` a [`Window`] under it by [`window`].
+pub const ACCOUNT_WINDOWS: &str = "/api/account/app-sessions";
+
+/// `POST` a [`Window`]: keeps the window `id` (`session::plain_id`).
+pub fn window(id: &str) -> String {
+    format!("{ACCOUNT_WINDOWS}/{id}")
+}
+
+/// What the app reads of the account.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Account {
+    /// [`crate::term::Term::id`]; `None` until the person picks.
+    pub term: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pick {
+    pub term: String,
+}
+
+/// A window to keep: `web` or `desktop`, and `session`'s text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub client: String,
+    pub session: String,
+}
+
+/// A kept window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptWindow {
+    pub id: String,
+    pub client: String,
+    /// When it was last kept.
+    pub updated_at: i64,
+    pub session: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Windows {
+    pub sessions: Vec<KeptWindow>,
+}
+
 /// The runs in a page when `limit` isn't given.
 pub const PAGE: usize = 20;
 

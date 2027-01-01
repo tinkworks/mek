@@ -298,9 +298,17 @@ The App has these permissions and one event, `Pull request`:
 | Pull requests | read | the event, and whether the pull request is open and at which commit |
 
 GitHub adds Metadata, read, to every App. mek asks for each token with exactly these, for one repository.
-`actions()` in a pipeline asks for the same token as the bisect, Actions write and Contents read, to start a workflow and read its run; until the App may write to Actions, its job has no answer and says so. Writing to Actions comes with the step that starts `ci.yml`: the bisect of a red main (#40) asks for a
-token of its own, with Actions write and Contents read, and nothing calls it until the App may write to
-Actions and `ci.yml` takes `job`, `ref` and `test` inputs. Writing to Issues comes with the issue for a red
+`actions()` in a pipeline asks for the same token as the bisect, Actions write and Contents read, to start a workflow and read its run; where the App may not write to Actions, its job has no answer and says so.
+
+The bisect of a red main (#40) starts by itself when a push's run of `ci.yml` on the default branch ends red. It starts
+`ci.yml` at the middle merge since the last green run, for the first job that failed, and goes on at each
+`workflow_run` event that ends one of its runs. The answer is a neutral check, `mek: red main`, on the red run's commit.
+mek stores nothing of it: the runs' names say what was tested. A repository opts in with four `workflow_dispatch`
+inputs (`bisect`, `job`, `ref`, `test`) and the `run-name` of this repository's `ci.yml`; `job` is the job's name as
+GitHub shows it, and a choice, so that GitHub refuses one the workflow doesn't have. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
+tell: a job that fails at an older merge for another reason (a broken download) counts as failed there.
+
+Writing to Issues comes with the issue for a red
 main (#41): its report asks for a token of its own, with Actions read, Issues write and Pull requests read,
 and nothing calls it until the owner grants the App Issues write. It makes the label `mek: red main` if the
 repository lacks it, and lists only the open issues with that label its bot opened.
@@ -459,12 +467,19 @@ from `MEK_DAEMON_TOKEN` only, never a flag.
   authenticated write, changes older than 24 hours are pruned with the blobs they leave unreferenced.
   Nothing asks the database on a timer while idle, so these numbers are enforced on the daemon's own
   writes.
-- **What a manifest records.** The base commit (`HEAD`), the branch or detached `ref`, a worktree id
+- **What a manifest records.** The base commit (the newest one the remote has, else `HEAD`), the branch or detached `ref`, a worktree id
   that is a SHA-256 of the canonical path (never the path itself), `redacted` (a change the user
   reviewed and redacted, sent with `--send-redacted`), each changed tracked path with its action, git
   mode and blob hash, and tracked files left out with a reason. The daemon verifies the base is a
-  commit in the repository (`git cat-file -e`); the server validates the manifest's shape. Matching
-  the base against GitHub and running the pipeline on the files is slice 2 (#45).
+  commit in the repository (`git cat-file -e`); the server validates the manifest's shape.
+- **What it starts (#45).** When the App acts on the repository, mek keeps a git mirror of it and the change left no
+  file out, the answer says `"checking": true` and the pipeline runs on the files
+  ([design.md](design.md#work-that-isnt-pushed)). The commits it makes are in `.unpushed/` under the mirrors' root,
+  apart from the mirror, and are deleted when the run ends. A deploy that rolls back leaves `unpushed/<number>` runs in
+  the database, with the same cost as `group/<number>`: the mek before can't list the newest runs while one is among
+  them, and `POST /daemon/local/*`, which looks a repository up in that list, fails as long.
+  The files of a change may have 32 MiB together, each file counted, also when several have the same content; over it
+  nothing runs before the push.
 - **Scanning and quarantine (#68).** After the token and the limits, before storing, the server scans
   every blob's bytes and the raw manifest JSON (so a secret in a path string or the ref counts too)
   with `erk-scan`. Clean content is stored exactly as above. A finding stores nothing of it: the blob

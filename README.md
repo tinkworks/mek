@@ -34,10 +34,11 @@ The live service at <https://mek.fly.dev> does this for this repository's pull r
 - [Runners](docs/runners.md) on computers you keep yourself, such as a Mac, and
   [boxes](docs/boxes.md), machines to run your own commands on.
 - `provenance`, which says what changed lines agents' signed edit records account for.
-- [Accounts](docs/accounts.md), and receiving unpushed changes from `mek daemon`.
+- [Accounts](docs/accounts.md), and receiving unpushed changes from `mek daemon`, whose
+  jobs that need no machine are answered before the push.
 
 **Planned, not built.** GitHub's runners taking over a fork's machine jobs, and those past the
-limit, and running the pipeline on unpushed changes. A pull request from a fork never gets a
+limit, and running machine jobs on unpushed changes. A pull request from a fork never gets a
 machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) is
 built, but shows sample data.
 
@@ -155,7 +156,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
 | `POST /daemon/blobs/missing` | public | `{"hashes": ["<64hex>", ...]}`: which of the hashes aren't stored; a 404 until `MEK_DAEMON_TOKEN` is set |
 | `POST /daemon/blobs/{hash}` | public | raw bytes, addressed by their SHA-256, with `?repository=OWNER/NAME` (the repository only attributes a quarantine); a 404 until `MEK_DAEMON_TOKEN` is set |
-| `POST /daemon/changes` | public | a change manifest; a 404 until `MEK_DAEMON_TOKEN` is set |
+| `POST /daemon/changes` | public | a change manifest; `checking` in the answer says whether the pipeline runs on it; a 404 until `MEK_DAEMON_TOKEN` is set |
 | `POST /daemon/provenance/records` | public | a hook's signed edit record; answers its index, whether a proof proved it, and its receipt. A 404 until `MEK_DAEMON_TOKEN` and `MEK_PROVENANCE_KEY` are set |
 | `GET /daemon/provenance/checkpoint` | public | the provenance log's signed checkpoint and public key; the daemon token, as above |
 | `GET /daemon/provenance/receipts/{index}` | public | an entry's receipt in the current checkpoint; the daemon token, as above |
@@ -217,6 +218,8 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/account/signout` | public | ends the cookie's session on the server and clears the cookie |
 | `POST /api/account/sudo` | public | `{"password": "..."}` or `{"code": "..."}`: sudo mode for this session for 2 hours, which the two-factor changes ask for (403 `sudo` without it) |
 | `POST /api/account/term` | public | `{"term": "change-request"}` or `"pull-request"`: what the signed-in person calls a proposed change, which the app's labels say (204); no sudo mode, as it is a preference |
+| `GET /api/account/app-sessions` | public | the app windows kept for the signed-in account, newest first ([docs/sessions.md](docs/sessions.md)); the browser's cookie only |
+| `POST /api/account/app-sessions/{id}` | public | `{"client": "web", "session": "..."}`: keeps the app's window as it is now, checked strictly; at most 20 per account |
 | `POST /api/account/2fa/totp` | public | a new authenticator app secret, its `otpauth://` URI and that URI as a QR code's rows (`"qr"`), in sudo mode; 501 without `MEK_ACCOUNTS_KEY` |
 | `POST /api/account/2fa/totp/confirm` | public | `{"code": "..."}` from that secret: two-factor on, and ten recovery codes, shown once |
 | `POST /api/account/2fa/recovery` | public | ten new recovery codes in place of the old, in sudo mode |

@@ -1,5 +1,6 @@
 //! Acting on "Re-run" (`crate::rerun` has the rules): finds the pull request, and has it looked at again.
 
+use super::post::On;
 use super::{Outcome, Worker};
 use crate::api::{Error, InstallationApi, MAX_WAIT, Sha};
 use crate::pipeline::{VERDICT, external_id};
@@ -235,7 +236,8 @@ impl<S: Sleeper> Worker<S> {
             "Someone asked for this again, or mek has a new judge for `Cargo.lock`. mek runs the jobs this is about and keeps \
              the other answers.",
         );
-        github.post_running(head, VERDICT, &id, &shown, began).await
+        let on = On { repository: about.repository.id, at: head, name: VERDICT };
+        self.recorded(on, &id, github.post_running(head, VERDICT, &id, &shown, began)).await
     }
 
     /// The look is at its end: what was asked meanwhile gets the next. One without an `outcome` failed: what was asked

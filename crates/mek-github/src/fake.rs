@@ -100,6 +100,20 @@ pub fn run_delivery(action: &str, run: u64, head_branch: &str, head_sha: &str, c
     .into_bytes()
 }
 
+/// The `workflow_run` event for the end of `run`, one of [`FakeGithub::tests`]: as GitHub's, its head is the default
+/// branch's newest commit, not the merge that was tested.
+pub fn test_delivery(run: &Value, newest: &str) -> Vec<u8> {
+    let mut of = run.clone();
+    of["path"] = json!(crate::webhook::CI_WORKFLOW);
+    of["head_branch"] = json!("trunk");
+    of["head_sha"] = json!(newest);
+    of["run_attempt"] = json!(1);
+    let repository = json!({"full_name": REPOSITORY});
+    json!({"action": "completed", "workflow_run": of, "repository": repository, "installation": {"id": INSTALLATION}})
+        .to_string()
+        .into_bytes()
+}
+
 /// The body of a `push` event: `pushed` is the ref that moved, such as `refs/heads/trunk`, and the event names
 /// the default branch as GitHub does. What it says of the commits is a hint that mek checks.
 pub fn push_delivery(pushed: &str, after: &str) -> Vec<u8> {
@@ -274,6 +288,7 @@ struct State {
     files_read: Vec<String>,
     /// Every contents, tree and compare read, as `path@commit` or the call: what a skipped job must not add to.
     reads: Vec<String>,
+    checks_listed: usize,
     checks: Vec<Value>,
     tokens: Vec<String>,
     credentials: Vec<String>,
@@ -288,6 +303,8 @@ struct State {
     jobs: BTreeMap<u64, Vec<(String, String)>>,
     /// Every workflow started, oldest first, as `{workflow, ref, inputs}`.
     dispatches: Vec<Value>,
+    /// The runs of the bisect's tests, oldest first, as GitHub shows them.
+    tests: Vec<Value>,
     /// The conclusion each run started with `return_run_details` ends with (`success` unless a test says), and
     /// how many reads it is in progress for first.
     dispatched_conclusion: String,
@@ -376,6 +393,9 @@ const FIRST_ISSUE: u64 = 1000;
 
 /// The first id of a run a dispatch started with `return_run_details`.
 const DISPATCHED_RUNS: u64 = 70_000;
+
+/// The first id of a run of the bisect's.
+const TESTS: u64 = 60_000;
 
 /// The App's slug, and so its bot's login.
 const APP_SLUG: &str = "mek-fake";
@@ -777,12 +797,31 @@ impl FakeGithub {
         lock(&self.state).jobs.insert(run, jobs);
     }
 
-    /// Every workflow started, oldest first, as `{workflow, ref, inputs}`.
+    /// The runs of the bisect's tests, oldest first.
+    pub fn tests(&self) -> Vec<Value> {
+        lock(&self.state).tests.clone()
+    }
+
+    /// The newest run of the bisect's tests ends with `conclusion`: the run.
+    pub fn end_test(&self, conclusion: &str) -> Value {
+        let mut state = lock(&self.state);
+        let run = state.tests.last_mut().expect("a test was started");
+        run["conclusion"] = json!(conclusion);
+        run.clone()
+    }
+
+    /// Someone starts `ci.yml` by hand with the bisect's inputs, and it ended with `conclusion`: the run.
+    pub fn test_by(&self, login: &str, inputs: &Value, conclusion: &str) -> Value {
+        lock(&self.state).started_test(login, inputs);
+        self.end_test(conclusion)
+    }
+
     /// How the runs workflows start from now on end, as GitHub's conclusion.
     pub fn conclude_dispatched(&self, conclusion: &str) {
         conclusion.clone_into(&mut lock(&self.state).dispatched_conclusion);
     }
 
+    /// Every workflow started, oldest first, as `{workflow, ref, inputs}`.
     pub fn dispatches(&self) -> Vec<Value> {
         lock(&self.state).dispatches.clone()
     }
@@ -836,6 +875,11 @@ impl FakeGithub {
     /// Every read of a file, tree or compare, in order: `path@commit` for a file.
     pub fn reads(&self) -> Vec<String> {
         lock(&self.state).reads.clone()
+    }
+
+    /// How often a commit's checks were listed for the App itself: what its own record saves (#447).
+    pub fn checks_listed(&self) -> usize {
+        lock(&self.state).checks_listed
     }
 
     /// How many installation tokens the fake gave out.
@@ -1331,6 +1375,9 @@ impl State {
         {
             return self.all_checks(at, per_page, page);
         }
+        if path.contains("/check-runs?app_id=") {
+            self.checks_listed = self.checks_listed.saturating_add(1);
+        }
         self.check_runs(path)
     }
 
@@ -1400,6 +1447,19 @@ impl State {
                 },
             );
         }
+        if let Some(query) = path.strip_prefix("workflows/ci.yml/runs?") {
+            let actor = APP_LOGIN.replace('[', "%5B").replace(']', "%5D");
+            if query != format!("event=workflow_dispatch&actor={actor}&per_page=100") {
+                return refused(StatusCode::NOT_FOUND);
+            }
+            let newest: Vec<&Value> = self.tests.iter().rev().filter(|run| run["actor"]["login"] == APP_LOGIN).take(100).collect();
+            return ok(&json!({"total_count": newest.len(), "workflow_runs": newest}));
+        }
+        if let Some(run) = path.strip_prefix("runs/").and_then(|run| run.parse::<u64>().ok())
+            && let Some(test) = self.tests.iter().find(|test| test["id"] == run)
+        {
+            return ok(test);
+        }
         if let Some(run) = path.strip_prefix("runs/").and_then(|run| run.parse::<u64>().ok())
             && let Some(reads) = self.dispatched_reads.get_mut(&run)
         {
@@ -1422,6 +1482,9 @@ impl State {
             return refused(StatusCode::FORBIDDEN);
         }
         self.dispatches.push(json!({"workflow": decoded(workflow), "ref": body["ref"], "inputs": body["inputs"]}));
+        if body["inputs"].get("bisect").is_some() {
+            self.started_test(APP_LOGIN, &body["inputs"]);
+        }
         if body["return_run_details"] == json!(true) {
             let run = DISPATCHED_RUNS.saturating_add(u64::try_from(self.dispatched_reads.len()).unwrap_or(u64::MAX));
             self.dispatched_reads.insert(run, 0);
@@ -1431,6 +1494,20 @@ impl State {
             );
         }
         (StatusCode::NO_CONTENT, HeaderMap::new(), Vec::new())
+    }
+
+    /// A run of `ci.yml` named as its `run-name` names one with these inputs.
+    fn started_test(&mut self, login: &str, inputs: &Value) {
+        let run = TESTS.saturating_add(u64::try_from(self.tests.len()).unwrap_or(u64::MAX));
+        let text = |name: &str| inputs[name].as_str().unwrap_or_default().to_owned();
+        self.tests.push(json!({
+            "id": run,
+            "event": "workflow_dispatch",
+            "display_title": format!("mek bisect {}: {} at {}", text("bisect"), text("job"), text("ref")),
+            "html_url": format!("https://github.com/{REPOSITORY}/actions/runs/{run}"),
+            "conclusion": null,
+            "actor": {"login": login},
+        }));
     }
 
     fn open_issue(&mut self, title: &str, body: &str, by: Author, labels: Vec<String>) -> u64 {

@@ -18,6 +18,8 @@
 //! **Reading for a person** ([`browse`]): refs, one directory, one file and a page of commits, each with a
 //! deadline and a cap on what git may print.
 //!
+//! **Work that isn't pushed** ([`overlay`]): its commits are made beside a mirror, never in it.
+//!
 //! **Whether a mirror is current** ([`status`]): every [`Store::fetch`] records how it ended, beside the pushes mek
 //! was told of.
 //!
@@ -27,6 +29,7 @@
 
 pub mod browse;
 pub mod manifest;
+pub mod overlay;
 pub mod remote;
 pub mod serve;
 pub mod status;
@@ -542,12 +545,21 @@ fn hex(id: &str) -> Result<&str, Error> {
 /// Runs `command` with `input` on its stdin; its output if it succeeded.
 fn run_with_input(what: &'static str, command: &mut Command, input: &[u8]) -> Result<Output, Error> {
     use std::io::Write as _;
+    run_with_writer(what, command, |stdin| stdin.write_all(input))
+}
+
+/// Runs `command` with what `write` writes on its stdin, as it is written; its output if it succeeded.
+fn run_with_writer(
+    what: &'static str,
+    command: &mut Command,
+    write: impl FnOnce(&mut std::process::ChildStdin) -> std::io::Result<()> + Send,
+) -> Result<Output, Error> {
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|source| Error::Start { what, source })?;
     // Written beside the reads: an answer longer than a pipe holds would otherwise stop both ends.
     let stdin = child.stdin.take();
     let (output, written) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut stdin| stdin.write_all(input)));
+        let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut stdin| write(&mut stdin)));
         (child.wait_with_output(), writer.join())
     });
     let output = output.map_err(|source| Error::Start { what, source })?;
@@ -605,7 +617,7 @@ fn refs_at(path: &Path) -> Result<Vec<Ref>, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mek_core::clock::System;
     use mek_testkit::Scratch;

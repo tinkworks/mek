@@ -12,11 +12,6 @@ on:
     types: [completed]
     branches: [main]
 
-# One deploy at a time, never cancelled halfway.
-concurrency:
-  group: deploy-production
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
@@ -27,6 +22,11 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
+    # One deploy at a time, never cancelled halfway. On the job, not the workflow: a CI run on main that deploys
+    # nothing (one started by hand or by mek's bisect) would replace the deploy that waits.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     # The first build of the app (ci/Dockerfile's `web` stage) on a cold builder compiles Rune for wasm twice.
     timeout-minutes: 150

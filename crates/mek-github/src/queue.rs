@@ -49,6 +49,9 @@ pub(crate) enum Kind {
     Push,
     /// Someone pressed "Re-run" on a check of mek's.
     Rerun(RerunJob),
+    /// A worktree's files that aren't pushed (#45). Two are the same when they are of one worktree, and the newer one
+    /// takes the place of one that waits.
+    Unpushed(crate::unpushed::UnpushedJob),
 }
 
 /// What a merge queue wants judged, checked with GitHub before anything is: the delivery is a hint.
@@ -74,6 +77,7 @@ impl PartialEq for Kind {
             }
             (Kind::Mirror, Kind::Mirror) | (Kind::Push, Kind::Push) => true,
             (Kind::Rerun(a), Kind::Rerun(b)) => a == b,
+            (Kind::Unpushed(a), Kind::Unpushed(b)) => a.worktree == b.worktree,
             _ => false,
         }
     }
@@ -90,6 +94,8 @@ pub(crate) struct RunEvent {
     pub(crate) status: RunStatus,
     pub(crate) conclusion: Option<RunConclusion>,
     pub(crate) attempt: i32,
+    /// The red run a test of the bisect was for, as the run's name says: then it isn't one of main's (#40).
+    pub(crate) bisects: Option<u64>,
 }
 
 #[derive(Default)]
@@ -113,7 +119,12 @@ impl Queue {
         if waiting.closed {
             return false;
         }
-        if !waiting.jobs.contains(&job) {
+        if let Some(at) = waiting.jobs.iter().position(|other| *other == job) {
+            // The others read the newest state when they are looked at; this one carries its files.
+            if let (Kind::Unpushed(_), Some(older)) = (&job.kind, waiting.jobs.get_mut(at)) {
+                *older = job;
+            }
+        } else {
             if waiting.jobs.len() >= MAX_WAITING {
                 return false;
             }
@@ -216,6 +227,7 @@ mod tests {
                 status: RunStatus::Requested,
                 conclusion: None,
                 attempt: 1,
+                bisects: None,
             }
         }
 
@@ -246,6 +258,7 @@ mod tests {
                 Kind::Mirror => (3, 0),
                 Kind::Push => (4, 0),
                 Kind::Rerun(_) => (5, 0),
+                Kind::Unpushed(_) => (6, 0),
             }
         }
 

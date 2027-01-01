@@ -695,18 +695,18 @@ pub fn show(s: &mut State, page: Page) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     js_sys::Date::now() as i64
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis().try_into().unwrap_or(i64::MAX))
 }
 
 /// Asks mek for `path`, with the page's own cookie, and leaves the reply in `inbox`.
 #[cfg(target_arch = "wasm32")]
-fn send(path: String, number: u64, inbox: Inbox, waker: Option<Waker>) {
+pub(crate) fn send(path: String, number: u64, inbox: Inbox, waker: Option<Waker>) {
     js_sys::futures::spawn_local(async move {
         let reply = get(&path).await;
         inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((number, reply));
@@ -718,13 +718,25 @@ fn send(path: String, number: u64, inbox: Inbox, waker: Option<Waker>) {
 
 /// The desktop can't sign in through Cloudflare Access, so it asks nothing; tests put replies in the inbox.
 #[cfg(not(target_arch = "wasm32"))]
-fn send(_path: String, _number: u64, _inbox: Inbox, _waker: Option<Waker>) {}
+pub(crate) fn send(_path: String, _number: u64, _inbox: Inbox, _waker: Option<Waker>) {}
 
 /// Posts `body` to mek at `path`, once, and leaves the reply in `inbox`.
 #[cfg(target_arch = "wasm32")]
 fn post(path: String, body: String, number: u64, inbox: Inbox, waker: Option<Waker>) {
     js_sys::futures::spawn_local(async move {
-        let reply = fetch(&path, Some(&body)).await;
+        let reply = fetch(&path, Some(&body), false).await;
+        inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((number, reply));
+        if let Some(wake) = waker {
+            wake();
+        }
+    });
+}
+
+/// [`post`], which the browser finishes even if the page is closed meanwhile.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn post_kept_alive(path: String, body: String, number: u64, inbox: Inbox, waker: Option<Waker>) {
+    js_sys::futures::spawn_local(async move {
+        let reply = fetch(&path, Some(&body), true).await;
         inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((number, reply));
         if let Some(wake) = waker {
             wake();
@@ -733,16 +745,19 @@ fn post(path: String, body: String, number: u64, inbox: Inbox, waker: Option<Wak
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn post_kept_alive(_path: String, _body: String, _number: u64, _inbox: Inbox, _waker: Option<Waker>) {}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn post(_path: String, _body: String, _number: u64, _inbox: Inbox, _waker: Option<Waker>) {}
 
 #[cfg(target_arch = "wasm32")]
 async fn get(path: &str) -> Reply {
-    fetch(path, None).await
+    fetch(path, None, false).await
 }
 
-/// A `GET`, or with `post` the `POST` of that JSON.
+/// A `GET`, or with `post` the `POST` of that JSON; `keepalive` lets it outlive the page.
 #[cfg(target_arch = "wasm32")]
-async fn fetch(path: &str, post: Option<&str>) -> Reply {
+async fn fetch(path: &str, post: Option<&str>, keepalive: bool) -> Reply {
     use js_sys::futures::JsFuture;
     use wasm_bindgen::{JsCast as _, JsValue};
 
@@ -764,6 +779,10 @@ async fn fetch(path: &str, post: Option<&str>) -> Reply {
     // Access asks for a sign-in with a redirect to another origin: taken as it is, never followed.
     init.set_redirect(web_sys::RequestRedirect::Manual);
     init.set_cache(web_sys::RequestCache::NoStore);
+    if keepalive {
+        // web-sys has no setter for it.
+        let _ = js_sys::Reflect::set(&init, &JsValue::from_str("keepalive"), &JsValue::TRUE);
+    }
     let Ok(response) = JsFuture::from(window.fetch_with_str_and_init(path, &init)).await else { return unreached() };
     let Ok(response) = response.dyn_into::<web_sys::Response>() else { return unreached() };
     if response.type_() == web_sys::ResponseType::Opaqueredirect {

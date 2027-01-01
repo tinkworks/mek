@@ -1046,6 +1046,20 @@ only. mek ran them itself, so it trusts nobody's laptop. Only the owner can send
 ignores or doesn't track, because if the push differs nothing is reused. It costs extra only for work that
 is never pushed, and no machine waits for the next change.
 
+**Built: what needs no machine (#45).** `mek daemon` sends the worktree's changes since the newest commit GitHub has
+([cli.md](cli.md#before-the-push)). mek merges them into main's newest commit with git itself, in a repository of its
+own beside the mirror (`mek_git::overlay`), and runs the pipeline of the result, told of no pull request
+(`change.number` is null and `change.unpushed` is true). The run is the branch's (`unpushed/<number>`, a number made
+from its name) and is named by the merge's commit, whose author and date are constants: the same files on the same main
+are the same run. A worktree's newest files take the place of those still waiting. `lockRules`, `repoRules`, `nagz`,
+`plan`, `release` and `a11yLint` run, and the push takes their passes because its inputs are the same. Machine
+functions, `actions` and `provenance` are skipped. The run posts nothing, and it can't ask GitHub about its own
+commits: GitHub would answer that they have no files, and a job could pass on that.
+
+Not built: machine jobs on unpushed files (a machine fetches its source from GitHub, which doesn't have them), taking
+their answers at the push, and judging waiting work again when main moves, which `repoRules` needs, since main's commit
+is one of its inputs.
+
 ### Answers from the owner's machine
 
 Where a repository's `trust` setting is `local` ([settings.md](settings.md)), `mek check` on the owner's machine

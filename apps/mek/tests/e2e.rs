@@ -697,6 +697,19 @@ async fn git_manifest_on_test_backend() {
     }
 }
 
+/// Which checks mek posted: the `Posted` contract on the in-memory fake and, on a test database, on `PgPosted`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn posted_checks_on_test_backend() {
+    use mek_runs::posted::conformance::run_all;
+
+    run_all(&mek_runs::MemPosted::default()).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = test_database().await {
+        test_migrator(Some(&db)).up_all().await.expect("migrate");
+        run_all(&mek_runs::PgPosted::new(mek_db::pg::pool(db.url(), 4).expect("pool"))).await;
+    }
+}
+
 /// Main's Actions runs: the `MainRuns` contract on the in-memory fake and, on a test database, on
 /// `PgMainRuns`, which is what the worker writes on a `workflow_run` delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1116,6 +1129,9 @@ fn a_fork_reaches_no_secret_and_no_environment() {
             ] {
                 assert!(lines.contains(&guard), "deploy.yml lost its guard: {guard}");
             }
+            // On the workflow, a CI run whose deploy is skipped would replace the deploy that waits.
+            assert!(!text.lines().any(|l| l.starts_with("concurrency")), "deploy.yml: the concurrency group goes on the job");
+            assert!(lines.contains(&"group: deploy-production"), "deploy.yml deploys one at a time");
             assert!(!has("pull_request") && !has("workflow_dispatch"), "deploy.yml runs after CI on main and no other way");
         } else if name == "bazel.yml" {
             // Its two secrets reach grotz's cache; GitHub gives none of them to a fork's pull request.
@@ -1145,6 +1161,29 @@ fn a_fork_reaches_no_secret_and_no_environment() {
         }
     }
     assert!(seen >= 2, "found {seen} workflows");
+}
+
+/// mek starts `ci.yml` with these inputs when main is red, and reads the run's name back (`bisect.rs` in mek-github).
+/// A run of less than everything, or at another commit, never posts the check `ci`: a green one would pass for the
+/// required check.
+#[test]
+fn ci_takes_the_bisects_inputs_and_names_its_runs() {
+    let ci = repo_file(".github/workflows/ci.yml");
+    let inputs = ci.split("workflow_dispatch:\n    inputs:\n").nth(1).expect("the inputs of a run by hand");
+    for input in ["bisect", "job", "ref", "test"] {
+        assert!(inputs.contains(&format!("\n      {input}:\n")) || inputs.starts_with(&format!("      {input}:\n")), "{input}");
+    }
+    for line in [
+        "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
+        "    if: ${{ inputs.job != 'policy' }}",
+        "    if: ${{ inputs.job != 'rust' }}",
+        "    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}",
+        "          sha: ${{ inputs.ref }}",
+        // ci-verdict's commands send a whole nextest filter.
+        "          if [[ -n \"$TEST\" ]]; then only=(-E \"$TEST\" --no-tests=pass); fi",
+    ] {
+        assert!(ci.lines().any(|l| l == line), "ci.yml lost: {line}");
+    }
 }
 
 /// A fresh directory for one test, removed when it drops, on a failed assertion too (mek-testkit).
@@ -4724,16 +4763,13 @@ async fn mek_serve_signs_anyone_in_only_with_accounts_open() {
         .and_then(|v| v.split(';').next())
         .expect("a session cookie")
         .to_owned();
-    let me = http
-        .send(
-            http::Method::GET,
-            &format!("{public}/api/account"),
-            &[(http::header::COOKIE, http::HeaderValue::try_from(cookie).expect("cookie"))],
-            None,
-        )
-        .await
-        .expect("an answer");
+    let cookie = [(http::header::COOKIE, http::HeaderValue::try_from(cookie).expect("cookie"))];
+    let me = http.send(http::Method::GET, &format!("{public}/api/account"), &cookie, None).await.expect("an answer");
     let me: Value = serde_json::from_slice(&me.body).expect("json");
+    // The app's windows are kept without MEK_API_TOKENS too.
+    let windows = http.send(http::Method::GET, &format!("{public}/api/account/app-sessions"), &cookie, None).await.expect("an answer");
+    assert_eq!(windows.status, 200);
+    assert_eq!(String::from_utf8_lossy(&windows.body), r#"{"sessions":[]}"#);
     assert_eq!((me["email"].as_str(), me["verified"].as_bool()), (Some("ada@example.com"), Some(false)));
     drop(on);
 }
