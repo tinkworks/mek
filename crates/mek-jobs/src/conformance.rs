@@ -145,7 +145,7 @@ pub async fn a_claim_says_how_long_the_job_was_due(h: &impl Harness) {
     let about = |waited: Duration, secs: u64| waited >= Duration::from_secs(secs) && waited < Duration::from_secs(secs + 90);
     assert!(about(job.waited, 100), "{:?}", job.waited);
     s.fail(&job, "boom", Duration::from_secs(1_000)).await.expect("fail");
-    h.advance(Duration::from_secs(1_200)).await;
+    h.advance(Duration::from_mins(20)).await;
     let job = fetch(&s, 1).await.remove(0);
     assert!(about(job.waited, 200), "{:?}", job.waited);
 }
