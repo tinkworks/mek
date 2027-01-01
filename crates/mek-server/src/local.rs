@@ -3,8 +3,9 @@
 //!
 //! In order, before anything is stored: the daemon's token, the rate limit, the size, the receipt's own checks
 //! (its strict format and its signature, `reseetz_receipt::check`), a signer the server lists
-//! (`MEK_LOCAL_SIGNERS`), and the repository in the path being the one the receipt names. The answer is kept for
-//! that pull request only (`mek_runs::Store::report_local`), and a job takes it only where the change trusts local
+//! (`MEK_LOCAL_SIGNERS`), the same key's signature over the pull request ([`PULL_SIGNATURE`], [`pull_message`]: the
+//! receipt doesn't name it, so without this a receipt could be replayed to another one, mek#432), and the repository
+//! in the path being the one the receipt names. The answer is kept for that pull request only (`mek_runs::Store::report_local`), and a job takes it only where the change trusts local
 //! answers. Nothing in a receipt is free text but the check's name, a short printable word, so it isn't scanned.
 
 use crate::daemon;
@@ -16,8 +17,31 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use reseetz_receipt::check::{CheckReceipt, MAX_CHECK_RECEIPT_BYTES};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::json;
 use std::sync::Arc;
+
+/// The header with the signature of the receipt's key over [`pull_message`], as 128 hex digits.
+pub const PULL_SIGNATURE: &str = "mek-pull-signature";
+
+/// What [`PULL_SIGNATURE`] signs: a domain of its own, so it is never read as a receipt's signature, the pull request's
+/// number as 8 bytes, the highest first, and the SHA-256 of the receipt's bytes, which name the repository.
+pub fn pull_message(number: u64, receipt: &[u8]) -> Vec<u8> {
+    let mut message = b"mek-local-pull/1\0".to_vec();
+    message.extend(number.to_be_bytes());
+    message.extend(ring::digest::digest(&ring::digest::SHA256, receipt).as_ref());
+    message
+}
+
+/// Exactly `N` bytes as hex digits: no sign, no odd digit read as a byte of its own.
+fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> =
+        hex.as_bytes().chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect();
+    bytes?.try_into().ok()
+}
 
 /// A key whose check receipts count, and whose it is: the owner (`owner`) or one of their agents (owner,
 /// 2026-12-19). The name is shown in the job's check, so it is a short word: `a-z`, `0-9` and `-`, at most 32.
@@ -42,21 +66,12 @@ impl LocalIntake {
     /// Entries separated by commas or white space, each `name=key` or a bare key (named `owner`); a key is an
     /// Ed25519 public key as exactly 64 hex digits. `None` if any entry isn't one, or a name or key comes twice.
     pub fn parse_signers(text: &str) -> Option<Vec<Signer>> {
-        let key = |hex: &str| -> Option<[u8; 32]> {
-            // Exactly 64 hex digits: no sign, no odd digit read as a byte of its own.
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            let bytes: Option<Vec<u8>> =
-                hex.as_bytes().chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect();
-            bytes?.try_into().ok()
-        };
         let good_name =
             |name: &str| (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         let one = |entry: &str| -> Option<Signer> {
             let (name, hex) = entry.split_once('=').unwrap_or(("owner", entry));
             good_name(name).then_some(())?;
-            Some(Signer { name: name.to_owned(), key: key(hex)? })
+            Some(Signer { name: name.to_owned(), key: from_hex(hex)? })
         };
         let signers: Vec<Signer> =
             text.split(|c: char| c == ',' || c.is_whitespace()).filter(|part| !part.is_empty()).map(one).collect::<Option<_>>()?;
@@ -96,6 +111,12 @@ pub(crate) async fn report(
         return ApiError::new(StatusCode::FORBIDDEN, "unknown_signer", "the receipt's key isn't one whose answers count here")
             .into_response();
     };
+    let signature = headers.get(PULL_SIGNATURE).and_then(|value| from_hex::<64>(value.to_str().ok()?));
+    let Some(pull_signature) = signature
+        .filter(|signature| UnparsedPublicKey::new(&ED25519, receipt.signer).verify(&pull_message(number, &bytes), signature).is_ok())
+    else {
+        return daemon::unprocessable(format!("{PULL_SIGNATURE} isn't the receipt's key's signature over this pull request"));
+    };
     let name = format!("{owner}/{repo}").to_ascii_lowercase();
     if receipt.body.repository != name {
         return daemon::unprocessable(format!("the receipt is for {}, not {name}", receipt.body.repository));
@@ -124,6 +145,7 @@ pub(crate) async fn report(
         inputs: mek_runs::Inputs::from_digest(receipt.body.subject),
         signer: receipt.signer,
         receipt: bytes.to_vec(),
+        pull_signature,
         answer,
     };
     match intake.runs.report_local(&local).await {
@@ -200,8 +222,29 @@ mod tests {
         (crate::router(state), runs, held)
     }
 
+    /// The key `seed`'s signature over pull request `number` and `receipt`, as the header has it.
+    fn pull_signature(seed: u8, number: u64, receipt: &[u8]) -> String {
+        key(seed).0.sign(&pull_message(number, receipt)).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Posts `body`, signed by the key `1` for the pull request in `path`.
     async fn post(app: &axum::Router, path: &str, body: Vec<u8>, token: Option<&str>) -> (StatusCode, Value) {
+        let number = path.rsplit('/').next().expect("a number").parse().expect("a number");
+        let signature = pull_signature(1, number, &body);
+        post_signed(app, path, body, token, Some(&signature)).await
+    }
+
+    async fn post_signed(
+        app: &axum::Router,
+        path: &str,
+        body: Vec<u8>,
+        token: Option<&str>,
+        signature: Option<&str>,
+    ) -> (StatusCode, Value) {
         let mut request = axum::http::Request::builder().method("POST").uri(path);
+        if let Some(signature) = signature {
+            request = request.header(PULL_SIGNATURE, signature);
+        }
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
@@ -269,6 +312,40 @@ mod tests {
             let (status, body) = post(&app, path, body, Some("secret")).await;
             assert_eq!(status, want, "{case}: {body}");
         }
+    }
+
+    /// The receipt is the same for every pull request (mek#432): only its key says which one it is for.
+    #[tokio::test]
+    async fn a_receipt_counts_only_for_the_pull_request_its_key_signed() {
+        let (app, _, _) = app().await;
+        let body = receipt(1, "tinkworks/simee", format_inputs().digest(), OUTCOME_PASSED);
+        let good = pull_signature(1, 1, &body);
+        let other = receipt(1, "tinkworks/simee", [9; 32], OUTCOME_PASSED);
+        for (case, signature) in [
+            ("none", None),
+            ("another pull request's", Some(pull_signature(1, 2, &body))),
+            ("another key's", Some(pull_signature(2, 1, &body))),
+            ("another receipt's", Some(pull_signature(1, 1, &other))),
+            ("cut short", Some(good[..126].to_owned())),
+            ("no hex", Some("zz".repeat(64))),
+        ] {
+            let (status, said) = post_signed(&app, PATH, body.clone(), Some("secret"), signature.as_deref()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {said}");
+            assert!(said.to_string().contains(PULL_SIGNATURE), "{case}: {said}");
+        }
+        // What was refused kept no one from sending it where it belongs.
+        let (status, said) = post_signed(&app, PATH, body, Some("secret"), Some(&good)).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+
+    /// What a client has to sign, byte for byte.
+    #[test]
+    fn the_message_over_a_pull_request_stays_as_it_is() {
+        let message = pull_message(258, b"abc");
+        let sha256_of_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(message[..17], *b"mek-local-pull/1\0");
+        assert_eq!(message[17..25], [0, 0, 0, 0, 0, 0, 1, 2]);
+        assert_eq!(Some(&message[25..]), from_hex::<32>(sha256_of_abc).as_ref().map(<[u8; 32]>::as_slice));
     }
 
     #[tokio::test]

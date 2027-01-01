@@ -1059,8 +1059,9 @@ system may count for a Linux job (owner, 2026-12-19); the pipeline marks which c
 `clippy`, tests or builds, whose Bazel actions are reused through grotz instead. The worker reads `trust` for each
 pull request from the repository itself (`mek_github::trust`); a CR's own `Mek-Trust` trailer is not read there yet.
 Receipts arrive on `POST /daemon/local/{owner}/{repo}/pulls/{number}` (`mek_server::local`), and count only when
-signed by a key in `MEK_LOCAL_SIGNERS`: the owner's own keys and one per agent of theirs, each named, so the
-check says whose machine answered (owner, 2026-12-19; hosting.md). Main still runs every job
+signed by a key in `MEK_LOCAL_SIGNERS`, which signs the pull request's number too: the owner's own keys and one per
+agent of theirs, each named, so the check says whose machine answered (owner, 2026-12-19; hosting.md). Removing a key
+revokes its answers. Main still runs every job
 after the merge, and a local answer that main contradicts is taken back with every job that has it.
 
 ### Which lines an agent wrote

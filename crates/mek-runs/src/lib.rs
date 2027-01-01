@@ -480,10 +480,18 @@ pub struct LocalAnswer {
     pub signer: [u8; 32],
     /// The signed receipt, as it came.
     pub receipt: Vec<u8>,
+    /// The same key's signature over `scope`'s pull request and the receipt, which doesn't name it. The caller checked
+    /// it; the store keeps it as evidence, and takes an answer without one (from a mek before it) for no job.
+    pub pull_signature: [u8; 64],
     pub answer: Answer,
 }
 
 impl LocalAnswer {
+    /// Whether `other` says the same, whatever bytes its signature over the pull request has.
+    fn says_the_same(&self, other: &LocalAnswer) -> bool {
+        self == &LocalAnswer { pull_signature: self.pull_signature, ..other.clone() }
+    }
+
     fn check(&self) -> Result<(), Error> {
         self.repository.number()?;
         if self.scope == Scope::Main {
@@ -739,6 +747,14 @@ pub trait Store: Send + Sync {
     /// passed, because only those answers are reused. A job with a local answer takes back that local answer, with
     /// every job that has it.
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>>;
+
+    /// Revokes every local answer whose signer isn't in `keep`: no job gets one any more, and adding the key again
+    /// doesn't bring it back. A job of an open run that has one loses it, so that its next call is work for a machine.
+    /// A job of an ended run keeps it, marked as taken back. Returns the ended runs that have one newly marked, oldest
+    /// first: their outcome stays, and whether to run them again is the caller's decision.
+    ///
+    /// For the start of mek, before it takes runs over: no program may be running one of the open runs.
+    fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> BoxFut<'a, Result<Vec<RunId>, Error>>;
 
     /// The run and its jobs, in the order of their calls.
     fn look(&self, run: RunId) -> BoxFut<'_, Result<Option<Seen>, Error>>;
