@@ -131,7 +131,7 @@ impl Accounts {
         let (account, _) = if approve { self.in_sudo(session).await? } else { self.signed_in(session).await? };
         self.device_account.take(&account.id).map_err(Refused::Slow)?;
         let Some(code) = user_code(typed) else { return Ok(false) };
-        let grant = if approve { Grant::Approved(account.id) } else { Grant::Denied };
+        let grant = if approve { Grant::Approved { account: account.id, generation: account.generation } } else { Grant::Denied };
         Ok(self.store.device_decide(&code, &grant, self.device_stale()).await?)
     }
 
@@ -143,13 +143,16 @@ impl Accounts {
             return Ok(Poll::SlowDown);
         }
         let Some(found) = self.store.device_poll(&digest, self.device_stale()).await? else { return Ok(Poll::Expired) };
-        let account = match found.grant {
+        let (account, generation) = match found.grant {
             Grant::Waiting => return Ok(Poll::Pending),
             Grant::Denied => return Ok(Poll::Denied),
-            Grant::Approved(account) => account,
+            Grant::Approved { account, generation } => (account, generation),
         };
-        let Some(account) = self.store.by_id(&account).await? else { return Ok(Poll::Expired) };
-        let signed = self.start_as(account, true).await?;
+        let Some(account) = self.account_at(&account, generation).await? else { return Ok(Poll::Expired) };
+        let signed = match self.start_as(account, true).await {
+            Err(Refused::SignedOut) => return Ok(Poll::Expired),
+            signed => signed?,
+        };
         let agent = found.agent.unwrap_or_else(|| "mek".to_owned());
         self.signed_in_as(&signed, &agent, &found.network).await?;
         Ok(Poll::Done(signed))

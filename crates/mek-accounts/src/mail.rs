@@ -127,14 +127,14 @@ impl Letters {
         )
     }
 
-    /// The password was changed.
-    pub fn password_changed(&self, to: &Email) -> Mail {
-        Self::letter(
-            to,
-            "Your mek password was changed",
-            &["The password of your mek account was changed, and every device was signed out.", NOT_YOU],
-            None,
-        )
+    /// The password was changed, and with it `passkeys` passkeys removed.
+    pub fn password_changed(&self, to: &Email, passkeys: u64) -> Mail {
+        let mut lines = vec!["The password of your mek account was changed, and every device was signed out."];
+        if passkeys > 0 {
+            lines.push("The passkeys added before this address was verified were removed. Add yours again in the security settings.");
+        }
+        lines.push(NOT_YOU);
+        Self::letter(to, "Your mek password was changed", &lines, None)
     }
 
     pub fn two_factor_on(&self, to: &Email) -> Mail {
@@ -233,7 +233,8 @@ mod tests {
     fn every_notice_says_what_to_do_if_it_wasnt_you() {
         let l = Letters::new("https://mek.example");
         for mail in [
-            l.password_changed(&ada()),
+            l.password_changed(&ada(), 0),
+            l.password_changed(&ada(), 2),
             l.two_factor_on(&ada()),
             l.two_factor_off(&ada()),
             l.recovery_codes(&ada()),

@@ -945,6 +945,15 @@ fn accounts(
             Err(error) => tracing::error!(%error, "MEK_ACCOUNTS_KEY doesn't read: two-factor is off"),
         },
     }
+    // A new password is checked against known breaches, by the first 5 hex digits of its SHA-1.
+    if std::env::var("MEK_BREACH_CHECK").is_ok_and(|v| v.trim() == "off") {
+        tracing::warn!("MEK_BREACH_CHECK=off: new passwords aren't checked against known breaches");
+    } else {
+        match mek_server::breach::PwnedPasswords::new() {
+            Ok(breaches) => accounts = accounts.with_breaches(Arc::new(breaches)),
+            Err(error) => tracing::error!(%error, "Have I Been Pwned's client: new passwords aren't checked against known breaches"),
+        }
+    }
     // Mailed links lead to mek's public address, and passkeys are bound to its host.
     let public = public_url().map(|u| u.trim_end_matches('/').to_owned()).filter(|u| u.starts_with("https://"));
     accounts = with_mail(accounts, public.as_deref());

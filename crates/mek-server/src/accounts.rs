@@ -738,8 +738,13 @@ pub(crate) async fn events(State(s): State<AppState>, headers: HeaderMap) -> Res
     let token = presented(&headers, COOKIE).unwrap_or_default();
     match api.accounts.security_log(&token).await {
         Ok(list) => {
-            let shown: Vec<_> =
-                list.iter().map(|e| json!({ "at": e.at_ms, "kind": e.kind.as_str(), "network": e.network, "device": e.agent })).collect();
+            let shown: Vec<_> = list
+                .iter()
+                .map(|e| {
+                    let (kind, network) = (e.kind.as_str(), &e.network);
+                    json!({ "at": e.at_ms, "kind": kind, "network": network, "device": e.agent, "count": e.count, "first": e.first_ms })
+                })
+                .collect();
             private(Json(json!({ "events": shown })).into_response())
         }
         Err(r) => refused(&r),

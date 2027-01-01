@@ -4530,6 +4530,7 @@ async fn an_accounts_app_sessions_go_with_it(sessions: &mek_server::sessions::Pg
         password: mek_accounts::password::Hash::parse(ACCOUNT_HASH).expect("a hash"),
         created_ms: 1,
         verified_ms: Some(1),
+        generation: 0,
     };
     accounts.delete_account(&account.id, 2).await.expect("none left by an earlier run");
     accounts.create(&account).await.expect("create");
@@ -4702,7 +4703,9 @@ async fn mek_serve_signs_anyone_in_only_with_accounts_open() {
         drop(private);
     }
 
-    let (on, log) = serve_with(&[("MEK_ACCOUNTS", "open")]);
+    // A test asks no other service.
+    let (on, log) = serve_with(&[("MEK_ACCOUNTS", "open"), ("MEK_BREACH_CHECK", "off")]);
+    assert!(log.contains("MEK_BREACH_CHECK=off"), "{log}");
     let public = logged_url(&log, "listening on ").unwrap_or_else(|| panic!("never listened:\n{log}"));
     let origin = http::HeaderValue::try_from(public.trim_end_matches('/')).expect("origin");
     let json = http::HeaderValue::from_static("application/json");

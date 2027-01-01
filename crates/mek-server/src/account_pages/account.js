@@ -418,8 +418,9 @@ async function security() {
   const log = (events.body && events.body.events) || [];
   const logSection = el("section", {}, el("h2", {}, "Security log"),
     el("ul", { class: "rows" }, log.map((e) => el("li", {},
-      el("div", {}, el("div", {}, WORDS[e.kind] || e.kind), el("div", { class: "muted" }, [e.device, e.network].filter(Boolean).join(" · "))),
-      el("div", { class: "muted" }, when(e.at)),
+      el("div", {}, el("div", {}, e.count > 1 ? `${WORDS[e.kind] || e.kind}, ${e.count} times` : WORDS[e.kind] || e.kind),
+        el("div", { class: "muted" }, [e.device, e.network || (e.count > 1 && "several networks")].filter(Boolean).join(" · "))),
+      el("div", { class: "muted" }, e.count > 1 ? `${when(e.first)} to ${when(e.at)}` : when(e.at)),
     ))),
     log.length ? null : el("p", { class: "muted" }, "Nothing yet."),
   );
