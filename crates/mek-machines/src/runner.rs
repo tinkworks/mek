@@ -41,8 +41,8 @@ pub const ONLINE: Duration = Duration::from_secs(90);
 /// between the runner and mek.
 pub const LONG_POLL: Duration = Duration::from_secs(25);
 
-/// How long a mek that has just started to act waits for a tenant's first claim before it answers that no runner is
-/// online: a runner whose claim the mek before held or cut off asks again only after that claim's end and, when it failed,
+/// How long a mek that has just started to act waits for the first claims of a tenant's runners before it queues a job or
+/// answers that none is online: a runner whose claim the mek before held or cut off asks again only after that claim's end and, when it failed,
 /// another 5 s.
 pub const FIRST_CLAIM: Duration = Duration::from_secs(15);
 
@@ -129,7 +129,7 @@ struct Inner {
     seen: BTreeMap<String, Duration>,
     /// The jobs each runner named as running in its last claim, by name: after a restart, what it may adopt.
     running: BTreeMap<String, Vec<String>>,
-    /// Until when a job waits for a tenant's first claim, by tenant: [`FIRST_CLAIM`] after its first job.
+    /// Until when a job waits for the first claims of a tenant's runners, by tenant: [`FIRST_CLAIM`] after its first job.
     first: BTreeMap<String, tokio::time::Instant>,
     jobs: BTreeMap<String, Queued>,
     seq: u64,
@@ -181,8 +181,9 @@ impl Runners {
             .any(|(name, _)| inner.seen.get(name).is_some_and(|at| now.saturating_sub(*at) <= ONLINE))
     }
 
-    /// Waits for `tenant`'s first claim since this mek started, at most [`FIRST_CLAIM`] from the tenant's first job: after a
-    /// deploy a run is resumed at once, and the runner that still works for it may not have asked yet (#415).
+    /// Waits until each of `tenant`'s runners has claimed since this mek started, at most [`FIRST_CLAIM`] from the tenant's first job: after a
+    /// deploy a run is resumed at once, and the runner that still works for it may not have asked yet (#415). Each, as another
+    /// one would be given the job a second time.
     async fn first_claim(&self, tenant: &str) {
         let names: Vec<&String> = self.registry.iter().filter(|(_, t)| t.as_str() == tenant).map(|(name, _)| name).collect();
         if names.is_empty() {
@@ -197,7 +198,7 @@ impl Runners {
             woken.as_mut().enable();
             let claimed = {
                 let inner = lock(&self.inner);
-                names.iter().any(|name| inner.seen.contains_key(*name))
+                names.iter().all(|name| inner.seen.contains_key(*name))
             };
             if claimed || tokio::time::timeout_at(until, woken).await.is_err() {
                 return;
@@ -706,6 +707,20 @@ mod tests {
             output_base: None,
         };
         assert!(board.finish(&id, report.clone()));
+        assert_eq!(resumed.await.expect("joined").expect("adopted").report, Some(report.clone()));
+
+        // With two runners, the one that has nothing to do asks first: it isn't given the other's job.
+        let registry = ["busy", "idle"].map(|name| (name.to_owned(), "acme".to_owned())).to_vec();
+        let two = Arc::new(Runners::new(b"secret".to_vec(), registry, Arc::new(Fake::at_unix(T0))));
+        let board_of_two = Arc::new(crate::board::Board::new(b"jobs".to_vec()));
+        let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
+        let dispatcher = RunnerDispatcher::new(two.clone(), board_of_two.clone(), ids, "https://mek.example");
+        let resumed = tokio::spawn(async move { dispatcher.run("acme", spec(), Some("c test")).await });
+        assert_eq!(two.claim("idle", &free(1, &[]), Duration::from_secs(5)).await, Claimed::default(), "the other may run it");
+        let claim = two.claim("busy", &free(0, std::slice::from_ref(&id.as_str())), Duration::from_secs(1)).await;
+        assert_eq!(claim, Claimed::default());
+        assert_eq!(two.claim("idle", &free(1, &[]), Duration::from_secs(1)).await, Claimed::default(), "and does");
+        assert!(board_of_two.finish(&id, report.clone()));
         assert_eq!(resumed.await.expect("joined").expect("adopted").report, Some(report));
 
         // A Mac that is asleep costs its first job that time, and the next ones none.

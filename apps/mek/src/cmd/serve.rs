@@ -469,6 +469,11 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     mek_server::serve(listener, app, opts, shutdown).await?;
     // Nothing new reaches the routes, and the board takes nothing more from a connection that is left, so the logs are
     // whole: the next mek goes on with them. The worker still stores the answers of the jobs that have reported.
+    if let Some((board, _)) = &job_logs {
+        board.close();
+    }
+    // Told to stop, so it waits for no one; where it was taking over, the logs it took are on the board after this.
+    let held = taking.await.unwrap_or(false);
     let box_logs = async {
         if let Some(boxes) = &boxes
             && tokio::time::timeout(HAND_OVER_LIMIT, boxes.hand_over()).await.is_err()
@@ -477,7 +482,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
     };
     let logs = async {
-        let Some((board, logs)) = &job_logs else { return };
+        let Some((board, logs)) = job_logs.as_ref().filter(|_| held) else { return };
         match tokio::time::timeout(HAND_OVER_LIMIT, mek_machines::handover::hand_over(board, logs.as_ref())).await {
             Ok(Ok(jobs)) => tracing::info!(jobs, "handover: the logs of the jobs that go on are kept for the next mek"),
             Ok(Err(error)) => tracing::warn!(%error, "handover: not every job's log is kept: the next mek has only what comes after"),
@@ -499,7 +504,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         let _ = w.await;
     }
     // Last, once nothing of this mek acts: the next one starts.
-    if taking.await.unwrap_or(false) {
+    if held {
         place.release().await;
     }
     if let Some(i) = internal {

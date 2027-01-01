@@ -16,8 +16,9 @@ Fly has no macOS, no Windows and no nested KVM; a runner fills those gaps at no 
 - **In mek.** `mek_machines::runner::RunnerProvider` is a `Provider` like Fly's. `start` queues the
   job and is refused when none of the tenant's runners has claimed in the last 90 s, so a sleeping Mac
   costs a job no time: the dispatcher answers at once. Its cost is always zero (`Size::OWN`).
-  Only in the first 15 s after a tenant's first job since mek started does a job wait for a first claim: after a deploy
-  the run is resumed at once, and the Mac that still works for it may not have asked the new mek yet.
+  Only in the first 15 s after a tenant's first job since mek started does a job wait until each of its runners has
+  claimed once: after a deploy the run is resumed at once, and the Mac that still works for it may not have asked the new
+  mek yet. Another of the tenant's would be given the job a second time.
 
 A pipeline asks for one with `test({ on: "mac" })` (machines.md). `mek serve` offers it when it has
 the runners (`MEK_RUNNER_SECRET`, `MEK_RUNNERS`), the job routes (`MEK_MACHINE_SECRET`) and an address

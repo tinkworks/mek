@@ -112,8 +112,8 @@ and no wait.
   machine keeps it and sends it to the new one. A report it took before that it still has 2 s to store.
 
 A job's log goes on over a handover (#415). The old one keeps what it has of each job without a report in `mek_job_log`,
-for at most 3 s and at most the last 1 MiB of each, and the new one takes it over before it resumes a run, for at
-most 5 s. A log isn't masked before the job's end, so it is stored encrypted, under a key made from `MEK_MACHINE_SECRET`,
+whole, for at most 3 s and the shortest first, and the new one takes it over before it resumes a run, for at
+most 5 s. A new one that stops before a run asks for its job hands that job's log on. A log isn't masked before the job's end, so it is stored encrypted, under a key made from `MEK_MACHINE_SECRET`,
 and the new one deletes the rows as it reads them. After a crash, or when the database fails, the log begins with what came
 after; the job still goes on.
 

@@ -1948,6 +1948,7 @@ async fn a_runners_job_goes_on_over_a_deploy_with_its_whole_log() {
     serving.send_replace(new.addr);
     old.shutdown().await;
     waiting.abort();
+    old_board.close();
     mek_machines::handover::hand_over(&old_board, &logs).await.expect("handed over");
     assert!(!old_board.append(&job.id, b"late"), "what comes to the old one now would be lost: it is refused");
     mek_machines::handover::take_over(&new_board, &logs).await.expect("taken over");
@@ -5282,7 +5283,7 @@ async fn handed_over_logs_on_test_backend() {
             conn.execute("TRUNCATE mek_job_log", &[]).await.expect("truncate");
             let store = PgJobLogs::new(pool);
             conformance::run(&store).await;
-            store.keep(&Handed { id: "left".to_owned(), sealed: vec![1] }).await.expect("kept");
+            store.keep(&Handed { id: "left".to_owned(), sealed: vec![1], kept_ms: None }).await.expect("kept");
             conn.execute("UPDATE mek_job_log SET kept_at = now() - interval '11 minutes'", &[]).await.expect("older");
             assert_eq!(store.take().await, Ok(vec![]), "one that nobody took in time is deleted");
             assert_eq!(conn.query_one("SELECT count(*) FROM mek_job_log", &[]).await.expect("count").get::<_, i64>(0), 0);
