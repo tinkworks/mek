@@ -2,6 +2,7 @@
 //! whole suite (each `tests/*.rs` file links its own binary, so they're kept together).
 #![expect(clippy::disallowed_methods, reason = "end-to-end tests drive the built binary and the scripts as child processes")]
 
+mod git_http;
 mod github;
 mod pipelines;
 mod questions;
@@ -1232,6 +1233,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn limit_routes(", "public"),
         routes("fn run_routes(", "public"),
         routes("fn code_routes(", "public"),
+        routes("fn git_routes(", "public"),
         routes("fn pull_routes(", "public"),
         routes("fn act_routes(", "public"),
         routes("fn settings_routes(", "public"),

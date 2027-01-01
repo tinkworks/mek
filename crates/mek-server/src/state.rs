@@ -61,6 +61,9 @@ pub struct Config {
     /// The configured repositories' git mirrors, read under `/api/app/repositories/` for an admin (`MEK_GIT_DIR` and
     /// Cloudflare Access). `None`: no such routes.
     pub code: Option<Arc<crate::code_api::CodeApi>>,
+    /// `git clone` and `git fetch` of the configured repositories, from their mirrors (`MEK_GIT_DIR` and
+    /// `MEK_API_TOKENS`). `None`: their routes are a 404.
+    pub git: Option<Arc<crate::git_http::GitHttp>>,
     /// Signing admins in to GitHub, to act there as themselves (`MEK_GITHUB_ACTIONS_CLIENT_ID` and
     /// `MEK_GITHUB_ACTIONS_CLIENT_SECRET`, with Cloudflare Access). `None`: no such routes.
     pub act: Option<Arc<crate::act::ActApi>>,
@@ -101,6 +104,7 @@ impl Default for Config {
             checks: None,
             runs: None,
             code: None,
+            git: None,
             act: None,
             accounts: None,
             app: None,
@@ -136,6 +140,7 @@ pub(crate) struct Inner {
     pub checks: Option<ChecksApi>,
     pub runs: Option<Arc<dyn mek_runs::Store>>,
     pub code: Option<Arc<crate::code_api::CodeApi>>,
+    pub git: Option<Arc<crate::git_http::GitHttp>>,
     /// The turns of the app's reads of GitHub (`pulls_api`).
     pub pull_turns: tokio::sync::Semaphore,
     pub act: Option<Arc<crate::act::ActApi>>,
@@ -172,6 +177,7 @@ impl AppState {
             checks: cfg.checks,
             runs: cfg.runs,
             code: cfg.code,
+            git: cfg.git,
             act: cfg.act,
             pull_turns: tokio::sync::Semaphore::new(crate::pulls_api::AT_ONCE),
             accounts: cfg.accounts,

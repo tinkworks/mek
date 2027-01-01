@@ -1704,6 +1704,7 @@ dependencies = [
  "base64",
  "bytes",
  "erk-scan",
+ "flate2",
  "futures-util",
  "http",
  "hyper",

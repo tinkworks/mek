@@ -232,6 +232,8 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/account/reset` | public | `{"token": "...", "password": "..."}`: the new password, every device signed out and the owner mailed; it signs no one in, so two-factor still asks for its code |
 | `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` | public | a commit's checks from mek's runs, in GitHub's shape ([docs/github-api.md](docs/github-api.md)); a token from `MEK_API_TOKENS` with a role in the tenant. Answers 501 until it and `DATABASE_URL` are set |
 | `GET /repos/{owner}/{repo}/commits/{ref}/status` | public | the same checks as GitHub's combined status; the same token |
+| `GET /{owner}/{repo}/info/refs` | public | `git clone` and `git fetch` of a repository of `MEK_GITHUB_REPOSITORIES` from mek's git mirror, in protocol v2 (`?service=git-upload-pack`; `{repo}` is `name.git` or `name`); a person's token from `MEK_API_TOKENS` with a role in the tenant, as the password of basic auth ([docs/hosting.md](docs/hosting.md#clone-and-fetch)); errors are plain text, which git shows. A 404 until it and `MEK_GIT_DIR` are set |
+| `POST /{owner}/{repo}/git-upload-pack` | public | one command of that protocol, `ls-refs` or `fetch`; the same token |
 | `GET /app/` | public | the app's web build (Rune, one WebAssembly chunk per surface), with sample data; a 404 unless `mek serve --app-dir` names it |
 | `GET /app/{*path}` | public | a file of that build, or a route of the app, which its page draws; the same. Both only for an admin with Cloudflare Access configured, as `/` |
 

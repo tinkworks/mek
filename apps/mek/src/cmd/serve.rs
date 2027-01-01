@@ -261,6 +261,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         (None, _) => None,
     };
+    let git_http = git_http(git.as_ref(), &served, tokens.as_ref(), &clock);
     // The app reads the mirrors of the repositories mek acts on, and no other's.
     let code = git.filter(|_| !served.is_empty()).map(|store| Arc::new(mek_server::code_api::CodeApi::new(store, &served, clock.clone())));
     let state = mek_server::AppState::new(mek_server::Config {
@@ -284,6 +285,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         checks,
         runs: runs_page,
         code,
+        git: git_http,
         act,
         accounts,
         app: a.app_dir.clone(),
@@ -823,6 +825,21 @@ fn runners(clock: &mek_core::clock::SharedClock) -> Option<Arc<mek_server::runne
             None
         }
     }
+}
+
+/// `git clone` and `git fetch` of the repositories mek acts on, and no other's.
+fn git_http(
+    git: Option<&mek_git::Store>,
+    served: &[String],
+    tokens: Option<&Arc<mek_server::settings::ApiTokens>>,
+    clock: &mek_core::clock::SharedClock,
+) -> Option<Arc<mek_server::git_http::GitHttp>> {
+    let (Some(store), Some(tokens), false) = (git, tokens, served.is_empty()) else {
+        tracing::info!("git clone and git fetch are off: they need MEK_GIT_DIR, MEK_GITHUB_REPOSITORIES and MEK_API_TOKENS");
+        return None;
+    };
+    tracing::info!(repositories = ?served, "git clone and git fetch of the mirrors on /*/*.git, authorized by MEK_API_TOKENS");
+    Some(Arc::new(mek_server::git_http::GitHttp::new(store.clone(), served, tokens.clone(), clock.clone())))
 }
 
 fn api_tokens() -> Option<Arc<mek_server::settings::ApiTokens>> {

@@ -28,7 +28,7 @@ mek-core.workspace = true
 mek-db = { workspace = true, optional = true }
 ring.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

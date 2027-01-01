@@ -24,7 +24,7 @@ names a key mek hasn't seen, at most once every 30 s. If the fetch fails mek kee
 
 `/api/account*`, which the account pages use, is behind it too, unless `MEK_ACCOUNTS=open`
 ([accounts.md](accounts.md#who-can-reach-them)). The machines' routes aren't: `/healthz`, `/github/webhook`,
-`/daemon/*`, `/api/*` other than `/api/account*` and `/api/app/*`, and `/repos/*` keep their own secrets ([hosting.md](hosting.md#what-a-stranger-can-reach)) and are used at
+`/daemon/*`, `/api/*` other than `/api/account*` and `/api/app/*`, `/repos/*` and git's `/*/*.git/*` keep their own secrets ([hosting.md](hosting.md#what-a-stranger-can-reach)) and are used at
 `https://mek.fly.dev`.
 
 | Variable | What | If unset |

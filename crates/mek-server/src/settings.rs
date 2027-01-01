@@ -98,6 +98,8 @@ pub enum Action {
     WriteSettings,
     /// Read a repository's runs as GitHub's checks and statuses (docs/github-api.md).
     ReadChecks,
+    /// Clone and fetch a repository (`git_http`). A person only, until an agent's grant names it.
+    ReadCode,
     /// Read the requests strangers sent a repository (docs/requests.md). A person only: no agent's grant
     /// names it, ever.
     ReadRequests,
@@ -131,14 +133,14 @@ pub fn allows(tenant: &Scope, grant: Grant, action: Action, scope: &Scope) -> bo
     }
     match (grant, action) {
         (Grant::Role(role), Action::WriteSettings | Action::ReadRequests) => role >= Role::Maintain,
-        // A person with any role reads settings and checks. An agent reads checks only with `checks:read`,
+        // A person with any role reads settings, checks and code. An agent reads checks only with `checks:read`,
         // which reads nothing else, and settings only with a settings grant. Strangers' requests never
         // reach an agent, so no agent's grant reads them (docs/platform.md).
-        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks) => true,
+        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks | Action::ReadCode) => true,
         (Grant::Agent(may), Action::ReadSettings) => may.settings.is_some(),
         (Grant::Agent(may), Action::WriteSettings) => may.settings == Some(Access::Write),
         (Grant::Agent(may), Action::ReadChecks) => may.checks,
-        (Grant::Agent(_), Action::ReadRequests) => false,
+        (Grant::Agent(_), Action::ReadRequests | Action::ReadCode) => false,
     }
 }
 
