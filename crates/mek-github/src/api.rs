@@ -983,6 +983,11 @@ pub(crate) struct InstallationApi<'a> {
 }
 
 impl InstallationApi<'_> {
+    /// The repository it asks about, as `owner/name`.
+    pub(crate) fn repository_name(&self) -> String {
+        self.repository.to_string()
+    }
+
     /// The requests made through it so far: what a look cost in GitHub's rate limit.
     pub(crate) fn calls(&self) -> u64 {
         self.calls.load(Ordering::Relaxed)
