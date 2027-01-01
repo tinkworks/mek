@@ -117,6 +117,30 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
 }
 
+/// GitHub's shapes, only with `MEK_API_TOKENS` and a run store: a commit's checks (`checks`) and, with the GitHub App,
+/// a repository, its pull requests and its code (`github_api`). Another method on the latter's paths is a 501, as every GitHub API shape mek doesn't serve.
+fn github_routes(app: Router<AppState>, with_app: bool) -> Router<AppState> {
+    use crate::github_api::{branch, commit, commit_pulls, compare, contents, pull, pull_list, pulls, repository, top, tree};
+    let app = app
+        .route("/repos/{owner}/{repo}/commits/{ref}/check-runs", get(checks::check_runs))
+        .route("/repos/{owner}/{repo}/commits/{ref}/status", get(checks::status));
+    if !with_app {
+        return app;
+    }
+    app.route("/repos/{owner}/{repo}", get(repository).fallback(fallback))
+        .route("/repos/{owner}/{repo}/branches/{*branch}", get(branch).fallback(fallback))
+        .route("/repos/{owner}/{repo}/commits/{ref}", get(commit).fallback(fallback))
+        .route("/repos/{owner}/{repo}/commits/{ref}/pulls", get(commit_pulls).fallback(fallback))
+        .route("/repos/{owner}/{repo}/compare/{*range}", get(compare).fallback(fallback))
+        .route("/repos/{owner}/{repo}/contents", get(top).fallback(fallback))
+        .route("/repos/{owner}/{repo}/contents/", get(top).fallback(fallback))
+        .route("/repos/{owner}/{repo}/contents/{*path}", get(contents).fallback(fallback))
+        .route("/repos/{owner}/{repo}/git/trees/{*ref}", get(tree).fallback(fallback))
+        .route("/repos/{owner}/{repo}/pulls", get(pulls).fallback(fallback))
+        .route("/repos/{owner}/{repo}/pulls/{number}", get(pull).fallback(fallback))
+        .route("/repos/{owner}/{repo}/pulls/{number}/{list}", get(pull_list).fallback(fallback))
+}
+
 /// The app's routes that depend on what is set up: [`code_routes`] only with mirrors, [`pull_routes`] only with the
 /// GitHub App, [`act_routes`] only with the second one.
 fn repository_routes(mut app: Router<AppState>, state: &AppState) -> Router<AppState> {
@@ -252,6 +276,9 @@ fn compression() -> CompressionLayer<impl Predicate> {
 /// - `GET /{owner}/{repo}.git/info/refs` and `POST /{owner}/{repo}.git/git-upload-pack` serve `git clone` and `git
 ///   fetch` of a configured repository to a person with a role in its tenant, only when `MEK_API_TOKENS` is set and
 ///   there are mirrors (`git_http`)
+/// - `GET /repos/{owner}/{repo}` and, under it, `/pulls`, `/commits/{ref}`, `/branches/{branch}`, `/compare/{range}`,
+///   `/git/trees/{ref}` and `/contents/{path}` answer a configured repository in GitHub's shapes to a person of its
+///   tenant, with the same and the GitHub App (`github_api`)
 /// - `GET /app/` and `GET /app/{*path}` serve the app's web build, only with `mek serve --app-dir`
 /// - `GET /admin/` says which admin is signed in, only when Cloudflare Access is configured
 /// - `GET /limits/` lists every tenant's spending limit and month, only with Access
@@ -340,9 +367,7 @@ pub fn router(state: AppState) -> Router {
         app = app.route("/runner/claim", post(crate::runners::claim));
     }
     if state.0.checks.is_some() {
-        app = app
-            .route("/repos/{owner}/{repo}/commits/{ref}/check-runs", get(checks::check_runs))
-            .route("/repos/{owner}/{repo}/commits/{ref}/status", get(checks::status));
+        app = github_routes(app, state.0.github.is_some());
     }
     if state.0.git.is_some() {
         app = git_routes(app);
@@ -420,7 +445,7 @@ fn github_api_shape(path: &str) -> Option<&'static str> {
 
 /// The public fallback: an unserved GitHub API shape answers 501, because mek plans to serve that
 /// API (docs/github-api.md); every other unknown path is a 404.
-async fn fallback(uri: axum::http::Uri) -> Response {
+pub(crate) async fn fallback(uri: axum::http::Uri) -> Response {
     match github_api_shape(uri.path()) {
         Some(shape) => ApiError::new(
             StatusCode::NOT_IMPLEMENTED,

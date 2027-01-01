@@ -74,7 +74,7 @@ impl GitHttp {
         if scope.owner() != *tenant {
             return Err(missing());
         }
-        if !allows(tenant, grant, Action::ReadCode, &scope) {
+        if !allows(tenant, grant, Action::ReadRepository, &scope) {
             return Err(refuse(StatusCode::FORBIDDEN, "this token can't read code"));
         }
         let asked = format!("{owner}/{repo}");

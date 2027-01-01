@@ -18,11 +18,12 @@
 //! parameter mek doesn't serve (`app_id`) is a 501, never ignored.
 #![deny(clippy::arithmetic_side_effects)]
 
-use crate::settings::{Action, ApiTokens, Grant, allows, presented};
+use crate::github_api::linked;
+use crate::settings::{ACTING_AS, Action, ApiTokens, Grant, allows, presented};
 use crate::state::AppState;
 use axum::Json;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use mek_runs::{Commit, Job, Listed, Run, Times};
 use mek_settings::store::Scope;
@@ -49,7 +50,7 @@ impl ChecksApi {
 }
 
 /// GitHub's error body.
-fn refuse(status: StatusCode, message: &str) -> Response {
+pub(crate) fn refuse(status: StatusCode, message: &str) -> Response {
     let body = json!({ "message": message, "documentation_url": "https://github.com/tinkworks/mek/blob/main/docs/github-api.md" });
     (status, Json(body)).into_response()
 }
@@ -167,6 +168,13 @@ struct Asked {
     status: Option<String>,
 }
 
+impl Asked {
+    /// Whether `total` items go on after this page.
+    fn more(&self, total: usize) -> bool {
+        self.page.checked_mul(self.per_page).is_some_and(|sent| sent < total)
+    }
+}
+
 /// The query as GitHub reads it: `per_page` 1 to 100 (more is 100), `page` from 1, other values and
 /// unknown parameters ignored. Only a `filter` that is neither `latest` nor `all` is refused.
 fn asked(query: Option<&str>) -> Result<Asked, &'static str> {
@@ -209,7 +217,7 @@ fn names(query: Option<&str>, param: &str) -> bool {
 }
 
 /// A query value with its `%XX` escapes and `+` decoded; a broken escape stays as it was.
-fn decoded(text: &str) -> String {
+pub(crate) fn decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -261,24 +269,34 @@ pub(crate) fn utc(ms: i64) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", of_day / 3600, of_day / 60 % 60, of_day % 60))
 }
 
-/// The checks on a commit, after the token and names are checked: GitHub's 401, 404 and 403.
-async fn checks(state: &AppState, headers: &HeaderMap, owner: &str, repo: &str, reference: &str) -> Result<Vec<Check>, Response> {
+/// Whether the request's token may do `action` to `owner/repo`, in the order of GitHub's answers: 401 without a
+/// token, 404 for another tenant's, 403 for a grant that doesn't name it. The repository's name when it may; whether
+/// there is such a repository isn't asked here, so that no refusal says it.
+pub(crate) fn authorized(state: &AppState, headers: &HeaderMap, owner: &str, repo: &str, action: Action) -> Result<String, Response> {
     let Some(api) = &state.0.checks else { return Err(crate::error::ApiError::not_found().into_response()) };
     let Some(grant) = presented(headers, true).and_then(|p| api.tokens.grant(p)) else {
         return Err(refuse(StatusCode::UNAUTHORIZED, "Bad credentials"));
     };
     let Ok(scope) = Scope::repository(owner, repo) else { return Err(refuse(StatusCode::NOT_FOUND, "Not Found")) };
     let (tenant, grant): (&Scope, Grant) = grant;
-    if !allows(tenant, grant, Action::ReadChecks, &scope) {
+    // An agent with its person's token is an agent, and no agent's grant reads a repository.
+    let acting = action == Action::ReadRepository && headers.get(ACTING_AS).is_some_and(|v| v == "agent");
+    if acting || !allows(tenant, grant, action, &scope) {
         return Err(if scope.owner() == *tenant {
             refuse(StatusCode::FORBIDDEN, "Resource not accessible by this token")
         } else {
             refuse(StatusCode::NOT_FOUND, "Not Found")
         });
     }
+    Ok(format!("{owner}/{repo}"))
+}
+
+/// The checks on a commit, after the token and names are checked: GitHub's 401, 404 and 403.
+async fn checks(state: &AppState, headers: &HeaderMap, owner: &str, repo: &str, reference: &str) -> Result<Vec<Check>, Response> {
+    let name = authorized(state, headers, owner, repo, Action::ReadChecks)?;
+    let Some(api) = &state.0.checks else { return Err(crate::error::ApiError::not_found().into_response()) };
     let no_commit = || refuse(StatusCode::NOT_FOUND, "No commit found for this ref");
     let Some(head) = Commit::new(&reference.to_ascii_lowercase()) else { return Err(no_commit()) };
-    let name = format!("{owner}/{repo}");
     let listed = api.runs.at_head(&name, &head).await.map_err(|e| {
         tracing::error!(error = %e, "the run store failed");
         refuse(StatusCode::SERVICE_UNAVAILABLE, "The run store failed; try again")
@@ -313,6 +331,7 @@ fn chosen(checks: Vec<Check>, asked: &Asked) -> Vec<Check> {
 pub(crate) async fn check_runs(
     State(s): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     Path((owner, repo, reference)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
 ) -> Response {
@@ -331,7 +350,8 @@ pub(crate) async fn check_runs(
     let chosen = chosen(all, &asked);
     let total = chosen.len();
     let runs: Vec<Value> = page(chosen, &asked).iter().map(Check::check_run).collect();
-    Json(json!({ "total_count": total, "check_runs": runs })).into_response()
+    let answer = Json(json!({ "total_count": total, "check_runs": runs })).into_response();
+    linked(answer, &uri, &headers, asked.more(total))
 }
 
 /// `GET /repos/{owner}/{repo}/commits/{ref}/status`: the newest check of each name as a status, and
@@ -340,6 +360,7 @@ pub(crate) async fn check_runs(
 pub(crate) async fn status(
     State(s): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     Path((owner, repo, reference)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
 ) -> Response {
@@ -365,7 +386,8 @@ pub(crate) async fn status(
     let sha = chosen.first().map(|c| c.head.clone());
     let total = chosen.len();
     let statuses: Vec<Value> = page(chosen, &asked).iter().map(Check::commit_status).collect();
-    Json(json!({ "state": state, "sha": sha, "total_count": total, "statuses": statuses })).into_response()
+    let answer = Json(json!({ "state": state, "sha": sha, "total_count": total, "statuses": statuses })).into_response();
+    linked(answer, &uri, &headers, asked.more(total))
 }
 
 #[cfg(test)]
@@ -386,6 +408,13 @@ mod tests {
         for out in [-1, 253_402_300_800_000, i64::MAX, i64::MIN] {
             assert_eq!(utc(out), None, "{out}");
         }
+    }
+
+    #[test]
+    fn a_page_says_whether_more_follow() {
+        let more = |query: &str, total: usize| asked(Some(query)).expect("a query").more(total);
+        assert!(more("per_page=2", 3) && !more("per_page=2", 2) && !more("per_page=2&page=2", 4) && more("", 31));
+        assert!(!more(&format!("page={}", usize::MAX), 3));
     }
 
     /// A completed check run, with a job's answer.

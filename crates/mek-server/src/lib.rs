@@ -18,6 +18,7 @@ pub mod code_api;
 mod daemon;
 mod error;
 pub mod git_http;
+mod github_api;
 mod grants;
 mod health;
 pub mod limits;

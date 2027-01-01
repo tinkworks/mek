@@ -433,7 +433,7 @@ fn record_error(e: &RecordError, mine: bool) -> Response {
         Vouch::Limited(until) => refuse(StatusCode::FORBIDDEN, "limited", limited_text(*until)),
         Vouch::OwnLimit => refuse(StatusCode::FORBIDDEN, "refused", why.to_string()),
         Vouch::NotLimited => refuse(StatusCode::CONFLICT, "conflict", why.to_string()),
-        Vouch::TooManyReports => refuse(StatusCode::TOO_MANY_REQUESTS, "too_many", why.to_string()),
+        Vouch::TooManyReports | Vouch::TooManyVouches => refuse(StatusCode::TOO_MANY_REQUESTS, "too_many", why.to_string()),
         Vouch::Invalid(_) | Vouch::NotAReport(_) => refuse(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", why.to_string()),
         Vouch::Standing(_) | Vouch::Retracted(_) | Vouch::AlreadyHidden(_) | Vouch::NotHidden(_) | Vouch::Queued(_) => {
             refuse(StatusCode::CONFLICT, "conflict", why.to_string())
@@ -1311,7 +1311,7 @@ mod tests {
     }
 
     /// Decided 2026-12-20 and on mek#482: nobody changes their own level or one at or above it; a tenant
-    /// has one owner, whom nobody makes or changes; no agent changes a level, whoever it acts for.
+    /// has one owner, whom no change of level makes or changes (a transfer does); no agent changes a level, whoever it acts for.
     #[tokio::test]
     async fn the_owners_rules_hold_on_the_route() {
         let (app, _) = app().await;
