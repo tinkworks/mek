@@ -94,6 +94,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek get`, `mek loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
 | `mek cert` | self-signed certificates for development |
 | `mek grotz login` | let this checkout's Bazel use a tenant's grotz: writes the address and key that grotz's `tenant.sh` keeps on this computer to `user.bazelrc`, which git must ignore, and prints neither (`--tenant`, `--client laptop\|lane`, `--output FILE`; [docs/bazel.md](docs/bazel.md#using-grotz)) |
+| `mek grotz assign` | for mek's operator, where the server runs: make a grotz app a tenant's own and its `grotz` setting (`--tenant`, then `--app APP`, or `--shared` for the one `GROTZ_APP` names; it never prints the name; [docs/settings.md](docs/settings.md#whose-a-grotz-name-is)) |
 | `mek hook keygen\|pre\|post` | the agent harness's hooks: sign a record of each edit and send it to mek's provenance log (`--key`, `--server`) |
 | `mek settings list\|get\|set\|delete\|log` | the settings mek's server stores for a repository (`-R OWNER/NAME`) or a tenant (`--owner OWNER`), and who changed them; the token is `MEK_TOKEN` |
 | `mek transfer show\|start\|withdraw\|accept` | hand an org's ownership to a maintainer (`--owner OWNER`, required to start and to accept, else the repository's): only the owner starts, with the login as the ladder keys it shown; it takes effect when that person accepts, and the old owner becomes a maintainer; a person's, never an agent's ([docs/platform.md](docs/platform.md)) |
@@ -117,7 +118,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 
 | Route | Listener | |
 | --- | --- | --- |
-| `GET /` | public | a static page that says what this is; with Cloudflare Access configured, only for an admin signed in through it ([docs/access.md](docs/access.md)) |
+| `GET /` | public | leads to the app at `/app/`; without `--app-dir`, a static page that says what this is; with Cloudflare Access configured, only for an admin signed in through it ([docs/access.md](docs/access.md)) |
 | `GET /admin/` | public | which admin is signed in through Cloudflare Access; a 404 until `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD` and `MEK_ADMIN_EMAILS` are set |
 | `GET /limits/` | public | every tenant's monthly spending limit and what of it is spent or booked, for an admin signed in through Cloudflare Access; a 404 without Access |
 | `GET /runs/` | public | mek's newest runs (`?repo=owner/name` for one repository) with their jobs, verdicts and times, for an admin signed in through Cloudflare Access; a 404 without Access or without `DATABASE_URL` |

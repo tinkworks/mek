@@ -41,7 +41,7 @@ keeps them in memory (a server without a database, and tests); `PgStore` keeps t
 - A write (`store::Write`) is checked when it is made: a known key, one of its choices, a layer in the
   key's scope, and an actor. Unsetting is always allowed, so a value another version of mek left can be
   cleared.
-- A key whose values are unique across tenants (`Key::unique_across_tenants`: `grotz`) is refused with `StoreError::Taken` when another tenant holds, or once held, the value. The first tenant to write a value owns it, in a row unsetting or changing the setting doesn't delete (`mek_setting_owner`, migration `000027_grotz_app`, which the version before ignores, as it never writes the key): the same tenant may take it back, no other may, until the issue that destroys the app (#270) releases it. mek doesn't check that the app is the tenant's: the first to write a name gets it, to be settled with #270. A value that a tenant has with no owner's row, stored by hand or kept through a migration down and up, is refused to others too, and becomes the tenant's own at its next write (#489). `MemStore` checks; Postgres takes a lock and the table's primary key is the last word.
+- A new value of a key whose values are unique across tenants (`Key::unique_across_tenants`: `grotz`) has to be claimed for the tenant first ([below](#whose-a-grotz-name-is)): else `StoreError::Taken` when another tenant has it, `StoreError::NotClaimed` otherwise. Postgres takes a lock and the primary key of `mek_setting_owner` is the last word.
 - A store changes the value and appends the log entry in one transaction: both or neither. Postgres
   takes an advisory lock per tenant, so two writers never log the same old value.
 - A write that changes nothing (the same value, or unsetting what isn't set) writes nothing, the log
@@ -49,6 +49,31 @@ keeps them in memory (a server without a database, and tests); `PgStore` keeps t
 - A stored row is checked again when it is read. One this build doesn't read (a key it doesn't know, or a
   value since removed), left by a newer mek before a rollback, is skipped with a warning, never an error.
   So a migration that adds a key needs nothing from the version before it.
+
+### Whose a grotz name is
+
+A tenant's grotz key comes from the app's name alone, so a name is one tenant's at a time, and asking for it proves
+nothing (decided in [#489](https://github.com/tinkworks/mek/issues/489)):
+
+- A name is a tenant's once mek makes the app on Fly and then claims the name (`Store::claim`, called by
+  `mek_github::grotz::claims::Claims::create`). Fly gives a name once, so of two tenants that ask, one gets it. When the
+  claim can't be stored after the app was made, the app has no tenant until the operator assigns it: mek removes nothing.
+- The operator may assign an app instead, where the server runs: `mek grotz assign --tenant OWNER --app APP` claims the
+  name and stores the setting, in the audit log as `operator`. `--shared` takes the name from `GROTZ_APP`; whoever may read that tenant's settings then sees the name.
+- No tenant gets the name of the shared app, `GROTZ_APP`, any other way. That name is a secret, so the refusal is the
+  one of any name that isn't the tenant's. A tenant it was assigned to keeps using that app's own key, `GROTZ_KEY`, not
+  a derived one, and the repositories of tenants with no grotz go on using the app too, until `GROTZ_APP` is unset.
+- The claim ends when the app is destroyed, and not before Fly confirms it (`Claims::release`): the organization's list
+  of apps, whole, doesn't have the app, and it has no volume left. Anything less certain keeps the claim. The release
+  also unsets the tenant's setting if it still has the name. Until then the name stays the tenant's, also unset.
+- A release names the claim it read by its time, so one that comes late can't end a claim made since.
+
+`claimed_at_ms` in `mek_setting_owner` (migration `000045_setting_claim`) is when a name was claimed. It is null for a
+name a tenant only wrote, before claims: that tenant's jobs go on using it and no other tenant gets it, but once the
+tenant changes or unsets it, it needs the operator to have it back. The version before ignores the column.
+
+`mek grotz create` and `destroy`, which are to call `create` and `release`, are
+[#270](https://github.com/tinkworks/mek/issues/270). mek has no code that destroys an app or a volume of grotz yet.
 
 ### The audit log
 
@@ -182,7 +207,7 @@ outside its setting's scope. It never fails the read.
 | Name | Trailer | Choices | Server default | Set by | Meaning |
 | --- | --- | --- | --- | --- | --- |
 | `boxes` | `Mek-Boxes` | `off`, `maintain`, `write` | `off` | server, tenant, repository | Who may run a command on the repository's box with their own sign-in, by their GitHub role at the run ([boxes.md](boxes.md#who-may)). A CR never sets it. |
-| `grotz` | `Mek-Grotz` | free text: an app named `grotz-*` | none | server, tenant | The tenant's grotz, the Bazel remote cache of its jobs: the name of its Fly app, in mek's own organization ([machines.md](machines.md#the-remote-cache)). Never a repository's or a CR's: they don't choose which app a key goes to. A name is lowercase letters, digits and hyphens after `grotz-`, 30 bytes at most, and one tenant's alone, also once unset (a second tenant's write answers 409; the first tenant to write a name gets it). Its key isn't a setting: it is derived from the name and `MEK_GROTZ_ROOT` ([hosting.md](hosting.md)). Anyone who may read the tenant's settings sees the name, not a key. |
+| `grotz` | `Mek-Grotz` | free text: an app named `grotz-*` | none | server, tenant | The tenant's grotz, the Bazel remote cache of its jobs: the name of its Fly app, in mek's own organization ([machines.md](machines.md#the-remote-cache)). Never a repository's or a CR's: they don't choose which app a key goes to. A name is lowercase letters, digits and hyphens after `grotz-`, 30 bytes at most, and one tenant's alone, also once unset; a name not claimed for the tenant answers 409 ([whose a name is](#whose-a-grotz-name-is)). Its key isn't a setting: it is derived from the name and `MEK_GROTZ_ROOT` ([hosting.md](hosting.md)). Anyone who may read the tenant's settings sees the name, not a key. |
 | `limit` | `Mek-Limit` | `stranger`, `quiet` | `stranger` | server, tenant | How strict the 24-hour rate limit is that a report by someone vetted or above puts on the reported person ([vouching.md](vouching.md#the-limit)): `stranger` is what a stranger has (no vouching, their reports queued), `quiet` also stops every statement they would make. The organization's alone, never a repository's or a CR's. Read when the report is made, stored with it: a later change moves no limit that runs. |
 | `nav` | `Mek-Nav` | `solo`, `team`, `admin`, `all` | `solo` | server, tenant | The app's tab list a new member starts on: a preset of `mek_ux::nav`. Each person can change their own from there; theirs is kept in their session (docs/sessions.md). |
 | `packages` | `Mek-Packages` | `none`, or names from mek's list separated by commas | `all` (not set) | server, tenant, repository | Which of mek's system packages the repository's jobs, and its box, see ([below](#packages)). Never a CR's, a fork's least of all. |

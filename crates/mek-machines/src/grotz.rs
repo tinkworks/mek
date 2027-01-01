@@ -11,6 +11,8 @@
 //! app)`, in hex, derived when a job's spec needs it (docs/hosting.md). Repositories whose tenant has no grotz
 //! keep the one pair `GROTZ_APP` and `GROTZ_KEY`, the fallback.
 
+pub mod apps;
+
 use mek_core::cache::BoxFut;
 use ring::hmac;
 use std::collections::BTreeMap;
@@ -188,6 +190,10 @@ impl Grotz {
             tracing::warn!(repository, "the tenant's grotz setting is not an app mek may use: this job has no remote cache");
             return None;
         }
+        // The operator gave the tenant the shared app for its own (docs/settings.md): it keeps the key it has.
+        if self.fallback.as_ref().is_some_and(|f| f.app == app) {
+            return self.fallback_cache(repository, action_results);
+        }
         let Some(root) = &self.root else {
             tracing::warn!(
                 repository,
@@ -315,6 +321,17 @@ mod tests {
         let broken = Grotz::from_env(env(&[(ROOT_ENV, ROOT), fallback[0], fallback[1]]))
             .with_apps(Arc::new(Tenants(vec![("acme", Err("db down"))])));
         assert_eq!(broken.remote_cache("acme/app", false).await, None);
+    }
+
+    /// An operator may assign the shared app to a tenant: its jobs go on with the key that app has, not a derived one.
+    #[tokio::test]
+    async fn a_tenant_given_the_shared_app_keeps_its_key() {
+        let both = [(ROOT_ENV, ROOT), ("GROTZ_APP", "grotz-shared"), ("GROTZ_KEY", "fallback-key")];
+        for pairs in [&both[..], &both[1..]] {
+            let grotz = Grotz::from_env(env(pairs)).with_apps(tenants(&[("acme", "grotz-shared")]));
+            let acme = grotz.remote_cache("acme/app", false).await.expect("the shared app");
+            assert_eq!((acme.upstream.as_str(), header(&acme, "x-grotz-key")), ("grotz-shared.flycast:8081", "fallback-key"));
+        }
     }
 
     #[test]

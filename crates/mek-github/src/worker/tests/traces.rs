@@ -2,6 +2,7 @@
 //! the fake clock, so a moment that no stage covers is seen.
 
 use super::*;
+use mek_core::span;
 use mek_runs::trace::{Span, Trace};
 use std::sync::Mutex;
 use tear_pbt::prelude::*;
@@ -18,6 +19,8 @@ struct Slow {
     /// What happens at a request to come, and how many come before it.
     later: Mutex<Option<(usize, Later)>>,
     hung: Notify,
+    /// Each request, as a trace names it.
+    asked: Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +39,8 @@ impl Http for Slow {
         headers: &'a [(http::HeaderName, http::HeaderValue)],
         body: Option<bytes::Bytes>,
     ) -> mek_core::cache::BoxFut<'a, Result<mek_client::Response, mek_client::Error>> {
+        let path = url.strip_prefix("https://api.github.com").expect("GitHub's API");
+        mek_core::clock::lock(&self.asked).push(format!("github {method} {}", crate::api::template(path)));
         self.clock.advance(REQUEST);
         let due = {
             let mut later = mek_core::clock::lock(&self.later);
@@ -100,7 +105,7 @@ impl World {
         github.lock_at(&sha(1), &lockfile("one"));
         github.lock_at(&sha(3), &lockfile("three"));
         github.file_at(&sha(3), crate::pipeline::FILE, "await lockRules();");
-        let http = Arc::new(Slow { github, clock, later: Mutex::default(), hung: Notify::new() });
+        let http = Arc::new(Slow { github, clock, later: Mutex::default(), hung: Notify::new(), asked: Mutex::default() });
         World { http, store: Arc::new(MemStore::default()), pem: pem.to_owned(), pushed: 10 }
     }
 
@@ -140,6 +145,7 @@ impl World {
         let job = Job { repository: crate::fake::repository(), kind: Kind::Pull(pull), installation: crate::fake::INSTALLATION };
         self.http.clock.advance(Duration::from_millis(40));
         let worker = self.worker();
+        let unheard = span::unheard();
         let (handle, stop) = futures_util::future::AbortHandle::new_pair();
         let hung = {
             let mut look = std::pin::pin!(worker.look_until(&job, stop));
@@ -154,6 +160,7 @@ impl World {
                 }
             }
         };
+        assert_eq!(span::unheard(), unheard, "{meets:?}: a call outside a span");
         *mek_core::clock::lock(&self.http.later) = None;
         github.unbreak();
         if hung && matches!(meets, Meets::Restart(_)) {
@@ -195,6 +202,55 @@ fn wrong(trace: &Trace) -> Option<String> {
         return Some(format!("a wait that took no time:\n{trace}"));
     }
     (!chained || !known || whole.start != stages[0].start).then(|| format!("the stages aren't one chain:\n{trace}"))
+}
+
+/// The calls of a trace with this beginning of their name, in order.
+fn calls<'a>(trace: &'a Trace, of: &str) -> Vec<&'a str> {
+    trace.spans().filter(|(_, span)| span.name.starts_with(of)).map(|(_, span)| span.name.as_str()).collect()
+}
+
+/// A run's trace has each request in the order GitHub got them, and each query, in the stage that made it. A stage has no
+/// time that they don't cover: on this clock nothing else takes any.
+#[tokio::test]
+async fn a_runs_trace_has_every_call_in_order() {
+    let mut world = World::new(&mek_testkit::rsa_key());
+    world.push(Meets::NotMade(4)).await;
+    let (_, of) = world.traces().await.remove(0);
+    let trace = &of[0];
+    let asked = mek_core::clock::lock(&world.http.asked).clone();
+    let traced = calls(trace, "github ");
+    assert_eq!(traced, asked[..traced.len()], "{trace}");
+    assert_eq!(traced.last(), Some(&"github POST /repos/{owner}/{repo}/check-runs"), "the verdict is the last: {trace}");
+    assert_eq!(calls(trace, "runs."), ["runs.boot", "runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"], "{trace}");
+    assert_eq!(calls(trace, "github.merge_wait"), ["github.merge_wait"], "{trace}");
+    for (id, span) in trace.spans() {
+        assert_eq!(trace.unattributed(id), Some(0), "{}: {trace}", span.name);
+        if span.name.starts_with("github ") {
+            assert_eq!(span.millis(), Some(30));
+            for known in ["attempt", "status", "sent", "received"] {
+                assert!(span.attributes.contains_key(known), "{known}: {span:?}");
+            }
+        }
+    }
+}
+
+/// Nothing that could be used, or that somebody wrote, is in a trace: no token, no name of a repository or a file, no
+/// commit.
+#[tokio::test]
+async fn a_trace_has_no_secret_and_no_name() {
+    let mut world = World::new(&mek_testkit::rsa_key());
+    for meets in [Meets::Nothing, Meets::NotMade(6), Meets::Conflict, Meets::Fails(3, 2)] {
+        world.push(meets).await;
+    }
+    let mut private = world.http.github.credentials();
+    private.extend([crate::fake::repository().to_string(), "Cargo.lock".to_owned(), crate::pipeline::FILE.to_owned()]);
+    private.extend((1..=world.pushed).map(sha));
+    let traces = world.traces().await;
+    assert!(traces.len() > 2);
+    for trace in traces.iter().flat_map(|(_, of)| of) {
+        let text = trace.to_json().to_string();
+        assert!(private.iter().all(|secret| !text.contains(secret.as_str())), "{trace}");
+    }
 }
 
 fn names(trace: &Trace) -> Vec<&str> {

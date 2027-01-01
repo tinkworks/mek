@@ -141,6 +141,14 @@ pub fn pool(url: &str, max_size: usize) -> Result<Pool, PgError> {
         .map_err(|e| PgError::Pool(e.to_string()))
 }
 
+/// The [span](mek_core::span) of [`client`]: the wait for a connection, apart from the time of the queries on it.
+pub const CONNECTION: &str = "postgres.connection";
+
+/// A connection of `pool`, as a span of the call that waits for it.
+pub async fn client(pool: &Pool) -> Result<PooledClient, deadpool_postgres::PoolError> {
+    mek_core::span::traced(CONNECTION, pool.get()).await
+}
+
 /// A dedicated (unpooled) connection, e.g. for `LISTEN`. The returned task drives the
 /// connection and forwards async messages (notifications) to `on_message`.
 pub async fn connect(

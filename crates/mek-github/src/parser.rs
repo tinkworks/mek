@@ -115,6 +115,30 @@ fn peak_of(status: &str) -> Option<u64> {
     line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?.checked_mul(1 << 10)
 }
 
+/// Why nothing was judged.
+#[derive(Debug)]
+pub enum Unjudged {
+    /// The files: over the limit, or refused. Another attempt ends the same.
+    Files(String),
+    /// The process didn't start, or stopped by itself: it says nothing of the files.
+    Stopped(String),
+}
+
+impl Unjudged {
+    /// Why, for people.
+    pub fn why(self) -> String {
+        let (Unjudged::Files(why) | Unjudged::Stopped(why)) = self;
+        why
+    }
+}
+
+/// What mek refuses to read or parse is about the files.
+impl From<String> for Unjudged {
+    fn from(why: String) -> Self {
+        Unjudged::Files(why)
+    }
+}
+
 /// Why a parse gave no answer.
 enum Stopped {
     /// It said why itself.
@@ -231,10 +255,10 @@ fn ask(
 struct Started(Child);
 
 impl Started {
-    /// Ends it if it still runs, and gives the code it exited with by itself.
-    fn end(&mut self) -> Option<i32> {
+    /// Ends it if it still runs, and gives how it ended.
+    fn end(&mut self) -> Option<std::process::ExitStatus> {
         let _ = self.0.kill();
-        self.0.wait().ok()?.code()
+        self.0.wait().ok()
     }
 }
 
@@ -244,34 +268,48 @@ impl Drop for Started {
     }
 }
 
-/// [`ask`]s a process of `program`, which may hold `most` MiB. An error says why nothing was judged.
+/// Whether a process whose pipe gave `error` and that ended with `status` held too much: it said so, or the system ended
+/// it, which it does when the machine has no memory left.
+fn held_too_much(status: std::process::ExitStatus, error: &io::Error) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+    const KILLED: i32 = 9;
+    let gone = matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe);
+    status.code() == Some(i32::from(OVER)) || (gone && status.signal() == Some(KILLED))
+}
+
+/// [`ask`]s a process of `program`, which may hold `most` MiB.
 fn ask_process(
     program: &Path,
     most: u64,
     question: &Value,
     files: impl Iterator<Item = Vec<u8>>,
     load: &mut Load<'_>,
-) -> Result<Answer, String> {
+) -> Result<Answer, Unjudged> {
+    let stopped = |why: &str| Unjudged::Stopped(why.to_owned());
     #[expect(clippy::disallowed_methods, reason = "only a process's memory can be bounded and given back, whatever it parses")]
     let mut command = Command::new(program);
     command.arg(ARGUMENT).arg(most.to_string()).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut started = command.spawn().map(Started).map_err(|error| format!("mek couldn't start the process that parses: {error}"))?;
+    let mut started = command.spawn().map(Started).map_err(|error| {
+        tracing::error!(%error, "the process that parses didn't start");
+        stopped("nothing was judged: mek couldn't start the process that parses")
+    })?;
     let (Some(input), Some(output)) = (started.0.stdin.take(), started.0.stdout.take()) else {
-        return Err("mek couldn't reach the process that parses".to_owned());
+        return Err(stopped("nothing was judged: mek couldn't reach the process that parses"));
     };
-    let asked = ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files, load);
-    asked.map_err(|stopped| match stopped {
-        Stopped::Said(why) => why,
-        Stopped::Broke(error) => match started.end() {
-            Some(code) if code == i32::from(OVER) => {
-                format!("nothing was judged: parsing these files takes more than {most} MiB of memory, the most mek gives one run")
+    match ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files, load) {
+        Ok(answer) => Ok(answer),
+        Err(Stopped::Said(why)) => Err(Unjudged::Files(why)),
+        Err(Stopped::Broke(error)) => {
+            let status = started.end();
+            if status.is_some_and(|status| held_too_much(status, &error)) {
+                return Err(Unjudged::Files(format!(
+                    "nothing was judged: parsing these files takes more than {most} MiB of memory, the most mek gives one run"
+                )));
             }
-            code => {
-                tracing::warn!(?code, %error, "the process that parses stopped");
-                "nothing was judged: the process that parses stopped before its answer".to_owned()
-            }
-        },
-    })
+            tracing::warn!(?status, %error, "the process that parses stopped");
+            Err(stopped("nothing was judged: the process that parses stopped before its answer"))
+        }
+    }
 }
 
 fn nagz_here(merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, String> {
@@ -295,17 +333,16 @@ fn nagz_question(merge: Merge, allow_warnings: bool) -> (Value, impl Iterator<It
     (question, bytes.into_iter())
 }
 
-/// `nagz()`'s answer for `merge`, within the limit. Blocks. An error says why nothing was judged.
-pub(crate) fn nagz(merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, String> {
-    let Some(program) = PROGRAM.get() else { return nagz_here(merge, load, allow_warnings) };
+/// `nagz()`'s answer for `merge`, within the limit. Blocks.
+pub(crate) fn nagz(merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, Unjudged> {
+    let Some(program) = PROGRAM.get() else { return nagz_here(merge, load, allow_warnings).map_err(Unjudged::Files) };
     let (question, files) = nagz_question(merge, allow_warnings);
     ask_process(program, MOST_MIB, &question, files, load)
 }
 
-/// `a11yLint()`'s answer for `files`, each with its path from `root`, within the limit. Blocks. An error says why nothing
-/// was judged.
-pub(crate) fn a11y(root: &str, files: Vec<(String, Vec<u8>)>) -> Result<Answer, String> {
-    let Some(program) = PROGRAM.get() else { return rune(root, files) };
+/// `a11yLint()`'s answer for `files`, each with its path from `root`, within the limit. Blocks.
+pub(crate) fn a11y(root: &str, files: Vec<(String, Vec<u8>)>) -> Result<Answer, Unjudged> {
+    let Some(program) = PROGRAM.get() else { return rune(root, files).map_err(Unjudged::Files) };
     let (paths, bytes): (Vec<String>, Vec<Vec<u8>>) = files.into_iter().unzip();
     let none = &mut |_: &[String]| Err("a11yLint asks for no file".to_owned());
     ask_process(program, MOST_MIB, &json!({"root": root, "files": paths}), bytes.into_iter(), none)
@@ -314,7 +351,7 @@ pub(crate) fn a11y(root: &str, files: Vec<(String, Vec<u8>)>) -> Result<Answer, 
 /// `nagz()`'s answer for `files` from a process of `program` that may hold `most` MiB, for the e2e suite, which has the
 /// binary.
 #[cfg(any(test, feature = "fake"))]
-pub fn nagz_by(program: &Path, most: u64, files: Vec<(String, Vec<u8>)>) -> Result<Answer, String> {
+pub fn nagz_by(program: &Path, most: u64, files: Vec<(String, Vec<u8>)>) -> Result<Answer, Unjudged> {
     let (question, files) = nagz_question(Merge { files, ..Merge::default() }, false);
     ask_process(program, most, &question, files, &mut |_: &[String]| Err("nothing is held".to_owned()))
 }
@@ -396,7 +433,20 @@ mod tests {
     #[test]
     fn a_program_that_cannot_start_judges_nothing() {
         let why = nagz_by(Path::new("/nonexistent/mek"), 1, Vec::new()).expect_err("no program");
-        assert!(why.contains("couldn't start"), "{why}");
+        assert!(matches!(&why, Unjudged::Stopped(why) if why.contains("couldn't start")), "{why:?}");
+    }
+
+    /// Only an end that the files caused is one that another attempt can't change.
+    #[test]
+    fn over_the_limit_is_told_from_a_process_that_stopped() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let status = std::process::ExitStatus::from_raw;
+        let (gone, nonsense) = (io::Error::from(io::ErrorKind::UnexpectedEof), wrong("no answer"));
+        assert!(held_too_much(status(i32::from(OVER) << 8), &gone));
+        assert!(held_too_much(status(9), &gone), "the system ended it");
+        assert!(!held_too_much(status(9), &nonsense), "mek ended it");
+        assert!(!held_too_much(status(i32::from(UNWATCHED) << 8), &gone));
+        assert!(!held_too_much(status(1 << 8), &gone));
     }
 
     #[test]

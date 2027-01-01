@@ -172,7 +172,7 @@ fn read_and_lint(mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Re
             files.push((path.clone(), bytes));
         }
     }
-    crate::parser::a11y(root, files).or_else(unchecked)
+    crate::parser::a11y(root, files).or_else(|unjudged| unchecked(unjudged.why()))
 }
 
 /// Runs `work` on a thread of its own, as one of at most the permits of `limit`, and waits at most `wait` for a permit

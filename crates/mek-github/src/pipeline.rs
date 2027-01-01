@@ -1329,6 +1329,11 @@ pub(crate) struct Context<'a> {
     /// Whether the files aren't pushed (#45): only the functions whose answer the push can take run
     /// ([`crate::unpushed::waits_for_push`]), and no check is posted.
     pub(crate) unpushed: bool,
+    /// Whether no job's own check is posted: the files aren't pushed, or are a part of a merge group that is split
+    /// ([`crate::split`]).
+    pub(crate) silent: bool,
+    /// Whether every job does its work again, whatever earlier answers there are.
+    pub(crate) fresh: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
     /// A merge group's proof: the passed run of its pull request, with the group's tree, whose machine answers it takes
@@ -1487,7 +1492,7 @@ impl Context<'_> {
     /// reader never takes the old answer for this one. One write, and only then: no check is posted for a job that
     /// has nothing earlier on the commit.
     async fn supersede(&self, name: &str, ran: &mut Ran) {
-        if self.unpushed {
+        if self.silent {
             return;
         }
         let (check, id) = (Self::report_check(name), self.report_id(name));
@@ -1534,7 +1539,7 @@ impl Context<'_> {
     /// the same job (another run of the same files) replaces it.
     async fn report(&self, name: &str, job: &Job, ran: &mut Ran) -> Result<(), Error> {
         // Main's run posts no check, a job's own included.
-        if ran.reported.contains(name) || self.push || self.unpushed {
+        if ran.reported.contains(name) || self.push || self.silent {
             return Ok(());
         }
         let check = Self::report_check(name);
@@ -2130,7 +2135,8 @@ impl Context<'_> {
     /// store could answer it from another run, and it does its work in this one. A machine's job keeps its own: the
     /// store looks for an earlier answer only at its first call.
     async fn inputs_of(&self, function: &str, arguments: &Value) -> Result<Option<Inputs>, Error> {
-        if !commands::is_machine(function) && self.again.as_ref().is_some_and(|again| again.has_begun(function, arguments)) {
+        if self.fresh || (!commands::is_machine(function) && self.again.as_ref().is_some_and(|again| again.has_begun(function, arguments)))
+        {
             return Ok(None);
         }
         self.inputs(function, arguments).await
@@ -2691,7 +2697,9 @@ impl Context<'_> {
         // A refused plan still says which checks the change needs: a file without a rule runs them all, so the
         // jobs that wait on them run, and only `plan` and the verdict are red.
         let (mut outcome, mut refusal) = (Outcome::Passed, String::new());
-        let (title, why) = match self.strict_plan(&config, &changed).await? {
+        let strict = self.strict_plan(&config, &changed).await?;
+        let listed = !matches!(strict, Strict::Unlisted);
+        let (title, why) = match strict {
             Strict::Uncovered(paths) if paths.is_empty() => (None, Vec::new()),
             Strict::Uncovered(paths) => {
                 let count = if paths.len() == 1 { "1 file has no rule".to_owned() } else { format!("{} files have no rule", paths.len()) };
@@ -2707,7 +2715,7 @@ impl Context<'_> {
             ),
         };
         if let Some(title) = title {
-            outcome = Outcome::Failed;
+            outcome = if listed { Outcome::Failed } else { Outcome::NoAnswer };
             let heading = format!("The config is strict: {title}. Add a pattern to a check's `paths`, `full` or `nothing`");
             refusal = findings(&[(&heading, &why)]);
             // A check of that name keeps its value.
@@ -2769,13 +2777,19 @@ impl Context<'_> {
         }
         // One parse at a time with `a11yLint()`'s, held until this one ends.
         let turn = crate::rune_lint::turn().await;
-        let work = tokio::task::spawn_blocking(move || -> Result<Answer, String> {
+        // Whether the mirror failed, which says nothing of the code.
+        let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let broke = Arc::clone(&unread);
+        let work = tokio::task::spawn_blocking(move || -> Result<Answer, crate::parser::Unjudged> {
             let _turn = turn;
             // Every byte read for this call, held files read later too, counts towards one limit.
             let mut total = 0usize;
             let mut read = |wanted: &[(String, String)]| -> Result<Vec<Vec<u8>>, String> {
                 let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
-                let blobs = mirror.blobs(&ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the files: {error}"))?;
+                let blobs = mirror.blobs(&ids, MAX_TEXT).map_err(|error| {
+                    broke.store(true, std::sync::atomic::Ordering::Relaxed);
+                    format!("the mirror couldn't read the files: {error}")
+                })?;
                 let mut out = Vec::with_capacity(blobs.len());
                 for ((path, _), blob) in wanted.iter().zip(blobs) {
                     match blob {
@@ -2789,7 +2803,10 @@ impl Context<'_> {
                         mek_git::Blob::TooLarge(_) => {
                             return Err(format!("`{path}` is over {} KiB, the most mek reads of it", MAX_TEXT >> 10));
                         }
-                        mek_git::Blob::Missing => return Err(format!("the mirror has no `{path}` at the merge")),
+                        mek_git::Blob::Missing => {
+                            broke.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Err(format!("the mirror has no `{path}` at the merge"));
+                        }
                     }
                 }
                 Ok(out)
@@ -2807,10 +2824,14 @@ impl Context<'_> {
             };
             crate::parser::nagz(merge, &mut load, allow)
         });
-        match work.await {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(why)) => failed(why),
-            Err(_) => failed("mek's nagz run stopped".to_owned()),
+        let done = work.await;
+        let unread = unread.load(std::sync::atomic::Ordering::Relaxed);
+        match done {
+            Ok(Err(crate::parser::Unjudged::Files(why))) if !unread => failed(why),
+            Ok(Ok(answer)) if !unread => Ok(answer),
+            Ok(Err(crate::parser::Unjudged::Files(why) | crate::parser::Unjudged::Stopped(why))) => unanswered("Not linted", &why),
+            Ok(Ok(_)) => unanswered("Not linted", "the mirror couldn't read every file"),
+            Err(_) => unanswered("Not linted", "mek's nagz run stopped"),
         }
     }
 
@@ -2848,12 +2869,19 @@ impl Context<'_> {
             listed.into_iter().filter(|entry| entry.kind != Kind::Submodule && scope.has(&entry.path)).map(|entry| entry.path).collect();
         let most = if self.mirror.is_some() { MAX_MIRROR_FILES } else { MAX_REPO_FILES };
         if paths.len() > most {
+            if paths.len() <= MAX_MIRROR_FILES {
+                return unanswered(
+                    "Rules not checked",
+                    &format!("mek has no mirror now, and the rules look at over {most} files, more than it reads from GitHub."),
+                );
+            }
             return failed("Too many files to check", &[format!("The rules look at over {most} files, more than mek checks.")]);
         }
         let checked = repo_check(self.github, self.mirror.clone(), self.base, self.merge, rules, paths).await;
         let checked = match checked {
             Ok(checked) => checked,
-            Err(error) => return failed("Rules can't be checked", &[error]),
+            Err(Unchecked::Unread(error)) => return unanswered("Rules not checked", &error),
+            Err(Unchecked::Refused(error)) => return failed("Rules can't be checked", &[error]),
         };
         let problems: Vec<String> = checked.problems.iter().map(ToString::to_string).collect();
         let notes: Vec<String> = checked.notes.clone();
@@ -2989,6 +3017,20 @@ fn fetch_cached(
     cache.get(&key).cloned().unwrap_or(Ok(None))
 }
 
+/// Why repo-rules came to no answer on the rules.
+enum Unchecked {
+    /// mek couldn't read a file, or stopped: nothing is known of the code.
+    Unread(String),
+    /// The files themselves can't be checked.
+    Refused(String),
+}
+
+/// No answer: what went wrong is mek's or GitHub's, not the code's. The job gets its second attempt.
+fn unanswered(title: &str, why: &str) -> Result<Answer, Error> {
+    let value = json!({"ok": false, "conclusion": "failure", "title": title});
+    Answer::new(Outcome::NoAnswer, value, &findings(&[("Why", &[why.to_owned()])])).map_err(Error::Runs)
+}
+
 /// Runs repo-rules' check on a blocking thread, whose synchronous reads this worker — async, holding
 /// GitHub's token — answers one by one over a channel, with the sizes bounded. The thread is one
 /// `spawn_blocking`, so the check itself needs no thread of its own per file and no runtime is nested
@@ -3001,7 +3043,7 @@ async fn repo_check(
     merge: &Sha,
     rules: repo_rules::Rules,
     paths: Vec<String>,
-) -> Result<repo_rules::Checked, String> {
+) -> Result<repo_rules::Checked, Unchecked> {
     let (sender, mut asked) = mpsc::unbounded_channel();
     let base_rev = base.as_str().to_owned();
     let merge_rev = merge.as_str().to_owned();
@@ -3033,11 +3075,16 @@ async fn repo_check(
     });
     let mut total = 0usize;
     let mut calls = 0usize;
+    let mut unread = None;
     while let Some(fetch) = asked.recv().await {
         let at = if fetch.at_merge { merge } else { base };
         calls = calls.saturating_add(1);
         if calls > MAX_API_READS {
-            let _ = fetch.reply.send(Err(format!("mek's mirror couldn't answer, and reading over {MAX_API_READS} files from GitHub's API one call each is more than mek does for one check")));
+            let why = format!(
+                "mek's mirror couldn't answer, and reading over {MAX_API_READS} files from GitHub's API one call each is more than mek does for one check"
+            );
+            unread.get_or_insert_with(|| why.clone());
+            let _ = fetch.reply.send(Err(why));
             continue;
         }
         let result = match github.file("reading a file for repo-rules", at, &fetch.path, MAX_TEXT).await {
@@ -3051,14 +3098,18 @@ async fn repo_check(
             }
             Ok(File::Missing) => Ok(None),
             Ok(File::TooLarge) => Err(format!("`{}` is over {} KiB, the most mek reads of it.", fetch.path, MAX_TEXT >> 10)),
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(unread.get_or_insert_with(|| error.to_string()).clone()),
         };
         let _ = fetch.reply.send(result);
     }
+    // First: the checker takes a file it couldn't get for a rule that is broken.
+    if let Some(why) = unread {
+        return Err(Unchecked::Unread(why));
+    }
     match handle.await {
         Ok(Ok(checked)) => Ok(checked),
-        Ok(Err(error)) => Err(format!("{error:#}")),
-        Err(_) => Err("mek's checker stopped".to_owned()),
+        Ok(Err(error)) => Err(Unchecked::Refused(format!("{error:#}"))),
+        Err(_) => Err(Unchecked::Unread("mek's checker stopped".to_owned())),
     }
 }
 

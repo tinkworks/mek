@@ -358,11 +358,29 @@ costs nothing. The machine answers a group makes are its own (`group/<number>` i
 reads them, main's included. A group of several, a pull request pushed to or closed since, one that mek or
 GitHub can't say anything of, or code other than the pull request passed with (main moved on since its last run)
 is not known: no machine, and each machine job in it has no answer, so `mek` is red and the group fails unless every
-answer is reused. Naming the members of a group of several is still to be built. Nothing of this runs while the
+answer is reused. Naming every member of a group of several is still to be built; who broke one is named (below). Nothing of this runs while the
 merge queue is off. A deploy that rolls back leaves `group/<number>` runs in the database, as the migrations' rule
 allows for a scope the mek before doesn't know: it reports such a run when it takes runs over and leaves it, and
 never writes to it. But its runs page and `Store::recent` fail while one is among the newest runs, until newer runs
 push it out (measured by no test: the mek before isn't in this repository).
+
+**A red group of several says what broke it** (#423). The verdict is posted red at once. Then mek judges parts of the group,
+the commits the queue made on the way to the group's own, and halves what is in doubt until one commit is left: the job
+passed on the part before it and fails with it, twice, the second time with no earlier answer reused. The verdict is
+posted again with that at the top, and where GitHub says whose commit it is, that pull request's newest commit gets a grey
+check, `mek: merge queue`. Nothing is posted on the parts.
+
+- Nothing is named when the job fails on the queue's base too (main is red by itself), has no answer on a part, doesn't
+  fail the second time, or the split takes over 5 minutes. A part gets no machine, as no group of several does, so only a
+  job that needs none, or whose answer is reused, can name. A file that mek can't read is no answer, never a failure.
+- Each part is judged as if it changed what the whole group does, so that `plan` asks for the same jobs.
+- A pull request is named only by GitHub's own data: a merge commit's second parent is the newest commit of one open pull
+  request for the default branch, or the commit is the group's own, whose pull request the `merge_group` event names. The
+  message isn't asked, as its author can have written it. So where the queue squashes or rebases, a commit in the middle of
+  the group is named alone; GitHub's list of the queue's entries would say whose it is, and isn't read yet. In a queue that
+  rebases, a commit can also be a part of a pull request that a later commit of it mends.
+- If mek stops in the middle, or GitHub keeps failing, the group stays red with nothing named, and a delivery sent again
+  doesn't start the split again.
 
 **Other queues** go behind the same interface, `MergeQueue` in `crates/mek-github/src/group/queues.rs`: which delivery
 is a candidate of the queue's, what it was made on and whose pull requests it holds, where the answer is posted, and how
@@ -862,10 +880,16 @@ try counts in the part it was in, added to the next try's. The wait between two 
 the span `retry`. A run that another mek already ended has no parts here.
 
 The parts are the spans of the run's trace (`mek_runs::trace`, #190), and the log line `push to
-verdict` prints that tree for each verdict. Whatever time in a span its children don't cover is
+verdict` prints the stages of that tree for each verdict. Whatever time in a span its children don't cover is
 `mek_unattributed_seconds{span=...}`: the owner's rule is that every millisecond of a run is
-attributed (#189), so anything above the first bucket there is a gap to name. Its labels are mek's own
-span names. `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
+attributed (#189), so anything above the first bucket there is a gap to name. `jobs` still has the wait for
+machines and the jobs' own work in it, which have no spans yet. Its labels are mek's own span names. Under the stages are their calls (#191): each request to GitHub's API, by its method and its path without the
+names in it, each query of the run stores, with the wait for a pooled connection (`postgres.connection`) apart, tokens
+(`github.token`, with `kept` if GitHub wasn't asked) and waits. They have numbers as attributes, never a token, a name or a
+text. What is about no run (main's Actions runs, the mirrors, the sweep, re-runs, the start) has traces of its own: in the
+metrics, and as a tree in the debug log. `mek_jobs_claim_wait_seconds{kind=...}` is how long a background job was due before
+a runner claimed it. A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
+`mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
 attempt at a run, main's own runs included; an attempt that a stopping mek left in the middle has none.
 
 Per-repository numbers are not yet measured: the labels carry no repository, so a per-repository
