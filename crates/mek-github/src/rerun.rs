@@ -425,7 +425,8 @@ impl Again {
         let note = KEPT;
         let mut answer = answer.clone();
         if !answer.summary.starts_with(note) {
-            answer = Answer::new(answer.outcome, answer.value, &format!("{note}\n\n{}", answer.summary)).ok()?;
+            let noted = Answer::new(answer.outcome, answer.value, &format!("{note}\n\n{}", answer.summary)).ok()?;
+            answer = Answer { log: answer.log, ..noted };
         }
         Some(answer)
     }
@@ -531,7 +532,7 @@ mod tests {
             machine,
             inputs: inputs.then(|| Inputs::from_digest([1; 32])),
             attempt: 1,
-            answer: outcome.map(|outcome| Answer { outcome, value: Value::Null, summary: "it said".to_owned() }),
+            answer: outcome.map(|outcome| Answer { outcome, value: Value::Null, summary: "it said".to_owned(), log: None }),
             answer_from: None,
             local_from: None,
             taken_back: false,

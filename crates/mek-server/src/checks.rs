@@ -25,7 +25,7 @@ use axum::Json;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use mek_runs::{Commit, Job, Listed, Run, Times};
+use mek_runs::{Commit, Job, Listed, Log, Run, Times};
 use mek_settings::store::Scope;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -68,6 +68,8 @@ struct Check {
     title: Option<String>,
     summary: Option<String>,
     times: Times,
+    /// The job, when its log is still to be read ([`Check::read_log`]).
+    job: Option<Job>,
 }
 
 impl Check {
@@ -84,6 +86,7 @@ impl Check {
             title: done.as_ref().map(|v| v.title.clone()),
             summary: done.map(|v| v.summary),
             times: listed.times,
+            job: None,
         }
     }
 
@@ -99,6 +102,14 @@ impl Check {
             title: done.as_ref().map(|v| v.title.clone()),
             summary: done.map(|v| v.summary),
             times,
+            job: job.answer.as_ref().is_some_and(|answer| matches!(answer.log, Some(Log::Key(_)))).then(|| job.clone()),
+        }
+    }
+
+    /// Puts the job's log in the summary, for a check that is in the answer.
+    async fn read_log(&mut self, runs: &dyn mek_runs::Store) {
+        if let Some(job) = self.job.take() {
+            self.summary = Some(mek_github::job_verdict(&mek_runs::with_log(runs, job).await).summary);
         }
     }
 
@@ -349,7 +360,11 @@ pub(crate) async fn check_runs(
     };
     let chosen = chosen(all, &asked);
     let total = chosen.len();
-    let runs: Vec<Value> = page(chosen, &asked).iter().map(Check::check_run).collect();
+    let mut page = page(chosen, &asked);
+    if let Some(api) = &s.0.checks {
+        futures_util::future::join_all(page.iter_mut().map(|check| check.read_log(&*api.runs))).await;
+    }
+    let runs: Vec<Value> = page.iter().map(Check::check_run).collect();
     let answer = Json(json!({ "total_count": total, "check_runs": runs })).into_response();
     linked(answer, &uri, &headers, asked.more(total))
 }
@@ -430,6 +445,7 @@ mod tests {
             title: Some("Clean".to_owned()),
             summary: Some("No warnings.".to_owned()),
             times,
+            job: None,
         }
     }
 

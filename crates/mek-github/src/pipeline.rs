@@ -30,7 +30,7 @@ use mek_machines::dispatch::Done;
 use mek_machines::fetch;
 use mek_machines::job::{self as machine, Spec};
 use mek_machines::provider::{Pool, Wait};
-use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId, Kind, Outcome, Run, Source, Store, Timing};
+use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId, Kind, Log, Outcome, Run, Source, Store, Timing};
 use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramOptions, Runtime};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -112,6 +112,9 @@ const MASKED: &str = "masked";
 
 /// What a summary whose log was cut said before #550. The cut could go through a secret.
 const CUT_UNMASKED: &str = "Only the log's end is here.\n\n";
+
+/// What a job's check says in place of a log older than [`mek_runs::LOG_LIFE`].
+const LOG_GONE: &str = "The job's log is gone: mek keeps logs for 7 days.";
 
 /// The most `Cargo.toml` files `plan({ reach: true })` reads: past them it answers every crate.
 const MAX_MANIFESTS: usize = 300;
@@ -222,6 +225,14 @@ pub fn job_verdict(job: &Job) -> Verdict {
     let masked = !commands::is_machine(&job.function) || answer.value[MASKED] == true;
     let summary = if masked { Cow::Borrowed(answer.summary.as_str()) } else { Cow::Owned(mask_stored(&answer.summary)) };
     let summary = if commands::is_machine(&job.function) { amounts::stored(&summary) } else { Cow::Borrowed(&*summary) };
+    let log = match &answer.log {
+        None => "",
+        Some(Log::Text(log)) => log,
+        Some(Log::Key(_)) => "The job's log is not in this list.",
+        Some(Log::Expired) => LOG_GONE,
+        Some(Log::Unread) => "The job's log can't be read now.",
+    };
+    let summary = if log.is_empty() { summary } else { Cow::Owned(format!("{summary}\n\n{log}")) };
     Verdict::new(conclusion, title, with_source(&summary, answer.outcome, job.source()))
 }
 
@@ -1149,8 +1160,7 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
     let Masked { said, log } = wrote.unwrap_or_else(|| Masked { said: String::new(), log: format!("{UNJUDGED}\n") });
     let time = time_line(&done.timing, done.report.as_ref().map(|r| &r.phases));
     let over = done.over.map_or_else(String::new, |_| format!("{}\n\n", amounts::PAST_LIMIT));
-    let summary = format!("{said}\n\n{over}{time}\n\n{log}");
-    Answer::new(outcome, value, &summary)
+    Ok(Answer::new(outcome, value, &format!("{said}\n\n{over}{time}"))?.with_log(&log))
 }
 
 /// Where a machine job's time went, from its dispatch to its answer, as one line of its check: mek's calls,
@@ -1522,7 +1532,6 @@ impl Context<'_> {
             return Ok(());
         }
         let check = Self::report_check(name);
-        let shown = job_verdict(job);
         let outcome = job.answer.as_ref().map_or("none", |answer| answer.outcome.as_str());
         let answer = format!("{} {outcome}", self.report_id(name));
         let id = with_round(&answer, self.round);
@@ -1532,6 +1541,7 @@ impl Context<'_> {
             && self.again.as_ref().is_some_and(|again| !again.names(Some(name)))
             && newest.as_deref().map(without_round) == Some(&answer);
         if newest.as_deref() != Some(&id) && !stands {
+            let shown = job_verdict(&mek_runs::with_log(self.store, job.clone()).await);
             self.github.post_check(self.head, &check, &id, &shown, Some(self.receipt)).await?;
         }
         ran.reported.insert(name.to_owned());
@@ -3305,13 +3315,21 @@ mod tests {
         assert!(summary::open_fence(&summary).is_none());
     }
 
+    /// `answer` with its log in its summary, as its check has them.
+    fn whole(mut answer: Answer) -> Answer {
+        if let Some(Log::Text(log)) = answer.log.take() {
+            answer.summary = format!("{}\n\n{log}", answer.summary);
+        }
+        answer
+    }
+
     fn answered(done: &Done) -> Result<Answer, mek_runs::Error> {
-        machine_answer(done, mask_done(done).ok())
+        machine_answer(done, mask_done(done).ok()).map(whole)
     }
 
     #[test]
     fn what_cannot_be_masked_is_not_shown() {
-        let answer = machine_answer(&printed(b"a line\n".to_vec(), 0), None).expect("an answer");
+        let answer = machine_answer(&printed(b"a line\n".to_vec(), 0), None).map(whole).expect("an answer");
         assert!(!answer.summary.contains("a line") && answer.summary.contains("the log isn't shown"), "{}", answer.summary);
     }
 

@@ -1,14 +1,14 @@
 //! In-memory [`Store`], for tests: the same rules as Postgres, and nothing left after a restart.
 
 use crate::{
-    Answer, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD, MAX_ATTEMPTS,
-    MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing, Trace,
-    check_note, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
+    Answer, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Job, JobId, LOG_LIFE, Listed, LocalAnswer, LocalId, Log, MAX_AT_HEAD,
+    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing,
+    Trace, check_note, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_core::clock::{SharedClock, lock};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Default)]
 pub struct MemStore {
@@ -26,6 +26,22 @@ impl MemStore {
     /// Now, in milliseconds since the Unix epoch, if the store keeps time.
     fn now(&self) -> Option<i64> {
         self.clock.as_ref().map(|clock| i64::try_from(clock.unix().as_millis()).unwrap_or(i64::MAX))
+    }
+}
+
+impl MemStore {
+    /// The store, without the logs whose jobs ended more than [`LOG_LIFE`] ago.
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        let mut inner = lock(&self.inner);
+        let life = i64::try_from(LOG_LIFE.as_millis()).unwrap_or(i64::MAX);
+        if let Some(oldest) = self.now().map(|now| now.saturating_sub(life)) {
+            for entry in inner.runs.values_mut().flat_map(|row| &mut row.jobs).filter(|e| e.times.ended_ms.is_some_and(|at| at <= oldest)) {
+                if let Some(log @ Log::Text(_)) = entry.job.answer.as_mut().and_then(|answer| answer.log.as_mut()) {
+                    *log = Log::Expired;
+                }
+            }
+        }
+        inner
     }
 }
 
@@ -380,92 +396,92 @@ fn ready<'a, T: Send + 'a>(value: T) -> BoxFut<'a, T> {
 
 impl Store for MemStore {
     fn boot(&self) -> BoxFut<'_, Result<Boot, Error>> {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner();
         inner.boots += 1;
         ready(Ok(Boot(inner.boots)))
     }
 
     fn open<'a>(&'a self, boot: Boot, run: &'a NewRun) -> BoxFut<'a, Result<Opened, Error>> {
-        ready(run.check().map(|()| lock(&self.inner).open(boot, run, self.now())))
+        ready(run.check().map(|()| self.inner().open(boot, run, self.now())))
     }
 
     fn take_over(&self, boot: Boot) -> BoxFut<'_, Result<Found, Error>> {
-        ready(Ok(lock(&self.inner).take_over(boot)))
+        ready(Ok(self.inner().take_over(boot)))
     }
 
     fn call<'a>(&'a self, held: Held, call: &'a Call) -> BoxFut<'a, Result<Job, Error>> {
-        ready(lock(&self.inner).call(held, call, self.now()))
+        ready(self.inner().call(held, call, self.now()))
     }
 
     fn report_local<'a>(&'a self, answer: &'a LocalAnswer) -> BoxFut<'a, Result<LocalId, Error>> {
-        ready(lock(&self.inner).report_local(answer))
+        ready(self.inner().report_local(answer))
     }
 
     fn finish<'a>(&'a self, held: Held, job: JobId, attempt: i16, answer: &'a Answer) -> BoxFut<'a, Result<Job, Error>> {
-        ready(lock(&self.inner).finish(held, job, attempt, answer, self.now()))
+        ready(self.inner().finish(held, job, attempt, answer, self.now()))
     }
 
     fn end<'a>(&'a self, held: Held, ending: Ending, summary: &'a str) -> BoxFut<'a, Result<Run, Error>> {
-        ready(lock(&self.inner).end(held, ending, summary, self.now()))
+        ready(self.inner().end(held, ending, summary, self.now()))
     }
 
     fn note_started<'a>(&'a self, held: Held, job: JobId, attempt: i16, note: &'a str) -> BoxFut<'a, Result<String, Error>> {
-        ready(lock(&self.inner).note_started(held, job, attempt, note))
+        ready(self.inner().note_started(held, job, attempt, note))
     }
 
     fn started(&self, job: JobId, attempt: i16) -> BoxFut<'_, Result<Option<String>, Error>> {
-        ready(Ok(lock(&self.inner).started(job, attempt)))
+        ready(Ok(self.inner().started(job, attempt)))
     }
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
-        ready(lock(&self.inner).take_back(job))
+        ready(self.inner().take_back(job))
     }
 
     fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> BoxFut<'a, Result<Vec<RunId>, Error>> {
-        ready(Ok(lock(&self.inner).revoke_signers(keep)))
+        ready(Ok(self.inner().revoke_signers(keep)))
     }
 
     fn look(&self, run: RunId) -> BoxFut<'_, Result<Option<Seen>, Error>> {
-        let inner = lock(&self.inner);
+        let inner = self.inner();
         ready(Ok(inner.runs.get(&run).map(|row| (row.run.clone(), row.jobs.iter().map(|e| e.job.clone()).collect()))))
     }
 
     fn runs_of<'a>(&'a self, jobs: &'a [JobId]) -> BoxFut<'a, Result<BTreeMap<JobId, RunOf>, Error>> {
-        let inner = lock(&self.inner);
+        let inner = self.inner();
         let of = |row: &Row| RunOf { run: row.run.id, open: row.run.outcome.is_none(), ended_ms: row.times.ended_ms };
         let found = inner.runs.values().flat_map(|row| row.jobs.iter().map(move |e| (e.job.id, of(row))));
         ready(Ok(found.filter(|(id, _)| jobs.contains(id)).collect()))
     }
 
     fn record_timing(&self, run: RunId, timing: Timing) -> BoxFut<'_, Result<bool, Error>> {
-        ready(Ok(lock(&self.inner).record_timing(run, timing)))
+        ready(Ok(self.inner().record_timing(run, timing)))
     }
 
     fn record_trace<'a>(&'a self, run: RunId, trace: &'a Trace) -> BoxFut<'a, Result<i32, Error>> {
-        ready(lock(&self.inner).record_trace(run, trace))
+        ready(self.inner().record_trace(run, trace))
     }
 
     fn traces(&self, run: RunId) -> BoxFut<'_, Result<Vec<Trace>, Error>> {
-        ready(Ok(lock(&self.inner).runs.get(&run).map_or_default(|row| row.traces.clone())))
+        ready(Ok(self.inner().runs.get(&run).map_or_default(|row| row.traces.clone())))
     }
 
     fn at_head<'a>(&'a self, name: &'a str, head: &'a Commit) -> BoxFut<'a, Result<Vec<Listed>, Error>> {
-        ready(Ok(lock(&self.inner).at_head(name, head)))
+        ready(Ok(self.inner().at_head(name, head)))
     }
 
     fn recent<'a>(&'a self, name: Option<&'a str>) -> BoxFut<'a, Result<Vec<Listed>, Error>> {
-        ready(Ok(lock(&self.inner).recent(name)))
+        ready(Ok(self.inner().recent(name)))
     }
 
     fn repositories(&self) -> BoxFut<'_, Result<Vec<Dated>, Error>> {
-        ready(Ok(lock(&self.inner).repositories()))
+        ready(Ok(self.inner().repositories()))
     }
 
     fn history<'a>(&'a self, name: Option<&'a str>, before: Option<RunId>, limit: usize) -> BoxFut<'a, Result<Vec<Dated>, Error>> {
-        ready(Ok(lock(&self.inner).history(name, before, limit)))
+        ready(Ok(self.inner().history(name, before, limit)))
     }
 
     fn one(&self, run: RunId) -> BoxFut<'_, Result<Option<Listed>, Error>> {
-        ready(Ok(lock(&self.inner).one(run)))
+        ready(Ok(self.inner().one(run)))
     }
 }

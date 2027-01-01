@@ -2,9 +2,9 @@
 //! another mek has it.
 
 use crate::{
-    Answer, Below, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
-    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen, Store,
-    Times, Timing, Trace, check_note, is_advisory, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
+    Answer, Below, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, Log,
+    MAX_AT_HEAD, MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen,
+    Store, Times, Timing, Trace, check_note, is_advisory, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -16,7 +16,13 @@ pub struct PgStore {
 }
 
 const RUN: &str = "r.id, r.epoch, r.repository, r.name, r.scope, r.files, r.head, r.round, r.outcome, r.summary, r.timing";
-const JOB: &str = "j.id, j.function, j.arguments, j.machine, j.inputs, j.attempt, j.outcome, j.value, j.summary, j.answer_from, j.local_from, j.taken_back_at IS NOT NULL AS taken_back";
+const JOB: &str = "j.id, j.function, j.arguments, j.machine, j.inputs, j.attempt, j.outcome, j.value, j.summary, j.answer_from, j.local_from, j.taken_back_at IS NOT NULL AS taken_back, \
+     CASE WHEN j.ended_at <= now() - interval '7 days' AND j.log IS NOT NULL THEN '' ELSE j.log END AS log, j.log_key";
+
+/// Empties the logs that [`LOG_LIFE`] is over for, a few at a time and none that another mek is at. An empty one says that
+/// there was a log.
+const FORGET_LOGS: &str = "UPDATE mek_run_job SET log = '' WHERE id IN (SELECT id FROM mek_run_job
+     WHERE log <> '' AND ended_at <= now() - interval '7 days' ORDER BY ended_at LIMIT 100 FOR UPDATE SKIP LOCKED)";
 
 /// When a run or a job began and ended, as `started_ms` and `ended_ms`, for the table `t`.
 fn times_of(t: &str) -> String {
@@ -63,12 +69,22 @@ fn timing(row: &Row) -> Option<Timing> {
     value.and_then(|value| serde_json::from_value(value).ok())
 }
 
+/// Where the job's log is.
+fn log(row: &Row) -> Option<Log> {
+    match (row.get::<_, Option<String>>("log_key"), row.get::<_, Option<String>>("log")) {
+        (Some(key), _) => Some(Log::Key(key)),
+        (None, Some(text)) if text.is_empty() => Some(Log::Expired),
+        (None, text) => text.map(Log::Text),
+    }
+}
+
 fn job(row: &Row) -> Result<Job, Error> {
     let inputs = row.get::<_, Option<&[u8]>>("inputs").map(|d| d.try_into().map(Inputs).map_err(err)).transpose()?;
     let answer = outcome(row)?.map(|outcome| Answer {
         outcome,
         value: row.get::<_, Option<_>>("value").unwrap_or_default(),
         summary: row.get::<_, Option<_>>("summary").unwrap_or_default(),
+        log: log(row),
     });
     Ok(Job {
         id: row.get("id"),
@@ -229,7 +245,7 @@ impl PgStore {
                 &format!(
                     "UPDATE mek_run_job j SET machine = $2, inputs = $3, answer_from = e.id, local_from = l.id,
                          outcome = coalesce(e.outcome, l.outcome), value = coalesce(e.value, l.value),
-                         summary = coalesce(e.summary, l.summary),
+                         summary = coalesce(e.summary, l.summary), log = e.log, log_key = e.log_key,
                          ended_at = CASE WHEN e.id IS NOT NULL OR l.id IS NOT NULL THEN now() END
                      FROM (SELECT) one LEFT JOIN mek_run_job e ON e.id = $4 LEFT JOIN mek_run_local l ON l.id = $5
                      WHERE j.id = $1 RETURNING {JOB}"
@@ -248,12 +264,18 @@ impl PgStore {
         let tx = c.transaction().await.map_err(err)?;
         lock(&tx, held).await?;
         let open = "WHERE id = $1 AND run_id = $2 AND attempt = $3 AND outcome IS NULL";
+        let (log, log_key) = match &answer.log {
+            Some(Log::Text(text)) => (Some(text.as_str()), None),
+            Some(Log::Key(key)) => (None, Some(key.as_str())),
+            Some(Log::Expired | Log::Unread) => (Some(""), None),
+            None => (None, None),
+        };
         if answer.outcome == Outcome::NoAnswer && attempt < MAX_ATTEMPTS {
             tx.execute(&format!("UPDATE mek_run_job SET attempt = attempt + 1 {open}"), &[&id, &held.run, &attempt]).await
         } else {
             tx.execute(
-                &format!("UPDATE mek_run_job SET outcome = $4, value = $5, summary = $6, ended_at = now() {open}"),
-                &[&id, &held.run, &attempt, &answer.outcome.as_str(), &answer.value, &answer.summary],
+                &format!("UPDATE mek_run_job SET outcome = $4, value = $5, summary = $6, log = $7, log_key = $8, ended_at = now() {open}"),
+                &[&id, &held.run, &attempt, &answer.outcome.as_str(), &answer.value, &answer.summary, &log, &log_key],
             )
             .await
         }
@@ -262,6 +284,11 @@ impl PgStore {
         let row = tx.query_opt(&now, &[&id, &held.run]).await.map_err(err)?.ok_or_else(|| no_such_job(id))?;
         let job = job(&row)?;
         tx.commit().await.map_err(err)?;
+        if answer.log.is_some()
+            && let Err(error) = c.execute(FORGET_LOGS, &[]).await
+        {
+            tracing::warn!(%error, "old logs aren't dropped; the next job with a log tries again");
+        }
         Ok(job)
     }
 
