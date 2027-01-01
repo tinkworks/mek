@@ -555,6 +555,43 @@ fn enter_in_the_palette_opens_the_highlighted_row() {
 }
 
 #[test]
+fn up_and_down_move_the_palettes_highlight_from_its_text_field() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.click("open-palette");
+    settle(&mut rt);
+    let press = |rt: &mut Runtime<State>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        settle(rt);
+    };
+    let sel = |rt: &Runtime<State>| rt.state.palette.as_ref().map(|p| p.sel);
+    press(&mut rt, Key::Up);
+    assert_eq!(sel(&rt), Some(0), "no row above the first");
+    for _ in 0..30 {
+        press(&mut rt, Key::Down);
+    }
+    press(&mut rt, Key::Up);
+    assert_eq!(sel(&rt), Some(29));
+    let (list, row) = (rect(&rt, "palette-scroll").expect("list"), rect(&rt, &palette_key(palette_rows("")[29])).expect("row"));
+    assert!(row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0, "in sight: {row:?} in {list:?}");
+
+    press(&mut rt, Key::Text("g".into()));
+    assert_eq!(sel(&rt), Some(0), "other text starts at its best match");
+    rt.update(|s, _| s.palette.as_mut().map(|p| p.query = TextEdit::new("go to")).unwrap_or(()));
+    settle(&mut rt);
+    let PaletteRow::Go(second) = palette_rows("go to")[1] else { panic!("a surface to go to") };
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.chunk(), SURFACES[second].chunk);
+    rt.click("open-palette");
+    settle(&mut rt);
+    rt.update(|s, _| s.palette.as_mut().map(|p| p.query = TextEdit::new("nothing is called this")).unwrap_or(()));
+    settle(&mut rt);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.palette.is_some(), "nothing to choose");
+}
+
+#[test]
 fn the_palette_fills_a_phone() {
     let mut rt = runtime_at((360.0, 740.0));
     rt.click("open-palette");

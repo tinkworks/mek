@@ -1440,6 +1440,36 @@ fn choose(s: &mut State, r: PaletteRow, tx: &mut Tx) {
     }
 }
 
+/// A palette row's key.
+fn palette_key(r: PaletteRow) -> String {
+    match r {
+        PaletteRow::Action(id) => format!("palette-row-{id}"),
+        PaletteRow::Go(i) => format!("palette-go-{}", SURFACES[i].chunk),
+        PaletteRow::Pane(i) => format!("palette-pane-{}", PANE_ACTIONS[i].id.trim_start_matches("app.pane.")),
+        PaletteRow::TabsPlace => "palette-tabs-place".into(),
+        PaletteRow::Nav => "palette-nav".into(),
+        PaletteRow::Term => "palette-term".into(),
+        PaletteRow::Find(i) => format!("palette-find-{i}"),
+        PaletteRow::Concept(i) => format!("palette-concept-{i}"),
+    }
+}
+
+/// Moves the palette's highlight with Up and Down, and keeps it in sight. Whether it took the key.
+fn move_selection(s: &mut State, ev: &KeyEvent, phone: bool, tx: &mut Tx) -> bool {
+    let Some(pal) = s.palette.as_mut() else { return false };
+    let rows = palette_rows_at(&pal.query.text, phone);
+    let last = rows.len().saturating_sub(1);
+    pal.sel = match ev.key {
+        Key::Down => pal.sel.saturating_add(1).min(last),
+        Key::Up => pal.sel.min(last).saturating_sub(1),
+        _ => return false,
+    };
+    if let Some(r) = rows.get(pal.sel) {
+        tx.scroll_into_view_in("palette-scroll", palette_key(*r));
+    }
+    true
+}
+
 /// Chooses the palette's highlighted row, if a command matches.
 fn choose_selected(s: &mut State, phone: bool, tx: &mut Tx) {
     let Some(pal) = &s.palette else { return };
@@ -2418,44 +2448,40 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
     let mut list = col().key("palette-rows").role("listbox").label("Commands").w_full().gap(0.0);
     for (n, r) in rows.iter().copied().enumerate() {
         let on = n == sel;
-        let (key, label_text, where_, keys, cli) = match r {
+        let (label_text, where_, keys, cli) = match r {
             PaletteRow::Action(id) => {
                 let a = ui::action(id);
                 let keys = if cx.is_action_available(id) { cx.shortcut_label(id) } else { None }
                     .or_else(|| a.key.map(str::to_string))
                     .unwrap_or_default();
                 let title = SURFACES.iter().find(|sf| sf.chunk == a.surface()).map_or("", |sf| ui::say(sf.title));
-                (format!("palette-row-{id}"), ui::say(a.label).to_string(), title, keys, a.cli())
+                (ui::say(a.label).to_string(), title, keys, a.cli())
             }
-            PaletteRow::Go(i) => {
-                (format!("palette-go-{}", SURFACES[i].chunk), format!("Go to {}", ui::say(SURFACES[i].title)), "", String::new(), {
-                    let (g, v) = SURFACES[i].reads;
-                    format!("mek {g} {v}")
-                })
-            }
+            PaletteRow::Go(i) => (format!("Go to {}", ui::say(SURFACES[i].title)), "", String::new(), {
+                let (g, v) = SURFACES[i].reads;
+                format!("mek {g} {v}")
+            }),
             PaletteRow::Pane(i) => {
                 let a = &PANE_ACTIONS[i];
                 let keys = cx.shortcut_label(a.id).unwrap_or_else(|| a.key.to_string());
-                (format!("palette-pane-{}", a.id.trim_start_matches("app.pane.")), a.label.to_string(), "Panes", keys, String::new())
+                (a.label.to_string(), "Panes", keys, String::new())
             }
-            PaletteRow::TabsPlace => {
-                ("palette-tabs-place".into(), s.tab_place.action_label().to_string(), "Tabs", String::new(), String::new())
-            }
-            PaletteRow::Nav => ("palette-nav".into(), "Customize navigation".to_string(), "Tabs", String::new(), String::new()),
-            PaletteRow::Term => ("palette-term".into(), welcome::switch_label(s.term()), "You", String::new(), String::new()),
+            PaletteRow::TabsPlace => (s.tab_place.action_label().to_string(), "Tabs", String::new(), String::new()),
+            PaletteRow::Nav => ("Customize navigation".to_string(), "Tabs", String::new(), String::new()),
+            PaletteRow::Term => (welcome::switch_label(s.term()), "You", String::new(), String::new()),
             PaletteRow::Find(i) => {
                 let f = &FINDS[i];
-                (format!("palette-find-{i}"), f.text.to_string(), ui::say(f.kind), String::new(), f.cli.to_string())
+                (f.text.to_string(), ui::say(f.kind), String::new(), f.cli.to_string())
             }
             PaletteRow::Concept(i) => {
                 let c = &CONCEPTS[i];
                 let title = SURFACES.iter().find(|sf| sf.chunk == c.chunk).map_or("", |sf| ui::say(sf.title));
-                (format!("palette-concept-{i}"), format!("{}: {}", c.name, c.line), title, String::new(), String::new())
+                (format!("{}: {}", c.name, c.line), title, String::new(), String::new())
             }
         };
         list = list.child(
             row()
-                .key(key)
+                .key(palette_key(r))
                 .role("option")
                 .a11y_selected(on)
                 .w_full()
@@ -2495,13 +2521,10 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
         .radius(if phone { 0.0 } else { ui::RADIUS })
         .modal(true, |s: &mut State| s.palette = None)
         .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-            let Some(pal) = s.palette.as_mut() else { return false };
-            let n = palette_rows_at(&pal.query.text, phone).len();
+            // The text field keeps its own keys, so these are for the focus anywhere else in the panel.
             match ev.key {
-                Key::Down => pal.sel = (pal.sel + 1).min(n.saturating_sub(1)),
-                Key::Up => pal.sel = pal.sel.saturating_sub(1),
+                Key::Down | Key::Up => return move_selection(s, ev, phone, tx),
                 Key::Escape => s.palette = None,
-                // With the focus on a row. In the text field Enter submits it, below.
                 Key::Enter => choose_selected(s, phone, tx),
                 _ => return false,
             }
@@ -2511,6 +2534,7 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
             text_input(&pal_state.query, ui::body())
                 .color(p.ink)
                 .key("palette-input")
+                .label("Search or run a command")
                 .w_full()
                 .h(if phone { 52.0 } else { 36.0 })
                 .px(12.0)
@@ -2519,10 +2543,12 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
                 .placeholder("Type a command, an action id or `mek …`", p.faint)
                 .autofocus()
                 .on_edit(|s: &mut State| &mut s.palette.get_or_insert_with(|| Palette { query: TextEdit::new(""), sel: 0 }).query)
+                .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| move_selection(s, ev, phone, tx))
                 .on_submit(move |s: &mut State, tx: &mut Tx| choose_selected(s, phone, tx))
-                .on_input_selection(move |s: &mut State, _tx: &mut Tx| {
+                // Other text, other rows: the best match is the first.
+                .on_input_change(|s: &mut State, _tx: &mut Tx| {
                     if let Some(pal) = s.palette.as_mut() {
-                        pal.sel = pal.sel.min(palette_rows_at(&pal.query.text, phone).len().saturating_sub(1));
+                        pal.sel = 0;
                     }
                 }),
         )
