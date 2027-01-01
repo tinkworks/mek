@@ -4771,6 +4771,66 @@ async fn box_runs_on_test_backend() {
     }
 }
 
+/// A rollback and back (mek before migration 42): that one reads no key and has the run in between, so what it left
+/// counts, and a key from before it doesn't.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_runs_key_from_before_a_rollback_is_not_used_on_test_backend() {
+    use mek_server::boxes::runs::{BoxRuns, Kept, NewRun};
+    let Some(db) = test_database().await else { return };
+    test_migrator(Some(&db)).up_all().await.expect("migrations");
+    let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+    let store = mek_server::boxes::PgBoxRuns::new(pool.clone());
+    let sql = async |text: &str| pool.get().await.expect("a connection").execute(text, &[]).await.expect("sql");
+    let run = NewRun { run: "a".into(), job: "joba".into(), who: None, request: "{}".into(), started_ms: 1 };
+    store.add(&run, 0).await.expect("add");
+    store.hand_over("a", &Kept::At("logs/1/a".into()), "how").await.expect("hand over");
+    let c = pool.get().await.expect("a connection");
+    let row = c.query_one("SELECT log IS NULL AND masking IS NULL FROM mek_box_run", &[]).await.expect("row");
+    assert!(row.get::<_, bool>(0), "the version before finds a lost log, and no masking to go on with");
+    // Its `take`: the log is lost. Then it crashes.
+    let take = "UPDATE mek_box_run SET lost = lost + 1 WHERE report IS NULL AND ended IS NULL AND log IS NULL";
+    sql(take).await;
+    let left = store.take(0).await.expect("take").remove(0);
+    assert_eq!((left.lost, left.log, left.masking), (2, Kept::Here(Vec::new()), None));
+    // The same, but it stops in order and hands its own log over.
+    store.hand_over("a", &Kept::At("logs/2/a".into()), "how").await.expect("hand over");
+    sql(take).await;
+    sql("UPDATE mek_box_run SET log = 'its', masking = 'its own'").await;
+    let left = store.take(0).await.expect("take").remove(0);
+    assert_eq!((left.lost, left.log, left.masking.as_deref()), (3, Kept::Here(b"its".to_vec()), Some("its own")));
+}
+
+/// A job's log in the run store, and that the next job with one drops the texts whose time is over.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_jobs_log_is_kept_for_7_days_on_test_backend() {
+    use mek_runs::{Answer, Call, Commit, NewRun, Opened, Outcome, PgStore, Repository, Scope, Store};
+    let Some(db) = test_database().await else { return };
+    test_migrator(Some(&db)).up_all().await.expect("migrations");
+    let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+    let store = PgStore::new(pool.clone());
+    let c = pool.get().await.expect("a connection");
+    let later = async |hours: u32| {
+        let ago = format!("interval '{hours} hours'");
+        let sql = format!("UPDATE mek_run_job SET ended_at = ended_at - {ago}, log_at = log_at - {ago}");
+        c.execute(&sql, &[]).await.expect("time passes");
+    };
+    mek_runs::conformance::a_log_is_kept_for_7_days_from_when_its_job_ran(&store, later).await;
+    let texts = async || c.query_one("SELECT count(*) FROM mek_run_job WHERE log <> ''", &[]).await.expect("count").get::<_, i64>(0);
+    assert_eq!(texts().await, 3, "read as gone before they are dropped, and not copied since");
+    let boot = store.boot().await.expect("boot");
+    let repository = Repository { id: 41, name: "a/b".to_owned() };
+    let files = Commit::new(&"09".repeat(20)).expect("a commit");
+    let run = NewRun { repository, scope: Scope::Pull(1), files, head: None, round: 1 };
+    let Opened::New(held) = store.open(boot, &run).await.expect("open") else { panic!("a new run") };
+    let call = Call::new("test", serde_json::Value::Null, true, None).expect("a call");
+    let job = store.call(held, &call).await.expect("call");
+    let passed = Answer::new(Outcome::Passed, serde_json::Value::Null, "ok").expect("an answer").with_log("new");
+    store.finish(held, job.id, 1, &passed).await.expect("finish");
+    assert_eq!(texts().await, 1);
+}
+
 /// What a stranger wrote, to look for in every answer.
 const STRANGER_MARK: &str = "stranger-mark-4f1c";
 

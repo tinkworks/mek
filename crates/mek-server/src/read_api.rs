@@ -180,6 +180,11 @@ pub(crate) async fn log(_: SignedIn, State(state): State<AppState>, Path((run, j
     };
     let open = listed.run.outcome.is_none();
     let going = open && job.answer.is_none();
+    let runs = match store(&state) {
+        Ok(runs) => runs,
+        Err(response) => return response,
+    };
+    let job = &mek_runs::with_log(&*runs, job.clone()).await;
     json(wire::Log {
         run: listed.run.id,
         job: job_row(job, *times, open),
