@@ -101,6 +101,8 @@ again once its oldest expire.
 
 ## Not here yet
 
+What is proposed for these, and how a request becomes an issue: [issues.md](issues.md#requests).
+
 - Who sent it. mek has no sign-in yet, so a request is anonymous: a maintainer can't reply, promote
   the person or block them until a stranger signs in with GitHub.
 - How long they are kept is the owner's to decide (30 days until then); a maintainer can't remove one.

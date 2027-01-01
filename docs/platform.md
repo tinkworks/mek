@@ -86,7 +86,8 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   untrusted until accepted. An issue closes on landing or on its acceptance checks passing on main,
   set per repository and per issue; by default it is verified if it names checks. Sub-issues,
   blocked-by across repositories, milestones, and a "ready" view. Agent claims lapse without activity.
-  A one-time import from GitHub; while GitHub is primary, mek reads its issues.
+  A one-time import from GitHub; while GitHub is primary, mek reads its issues. mek keeps its own in its own
+  store (owner, 2027-01-01; the proposal is [issues.md](issues.md)); two-way sync is a very low priority.
 - **Browsing code** (owner, 2026-12-16): a repository opens on its state, then its code. Navigation is
   precise, from an index built as a reused pipeline job. Coverage, provenance blame, owners, policy and
   open changes overlay the code by default. Search covers the repositories you can read; tot decides
@@ -100,7 +101,7 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   an immediate run on main. Removal archives for 30 days with an export, then purges. Reviewers can split scope, review in pairs and hand a review on.
 - **Code moves to mek** (owner, 2026-12-18): start storing code in mek and work toward GitHub being its
   mirror, one repository at a time ([#183](https://github.com/tinkworks/mek/issues/183)). When mek becomes
-  primary for issues and change requests is still the owner's call, asked again as features land.
+  primary for each repository's issues, and for change requests, is still the owner's call, asked again as features land.
 - **License: FSL-1.1-ALv2** (Functional Source License, becoming Apache-2.0 after two years), the same
   for every tinkworks repository (owner, 2026-12-14).
 
