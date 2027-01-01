@@ -4,7 +4,8 @@
 //!
 //! It asks the `grotz` command on this computer for the address and the key of a tenant that is a repository
 //! (`grotz tenant show OWNER/NAME`), and reads those of one with an app of its own where grotz's `tenant.sh` keeps them
-//! (`~/.config/grotz/tenants/TENANT`, or in `$GROTZ_TENANT_DIR`). It puts them into `user.bazelrc` at the top of the checkout, between two marks, and leaves every other
+//! (`~/.config/grotz/tenants/TENANT`, or in `$GROTZ_TENANT_DIR`). It puts them
+//! into `user.bazelrc` at the top of the checkout, between two marks, and leaves every other
 //! line of that file alone; or into the file `--output` names, for a repository whose scripts give Bazel one file for
 //! every checkout on the computer. It asks no server, and says neither the address nor the key: whoever knows the address
 //! can wake the machine, and the key runs programs on it. So in a checkout it writes only what git
@@ -94,11 +95,17 @@ pub(crate) async fn assign(a: AssignArgs) -> anyhow::Result<()> {
 
 pub(crate) fn login(a: LoginArgs) -> anyhow::Result<()> {
     let start = a.worktree.unwrap_or_else(|| PathBuf::from("."));
+    let named = a.repo.is_some() || a.tenant.is_some();
     let repository = match a.repo {
         Some(repo) => repo,
         None => mek_cli::daemon::remote_repo(&start)?,
     };
     let repository = mek_cli::Repository::parse(&repository).context("the repository isn't OWNER/NAME: name it with --repo")?;
+    // What a checkout from elsewhere builds could read the key of the repository on GitHub with the same name.
+    ensure!(
+        named || mek_cli::daemon::remote_is_github(&start)?,
+        "this checkout's remote isn't on github.com: name its tenant with --tenant"
+    );
     let tenant = a.tenant.unwrap_or_else(|| repository.to_string());
     let access = if tenant.contains('/') { Access::ask(&tenant)? } else { Access::read(&tenants_dir()?, &tenant)? };
     let path = match a.output {
@@ -107,6 +114,12 @@ pub(crate) fn login(a: LoginArgs) -> anyhow::Result<()> {
     };
     write(&path, &access.block(&repository, a.client))?;
     eprintln!("{} has grotz's address and key for tenant {}, for Bazel's configs `cache` and `rbe`.", path.display(), tenant);
+    if access.tenant.is_some() {
+        eprintln!(
+            "The project's execution platform has to name the tenant too, exec_properties = {{\"grotz-tenant\": \"{tenant}\"}}: without it \
+             grotz stores no result and runs no action (grotz's README, \"A key for each repository\")."
+        );
+    }
     Ok(())
 }
 
@@ -145,7 +158,11 @@ impl Access {
             ),
             Err(e) => return Err(e).context("starting grotz"),
         };
-        ensure!(out.status.success(), "`grotz tenant show {tenant}` failed. A tenant that isn't there yet: `grotz tenant add {tenant}`");
+        ensure!(
+            out.status.success(),
+            "`grotz tenant show {tenant}` failed. `grotz tenant list` has the tenants: upper and lower case differ there, and \
+             --tenant takes the right name. `grotz tenant add {tenant}` makes a new one"
+        );
         Access::shown(&String::from_utf8_lossy(&out.stdout), &tenant)
     }
 
@@ -158,7 +175,7 @@ impl Access {
         let value = |before: &str| text.lines().find_map(|l| l.strip_prefix(before)).unwrap_or_default();
         let app = value("build:fly --remote_executor=grpcs://").strip_suffix(".fly.dev").unwrap_or_default();
         let key = value("key: ");
-        let ok = host_label(app) && !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric());
+        let ok = value("tenant: ") == tenant && host_label(app) && !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric());
         ensure!(ok, "`grotz tenant show {tenant}` printed no address and key that mek can read");
         Ok(Access { app: app.to_owned(), key: key.to_owned(), tenant: Some(tenant.to_owned()) })
     }
@@ -381,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repositorys_key_is_read_as_grotz_shows_it() {
+    fn a_key_is_read_as_grotz_shows_it() {
         // As grotz's `report` in crates/grotz/src/tenant.rs writes it.
         let shown = |address: &str, key: &str| {
             format!(
