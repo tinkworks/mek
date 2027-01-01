@@ -1329,6 +1329,9 @@ pub(crate) struct Context<'a> {
     /// Whether the files aren't pushed (#45): only the functions whose answer the push can take run
     /// ([`crate::unpushed::waits_for_push`]), and no check is posted.
     pub(crate) unpushed: bool,
+    /// Whether no job's own check is posted: the files aren't pushed, or are a part of a merge group that is split
+    /// ([`crate::split`]).
+    pub(crate) silent: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
     /// A merge group's proof: the passed run of its pull request, with the group's tree, whose machine answers it takes
@@ -1487,7 +1490,7 @@ impl Context<'_> {
     /// reader never takes the old answer for this one. One write, and only then: no check is posted for a job that
     /// has nothing earlier on the commit.
     async fn supersede(&self, name: &str, ran: &mut Ran) {
-        if self.unpushed {
+        if self.silent {
             return;
         }
         let (check, id) = (Self::report_check(name), self.report_id(name));
@@ -1534,7 +1537,7 @@ impl Context<'_> {
     /// the same job (another run of the same files) replaces it.
     async fn report(&self, name: &str, job: &Job, ran: &mut Ran) -> Result<(), Error> {
         // Main's run posts no check, a job's own included.
-        if ran.reported.contains(name) || self.push || self.unpushed {
+        if ran.reported.contains(name) || self.push || self.silent {
             return Ok(());
         }
         let check = Self::report_check(name);

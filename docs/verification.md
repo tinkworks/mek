@@ -10,7 +10,7 @@ either don't finish or need a proof project nobody maintains.
 | Tool | Aim it at | Example here | Pull requests | By hand |
 | --- | --- | --- | --- | --- |
 | Unit, property and model tests (tear) | every parser, codec and state machine | `props`/`model` modules ([development.md](development.md#property-and-model-tests)) | every Rust change, fixed seed | 50,000 cases, random seed |
-| TLA+ (`tlala check`) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): mek-jobs' claim, rescue and finish; [`Provenance.tla`](verification/Provenance.tla): which lines an agent wrote | safety config, when a spec changes | every config, liveness included |
+| TLA+ (`tlala check`) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): mek-jobs' claim, rescue and finish; [`Provenance.tla`](verification/Provenance.tla): which lines an agent wrote; [`GroupSplit.tla`](verification/GroupSplit.tla): who broke a red merge-queue group | safety config, when a spec changes | every config, liveness included |
 | `tlala trace` | whether the code keeps to a TLA+ spec, on the runs of a model test | [`trace.rs`](../crates/mek-provenance/src/trace.rs): the provenance log against [`Provenance.tla`](verification/Provenance.tla) ([provenance.md](verification/provenance.md#the-codes-runs-tlala-trace)) | every Rust change, fixed seed | `scripts/verify.sh trace` |
 | Lean 4 | one small lemma a design's soundness rests on, in a single file with no dependencies | [`Provenance.lean`](verification/provenance-lean/Provenance.lean): replaying proven edits | `tlala prove` in `policy` | `scripts/verify.sh lean` |
 | Aeneas (Rust to Lean) | a pure core of shipped code, written in the subset Aeneas translates | [`matching.rs`](../crates/mek-provenance/src/matching.rs): the line matching under provenance labels ([provenance.md](verification/provenance.md#aeneas-the-code-that-ships-proved)) | an e2e test fails if the code changed without a new translation | `scripts/verify.sh aeneas` |
@@ -124,6 +124,23 @@ push mek may call an agent's, against a user's machine that lies. `Provenance.cf
 `Provenance.deep.cfg` by hand. [provenance.md](verification/provenance.md) has the design, the gap
 analysis, the bounds and results, the Lean proof beside it, and the Aeneas proofs about the
 matching `label.rs` ships.
+
+### Splitting a red merge-queue group
+
+[`GroupSplit.tla`](verification/GroupSplit.tla) models how mek finds the pull request that broke a group
+(`crates/mek-github/src/split.rs`), for a group of 6 and every way a job can go at each part of it: pass, fail or no
+answer, in any order, main red by itself included, and mek stopping at any moment. `GroupSplit.cfg` runs on PRs and has
+its liveness too, as it is small: 4,077 distinct states in 0.01 s (`scripts/verify.sh tla`, tlala 0.1.7 on an Apple
+silicon Mac, 2027-01-01).
+
+- `NamedBrokeIt`: a pull request whose own changes pass is never named. Its own changes are its step in the group: the
+  job passes on the part before it and fails with it. One that passes alone but fails after an earlier one of the group
+  did break the group, and is named.
+- `Ends` and `FewTests`: a split always ends, within `ceil(log2 n) + 1` tests.
+
+Both have teeth: with `TestBase = FALSE` (main taken as green on trust) tlala finds a pull request named for main's own
+failure, and without `WF_vars(Work)` a split that never ends. `split.rs` has the same properties as a tear test, for
+groups up to 80.
 
 ## loom: lock-free protocols
 

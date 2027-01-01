@@ -358,11 +358,25 @@ costs nothing. The machine answers a group makes are its own (`group/<number>` i
 reads them, main's included. A group of several, a pull request pushed to or closed since, one that mek or
 GitHub can't say anything of, or code other than the pull request passed with (main moved on since its last run)
 is not known: no machine, and each machine job in it has no answer, so `mek` is red and the group fails unless every
-answer is reused. Naming the members of a group of several is still to be built. Nothing of this runs while the
+answer is reused. Naming every member of a group of several is still to be built; who broke one is named (below). Nothing of this runs while the
 merge queue is off. A deploy that rolls back leaves `group/<number>` runs in the database, as the migrations' rule
 allows for a scope the mek before doesn't know: it reports such a run when it takes runs over and leaves it, and
 never writes to it. But its runs page and `Store::recent` fail while one is among the newest runs, until newer runs
 push it out (measured by no test: the mek before isn't in this repository).
+
+**A red group of several says who broke it** (#423). The verdict is posted red at once. Then mek judges parts of the group,
+the commits the queue made with only its first pull requests, and halves what is in doubt until one pull request is
+left: the job passed on the part before it and fails with it. The verdict is posted again with its name at the top, and
+the pull request's newest commit gets a grey check, `mek: merge queue`. Nothing is posted on the parts.
+
+- Nobody is named when the job fails on the queue's base too (main is red by itself), or has no answer on a part. A part
+  gets no machine, as no group of several does, so only a job that needs none, or whose answer is reused, can name.
+- Each part is judged as if it changed what the whole group does, so that `plan` asks for the same jobs.
+- The queue's commit says in its message which pull request it is, as a hint. GitHub must say that the pull request is
+  open and for the default branch, and a merge commit must be of its newest commit, or a squash change no file that the
+  pull request doesn't. Otherwise the commit alone is named.
+- If mek stops in the middle, or GitHub keeps failing, the group stays red with nobody named, and a delivery sent again
+  doesn't start the split again.
 
 **Other queues** go behind the same interface, `MergeQueue` in `crates/mek-github/src/group/queues.rs`: which delivery
 is a candidate of the queue's, what it was made on and whose pull requests it holds, where the answer is posted, and how

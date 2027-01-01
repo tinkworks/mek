@@ -121,7 +121,8 @@ pub(crate) trait MergeQueue: std::fmt::Debug + Send + Sync {
 
     /// Posts an answer where the queue reads it. mek finds its own answers by the check on the candidate's commit and
     /// then says nothing again, so that check ([`Report::check`]) is always posted, and last: a queue that is told
-    /// another way is told first. Repeated from the start after a failure.
+    /// another way is told first. Repeated from the start after a failure, and a red answer for a group of several comes
+    /// again once mek knows who broke it ([`crate::split`]).
     fn report<'a>(&'a self, github: &'a InstallationApi<'a>, at: &'a Sha, report: &'a Report<'a>) -> BoxFuture<'a, Result<(), Error>>;
 
     /// Takes pull request `number` out of the queue. `why` is for people.
