@@ -34,10 +34,11 @@ The live service at <https://mek.fly.dev> does this for this repository's pull r
 - [Runners](docs/runners.md) on computers you keep yourself, such as a Mac, and
   [boxes](docs/boxes.md), machines to run your own commands on.
 - `provenance`, which says what changed lines agents' signed edit records account for.
-- [Accounts](docs/accounts.md), and receiving unpushed changes from `mek daemon`.
+- [Accounts](docs/accounts.md), and receiving unpushed changes from `mek daemon`, whose
+  jobs that need no machine are answered before the push.
 
 **Planned, not built.** GitHub's runners taking over a fork's machine jobs, and those past the
-limit, and running the pipeline on unpushed changes. A pull request from a fork never gets a
+limit, and running machine jobs on unpushed changes. A pull request from a fork never gets a
 machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) is
 built, but shows sample data.
 
@@ -153,7 +154,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
 | `POST /daemon/blobs/missing` | public | `{"hashes": ["<64hex>", ...]}`: which of the hashes aren't stored; a 404 until `MEK_DAEMON_TOKEN` is set |
 | `POST /daemon/blobs/{hash}` | public | raw bytes, addressed by their SHA-256, with `?repository=OWNER/NAME` (the repository only attributes a quarantine); a 404 until `MEK_DAEMON_TOKEN` is set |
-| `POST /daemon/changes` | public | a change manifest; a 404 until `MEK_DAEMON_TOKEN` is set |
+| `POST /daemon/changes` | public | a change manifest; `checking` in the answer says whether the pipeline runs on it; a 404 until `MEK_DAEMON_TOKEN` is set |
 | `POST /daemon/provenance/records` | public | a hook's signed edit record; answers its index, whether a proof proved it, and its receipt. A 404 until `MEK_DAEMON_TOKEN` and `MEK_PROVENANCE_KEY` are set |
 | `GET /daemon/provenance/checkpoint` | public | the provenance log's signed checkpoint and public key; the daemon token, as above |
 | `GET /daemon/provenance/receipts/{index}` | public | an entry's receipt in the current checkpoint; the daemon token, as above |
