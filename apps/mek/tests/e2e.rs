@@ -1192,8 +1192,10 @@ fn ci_takes_the_bisects_inputs_and_names_its_runs() {
     }
     for line in [
         "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
-        "    if: ${{ inputs.job != 'policy' }}",
-        "    if: ${{ inputs.job != 'rust' }}",
+        "        options: [all, rust, lint, policy]",
+        "    if: ${{ inputs.job != 'policy' && inputs.job != 'lint' }}",
+        "    if: ${{ inputs.job != 'rust' && inputs.job != 'policy' }}",
+        "    if: ${{ inputs.job != 'rust' && inputs.job != 'lint' }}",
         "    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}",
         "          sha: ${{ inputs.ref }}",
         // ci-verdict's commands send a whole nextest filter.
