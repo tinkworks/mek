@@ -4,6 +4,7 @@
 use super::{Person, PersonError, UserToken};
 use crate::settings::Repository;
 use http::{Method, StatusCode, header};
+use mek_ux::landing::{self, Ready};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -17,6 +18,8 @@ pub struct PullNow {
     pub head: String,
     /// The branch it would be merged into.
     pub base: String,
+    /// Whether GitHub would merge it there now.
+    pub ready: Ready,
 }
 
 /// The ways the repository allows a merge, as GitHub shows them to this person; `None` where it doesn't say.
@@ -86,12 +89,18 @@ impl Person {
         }
         #[derive(Deserialize)]
         struct Answer {
+            state: String,
             head: Head,
             base: Base,
+            #[serde(default)]
+            draft: bool,
+            mergeable_state: Option<String>,
         }
         let rest = format!("/pulls/{number}");
         let pull: Answer = self.ask("reading the pull request", Method::GET, repository, &rest, token, None).await?;
-        Ok(PullNow { head: pull.head.sha, base: pull.base.branch })
+        let ready = landing::ready(pull.mergeable_state.as_deref(), pull.draft);
+        let ready = if pull.state == "open" { ready } else { Ready::No("it is closed") };
+        Ok(PullNow { head: pull.head.sha, base: pull.base.branch, ready })
     }
 
     pub async fn merge_methods(&self, repository: &Repository, token: &UserToken) -> Result<MergeMethods, PersonError> {

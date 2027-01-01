@@ -6,6 +6,7 @@ use crate::hosts::Hosts;
 use crate::model::{Checks, Filter, Job, Quota, Run, Runs, Stack};
 use crate::text::Text;
 use crate::token::MekToken;
+use mek_ux::landing::Ready;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -61,6 +62,12 @@ pub trait Backend: Send + Sync {
     /// Puts a pull request on the branch `into`. Its commits and their checks stay as they are.
     fn retarget<'a>(&'a self, _repo: &'a Repository, _pull: u64, _into: &'a str) -> BoxFut<'a, Result<(), Error>> {
         unsupported(self.host(), self.lacks(), "move a pull request onto another branch")
+    }
+
+    /// Whether the host would merge a pull request now, if it is still `head` on the branch `into`. Asked just before
+    /// [`Backend::land`], which a person who may bypass the branch's rules gets past them.
+    fn ready<'a>(&'a self, _repo: &'a Repository, _pull: u64, _head: &'a str, _into: &'a str) -> BoxFut<'a, Result<Ready, Error>> {
+        unsupported(self.host(), self.lacks(), "say whether a pull request may be merged")
     }
 
     /// Squash-merges a pull request if its newest commit is still `head`, and returns the commit it made. Asks once.

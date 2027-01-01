@@ -535,8 +535,8 @@ come out of the same hourly budget as the checks', so: an answer is kept in memo
 with its `ETag`, four requests read at once, and with fewer than 1,500 calls left in the hour, or while GitHub asks
 to be left alone, only what is kept is answered and the rest is a 503 `github_budget_low` with `Retry-After`.
 Commit statuses (the older API) aren't listed: the App has no permission to read them. `pulls/{number}/stack` asks
-for them all the same, since GitHub may answer for a public repository, and says so when it doesn't. It makes two
-calls for the default branch's rules, one to find each layer, and five to eight on each.
+for them all the same, since GitHub may answer for a public repository, and holds the stack when it doesn't. It makes two
+calls for the default branch's rules, one to find each layer, and five to nine on each.
 
 ## Git mirrors
 

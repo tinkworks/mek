@@ -2,14 +2,15 @@
 //! `crates/mek-cli/src/github.rs` and `table/land.rs`): a layer may land when its checks are green with those the
 //! default branch requires, its head has the layer below's in it, and GitHub has nothing against it.
 //!
-//! What the App's token may not read (commit statuses, in a private repository) is said in `unknown`, not guessed.
+//! A commit whose statuses the App's token may not read is held: one could be red. The branch's rules are
+//! counted for an upper layer as far as they can be read, and the landing asks GitHub again once it is there.
 
-use super::{Checks, KEPT_FOR, Key, MAX_ANSWER, MAX_LINE, MAX_LIST, Name, PullReads, Refused, Value, cut, refused};
+use super::{Checks, KEPT_FOR, Key, MAX_ANSWER, MAX_LINE, MAX_LIST, Name, PullReads, Refused, User, Value, cut, refused};
 use crate::api::{Error, InstallationApi};
 use crate::settings::Repository;
-use futures_util::future::{try_join, try_join_all};
+use futures_util::future::{try_join, try_join_all, try_join3};
 use http::StatusCode;
-use mek_ux::wire;
+use mek_ux::{landing, wire};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
@@ -149,6 +150,15 @@ struct Seen {
     going: bool,
     /// Commit statuses, by context and state.
     statuses: Vec<(String, String)>,
+    /// Whether the statuses could be read.
+    readable: bool,
+}
+
+/// What a branch requires, as far as it could be read.
+struct Rules {
+    checks: Vec<Required>,
+    approvals: u64,
+    read: bool,
 }
 
 /// Green only if everything seen passed, nothing goes on, and every required check is there and wasn't skipped.
@@ -161,7 +171,7 @@ fn judge(required: &[Required], seen: &Seen) -> Verdict {
         // A status doesn't say which App posted it.
         same.into_iter().any(|c| c.check.conclusion != "skipped") || seen.statuses.iter().any(|(context, _)| *context == one.context)
     };
-    let short = seen.going || seen.checks.truncated || !required.iter().all(there);
+    let short = seen.going || !seen.readable || seen.checks.truncated || !required.iter().all(there);
     if short { all.and(Verdict::Pending) } else { all }
 }
 
@@ -224,12 +234,38 @@ impl Ask<'_> {
         Ok(whole.then(|| found.into_iter().filter(of_own).collect()))
     }
 
-    /// The checks `branch` requires, by its rulesets and by the older protection; whether both could be read.
-    async fn required(&self, branch: &str) -> Result<(Vec<Required>, bool), Refused> {
+    /// Why the reviews of pull request `number` hold it back from a branch that requires `needed` approvals.
+    async fn unreviewed(&self, needed: u64, number: u64) -> Result<Option<&'static str>, Refused> {
+        #[derive(Deserialize)]
+        struct Review {
+            user: Option<User>,
+            #[serde(default)]
+            author_association: String,
+            state: String,
+        }
+        if needed == 0 {
+            return Ok(None);
+        }
+        let path = format!("/pulls/{number}/reviews?per_page={LISTED}&page=1");
+        let reviews: Vec<Review> = self.raw("listing the reviews", &path, MAX_LIST).await?.map_err(refused)?;
+        if reviews.len() >= LISTED {
+            return Ok(Some("it has more reviews than mek reads"));
+        }
+        let said = reviews.iter().map(|r| {
+            let who = r.user.as_ref().map_or("", |user| user.login.as_str());
+            (who, r.author_association.as_str(), r.state.as_str())
+        });
+        Ok(landing::unreviewed(needed, said))
+    }
+
+    /// What `branch` requires, by its rulesets and by the older protection.
+    async fn rules(&self, branch: &str) -> Result<Rules, Refused> {
         #[derive(Default, Deserialize)]
         struct Parameters {
             #[serde(default)]
             required_status_checks: Vec<Required>,
+            #[serde(default)]
+            required_approving_review_count: u64,
         }
         #[derive(Deserialize)]
         struct Rule {
@@ -258,10 +294,14 @@ impl Ask<'_> {
         let (rules, old) = try_join(rules, self.raw::<Branch>("reading the branch", &old, MAX_ANSWER)).await?;
         let (rules, old) = (readable(rules)?, readable(old)?);
         let mut read = rules.as_ref().is_some_and(|rules| rules.len() < LISTED);
-        let mut required = Vec::new();
-        for rule in rules.into_iter().flatten().filter(|rule| rule.kind == "required_status_checks") {
+        let (mut required, mut approvals) = (Vec::new(), 0);
+        let judged = |rule: &Rule| matches!(rule.kind.as_str(), "required_status_checks" | "pull_request");
+        for rule in rules.into_iter().flatten().filter(judged) {
             match serde_json::from_value::<Parameters>(rule.parameters.unwrap_or_default()) {
-                Ok(parameters) => required.extend(parameters.required_status_checks),
+                Ok(parameters) => {
+                    required.extend(parameters.required_status_checks);
+                    approvals = approvals.max(parameters.required_approving_review_count);
+                }
                 Err(_) => read = false,
             }
         }
@@ -273,11 +313,11 @@ impl Ask<'_> {
             Some(Branch { protected: false, .. }) => {}
             _ => read = false,
         }
-        Ok((required, read))
+        Ok(Rules { checks: required, approvals, read })
     }
 
-    /// What is posted on the commit `head`, and whether its statuses could be read.
-    async fn seen(&self, head: &str) -> Result<(Seen, bool), Refused> {
+    /// What is posted on the commit `head`.
+    async fn seen(&self, head: &str) -> Result<Seen, Refused> {
         #[derive(Deserialize)]
         struct App {
             slug: Option<String>,
@@ -321,9 +361,9 @@ impl Ask<'_> {
         let going = suites.total_count > suites.check_suites.len()
             || statuses.as_ref().is_some_and(|s| s.total_count > s.statuses.len())
             || suites.check_suites.iter().any(|s| counts(s) && s.status.as_deref() != Some("completed"));
-        let read = statuses.is_some();
+        let readable = statuses.is_some();
         let statuses = statuses.map_or_default(|s| s.statuses).into_iter().map(|s| (s.context, s.state)).collect();
-        Ok((Seen { checks, going, statuses }, read))
+        Ok(Seen { checks, going, statuses, readable })
     }
 
     /// Whether `head` has the commit `below` in it.
@@ -415,25 +455,29 @@ async fn judged(ask: &Ask<'_>, number: u64) -> Result<Stack, Refused> {
         on = &layer.head.branch;
     }
     let below = std::iter::once(None).chain(layers.iter().map(|layer| Some(layer.head.sha.as_str())));
-    let each = layers.iter().zip(below).map(|(layer, below)| try_join(ask.on(below, &layer.head.sha), ask.seen(&layer.head.sha)));
-    let ((required, rules_read), each) = try_join(ask.required(&into), try_join_all(each)).await?;
+    let rules = ask.rules(&into).await?;
+    let each = layers.iter().zip(below).map(|(layer, below)| {
+        // GitHub says it of the bottom layer itself (`blocked`), and of the others only once they are on the branch.
+        let needed = if below.is_some() { rules.approvals } else { 0 };
+        try_join3(ask.on(below, &layer.head.sha), ask.seen(&layer.head.sha), ask.unreviewed(needed, layer.number))
+    });
+    let each = try_join_all(each).await?;
     let mut unknown = Vec::new();
-    if !rules_read {
+    if !rules.read {
         unknown.push(format!("every check {} requires", cut(&into, MAX_LINE)));
     }
-    if each.iter().any(|(_, (_, read))| !read) {
-        unknown.push("the commit statuses, which some services post in place of checks".to_owned());
-    }
     let bodies = layers.iter().map(|layer| layer.body.clone().unwrap_or_default()).collect();
-    let layers = layers.iter().zip(&each).map(|(layer, (on_below, (seen, _)))| {
-        let verdict = judge(&required, seen);
+    let layers = layers.iter().zip(&each).map(|(layer, (on_below, seen, unreviewed))| {
+        let verdict = judge(&rules.checks, seen);
+        let unseen = (!seen.readable).then_some("mek may not read its commit statuses, and one could be red");
+        let stuck = layer.stuck().or(*unreviewed).or(unseen);
         wire::StackLayer {
             number: layer.number,
             title: cut(&layer.title, MAX_LINE),
             head: layer.head.sha.clone(),
             base: layer.base.branch.clone(),
             verdict: verdict.word().to_owned(),
-            hold: hold(verdict, *on_below, layer.stuck()).map(str::to_owned),
+            hold: hold(verdict, *on_below, stuck).map(str::to_owned),
             jobs: 0,
             reused: 0,
         }
@@ -539,11 +583,28 @@ mod tests {
         github.trouble(Trouble::Forbidden(rules));
         github.trouble(Trouble::Forbidden(Box::leak(two.into_boxed_str())));
         let stack = read(&reads, 1).await;
-        assert_eq!(stack.unknown.len(), 2, "{:?}", stack.unknown);
+        assert_eq!(stack.unknown, ["every check trunk requires"]);
+        assert_eq!(stack.layers[1].verdict, "pending", "a status could be red");
+        assert!(stack.layers[1].hold.as_deref().is_some_and(|why| why.contains("commit statuses")), "{stack:?}");
+        assert!(stack.layers[0].hold.is_none());
         github.unbreak();
         github.trouble(Trouble::Broken(rules));
         reads.forget(&reads.served(REPOSITORY).expect("served"));
         assert!(matches!(reads.stack(REPOSITORY, 1).await, Err(Refused::Github(_))));
+    }
+
+    /// GitHub says nothing of it while the layer is on the branch below.
+    #[tokio::test]
+    async fn an_upper_layer_needs_the_reviews_the_default_branch_requires() {
+        let (reads, github) = stacked();
+        github.require_approvals(1);
+        let approved = |who: &str| json!({"user": {"login": who}, "author_association": "MEMBER", "state": "APPROVED"});
+        github.reviewed(3, approved("ana"));
+        let stack = read(&reads, 3).await;
+        let held: Vec<bool> = stack.layers.iter().map(|l| l.hold.is_some()).collect();
+        assert_eq!(held, [false, true, false], "{stack:?}");
+        github.reviewed(2, approved("bo"));
+        assert!(read(&reads, 3).await.layers.iter().all(|l| l.hold.is_none()));
     }
 
     #[tokio::test]

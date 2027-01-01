@@ -17,7 +17,8 @@ use axum::{Extension, Json};
 use mek_core::clock::lock;
 use mek_core::retry::Sleeper as _;
 use mek_github::person::PersonError;
-use mek_ux::{landing, wire};
+use mek_ux::landing::{self, Ready};
+use mek_ux::wire;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +45,7 @@ impl Drop for Turn {
 }
 
 fn conflict(code: &'static str, message: &str) -> Response {
+    tracing::info!(code, message, "a stack may not land");
     refuse(StatusCode::CONFLICT, code, message)
 }
 
@@ -70,8 +72,14 @@ pub(crate) async fn land(
     let going = || no_store(Json(wire::Landed { going: true, ..wire::Landed::default() }));
     act.run_or(going, async move |act| {
         let _turn = turn;
-        let steps = act.judged(&asked).await?;
-        act.land(&asked.into, &steps).await.map(|landed| no_store(Json(landed)))
+        let landed = match act.judged(&asked).await {
+            Ok(steps) => act.land(&asked.into, &steps).await,
+            Err(refused) => Err(refused),
+        };
+        landed.map(|landed| no_store(Json(landed))).inspect_err(|refused| {
+            // The caller may have been answered by then.
+            tracing::warn!(repository = %act.repository, number = act.number, status = %refused.status(), "a stack's landing was refused");
+        })
     })
     .await
 }
@@ -87,13 +95,36 @@ struct Step {
 }
 
 /// Why a layer stopped the landing.
-fn said(error: &PersonError) -> String {
-    match error {
-        PersonError::Refused { message, .. } if !message.is_empty() => format!("GitHub refused: {message}"),
-        PersonError::Refused { .. } => "GitHub refused".to_owned(),
-        PersonError::SignedOut => "GitHub ended this sign-in".to_owned(),
-        PersonError::Limited(_) => "GitHub asks you to wait".to_owned(),
-        _ => "GitHub didn't answer, so it may have landed".to_owned(),
+enum Stop {
+    /// It may not land where it is now.
+    Held(&'static str),
+    /// Before its merge was asked for.
+    Before(PersonError),
+    Merging(PersonError),
+}
+
+impl Stop {
+    fn said(&self) -> String {
+        let (Stop::Before(error) | Stop::Merging(error)) = self else {
+            return if let Stop::Held(why) = self { (*why).to_owned() } else { String::new() };
+        };
+        match error {
+            PersonError::Refused { message, .. } if !message.is_empty() => format!("GitHub refused: {message}"),
+            PersonError::Refused { .. } => "GitHub refused".to_owned(),
+            PersonError::SignedOut => "GitHub ended this sign-in".to_owned(),
+            PersonError::Limited(_) => "GitHub asks you to wait".to_owned(),
+            _ if matches!(self, Stop::Before(_)) => "GitHub didn't answer before its merge, which wasn't asked for".to_owned(),
+            _ => "GitHub didn't answer, so it may have landed".to_owned(),
+        }
+    }
+
+    /// The answer when nothing was done before it.
+    fn response(self, number: u64) -> Response {
+        match self {
+            Stop::Held(why) => conflict(wire::STACK_HELD, &format!("#{number}: {why}")),
+            Stop::Before(error) => why(error, false),
+            Stop::Merging(error) => why(error, true),
+        }
     }
 }
 
@@ -125,13 +156,6 @@ impl Act {
             let message = "the repository doesn't let you squash, which is how a stack lands";
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, wire::MERGE_METHOD_REFUSED, message));
         }
-        // The bottom layer as this person sees it, last: GitHub's merge checks the head itself, but not the branch.
-        if let Some(bottom) = layers.first() {
-            let now = self.api.person.pull(&self.repository, bottom.number, &self.signed.token).await.map_err(|error| why(error, false))?;
-            if now.head != bottom.head || now.base != shown.into {
-                return Err(moved());
-            }
-        }
         let next = layers.iter().skip(1).map(|layer| Some(layer.number)).chain([None]);
         let steps = layers.iter().zip(&stack.bodies).zip(next).map(|((layer, body), next)| Step {
             number: layer.number,
@@ -147,57 +171,78 @@ impl Act {
     async fn land(&self, into: &str, steps: &[Step]) -> Result<wire::Landed, Response> {
         let mut landed = wire::Landed::default();
         for step in steps {
-            let error = match self.land_one(into, step).await {
+            let stop = match self.land_one(into, step).await {
                 Ok(commit) => {
                     landed.layers.push(wire::LandedLayer { number: step.number, commit });
                     // The stack is read while it lands: what is kept is no longer so.
                     self.reads.forget(&self.repository);
                     continue;
                 }
-                Err(error) => error,
+                Err(stop) => stop,
             };
             if landed.layers.is_empty() && step.from.is_none() {
-                return Err(why(error, true));
+                return Err(stop.response(step.number));
             }
             // The layers that landed skipped main's workflows for a next one that didn't come.
-            tracing::warn!(%error, number = step.number, landed = landed.layers.len(), "a stack's landing stopped");
+            tracing::warn!(why = stop.said(), number = step.number, landed = landed.layers.len(), "a stack's landing stopped");
             landed.stopped = Some(format!(
                 "#{} didn't land: {}. Look at it: it may be on {into} now. The layers above it are as they were. {into}'s workflows \
                  skipped what landed: the next push to {into} checks it.",
                 step.number,
-                said(&error)
+                stop.said()
             ));
             break;
         }
         Ok(landed)
     }
 
-    /// Moves a layer onto `into` if it isn't there, and squashes it in. What was done is in the action log.
-    async fn land_one(&self, into: &str, step: &Step) -> Result<String, PersonError> {
+    /// Moves a layer onto `into` if it isn't there, and squashes it in if GitHub would merge it there. What was done is
+    /// in the action log.
+    async fn land_one(&self, into: &str, step: &Step) -> Result<String, Stop> {
         let (person, token) = (&self.api.person, &self.signed.token);
         if let Some(from) = &step.from {
-            person.retarget(&self.repository, step.number, into, token).await?;
-            self.record_of(step.number, "pull.retarget", &format!("move it back onto {from} on GitHub")).await;
+            let undo = format!("move it back onto {from} on GitHub");
+            let moved = person.retarget(&self.repository, step.number, into, token).await;
+            match &moved {
+                Ok(()) => self.record_of(step.number, "pull.retarget", &undo).await,
+                Err(error) if unanswered(error) => self.record_of(step.number, "pull.retarget.unknown", &undo).await,
+                Err(_) => {}
+            }
+            moved.map_err(Stop::Before)?;
         }
         let mut tries = 1;
-        let merged = loop {
-            let message = step.message.as_deref();
-            match person.merge(&self.repository, step.number, &step.head, "squash", message, token).await {
-                // GitHub answers 405 while it hasn't looked at a pull request that was just moved.
-                Err(PersonError::Refused { status: StatusCode::METHOD_NOT_ALLOWED, .. }) if step.from.is_some() && tries < TRIES => {
-                    tries = tries.saturating_add(1);
-                    mek_client::TokioSleeper.sleep(PAUSE).await;
+        loop {
+            // `into`'s rules count only now that the layer is there, and GitHub's merge lets a person who may bypass them
+            // through: so it is read before every try, and lands only when GitHub says it may.
+            let now = person.pull(&self.repository, step.number, token).await.map_err(Stop::Before)?;
+            if now.head != step.head || now.base != into {
+                return Err(Stop::Held("it has new commits or is on another branch since mek judged it"));
+            }
+            match now.ready {
+                Ready::No(why) => return Err(Stop::Held(why)),
+                Ready::Wait if tries >= TRIES => return Err(Stop::Held("GitHub hasn't said whether it may be merged")),
+                Ready::Wait => {}
+                Ready::Yes => {
+                    let message = step.message.as_deref();
+                    match person.merge(&self.repository, step.number, &step.head, "squash", message, token).await {
+                        Ok(commit) => {
+                            self.record_of(step.number, "pull.merge", &format!("revert {commit} on GitHub")).await;
+                            return Ok(commit);
+                        }
+                        // GitHub answers 405 while it hasn't looked at a pull request that was just moved.
+                        Err(PersonError::Refused { status: StatusCode::METHOD_NOT_ALLOWED, .. })
+                            if step.from.is_some() && tries < TRIES => {}
+                        Err(error) => {
+                            if unanswered(&error) {
+                                self.record_of(step.number, "pull.merge.unknown", "look on GitHub: it may not have happened").await;
+                            }
+                            return Err(Stop::Merging(error));
+                        }
+                    }
                 }
-                merged => break merged,
             }
-        };
-        match &merged {
-            Ok(commit) => self.record_of(step.number, "pull.merge", &format!("revert {commit} on GitHub")).await,
-            Err(error) if unanswered(error) => {
-                self.record_of(step.number, "pull.merge.unknown", "look on GitHub: it may not have happened").await;
-            }
-            Err(_) => {}
+            tries = tries.saturating_add(1);
+            mek_client::TokioSleeper.sleep(PAUSE).await;
         }
-        merged
     }
 }

@@ -489,3 +489,44 @@ async fn a_landing_that_stops_says_what_landed() {
     let log = w.actions.log(&format!("{REPOSITORY}#1"), 10).await.expect("the log");
     assert_eq!(log[0].action.what, "pull.merge.unknown");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_layer_main_blocks_or_github_is_unsure_of_is_never_merged() {
+    // A review main requires is seen before anything lands.
+    let w = stacked().await;
+    w.served.github.require_approvals(1);
+    let land = wire::pull_land(REPOSITORY, 2);
+    let answer = w.post(&land, &seen(&w, 2).await).await;
+    assert_eq!(answer.body["error"]["code"], wire::STACK_HELD, "{}", answer.body);
+    assert_eq!(done(&w).len(), 0);
+
+    // Another rule is seen only once the layer is there. The fake, as GitHub for who may bypass it, would merge.
+    let w = stacked().await;
+    w.served.github.blocked(2);
+    let (layers, stopped, _) = landed(&w.post(&land, &seen(&w, 2).await).await);
+    assert!(layers == [1] && stopped.is_some_and(|why| why.contains("a rule of the branch it lands on blocks it")));
+    assert!(!done(&w).iter().any(|(to, _)| to == "PUT /pulls/2/merge"));
+
+    let w = stacked().await;
+    w.served.github.about(1, json!({"mergeable_state": "unknown"}));
+    assert!(landed(&w.post(&land, &seen(&w, 2).await).await).2);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(done(&w).len(), 0);
+}
+
+#[tokio::test]
+async fn unreadable_statuses_land_nothing_and_a_lost_move_is_logged() {
+    let w = stacked().await;
+    let asked = seen(&w, 2).await;
+    let land = wire::pull_land(REPOSITORY, 2);
+    let path = format!("/repos/{REPOSITORY}/commits/{}/status", sha(2));
+    w.served.github.trouble(Trouble::Forbidden(Box::leak(path.into_boxed_str())));
+    assert_eq!(w.post(&land, &asked).await.body["error"]["code"], wire::STACK_HELD);
+    assert_eq!(done(&w).len(), 0);
+    w.served.github.unbreak();
+    w.served.github.trouble(Trouble::LostAfter("PATCH /repos/octo/repo/pulls/2"));
+    let (layers, stopped, _) = landed(&w.post(&land, &asked).await);
+    assert!(layers == [1] && stopped.is_some_and(|why| why.contains("which wasn't asked for")));
+    let log = w.actions.log(&format!("{REPOSITORY}#2"), 10).await.expect("the log");
+    assert_eq!(log[0].action.what, "pull.retarget.unknown");
+}

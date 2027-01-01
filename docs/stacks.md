@@ -41,6 +41,11 @@ heads, and new heads ran everything again.
   GitHub merge nothing. The next layer is moved onto the default branch, and the same happens to it. Nothing is
   pushed, so no check runs again. GitHub answers 405 for a moment after a move; mek asks again, up to five
   times, three seconds apart.
+- The default branch's rules count for a layer only once it is there, and GitHub's merge lets a person who may bypass
+  them through. So the approvals its rulesets require are counted for the upper layers before anything lands. And just
+  before each merge mek reads the pull request again where it is now: it lands only if GitHub says it may be merged.
+  A rule mek can't judge beforehand (code owners, resolved threads, the older branch protection) stops the landing
+  there, with the layers below it landed.
 - The verdict is `pr checks`' verdict: every check on the head passed, nothing still runs, and every required
   check is there. Where mek's App posts its `mek` check, that check is part of the verdict, and so is
   everything mek's verdict already holds (below).
@@ -86,8 +91,9 @@ person's own token ([access.md](access.md#acting-as-yourself-on-github)), up to 
 - mek answers within 8 seconds. A longer landing goes on, and reading the stack again shows how far it is; one that
   stops then says why only in mek's log and, for what was done, the action log. One landing at a time in a repository.
   A restart of mek cuts one off between two layers.
-- The App may not read Actions' runs: a commit's check suites say whether a workflow goes on. What it can't read, such
-  as commit statuses, is said over the button and holds nothing, as in `mek pr land`.
+- The App may not read Actions' runs: a commit's check suites say whether a workflow goes on. A commit whose statuses
+  it may not read holds its layer, since one could be red, so there the button stays away until the App has "Commit
+  statuses: Read"; `mek pr land` fails there too. Rules of the default branch it may not read are said over the button.
 
 The sample change page (`/app/?sample`) shows a made-up stack.
 

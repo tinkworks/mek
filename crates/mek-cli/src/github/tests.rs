@@ -514,6 +514,44 @@ async fn a_stack_is_found_down_to_the_default_branch_and_up_while_one_is_on_top(
     assert!(server.paths().contains(&compared), "{:?}", server.paths());
 }
 
+/// main asks for a review, which GitHub doesn't say of a layer on another branch.
+#[tokio::test]
+async fn an_upper_layer_without_the_review_main_requires_is_held() {
+    for (state, held) in [("APPROVED", false), ("COMMENTED", true)] {
+        let server = FakeServer::start(move |request, body| match path(request) {
+            "/api/v3/repos/o/r/rules/branches/main" => {
+                Reply::json(&json!([{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}]))
+            }
+            "/api/v3/repos/o/r/pulls/2/reviews" => {
+                Reply::json(&json!([{"user": {"login": "ana"}, "author_association": "MEMBER", "state": state}]))
+            }
+            p if p.ends_with("/reviews") => Reply::json(&json!([])),
+            _ => stacked(request, body),
+        })
+        .await;
+        let stack = enterprise(&server).stack(&repo(), 2).await.expect("a stack");
+        assert_eq!(stack.layers[1].stuck.is_some(), held, "{state}");
+        assert!(stack.layers[0].stuck.is_none(), "GitHub says it of the bottom one itself");
+    }
+}
+
+#[tokio::test]
+async fn a_layer_is_ready_only_as_judged_and_when_github_says_so() {
+    for (state, into, head, expected) in [
+        ("clean", "main", "1", Some(Ready::Yes)),
+        ("unknown", "main", "1", Some(Ready::Wait)),
+        ("blocked", "main", "1", None),
+        ("clean", "release", "1", None),
+        ("clean", "main", "2", None),
+    ] {
+        let mut pull = stack_pull(1, "one", "main", "o");
+        pull["mergeable_state"] = json!(state);
+        let server = FakeServer::start(move |_, _| Reply::json(&pull)).await;
+        let ready = enterprise(&server).ready(&repo(), 1, &head.repeat(40), into).await.expect("an answer");
+        assert!(expected.map_or(matches!(ready, Ready::No(_)), |e| e == ready), "{state} {into} {head}: {ready:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_merge_github_says_it_didnt_make_is_an_error() {
     let server = FakeServer::start(|_, _| Reply::json(&json!({"merged": false, "sha": "c".repeat(40)}))).await;

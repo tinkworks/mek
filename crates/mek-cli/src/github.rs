@@ -14,7 +14,7 @@ use http::uri::{Authority, Scheme};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use mek_client::{ClientOptions, HttpClient, Response};
 use mek_core::clock::{SharedClock, lock};
-use mek_ux::landing;
+use mek_ux::landing::{self, Ready};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::sync::{Arc, Mutex};
@@ -377,6 +377,7 @@ impl GitHub {
                 _ => break,
             }
         }
+        let approvals = if pulls.len() > 1 { self.approvals(repo, &into).await? } else { 0 };
         let mut layers: Vec<Layer> = Vec::new();
         for pull in pulls {
             if !is_commit(&pull.head.sha) {
@@ -397,12 +398,31 @@ impl GitHub {
                 _ if one.draft => Some("it is a draft"),
                 Some("dirty") => Some("it conflicts with the branch it is on"),
                 Some("blocked") => Some("a rule of the branch it is on blocks it"),
+                // GitHub asks for reviews only once it is on the branch it lands on.
+                _ if approvals > 0 && pull.base.name != into => {
+                    let path = format!("/repos/{repo}/pulls/{}/reviews", pull.number);
+                    let reviews = self.whole("listing the reviews", &path, |page: Vec<ReviewAnswer>| page).await?;
+                    let who = |r: &'_ ReviewAnswer| r.user.as_ref().map_or_else(String::new, |user| user.login.clone());
+                    let named: Vec<(String, ReviewAnswer)> = reviews.into_iter().map(|r| (who(&r), r)).collect();
+                    let said = named.iter().map(|(who, r)| (who.as_str(), r.author_association.as_str(), r.state.as_str()));
+                    landing::unreviewed(approvals, said)
+                }
                 _ => None,
             };
             let (title, head, base) = (Text::line(&pull.title), Text::line(&pull.head.sha), Text::line(&pull.base.name));
             layers.push(Layer { number: pull.number, title, head, base, on_below, stuck });
         }
         Ok(Stack { into: Text::line(&into), layers, forks_above })
+    }
+
+    /// How many approvals `branch`'s rulesets require. What an older server or this token can't say, GitHub does once a
+    /// layer is on the branch ([`Backend::ready`]).
+    async fn approvals(&self, repo: &Repository, branch: &str) -> Result<u64, Error> {
+        let path = format!("/repos/{repo}/rules/branches/{}", encode(branch));
+        let rules = self.whole("reading the branch's rulesets", &path, |rules: Vec<RuleAnswer>| rules).await;
+        let rules = or_unknown("which reviews the branch requires", rules, &mut Vec::new())?;
+        let asked = rules.into_iter().filter(|rule| rule.kind == "pull_request").filter_map(|rule| rule.parameters);
+        Ok(asked.map(|parameters| parameters.required_approving_review_count).max().unwrap_or(0))
     }
 
     /// The checks that `branch` requires by its rulesets, and those by the older branch protection. A token
@@ -537,6 +557,17 @@ impl Backend for GitHub {
         Box::pin(async move {
             let body = serde_json::json!({ "base": into });
             self.send("moving the pull request", Method::PATCH, &format!("/repos/{repo}/pulls/{pull}"), &body).await.map(drop)
+        })
+    }
+
+    fn ready<'a>(&'a self, repo: &'a Repository, pull: u64, head: &'a str, into: &'a str) -> BoxFut<'a, Result<Ready, Error>> {
+        Box::pin(async move {
+            let what = "reading the pull request";
+            let now: StackPull = self.read(what, &self.get(what, &format!("/repos/{repo}/pulls/{pull}"), None).await?)?;
+            if now.state != "open" || now.head.sha != head || now.base.name != into {
+                return Ok(Ready::No("it isn't the one that was judged: it has new commits, or is closed or on another branch"));
+            }
+            Ok(landing::ready(now.mergeable_state.as_deref(), now.draft))
         })
     }
 
@@ -829,6 +860,21 @@ struct RuleAnswer {
 struct RuleParameters {
     #[serde(default)]
     required_status_checks: Vec<Required>,
+    #[serde(default)]
+    required_approving_review_count: u64,
+}
+
+#[derive(Deserialize)]
+struct ReviewAnswer {
+    user: Option<ReviewerAnswer>,
+    #[serde(default)]
+    author_association: String,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct ReviewerAnswer {
+    login: String,
 }
 
 /// A check that has to pass before a merge, and the app that has to post it, if that matters.

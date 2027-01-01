@@ -205,6 +205,7 @@ pub(crate) mod script {
     use crate::text::Text;
     use mek_core::clock::{Clock as _, Fake, lock};
     use mek_core::retry::Sleeper;
+    use mek_ux::landing::{self, Ready};
     use std::collections::VecDeque;
     use std::future::Future;
     use std::sync::{Arc, Mutex};
@@ -237,6 +238,9 @@ pub(crate) mod script {
         pub(crate) not_yet: Mutex<usize>,
         /// The pull requests whose merge GitHub refuses with a 409, as when a commit came after the judged one.
         pub(crate) fails: Vec<u64>,
+        /// The pull requests that a rule of the branch they land on blocks, and how often GitHub doesn't know yet.
+        pub(crate) blocks: Vec<u64>,
+        pub(crate) unsure: Mutex<usize>,
     }
 
     impl Script {
@@ -356,6 +360,18 @@ pub(crate) mod script {
 
         fn retarget<'a>(&'a self, _repo: &'a Repository, pull: u64, into: &'a str) -> BoxFut<'a, Result<(), Error>> {
             self.change(format!("retarget {pull} {into}"))
+        }
+
+        fn ready<'a>(&'a self, _repo: &'a Repository, pull: u64, _head: &'a str, _into: &'a str) -> BoxFut<'a, Result<Ready, Error>> {
+            let mut unsure = lock(&self.unsure);
+            let wait = *unsure > 0;
+            *unsure = unsure.saturating_sub(1);
+            let state = match () {
+                () if wait => "unknown",
+                () if self.blocks.contains(&pull) => "blocked",
+                () => "clean",
+            };
+            Box::pin(std::future::ready(Ok(landing::ready(Some(state), false))))
         }
 
         fn land<'a>(&'a self, _repo: &'a Repository, pull: u64, head: &'a str, next: Option<u64>) -> BoxFut<'a, Result<Text, Error>> {

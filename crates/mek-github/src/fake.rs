@@ -320,6 +320,9 @@ struct State {
     others: Vec<Value>,
     /// The checks the default branch's ruleset requires: each one's name, and its App when the rule names one.
     required: Vec<(String, Option<u64>)>,
+    /// How many approvals that ruleset requires, and the pull requests another rule of that branch blocks there.
+    approvals: u64,
+    blocked: Vec<u64>,
     /// Check suites and commit statuses as GitHub lists them, each with its `head_sha`.
     suites: Vec<Value>,
     statuses: Vec<Value>,
@@ -486,6 +489,16 @@ impl FakeGithub {
     /// The default branch's ruleset requires the check `name`, of the App `app` when it names one.
     pub fn require(&self, name: &str, app: Option<u64>) {
         lock(&self.state).required.push((name.to_owned(), app));
+    }
+
+    /// The default branch's ruleset requires this many approvals.
+    pub fn require_approvals(&self, approvals: u64) {
+        lock(&self.state).approvals = approvals;
+    }
+
+    /// A rule of the default branch blocks pull request `number`, which GitHub says only once it is on that branch.
+    pub fn blocked(&self, number: u64) {
+        lock(&self.state).blocked.push(number);
     }
 
     /// A check suite as GitHub lists them, with its `head_sha`.
@@ -1029,7 +1042,11 @@ impl State {
             "base": base,
             "merge_commit_sha": merge,
             "mergeable": mergeable,
-            "mergeable_state": if matches!(pull.merge, Merge::Conflict) { "dirty" } else { "unknown" },
+            "mergeable_state": match &pull.merge {
+                Merge::Conflict => "dirty",
+                _ if pull.target == DEFAULT_BRANCH && number.parse().is_ok_and(|n| self.blocked.contains(&n)) => "blocked",
+                _ => "clean",
+            },
             "labels": labels,
         });
         self.describe(number.parse().unwrap_or_default(), &mut answer);
@@ -1157,7 +1174,8 @@ impl State {
         if let Some(branch) = path.strip_prefix("/rules/branches/").and_then(|p| p.strip_suffix("?per_page=100")) {
             let checks: Vec<Value> = self.required.iter().map(|(name, app)| json!({"context": name, "integration_id": app})).collect();
             let rule = json!({"type": "required_status_checks", "parameters": {"required_status_checks": checks}});
-            let rules = if decoded(branch) == DEFAULT_BRANCH && !self.required.is_empty() { vec![rule] } else { Vec::new() };
+            let reviews = json!({"type": "pull_request", "parameters": {"required_approving_review_count": self.approvals}});
+            let rules = if decoded(branch) == DEFAULT_BRANCH { vec![rule, reviews] } else { Vec::new() };
             return Some(ok(&json!(rules)));
         }
         let (at, list) = path.strip_prefix("/commits/")?.strip_suffix("?per_page=100")?.split_once('/')?;
