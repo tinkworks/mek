@@ -143,7 +143,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            return mek.report(&broken(format!("{e:#}"), phases, &host)).await;
+            return mek.report(&broken(format!("{e:#}"), phases, &spec, &host)).await;
         }
     };
 
@@ -167,7 +167,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             Ok(proxy) => Some(proxy),
             Err(e) => {
                 let summary = format!("the remote cache's proxy didn't start: {e:#}");
-                return mek.report(&broken(summary, phases, &host)).await;
+                return mek.report(&broken(summary, phases, &spec, &host)).await;
             }
         },
         None => None,
@@ -184,7 +184,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     phases.run_ms = ms(running.elapsed());
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
-    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&host) }).await
+    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host) }).await
 }
 
 /// Hands the source in `src`, the home and, on a slot, its cache to the job's user; `root` is where a job with a handoff has
@@ -205,17 +205,21 @@ fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&P
 }
 
 /// The report of a job that couldn't run its command, and why.
-fn broken(summary: String, phases: Phases, host: &Host) -> Report {
-    Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(host) }
+fn broken(summary: String, phases: Phases, spec: &Spec, host: &Host) -> Report {
+    Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(spec, host) }
 }
 
 /// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume. What the job's commands
 /// left running there, such as Bazel's server, is ended first: the slot's next job waits until the machine has stopped, and
-/// a process with files open on the volume can hold up its unmount (#461).
-fn output_base(host: &Host) -> Option<bool> {
-    let cache = job_cache()?;
-    host.end_job_processes();
-    Some(room::has_output_base(&cache))
+/// a process with files open on the volume can hold up its unmount (#461). So it is for an archive's build and its shares on a
+/// machine with no volume (#407). Asked once [`handoff::after`] is done: its uploads have ended by then, and run as this
+/// program's user, not the job's.
+fn output_base(spec: &Spec, host: &Host) -> Option<bool> {
+    let cache = job_cache();
+    if cache.is_some() || spec.handoff.is_some() {
+        host.end_job_processes();
+    }
+    cache.map(|cache| room::has_output_base(&cache))
 }
 
 /// Runs what the job asks for, its command or its [`parts`]: how it ended, and how each part did.
