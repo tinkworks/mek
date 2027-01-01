@@ -2,7 +2,8 @@
 //! take doesn't add up, and none goes without its turn.
 //!
 //! A turn goes to the repository that had its last one the longest ago, and within a repository to the call that came
-//! first: a repository with many calls doesn't keep the others waiting for all of them.
+//! first: a repository with many calls doesn't keep the others waiting for all of them. Its own changes and its merge
+//! queue go before the pull requests from forks.
 
 use mek_core::clock::lock;
 use std::collections::BTreeMap;
@@ -10,8 +11,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// How long a call waits for its turn: longer than every run that mek looks at once (`MAX_LOOKING` in worker.rs, 24) takes
-/// to parse, each at its limit of 55 s. A job's two attempts stay within the two hours that a pipeline has.
+/// How long a call waits for its turn. A turn takes seconds, and about a minute and a half at the most: 30 s to read the
+/// files (`mirrored.rs`) and 55 s to parse them (`parser.rs`). So some 20 of the longest turns go by in this time, and that
+/// is fewer than there can be: mek looks at 24 runs at once, and each may have several calls. A call whose turn hasn't come
+/// says [`BUSY`]. A job's two attempts stay within the two hours that a pipeline has.
 pub(crate) const PATIENCE: Duration = Duration::from_mins(30);
 
 /// What a job says when its turn didn't come.
@@ -34,6 +37,8 @@ struct State {
 
 struct Waiting {
     repository: String,
+    /// Whether it goes before the repository's other calls.
+    first: bool,
     tell: oneshot::Sender<Turn>,
 }
 
@@ -73,8 +78,9 @@ impl Turns {
         Turns(Mutex::new(State { taken: false, count: 0, waiting: BTreeMap::new(), last: BTreeMap::new() }))
     }
 
-    /// Waits at most `patience` for the turn of a call for `repository`; `None` when it didn't come.
-    pub(crate) async fn turn(&'static self, repository: &str, patience: Duration) -> Option<Turn> {
+    /// Waits at most `patience` for the turn of a call for `repository`; `None` when it didn't come. Calls that go `first`
+    /// have theirs before the repository's others.
+    pub(crate) async fn turn(&'static self, repository: &str, first: bool, patience: Duration) -> Option<Turn> {
         let (listed, told) = {
             let mut state = lock(&self.0);
             if !state.taken {
@@ -83,7 +89,7 @@ impl Turns {
             }
             let (tell, told) = oneshot::channel();
             let at = state.next_count();
-            state.waiting.insert(at, Waiting { repository: repository.to_owned(), tell });
+            state.waiting.insert(at, Waiting { repository: repository.to_owned(), first, tell });
             (Listed(self, at), told)
         };
         let turn = tokio::time::timeout(patience, told).await.ok().and_then(Result::ok);
@@ -98,7 +104,7 @@ impl Turns {
     fn pass_on(&'static self) {
         let next = {
             let mut state = lock(&self.0);
-            let next = state.waiting.iter().min_by_key(|(at, call)| (state.last.get(&call.repository).copied(), **at));
+            let next = state.waiting.iter().min_by_key(|(at, call)| (state.last.get(&call.repository).copied(), !call.first, **at));
             let next = next.map(|(at, _)| *at).and_then(|at| state.waiting.remove(&at));
             match &next {
                 Some(call) => state.give(call.repository.clone()),
@@ -113,6 +119,15 @@ impl Turns {
     }
 }
 
+/// Does `work` on a task of its own, so that it goes on, and a turn it was given isn't left unused, while the run is at
+/// another job. It ends with the run. `None` when it stopped before its answer.
+pub(crate) async fn with_run<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Option<T> {
+    // Ends its task when it is dropped.
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(work);
+    task.join_next().await?.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,9 +137,10 @@ mod tests {
         Box::leak(Box::new(Turns::new()))
     }
 
-    /// Calls for `repositories`, in that order, each on a task that notes its turn and ends it.
+    /// Calls for `repositories`, in that order, each on a task that notes its turn and ends it. One that ends in `?` is a
+    /// fork's.
     async fn order_of(turns: &'static Turns, repositories: &[&'static str]) -> Vec<String> {
-        let first = turns.turn(repositories[0], PATIENCE).await.expect("free");
+        let first = turns.turn(repositories[0], true, PATIENCE).await.expect("free");
         let had = Arc::new(Mutex::new(Vec::new()));
         let calls: Vec<_> = repositories[1..]
             .iter()
@@ -132,7 +148,7 @@ mod tests {
             .map(|(n, &repository)| {
                 let had = Arc::clone(&had);
                 tokio::spawn(async move {
-                    let _turn = turns.turn(repository, PATIENCE).await.expect("its turn");
+                    let _turn = turns.turn(repository.trim_end_matches('?'), !repository.ends_with('?'), PATIENCE).await.expect("its turn");
                     lock(&had).push(format!("{repository}{n}"));
                 })
             })
@@ -161,14 +177,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_repositorys_own_changes_go_before_its_forks() {
+        assert_eq!(order_of(turns(), &["a", "a?", "a?", "a", "b?", "a"]).await, ["b?3", "a2", "a4", "a?0", "a?1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_call_gives_up_and_its_place_goes_to_nobody() {
         let turns = turns();
-        let first = turns.turn("a", PATIENCE).await.expect("free");
+        let first = turns.turn("a", true, PATIENCE).await.expect("free");
         let began = tokio::time::Instant::now();
-        assert!(turns.turn("b", PATIENCE).await.is_none(), "no second parse starts beside the first");
+        assert!(turns.turn("b", true, PATIENCE).await.is_none(), "no second parse starts beside the first");
         assert_eq!(began.elapsed(), PATIENCE);
         // A run that is dropped while it waits.
-        let waits = tokio::spawn(turns.turn("c", PATIENCE));
+        let waits = tokio::spawn(turns.turn("c", true, PATIENCE));
         while lock(&turns.0).waiting.is_empty() {
             tokio::task::yield_now().await;
         }
@@ -176,18 +197,18 @@ mod tests {
         assert!(waits.await.is_err_and(|error| error.is_cancelled()));
         assert!(lock(&turns.0).waiting.is_empty());
         drop(first);
-        drop(turns.turn("b", PATIENCE).await.expect("free"));
+        drop(turns.turn("b", true, PATIENCE).await.expect("free"));
     }
 
     /// The turn was given to a call whose run ended before it took it.
     #[tokio::test(start_paused = true)]
     async fn a_turn_that_nobody_took_goes_on() {
         let turns = turns();
-        let first = turns.turn("a", PATIENCE).await.expect("free");
-        let mut gone = Box::pin(turns.turn("b", PATIENCE));
+        let first = turns.turn("a", true, PATIENCE).await.expect("free");
+        let mut gone = Box::pin(turns.turn("b", true, PATIENCE));
         assert!(futures_util::poll!(&mut gone).is_pending());
         drop(first);
         drop(gone);
-        drop(turns.turn("a", Duration::ZERO).await.expect("free"));
+        drop(turns.turn("a", true, Duration::ZERO).await.expect("free"));
     }
 }

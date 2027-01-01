@@ -8,6 +8,7 @@
 //! server's environment, so none of its secrets.
 
 use crate::nagz::{Load, Merge};
+use crate::turns::{BUSY, PARSING, PATIENCE, with_run};
 use mek_core::clock::lock;
 use mek_runs::{Answer, Outcome};
 use mek_telemetry::metrics::{Metrics, Parsed};
@@ -33,8 +34,9 @@ pub struct Limits {
     pub wait: Duration,
 }
 
-/// Half the memory of the server's machine (fly.toml), and times that the others wait for their turn (`turns.rs`). mek's own 8.2 MiB of Rust takes 70 MB on one thread (peak resident size of an example that calls
-/// `nagz::lint` on this repository's files, release build on a Mac, 2027-01-01).
+/// Half the memory of the server's machine (fly.toml), and times that the others wait for their turn (`turns.rs`). mek's own 8.2 MiB of
+/// Rust takes 70 MB on one thread (peak resident size of an example that calls `nagz::lint` on this repository's files,
+/// release build on a Mac, 2027-01-01).
 pub const LIMITS: Limits = Limits { mib: 512, work: Duration::from_secs(45), wait: Duration::from_secs(55) };
 
 /// How often the process looks at what it took. It may pass a limit by what it takes between two looks.
@@ -188,6 +190,27 @@ impl From<String> for Unjudged {
     fn from(why: String) -> Self {
         Unjudged::Files(why)
     }
+}
+
+/// Does `work` for `repository` once it has its turn to parse, which it holds until the work ends; calls that go `first` have
+/// theirs before the repository's others.
+pub(crate) async fn in_turn(
+    repository: String,
+    first: bool,
+    work: impl FnOnce(&Running) -> Result<Answer, Unjudged> + Send + 'static,
+) -> Result<Answer, Unjudged> {
+    let stopped = |why: &str| Err(Unjudged::Stopped(why.to_owned()));
+    let parse = async move {
+        let running = Running::of(&repository);
+        let _ends = running.ends_with_run();
+        let Some(turn) = PARSING.turn(&repository, first, PATIENCE).await else { return stopped(BUSY) };
+        let done = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work(&running)
+        });
+        done.await.unwrap_or_else(|_| stopped("mek's parse stopped"))
+    };
+    with_run(parse).await.unwrap_or_else(|| stopped("mek's parse stopped"))
 }
 
 /// Why a parse gave no answer.

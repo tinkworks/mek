@@ -13,7 +13,7 @@ use crate::lock::findings;
 use crate::mirrored::Mirror;
 use crate::parser::Running;
 use crate::pipeline::{Context, digest, options_of};
-use crate::turns::{BUSY, PARSING, PATIENCE};
+use crate::turns::{BUSY, PARSING, PATIENCE, with_run};
 use mek_runs::{Answer, Inputs, Job, Kind, Outcome};
 use rune_a11y_lint::{Names, read_files, rules};
 use serde_json::{Map, Value, json};
@@ -44,8 +44,9 @@ const AT_ONCE: usize = 16;
 const MAX_LISTED: usize = 200;
 const MAX_ROOT: usize = 200;
 
-/// How long a call waits for the rules once it has its turn.
-const TIME_LIMIT: Duration = Duration::from_mins(1);
+/// How long a call waits for the rules once it has its turn: longer than the reads (`mirrored.rs`) and the parse
+/// (`parser.rs`) may take.
+const TIME_LIMIT: Duration = Duration::from_secs(90);
 
 /// The rules' stack: the reader lets through code nested 2,000 levels deep. Only what is used takes memory.
 const STACK: usize = 1 << 26;
@@ -135,11 +136,16 @@ pub(crate) fn lint(root: &str, files: Vec<(PathBuf, String)>) -> Result<Answer, 
 fn read_and_lint(running: &Running, mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Result<Answer, mek_runs::Error> {
     let mut files = Vec::with_capacity(wanted.len());
     let mut total = 0usize;
+    let unread = |error: mek_git::Error| unchecked(format!("the mirror couldn't read the files: {error}"));
+    let mut reading = match mirror.reading() {
+        Ok(reading) => reading,
+        Err(error) => return unread(error),
+    };
     for some in wanted.chunks(AT_ONCE) {
         let ids: Vec<&str> = some.iter().map(|(_, id)| id.as_str()).collect();
-        let blobs = match mirror.blobs(&ids, MAX_FILE) {
+        let blobs = match reading.blobs(&ids, MAX_FILE) {
             Ok(blobs) => blobs,
-            Err(error) => return unchecked(format!("the mirror couldn't read the files: {error}")),
+            Err(error) => return unread(error),
         };
         for ((path, _), blob) in some.iter().zip(blobs) {
             let bytes = match blob {
@@ -230,14 +236,16 @@ impl Context<'_> {
                 unchecked(format!("there are over {MAX_FILES} `.rs` files, the most mek reads for one call"))
             } else {
                 let repository = self.github.repository_name();
-                let running = Running::of(&repository);
-                let _ends = running.ends_with_run();
-                match PARSING.turn(&repository, PATIENCE).await {
-                    Some(turn) => {
-                        limited(turn, TIME_LIMIT, move || read_and_lint(&running, &mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
+                let first = self.goes_first();
+                let parse = async move {
+                    let running = Running::of(&repository);
+                    let _ends = running.ends_with_run();
+                    match PARSING.turn(&repository, first, PATIENCE).await {
+                        Some(turn) => limited(turn, TIME_LIMIT, move || read_and_lint(&running, &mirror, &root, &wanted)).await,
+                        None => Err(BUSY),
                     }
-                    None => unchecked(BUSY),
-                }
+                };
+                with_run(parse).await.unwrap_or(Err("mek's lint run stopped")).unwrap_or_else(unchecked)
             }
         } else {
             neutral("No mirror", &["mek keeps no mirror of this repository, and doesn't read its files one by one.".to_owned()])
@@ -329,13 +337,13 @@ mod tests {
     async fn the_turn_is_held_while_the_work_runs_even_after_mek_gave_up() {
         static ONE: crate::turns::Turns = crate::turns::Turns::new();
         let (end, ended) = std::sync::mpsc::channel::<()>();
-        let turn = ONE.turn("a", PATIENCE).await.expect("free");
+        let turn = ONE.turn("a", true, PATIENCE).await.expect("free");
         let slow = limited(turn, TIME_LIMIT, move || ended.recv().is_ok()).await;
         assert_eq!(slow, Err("the rules took too long on these files"));
-        assert!(ONE.turn("a", PATIENCE).await.is_none(), "nothing starts beside it");
+        assert!(ONE.turn("a", true, PATIENCE).await.is_none(), "nothing starts beside it");
         // On a clock that goes: the thread ends in its own time.
         tokio::time::resume();
         end.send(()).expect("the work still waits");
-        assert!(ONE.turn("a", PATIENCE).await.is_some(), "the work ends and gives it back");
+        assert!(ONE.turn("a", true, PATIENCE).await.is_some(), "the work ends and gives it back");
     }
 }
