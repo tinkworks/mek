@@ -405,6 +405,16 @@ impl<H: Http> FlyProvider<H> {
         mek_core::clock::lock(&self.gates).entry(id.0.clone()).or_default().clone()
     }
 
+    /// Frees the slot or the spare whose machine is `id`.
+    fn free(&self, id: &MachineId) {
+        if let Some((slots, taken)) = self.slots.as_ref().and_then(|s| Some((s, s.of_machine(&id.0)?))) {
+            slots.release(&taken, false);
+        }
+        if let Some((spares, taken)) = self.spares.as_ref().and_then(|s| Some((s, s.of_machine(&id.0)?))) {
+            spares.release(&taken, false);
+        }
+    }
+
     /// What `m` is doing about `job`.
     fn work(&self, m: &Machine, job: &str) -> Result<Work, ProviderError> {
         let state = m.state();
@@ -926,12 +936,7 @@ impl<H: Http> Provider for FlyProvider<H> {
         check_id(id)?;
         // A slot's machine stops itself after its job; the slot is free for the next one, which waits for it.
         let record = self.slots.as_ref().and_then(|s| s.to_record(&id.0));
-        if let Some((slots, taken)) = self.slots.as_ref().and_then(|s| Some((s, s.of_machine(&id.0)?))) {
-            slots.release(&taken, false);
-        }
-        if let Some((spares, taken)) = self.spares.as_ref().and_then(|s| Some((s, s.of_machine(&id.0)?))) {
-            spares.release(&taken, false);
-        }
+        self.free(id);
         let path = format!("/{id}/stop");
         let stop = self.call(Method::POST, &path, None);
         let recorded = async {
@@ -1009,6 +1014,33 @@ impl<H: Http> List for FlyProvider<H> {
             Err(ProviderError::Unknown(_)) => Ok(so_far),
             Err(e) => Err(e),
         }
+    }
+
+    /// The slot is free before the stop, so that the next job waits for nothing but the machine. Behind the gate no job of
+    /// this mek starts on it between the look and the stop, nor before its cost is read.
+    async fn leave(&self, id: &MachineId, job: &str) -> Result<Option<Cents>, ProviderError> {
+        check_id(id)?;
+        self.free(id);
+        let _gate = self.gate(id).lock_owned().await;
+        let m = self.get(id).await?;
+        // The seat is the last job mek started there; a label can fail to go on, and then names the job before.
+        let seat = self.seats.as_ref().and_then(|(board, _)| board.seat_of(&m.id));
+        if seat.as_deref().or(m.metadata(JOB_KEY)) != Some(job) {
+            return Ok(None);
+        }
+        let record = async {
+            if let Some(holds) = self.slots.as_ref().and_then(|s| s.to_record(&id.0)) {
+                self.record_output_base(id, holds).await;
+            }
+        };
+        if m.state() == State::Stopped {
+            record.await;
+            return Ok(Some(self.cost_so_far(&m)?));
+        }
+        // Whatever it answers, the get below says what came of it.
+        let path = format!("/{id}/stop");
+        let (_, ()) = tokio::join!(self.call(Method::POST, &path, None), record);
+        Ok(Some(self.cost_so_far(&self.get(id).await?)?))
     }
 }
 
@@ -1592,6 +1624,67 @@ mod tests {
         drop(starting);
         fly.answer(200, machine("stopped", json!([])));
         assert_eq!(end.await, Ok(Work::Over { cost: Cents::ZERO, stopped: false }));
+    }
+
+    /// A machine of the slot, in `state`, labeled for `job`, that started 30 minutes ago.
+    fn slot_of(state: &str, job: &str) -> serde_json::Value {
+        let mut m = slot_machine(state);
+        m["config"]["metadata"][JOB_KEY] = json!(job);
+        m["config"]["guest"] = json!({ "cpu_kind": "performance", "cpus": 2, "memory_mb": 4096 });
+        m["events"] = json!([{ "type": "start", "timestamp": (T0 - 1_800) * 1_000 }]);
+        m
+    }
+
+    struct Seated {
+        fly: Arc<Fly>,
+        p: FlyProvider<Arc<Fly>>,
+        slots: Arc<Slots>,
+        board: Arc<crate::board::Board>,
+        id: MachineId,
+    }
+
+    /// The slot with job `run1-linux` on its machine, and the board whose seats say so.
+    fn seated_slot() -> Seated {
+        let (fly, _, p, slots) = slotted();
+        let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+        let p = p.with_seats(board.clone(), "https://mek.example");
+        let taken = slots.take("o/r").expect("free");
+        let id = MachineId("5683d920b1e08e".to_owned());
+        slots.placed(&taken, &id.0);
+        board.seat(&id.0, "run1-linux");
+        Seated { fly, p, slots, board, id }
+    }
+
+    /// #408: a job's slot is free before its machine has stopped, so the run's next job can start there first. The stop
+    /// that comes late is not for that job, and its run is not the old job's to pay.
+    #[tokio::test]
+    async fn leaving_a_slot_the_next_job_has_taken_neither_stops_nor_prices_it() {
+        let Seated { fly, p, slots, board, id } = seated_slot();
+        let gate = p.gate(&id).lock_owned().await;
+        let mut leave = std::pin::pin!(p.leave(&id, "run1-linux"));
+        assert!(futures_now(leave.as_mut()).is_none());
+        assert!(slots.of_machine(&id.0).is_none(), "the slot is free at once");
+        assert_eq!(paths(&fly), Vec::<String>::new(), "no stop while a job starts there");
+        // The next job starts; its label isn't on yet.
+        board.seat(&id.0, "run1-test");
+        drop(gate);
+        fly.answer(200, slot_of("started", "run1-linux"));
+        assert_eq!(leave.await, Ok(None));
+        assert_eq!(paths(&fly), ["GET /5683d920b1e08e"]);
+    }
+
+    /// Its own machine is asked to stop and priced, also when the job's label never went on.
+    #[tokio::test]
+    async fn leaving_a_jobs_own_machine_stops_and_prices_it() {
+        for label in ["run1-linux", "run0-linux"] {
+            let Seated { fly, p, slots, board: _board, id } = seated_slot();
+            fly.answer(200, slot_of("started", label));
+            fly.answer(200, json!({}));
+            fly.answer(200, slot_of("stopping", label));
+            assert_eq!(p.leave(&id, "run1-linux").await, Ok(Some(Cents(5))), "{label}");
+            assert_eq!(paths(&fly), ["GET /5683d920b1e08e", "POST /5683d920b1e08e/stop", "GET /5683d920b1e08e"]);
+            assert!(slots.of_machine(&id.0).is_none());
+        }
     }
 
     /// What `f` gives if it needn't wait.
@@ -2360,6 +2453,7 @@ mod tests {
             spec,
             pool: pooled("x").pool,
             key: Some("k".to_owned()),
+            reported: None,
         };
         // On a clean machine it would wait for a report that never comes.
         let _ = tokio::time::timeout(Duration::from_secs(60), d.run(request)).await;
@@ -2454,6 +2548,7 @@ mod tests {
                 spec: spec(""),
                 pool: None,
                 key: Some("k".to_owned()),
+                reported: None,
             };
             let ran = tokio::time::timeout(Duration::from_secs(60), d.run(request)).await;
             assert!(ran.is_ok(), "it waits for a report that can't come");

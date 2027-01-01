@@ -791,8 +791,8 @@ So a deploy asks little of that builder:
   took 4 min 8 s on `ubuntu-latest` (4 vCPUs) at 916e314, and 2 min 30 s over the target directory of 25 merges before
   (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). No cache is kept: GitHub's 10 GB for the
   repository are full of CI's. The compiler runs in a container that has the source read-only and nothing else of the job, because a
-  dependency's build script must not reach the deploy token. When this build fails, the builder compiles mek as before, and
-  once: the two Dockerfiles' `build` stages are the same.
+  dependency's build script must not reach the deploy token. When this build fails, the run says so
+  in a warning, and the builder compiles mek as before, and once: the two Dockerfiles' `build` stages are the same.
 - **The web app is built only when it changed** ([below](#the-web-apps-build)). It is still built on Fly's builder, and is now
   most of what that does.
 
