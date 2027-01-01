@@ -3,7 +3,9 @@
 //! ids: the next id is the last one's and one more, which no other writer can see before.
 
 use crate::store::may_release;
-use crate::{Ask, By, Claim, Event, MAX_CLAIMS, MAX_PAGE, NewClaim, NewEvent, Page, Store, StoreError, Subject, repository};
+use crate::{
+    Ask, By, Caps, Claim, Event, MAX_CLAIMS, MAX_PAGE, MAX_PAGE_BYTES, NewClaim, NewEvent, Page, Store, StoreError, Subject, repository,
+};
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -17,6 +19,7 @@ const CLAIM: &str = "id, subject, note, agent, person, grant_name, at_ms, until_
 
 pub struct PgStore {
     pool: Pool,
+    caps: Caps,
 }
 
 fn store(e: impl std::fmt::Display) -> StoreError {
@@ -67,18 +70,24 @@ async fn hold(tx: &Transaction<'_>, scope: &Scope) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Appends `event`, under the repository's lock.
-async fn append(tx: &Transaction<'_>, event: &NewEvent) -> Result<Event, StoreError> {
+/// Appends `event` and drops the oldest past `caps`, under the repository's lock. The new event always stays, so
+/// the last id does too, and none is used again.
+async fn append(tx: &Transaction<'_>, event: &NewEvent, caps: Caps) -> Result<Event, StoreError> {
     let (owner, name) = names(&event.scope)?;
-    let last: i64 = tx
-        .query_one("SELECT coalesce(max(id), 0) FROM mek_agent_event WHERE tenant = $1 AND repository = $2", &[&owner, &name])
+    let last = tx
+        .query_opt(
+            "SELECT id, total_bytes FROM mek_agent_event WHERE tenant = $1 AND repository = $2 ORDER BY id DESC LIMIT 1",
+            &[&owner, &name],
+        )
         .await
-        .map_err(store)?
-        .get(0);
+        .map_err(store)?;
+    let (last, before): (i64, i64) = last.map_or((0, 0), |row| (row.get(0), row.get(1)));
+    let bytes = big(event.bytes())?;
+    let total = before.checked_add(bytes).ok_or_else(|| store("the log's bytes ran out"))?;
     let id = last.checked_add(1).ok_or_else(|| store("ids ran out"))?;
     tx.execute(
-        "INSERT INTO mek_agent_event (tenant, repository, id, at_ms, agent, person, grant_name, kind, about, detail) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO mek_agent_event (tenant, repository, id, at_ms, agent, person, grant_name, kind, about, detail, bytes, \
+         total_bytes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         &[
             &owner,
             &name,
@@ -90,7 +99,18 @@ async fn append(tx: &Transaction<'_>, event: &NewEvent) -> Result<Event, StoreEr
             &event.kind.as_str(),
             &event.about,
             &event.detail.to_string(),
+            &bytes,
+            &total,
         ],
+    )
+    .await
+    .map_err(store)?;
+    // What is left of the log once an event goes is the total less the total up to it, so an event goes while the
+    // log without the ones before it is still over.
+    let (gone, over) = (id.saturating_sub(big(caps.events)?), total.saturating_sub(big(caps.bytes)?));
+    tx.execute(
+        "DELETE FROM mek_agent_event WHERE tenant = $1 AND repository = $2 AND id < $3 AND (id <= $4 OR total_bytes - bytes < $5)",
+        &[&owner, &name, &id, &gone, &over],
     )
     .await
     .map_err(store)?;
@@ -108,7 +128,11 @@ async fn held(tx: &Transaction<'_>, scope: &Scope, subject: &Subject, id: u64, n
 
 impl PgStore {
     pub fn new(pool: Pool) -> Self {
-        PgStore { pool }
+        PgStore::with_caps(pool, Caps::SERVER)
+    }
+
+    pub fn with_caps(pool: Pool, caps: Caps) -> Self {
+        PgStore { pool, caps }
     }
 }
 
@@ -137,7 +161,7 @@ impl Store for PgStore {
             if usize::try_from(count).map_err(store)? >= MAX_CLAIMS {
                 return Err(StoreError::Full);
             }
-            let taken = new.held(append(&tx, &new.event()).await?.id);
+            let taken = new.held(append(&tx, &new.event(), self.caps).await?.id);
             tx.execute(
                 "INSERT INTO mek_agent_claim (tenant, repository, subject, id, note, agent, person, grant_name, at_ms, until_ms) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
@@ -208,7 +232,7 @@ impl Store for PgStore {
             if !may_release(&claim, by, any) {
                 return Err(StoreError::NotYours);
             }
-            append(&tx, &claim.released(scope, by, now_ms)).await?;
+            append(&tx, &claim.released(scope, by, now_ms), self.caps).await?;
             tx.execute(
                 "DELETE FROM mek_agent_claim WHERE tenant = $1 AND repository = $2 AND subject = $3",
                 &[&owner, &name, &subject.as_str()],
@@ -235,7 +259,7 @@ impl Store for PgStore {
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
             hold(&tx, &event.scope).await?;
-            let kept = append(&tx, event).await?;
+            let kept = append(&tx, event, self.caps).await?;
             tx.commit().await.map_err(store)?;
             Ok(kept)
         })
@@ -253,23 +277,37 @@ impl Store for PgStore {
                 .map_err(store)?
                 .get(0);
             let (after, rows) = (big(ask.after)?, i64::try_from(limit).map_err(store)?);
+            let most = big(MAX_PAGE_BYTES)?;
             let kind = ask.kind.map(crate::Kind::as_str);
-            let mut sql = "SELECT id, at_ms, agent, person, grant_name, kind, about, detail FROM mek_agent_event \
-                           WHERE tenant = $1 AND repository = $2 AND id > $3 AND id <= $4"
-                .to_owned();
-            let mut with: Vec<&(dyn ToSql + Sync)> = vec![&owner, &name, &after, &end, &rows];
+            let mut which = "tenant = $1 AND repository = $2 AND id > $3 AND id <= $4".to_owned();
+            let mut with: Vec<&(dyn ToSql + Sync)> = vec![&owner, &name, &after, &end, &rows, &most];
             for (column, value) in
                 [("kind", kind.as_ref().map(|k| k as &(dyn ToSql + Sync))), ("about", ask.about.as_ref().map(|a| a as _))]
             {
                 if let Some(value) = value {
                     with.push(value);
-                    sql += &format!(" AND {column} = ${}", with.len());
+                    which += &format!(" AND {column} = ${}", with.len());
                 }
             }
-            sql += " ORDER BY id LIMIT $5";
+            // The sizes decide how many events fit, and only those events' text is read.
+            let sql = format!(
+                "SELECT e.id, e.at_ms, e.agent, e.person, e.grant_name, e.kind, e.about, e.detail, fits.matched FROM \
+                 (SELECT id, bytes, CAST(sum(bytes) OVER (ORDER BY id) AS bigint) AS size, count(*) OVER () AS matched FROM \
+                 (SELECT id, bytes FROM mek_agent_event WHERE {which} ORDER BY id LIMIT $5) AS first) AS fits \
+                 JOIN mek_agent_event AS e ON e.tenant = $1 AND e.repository = $2 AND e.id = fits.id \
+                 WHERE fits.size <= $6 OR fits.size = fits.bytes ORDER BY e.id"
+            );
             let found = client.query(&sql, &with).await.map_err(store)?;
-            let events = found.iter().map(event).collect::<Result<_, _>>()?;
-            Ok(Page::of(events, limit, u64::try_from(end).map_err(store)?))
+            let matched = found.first().map_or(0, |row| row.get::<_, i64>("matched"));
+            let events = found.iter().map(event).collect::<Result<Vec<_>, _>>()?;
+            let more = matched >= rows || usize::try_from(matched).map_err(store)? > events.len();
+            // The oldest last: an event dropped since the end was read is told as missed, never passed over.
+            let oldest: i64 = client
+                .query_one("SELECT coalesce(min(id), 0) FROM mek_agent_event WHERE tenant = $1 AND repository = $2", &[&owner, &name])
+                .await
+                .map_err(store)?
+                .get(0);
+            Ok(Page::of(events, more, ask.after, u64::try_from(oldest).map_err(store)?, u64::try_from(end).map_err(store)?))
         })
     }
 }

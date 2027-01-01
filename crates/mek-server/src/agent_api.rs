@@ -4,6 +4,7 @@
 //! Under `/api/repos/{owner}/{repo}/agents/`, for a repository mek serves:
 //!
 //! - `GET events?after=N`: the log from `N` on, oldest first, and `next` to ask from (`&limit=`, `&kind=`, `&about=`).
+//!   `missed` says that events after `N` are no longer kept ([`mek_agents::Caps`]).
 //! - `GET claims`: the claims held now.
 //! - `PUT claims/{subject}` with `{"minutes": 30, "note": "..."}`: take it (201), or a 409 that names who holds it;
 //!   with `{"minutes": 30, "claim": ID}`, renew one's own (200). `DELETE claims/{subject}?claim=ID`: release it.
@@ -13,7 +14,8 @@
 //!
 //! Every route checks its bearer token first, against `MEK_API_TOKENS`; without that secret the routes aren't
 //! registered. Who did something is the token's holder, never what the request says: an agent for its person under
-//! its grant, `agents:write`, or a person with `write` or more, whom `x-mek-acting-as: agent` makes their agent. Text is
+//! its grant, `agents:write`, or a person with `write` or more, whom `x-mek-acting-as: agent` makes their agent.
+//! `"agent": null` says only that a person's token was used without that header, not that a human was there. Text is
 //! cleaned, and refused if erk finds a secret in it. Nothing posted here decides a check or a merge.
 //!
 //! Nothing here runs on a timer: a claim lapses by being read later. An agent that asks for events again with
@@ -46,7 +48,7 @@ mod heads;
 mod tests;
 
 /// The largest body read.
-const MAX_BODY: usize = 256 << 10;
+const MAX_BODY: usize = 128 << 10;
 
 /// The agent that asks with its person's token, as the settings routes name it.
 const ACTING_AGENT: &str = "mek";
@@ -175,22 +177,26 @@ impl Asked<'_> {
 
     /// Refuses text that holds a secret (422), or that can't be scanned (503). Both as it was sent and as it would
     /// be kept: cleaning joins the lines of a key, and takes out what may hide one.
-    fn scan(&self, sent: &str, kept: &str) -> Result<(), Response> {
-        match self.api.scan.scan(format!("{sent}\n{kept}").as_bytes()) {
-            Ok(report) if report.is_empty() => Ok(()),
-            Ok(_) => Err(refuse(
+    /// On a thread of its own, as it takes a while for a long text.
+    async fn scan(&self, sent: &str, kept: &str) -> Result<(), Response> {
+        let (scan, text) = (self.api.scan.clone(), format!("{sent}\n{kept}"));
+        match tokio::task::spawn_blocking(move || scan.scan(text.as_bytes()).map(|report| report.is_empty())).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "secret",
                 "the text holds what looks like a secret, so nothing was kept. Remove it and send it again",
             )),
-            Err(_) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "scan_failed", "the text couldn't be scanned, so nothing was kept")),
+            Ok(Err(_)) | Err(_) => {
+                Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "scan_failed", "the text couldn't be scanned, so nothing was kept"))
+            }
         }
     }
 
     /// Records the event made of `sent`, once scanned, and answers it.
     async fn record(&self, sent: &str, event: Result<NewEvent, Refused>) -> Result<Response, Response> {
         let event = event.map_err(|e| bad(&e))?;
-        self.scan(sent, &event.text())?;
+        self.scan(sent, &event.text()).await?;
         let store = self.api.store.clone();
         let kept = self.write(async move { store.record(&event).await }).await?;
         tracing::info!(scope = %self.scope, by = %self.by, kind = kept.kind, about = kept.about, "an agent's word was kept");
@@ -271,16 +277,16 @@ async fn events(
     let asked = ask(&s, &headers, &owner, &repo, Action::ReadAgents)?;
     let wanted = wanted(query.as_deref())?;
     let heads = &asked.api.heads;
-    let (found, next) = if heads.ends_at(&asked.scope, wanted.after) {
-        (Vec::new(), wanted.after)
+    let (found, next, missed) = if heads.ends_at(&asked.scope, wanted.after) {
+        (Vec::new(), wanted.after, false)
     } else {
         let reading = heads.reading(&asked.scope);
         let page = asked.api.store.events(&asked.scope, &wanted).await.map_err(|e| failed(&e))?;
         heads.read(&asked.scope, &reading, page.end);
-        (page.events, page.next)
+        (page.events, page.next, page.missed)
     };
     let found: Vec<JsonValue> = found.iter().map(shown).collect();
-    Ok(Json(json!({ "scope": asked.scope.to_string(), "note": NOTE, "events": found, "next": next })).into_response())
+    Ok(Json(json!({ "scope": asked.scope.to_string(), "note": NOTE, "events": found, "next": next, "missed": missed })).into_response())
 }
 
 /// `GET .../agents/claims`.
@@ -325,8 +331,10 @@ async fn claim(
         let renewed = store.renew(&asked.scope, &subject, id, &asked.by, now, until).await.map_err(|e| failed(&e))?;
         return Ok(Json(shown_claim(&renewed)).into_response());
     }
+    // The subject is kept, shown and logged as the note is.
+    let kept_subject = subject.as_str().to_owned();
     let new = NewClaim::new(asked.scope.clone(), subject, &sent.note, sent.minutes, asked.by.clone(), now).map_err(|e| bad(&e))?;
-    asked.scan(&texts, new.note())?;
+    asked.scan(&texts, &format!("{kept_subject}\n{}", new.note())).await?;
     let taken = asked.write(async move { store.take(&new).await }).await?;
     tracing::info!(scope = %asked.scope, by = %asked.by, subject = taken.subject, id = taken.id, "a claim was taken");
     Ok((StatusCode::CREATED, Json(shown_claim(&taken))).into_response())

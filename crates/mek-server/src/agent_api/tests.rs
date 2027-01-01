@@ -257,6 +257,7 @@ async fn bad_input_is_refused_and_nothing_kept() {
     // In pieces, so that no one place in this file reads as a key.
     let secret =
         ["-----BEGIN RSA ", "PRIVATE KEY-----\n", &"MIIEpAIBAAKCAQEA7bq9".repeat(8), "\n-----END RSA ", "PRIVATE KEY-----"].concat();
+    let token = ["do", "p_v1_", &"3f9a1c7e5b2d8046".repeat(4)].concat();
     let verdict = |name: &str, conclusion: &str, summary: &str| {
         json!({ "commit": commit(), "name": name, "conclusion": conclusion, "summary": summary }).to_string()
     };
@@ -268,6 +269,7 @@ async fn bad_input_is_refused_and_nothing_kept() {
         ("PUT", "claims/a", r#"{"by":"someone"}"#.into(), 400),
         ("PUT", "claims/a", r#"{"claim":1,"note":"x"}"#.into(), 400),
         ("PUT", "claims/a", json!({ "note": secret }).to_string(), 422),
+        ("PUT", &format!("claims/{token}"), "{}".into(), 422),
         ("DELETE", "claims/a", String::new(), 400),
         ("DELETE", "claims/a?claim=x", String::new(), 400),
         ("POST", "verdicts", large, 413),
@@ -285,7 +287,7 @@ async fn bad_input_is_refused_and_nothing_kept() {
     ] {
         let (status, answer) = app.call(method, path, FIXER, &body).await;
         assert_eq!(status, expected, "{method} {path}: {answer}");
-        assert!(!answer.to_string().contains("MIIEpAIBAAKCAQEA"), "{path} repeats a secret");
+        assert!(!answer.to_string().contains("MIIEpAIBAAKCAQEA") && !answer.to_string().contains(&token), "{path} repeats a secret");
     }
     assert_eq!(app.asked(), 0);
 }

@@ -8,6 +8,23 @@ pub const MAX_PAGE: usize = 100;
 /// The most claims held at once in a repository.
 pub const MAX_CLAIMS: usize = 200;
 
+/// The most bytes of events one read returns, as [`Caps::bytes`] counts them; a page has one event at least.
+pub const MAX_PAGE_BYTES: u64 = 256 << 10;
+
+/// How much of a repository's log is kept. Past either, the oldest events go in the write that adds one, never
+/// the new one, and no id is used again. mek serves the repositories it is set up for and no other, so a tenant
+/// keeps no more than this for each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    pub events: u64,
+    /// Of an event's text and about 200 more each. At least [`crate::MAX_EVENT_BYTES`].
+    pub bytes: u64,
+}
+
+impl Caps {
+    pub const SERVER: Caps = Caps { events: 10_000, bytes: 16 << 20 };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     /// Someone holds it: the claim they have.
@@ -35,7 +52,7 @@ pub struct Ask {
     pub limit: usize,
 }
 
-/// A page of a repository's log, oldest first.
+/// A page of a repository's log, oldest first: at most [`MAX_PAGE`] events and [`MAX_PAGE_BYTES`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub events: Vec<Event>,
@@ -43,18 +60,21 @@ pub struct Page {
     pub next: u64,
     /// The log's last id when this was read.
     pub end: u64,
+    /// Whether events after the id asked from were dropped ([`Caps`]) before they were read here.
+    pub missed: bool,
 }
 
 impl Page {
-    /// The page `events` are, read with `limit` from a log that ends at `end`.
-    pub(crate) fn of(events: Vec<Event>, limit: usize, end: u64) -> Page {
-        let next = events.last().filter(|_| events.len() >= limit).map_or(end, |e| e.id);
-        Page { events, next, end }
+    /// The page `events` are, read after `after` from a log of `oldest` to `end`; `more`: others matched.
+    pub(crate) fn of(events: Vec<Event>, more: bool, after: u64, oldest: u64, end: u64) -> Page {
+        let next = events.last().filter(|_| more).map_or(end, |e| e.id);
+        Page { events, next, end, missed: after < oldest.saturating_sub(1) }
     }
 }
 
 /// Where claims and events are kept. Every write to a repository happens as one, one after the other, so its
-/// events' ids have no gap and become visible in order: a reader that asks from [`Page::next`] misses none.
+/// events' ids have no gap and become visible in order: a reader that asks from [`Page::next`] misses none, and is
+/// told when it was so far behind that the log no longer holds the next ([`Page::missed`]).
 /// Nothing here looks at a clock or runs on a timer: a claim lapses by being read later.
 pub trait Store: Send + Sync {
     /// Takes the claim and records [`Kind::ClaimTaken`], unless someone, the same agent included, holds the

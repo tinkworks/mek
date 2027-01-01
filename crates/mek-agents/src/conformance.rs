@@ -1,14 +1,18 @@
 //! The [`Store`] contract, for the memory store and, in the e2e suite, Postgres. Each part uses repositories of
-//! its own; together they expect an empty store.
+//! its own; together they expect an empty store with [`SMALL`] caps.
 #![expect(clippy::arithmetic_side_effects, reason = "small numbers in tests")]
 
 use crate::{
-    Ask, By, Claim, Conclusion, Decision, Finding, Kind, MAX_CLAIMS, MAX_PAGE, NewClaim, Review, Store, StoreError, Subject, Verdict,
+    Ask, By, Caps, Claim, Conclusion, Decision, Finding, Kind, MAX_CLAIMS, MAX_EVENT_BYTES, MAX_FINDING, MAX_FINDINGS, MAX_PAGE,
+    MAX_PAGE_BYTES, NewClaim, Review, Store, StoreError, Subject, Verdict,
 };
 use mek_settings::store::Scope;
 use serde_json::json;
 
 const MINUTE: u64 = 60_000;
+
+/// Caps quick to fill, with room for more than a page's bytes.
+pub const SMALL: Caps = Caps { events: 20, bytes: 2 * MAX_PAGE_BYTES };
 
 fn repository(name: &str) -> Scope {
     Scope::repository("acme", name).expect("a repository")
@@ -41,6 +45,8 @@ pub async fn run(store: &dyn Store) {
     only_the_holder_renews_and_their_person_releases(store).await;
     a_repository_holds_so_many_claims(store).await;
     events_are_read_in_order_by_page_and_filter(store).await;
+    the_oldest_events_go_past_the_caps_and_no_id_comes_back(store).await;
+    a_page_has_so_many_bytes(store).await;
 }
 
 pub async fn one_holder_at_a_time_until_it_lapses(store: &dyn Store) {
@@ -148,4 +154,72 @@ pub async fn events_are_read_in_order_by_page_and_filter(store: &dyn Store) {
     assert_eq!(ids(Ask { about: Some("pull-12".into()), ..all() }).await, (vec![3], 3));
     assert_eq!(ids(Ask { kind: Some(Kind::Verdict), about: Some("pull-12".into()), ..all() }).await, (vec![], 3));
     assert_eq!(store.events(&repository("quiet"), &all()).await.expect("events").end, 0, "another repository's are its own");
+}
+
+/// Posts a verdict, as small as they come.
+async fn small(store: &dyn Store, scope: &Scope) -> u64 {
+    let verdict = Verdict::new(&"c3".repeat(20), "x", Conclusion::Pass, "").expect("a verdict");
+    store.record(&verdict.event(scope.clone(), person("alice"), 1).expect("an event")).await.expect("recorded").id
+}
+
+/// Posts a review of about 50 KB, on pull request `pull`.
+async fn large(store: &dyn Store, scope: &Scope, pull: u32) -> u64 {
+    let finding = Finding::new("a", None, false, &"x".repeat(MAX_FINDING)).expect("a finding");
+    let review = Review::new(pull, &"c3".repeat(20), Decision::Comment, "", vec![finding; MAX_FINDINGS]).expect("a review");
+    store.record(&review.event(scope.clone(), person("alice"), 1).expect("an event")).await.expect("recorded").id
+}
+
+pub async fn the_oldest_events_go_past_the_caps_and_no_id_comes_back(store: &dyn Store) {
+    let read = async |scope: &Scope, after: u64| {
+        let page = store.events(scope, &Ask { after, ..all() }).await.expect("events");
+        (page.events.first().map(|e| e.id), page.end, page.missed)
+    };
+    let (many, other) = (repository("many"), repository("many-other"));
+    small(store, &other).await;
+    for n in 1..=SMALL.events {
+        assert_eq!(small(store, &many).await, n);
+    }
+    assert_eq!(read(&many, 0).await, (Some(1), SMALL.events, false), "full, and none gone");
+    for n in 1..=3 {
+        assert_eq!(small(store, &many).await, SMALL.events + n, "ids go on");
+    }
+    let end = SMALL.events + 3;
+    assert_eq!(read(&many, 0).await, (Some(4), end, true), "a reader from the start is told");
+    assert_eq!(read(&many, 2).await, (Some(4), end, true), "3 is gone");
+    assert_eq!(read(&many, 3).await, (Some(4), end, false));
+    assert_eq!(read(&other, 0).await, (Some(1), 1, false), "another repository's stay");
+
+    let heavy = repository("heavy");
+    let events = SMALL.events;
+    for n in 1..events {
+        assert_eq!(large(store, &heavy, 1).await, n);
+    }
+    let (mut after, mut held) = (0, 0);
+    loop {
+        let page = store.events(&heavy, &Ask { after, ..all() }).await.expect("events");
+        held += page.events.iter().map(|e| u64::try_from(e.detail.to_string().len()).expect("a size")).sum::<u64>();
+        after = page.next;
+        if after == page.end {
+            break;
+        }
+    }
+    let one = u64::try_from(MAX_EVENT_BYTES).expect("a size");
+    assert!(held <= SMALL.bytes && held > SMALL.bytes - 2 * one, "{held} bytes held");
+}
+
+pub async fn a_page_has_so_many_bytes(store: &dyn Store) {
+    let here = repository("pages");
+    for pull in 1..=7 {
+        large(store, &here, pull).await;
+    }
+    let read = async |ask: Ask| {
+        let page = store.events(&here, &ask).await.expect("events");
+        let bytes: usize = page.events.iter().map(|e| e.detail.to_string().len()).sum();
+        assert!(u64::try_from(bytes).is_ok_and(|n| n <= MAX_PAGE_BYTES), "{bytes} bytes in a page");
+        (page.events.iter().map(|e| e.id).collect::<Vec<_>>(), page.next)
+    };
+    assert_eq!(read(all()).await, (vec![1, 2, 3, 4], 4), "what fits, and where to go on");
+    assert_eq!(read(Ask { after: 4, ..all() }).await, (vec![5, 6, 7], 7));
+    assert_eq!(read(Ask { about: Some("pull-7".into()), ..all() }).await, (vec![7], 7));
+    assert_eq!(read(Ask { kind: Some(Kind::Review), after: 1, ..all() }).await, (vec![2, 3, 4, 5], 5));
 }

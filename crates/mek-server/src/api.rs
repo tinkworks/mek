@@ -459,8 +459,12 @@ async fn arrived(mut req: Request) -> Request {
     req
 }
 
-/// The address a request is logged with. Under `/auth/` without its query: GitHub sends a sign-in's code there.
+/// The address a request is logged with. Under `/auth/` without its query: GitHub sends a sign-in's code there. Of
+/// the agents' routes only which one: a claim's subject is text someone wrote, and it isn't scanned for secrets yet.
 fn logged(uri: &axum::http::Uri) -> String {
+    if let Some((repository, route)) = uri.path().split_once("/agents/").filter(|(before, _)| before.starts_with("/api/repos/")) {
+        return format!("{repository}/agents/{}", route.split('/').next().unwrap_or_default());
+    }
     if uri.path().starts_with("/auth/") { uri.path().to_owned() } else { uri.to_string() }
 }
 
@@ -1033,5 +1037,15 @@ mod tests {
         for made_up in ["AAA", "BBB", "/x1", "/x2"] {
             assert!(!text.contains(made_up), "{made_up}: {text}");
         }
+    }
+
+    /// A claim's subject and an event's filter are text someone wrote: the log has neither.
+    #[test]
+    fn an_agents_route_is_logged_without_what_it_names() {
+        let logged = |uri: &str| super::logged(&uri.parse().expect("a uri"));
+        assert_eq!(logged("/api/repos/acme/widgets/agents/claims/some-text?claim=1"), "/api/repos/acme/widgets/agents/claims");
+        assert_eq!(logged("/api/repos/acme/widgets/agents/events?about=some-text"), "/api/repos/acme/widgets/agents/events");
+        assert_eq!(logged("/auth/github/callback?code=x"), "/auth/github/callback");
+        assert_eq!(logged("/api/app/runs?limit=5"), "/api/app/runs?limit=5");
     }
 }

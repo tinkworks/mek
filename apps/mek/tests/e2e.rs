@@ -4226,7 +4226,8 @@ async fn agents_on_test_backend() {
         mek_agents::conformance::run(&*store).await;
         one_of_many_claimants_wins(store).await;
     }
-    run(Arc::new(mek_agents::MemStore::new())).await;
+    let small = mek_agents::conformance::SMALL;
+    run(Arc::new(mek_agents::MemStore::with_caps(small))).await;
     #[cfg(feature = "postgres")]
     {
         let db = test_database().await;
@@ -4236,7 +4237,7 @@ async fn agents_on_test_backend() {
             let conn = pool.get().await.expect("conn");
             conn.execute("TRUNCATE mek_agent_event, mek_agent_claim", &[]).await.expect("truncate");
             drop(conn);
-            run(Arc::new(mek_agents::PgStore::new(pool))).await;
+            run(Arc::new(mek_agents::PgStore::with_caps(pool, small))).await;
         }
     }
 }

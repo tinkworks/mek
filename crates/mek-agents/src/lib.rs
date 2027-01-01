@@ -27,7 +27,7 @@ mod store;
 pub use mem::MemStore;
 #[cfg(feature = "postgres")]
 pub use pg::PgStore;
-pub use store::{Ask, MAX_CLAIMS, MAX_PAGE, Page, Store, StoreError};
+pub use store::{Ask, Caps, MAX_CLAIMS, MAX_PAGE, MAX_PAGE_BYTES, Page, Store, StoreError};
 
 /// The longest claim's subject, in characters.
 pub const MAX_SUBJECT: usize = 100;
@@ -36,9 +36,11 @@ pub const MAX_LINE: usize = 300;
 /// The longest summary of a verdict or a review, in characters.
 pub const MAX_SUMMARY: usize = 4000;
 /// The longest text of one finding, in characters.
-pub const MAX_FINDING: usize = 2000;
+pub const MAX_FINDING: usize = 1000;
 /// The most findings in a review.
 pub const MAX_FINDINGS: usize = 50;
+/// The most bytes one event takes, its detail as JSON: what keeps a review with every finding at its longest out.
+pub const MAX_EVENT_BYTES: usize = 64 << 10;
 /// How long a claim lasts when nobody says: 30 minutes.
 pub const CLAIM_MINUTES: u64 = 30;
 /// The longest a claim lasts without being renewed: 4 hours.
@@ -65,6 +67,8 @@ pub enum Refused {
     Line,
     #[error("a review has at most {MAX_FINDINGS} findings")]
     Findings,
+    #[error("it is over {MAX_EVENT_BYTES} bytes as it would be kept: shorten its summary or its findings")]
+    Large,
     #[error("a review with a blocking finding can't be `ship`")]
     ShipsBlocking,
 }
@@ -237,7 +241,7 @@ impl Verdict {
     pub fn event(&self, scope: Scope, by: By, at_ms: u64) -> Result<NewEvent, Refused> {
         repository(&scope)?;
         let detail = json!({ "name": self.name, "conclusion": self.conclusion.as_str(), "summary": self.summary });
-        Ok(NewEvent { scope, at_ms, by, kind: Kind::Verdict, about: self.commit.clone(), detail })
+        NewEvent { scope, at_ms, by, kind: Kind::Verdict, about: self.commit.clone(), detail }.sized()
     }
 }
 
@@ -324,7 +328,7 @@ impl Review {
             "summary": self.summary,
             "findings": findings,
         });
-        Ok(NewEvent { scope, at_ms, by, kind: Kind::Review, about: format!("pull-{}", self.pull), detail })
+        NewEvent { scope, at_ms, by, kind: Kind::Review, about: format!("pull-{}", self.pull), detail }.sized()
     }
 }
 
@@ -371,6 +375,17 @@ impl NewEvent {
         texts(&self.detail)
     }
 
+    /// What it takes, in a log and in a page of one: its text as JSON, and [`ROW_BYTES`] for the rest.
+    fn bytes(&self) -> u64 {
+        let texts = [self.about.len(), self.by.agent.as_ref().map_or(0, String::len), self.by.user.len(), self.by.grant.len()];
+        let all = texts.into_iter().fold(self.detail.to_string().len(), usize::saturating_add);
+        u64::try_from(all).unwrap_or(u64::MAX).saturating_add(ROW_BYTES)
+    }
+
+    fn sized(self) -> Result<NewEvent, Refused> {
+        if usize::try_from(self.bytes()).is_ok_and(|n| n <= MAX_EVENT_BYTES) { Ok(self) } else { Err(Refused::Large) }
+    }
+
     fn kept(&self, id: u64) -> Event {
         Event {
             id,
@@ -382,6 +397,9 @@ impl NewEvent {
         }
     }
 }
+
+/// What an event takes besides its texts: its numbers, its kind, and the names of its fields.
+const ROW_BYTES: u64 = 200;
 
 /// Every text in `value`, each ended by a newline.
 pub fn texts(value: &JsonValue) -> String {
@@ -477,6 +495,12 @@ mod tests {
         assert_eq!(review(1, Decision::Ship, vec![finding(true)]), Err(Refused::ShipsBlocking));
         assert_eq!(review(0, Decision::Ship, vec![]), Err(Refused::Pull));
         assert_eq!(review(1, Decision::Comment, vec![finding(false); MAX_FINDINGS.saturating_add(1)]), Err(Refused::Findings));
+        let long = |text: &str| Finding::new("a", None, false, &text.repeat(MAX_FINDING)).expect("a finding");
+        let by = || By { agent: None, user: "alice".into(), grant: "write".into() };
+        let scope = || Scope::repository("acme", "widgets").expect("a repository");
+        let event = |text: &str| review(1, Decision::Comment, vec![long(text); MAX_FINDINGS]).expect("a review").event(scope(), by(), 1);
+        assert!(event("a").is_ok(), "every finding at its longest, in ASCII");
+        assert_eq!(event("\u{1f980}"), Err(Refused::Large));
         assert_eq!(Finding::new("a", Some(0), false, "b"), Err(Refused::Line));
         assert_eq!(Finding::new("", None, false, "b"), Err(Refused::Empty("path")));
         assert_eq!(Finding::new("a", None, false, " "), Err(Refused::Empty("text")));
@@ -493,6 +517,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_memory_store_keeps_its_contract() {
-        conformance::run(&MemStore::new()).await;
+        conformance::run(&MemStore::with_caps(conformance::SMALL)).await;
     }
 }
