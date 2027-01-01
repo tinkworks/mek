@@ -43,6 +43,7 @@ mod packages;
 mod parts;
 mod proxy;
 mod room;
+mod slot;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -120,7 +121,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         empty(&[&src, &home])?;
     }
     let fetching = Instant::now();
-    let sourced = with_overlay(source(&spec, &src, &host).await, &spec, &mek, &host, &mut phases).await;
+    let (kind, mut moved) = (slot::kind(&spec), None);
+    let sourced = with_overlay(source(&spec, &src, &host, &kind, &mut moved).await, &spec, &mek, &host, &mut phases).await;
     phases.source_ms = ms(fetching.elapsed());
     let fetched = match sourced {
         Ok(src) => {
@@ -130,8 +132,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             let cache = job_cache().filter(|_| host.switches_user());
             let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
             match ready {
-                Ok(note) => {
-                    fetching::say(&tools, note).await;
+                Ok(made) => {
+                    fetching::say(&tools, found(&spec, &host, moved.as_ref(), made.as_ref(), &mut phases)).await;
                     fetch_with_figures(&spec, &src.join(&spec.workspace), &tools, cache.as_deref(), &mut phases).await.map(|()| src)
                 }
                 Err(e) => Err(e),
@@ -182,14 +184,45 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     }
     drop(proxy);
     phases.run_ms = ms(running.elapsed());
+    left(&spec, &kind, moved.is_some(), ending, &mut phases);
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host) }).await
 }
 
+/// What the job found on its warm slot, for its log and in `phases` ([`slot`]), with what was dropped for room.
+fn found(spec: &Spec, host: &Host, moved: Option<&slot::Moved>, made: Option<&room::Made>, phases: &mut Phases) -> String {
+    let mut note = made.map_or_default(room::Made::line);
+    if slot_for(spec).is_some() && host.switches_user() {
+        let n = slot::number();
+        note.push_str(&slot::line(n, moved, made));
+        phases.slot = Some(slot::figures(n, moved, made));
+    }
+    note
+}
+
+/// After the command of a job on a warm slot: the free space it left and, when it ran to its end on the slot's checkout
+/// (`moved`), the slot's record of it.
+fn left(spec: &Spec, kind: &str, moved: bool, ending: Ending, phases: &mut Phases) {
+    let (Some(on), Some(cache)) = (&mut phases.slot, slot_for(spec)) else { return };
+    on.free_after = room::space(&cache).map(|s| s.free);
+    if moved && matches!(ending, Ending::Passed | Ending::Failed) {
+        let Source::Tarball { commit, .. } = &spec.source;
+        checkout::ended(&cache, commit, kind);
+    }
+}
+
 /// Hands the source in `src`, the home and, on a slot, its cache to the job's user; `root` is where a job with a handoff has
-/// its source on a machine with no slot ([`handoff::root`]). What to say of it in the job's log.
-fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&Path>, host: &Host, mek: &Mek) -> anyhow::Result<String> {
+/// its source on a machine with no slot ([`handoff::root`]). What was done for room on a slot.
+fn hand_to_job(
+    spec: &Spec,
+    src: &Path,
+    dir: &Path,
+    home: &Path,
+    root: Option<&Path>,
+    host: &Host,
+    mek: &Mek,
+) -> anyhow::Result<Option<room::Made>> {
     let slot = job_cache();
     handoff::placed(spec, src, slot.as_deref())?;
     packages::here(spec, mek)?;
@@ -198,10 +231,10 @@ fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&P
         host.give(root)?;
         handoff::toolchains(root)?;
     }
-    let Some(cache) = slot else { return Ok(String::new()) };
-    let note = host.ready_cache(&cache, spec)?;
+    let Some(cache) = slot else { return Ok(None) };
+    let made = host.ready_cache(&cache, spec)?;
     host.keep_home_cache(&cache, home)?;
-    Ok(note)
+    Ok(made)
 }
 
 /// The report of a job that couldn't run its command, and why.
@@ -615,17 +648,22 @@ impl Mek {
 /// `job`; else, for a job that reads git (`Spec::git`), the commit fetched into `dir` with a `.git` of its own
 /// ([`checkout::git_source`]); else the tarball unpacked into `dir`. A slot's checkout that fails falls back to
 /// the next of these. A failure to fetch with git is an error, not a tarball without the `.git` the job needs: the
-/// report is `Broken`, which says nothing about the repository's tests.
-async fn source(spec: &Spec, dir: &Path, host: &Host) -> anyhow::Result<PathBuf> {
+/// report is `Broken`, which says nothing about the repository's tests. `moved` gets what a slot's checkout did, for a job of
+/// `kind` ([`slot::kind`]).
+async fn source(spec: &Spec, dir: &Path, host: &Host, kind: &str, moved: &mut Option<slot::Moved>) -> anyhow::Result<PathBuf> {
     let Source::Tarball { url, token, commit } = &spec.source;
     let repo = checkout::github_repo(url);
     if let (Some(cache), Some((owner, name))) = (slot_for(spec).filter(|_| host.switches_user()), repo) {
-        let moved = {
+        let done = {
+            let kind = kind.to_owned();
             let (cache, owner, name, token, commit) = (cache.clone(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
-            tokio::task::spawn_blocking(move || checkout::checkout(&cache, &owner, &name, &token, &commit)).await?
+            tokio::task::spawn_blocking(move || checkout::checkout(&cache, &owner, &name, &token, &commit, &kind)).await?
         };
-        match moved.and_then(|src| host.give(&src).map(|()| src)) {
-            Ok(src) => return Ok(src),
+        match done.and_then(|(src, did)| host.give(&src).map(|()| (src, did))) {
+            Ok((src, did)) => {
+                *moved = Some(did);
+                return Ok(src);
+            }
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: another source instead"),
         }
     }
@@ -1189,14 +1227,14 @@ impl Host {
 
     /// Readies a warm slot's cache on a machine where this runs as root (a Fly slot's volume, [`job_cache`]):
     /// room is made on the volume ([`room::make_room`]), the image's toolchains are copied in once, so a job
-    /// installs none, and the volume's root is given to `job`. A runner's slot does this itself. The line for the
-    /// job's log says what was dropped.
-    fn ready_cache(&self, cache: &Path, spec: &Spec) -> anyhow::Result<String> {
+    /// installs none, and the volume's root is given to `job`. A runner's slot does this itself. What was
+    /// dropped; `None` when nothing was measured.
+    fn ready_cache(&self, cache: &Path, spec: &Spec) -> anyhow::Result<Option<room::Made>> {
         // Gigabytes that a machine stopped in the middle of a restore may have left: gone before room is made, which would
         // drop a build for them. No job fails for it: a restore clears the directory again, and says so when it can't.
         let _ = remove_any(&cache.join(HOME_CACHE).join(fetching::RESTORING));
         if !self.switches_user() {
-            return Ok(String::new());
+            return Ok(None);
         }
         std::fs::create_dir_all(cache).with_context(|| format!("making {}", cache.display()))?;
         let works_in_home_cache = spec.fetch.cache.as_ref().is_some_and(|c| c.paths.iter().any(|p| p.starts_with(".cache")));
@@ -1208,7 +1246,6 @@ impl Host {
             (false, false) => (room::Reads::Target, 0),
         };
         let made = room::make_room(cache, &room::ladder(reads), need, build, &mut || room::space(cache))?;
-        let note = made.map_or_default(|m| m.line());
         let rustup = cache.join(TOOLCHAINS);
         let seeded = match std::env::var_os("RUSTUP_HOME").map(PathBuf::from) {
             Some(image) if image.is_dir() && !rustup.exists() => {
@@ -1224,7 +1261,7 @@ impl Host {
         if !owned_by_job(cache) {
             chown_one(cache)?;
         }
-        Ok(note)
+        Ok(made)
     }
 
     /// Gives the job's directory to the `job` user, once the source is in it.

@@ -489,6 +489,9 @@ impl<H: Http> FlyProvider<H> {
             }
             if let Some(volume) = volume {
                 config["env"]["MEK_JOB_CACHE"] = json!(slots::MOUNT);
+                if let Some((_, n)) = slots::parse_name(name) {
+                    config["env"][slots::SLOT_ENV] = json!(n.to_string());
+                }
                 config["mounts"] = json!([{ "volume": volume, "path": slots::MOUNT }]);
             }
         }
@@ -1931,7 +1934,7 @@ mod tests {
         assert_eq!(config["auto_destroy"], json!(false));
         assert_eq!(config["mounts"], json!([{ "volume": "vol_slot", "path": "/cache" }]));
         assert_eq!(config["metadata"], json!({ "mek_job": "job1", "mek_slot": name }));
-        assert_eq!(config["env"]["MEK_JOB_CACHE"], json!("/cache"));
+        assert_eq!((&config["env"]["MEK_JOB_CACHE"], &config["env"]["MEK_SLOT"]), (&json!("/cache"), &json!("0")));
         assert_eq!(slots.take("o/r"), None, "the slot is busy until its machine is stopped");
     }
 

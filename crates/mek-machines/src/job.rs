@@ -321,6 +321,26 @@ pub struct Phases {
     /// After the command: putting its [`Handoff`] to the store.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub publish_ms: u64,
+    /// Not a time but what explains them: what the job found on its warm slot. `None` with no slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<OnSlot>,
+}
+
+/// What a job found on its warm slot and left there, in numbers only: a public check shows them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnSlot {
+    /// Which of the repository's slots.
+    pub n: Option<u8>,
+    /// How many files the checkout wrote; `None` when it failed and the source came another way.
+    pub rewritten: Option<u32>,
+    /// How many files differ from the commit at which the slot last ran the same command; `None` when it never did.
+    pub differ: Option<u32>,
+    /// The bytes that dropping kept state for room made free.
+    pub dropped: u64,
+    /// The volume's free bytes before that, and when the command had ended.
+    pub free_before: Option<u64>,
+    pub free_after: Option<u64>,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if passes a reference")]
