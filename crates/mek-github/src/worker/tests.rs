@@ -12,6 +12,7 @@ use mek_core::retry::Instant;
 
 mod amounts;
 mod mask;
+mod merge_queue;
 mod release;
 mod rerun;
 mod rune_lint;

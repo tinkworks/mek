@@ -5,7 +5,7 @@
 //! pipelines.
 
 use self::files::{files, layer_below};
-use self::post::post_once;
+use self::post::{post, post_once};
 use crate::api::{Error, Github, Http, InstallationApi, MAX_WAIT, Sha};
 use crate::lock::{Conclusion, Judge, Verdict};
 use crate::pipeline::{self, VERDICT};
@@ -60,6 +60,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         founding: None,
         github: github.clone(),
         pulls,
+        queues: crate::group::queues::queues(),
     };
     let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let runs: Arc<dyn Store> = Arc::new(MemStore::default());
@@ -593,8 +594,8 @@ impl<S: Sleeper> Worker<S> {
             }
             let again = self.wanted(job, &pull.head);
             let conclusion = match found {
-                Files::Legacy => self.legacy(&github, &pull, receipt(job), again).await?,
-                Files::Verdict(verdict, id) => post_once(&github, &pull.head, VERDICT, &id, &verdict, receipt(job), again).await?,
+                Files::Legacy => self.legacy(&github, job, &pull, again).await?,
+                Files::Verdict(verdict, id) => post_once(&github, job, &pull.head, VERDICT, &id, &verdict, again).await?,
                 Files::Pipeline(files) => {
                     // Only if GitHub's merge is onto the layer below's newest commit: that is the one whose runs count.
                     let below = below.filter(|below| below.head.as_str() == files.base.as_str());
@@ -669,7 +670,7 @@ impl<S: Sleeper> Worker<S> {
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
-        github.post_check(subject.head, VERDICT, &id, &verdict, receipt(job)).await?;
+        post(github, job, subject.head, VERDICT, &id, &verdict).await?;
         let traced = stages.finish(&*self.clock);
         if let Some(mut timing) = timing {
             timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
@@ -735,7 +736,7 @@ impl<S: Sleeper> Worker<S> {
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),
-            Kind::Group(group) => (group.made, group.receipt),
+            Kind::Group(group) => (group.candidate.made, group.receipt),
             Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => (None, 0),
         };
         let change = subject.change.clone();
