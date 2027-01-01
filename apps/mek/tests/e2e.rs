@@ -3474,12 +3474,46 @@ async fn limits_keep_to_24_in_48_on_test_backend() {
         let clock = mek_core::clock::Fake::default();
         let store = mek_settings::vouch::PgStore::new(pool.clone(), Arc::new(clock.clone()));
         let trust = mek_settings::trust::PgStore::new(pool.clone(), Arc::new(clock.clone()));
-        for seed in [0, 1, 31] {
+        for seed in 0..40 {
             let ops = conformance::limit_ops(seed);
             if let Err(e) = conformance::limit_run(&store, &clock, &trust, &format!("p{seed}"), &ops).await {
                 panic!("postgres, seed {seed}: {e}\n{ops:?}");
             }
         }
+    }
+}
+
+/// A version from before `first_hidden_at_ms` (a rollback to it) hides a report and shows it again without
+/// stamping that column. Rolled forward, the limit the hide ended stays ended: the action log says when.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hide_under_the_version_before_ends_a_limit_on_test_backend() {
+    #[cfg(feature = "postgres")]
+    {
+        use mek_settings::action::{Name, Principal};
+        use mek_settings::trust::Level;
+        use mek_settings::vouch::{PgStore, Project, Statement, Store, conformance};
+
+        let Some(db) = test_database().await else { return };
+        test_migrator(Some(&db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+        let clock = mek_core::clock::Fake::default();
+        let store = PgStore::new(pool.clone(), Arc::new(clock.clone()));
+        let trust = mek_settings::trust::PgStore::new(pool.clone(), Arc::new(clock.clone()));
+        conformance::level(&trust, "rb-a", Level::Vetted).await;
+        conformance::level(&trust, "rb-max", Level::Maintainer).await;
+        let name = |n: &str| Name::new(n).expect("name");
+        let person = |n: &str| Principal::person(name(n));
+        let project = Project::parse("acme/rollback").expect("project");
+        let statement = Statement::report(project.clone(), &person("rb-a"), &name("rb-tia"), "rude").expect("a report");
+        let report = store.record(&statement).await.expect("recorded");
+        store.hide(&project, report.id, &person("rb-max"), true).await.expect("hidden");
+        store.hide(&project, report.id, &person("rb-max"), false).await.expect("shown");
+        // What the version before leaves: the log's entries, and no first hide on the row.
+        let client = pool.get().await.expect("client");
+        client.execute("UPDATE mek_vouch SET first_hidden_at_ms = NULL", &[]).await.expect("as before");
+        assert_eq!(store.limit_of(&name("acme"), &name("rb-tia")).await.expect("limit"), None);
+        let read = store.about(&project, &name("rb-tia"), 1, false, None).await.expect("about");
+        assert_eq!(read[0].first_hidden_at_ms, Some(report.at_ms));
     }
 }
 
