@@ -86,8 +86,8 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   untrusted until accepted. An issue closes on landing or on its acceptance checks passing on main,
   set per repository and per issue; by default it is verified if it names checks. Sub-issues,
   blocked-by across repositories, milestones, and a "ready" view. Agent claims lapse without activity.
-  A one-time import from GitHub; while GitHub is primary, mek reads its issues. mek keeps its own in its own
-  store (owner, 2027-01-01; the proposal is [issues.md](issues.md)); two-way sync is a very low priority.
+  A one-time import from GitHub; until then mek reads GitHub's issues, as `gh-12`. mek keeps its own,
+  numbered 1, 2, 3, in its own store (owner, 2027-01-01; the proposal is [issues.md](issues.md)); two-way sync is a very low priority.
 - **Browsing code** (owner, 2026-12-16): a repository opens on its state, then its code. Navigation is
   precise, from an index built as a reused pipeline job. Coverage, provenance blame, owners, policy and
   open changes overlay the code by default. Search covers the repositories you can read; tot decides

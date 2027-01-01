@@ -482,7 +482,7 @@ part does not build or pass alone, mek names the unapproved hunks it depends on.
 - **Claims expire.** An agent claims an issue under its grant; the claim shows who is on it and lapses
   after a set time with no pushes or updates, returning the issue to ready.
 - **Import from GitHub once,** with comments, labels, milestones, sub-issues and blocked-by, and links
-  back. While GitHub is primary, mek reads GitHub's issues instead of keeping its own.
+  back. GitHub's issue 12 is `gh-12` in mek, beside mek's own, which count 1, 2, 3.
   Two-way sync is a very low priority, and nothing waits for it. How issues are stored: [docs/issues.md](docs/issues.md).
 
 ## Browsing and discovering code
