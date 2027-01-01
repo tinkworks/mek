@@ -6,7 +6,7 @@ use crate::{Daemon as Intake, DaemonToken};
 use axum::Router;
 use axum::http::{Request as HttpRequest, header};
 use mek_core::cache::BoxFut;
-use mek_core::clock::Fake;
+use mek_core::clock::{Clock as _, Fake};
 use mek_git::fake::{FakeS3, Fault};
 use mek_github::fake::{FakeGithub, REPOSITORY};
 use mek_machines::board::Board;
@@ -30,6 +30,7 @@ struct World {
     bookings: Arc<MemBookings>,
     kept: Arc<MemBoxRuns>,
     s3: Arc<FakeS3>,
+    settings: Arc<mek_settings::store::MemStore>,
 }
 
 /// One mek.
@@ -53,6 +54,7 @@ impl World {
             provider: Arc::new(FakeProvider::new(clock.clone())),
             kept: Arc::default(),
             s3: Arc::new(FakeS3::new(clock.clone())),
+            settings: Arc::new(mek_settings::store::MemStore::new()),
             clock,
             pem,
             bookings,
@@ -76,7 +78,8 @@ impl World {
         let boxes = worker.with_machines(machines).boxes(BTreeMap::from([(REPOSITORY.to_owned(), 100)])).expect("machines");
         let api = BoxApi::new(boxes, board.clone()).held_until(Arc::new(|| true)).with_runs(kept, self.clock.clone());
         let api = api.with_logs(Arc::new(Logs::new(self.s3.bucket(), self.s3.clone(), self.clock.clone())));
-        let api = Arc::new(api);
+        let api = api.with_sign_in(SECRET.to_vec(), "Iv1.client".to_owned(), self.clock.clone());
+        let api = Arc::new(api.with_settings(self.settings.clone()));
         let store = Arc::new(crate::unpushed::MemUnpushed::new());
         let app = crate::router(crate::AppState::new(Config {
             clock: self.clock.clone(),
@@ -118,12 +121,16 @@ impl Mek {
     }
 
     async fn ask_to_run_command(&self, argv: &[&str]) -> (StatusCode, Value) {
+        self.ask_to_run_as(OPERATOR, argv).await
+    }
+
+    async fn ask_to_run_as(&self, token: &str, argv: &[&str]) -> (StatusCode, Value) {
         let manifest = json!({
             "version": 1, "repository": REPOSITORY, "base": "a".repeat(40), "ref": "work", "worktree": "b".repeat(64),
             "files": [], "skipped": [],
         });
         let body = json!({"manifest": manifest, "argv": argv, "size": "8x"}).to_string();
-        self.ask("POST", "/api/v1/box/runs", OPERATOR, body).await
+        self.ask("POST", "/api/v1/box/runs", token, body).await
     }
 
     async fn machine_says(&self, job: &str, text: &str) -> StatusCode {
@@ -494,7 +501,7 @@ async fn an_ended_run_is_read_again_by_its_developer_for_7_days_and_by_nobody_el
     while world.stored().0.ended.is_none() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let olive = |login: &str| Who::Developer(login.to_owned());
+    let olive = |login: &str| Who::Developer(Developer { login: login.to_owned(), id: Some(2) });
     world.clock.advance(Duration::from_hours(24));
     let new = world.mek();
     new.api.resume().await;
@@ -603,4 +610,134 @@ async fn a_reported_runs_log_outlives_a_bucket_that_cannot_be_read() {
     while new.log(&run, 0, 0).await.0 == StatusCode::SERVICE_UNAVAILABLE {}
     let (said, end) = to_the_end(&new, &run, 0, 0).await;
     assert_eq!((said.as_str(), end["exit"].as_i64()), ("all of it\n", Some(7)));
+}
+
+/// What a developer's `mek box run` gets for the log of `run`.
+async fn log_as(mek: &Mek, token: &str, run: &str) -> StatusCode {
+    mek.ask("GET", &format!("/api/v1/box/runs/{run}/log?from=0"), token, Body::empty()).await.0
+}
+
+/// Lets writers of the fake's repository use its box.
+async fn writers_may(world: &World) {
+    use mek_settings::store::{Actor, Write};
+    let (owner, name) = REPOSITORY.split_once('/').expect("a repository");
+    let scope = Scope::repository(owner, name).expect("a scope");
+    let write = Write::set(scope, Key::Boxes, "write", Actor::new("owner").expect("an actor"), 1).expect("a write");
+    world.settings.write(&write).await.expect("stored");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_token_is_for_the_account_with_its_id() {
+    let world = World::new().await;
+    writers_may(&world).await;
+    let mek = world.mek();
+    mek.api.resume().await;
+    let expires = world.clock.unix().as_secs() + 60;
+    let (two, three) = (developer_token(SECRET, "olive", 2, expires), developer_token(SECRET, "olive", 3, expires));
+    world.github.account("olive", 2, "User");
+    world.github.role("olive", "write");
+    let (status, started) = mek.ask_to_run_as(&two, &["true"]).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let first = started["run"].as_str().expect("a run").to_owned();
+    world.started(started["job"].as_str().expect("a job")).await;
+    assert_eq!(mek.machine_says(started["job"].as_str().expect("a job"), "one\n").await, StatusCode::NO_CONTENT);
+    assert_eq!(mek.ask_to_run_as(&three, &["true"]).await.0, StatusCode::FORBIDDEN);
+
+    world.github.account("olive", 3, "User");
+    let (status, refused) = mek.ask_to_run_as(&two, &["true"]).await;
+    assert_eq!((status, refused["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_allowed")));
+    assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("mek box login")), "{refused}");
+    assert_eq!(mek.ask_to_run_as(&three, &["true"]).await.0, StatusCode::ACCEPTED);
+    assert_eq!(log_as(&mek, &two, &first).await, StatusCode::OK, "a run stays its account's");
+    assert_eq!(log_as(&mek, &three, &first).await, StatusCode::NOT_FOUND);
+}
+
+/// A box token as the version before gave them.
+fn token_without_id(world: &World, login: &str) -> String {
+    let expires = (world.clock.unix() + TOKEN_LIFETIME).as_secs();
+    format!("mekbox_{login}_{expires}_{}", job_token(SECRET, &format!("box-developer:{login}:{expires}")))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_without_an_id_follows_a_run_from_before_the_deploy_for_24_hours() {
+    let world = World::new().await;
+    let token = token_without_id(&world, "olive");
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    world.kept.without_id(&run, "olive");
+    assert_eq!(old.machine_says(&job, "one\n").await, StatusCode::NO_CONTENT);
+    old.stops().await;
+
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(&job).await;
+    assert_eq!(log_as(&new, &token, &run).await, StatusCode::OK);
+    assert_eq!(log_as(&new, &token_without_id(&world, "oscar"), &run).await, StatusCode::UNAUTHORIZED);
+    let with_id = developer_token(SECRET, "olive", 2, world.clock.unix().as_secs() + 60);
+    assert_eq!(log_as(&new, &with_id, &run).await, StatusCode::NOT_FOUND);
+    assert_eq!(new.machine_reports(&job).await, StatusCode::NO_CONTENT);
+    while world.kept.all()[0].ended.is_none() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // A later deploy moves the end no further, and the run is read from the store then.
+    world.clock.advance(Duration::from_hours(24) - Duration::from_secs(1));
+    let next = world.mek();
+    next.api.resume().await;
+    assert_eq!(log_as(&new, &token, &run).await, StatusCode::OK);
+    assert_eq!(log_as(&next, &token, &run).await, StatusCode::OK);
+    world.clock.advance(Duration::from_secs(1));
+    assert_eq!(log_as(&new, &token, &run).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(log_as(&next, &token, &run).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_without_an_id_opens_nothing_else() {
+    let world = World::new().await;
+    writers_may(&world).await;
+    world.github.account("olive", 2, "User");
+    world.github.role("olive", "write");
+    let token = token_without_id(&world, "olive");
+    let old = world.mek();
+    old.api.resume().await;
+    // One that ended before the deploy, and one of the operator's that goes on over it.
+    let (ended, job) = old.run().await;
+    world.started(&job).await;
+    world.kept.without_id(&ended, "olive");
+    assert_eq!(old.machine_reports(&job).await, StatusCode::NO_CONTENT);
+    while world.kept.all()[0].ended.is_none() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (others, job) = old.run().await;
+    world.started(&job).await;
+    old.stops().await;
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(&job).await;
+    for run in [ended.as_str(), others.as_str(), "nobody's"] {
+        assert_eq!(log_as(&new, &token, run).await, StatusCode::UNAUTHORIZED, "{run}");
+    }
+    let hash = "0".repeat(64);
+    let missing = new.ask("POST", "/daemon/blobs/missing", &token, r#"{"hashes": []}"#).await;
+    let upload = new.ask("POST", &format!("/daemon/blobs/{hash}?repository={REPOSITORY}"), &token, "x").await;
+    for (status, refused) in [new.ask_to_run_as(&token, &["true"]).await, missing, upload] {
+        assert_eq!((status, refused["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("sign_in_again")), "{refused}");
+        assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("mek box login")), "{refused}");
+    }
+    let with_id = developer_token(SECRET, "olive", 2, world.clock.unix().as_secs() + 60);
+    assert_eq!(new.ask("POST", "/daemon/blobs/missing", &with_id, r#"{"hashes": []}"#).await.0, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_gives_a_token_with_githubs_id() {
+    use mek_github::fake::{USER, USER_ID};
+    let world = World::new().await;
+    world.github.user_token("ghu_one");
+    let mek = world.mek();
+    let (status, answer) = mek.ask("POST", "/api/v1/box/token", "", json!({"github_token": "ghu_one"}).to_string()).await;
+    assert_eq!((status, answer["login"].as_str()), (StatusCode::OK, Some(USER)), "{answer}");
+    let signed_in = verify_developer(SECRET, answer["token"].as_str().expect("a token"), world.clock.unix());
+    assert_eq!(signed_in, Some(Developer { login: USER.to_owned(), id: Some(USER_ID) }));
 }
