@@ -4153,6 +4153,56 @@ async fn grotz_assign_says_what_it_needs_and_not_the_shared_name() {
     assert!(!ok && said.contains("--shared") && !said.contains("sekrit"), "{said}");
 }
 
+/// `mek grotz login` asks `grotz` for the key of the checkout's repository, and never shows the address or the key.
+#[cfg(unix)]
+#[test]
+fn grotz_login_asks_grotz_for_the_key() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = mek_testkit::Scratch::new("grotz-login");
+    let (bin, repo) = (scratch.path().join("bin"), scratch.path().join("repo"));
+    std::fs::create_dir_all(&bin).expect("make bin");
+    std::fs::create_dir_all(&repo).expect("make repo");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&repo).output().expect("run git");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://github.com/acme/widgets.git"]);
+    std::fs::write(repo.join(".gitignore"), "user.bazelrc\n").expect("write .gitignore");
+    let fake = "#!/bin/sh\n[ \"$*\" = 'tenant show acme/widgets' ] || { echo \"no tenant: $*\" >&2; exit 1; }\n\
+                printf 'tenant: acme/widgets\\nkey: sekritkey\\nbuild:fly --remote_executor=grpcs://sekrit-app.fly.dev\\n'\n";
+    std::fs::write(bin.join("grotz"), fake).expect("write the fake grotz");
+    std::fs::set_permissions(bin.join("grotz"), std::fs::Permissions::from_mode(0o755)).expect("make it run");
+    let own = std::env::var("PATH").unwrap_or_default();
+    let login = |args: &[&str]| {
+        let out = std::process::Command::new(mek_bin())
+            .args(["grotz", "login"])
+            .args(args)
+            .current_dir(&repo)
+            .env("PATH", format!("{}:{own}", bin.display()))
+            .env("GROTZ_TENANT_DIR", scratch.path().join("tenants"))
+            .output()
+            .expect("mek runs");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!said.contains("sekrit"), "{said}");
+        (out.status.success(), said)
+    };
+    let (ok, said) = login(&[]);
+    assert!(ok && said.contains("tenant acme/widgets") && said.contains("grotz-tenant"), "{said}");
+    let written = std::fs::read_to_string(repo.join("user.bazelrc")).expect("the file is written");
+    for line in ["--remote_cache=grpcs://sekrit-app.fly.dev", "x-grotz-tenant=acme/widgets", "x-grotz-key=sekritkey"] {
+        assert!(written.contains(line), "{written}");
+    }
+    let (ok, said) = login(&["--tenant", "Acme/Widgets"]);
+    assert!(!ok && said.contains("no tenant: tenant show Acme/Widgets") && said.contains("grotz tenant list"), "{said}");
+    // A name without a slash is a file of `tenant.sh`'s, and grotz isn't asked.
+    let (ok, said) = login(&["--tenant", "widgets"]);
+    assert!(!ok && said.contains("no grotz tenant named widgets") && !said.contains("no tenant:"), "{said}");
+    git(&["remote", "set-url", "origin", "https://elsewhere.example/acme/widgets.git"]);
+    let (ok, said) = login(&[]);
+    assert!(!ok && said.contains("isn't on github.com") && said.contains("--tenant"), "{said}");
+}
+
 /// The transfer's model (docs/platform.md) on the store, from fixed seeds: in memory and on Postgres.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_model_on_test_backend() {
