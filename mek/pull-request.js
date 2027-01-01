@@ -25,7 +25,6 @@ const { rust } = await plan({
     "_typos.toml",
     "bazel/**",
     "docs/**",
-    "scripts/repo/**",
     "scripts/template/**",
   ],
   check: {

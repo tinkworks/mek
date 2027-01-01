@@ -20,6 +20,9 @@ pub const REPOSITORIES: &str = "/api/app/repositories";
 /// `GET`: runs, newest first; `?repo=owner/name`, `?before=<run id>` and `?limit=<n>`.
 pub const RUNS: &str = "/api/app/runs";
 
+/// `GET`: whether mek's git mirror of each repository it serves is there and current.
+pub const MIRRORS: &str = "/api/app/mirrors";
+
 /// The runs in a page when `limit` isn't given.
 pub const PAGE: usize = 20;
 
@@ -369,6 +372,57 @@ pub struct Commit {
     pub author: String,
     pub committed_ms: i64,
     pub subject: String,
+}
+
+/// The git mirrors, in the order mek's settings name the repositories.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mirrors {
+    pub mirrors: Vec<Mirror>,
+    /// The disk they are on, when it can be told.
+    pub disk: Option<Disk>,
+}
+
+/// What mek knows of one mirror since it started.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mirror {
+    /// `owner/name`.
+    pub repository: String,
+    /// `current`, `behind` (a push hasn't been fetched, or the fetch failed), `missing` (no branch or tag), or
+    /// `unknown` (there, but neither fetched nor pushed to since mek started).
+    pub state: String,
+    /// Its files' bytes.
+    pub size: u64,
+    /// The newest push mek was told of.
+    pub delivered: Option<MirrorPush>,
+    /// The newest try at a fetch.
+    pub fetched: Option<MirrorFetch>,
+    /// Tries that failed since the last that didn't.
+    pub failed_in_a_row: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorPush {
+    pub at_ms: i64,
+    /// The ref's full name.
+    pub r#ref: String,
+    /// The commit it moved to.
+    pub after: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorFetch {
+    /// When it ended.
+    pub at_ms: i64,
+    pub total_ms: u64,
+    /// Why it failed; `None` when it didn't.
+    pub error: Option<String>,
+}
+
+/// In bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disk {
+    pub total: u64,
+    pub used: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
