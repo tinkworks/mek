@@ -130,7 +130,7 @@ impl Server {
 
     /// A tool's answer. What went wrong in it is an answer too, so that the model can read it.
     async fn call(&self, operation: &Operation, params: Map<String, Value>, progress: Arc<dyn Fn(&str) + Send + Sync>) -> CallToolResult {
-        let answer = match self.context() {
+        let answer = match operation.before_sign_in(true).and_then(|()| self.context()) {
             Ok(context) => operation.call(&Context { progress, ..context }, params).await,
             Err(e) => Err(e),
         };

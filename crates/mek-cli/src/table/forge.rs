@@ -397,15 +397,16 @@ fn not_yet(_: &super::Context, _: super::Params) -> BoxFut<'_, Result<Answer, Er
 /// The command of GitHub's `gh` that does what `command` will, where there is one.
 pub(super) fn on_github(command: (&str, &str)) -> Option<&'static str> {
     Some(match command {
+        ("issue", "close") => "gh issue close",
         ("issue", "create") => "gh issue create",
         ("issue", "list") => "gh issue list",
         ("issue", "view") => "gh issue view",
+        ("pr", "close") => "gh pr close",
         ("pr", "create") => "gh pr create",
         ("pr", "diff") => "gh pr diff",
         ("pr", "list") => "gh pr list",
         ("pr", "merge") => "gh pr merge",
         ("pr", "view") => "gh pr view",
-        ("repo", "archive") => "gh repo archive",
         ("repo", "view") => "gh repo view",
         ("review", "approve") => "gh pr review --approve",
         ("review", "comment") => "gh pr review --comment",

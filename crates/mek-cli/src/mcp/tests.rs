@@ -209,6 +209,17 @@ async fn mistakes_are_answers_the_model_can_read() {
     assert_eq!((&replies[1]["error"]["code"], &replies[1]["error"]["message"]), (&json!(-32602), &json!("unknown tool")));
 }
 
+/// Nobody is asked to sign in for a tool that isn't built, and one for a person only still says that first.
+#[tokio::test]
+async fn what_isnt_built_needs_no_token() {
+    let connect = || -> Result<Context, Error> { panic!("it asked for a token") };
+    let server = Server::new(OPERATIONS, Box::new(connect), Arc::new(Forever), nowhere());
+    let replies = talk(server, &[call(2, "issue_list", json!({})), call(3, "review_approve", json!({}))]).await;
+    let of = |id: u64| said(replies.iter().find(|r| r["id"] == id).expect("an answer"));
+    assert_eq!(of(2), (true, "unsupported: `mek issue list` isn't built yet. On GitHub, use `gh issue list`".to_owned()));
+    assert!(of(3).0 && of(3).1.starts_with("forbidden: ") && !of(3).1.contains("gh "), "{:?}", of(3));
+}
+
 #[tokio::test]
 async fn signing_in_helps_without_a_restart() {
     let tries = AtomicUsize::new(0);

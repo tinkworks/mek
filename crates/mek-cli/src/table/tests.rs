@@ -89,6 +89,11 @@ async fn what_isnt_built_says_so_before_it_asks_for_a_token() {
     let error = crate::ask(asked("billing_view"), &around).await.expect_err("not built");
     assert_eq!(error.to_string(), "`mek billing view` isn't built yet");
 
+    // An agent isn't sent to GitHub to approve there.
+    let error = crate::ask(asked("review_approve"), &around).await.expect_err("only a person");
+    assert_eq!((error.code(), error.exit()), ("forbidden", 4), "{error}");
+    assert!(!error.to_string().contains("gh "), "{error}");
+
     assert!(find("issue_list").about().starts_with("Not built yet. ") && !find("run_list").about().contains("Not built yet"));
     assert_eq!(super::group_about("issue", "Issues"), "Issues (not built yet)");
     assert_eq!(super::group_about("pr", "Changes"), "Changes", "`mek pr checks` is built");

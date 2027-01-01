@@ -423,6 +423,28 @@ impl Operation {
         if self.built { self.help.to_owned() } else { format!("{NOT_BUILT} {}", self.help) }
     }
 
+    /// Refuses an agent what only a person may do.
+    fn persons_only(&self, agent: bool) -> Result<(), Error> {
+        let Safety::Person { instead } = self.safety else { return Ok(()) };
+        if !agent {
+            return Ok(());
+        }
+        let needs = instead.map_or("a person's credential".to_owned(), |(group, verb)| {
+            format!("a person's credential; an agent may call `{group} {verb}`")
+        });
+        Err(Error::Forbidden { host: "mek".to_owned(), needs: Some(needs) })
+    }
+
+    /// What signing in wouldn't change, for whoever asks before they have a token: that mek doesn't answer this yet. An
+    /// agent still hears first that a person has to do it, and not how to do it elsewhere.
+    pub(crate) fn before_sign_in(&self, agent: bool) -> Result<(), Error> {
+        if self.built {
+            return Ok(());
+        }
+        self.persons_only(agent)?;
+        Err(self.not_built())
+    }
+
     /// What is said of an operation that mek doesn't answer yet, with what does the same on GitHub.
     pub(crate) fn not_built(&self) -> Error {
         let (group, verb) = self.command;
@@ -452,14 +474,7 @@ impl Operation {
                 Need::Agent | Need::Never => {}
             }
         }
-        if let Safety::Person { instead } = self.safety
-            && ctx.writes.is_some()
-        {
-            let needs = instead.map_or("a person's credential".to_owned(), |(group, verb)| {
-                format!("a person's credential; an agent may call `{group} {verb}`")
-            });
-            return Err(Error::Forbidden { host: "mek".to_owned(), needs: Some(needs) });
-        }
+        self.persons_only(ctx.writes.is_some())?;
         // A change has limits of its own, see `change`.
         if !matches!(self.safety, Safety::Limited { .. }) {
             ctx.admit()?;

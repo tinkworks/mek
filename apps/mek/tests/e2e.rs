@@ -268,6 +268,7 @@ async fn serve_without_a_database_is_healthy_though_told_to_migrate() {
     let c = client(ClientOptions::default());
     let (child, log) = serve_with(&[("MEK_MIGRATE_ON_BOOT", "true"), ("MEK_INTERNAL_ADDR", "127.0.0.1:0")]);
     assert!(log.contains("DATABASE_URL is not set"), "{log}");
+    assert!(log.contains("no GitHub App is set up"), "{log}");
     let public = logged_url(&log, "listening on ").unwrap_or_else(|| panic!("mek serve never listened:\n{log}"));
     let internal = logged_url(&log, "metrics and readiness at ").unwrap_or_else(|| panic!("no internal listener:\n{log}"));
     assert_eq!(c.get(&format!("{public}/healthz")).await.expect("healthz").status, 200);
