@@ -28,9 +28,8 @@ The `*_on_test_backend` tests run three ways: on the in-memory fakes without fea
 it (`cargo t`, and the `rust` job's `Tests` step), on an embedded [pgmem](https://github.com/tinkworks/pgmem)
 server, so the Postgres stores' SQL runs without Docker; and on a real server when
 `MEK_TEST_DATABASE_URL` is set; where a fake exists it runs always, and the database as well.
-pgmem is a model, not Postgres: its `pg_stat_activity` lists only the asking session, with no wait
-event (tinkworks/pgmem#328), so `two_action_steps_at_once_one_passes_on_test_backend`, which waits
-until both appends show as waiting on a lock, skips there and runs on Postgres 17 only.
+pgmem is a model, not Postgres: what passes on it still has to pass on Postgres 17, which the `rust` job runs too. Since pgmem
+0.2.2 its `pg_stat_activity` shows sessions that wait on a lock, so the tests that wait for that run on both.
 
 [nagz](https://github.com/tinkworks/nagz), the clippy-parity linter, has no step here: the `mek` check already runs
 it on each pull request (`mek/pull-request.js`), and the `rust` job's clippy, on pull requests and on main, covers its lints
