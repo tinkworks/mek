@@ -247,6 +247,7 @@ pub(crate) fn authorize_blobs<'a>(state: &'a AppState, headers: &HeaderMap) -> R
     match authorize(state, headers) {
         Ok(daemon) => Ok(daemon),
         Err(refused) => match (&state.0.daemon, crate::boxes::developer(state, headers)) {
+            (Some(_), Some(developer)) if developer.id.is_none() => Err(crate::boxes::sign_in_again()),
             (Some(daemon), Some(_)) => Ok(daemon),
             _ => Err(refused),
         },
