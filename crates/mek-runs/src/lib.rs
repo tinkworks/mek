@@ -26,6 +26,7 @@ pub mod main_runs;
 mod mem;
 #[cfg(feature = "postgres")]
 mod pg;
+pub mod posted;
 pub mod trace;
 
 #[cfg(feature = "postgres")]
@@ -36,6 +37,9 @@ pub use main_runs::{Coverage, MainRun, MainRuns, MemMainRuns, RunConclusion, Run
 pub use mem::MemStore;
 #[cfg(feature = "postgres")]
 pub use pg::PgStore;
+#[cfg(feature = "postgres")]
+pub use posted::PgPosted;
+pub use posted::{MemPosted, Place, Posted};
 pub use trace::Trace;
 
 use mek_core::cache::BoxFut;

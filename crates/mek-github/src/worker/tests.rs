@@ -13,6 +13,7 @@ use mek_core::retry::Instant;
 mod amounts;
 mod mask;
 mod merge_queue;
+mod posted;
 mod release;
 mod rerun;
 mod rune_lint;
@@ -43,6 +44,8 @@ struct App {
     worker: Worker<Instant>,
     pem: String,
     clock: SharedClock,
+    /// As the database in production, one for every mek.
+    posted: Arc<mek_runs::MemPosted>,
 }
 
 /// A `Cargo.lock` with one published package. A change of only its checksum is a problem.
@@ -60,19 +63,34 @@ fn app() -> App {
     github.lock_at(&sha(2), &lockfile("two"));
     github.lock_at(&sha(3), &lockfile("three"));
     github.pull(5, &sha(2), &sha(3), &sha(1));
-    app_at(github, pem, clock)
+    app_at(github, pem, clock, Arc::default())
 }
 
-fn app_at(github: Arc<FakeGithub>, pem: String, clock: SharedClock) -> App {
+fn app_at(github: Arc<FakeGithub>, pem: String, clock: SharedClock, posted: Arc<mek_runs::MemPosted>) -> App {
     let settings = FakeGithub::settings(&pem, "https://api.github.com");
     let (receiver, worker) = start(settings, github.clone(), clock.clone(), Instant::default());
-    App { github, receiver, worker, pem, clock }
+    let worker = worker.with_posted(posted.clone());
+    App { github, receiver, worker, pem, clock, posted }
 }
 
 impl App {
     /// A second mek for the same GitHub.
     fn another(&self) -> App {
-        app_at(self.github.clone(), self.pem.clone(), self.clock.clone())
+        app_at(self.github.clone(), self.pem.clone(), self.clock.clone(), self.posted.clone())
+    }
+
+    /// mek stopped in the middle of posting each check, and none reached GitHub.
+    async fn never_posted(&self) {
+        for check in self.github.checks() {
+            let text = |key: &str| check[key].as_str().expect("a text").to_owned();
+            let place = mek_runs::Place {
+                repository: REPOSITORY_ID,
+                commit: mek_runs::Commit::new(&text("head_sha")).expect("a commit"),
+                name: text("name"),
+            };
+            mek_runs::Posted::begin(&*self.posted, &place).await.expect("begin");
+        }
+        self.github.forget_checks();
     }
 
     fn deliver(&self, action: &str) {
@@ -213,7 +231,9 @@ async fn giving_up_covers_no_answer_that_it_cant_see() {
 async fn giving_up_just_after_another_mek_answered_puts_the_answer_back() {
     let app = app();
     app.github.lock_at(&sha(2), &lockfile("one"));
-    let other = app.another();
+    let mut other = app.another();
+    // One of a version that kept no record of its checks.
+    other.worker.posted = None;
     other.deliver("opened");
     other.work().await;
     let answer = app.github.checks().remove(0);
@@ -1791,7 +1811,7 @@ async fn checks_carry_when_they_began_and_ended() {
     github.lock_at(&sha(2), &lockfile("two"));
     github.lock_at(&sha(3), &lockfile("three"));
     github.pull(5, &sha(2), &sha(3), &sha(1));
-    let app = app_at(github, pem, clock);
+    let app = app_at(github, pem, clock, Arc::default());
     app.github.file_at(&sha(9), crate::pipeline::FILE, "await lockRules();");
     app.github.lock_at(&sha(9), &lockfile("three"));
     app.github.merge(5, &sha(9));
@@ -1815,7 +1835,7 @@ async fn a_check_github_wont_time_is_posted_without_a_time() {
     github.lock_at(&sha(1), &lockfile("one"));
     github.lock_at(&sha(2), &lockfile("two"));
     github.pull(5, &sha(2), &sha(3), &sha(1));
-    let app = app_at(github, pem, Arc::new(ahead));
+    let app = app_at(github, pem, Arc::new(ahead), Arc::default());
     app.deliver("opened");
     app.work().await;
     assert_eq!(app.checks(), [expected(2, "failure", 1)], "posted once");
@@ -2266,7 +2286,7 @@ async fn a_later_mek_posts_an_ended_run_without_running_it() {
     app.deliver("opened");
     app.work().await;
     let first = app.github.checks();
-    app.github.forget_checks();
+    app.never_posted().await;
 
     let mut later = app.another();
     later.worker = later.worker.with_runs(store);
@@ -2506,6 +2526,7 @@ async fn a_push_to_verdict_is_timed_and_measured() {
         worker: worker.with_runs(store.clone()).with_metrics(metrics.clone()),
         pem,
         clock: clock.clone(),
+        posted: Arc::default(),
     };
 
     // Push at T; the delivery is accepted 300 ms later; the run takes 400 ms: 700 ms, under a second.
@@ -2554,8 +2575,14 @@ async fn push_to_verdict_parts_are_observed_by_name() {
     let (receiver, worker) = start(settings, github.clone(), clock.clone(), Instant::default());
     let store: Arc<dyn Store> = Arc::new(MemStore::default());
     let metrics = Arc::new(Metrics::new("mek", "test"));
-    let app =
-        App { github: github.clone(), receiver, worker: worker.with_runs(store).with_metrics(metrics.clone()), pem, clock: clock.clone() };
+    let app = App {
+        github: github.clone(),
+        receiver,
+        worker: worker.with_runs(store).with_metrics(metrics.clone()),
+        pem,
+        clock: clock.clone(),
+        posted: Arc::default(),
+    };
     app.deliver_at("opened", "2023-11-14T22:13:20Z");
     // The delivery waits 1.5 s in the queue before the worker takes it up.
     fake.advance(Duration::from_millis(1500));
@@ -4210,7 +4237,7 @@ async fn a_merge_group_verdict_is_timed_and_its_github_requests_counted() {
     let store: Arc<dyn Store> = Arc::new(MemStore::default());
     let metrics = Arc::new(Metrics::new("mek", "test"));
     let worker = worker.with_runs(store.clone()).with_metrics(metrics.clone());
-    let app = App { github: github.clone(), receiver, worker, pem, clock: clock.clone() };
+    let app = App { github: github.clone(), receiver, worker, pem, clock: clock.clone(), posted: Arc::default() };
 
     // The queue makes the group at T; mek has it 200 ms later; its run takes 300 ms.
     fake.advance(Duration::from_millis(200));

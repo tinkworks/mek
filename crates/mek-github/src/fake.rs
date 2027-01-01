@@ -288,6 +288,7 @@ struct State {
     files_read: Vec<String>,
     /// Every contents, tree and compare read, as `path@commit` or the call: what a skipped job must not add to.
     reads: Vec<String>,
+    checks_listed: usize,
     checks: Vec<Value>,
     tokens: Vec<String>,
     credentials: Vec<String>,
@@ -865,6 +866,11 @@ impl FakeGithub {
         lock(&self.state).reads.clone()
     }
 
+    /// How often a commit's checks were listed for the App itself: what its own record saves (#447).
+    pub fn checks_listed(&self) -> usize {
+        lock(&self.state).checks_listed
+    }
+
     /// How many installation tokens the fake gave out.
     pub fn tokens_issued(&self) -> usize {
         lock(&self.state).tokens.len()
@@ -1354,6 +1360,9 @@ impl State {
             && let Some((per_page, page)) = per_page_and_page(query)
         {
             return self.all_checks(at, per_page, page);
+        }
+        if path.contains("/check-runs?app_id=") {
+            self.checks_listed = self.checks_listed.saturating_add(1);
         }
         self.check_runs(path)
     }

@@ -199,7 +199,7 @@ async fn a_later_event_never_brings_the_first_rounds_answer_back() {
     }
     assert_eq!((app.github.checks(), machines.ran()), (checks, vec![]));
     // Also when the check isn't there any more.
-    app.github.forget_checks();
+    app.never_posted().await;
     app.deliver("edited");
     app.work().await;
     assert!(app.verdict().starts_with("completed success ") && app.verdict().ends_with(" round 2"), "{}", app.verdict());
@@ -971,7 +971,7 @@ async fn a_new_judge_judges_the_lockfile_of_an_ended_run_again() {
             for (after, refused) in [(0, 0), (0, 1), (0, 4), (1, 1), (1, 4), (2, 4)] {
                 let (app, machines) = ran(&[("test", &[Ending::Failed])], merged).await;
                 let store = left_by_another_judge(&app, judge, before, true).await;
-                app.github.forget_checks();
+                app.never_posted().await;
                 let mut later = app.another();
                 later.worker = later.worker.with_runs(store.clone());
                 later.worker.machines = Some(machines.clone());
@@ -986,7 +986,7 @@ async fn a_new_judge_judges_the_lockfile_of_an_ended_run_again() {
                 assert_eq!(later.jobs(), ["test failed", "docs passed", &format!("lockRules {now}")]);
                 assert!(later.verdict().ends_with(" round 2"), "{}", later.verdict());
                 // Without its check, the round's own answer is posted again and nothing is judged.
-                later.github.forget_checks();
+                later.never_posted().await;
                 let read = later.github.files_read().len();
                 later.deliver("edited");
                 later.work().await;
@@ -1004,7 +1004,7 @@ async fn a_new_judge_judges_the_lockfile_of_an_ended_run_again() {
 async fn a_new_judge_judges_again_what_a_deploy_interrupted() {
     let (app, machines) = ran(&[("test", &[Ending::Failed])], "two").await;
     let store = left_by_another_judge(&app, None, Outcome::Passed, false).await;
-    app.github.forget_checks();
+    app.never_posted().await;
     let mut later = app.another();
     later.worker = later.worker.with_runs(store.clone());
     later.worker.machines = Some(machines.clone());
@@ -1040,7 +1040,7 @@ async fn a_lockfile_that_nobody_judged_gets_no_new_round() {
     for action in ["opened", "edited", "edited"] {
         app.deliver(action);
         app.work().await;
-        app.github.forget_checks();
+        app.never_posted().await;
     }
     assert_eq!(app.worker.runs.recent(None).await.expect("runs").len(), 1);
 }

@@ -1,7 +1,7 @@
 //! Main's Actions runs: recorded as they come, and what is done about a red one.
 
 use super::Worker;
-use super::post::post_once;
+use super::post::On;
 use crate::api::{Error, Sha};
 use crate::bisect::{self, Advanced, Bisected};
 use crate::queue::{Job, RunEvent};
@@ -52,7 +52,8 @@ impl<S: Sleeper> Worker<S> {
             let github = self.github.installation(job.installation, &job.repository).await?;
             let repository = github.repository().await?.id;
             if let Some(run) = self.main_runs.run(repository, red).await.map_err(Error::Runs)? {
-                post_once(&github, job, &Sha::of(&run.head_sha), bisect::CHECK, &id, &verdict, false).await?;
+                let on = On { repository, at: &Sha::of(&run.head_sha), name: bisect::CHECK };
+                self.post_once(&github, job, on, &id, &verdict, false).await?;
             }
         }
         Ok(advanced)

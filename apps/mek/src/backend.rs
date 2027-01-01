@@ -106,6 +106,16 @@ pub(crate) fn main_run_store(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_ru
     Ok(None)
 }
 
+/// Which checks mek posted, or `None` without a database: a record in memory would miss what another mek posts.
+pub(crate) fn posted_store(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_runs::Posted>>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Some(Arc::new(mek_runs::PgPosted::new(p))));
+    }
+    Ok(None)
+}
+
 /// Where machine bookings are kept: Postgres when `DATABASE_URL` is set, otherwise in memory.
 pub(crate) fn bookings_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_machines::Bookings>> {
     require_postgres(a)?;

@@ -697,6 +697,19 @@ async fn git_manifest_on_test_backend() {
     }
 }
 
+/// Which checks mek posted: the `Posted` contract on the in-memory fake and, on a test database, on `PgPosted`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn posted_checks_on_test_backend() {
+    use mek_runs::posted::conformance::run_all;
+
+    run_all(&mek_runs::MemPosted::default()).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = test_database().await {
+        test_migrator(Some(&db)).up_all().await.expect("migrate");
+        run_all(&mek_runs::PgPosted::new(mek_db::pg::pool(db.url(), 4).expect("pool"))).await;
+    }
+}
+
 /// Main's Actions runs: the `MainRuns` contract on the in-memory fake and, on a test database, on
 /// `PgMainRuns`, which is what the worker writes on a `workflow_run` delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

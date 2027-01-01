@@ -1,6 +1,6 @@
 //! Judging a group of the merge queue ([`crate::group`] has the rules).
 
-use super::post::{post, post_once};
+use super::post::On;
 use super::{Outcome, Pipeline, Subject, Worker};
 use crate::api::{CHECK, Error, File, InstallationApi, Sha};
 use crate::group::queues::Asked;
@@ -65,11 +65,12 @@ impl<S: Sleeper> Worker<S> {
         let Some(line) = queue.confirm(&asked, candidate).await? else { return Ok(Outcome::OtherTarget) };
         let (head, base) = (Sha::of(&candidate.head), &line.base);
         let file = github.file("reading the pipeline", base, pipeline::FILE, pipeline::MAX_SOURCE).await?;
+        let on = |name| On { repository: repository.id, at: &head, name };
         let conclusion = match pipeline::source(file) {
-            None => self.legacy_at(&github, job, base, &head, false).await?,
-            Some(Err(verdict)) => post_once(&github, job, &head, VERDICT, &format!("{JUDGE} unread {head}"), &verdict, false).await?,
+            None => self.legacy_at(&github, job, base, on(CHECK), false).await?,
+            Some(Err(verdict)) => self.post_once(&github, job, on(VERDICT), &format!("{JUDGE} unread {head}"), &verdict, false).await?,
             Some(Ok(source)) => {
-                if self.verdict_stands(&github, job, &head).await? {
+                if self.verdict_stands(&github, job, on(VERDICT)).await? {
                     return Ok(Outcome::AlreadyPosted);
                 }
                 let members = queue.members(&asked, candidate, &line).await?;
@@ -93,11 +94,10 @@ impl<S: Sleeper> Worker<S> {
     }
 
     /// Whether the group's verdict is on its commit already and nobody asks for it again.
-    async fn verdict_stands(&self, github: &InstallationApi<'_>, job: &Job, head: &Sha) -> Result<bool, Error> {
-        let id = crate::pipeline::external_id(&head.to_string());
-        let newest = github.newest_checks(head).await?;
-        let shown = newest.iter().find(|(name, _)| name == VERDICT).map(|(_, id)| id.as_str());
-        Ok(shown.is_some_and(|shown| crate::rerun::without_round(shown) == id) && !self.wanted(job, head))
+    async fn verdict_stands(&self, github: &InstallationApi<'_>, job: &Job, on: On<'_>) -> Result<bool, Error> {
+        let id = crate::pipeline::external_id(&on.at.to_string());
+        let shown = self.newest_check(github, on).await?;
+        Ok(shown.is_some_and(|shown| crate::rerun::without_round(&shown) == id) && !self.wanted(job, on.at))
     }
 
     /// Posts a red "not judged" on the group's commit, once, unless a check of that name is there.
@@ -109,10 +109,11 @@ impl<S: Sleeper> Worker<S> {
         let pipeline =
             !matches!(github.file("reading the pipeline", &base, pipeline::FILE, pipeline::MAX_SOURCE).await, Ok(File::Missing) | Err(_));
         let (name, verdict) = if pipeline { (VERDICT, pipeline::gave_up()) } else { (CHECK, Verdict::gave_up()) };
-        if github.newest_check(&head, name).await?.is_some() {
+        let on = On { repository: github.repository().await?.id, at: &head, name };
+        if self.newest_check(&github, on).await?.is_some() {
             return Ok(false);
         }
-        post(&github, job, &head, name, &format!("{JUDGE} gave up"), &verdict).await?;
+        self.post(&github, job, on, &format!("{JUDGE} gave up"), &verdict).await?;
         Ok(true)
     }
 }
