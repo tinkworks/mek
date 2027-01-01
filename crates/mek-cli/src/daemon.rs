@@ -299,9 +299,12 @@ pub fn remote_repo(worktree: &Path) -> Result<String, Error> {
     repo_from_url(&url).ok_or_else(|| Error::Usage(format!("the remote's URL isn't OWNER/NAME: {url}")))
 }
 
-/// Whether the remote that [`remote_repo`] reads is on github.com. An ssh alias for it isn't known to be.
+/// Whether the remote that [`remote_repo`] reads is on GitHub. An ssh alias for it isn't known to be. This finds a mix-up
+/// of hosts; it doesn't make a checkout's code safe to build.
 pub fn remote_is_github(worktree: &Path) -> Result<bool, Error> {
-    Ok(host_from_url(&remote_url(worktree)?).is_some_and(|host| host.eq_ignore_ascii_case("github.com")))
+    let url = remote_url(worktree)?;
+    let github = |host: &str| ["github.com", "www.github.com", "ssh.github.com"].iter().any(|g| host.eq_ignore_ascii_case(g));
+    Ok(host_from_url(&url).is_some_and(github))
 }
 
 fn remote_url(worktree: &Path) -> Result<String, Error> {
@@ -319,15 +322,19 @@ fn remote_url(worktree: &Path) -> Result<String, Error> {
     git_text(worktree, &["remote", "get-url", name])
 }
 
-/// The host of a remote URL, without a user or a port. Git reads `git@host:path` up to the first colon.
+/// The host of a remote URL, without a user or a port. Git reads `git@host:path` up to the first colon. None for a URL
+/// whose host git may read in another way: it ends the host at a `?` or `#`, and decodes `%2F`.
 fn host_from_url(url: &str) -> Option<&str> {
     let authority = match url.split_once("://") {
         Some((_, rest)) => rest.split('/').next()?,
         None => url.split_once(':')?.0,
     };
+    if !authority.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@".contains(&b)) {
+        return None;
+    }
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     let host = host.split_once(':').map_or(host, |(host, _)| host);
-    (!host.is_empty() && !host.contains('/')).then_some(host)
+    (!host.is_empty()).then_some(host)
 }
 
 /// Reads `owner/name` from a remote URL, in any form git takes.
@@ -662,6 +669,11 @@ mod tests {
             ("git@github.com:acme/widgets.git", Some("github.com")),
             ("https://github.com@elsewhere.example/acme/widgets", Some("elsewhere.example")),
             ("https://elsewhere.example/github.com/widgets", Some("elsewhere.example")),
+            ("ssh://git@ssh.github.com:443/acme/widgets.git", Some("ssh.github.com")),
+            // Git connects to elsewhere.example for each of these.
+            ("https://elsewhere.example?@github.com/acme/widgets", None),
+            ("https://elsewhere.example#@github.com/acme/widgets", None),
+            ("ssh://elsewhere.example%2Fx@github.com/acme/widgets", None),
             ("/srv/git/widgets.git", None),
             ("file:///srv/git/widgets.git", None),
         ] {

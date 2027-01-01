@@ -58,7 +58,7 @@ pub(crate) struct LoginArgs {
     /// Who builds here. A lane (an agent's checkout) reads the cache and doesn't upload what it built itself.
     #[arg(long, value_enum, default_value_t = Client::Laptop)]
     client: Client,
-    /// The repository, OWNER/NAME, for grotz's history. Default: the git remote.
+    /// The repository, OWNER/NAME, for grotz's history and as the default of --tenant. Default: the git remote.
     #[arg(long)]
     repo: Option<String>,
     /// The checkout. Default: the current directory's.
