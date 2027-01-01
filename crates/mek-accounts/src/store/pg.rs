@@ -6,6 +6,7 @@ use super::{
     StoreError, TotpState,
 };
 use crate::address::Email;
+use crate::grants::{Role, RoleChange, TenantRole};
 use crate::password::Hash;
 use crate::token::Digest;
 use crate::webauthn::PublicKey;
@@ -108,6 +109,12 @@ fn passkey(row: &Row) -> Result<Passkey, StoreError> {
         used_ms: row.get::<_, Option<i64>>("used_ms").map(back).transpose()?,
     })
 }
+
+fn role(name: &str) -> Result<Role, StoreError> {
+    Role::parse(name).ok_or_else(|| store("a kept role doesn't read"))
+}
+
+const LOG_ROLE: &str = "INSERT INTO mek_account_grant_log (tenant, account, role, actor, at_ms) VALUES ($1, $2, $3, $4, $5)";
 
 fn sealed(text: Option<String>) -> Result<Option<Vec<u8>>, StoreError> {
     text.map(|t| STANDARD.decode(t).map_err(|_| store("a sealed secret isn't base64"))).transpose()
@@ -716,6 +723,112 @@ impl Store for PgStore {
                     .map_err(store)?,
             };
             row.as_ref().map(device).transpose()
+        })
+    }
+
+    fn role<'a>(&'a self, account: &'a str, tenant: &'a str) -> BoxFut<'a, Result<Option<Role>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let row = client
+                .query_opt("SELECT role FROM mek_account_grant WHERE account = $1 AND tenant = $2", &[&account, &tenant])
+                .await
+                .map_err(store)?;
+            row.map(|r| role(r.get("role"))).transpose()
+        })
+    }
+
+    fn has_role<'a>(&'a self, account: &'a str) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let row = client
+                .query_one("SELECT EXISTS (SELECT 1 FROM mek_account_grant WHERE account = $1) AS any_role", &[&account])
+                .await
+                .map_err(store)?;
+            Ok(row.get("any_role"))
+        })
+    }
+
+    fn give_role<'a>(&'a self, g: &'a TenantRole) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let at = ms(g.at_ms)?;
+            let role = g.role.as_str();
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            let n = tx
+                .execute(
+                    "INSERT INTO mek_account_grant AS g (account, tenant, role, actor, at_ms) VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (account, tenant) DO UPDATE SET role = EXCLUDED.role, actor = EXCLUDED.actor, at_ms = EXCLUDED.at_ms \
+                     WHERE g.role <> EXCLUDED.role",
+                    &[&g.account, &g.tenant, &role, &g.actor, &at],
+                )
+                .await
+                .map_err(store)?;
+            if n > 0 {
+                tx.execute(LOG_ROLE, &[&g.tenant, &g.account, &Some(role), &g.actor, &at]).await.map_err(store)?;
+            }
+            tx.commit().await.map_err(store)?;
+            Ok(n > 0)
+        })
+    }
+
+    fn take_role<'a>(&'a self, account: &'a str, tenant: &'a str, actor: &'a str, at_ms: u64) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let at = ms(at_ms)?;
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            let n = tx
+                .execute("DELETE FROM mek_account_grant WHERE account = $1 AND tenant = $2", &[&account, &tenant])
+                .await
+                .map_err(store)?;
+            if n > 0 {
+                tx.execute(LOG_ROLE, &[&tenant, &account, &None::<&str>, &actor, &at]).await.map_err(store)?;
+            }
+            tx.commit().await.map_err(store)?;
+            Ok(n > 0)
+        })
+    }
+
+    fn roles_in<'a>(&'a self, tenant: &'a str) -> BoxFut<'a, Result<Vec<TenantRole>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let rows = client
+                .query("SELECT account, tenant, role, actor, at_ms FROM mek_account_grant WHERE tenant = $1 ORDER BY account", &[&tenant])
+                .await
+                .map_err(store)?;
+            rows.iter()
+                .map(|r| {
+                    Ok(TenantRole {
+                        account: r.get("account"),
+                        tenant: r.get("tenant"),
+                        role: role(r.get("role"))?,
+                        actor: r.get("actor"),
+                        at_ms: back(r.get("at_ms"))?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn role_log<'a>(&'a self, tenant: &'a str, limit: u32) -> BoxFut<'a, Result<Vec<RoleChange>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let rows = client
+                .query(
+                    "SELECT account, role, actor, at_ms FROM mek_account_grant_log WHERE tenant = $1 ORDER BY id DESC LIMIT $2",
+                    &[&tenant, &i64::from(limit)],
+                )
+                .await
+                .map_err(store)?;
+            rows.iter()
+                .map(|r| {
+                    Ok(RoleChange {
+                        account: r.get("account"),
+                        role: r.get::<_, Option<&str>>("role").map(role).transpose()?,
+                        actor: r.get("actor"),
+                        at_ms: back(r.get("at_ms"))?,
+                    })
+                })
+                .collect()
         })
     }
 

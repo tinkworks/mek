@@ -1,8 +1,9 @@
 //! Settings stored on mek's server (docs/settings.md): read and changed through the API, each change
 //! in an audit log with who made it.
 //!
-//! Every route checks its bearer token first, against `MEK_API_TOKENS`: without that secret the routes
-//! aren't registered and answer 404 like any unknown path. A token names its principal (a person, or an
+//! Every route checks its bearer token first, against `MEK_API_TOKENS`, then as the session of an account that
+//! `mek auth login` signed in (`grants`): without that secret the routes aren't registered and answer 404
+//! like any unknown path. A token names its principal (a person, or an
 //! agent acting for one), one tenant, and what it may do there ([`Grant`]). [`allows`] decides; it is
 //! where Cedar goes once mek has it (docs/platform.md, decided 2026-12-15), and it says the same: a person
 //! with any role may read settings, only `maintain` or `admin` may change them, and an agent may do what
@@ -15,6 +16,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::error::ApiError;
+use crate::grants;
 use crate::state::AppState;
 use axum::Json;
 use axum::body::Body;
@@ -36,15 +38,7 @@ const MIN_TOKEN: usize = 32;
 /// The longest principal name.
 const MAX_NAME: usize = 64;
 
-/// What a person may do in a tenant: GitHub's fixed repository roles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Role {
-    Read,
-    Triage,
-    Write,
-    Maintain,
-    Admin,
-}
+pub use mek_accounts::grants::Role;
 
 /// What an agent may do with settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,13 +81,7 @@ impl fmt::Display for Grant {
     /// As `MEK_API_TOKENS` writes it: a role, or an agent's grants joined by `+`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Grant::Role(role) => f.write_str(match role {
-                Role::Read => "read",
-                Role::Triage => "triage",
-                Role::Write => "write",
-                Role::Maintain => "maintain",
-                Role::Admin => "admin",
-            }),
+            Grant::Role(role) => role.fmt(f),
             Grant::Agent(may) => {
                 let settings = may.settings.map(|a| if a == Access::Write { "settings:write" } else { "settings:read" });
                 let checks = may.checks.then_some("checks:read");
@@ -309,6 +297,10 @@ impl SettingsApi {
     pub fn new(tokens: impl Into<Arc<ApiTokens>>, store: Arc<dyn Store>) -> Self {
         SettingsApi { tokens: tokens.into(), store, server: Settings::builtin_server() }
     }
+
+    pub(crate) fn tokens(&self) -> &ApiTokens {
+        &self.tokens
+    }
 }
 
 fn refuse(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
@@ -328,31 +320,20 @@ struct Asked<'a> {
 }
 
 /// Checks, in order: the token (401), the names (400), the grant (403).
-fn ask<'a>(state: &'a AppState, headers: &HeaderMap, owner: &str, repo: Option<&str>, action: Action) -> Result<Asked<'a>, Response> {
+async fn ask<'a>(state: &'a AppState, headers: &HeaderMap, owner: &str, repo: Option<&str>, action: Action) -> Result<Asked<'a>, Response> {
     let Some(api) = &state.0.settings else { return Err(ApiError::not_found().into_response()) };
-    let presented = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    let Some(token) = presented.and_then(|p| api.tokens.find(p.as_bytes())) else {
-        return Err(refuse(StatusCode::UNAUTHORIZED, "unauthorized", "the bearer token is missing or wrong"));
-    };
+    let asker = grants::asker(state, &api.tokens, headers).await?;
     let scope = match repo {
         Some(repo) => Scope::repository(owner, repo),
         None => Scope::tenant(owner),
     }
     .map_err(|e| refuse(StatusCode::BAD_REQUEST, "bad_name", e.to_string()))?;
-    // `mek` says an agent asks with its person's token: it then acts as that person's agent, which may
-    // write settings if the person may, and is recorded as the agent, not as the person.
-    let acting = headers.get(ACTING_AS).and_then(|v| v.to_str().ok()) == Some("agent");
-    let (grant, principal) = match (&token.principal, token.grant) {
-        (Principal::User(user), Grant::Role(role)) if acting => {
-            let access = if role >= Role::Maintain { Access::Write } else { Access::Read };
-            (Grant::Agent(May { settings: Some(access), checks: false }), format!("agent:mek for user:{user}"))
-        }
-        (principal, grant) => (grant, principal.to_string()),
-    };
-    if !allows(&token.tenant, grant, action, &scope) {
+    let tenant = scope.owner();
+    let standing = asker.standing(state, &tenant, grants::by_agent(headers)).await?;
+    let Some((_, principal)) = standing.filter(|(grant, _)| allows(&tenant, *grant, action, &scope)) else {
         let what = if action == Action::WriteSettings { "change" } else { "read" };
         return Err(refuse(StatusCode::FORBIDDEN, "forbidden", format!("this token may not {what} the settings of {scope}")));
-    }
+    };
     let actor = Actor::new(&principal).map_err(|e| ApiError::internal(e.to_string()).into_response())?;
     Ok(Asked { api, actor, scope })
 }
@@ -396,7 +377,7 @@ fn entry(e: &Entry) -> JsonValue {
 }
 
 async fn list(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option<&str>) -> Response {
-    let asked = match ask(state, headers, owner, repo, Action::ReadSettings) {
+    let asked = match ask(state, headers, owner, repo, Action::ReadSettings).await {
         Ok(asked) => asked,
         Err(r) => return r,
     };
@@ -410,7 +391,7 @@ async fn list(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option<&
 }
 
 async fn one(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option<&str>, name: &str) -> Response {
-    let asked = match ask(state, headers, owner, repo, Action::ReadSettings) {
+    let asked = match ask(state, headers, owner, repo, Action::ReadSettings).await {
         Ok(asked) => asked,
         Err(r) => return r,
     };
@@ -433,7 +414,7 @@ struct Put {
 
 /// `PUT` with a value, `DELETE` without. The token is checked before a byte of the body is read.
 async fn change(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option<&str>, name: &str, body: Option<Body>) -> Response {
-    let asked = match ask(state, headers, owner, repo, Action::WriteSettings) {
+    let asked = match ask(state, headers, owner, repo, Action::WriteSettings).await {
         Ok(asked) => asked,
         Err(r) => return r,
     };
@@ -474,7 +455,7 @@ async fn change(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option
 }
 
 async fn log(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option<&str>, query: Option<&str>) -> Response {
-    let asked = match ask(state, headers, owner, repo, Action::ReadSettings) {
+    let asked = match ask(state, headers, owner, repo, Action::ReadSettings).await {
         Ok(asked) => asked,
         Err(r) => return r,
     };

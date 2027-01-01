@@ -94,12 +94,13 @@ agent:scout@alice acme checks:read <token>
 
 A token is at least 32 characters and belongs to one entry. A malformed entry turns the routes off and
 the boot log names it by its place, never its text. Without the variable the routes are off and answer
-404. Once mek has accounts, the tokens move to its tables and Cedar decides; the routes stay.
+404. With `MEK_ACCOUNTS=open` the routes also take the session `mek auth login` got, with the role its account has
+in the tenant ([accounts.md](accounts.md#roles-in-a-tenant)). Cedar is to decide later; the routes stay.
 
 ## The API
 
-On the public router, each behind a bearer token from `MEK_API_TOKENS`, which is checked before anything
-else (401), then the names (400), then the grant (403):
+On the public router, each behind a bearer token from `MEK_API_TOKENS` or `mek auth login`, which is checked before
+anything else (401), then the names (400), then the grant (403):
 
 | Route | |
 | --- | --- |
@@ -115,9 +116,10 @@ The values resolve without a CR: what a CR's trailers would change is the CR's o
 ## The CLI
 
 `mek settings`, shaped like `gh config` and `gh variable`. `-R OWNER/NAME` names a repository,
-`--owner OWNER` a tenant; one of them is required. The token is `MEK_TOKEN`, never an argument; the
+`--owner OWNER` a tenant; one of them is required. The token is `MEK_TOKEN`, else what `mek auth login`
+kept for that server, never an argument; the
 server is `--server` or `MEK_URL`; an agent, or a caller with no terminal, may only name `MEK_URL`'s
-server with `--server`, so `MEK_TOKEN` goes nowhere else. `--json` prints the server's answer.
+server with `--server`, so the token goes nowhere else. `--json` prints the server's answer.
 
 ```
 mek settings list -R tinkworks/mek

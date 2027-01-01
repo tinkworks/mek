@@ -190,7 +190,7 @@ impl Mek {
         Ok(self.http.send(Method::POST, &url, &headers, Some(Bytes::from(serde_json::to_vec(body)?))).await?)
     }
 
-    /// The account's email, or `None` if the server doesn't take the token.
+    /// The account's email and id, or `None` if the server doesn't take the token.
     async fn who(&self, token: &MekToken) -> anyhow::Result<Option<String>> {
         let headers = [(header::AUTHORIZATION, Self::bearer(token)?), (header::USER_AGENT, Self::agent())];
         let r = self.http.send(Method::GET, &format!("{}/api/account", self.server), &headers, None).await?;
@@ -203,7 +203,8 @@ impl Mek {
             StatusCode::FORBIDDEN => bail!("{}", self.private()),
             status => bail!("{} answered {status} when asked who is signed in", self.server),
         }
-        Ok(Some(field(&r.body, "email").context("the server's account isn't what mek expects")?))
+        let found = field(&r.body, "email").zip(field(&r.body, "id")).context("the server's account isn't what mek expects")?;
+        Ok(Some(format!("{} (account {})", found.0, found.1)))
     }
 
     /// Ends the token's session. `false`: the server keeps accounts private, so it is still there, and only

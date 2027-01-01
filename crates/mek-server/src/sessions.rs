@@ -5,14 +5,15 @@
 //!   as it is now. The text is `mek_ux::session`'s format, checked strictly before anything is kept.
 //! - `GET /api/sessions`: yours, newest first. `GET /api/sessions/{id}`: one.
 //!
-//! Every route checks its bearer token first, against `MEK_API_TOKENS`; without that secret the routes
-//! aren't registered. A session is its person's own: an agent's token is refused, and no one reads
-//! another's. Each person keeps at most [`MAX_KEPT`]; the oldest goes when a new one comes, inside the
-//! same write, never on a timer (docs/hosting.md).
+//! Every route checks its bearer token first, against `MEK_API_TOKENS`, then as the session of an account that
+//! `mek auth login` signed in (`grants`); without that secret the routes aren't registered. A session is its
+//! person's own: an agent's token is refused, and no one reads another's. Each person keeps at most
+//! [`MAX_KEPT`]; the oldest goes when a new one comes, inside the same write, never on a timer (docs/hosting.md).
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::error::ApiError;
-use crate::settings::{ApiTokens, Principal, presented};
+use crate::grants::{self, Asker};
+use crate::settings::{ApiTokens, Principal};
 use crate::state::AppState;
 use axum::Json;
 use axum::extract::{Path, Request as HttpRequest, State};
@@ -66,6 +67,22 @@ impl Client {
 pub struct Owner {
     pub tenant: String,
     pub user: String,
+}
+
+/// The tenant of an account's sessions, which are its own whatever tenants it has a role in. No GitHub owner has
+/// an `@` in its name, so no person of `MEK_API_TOKENS` is ever one of these.
+const ACCOUNTS: &str = "@account";
+
+impl Owner {
+    /// An account's.
+    pub fn account(id: &str) -> Owner {
+        Owner { tenant: ACCOUNTS.to_owned(), user: id.to_owned() }
+    }
+
+    /// The account's id, if an account owns them.
+    pub fn account_id(&self) -> Option<&str> {
+        (self.tenant == ACCOUNTS).then_some(self.user.as_str())
+    }
 }
 
 /// A kept session.
@@ -228,16 +245,17 @@ fn now_ms(s: &AppState) -> u64 {
     u64::try_from(s.0.clock.unix().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Checks the token (401) and that a person holds it (403): whose sessions these are.
-fn person(api: &SessionsApi, headers: &HeaderMap) -> Result<Owner, Response> {
-    let Some((principal, tenant, _)) = presented(headers, false).and_then(|p| api.tokens.holder(p)) else {
-        return Err(refuse(StatusCode::UNAUTHORIZED, "unauthorized", "the bearer token is missing or wrong"));
-    };
-    match principal {
-        Principal::User(user) => Ok(Owner { tenant: tenant_name(tenant), user: user.clone() }),
-        Principal::Agent { .. } => {
-            Err(refuse(StatusCode::FORBIDDEN, "forbidden", "a session is its person's own: no agent reads or keeps one"))
-        }
+/// Checks the token (401) and that a person holds it (403), an account only once it has a role in some tenant:
+/// whose sessions these are.
+async fn person(state: &AppState, api: &SessionsApi, headers: &HeaderMap) -> Result<Owner, Response> {
+    let forbidden = |why| Err(refuse(StatusCode::FORBIDDEN, "forbidden", why));
+    let no_agent = "a session is its person's own: no agent reads or keeps one";
+    match grants::asker(state, &api.tokens, headers).await? {
+        Asker::Token(Principal::User(user), tenant, _) => Ok(Owner { tenant: tenant_name(tenant), user: user.clone() }),
+        Asker::Token(Principal::Agent { .. }, ..) => forbidden(no_agent),
+        Asker::Account(_) if grants::by_agent(headers) => forbidden(no_agent),
+        Asker::Account(account) if grants::has_role(state, &account).await? => Ok(Owner::account(&account.id)),
+        Asker::Account(_) => forbidden("this account has no role in any tenant yet: an admin of one gives it"),
     }
 }
 
@@ -279,7 +297,7 @@ fn splits(node: &Node) -> usize {
 /// `GET /api/sessions`.
 pub(crate) async fn list(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let Some(api) = &s.0.sessions else { return ApiError::not_found().into_response() };
-    let owner = match person(api, &headers) {
+    let owner = match person(&s, api, &headers).await {
         Ok(owner) => owner,
         Err(refused) => return refused,
     };
@@ -292,7 +310,7 @@ pub(crate) async fn list(State(s): State<AppState>, headers: HeaderMap) -> Respo
 /// `GET /api/sessions/{id}`.
 pub(crate) async fn get(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let Some(api) = &s.0.sessions else { return ApiError::not_found().into_response() };
-    let owner = match person(api, &headers) {
+    let owner = match person(&s, api, &headers).await {
         Ok(owner) => owner,
         Err(refused) => return refused,
     };
@@ -318,7 +336,7 @@ struct Sent {
 pub(crate) async fn put(State(s): State<AppState>, Path(id): Path<String>, request: HttpRequest) -> Response {
     let Some(api) = &s.0.sessions else { return ApiError::not_found().into_response() };
     let (parts, body) = request.into_parts();
-    let owner = match person(api, &parts.headers) {
+    let owner = match person(&s, api, &parts.headers).await {
         Ok(owner) => owner,
         Err(refused) => return refused,
     };

@@ -3,6 +3,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::address::Email;
+use crate::grants::{Role, RoleChange, TenantRole};
 use crate::password::Hash;
 use crate::token::Digest;
 use crate::webauthn::PublicKey;
@@ -378,6 +379,25 @@ pub trait Store: Send + Sync {
     /// Where the sign-in a device code names stands. A decided one is taken: the next ask finds nothing.
     fn device_poll<'a>(&'a self, digest: &'a Digest, stale_before_ms: u64) -> BoxFut<'a, Result<Option<DeviceGrant>, StoreError>>;
 
+    /// The account's role in a tenant; `None` until it is given one (migration `000039_account_grants`).
+    fn role<'a>(&'a self, account: &'a str, tenant: &'a str) -> BoxFut<'a, Result<Option<Role>, StoreError>>;
+
+    /// Whether the account has a role in any tenant.
+    fn has_role<'a>(&'a self, account: &'a str) -> BoxFut<'a, Result<bool, StoreError>>;
+
+    /// Gives a role, in place of the account's own in that tenant, and logs it, at once. The same role again
+    /// changes and logs nothing. Answers whether it changed.
+    fn give_role<'a>(&'a self, given: &'a TenantRole) -> BoxFut<'a, Result<bool, StoreError>>;
+
+    /// Takes a role away and logs it, at once. Answers whether there was one.
+    fn take_role<'a>(&'a self, account: &'a str, tenant: &'a str, actor: &'a str, at_ms: u64) -> BoxFut<'a, Result<bool, StoreError>>;
+
+    /// Who has a role in a tenant, by account id.
+    fn roles_in<'a>(&'a self, tenant: &'a str) -> BoxFut<'a, Result<Vec<TenantRole>, StoreError>>;
+
+    /// The tenant's latest `limit` changes of a role, newest first. They outlive the accounts they name.
+    fn role_log<'a>(&'a self, tenant: &'a str, limit: u32) -> BoxFut<'a, Result<Vec<RoleChange>, StoreError>>;
+
     /// Deletes an account and everything kept for it. Answers whether it was there.
     fn delete_account<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<bool, StoreError>>;
 }
@@ -401,6 +421,9 @@ struct Mem {
     passkey_challenges: HashMap<Digest, PasskeyChallenge>,
     events: Vec<Event>,
     devices: HashMap<Digest, DeviceGrant>,
+    roles: Vec<TenantRole>,
+    /// By tenant, oldest first.
+    role_log: Vec<(String, RoleChange)>,
 }
 
 impl MemStore {
@@ -766,6 +789,61 @@ impl Store for MemStore {
         })
     }
 
+    fn role<'a>(&'a self, account: &'a str, tenant: &'a str) -> BoxFut<'a, Result<Option<Role>, StoreError>> {
+        Box::pin(async move { Ok(lock(&self.inner).roles.iter().find(|r| r.account == account && r.tenant == tenant).map(|r| r.role)) })
+    }
+
+    fn has_role<'a>(&'a self, account: &'a str) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move { Ok(lock(&self.inner).roles.iter().any(|r| r.account == account)) })
+    }
+
+    fn give_role<'a>(&'a self, g: &'a TenantRole) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let mut m = lock(&self.inner);
+            if !m.accounts.contains_key(&g.account) {
+                return Err(StoreError::Store(format!("no account {}", g.account)));
+            }
+            let mine = |r: &TenantRole| r.account == g.account && r.tenant == g.tenant;
+            if m.roles.iter().any(|r| mine(r) && r.role == g.role) {
+                return Ok(false);
+            }
+            m.roles.retain(|r| !mine(r));
+            m.roles.push(g.clone());
+            let change = RoleChange { account: g.account.clone(), role: Some(g.role), actor: g.actor.clone(), at_ms: g.at_ms };
+            m.role_log.push((g.tenant.clone(), change));
+            Ok(true)
+        })
+    }
+
+    fn take_role<'a>(&'a self, account: &'a str, tenant: &'a str, actor: &'a str, at_ms: u64) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let mut m = lock(&self.inner);
+            let before = m.roles.len();
+            m.roles.retain(|r| !(r.account == account && r.tenant == tenant));
+            if m.roles.len() == before {
+                return Ok(false);
+            }
+            let change = RoleChange { account: account.to_owned(), role: None, actor: actor.to_owned(), at_ms };
+            m.role_log.push((tenant.to_owned(), change));
+            Ok(true)
+        })
+    }
+
+    fn roles_in<'a>(&'a self, tenant: &'a str) -> BoxFut<'a, Result<Vec<TenantRole>, StoreError>> {
+        Box::pin(async move {
+            let mut found: Vec<TenantRole> = lock(&self.inner).roles.iter().filter(|r| r.tenant == tenant).cloned().collect();
+            found.sort_by(|a, b| a.account.cmp(&b.account));
+            Ok(found)
+        })
+    }
+
+    fn role_log<'a>(&'a self, tenant: &'a str, limit: u32) -> BoxFut<'a, Result<Vec<RoleChange>, StoreError>> {
+        Box::pin(async move {
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            Ok(lock(&self.inner).role_log.iter().rev().filter(|(t, _)| t == tenant).take(limit).map(|(_, c)| c.clone()).collect())
+        })
+    }
+
     fn delete_account<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<bool, StoreError>> {
         Box::pin(async move {
             let mut m = lock(&self.inner);
@@ -780,6 +858,7 @@ impl Store for MemStore {
             m.passkey_challenges.retain(|_, c| c.account.as_deref() != Some(id));
             m.events.retain(|e| e.account != id);
             m.devices.retain(|_, d| d.grant != Grant::Approved(id.to_owned()));
+            m.roles.retain(|r| r.account != id);
             Ok(was)
         })
     }
@@ -788,7 +867,10 @@ impl Store for MemStore {
 /// The store's contract, for the memory store here and Postgres in the e2e tests.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{Account, Ceremony, Challenge, MailToken, Passkey, PasskeyChallenge, Purpose, Session, Store, StoreError, TotpState};
+    use super::{
+        Account, Ceremony, Challenge, MailToken, Passkey, PasskeyChallenge, Purpose, Role, Session, Store, StoreError, TenantRole,
+        TotpState,
+    };
     use crate::address::Email;
     use crate::password::Hash;
     use crate::token::Digest;
@@ -836,6 +918,7 @@ pub mod conformance {
         sessions_are_listed_and_described(store).await;
         the_security_log_keeps_recent_entries(store).await;
         an_account_is_deleted_with_everything_kept_for_it(store).await;
+        a_role_is_one_tenants_and_every_change_is_logged(store).await;
         a_command_lines_sign_in_is_decided_once_and_taken_once(store).await;
     }
 
@@ -1103,6 +1186,57 @@ pub mod conformance {
         // A new start drops the stale: the old code is free again.
         store.device_start(&grant("s", "VWXZ-BCDF", 9_000), 0).await.expect("start");
         store.device_start(&grant("t", "VWXZ-BCDF", 20_000), 10_000).await.expect("the stale one went");
+    }
+
+    /// A role counts in its tenant only, one per account; each change is logged once, and the log stays when the
+    /// account goes.
+    pub async fn a_role_is_one_tenants_and_every_change_is_logged(store: &dyn Store) {
+        let given = |account: &str, tenant: &str, role, at_ms| TenantRole {
+            account: account.into(),
+            tenant: tenant.into(),
+            role,
+            actor: "user:op".into(),
+            at_ms,
+        };
+        store.create(&account("r9a1", "radia@example.com")).await.expect("create");
+        store.create(&account("r9a2", "frances.a@example.com")).await.expect("create");
+        assert_eq!(store.role("r9a1", "acme").await.expect("role"), None, "none until given");
+        assert!(!store.has_role("r9a1").await.expect("any"));
+        assert!(store.give_role(&given("r9a9", "acme", Role::Read, 1)).await.is_err(), "no account");
+
+        assert!(store.give_role(&given("r9a1", "acme", Role::Read, 1)).await.expect("give"));
+        assert!(!store.give_role(&given("r9a1", "acme", Role::Read, 2)).await.expect("give"), "the same");
+        assert!(store.give_role(&given("r9a1", "acme", Role::Admin, 3)).await.expect("give"));
+        assert!(store.give_role(&given("r9a2", "acme", Role::Write, 4)).await.expect("give"));
+        assert_eq!(store.role("r9a1", "acme").await.expect("role"), Some(Role::Admin));
+        assert_eq!(store.role("r9a1", "other").await.expect("role"), None, "another tenant");
+        assert!(store.has_role("r9a1").await.expect("any"));
+        let all = [given("r9a1", "acme", Role::Admin, 3), given("r9a2", "acme", Role::Write, 4)];
+        assert_eq!(store.roles_in("acme").await.expect("list"), all);
+        assert_eq!(store.roles_in("other").await.expect("list"), []);
+
+        assert!(!store.take_role("r9a1", "other", "user:op", 5).await.expect("take"), "another tenant's");
+        assert!(store.take_role("r9a1", "acme", "account:r9a2", 6).await.expect("take"));
+        assert!(!store.take_role("r9a1", "acme", "user:op", 7).await.expect("take"), "gone");
+        assert_eq!(store.role("r9a1", "acme").await.expect("role"), None);
+        assert!(!store.has_role("r9a1").await.expect("any"));
+
+        assert!(store.delete_account("r9a2").await.expect("delete"));
+        assert_eq!(store.role("r9a2", "acme").await.expect("role"), None, "its role goes with it");
+        assert_eq!(store.roles_in("acme").await.expect("list"), []);
+        let log = store.role_log("acme", 10).await.expect("log");
+        let read: Vec<_> = log.iter().map(|c| (c.account.as_str(), c.role, c.actor.as_str(), c.at_ms)).collect();
+        assert_eq!(
+            read,
+            [
+                ("r9a1", None, "account:r9a2", 6),
+                ("r9a2", Some(Role::Write), "user:op", 4),
+                ("r9a1", Some(Role::Admin), "user:op", 3),
+                ("r9a1", Some(Role::Read), "user:op", 1),
+            ]
+        );
+        assert_eq!(store.role_log("acme", 1).await.expect("log").len(), 1);
+        assert_eq!(store.role_log("other", 10).await.expect("log"), []);
     }
 
     /// Deleting an account takes everything with it.
