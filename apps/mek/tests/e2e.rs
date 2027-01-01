@@ -2,6 +2,7 @@
 //! whole suite (each `tests/*.rs` file links its own binary, so they're kept together).
 #![expect(clippy::disallowed_methods, reason = "end-to-end tests drive the built binary and the scripts as child processes")]
 
+mod git_http;
 mod github;
 mod pipelines;
 mod questions;
@@ -1115,6 +1116,9 @@ fn a_fork_reaches_no_secret_and_no_environment() {
             ] {
                 assert!(lines.contains(&guard), "deploy.yml lost its guard: {guard}");
             }
+            // On the workflow, a CI run whose deploy is skipped would replace the deploy that waits.
+            assert!(!text.lines().any(|l| l.starts_with("concurrency")), "deploy.yml: the concurrency group goes on the job");
+            assert!(lines.contains(&"group: deploy-production"), "deploy.yml deploys one at a time");
             assert!(!has("pull_request") && !has("workflow_dispatch"), "deploy.yml runs after CI on main and no other way");
         } else if name == "bazel.yml" {
             // Its two secrets reach grotz's cache; GitHub gives none of them to a fork's pull request.
@@ -1144,6 +1148,29 @@ fn a_fork_reaches_no_secret_and_no_environment() {
         }
     }
     assert!(seen >= 2, "found {seen} workflows");
+}
+
+/// mek starts `ci.yml` with these inputs when main is red, and reads the run's name back (`bisect.rs` in mek-github).
+/// A run of less than everything, or at another commit, never posts the check `ci`: a green one would pass for the
+/// required check.
+#[test]
+fn ci_takes_the_bisects_inputs_and_names_its_runs() {
+    let ci = repo_file(".github/workflows/ci.yml");
+    let inputs = ci.split("workflow_dispatch:\n    inputs:\n").nth(1).expect("the inputs of a run by hand");
+    for input in ["bisect", "job", "ref", "test"] {
+        assert!(inputs.contains(&format!("\n      {input}:\n")) || inputs.starts_with(&format!("      {input}:\n")), "{input}");
+    }
+    for line in [
+        "run-name: \"${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}\"",
+        "    if: ${{ inputs.job != 'policy' }}",
+        "    if: ${{ inputs.job != 'rust' }}",
+        "    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}",
+        "          sha: ${{ inputs.ref }}",
+        // ci-verdict's commands send a whole nextest filter.
+        "          if [[ -n \"$TEST\" ]]; then only=(-E \"$TEST\" --no-tests=pass); fi",
+    ] {
+        assert!(ci.lines().any(|l| l == line), "ci.yml lost: {line}");
+    }
 }
 
 /// A fresh directory for one test, removed when it drops, on a failed assertion too (mek-testkit).
@@ -1233,6 +1260,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn limit_routes(", "public"),
         routes("fn run_routes(", "public"),
         routes("fn code_routes(", "public"),
+        routes("fn git_routes(", "public"),
         routes("fn pull_routes(", "public"),
         routes("fn issue_routes(", "public"),
         routes("fn act_routes(", "public"),

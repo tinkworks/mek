@@ -187,6 +187,29 @@ pub(crate) struct TreeEntry {
     pub(crate) sha: String,
 }
 
+/// An Actions run as GitHub shows it.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ActionsRun {
+    pub(crate) id: u64,
+    pub(crate) event: String,
+    /// The run's name, from the workflow's `run-name`.
+    #[serde(default)]
+    pub(crate) display_title: String,
+    #[serde(default)]
+    pub(crate) html_url: Option<String>,
+    /// The latest attempt's; `None` until it has ended.
+    #[serde(default)]
+    pub(crate) conclusion: Option<String>,
+    /// Who started the run: not who ran it again.
+    #[serde(default)]
+    pub(crate) actor: Option<Actor>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Actor {
+    pub(crate) login: String,
+}
+
 /// A job of an Actions run that failed: its name, as a stranger may have written it, and its page.
 pub(crate) struct FailedJob {
     pub(crate) name: String,
@@ -1292,6 +1315,23 @@ impl InstallationApi<'_> {
         }
         let answer: Answer = self.get("reading the run", &format!("/actions/runs/{run}")).await?;
         Ok((answer.status, answer.conclusion))
+    }
+
+    /// The newest 100 runs of `workflow` that `login` started by hand or through the API, newest first.
+    pub(crate) async fn dispatched_runs(&self, workflow: &str, login: &str) -> Result<Vec<ActionsRun>, Error> {
+        #[derive(Deserialize)]
+        struct Answer {
+            workflow_runs: Vec<ActionsRun>,
+        }
+        let (workflow, login) = (encoded(workflow).replace('/', "%2F"), encoded(login));
+        let path = format!("/actions/workflows/{workflow}/runs?event=workflow_dispatch&actor={login}&per_page=100");
+        let answer: Answer = self.get("listing the started runs", &path).await?;
+        Ok(answer.workflow_runs)
+    }
+
+    /// An Actions run.
+    pub(crate) async fn actions_run(&self, run: u64) -> Result<ActionsRun, Error> {
+        self.get("reading the run", &format!("/actions/runs/{run}")).await
     }
 
     /// An Actions run's page on GitHub.

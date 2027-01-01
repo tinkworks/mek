@@ -104,6 +104,9 @@ struct WorkflowRun {
     event: String,
     /// The workflow's file: only [`CI_WORKFLOW`]'s runs are main's verdicts.
     path: String,
+    /// The run's name: one the bisect started says so (`bisect::title`).
+    #[serde(default)]
+    display_title: String,
     head_branch: String,
     head_sha: String,
     #[serde(default)]
@@ -422,9 +425,17 @@ impl Receiver {
         // Only a run a push started covers main's merges. A run the bisect started (`workflow_dispatch`)
         // is also on the default branch, at its newest commit, but tests an older merge: recorded, it
         // would pass for main's newest commit, and its `requested` would replace a waiting push run.
-        if event.workflow_run.event != "push" || event.workflow_run.path != CI_WORKFLOW {
-            return Answer::Ignored;
-        }
+        // The end of one the bisect started is its next step, never recorded; the name is a hint that the
+        // worker checks with GitHub.
+        let bisects = match event.workflow_run.event.as_str() {
+            _ if event.workflow_run.path != CI_WORKFLOW => return Answer::Ignored,
+            "push" => None,
+            "workflow_dispatch" if status == RunStatus::Completed => match crate::bisect::title(&event.workflow_run.display_title) {
+                Some(title) => Some(title.red),
+                None => return Answer::Ignored,
+            },
+            _ => return Answer::Ignored,
+        };
         let conclusion = match event.workflow_run.conclusion.as_deref() {
             None => None,
             Some(text) => match RunConclusion::parse(text) {
@@ -441,6 +452,7 @@ impl Receiver {
             status,
             conclusion,
             attempt: event.workflow_run.run_attempt,
+            bisects,
         };
         let job = Job { repository: repository.clone(), kind: Kind::Run(run), installation: event.installation.id };
         if self.queue.push(job) { Answer::Queued } else { Answer::Busy }

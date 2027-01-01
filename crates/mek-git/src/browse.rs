@@ -251,7 +251,7 @@ impl Records {
 }
 
 /// What `command` printed, at most `max` bytes of it.
-fn capped(what: &'static str, command: Command, input: Vec<u8>, deadline: Deadline<'_>, max: usize) -> Result<Vec<u8>, Failure> {
+pub(crate) fn capped(what: &'static str, command: Command, input: Vec<u8>, deadline: Deadline<'_>, max: usize) -> Result<Vec<u8>, Failure> {
     let mut output = Vec::new();
     streamed(what, command, input, deadline, &mut |chunk: &[u8]| {
         if chunk.len() > max.saturating_sub(output.len()) {
@@ -265,7 +265,7 @@ fn capped(what: &'static str, command: Command, input: Vec<u8>, deadline: Deadli
 
 /// Runs `command` with `input` on its stdin, giving `sink` what it prints as it comes, until it ends, `sink` has
 /// enough (`Ok(false)`) or fails, or the deadline passes. git is killed and reaped in every case.
-fn streamed(
+pub(crate) fn streamed(
     what: &'static str,
     mut command: Command,
     input: Vec<u8>,

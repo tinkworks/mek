@@ -94,6 +94,8 @@ pub(crate) struct RunEvent {
     pub(crate) status: RunStatus,
     pub(crate) conclusion: Option<RunConclusion>,
     pub(crate) attempt: i32,
+    /// The red run a test of the bisect was for, as the run's name says: then it isn't one of main's (#40).
+    pub(crate) bisects: Option<u64>,
 }
 
 #[derive(Default)]
@@ -225,6 +227,7 @@ mod tests {
                 status: RunStatus::Requested,
                 conclusion: None,
                 attempt: 1,
+                bisects: None,
             }
         }
 

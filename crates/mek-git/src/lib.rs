@@ -31,6 +31,7 @@ pub mod browse;
 pub mod manifest;
 pub mod overlay;
 pub mod remote;
+pub mod serve;
 pub mod status;
 mod transfer;
 

@@ -96,9 +96,15 @@ new migration where `schema diff` took 3 s. The whole script took 6 s for one mi
 ## Main is red
 
 When a push to main is red, the `ci` job's summary lists the merges since the last green push and the
-commands that find the one that broke it (ci-verdict's `red-main`). Its rerun commands assume `job`,
-`ref` and `test` inputs, which `ci.yml` doesn't have yet: run the failed step locally at each merge
-instead, then fix forward on a branch. A red main deploys nothing.
+commands that find the one that broke it (ci-verdict's `red-main`). They start `ci.yml` with its `job`, `ref`
+and `test` inputs: one job at one commit. `test` is
+a nextest filter. Such a run's last job is named `partial`, not `ci`, so that it never passes for the required check;
+the run's conclusion is the job's.
+
+mek runs the same search by itself ([hosting.md](hosting.md)): it starts the failed job at the middle merge, goes on
+from each result, and posts the check `mek: red main` on the red commit with the merge that broke it and each
+run linked. Its runs are named `mek bisect ...`. Fix forward on a branch. A red main deploys nothing, and
+neither does a run of the bisect.
 
 ## Caches
 
