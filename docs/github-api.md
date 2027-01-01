@@ -50,8 +50,10 @@ They need the GitHub App beside what the checks need; without it they stay 501.
   repositories in `MEK_GITHUB_REPOSITORIES` are read, spelled as there; any other is the 404 of one that doesn't
   exist. A refused request never reaches GitHub.
 - **Fields.** Only the fields named in `crates/mek-github/src/pulls/as_github.rs` are passed on. Left out: every
-  credential (a private repository's `temp_clone_token`, the token in a file's `download_url`), email addresses,
-  the App's own `permissions`, and the addresses of GitHub's API. A review still being written is left out too.
+  credential (a private repository's `temp_clone_token`, the token in a file's `download_url`), the
+  `email` of a commit's author and committer, the App's own `permissions`, and the URLs of GitHub's API. Text is
+  passed on as it is: a commit's message (its `Co-authored-by` lines too), a patch or a file may hold an email
+  address. A review still being written is left out.
 - **Parameters** are GitHub's; one the endpoint doesn't have is ignored. `per_page` and `page` page the lists,
   and a full page carries a `Link` header to the next (no `prev`, `first` or `last`), so `gh api --paginate`
   reads them all; the last page may be empty.
@@ -78,7 +80,7 @@ They need the GitHub App beside what the checks need; without it they stay 501.
 | `GET repos/{r}/pulls` | served: GitHub | - |
 | `GET repos/{r}/pulls/{n}` | served: GitHub | - |
 | `GET repos/{r}/pulls/{n}/files` | served: GitHub | - |
-| `GET repos/{r}/pulls/{n}/commits` | partial: GitHub, without email addresses | - |
+| `GET repos/{r}/pulls/{n}/commits` | partial: GitHub, without the `email` of author and committer | - |
 | `GET repos/{r}/pulls/{n}/reviews` | served: GitHub | - |
 | `GET repos/{r}/pulls/{n}/comments` | served: GitHub | - |
 | `POST repos/{r}/pulls/{n}/comments/{id}/replies` | not served | a review-comment store and write path |
@@ -119,7 +121,7 @@ They need the GitHub App beside what the checks need; without it they stay 501.
 | `GET repos/{r}/branches/{b}/protection/required_status_checks` | not served | branch-protection rules stored and served |
 | `GET repos/{r}/rulesets` | not served | repository rulesets stored and served |
 | `GET repos/{r}/rules/branches/{b}` | not served | repository rulesets evaluated for a branch |
-| `GET repos/{r}/compare/{a}...{b}` | partial: GitHub, one repository's refs, without email addresses | a fork's `owner:branch` |
+| `GET repos/{r}/compare/{a}...{b}` | partial: GitHub, one repository's refs, without the `email` of author and committer | a fork's `owner:branch` |
 
 The two served routes read the runs whose checks go on the commit (at most 20, newest first) and
 answer `mek`, the run's verdict, as on GitHub, then `mek / FUNCTION` for each job, each run's newest
@@ -165,7 +167,7 @@ first. On GitHub the jobs are only rows in the `mek` check's summary (one check 
 | `GET repos/{r}/contents/{path}` | partial: GitHub, files to 1 MB, without `download_url` | larger files, from the git mirror (#51) |
 | `GET repos/{r}/git/matching-refs/tags/` | not served | a git data mirror holding refs (#51) |
 | `GET repos/{r}/git/trees/{ref}?recursive=1` | served: GitHub | - |
-| `GET repos/{r}/commits/{sha}` | partial: GitHub, without email addresses | - |
+| `GET repos/{r}/commits/{sha}` | partial: GitHub, without the `email` of author and committer | - |
 | `GET repos/{r}` | partial: GitHub, without `permissions` and merge settings | the person's own permissions |
 | `gh repo view` | not served | a repository record in the mirror (#51) |
 

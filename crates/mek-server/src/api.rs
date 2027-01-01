@@ -4,6 +4,7 @@ use crate::bodies::Unread;
 use crate::checks;
 use crate::daemon;
 use crate::error::ApiError;
+use crate::grants;
 use crate::limits;
 use crate::people;
 use crate::provenance;
@@ -55,6 +56,23 @@ fn people_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/repos/{owner}/{repo}/statements/{id}/log", get(statement_log))
 }
 
+/// The stored settings (`settings`), only with `MEK_API_TOKENS`.
+fn settings_routes(app: Router<AppState>) -> Router<AppState> {
+    use settings::{owner_delete, owner_get, owner_list, owner_log, owner_put, repo_delete, repo_get, repo_list, repo_log, repo_put};
+    app.route("/api/owners/{owner}/settings", get(owner_list))
+        .route("/api/owners/{owner}/settings/log", get(owner_log))
+        .route("/api/owners/{owner}/settings/{key}", get(owner_get).put(owner_put).delete(owner_delete))
+        .route("/api/repos/{owner}/{repo}/settings", get(repo_list))
+        .route("/api/repos/{owner}/{repo}/settings/log", get(repo_log))
+        .route("/api/repos/{owner}/{repo}/settings/{key}", get(repo_get).put(repo_put).delete(repo_delete))
+}
+
+/// The roles accounts have in a tenant (`grants`), only with `MEK_API_TOKENS` and `MEK_ACCOUNTS=open`.
+fn access_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/api/owners/{owner}/access", get(grants::list))
+        .route("/api/owners/{owner}/access/{account}", put(grants::give).delete(grants::take))
+}
+
 /// The monthly spending limits (`limits`), only with `MEK_API_TOKENS`.
 fn limit_routes(app: Router<AppState>) -> Router<AppState> {
     app.route("/api/owners/{owner}/limits", get(limits::list))
@@ -74,7 +92,8 @@ fn run_routes(app: Router<AppState>) -> Router<AppState> {
 /// The configured repositories' code for the app, from mek's git mirrors (`code_api`): only with mirrors, and
 /// behind the pages' gate.
 fn code_routes(app: Router<AppState>) -> Router<AppState> {
-    app.route("/api/app/repositories/{owner}/{repo}/refs", get(crate::code_api::refs))
+    app.route("/api/app/mirrors", get(crate::read_api::mirrors))
+        .route("/api/app/repositories/{owner}/{repo}/refs", get(crate::code_api::refs))
         .route("/api/app/repositories/{owner}/{repo}/tree", get(crate::code_api::tree))
         .route("/api/app/repositories/{owner}/{repo}/file", get(crate::code_api::file))
         .route("/api/app/repositories/{owner}/{repo}/commits", get(crate::code_api::commits))
@@ -251,6 +270,7 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   JSON for the app, with each job's check summary and log, only with Access and a run store (`read_api`)
 /// - `GET /api/app/repositories/{owner}/{repo}/refs`, `.../tree`, `.../file` and `.../commits` read a configured
 ///   repository's git mirror for the app, only with Access and mirrors (`code_api`)
+/// - `GET /api/app/mirrors` says of each configured repository whether its mirror is there and current, behind the same
 /// - `GET /api/app/repositories/{owner}/{repo}/pulls`, `.../pulls/{number}` and `.../pulls/{number}/checks` read a
 ///   configured repository's pull requests from GitHub for the app, only with Access and the GitHub App
 ///   (`pulls_api`)
@@ -333,14 +353,10 @@ pub fn router(state: AppState) -> Router {
         app = github_routes(app, state.0.github.is_some());
     }
     if state.0.settings.is_some() {
-        use settings::{owner_delete, owner_get, owner_list, owner_log, owner_put, repo_delete, repo_get, repo_list, repo_log, repo_put};
-        app = app
-            .route("/api/owners/{owner}/settings", get(owner_list))
-            .route("/api/owners/{owner}/settings/log", get(owner_log))
-            .route("/api/owners/{owner}/settings/{key}", get(owner_get).put(owner_put).delete(owner_delete))
-            .route("/api/repos/{owner}/{repo}/settings", get(repo_list))
-            .route("/api/repos/{owner}/{repo}/settings/log", get(repo_log))
-            .route("/api/repos/{owner}/{repo}/settings/{key}", get(repo_get).put(repo_put).delete(repo_delete));
+        app = settings_routes(app);
+        if state.0.accounts.as_ref().is_some_and(accounts::AccountsApi::is_open) {
+            app = access_routes(app);
+        }
     }
     if state.0.limits.is_some() {
         app = limit_routes(app);
@@ -378,9 +394,13 @@ pub fn router(state: AppState) -> Router {
 ///
 /// - `GET /readyz` runs every probe, the database included; 503 while shutting down
 /// - `GET /metrics` Prometheus/OpenMetrics exposition
+/// - `GET /mirrors` says of each configured repository whether its git mirror is there and current, only with mirrors
 /// - `POST /jobs/ping` adds a `ping` job and wakes the runner in memory, only with `--jobs`
 pub fn internal_router(state: AppState) -> Router {
     let mut app = Router::new().route("/readyz", get(readyz)).route("/metrics", get(metrics));
+    if state.0.code.is_some() {
+        app = app.route("/mirrors", get(crate::read_api::all_mirrors));
+    }
     if state.0.jobs.is_some() {
         app = app.route("/jobs/ping", post(jobs_ping));
     }
@@ -628,6 +648,10 @@ async fn jobs_ping(State(s): State<AppState>, Json(req): Json<PingRequest>) -> R
 }
 
 async fn metrics(State(s): State<AppState>) -> Response {
+    if let Some(code) = &s.0.code {
+        let (behind, failed) = code.behind();
+        s.metrics().set_mirrors(behind, failed);
+    }
     ([(header::CONTENT_TYPE, mek_telemetry::metrics::CONTENT_TYPE)], s.metrics().render()).into_response()
 }
 

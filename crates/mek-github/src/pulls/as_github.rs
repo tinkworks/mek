@@ -2,7 +2,7 @@
 //! (docs/github-api.md).
 //!
 //! **Only named fields leave here** ([`Shape`]): what GitHub answers an installation can hold a credential (a
-//! private repository's `temp_clone_token`, the token in a file's `download_url`), people's addresses, and whatever
+//! private repository's `temp_clone_token`, the token in a file's `download_url`), the `email` of a commit's people, and whatever
 //! GitHub adds next. **A request's text can't change which call is made**: a name or a path is checked and
 //! percent-encoded before it goes in a URL ([`Ask`]), and a parameter GitHub's endpoint doesn't have is dropped.
 
@@ -101,7 +101,7 @@ const PULL: Shape = Of(
     ],
 );
 const FILE: Shape = Of(&["sha", "filename", "previous_filename", "status", "additions", "deletions", "changes", "patch"], &[]);
-/// Without the address: nothing that reads commits here needs one.
+/// Without the `email`: nothing that reads commits here needs it. The message may still name one.
 const SIGNED: Shape = Of(&["name", "date"], &[]);
 const COMMIT: Shape = Of(
     &["sha", "node_id", "html_url"],

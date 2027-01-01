@@ -23,6 +23,7 @@ fake = []
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+erk-scan.workspace = true
 bytes.workspace = true
 ci-verdict.workspace = true
 http.workspace = true

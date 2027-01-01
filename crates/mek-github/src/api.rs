@@ -2,6 +2,7 @@
 //! never quoted in an error: it can hold a token or what a stranger wrote.
 
 use crate::PERMISSIONS;
+use crate::accounts::Installed;
 use crate::lock::Verdict;
 use crate::settings::Repository;
 use bytes::Bytes;
@@ -9,6 +10,8 @@ use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::{ClientOptions, HttpClient, Response};
 use mek_core::clock::SharedClock;
 use mek_github_app::{AppKey, Secret};
+use mek_settings::action::Name;
+use mek_settings::trust::Account;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -272,15 +275,16 @@ pub(crate) struct Github {
 /// requests without one for minutes after main moved (2026-12-19, 17:04 and 17:25 UTC), so mek gave up on them.
 fn conditional(path: &str) -> bool {
     let pull = path.rsplit_once("/pulls/").is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    // Who is an owner decides who owns a tenant: it is asked every time.
-    !pull && !path.starts_with("/orgs/")
+    // Who is an owner decides who owns a tenant, and whose login it is who has a level: both are asked every time.
+    !pull && !path.starts_with("/orgs/") && !path.starts_with("/users/")
 }
 
 /// Earlier GET answers by URL and `Accept`, each with the `ETag` GitHub gave it. Asked again with
 /// `If-None-Match`, GitHub answers 304 when nothing changed, and a 304 counts nothing against the hour's
 /// budget (docs.github.com, "Rate limits for the REST API", conditional requests). GitHub checks the token
 /// before it compares tags, so an answer is only handed back to a caller GitHub let read it. At most
-/// [`Answers::MAX_BYTES`] of bodies are kept; the oldest go first.
+/// [`Answers::MAX_BYTES`] and [`Answers::MAX_ENTRIES`] answers are kept; the oldest go first. A caller of the
+/// GitHub-shaped API picks part of the URL, so the URL and the headers count too, not the body alone.
 #[derive(Default)]
 pub(crate) struct Answers(std::sync::Mutex<AnswersInner>);
 
@@ -292,8 +296,16 @@ pub(crate) struct AnswersInner {
 }
 
 impl Answers {
-    /// The bodies kept, at most: simee's largest reads are trees of a few MiB.
+    /// The bytes kept, at most: simee's largest reads are trees of a few MiB.
     const MAX_BYTES: usize = 32 << 20;
+    /// The answers kept, at most, however small they are.
+    const MAX_ENTRIES: usize = 4096;
+
+    /// What keeping `answer` takes: its key, which is held twice, its tag, headers and body.
+    fn size(key: &str, tag: &HeaderValue, answer: &Response) -> usize {
+        let headers = answer.headers.iter().map(|(name, value)| name.as_str().len().saturating_add(value.len()));
+        headers.chain([key.len(), key.len(), tag.len(), answer.body.len()]).fold(0, usize::saturating_add)
+    }
 
     fn tag(&self, key: &str) -> Option<HeaderValue> {
         mek_core::clock::lock(&self.0).by_key.get(key).map(|(tag, _)| tag.clone())
@@ -306,19 +318,19 @@ impl Answers {
     }
 
     fn keep(&self, key: String, tag: HeaderValue, answer: &Response) {
-        let size = answer.body.len();
+        let size = Self::size(&key, &tag, answer);
         if size > Self::MAX_BYTES {
             return;
         }
         let mut inner = mek_core::clock::lock(&self.0);
-        if let Some((_, old)) = inner.by_key.remove(&key) {
-            inner.bytes = inner.bytes.saturating_sub(old.body.len());
+        if let Some((tag, old)) = inner.by_key.remove(&key) {
+            inner.bytes = inner.bytes.saturating_sub(Self::size(&key, &tag, &old));
             inner.order.retain(|k| k != &key);
         }
-        while inner.bytes.saturating_add(size) > Self::MAX_BYTES {
+        while inner.bytes.saturating_add(size) > Self::MAX_BYTES || inner.order.len() >= Self::MAX_ENTRIES {
             let Some(oldest) = inner.order.pop_front() else { break };
-            if let Some((_, old)) = inner.by_key.remove(&oldest) {
-                inner.bytes = inner.bytes.saturating_sub(old.body.len());
+            if let Some((tag, old)) = inner.by_key.remove(&oldest) {
+                inner.bytes = inner.bytes.saturating_sub(Self::size(&oldest, &tag, &old));
             }
         }
         inner.bytes = inner.bytes.saturating_add(size);
@@ -364,7 +376,134 @@ fn lasts(expires: i64, now_ms: i64, left_ms: i64) -> bool {
     now_ms < expires.saturating_sub(left_ms)
 }
 
+/// What a token that only reads public accounts may do: the permission every installation has.
+pub(crate) const METADATA: &[(&str, &str)] = &[("metadata", "read")];
+
+/// The pages of 100 installations mek reads before it says there are too many to have read them all.
+const MAX_INSTALLATION_PAGES: usize = 100;
+
+/// An account as GitHub's API names it.
+#[derive(Deserialize)]
+struct AccountAnswer {
+    login: String,
+    id: u64,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// An installation. An enterprise's account has no login.
+#[derive(Deserialize)]
+struct InstallationAnswer {
+    id: u64,
+    account: Option<serde_json::Value>,
+}
+
+impl InstallationAnswer {
+    /// The installation, if it is on a user's or an organization's account.
+    fn installed(self) -> Option<Installed> {
+        let account: AccountAnswer = serde_json::from_value(self.account?).ok()?;
+        let organization = match account.kind.as_str() {
+            "Organization" => true,
+            "User" => false,
+            _ => return None,
+        };
+        Some(Installed { id: self.id, account: crate::accounts::account(&account.login, account.id)?, organization })
+    }
+}
+
+/// Whether GitHub says that no account has a login: also when it points to where a renamed one went, which is
+/// another login.
+fn nobody(status: StatusCode) -> bool {
+    matches!(status, StatusCode::NOT_FOUND | StatusCode::MOVED_PERMANENTLY)
+}
+
+/// Whether `name` can be a login in a URL: letters, digits, hyphens, and a managed user's `_`.
+fn in_url(name: &Name) -> bool {
+    name.as_str().bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl Github {
+    pub(crate) fn new(http: Arc<dyn Http>, api: String, app_id: u64, key: AppKey, clock: SharedClock) -> Github {
+        let (tokens, answers, budget) = (Tokens::default(), Answers::default(), Budget::default());
+        Github { http, api, app_id, key, clock, tokens, answers, budget }
+    }
+
+    /// Everywhere the App is installed, as users' and organizations' accounts.
+    pub(crate) async fn installations(&self) -> Result<Vec<Installed>, Error> {
+        let what = "listing the App's installations";
+        let mut out = Vec::new();
+        for page in 1..=MAX_INSTALLATION_PAGES {
+            let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
+            let path = format!("/app/installations?per_page=100&page={page}");
+            let listed: Vec<InstallationAnswer> = read(what, &self.call(what, Method::GET, &path, &app, false, None).await?)?;
+            let last = listed.len() < 100;
+            out.extend(listed.into_iter().filter_map(InstallationAnswer::installed));
+            if last {
+                return Ok(out);
+            }
+        }
+        Err(Error::Answer { what })
+    }
+
+    /// The App's installation on the account with the login `tenant`; `None` if there is none.
+    pub(crate) async fn installed_on(&self, tenant: &Name) -> Result<Option<Installed>, Error> {
+        let what = "finding the App's installation on a tenant";
+        if !in_url(tenant) {
+            return Ok(None);
+        }
+        for kind in ["orgs", "users"] {
+            let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
+            let answer = self.call(what, Method::GET, &format!("/{kind}/{tenant}/installation"), &app, false, None).await?;
+            if nobody(answer.status) {
+                continue;
+            }
+            let found: InstallationAnswer = read(what, &answer)?;
+            return Ok(found.installed().filter(|i| i.account.login == *tenant));
+        }
+        Ok(None)
+    }
+
+    /// A token of installation `id` that reads metadata and no more, in no repository by name; `None` if GitHub
+    /// refuses it, as it does for a suspended installation.
+    pub(crate) async fn metadata_token(&self, id: u64) -> Result<Option<Secret>, Error> {
+        #[derive(Deserialize)]
+        struct Token {
+            token: String,
+            #[serde(default)]
+            expires_at: Option<String>,
+        }
+        let what = "asking for a token that reads accounts";
+        let key = format!("{id} metadata");
+        let now_ms = crate::time::unix_ms(&*self.clock);
+        if let Some((token, _)) = self.tokens.get(&key, now_ms, Tokens::MARGIN_MS) {
+            return Ok(Some(token));
+        }
+        let app = self.key.token(self.app_id, self.clock.unix()).ok_or(Error::Key)?;
+        let permissions: serde_json::Map<_, _> = METADATA.iter().map(|(name, level)| ((*name).to_owned(), json!(level))).collect();
+        let body = json!({"permissions": permissions});
+        let answer = self.call(what, Method::POST, &format!("/app/installations/{id}/access_tokens"), &app, false, Some(body)).await?;
+        if refuses(answer.status) {
+            return Ok(None);
+        }
+        let token: Token = read(what, &answer)?;
+        self.tokens.keep(key, &token.token, token.expires_at.as_deref());
+        Ok(Some(Secret::new(token.token)))
+    }
+
+    /// The person whose login is `who` now; `None` if no account has it, or one that is no person's.
+    pub(crate) async fn person(&self, token: &Secret, who: &Name) -> Result<Option<Account>, Error> {
+        let what = "reading whose login it is";
+        if !in_url(who) {
+            return Ok(None);
+        }
+        let answer = self.call(what, Method::GET, &format!("/users/{who}"), token, false, None).await?;
+        if nobody(answer.status) {
+            return Ok(None);
+        }
+        let found: AccountAnswer = read(what, &answer)?;
+        Ok(crate::accounts::account(&found.login, found.id).filter(|a| found.kind == "User" && a.login == *who))
+    }
+
     async fn call(
         &self,
         what: &'static str,
@@ -1750,5 +1889,40 @@ mod tests {
         answers.keep("huge".to_owned(), tag, &Response { body: Bytes::from(vec![0; Answers::MAX_BYTES + 1]), ..big(3) });
         assert!(answers.kept("huge").is_none(), "one answer past the cap isn't kept");
         assert!(answers.kept("b").is_some());
+    }
+
+    /// Whoever asks picks part of the URL: small answers under ever new URLs must not pile up.
+    #[test]
+    fn small_answers_under_new_urls_stay_under_the_caps() {
+        let small = |header: usize| Response {
+            status: StatusCode::OK,
+            version: http::Version::HTTP_2,
+            headers: HeaderMap::from_iter([(header::LINK, HeaderValue::from_str(&"x".repeat(header)).expect("a header"))]),
+            body: Bytes::from_static(b"[]"),
+        };
+        let tag = HeaderValue::from_static("\"t\"");
+        let held = |answers: &Answers| {
+            let inner = mek_core::clock::lock(&answers.0);
+            let size: usize = inner.by_key.iter().map(|(key, (tag, answer))| Answers::size(key, tag, answer)).sum();
+            assert_eq!((inner.order.len(), inner.bytes), (inner.by_key.len(), size), "the count is what is kept");
+            (inner.by_key.len(), inner.bytes)
+        };
+        let answers = Answers::default();
+        for n in 0..Answers::MAX_ENTRIES + 10 {
+            answers.keep(format!("/pulls?head={n}"), tag.clone(), &small(0));
+        }
+        assert_eq!(held(&answers).0, Answers::MAX_ENTRIES);
+        assert!(answers.kept("/pulls?head=9").is_none() && answers.kept("/pulls?head=10").is_some(), "the oldest went");
+        // Asked again, it takes its own place and no other's.
+        answers.keep("/pulls?head=10".to_owned(), tag.clone(), &small(5));
+        assert!(held(&answers).0 == Answers::MAX_ENTRIES && answers.kept("/pulls?head=11").is_some());
+
+        // Long URLs and headers count, though the bodies are two bytes.
+        let (answers, part) = (Answers::default(), Answers::MAX_BYTES / 16);
+        for n in 0..20 {
+            answers.keep(format!("{n}{}", "k".repeat(part)), tag.clone(), &small(part));
+        }
+        let (kept, bytes) = held(&answers);
+        assert!(kept == 5 && bytes <= Answers::MAX_BYTES, "{kept} {bytes}");
     }
 }

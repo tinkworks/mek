@@ -1035,6 +1035,37 @@ pub mod conformance {
         reports_are_bounded(store, trust).await;
         limits(store, clock, actions, trust).await;
         limit_table(store, clock, trust).await;
+        limits_after_a_transfer(store, trust).await;
+    }
+
+    /// A person at maintainer or above is never limited, also one who got there after the report: a new owner
+    /// by a transfer, and the old owner who stays a maintainer. In a tenant of its own, whose owner moves.
+    pub async fn limits_after_a_transfer(store: &dyn Store, trust: &dyn trust::Store) {
+        let (tenant, p) = (name("moving"), project("moving/widgets"));
+        let (ona, nia) = (who("ona"), name("nia"));
+        trust.found(&trust::conformance::account(&tenant), &trust::conformance::account(&name("ona"))).await.expect("found");
+        for person in ["nia", "ray", "sol"] {
+            trust.change(&tenant, &ona, &name(person), Level::Vetted).await.expect("vetted");
+        }
+        let report = async |by: &str, about: &str| {
+            store.record(&Statement::report(p.clone(), &who(by), &name(about), "rude").expect("ok")).await.expect("recorded")
+        };
+        let limited = async |about: &str| store.limit_of(&tenant, &name(about)).await.expect("limit").is_some();
+        report("ray", "nia").await;
+        assert!(limited("nia").await);
+        for level in [Level::Contributor, Level::Collaborator, Level::Maintainer] {
+            trust.change(&tenant, &ona, &nia, level).await.expect("a step");
+        }
+        assert!(!limited("nia").await, "a maintainer");
+        trust.start_transfer(&tenant, &ona, &nia).await.expect("started");
+        trust.accept_transfer(&tenant, &who("nia")).await.expect("accepted");
+        assert_eq!(trust.level(&tenant, &nia).await.expect("level"), Level::Owner);
+        assert!(!limited("nia").await, "the new owner");
+        for (by, about) in [("nia", "ona"), ("sol", "nia")] {
+            let made = report(by, about).await;
+            assert_eq!(made.statement.limit, None, "{about}");
+            assert!(!limited(about).await, "{about}");
+        }
     }
 
     /// Decided on mek#482: a report by someone who counts as vouched is in what maintainers read about the

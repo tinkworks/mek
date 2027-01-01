@@ -88,6 +88,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek mcp` | the same as tools for an agent, over stdin and stdout |
 | `mek serve` | the server (`--database-url`, `--migrate`, `--jobs`, `--internal-addr`, `--app-dir`) |
 | `mek migrate status\|up\|up-one\|down\|force\|list` | schema migrations (`--fake` needs no database) |
+| `mek trust-ids backfill` | for mek's operator, where the server runs: store GitHub's ids of the tenants and owners recorded before the trust ladder kept them, where GitHub confirms them, and list the levels left without one (`--dry-run` stores nothing; [docs/platform.md](docs/platform.md)) |
 | `mek jobs ping\|counts\|work` | enqueue a ping on a `mek serve --jobs` through its internal address (`--server`, `MEK_INTERNAL_ADDR`); count and run background jobs |
 | `mek get`, `mek loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
 | `mek cert` | self-signed certificates for development |
@@ -123,6 +124,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/app/runs` | public | a page of runs, newest first (`?repo=owner/name`, `?before=ID`, `?limit=N` up to 50); as above |
 | `GET /api/app/runs/{id}` | public | one run with its jobs; as above |
 | `GET /api/app/runs/{id}/jobs/{job}/log` | public | a job's check summary with the end of its log, masked as on the check; as above |
+| `GET /api/app/mirrors` | public | whether mek's git mirror of each repository of `MEK_GITHUB_REPOSITORIES` is there and current, its last push and fetch, its size, and the disk's; only for an admin signed in through Cloudflare Access; a 404 without Access or `MEK_GIT_DIR` |
 | `GET /api/app/repositories/{owner}/{repo}/refs` | public | a repository's branches and tags from mek's git mirror (`?after=REF`, `?limit=N` up to 500); only for an admin signed in through Cloudflare Access, only for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 without Access or `MEK_GIT_DIR`, a 503 `mirror_unready` until the mirror has a ref, as the three below |
 | `GET /api/app/repositories/{owner}/{repo}/tree` | public | one directory at a ref (`?ref=`, `?path=`, `?after=NAME`, `?limit=N` up to 1000); as above |
 | `GET /api/app/repositories/{owner}/{repo}/file` | public | a file's text at a ref (`?ref=`, `?path=`); a binary file, or one over 1 MiB, is named and not sent; as above |
@@ -162,7 +164,9 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/v1/box/runs` | public | `{"manifest": ..., "argv": [...], "size": "16x", "limit_secs": 1800, "network": "full"}`: run a command on the repository's box over the manifest's files ([docs/boxes.md](docs/boxes.md)); the daemon token, or a developer's box token whose GitHub role the repository's `boxes` setting allows; a 404 until `MEK_DAEMON_TOKEN`, `MEK_BOXES` and machines are set |
 | `GET /api/v1/box/runs/{id}/log` | public | the run's log from `?from=N`, held up to 8 s for more, and its end when it has one; the daemon token, or the box token of the developer who started it |
 | `POST /runner/claim` | public | a runner asks for work: `{"free": n, "running": [ids]}`, held up to 25 s (less than the request timeout), answered with a job's id and environment and the jobs to stop; the runner's token (`Bearer name:hmac`), and a 404 for any other, and until `MEK_RUNNER_SECRET` and `MEK_RUNNERS` are set |
-| `GET /api/owners/{owner}/settings` | public | every setting of a tenant, its value and the layer that decided it; a bearer token from `MEK_API_TOKENS` with a role in the tenant, a 404 until it is set |
+| `GET /api/owners/{owner}/settings` | public | every setting of a tenant, its value and the layer that decided it; a bearer token from `MEK_API_TOKENS`, or an account's from `mek auth login`, with a role in the tenant; a 404 until `MEK_API_TOKENS` is set |
+| `GET /api/owners/{owner}/access` | public | which accounts have a role in the tenant, and the latest changes ([docs/accounts.md](docs/accounts.md#roles-in-a-tenant)); for its admin, never an agent. A 404 without `MEK_API_TOKENS` and `MEK_ACCOUNTS=open` |
+| `PUT, DELETE /api/owners/{owner}/access/{account}` | public | `{"role": "maintain"}` gives a verified account a role in the tenant, `DELETE` takes it away; the same |
 | `GET /api/owners/{owner}/settings/log` | public | the tenant's audit log, its repositories' included, newest first (`?limit=`, at most 100); the same token |
 | `GET, PUT, DELETE /api/owners/{owner}/settings/{key}` | public | one setting; `PUT {"value": "..."}` stores it for the tenant, `DELETE` removes it. Changing needs `maintain`, `admin` or an agent's `settings:write` |
 | `GET /api/repos/{owner}/{repo}/settings` | public | every setting of a repository, as for a tenant |
@@ -188,7 +192,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/repos/{owner}/{repo}/statements/{id}/unhide` | public | a maintainer shows a hidden report again |
 | `GET /api/repos/{owner}/{repo}/statements/{id}/log` | public | who hid or showed a statement, newest first, for a maintainer |
 | `GET, POST /api/repos/{owner}/{repo}/requests` | public | strangers' requests ([docs/requests.md](docs/requests.md)): `POST {"title": "...", "body": "..."}` from anyone, no token, kept for a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names; `GET` lists them to a person with `maintain` or `admin`, never to an agent. A 404 until `MEK_API_TOKENS` is set |
-| `GET /api/sessions` | public | your app sessions, newest first ([docs/sessions.md](docs/sessions.md)): what each window showed, to pick up where you left off; a person's token from `MEK_API_TOKENS`, never an agent's, a 404 until it is set |
+| `GET /api/sessions` | public | your app sessions, newest first ([docs/sessions.md](docs/sessions.md)): what each window showed, to pick up where you left off; a person's token from `MEK_API_TOKENS` or an account's from `mek auth login`, never an agent's; a 404 until `MEK_API_TOKENS` is set |
 | `GET, PUT /api/sessions/{id}` | public | one session; `PUT {"client": "web", "session": "..."}` keeps a window as it is now, checked strictly; the same token |
 | `GET /account` | public | the account pages, as `/account/` |
 | `GET /account/` | public | mek's account pages ([docs/accounts.md](docs/accounts.md#pages)): the security settings when signed in, else sign-in. One page and its own script and style, over `/api/account`; a strict Content Security Policy and no `Referer`. With `MEK_ACCOUNTS=on`, these pages and every `/api/account` route answer only an admin signed in through Cloudflare Access (403 to anyone else), and are a 404 without Access; with `open` they answer anyone. A 404 until `MEK_ACCOUNTS` is set |
@@ -230,7 +234,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /repos/{owner}/{repo}/commits/{ref}/status` | public | the same checks as GitHub's combined status; the same token |
 | `GET /repos/{owner}/{repo}` | public | a configured repository in GitHub's shape, read from GitHub ([docs/github-api.md](docs/github-api.md#repository-reads)); a person's token from `MEK_API_TOKENS` with a role in the tenant, never an agent's. This and the rows below answer 501 until it, `DATABASE_URL` and the GitHub App are set |
 | `GET /repos/{owner}/{repo}/branches/{*branch}` | public | one branch and the checks it requires; the same token |
-| `GET /repos/{owner}/{repo}/commits/{ref}` | public | one commit with its files, without email addresses; the same token |
+| `GET /repos/{owner}/{repo}/commits/{ref}` | public | one commit with its files, without the `email` of its author and committer; the same token |
 | `GET /repos/{owner}/{repo}/commits/{ref}/pulls` | public | the pull requests a commit is in; the same token |
 | `GET /repos/{owner}/{repo}/compare/{*range}` | public | what `BASE...HEAD` changed; the same token |
 | `GET /repos/{owner}/{repo}/contents` | public | the top directory; the same token |
@@ -245,6 +249,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 
 A blob or manifest erk finds a secret in is quarantined by reference and answered 422 `quarantined`; one it can't scan is answered 503 `scan_failed`. Nothing of either is stored ([docs/hosting.md](docs/hosting.md#the-daemon-intake)).
 | `GET /readyz` | internal | asks the database; 503 once shutdown starts |
+| `GET /mirrors` | internal | the same as `GET /api/app/mirrors`; a 404 without `MEK_GIT_DIR` |
 | `GET /metrics` | internal | Prometheus text: request counts and latency per route (and job counters with `--jobs`) |
 | `POST /jobs/ping` | internal | `{"message": "..."}`: adds a `ping` job and wakes the runner in memory (`mek jobs ping`); only with `--jobs` |
 

@@ -302,9 +302,18 @@ impl Store for MemStore {
                 .as_ref()
                 .filter(|_| write.key.unique_across_tenants())
                 .map(|v| (write.key.name().to_owned(), v.as_str().to_owned()));
-            let held = |claim: &(String, String)| state.owners.get(claim).is_some_and(|owner| *owner != write.scope.tenant);
+            let tenant = &write.scope.tenant;
+            let held = |claim: &(String, String)| match state.owners.get(claim) {
+                Some(owner) => owner != tenant,
+                // Stored with no owner, as by hand in the database: still not free for another tenant.
+                None => state.values.iter().any(|((t, _, k), v)| t != tenant && *k == claim.0 && *v == claim.1),
+            };
             if claim.as_ref().is_some_and(held) {
                 return Err(StoreError::Taken);
+            }
+            // A value once held stays its tenant's, also one that had no owner.
+            if let Some(old) = old.clone().filter(|_| write.key.unique_across_tenants()) {
+                state.owners.entry((write.key.name().to_owned(), old)).or_insert_with(|| tenant.clone());
             }
             match &write.value {
                 Some(v) => state.values.insert(at, v.as_str().to_owned()),

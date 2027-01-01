@@ -16,7 +16,7 @@ use crate::commands;
 use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
 use crate::machines::Machines;
 use crate::rerun::{Again, KEPT, with_round, without_round};
-use crate::scrub::{scrub, scrub_tail_and_errors};
+use crate::scrub::{UNJUDGED, Unjudged, scrub, scrub_tail_and_errors};
 use crate::summary;
 use crate::time;
 use crate::together;
@@ -239,7 +239,13 @@ fn mask_stored(summary: &str) -> String {
         }
         None => summary.to_owned(),
     };
-    let mut masked = scrub(&text);
+    let mut masked = match scrub(&text) {
+        Ok(masked) => masked,
+        Err(error) => {
+            tracing::warn!(%error, "a stored answer isn't shown");
+            return UNJUDGED.to_owned();
+        }
+    };
     // A private key without its end is masked to the text's end, the fence that closes the log included.
     if let Some(fence) = summary::open_fence(&masked) {
         masked.push_str(&format!("\n{fence}\n"));
@@ -1063,23 +1069,23 @@ struct Masked {
 }
 
 /// Masks what `done`'s machine wrote (#550).
-fn mask_done(done: &Done) -> Masked {
+fn mask_done(done: &Done) -> Result<Masked, Unjudged> {
     // Past its cap a log's last line ends anywhere, in the middle of a token too: it isn't shown.
     let whole =
         if done.dropped > 0 { done.log.iter().rposition(|b| *b == b'\n').map_or(0, |at| at.saturating_add(1)) } else { done.log.len() };
-    let (tail, cut, errors) = scrub_tail_and_errors(done.log.get(..whole).unwrap_or_default(), LOG_TAIL, LOG_ERRORS);
+    let (tail, cut, errors) = scrub_tail_and_errors(done.log.get(..whole).unwrap_or_default(), LOG_TAIL, LOG_ERRORS)?;
     let cut = match (done.dropped > 0, cut) {
         (true, _) => "The job wrote more than mek keeps, so the log's last lines aren't here.\n\n",
         (false, true) => "Only the end of the log is here.\n\n",
         (false, false) => "",
     };
-    let said = done.report.as_ref().map_or_else(String::new, |r| scrub(&r.summary));
+    let said = scrub(done.report.as_ref().map_or("", |r| &r.summary))?;
     let errors = if errors.is_empty() {
         String::new()
     } else {
         format!("The first errors from before the part below:\n\n{}\n", summary::fenced(&errors))
     };
-    Masked { said, log: format!("{cut}{errors}{}", summary::fenced(&tail)) }
+    Ok(Masked { said, log: format!("{cut}{errors}{}", summary::fenced(&tail)) })
 }
 
 /// [`machine_answer`] with what the machine wrote masked off the async threads: a log is up to 8 MiB
@@ -1093,12 +1099,21 @@ async fn masked_answer(function: &str, done: Result<Done, String>) -> Result<Ans
         let done = done.clone();
         move || mask_done(&done)
     });
-    machine_answer(&done, task.await.ok())
+    let wrote = match task.await {
+        Ok(wrote) => wrote.map_err(|error| error.to_string()),
+        Err(_) => Err("masking panicked".to_owned()),
+    };
+    let wrote = wrote.inspect_err(|error| tracing::warn!(function, error, "a machine job's log isn't shown"));
+    machine_answer(&done, wrote.ok())
 }
 
 fn no_machine(function: &str, why: &str) -> Result<Answer, mek_runs::Error> {
     let value = json!({"conclusion": "neutral", "title": "No machine"});
-    Answer::new(Outcome::NoAnswer, value, &format!("mek couldn't run `{function}()` on a machine: {}", scrub(why)))
+    let why = scrub(why).unwrap_or_else(|error| {
+        tracing::warn!(function, %error, "why a job got no machine isn't shown");
+        UNJUDGED.to_owned()
+    });
+    Answer::new(Outcome::NoAnswer, value, &format!("mek couldn't run `{function}()` on a machine: {why}"))
 }
 
 /// What a machine's end means for its job. `None`: what it wrote couldn't be masked.
@@ -1127,10 +1142,7 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
         "machine": done.machine.0,
         MASKED: true,
     });
-    let Masked { said, log } = wrote.unwrap_or_else(|| Masked {
-        said: String::new(),
-        log: "mek couldn't look through this job's log for secrets, so the log isn't shown.\n".to_owned(),
-    });
+    let Masked { said, log } = wrote.unwrap_or_else(|| Masked { said: String::new(), log: format!("{UNJUDGED}\n") });
     let time = time_line(&done.timing, done.report.as_ref().map(|r| &r.phases));
     let over = done.over.map_or_else(String::new, |_| format!("{}\n\n", amounts::PAST_LIMIT));
     let summary = format!("{said}\n\n{over}{time}\n\n{log}");
@@ -3281,13 +3293,22 @@ mod tests {
     }
 
     fn answered(done: &Done) -> Result<Answer, mek_runs::Error> {
-        machine_answer(done, Some(mask_done(done)))
+        machine_answer(done, mask_done(done).ok())
     }
 
     #[test]
     fn what_cannot_be_masked_is_not_shown() {
         let answer = machine_answer(&printed(b"a line\n".to_vec(), 0), None).expect("an answer");
         assert!(!answer.summary.contains("a line") && answer.summary.contains("the log isn't shown"), "{}", answer.summary);
+    }
+
+    #[test]
+    fn a_log_that_erk_cannot_scan_is_not_shown() {
+        let log = "password: a\n".repeat(100_001);
+        let answer = answered(&printed(log.clone().into_bytes(), 0)).expect("an answer");
+        assert!(!answer.summary.contains("password") && answer.summary.contains(UNJUDGED), "{:.300}", answer.summary);
+        let why = no_machine("test", &log).expect("an answer").summary;
+        assert!(!why.contains("password") && why.ends_with(UNJUDGED), "{why:.300}");
     }
 
     fn printed(log: Vec<u8>, dropped: usize) -> Done {

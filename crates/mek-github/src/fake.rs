@@ -301,6 +301,9 @@ struct State {
     /// The tokens that may read members, and every membership asked for, as `org/person`.
     members_tokens: Vec<String>,
     memberships_asked: Vec<String>,
+    /// Every account, by lowercased login, as GitHub shows it; and the logins the App is installed on, in order.
+    accounts: BTreeMap<String, Value>,
+    installed: Vec<String>,
     /// The pull request each merge commit came from.
     merged: BTreeMap<String, u64>,
     /// Every issue, oldest first; numbered from 1000 up.
@@ -602,6 +605,16 @@ impl FakeGithub {
         lock(&self.state).members.insert((org.to_ascii_lowercase(), user.to_ascii_lowercase()), (role.to_owned(), state.to_owned()));
     }
 
+    /// An account: a `User`'s or an `Organization`'s (`kind`).
+    pub fn account(&self, login: &str, id: u64, kind: &str) {
+        lock(&self.state).accounts.insert(login.to_ascii_lowercase(), json!({"login": login, "id": id, "type": kind}));
+    }
+
+    /// The App is installed on the account `login`, which [`FakeGithub::account`] made.
+    pub fn installed(&self, login: &str) {
+        lock(&self.state).installed.push(login.to_ascii_lowercase());
+    }
+
     /// The installation hasn't accepted the "Members: read" permission: the token that asks for it is refused,
     /// and every other token goes on.
     pub fn refuse_members_token(&self) {
@@ -824,6 +837,14 @@ impl FakeGithub {
             answer
         } else if path == format!("/app/installations/{INSTALLATION}/access_tokens") && *method == Method::POST {
             if self.is_app(&bearer) { state.token(&body) } else { refused(StatusCode::UNAUTHORIZED) }
+        } else if let Some(answer) = state.installations(method, path) {
+            if self.is_app(&bearer) { answer } else { refused(StatusCode::UNAUTHORIZED) }
+        } else if let Some(login) = path.strip_prefix("/users/").filter(|_| *method == Method::GET) {
+            match state.accounts.get(&login.to_ascii_lowercase()) {
+                _ if !state.tokens.contains(&bearer) => refused(StatusCode::UNAUTHORIZED),
+                Some(account) => ok(account),
+                None => refused(StatusCode::NOT_FOUND),
+            }
         } else if let Some(rest) = path.strip_prefix("/orgs/").filter(|_| *method == Method::GET) {
             state.membership(rest, &bearer)
         } else if path == format!("/repos/{REPOSITORY}/installation") && *method == Method::GET {
@@ -868,6 +889,25 @@ impl FakeGithub {
 }
 
 impl State {
+    /// `GET /app/installations` by pages, and `GET /orgs/{org}/installation` or `/users/{username}/installation`,
+    /// each for its own kind of account; `None` for any other path.
+    fn installations(&self, method: &Method, path: &str) -> Option<Answered> {
+        let shown = |login: &String| Some(json!({"id": INSTALLATION, "app_id": APP_ID, "account": self.accounts.get(login)?}));
+        if *method != Method::GET {
+            return None;
+        }
+        if let Some(query) = path.strip_prefix("/app/installations?") {
+            let (size, page) = per_page_and_page(query)?;
+            let skip = page.saturating_sub(1).saturating_mul(size);
+            return Some(ok(&self.installed.iter().filter_map(shown).skip(skip).take(size).collect()));
+        }
+        let (kind, rest) =
+            path.strip_prefix("/orgs/").map(|r| ("Organization", r)).or(path.strip_prefix("/users/").map(|r| ("User", r)))?;
+        let login = rest.strip_suffix("/installation")?.to_ascii_lowercase();
+        let found = self.installed.iter().find(|l| **l == login).and_then(shown).filter(|i| i["account"]["type"] == kind);
+        Some(found.map_or_else(|| refused(StatusCode::NOT_FOUND), |i| ok(&i)))
+    }
+
     /// `GET /orgs/{org}/memberships/{username}`: only a token with the members permission may ask; the names
     /// are compared without regard to letter case, as GitHub does.
     fn membership(&mut self, rest: &str, bearer: &str) -> Answered {
@@ -906,7 +946,12 @@ impl State {
         if members && self.members_refused {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
         }
-        if !members && (body["repositories"] != json!([name]) || !(asked(PERMISSIONS) || asked(READ_PERMISSIONS) || actions || issues)) {
+        // The token that reads accounts: metadata alone, no repository.
+        let metadata = asked(crate::api::METADATA) && body.get("repositories").is_none();
+        if !members
+            && !metadata
+            && (body["repositories"] != json!([name]) || !(asked(PERMISSIONS) || asked(READ_PERMISSIONS) || actions || issues))
+        {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
         }
         let token = format!("ghs_FakeInstallationToken{:04}", self.tokens.len());

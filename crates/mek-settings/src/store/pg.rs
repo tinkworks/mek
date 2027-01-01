@@ -80,10 +80,17 @@ impl Store for PgStore {
             if old.as_deref() == new {
                 return Ok(None);
             }
-            if let Some(value) = new.filter(|_| write.key.unique_across_tenants()) {
+            if write.key.unique_across_tenants() {
                 // Two tenants' writes take different tenant locks, so a second lock, taken after the tenant's
                 // in every write, serializes the writes of a key whose values are unique across tenants.
                 tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &format!("unique:{key}")]).await.map_err(store)?;
+                // A value once held stays its tenant's, also one that has no owner's row (see below).
+                if let Some(old) = &old {
+                    let keep = "INSERT INTO mek_setting_owner (key, value, tenant) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
+                    tx.execute(keep, &[&key, old, tenant]).await.map_err(store)?;
+                }
+            }
+            if let Some(value) = new.filter(|_| write.key.unique_across_tenants()) {
                 let owner: Option<String> = tx
                     .query_opt("SELECT tenant FROM mek_setting_owner WHERE key = $1 AND value = $2", &[&key, &value])
                     .await
@@ -93,6 +100,12 @@ impl Store for PgStore {
                     Some(owner) if owner != *tenant => return Err(StoreError::Taken),
                     Some(_) => {}
                     None => {
+                        // Stored by hand, or kept when the owners' table was dropped and made again (#489): a tenant
+                        // that has the value without a row here is not to lose it to the first one that asks.
+                        let held = "SELECT 1 FROM mek_setting WHERE key = $1 AND value = $2 AND tenant <> $3 LIMIT 1";
+                        if tx.query_opt(held, &[&key, &value, tenant]).await.map_err(store)?.is_some() {
+                            return Err(StoreError::Taken);
+                        }
                         // The primary key is the last word on who owns a value, whatever the locks did.
                         let claim = tx
                             .execute("INSERT INTO mek_setting_owner (key, value, tenant) VALUES ($1, $2, $3)", &[&key, &value, tenant])
