@@ -576,7 +576,15 @@ impl Real {
 pub fn open(s: &mut State, page: Page, tx: &mut Tx) {
     let url = page.url();
     show(s, page);
+    keep_focus(tx);
     s.set_url(url, true, tx);
+}
+
+/// Moves the focus to Refresh, which writes nothing. For a press or an address change that takes the focused
+/// element off the screen: the focus would go to whatever is next to it, such as "Sign out", where a Space acts.
+/// No ring is drawn: most of these are pointer presses.
+pub fn keep_focus(tx: &mut Tx) {
+    tx.focus(act::REFRESH, false);
 }
 
 /// Shows `page`, reading it.
@@ -741,6 +749,16 @@ fn link(key: String, conclusion: &str, name: String, line: String, page: Page, p
 
 fn button(key: &'static str, label: &str, kind: Btn, p: &Pal, press: fn(&mut State)) -> El {
     row().child(ui::btn(key.to_owned(), label, kind, p).on_press(press))
+}
+
+/// Reads the screen again, from a button that goes as it does.
+fn retry(p: &Pal) -> El {
+    row().child(ui::btn("real-retry".to_owned(), "Try again", Btn::Primary, p).on_press(|s: &mut State, tx: &mut Tx| {
+        if let Some(real) = &mut s.real {
+            real.read();
+            keep_focus(tx);
+        }
+    }))
 }
 
 /// One line that says what there is, or why there is nothing.
@@ -962,13 +980,9 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
             .gap(ui::sp::X3)
             .child(ui::para("You're signed out. Reload to sign in through Cloudflare Access.", p.ink))
             .child(button("real-sign-in", "Reload", Btn::Primary, &p, |_| sign_in())),
-        Load::Failed(why) => col().key("real-failed").role("alert").w_full().gap(ui::sp::X3).child(ui::para(why.clone(), p.ink)).child(
-            button("real-retry", "Try again", Btn::Primary, &p, |s: &mut State| {
-                if let Some(real) = &mut s.real {
-                    real.read();
-                }
-            }),
-        ),
+        Load::Failed(why) => {
+            col().key("real-failed").role("alert").w_full().gap(ui::sp::X3).child(ui::para(why.clone(), p.ink)).child(retry(&p))
+        }
         Load::Ready(Data::Repositories(all)) => repositories(real, all, &p),
         Load::Ready(Data::Runs(page)) => match &real.page {
             Page::Runs { repo } => runs(real, repo, page, &p),
@@ -985,22 +999,10 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
             .w_full()
             .gap(ui::sp::X3)
             .child(ui::para("mek's copy of this repository isn't ready yet: it is missing or still filling.", p.ink))
-            .child(button("real-retry", "Try again", Btn::Primary, &p, |s: &mut State| {
-                if let Some(real) = &mut s.real {
-                    real.read();
-                }
-            })),
-        Load::Held(wait) => col()
-            .key("real-held")
-            .role("status")
-            .w_full()
-            .gap(ui::sp::X3)
-            .child(ui::para(pulls::held(*wait), p.ink))
-            .child(button("real-retry", "Try again", Btn::Primary, &p, |s: &mut State| {
-                if let Some(real) = &mut s.real {
-                    real.read();
-                }
-            })),
+            .child(retry(&p)),
+        Load::Held(wait) => {
+            col().key("real-held").role("status").w_full().gap(ui::sp::X3).child(ui::para(pulls::held(*wait), p.ink)).child(retry(&p))
+        }
         Load::Ready(Data::Pulls(page)) => match &real.page {
             Page::Pulls { repo, closed } => pulls::list(real, repo, *closed, page, &p),
             _ => placeholder(&p),

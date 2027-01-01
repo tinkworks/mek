@@ -4198,6 +4198,45 @@ mod server {
     }
 
     #[test]
+    fn a_space_after_going_somewhere_signs_nobody_out() {
+        let check = |rt: &mut Runtime<State>, after: &str| {
+            assert!(rt.find("real-github-sign-out").is_some(), "{after}: nothing to hit by mistake");
+            assert_eq!(focused(rt), "real-refresh", "{after}");
+            space(rt);
+            assert!(posts(rt).is_empty() && real(rt).act.signing_out.is_none(), "{after}");
+        };
+        let failed = || Reply::Failed("mek didn't answer.".into());
+
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-conversation");
+        check(&mut rt, "Conversation");
+        // The Space read the screen again, and who is signed in with it.
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        hit(&mut rt, "crumb-#7");
+        check(&mut rt, "the breadcrumb");
+
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-conversation");
+        answer(&mut rt, failed());
+        hit(&mut rt, "real-retry");
+        check(&mut rt, "Try again on a conversation");
+
+        for (reply, what) in [(failed(), "failed"), (Reply::Unready, "unready"), (Reply::Held(None), "held")] {
+            let mut rt = open_at((1440.0, 900.0), Page::Diff { repo: "octo/repo".into(), number: 7, path: "a.rs".into(), page: 1 });
+            answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+            answer(&mut rt, reply);
+            hit(&mut rt, "real-retry");
+            check(&mut rt, what);
+        }
+
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        hit(&mut rt, "real-conversation");
+        rt.update(|s, tx| on_url(s, "/app/octo/repo/pulls/7", tx));
+        settle(&mut rt);
+        check(&mut rt, "Back");
+    }
+
+    #[test]
     fn closing_is_asked_twice_and_a_closed_one_reopens() {
         let mut rt = signed_in_pull((1024.0, 700.0));
         hit(&mut rt, "real-close");
