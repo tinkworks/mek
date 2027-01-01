@@ -33,6 +33,7 @@ mek-core.workspace = true
 mek-git.workspace = true
 # Webhook signatures, the App's key and its tokens, shared with waaagh (crates/mek-github-app).
 mek-github-app.workspace = true
+mek-issues.workspace = true
 mek-machines.workspace = true
 mek-provenance.workspace = true
 mek-runs.workspace = true
@@ -50,6 +51,8 @@ psychoscript.workspace = true
 release-plan.workspace = true
 repo-rules.workspace = true
 ring.workspace = true
+# a11yLint(): Rune views checked from their source, on the merge's files in memory (#471).
+rune-a11y-lint.workspace = true
 rustc-demangle.workspace = true
 serde.workspace = true
 serde_json.workspace = true

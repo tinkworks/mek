@@ -36,6 +36,7 @@ mek-runs = { path = "crates/mek-runs", version = "=0.1.0" }
 mek-provenance = { path = "crates/mek-provenance", version = "=0.1.0" }
 mek-settings = { path = "crates/mek-settings", version = "=0.1.0" }
 mek-agents = { path = "crates/mek-agents", version = "=0.1.0" }
+mek-issues = { path = "crates/mek-issues", version = "=0.1.0" }
 mek-accounts = { path = "crates/mek-accounts", version = "=0.1.0" }
 
 anyhow = "1"
@@ -87,6 +88,8 @@ ci-verdict = { version = "=0.4.3", default-features = false }
 one-unit = { version = "=0.3.7", default-features = false }
 # Decides what a merge would release (mek-github's `release()`). Without `cli`, as lock-rules.
 release-plan = { version = "=0.5.1", default-features = false }
+# Finds accessibility mistakes in Rune views (mek-github's `a11yLint()`). It has no release, so by commit.
+rune-a11y-lint = { git = "https://github.com/tinkworks/rune-a11y-lint", rev = "b530e694da4a7293e065baf666b47d4e0f35004d", default-features = false }
 # Checks repo-rules.toml (mek-github's `repoRules()`). Without `cli`, as lock-rules.
 repo-rules = { version = "=0.5.1", default-features = false }
 # Secret scanning and redaction before content leaves a machine (mek-cli) and after it arrives

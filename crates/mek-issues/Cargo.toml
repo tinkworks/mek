@@ -1,0 +1,39 @@
+[package]
+name = "mek-issues"
+description = "A repository's issues in GitHub's shape, kept with mek's own fields: blockers, route and decisions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# `PgStore`, issues on Postgres (migration 000041_issues).
+postgres = ["dep:mek-db", "mek-db/postgres"]
+# `conformance`: the Store contract suite, for running against other stores (e2e).
+conformance = []
+
+[dependencies]
+mek-core.workspace = true
+mek-db = { workspace = true, optional = true }
+mek-settings.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true
+
+# docs.rs: document every feature, with feature badges on gated items.
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

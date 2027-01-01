@@ -310,6 +310,11 @@ struct State {
     merged: BTreeMap<String, u64>,
     /// Every issue, oldest first; numbered from 1000 up.
     issues: Vec<Issue>,
+    /// Issues as GitHub lists them by change, whole, by number; kept apart from `issues`, which the App writes.
+    listed_issues: BTreeMap<u64, Value>,
+    /// The tokens that may read issues, and whether the installation hasn't accepted that permission.
+    issue_readers: Vec<String>,
+    issues_refused: bool,
     /// The repository's labels.
     labels: Vec<String>,
     /// The files a compare of two commits on a line lists, by `base...head`: a merge group's change.
@@ -626,6 +631,20 @@ impl FakeGithub {
     /// and every other token goes on.
     pub fn refuse_members_token(&self) {
         lock(&self.state).members_refused = true;
+    }
+
+    /// The installation hasn't accepted "Issues: read".
+    pub fn refuse_issues_token(&self) {
+        lock(&self.state).issues_refused = true;
+    }
+
+    /// An issue as GitHub lists it, in place of the one with its number.
+    ///
+    /// # Panics
+    /// Without a `number`.
+    pub fn listed_issue(&self, issue: Value) {
+        let number = issue["number"].as_u64().expect("an issue has a number");
+        lock(&self.state).listed_issues.insert(number, issue);
     }
 
     /// The membership answers go wrong like this.
@@ -949,6 +968,10 @@ impl State {
         let issues = asked(crate::red_main::PERMISSIONS);
         // The members token: that permission alone, no repository. An installation that hasn't accepted it
         // refuses it, as it refuses every token that asks for more than it has.
+        let reads_issues = asked(crate::pulls::ISSUE_PERMISSIONS);
+        if reads_issues && self.issues_refused {
+            return refused(StatusCode::UNPROCESSABLE_ENTITY);
+        }
         let members = asked(crate::api::Github::MEMBERS) && body.get("repositories").is_none();
         if members && self.members_refused {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
@@ -957,7 +980,8 @@ impl State {
         let metadata = asked(crate::api::METADATA) && body.get("repositories").is_none();
         if !members
             && !metadata
-            && (body["repositories"] != json!([name]) || !(asked(PERMISSIONS) || asked(READ_PERMISSIONS) || actions || issues))
+            && (body["repositories"] != json!([name])
+                || !(asked(PERMISSIONS) || asked(READ_PERMISSIONS) || actions || issues || reads_issues))
         {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
         }
@@ -971,6 +995,9 @@ impl State {
         }
         if issues {
             self.issues_tokens.push(token.clone());
+        }
+        if reads_issues {
+            self.issue_readers.push(token.clone());
         }
         if matches!(self.trouble.front(), Some(Trouble::TokenAsText)) {
             self.trouble.pop_front();
@@ -1350,6 +1377,24 @@ impl State {
         (StatusCode::CREATED, HeaderMap::new(), b"{}".to_vec())
     }
 
+    /// `/issues?state=all&sort=updated&direction=asc`: what changed at `since` or later, oldest change first.
+    fn changed_issues(&self, query: &BTreeMap<&str, String>, headers: &HeaderMap, per_page: usize, page: usize) -> Answered {
+        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        if !bearer.is_some_and(|token| self.issue_readers.iter().any(|t| t == token)) {
+            return refused(StatusCode::FORBIDDEN);
+        }
+        let is = |name: &str, value: &str| query.get(name).map(String::as_str) == Some(value);
+        if !is("state", "all") || !is("direction", "asc") {
+            return refused(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let at = |issue: &Value| issue["updated_at"].as_str().and_then(crate::time::rfc3339_ms);
+        let since = query.get("since").and_then(|text| crate::time::rfc3339_ms(text));
+        let mut changed: Vec<&Value> = self.listed_issues.values().filter(|issue| since.is_none() || at(issue) >= since).collect();
+        changed.sort_by_key(|issue| at(issue));
+        let listed: Vec<&Value> = changed.into_iter().skip(page.saturating_sub(1).saturating_mul(per_page)).take(per_page).collect();
+        ok(&json!(listed))
+    }
+
     /// `/issues…`: the open issues, newest first, `per_page` to a page, filtered by `labels` and `creator`
     /// as on GitHub; opening one (only with labels the repository has), editing its body and commenting,
     /// which only a token that may write to Issues can. What the App wrote says so in
@@ -1363,6 +1408,9 @@ impl State {
             let (Some(per_page), Some(page)) = (number("per_page").filter(|n| (1..=100).contains(n)), number("page")) else {
                 return refused(StatusCode::UNPROCESSABLE_ENTITY);
             };
+            if query.get("sort").map(String::as_str) == Some("updated") {
+                return self.changed_issues(&query, headers, per_page, page);
+            }
             if query.get("state").map(String::as_str) != Some("open") {
                 return refused(StatusCode::UNPROCESSABLE_ENTITY);
             }

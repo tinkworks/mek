@@ -181,6 +181,17 @@ pub(crate) fn agents_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_agents::Sto
     Ok(Arc::new(mek_agents::MemStore::new()))
 }
 
+/// Where repositories' issues are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on a
+/// restart). It connects only when an admin reads issues.
+pub(crate) fn issue_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_issues::Store>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Arc::new(mek_issues::PgStore::new(p)));
+    }
+    Ok(Arc::new(mek_issues::MemStore::new()))
+}
+
 /// Where the app's sessions are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on
 /// a restart). It connects only when a session is kept or read.
 pub(crate) fn sessions_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_server::sessions::Sessions>> {
@@ -201,6 +212,17 @@ pub(crate) fn accounts_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_accounts:
         return Ok(Arc::new(mek_accounts::store::PgStore::new(p)));
     }
     Ok(Arc::new(mek_accounts::MemStore::new()))
+}
+
+/// Where box runs are kept for the next mek (`mek_server::boxes::runs`): Postgres, or `None` without a database, where
+/// there is no other mek to hand over to. It connects only when a run starts or ends and when mek starts or stops.
+pub(crate) fn box_runs(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_server::boxes::runs::BoxRuns>>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Some(Arc::new(mek_server::boxes::PgBoxRuns::new(p))));
+    }
+    Ok(None)
 }
 
 /// Where strangers' requests are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on a

@@ -14,7 +14,7 @@ use mek_machines::job::{Network, OverlayFile, Source, Spec};
 use mek_machines::provider::{Pool, Wait};
 
 use crate::api::Github;
-use crate::machines::{Machines, Running};
+use crate::machines::{Machines, Resumed, Running};
 use crate::settings::Repository;
 
 /// The longest a box run's command may run, in seconds, and its default.
@@ -162,16 +162,45 @@ impl Boxes {
     /// # Errors
     /// [`Refused`]: no box, a request mek doesn't run, or no token from GitHub.
     pub async fn start(&self, request: Request) -> Result<Started, Refused> {
+        let spec = self.spec(&request).await?;
+        let tenant = tenant(&request.repository);
+        let job = crate::machines::booking_id(&tenant, request.size, &spec);
+        let running = self.machines.run(tenant, Some(pool(&request.repository)), name(&request.run), request.size, spec);
+        Ok(Started { job, running })
+    }
+
+    /// Goes on with `request`, which an earlier mek started as job `job`: its machine's report is waited for. Its
+    /// command never runs twice. If no machine was made for it yet, one starts only when `fresh`.
+    ///
+    /// # Errors
+    /// As [`Boxes::start`]; nothing was done then.
+    pub async fn resume(&self, request: &Request, job: String, fresh: bool) -> Result<Running, Refused> {
+        // Under the id it has, whatever an id is made of now. A machine that hasn't asked for its spec yet gets this one.
+        let spec = Spec { id: job, ..self.spec(request).await? };
+        let (tenant, pool, job) = (tenant(&request.repository), Some(pool(&request.repository)), name(&request.run));
+        Ok(self.machines.resume(Resumed { tenant, pool, job, size: request.size, spec, fresh }))
+    }
+
+    /// Ends what is left of job `job`, whose end is known, and gives what it cost in cents.
+    ///
+    /// # Errors
+    /// Why it couldn't, with no secret in it: the sweep does it later.
+    pub async fn settle(&self, job: String) -> Result<u64, String> {
+        self.machines.settle(job).await.map(|cents| cents.0)
+    }
+
+    /// The spec of `request`, with a new token from GitHub.
+    async fn spec(&self, request: &Request) -> Result<Spec, Refused> {
         if !self.has(&request.repository) {
-            return Err(Refused::NoBox(request.repository));
+            return Err(Refused::NoBox(request.repository.clone()));
         }
-        check(&request).map_err(Refused::Invalid)?;
+        check(request).map_err(Refused::Invalid)?;
         let repository = Repository::parse(&request.repository).ok_or_else(|| Refused::NoBox(request.repository.clone()))?;
         let github_error = |e: crate::api::Error| Refused::Github(request.repository.clone(), e.to_string());
         let installation = self.github.installation_of(&repository).await.map_err(github_error)?;
         let api = self.github.installation(installation, &repository).await.map_err(github_error)?;
         let token = api.machine_token().await.map_err(github_error)?;
-        let mut spec = spec(&request, token);
+        let mut spec = spec(request, token);
         spec.fetch.remote_cache = match self.grotz.as_deref() {
             Some(grotz) => grotz.remote_cache(&request.repository.to_ascii_lowercase(), false).await,
             None => None,
@@ -183,12 +212,18 @@ impl Boxes {
             })?;
             spec.packages = named.map(|named| named.iter().map(|p| p.name.to_owned()).collect());
         }
-        let tenant = tenant(&request.repository);
-        let job = crate::machines::booking_id(&tenant, request.size, &spec);
-        let pool = Pool { repo: slot(&request.repository), kind: "box".to_owned(), wait: Wait::Always };
-        let running = self.machines.run(tenant, Some(pool), format!("box-{}", request.run), request.size, spec);
-        Ok(Started { job, running })
+        Ok(spec)
     }
+}
+
+/// The slot a box run of `repository` waits for.
+fn pool(repository: &str) -> Pool {
+    Pool { repo: slot(repository), kind: "box".to_owned(), wait: Wait::Always }
+}
+
+/// The name of run `run`'s job in its booking.
+fn name(run: &str) -> String {
+    format!("box-{run}")
 }
 
 /// The spec of a box run, with `token` reading the base's tarball.

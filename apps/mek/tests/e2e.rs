@@ -913,6 +913,7 @@ fn tool_pins_have_their_checksums() {
         wants.push(file.replace("{}", &pinned));
     };
     in_the_image("go", "GO", "go{}.linux-amd64.tar.gz");
+    in_the_image("tlala", "TLALA", "tlala-x86_64-unknown-linux-musl-v{}.tar.gz");
     in_the_image("uv", "UV", "uv-{}-x86_64-unknown-linux-gnu.tar.gz");
     in_the_image("yamllint", "YAMLLINT", "yamllint-{}-py3-none-any.whl");
     // Each wheel by the name the image downloads: yamllint's own, checked above, and the ones it needs.
@@ -1235,6 +1236,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn code_routes(", "public"),
         routes("fn git_routes(", "public"),
         routes("fn pull_routes(", "public"),
+        routes("fn issue_routes(", "public"),
         routes("fn act_routes(", "public"),
         routes("fn github_routes(", "public"),
         routes("fn settings_routes(", "public"),
@@ -2777,6 +2779,42 @@ async fn settings_on_test_backend() {
             conn.execute("TRUNCATE mek_setting, mek_setting_audit, mek_setting_owner", &[]).await.expect("truncate");
             drop(conn);
             mek_settings::store::conformance::run(&mek_settings::store::PgStore::new(pool)).await;
+        }
+    }
+}
+
+/// The issue store contract runs in memory always, and on Postgres when a test database is set; there, of eight
+/// imports asked at one place, one is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issues_on_test_backend() {
+    async fn run(store: Arc<dyn mek_issues::Store>) {
+        mek_issues::conformance::run(&*store).await;
+        let here = mek_issues::Scope::repository("acme", "race").expect("a repository");
+        let imports: Vec<_> = (1..=8)
+            .map(|number| {
+                let (store, here) = (store.clone(), here.clone());
+                tokio::spawn(async move {
+                    let issue = mek_issues::Issue { number, state: "open".into(), ..mek_issues::Issue::default() };
+                    let next = mek_issues::Cursor::since(5);
+                    let page = mek_issues::Page { issues: vec![(issue, 5)], next, complete: true };
+                    store.import(&here, mek_issues::Cursor::default(), &page).await.expect("import")
+                })
+            })
+            .collect();
+        let mut kept = 0;
+        for import in imports {
+            kept += u32::from(import.await.expect("an import"));
+        }
+        let ask = mek_issues::Ask { limit: 10, ..mek_issues::Ask::default() };
+        assert_eq!((kept, store.list(&here, ask).await.expect("list").len()), (1, 1));
+    }
+    run(Arc::new(mek_issues::MemStore::new())).await;
+    #[cfg(feature = "postgres")]
+    {
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            run(Arc::new(mek_issues::PgStore::new(mek_db::pg::pool(db.url(), 8).expect("pool")))).await;
         }
     }
 }
@@ -4719,6 +4757,19 @@ async fn stranger_requests_on_test_backend() {
             let small = mek_server::requests::conformance::SMALL;
             mek_server::requests::conformance::run(&mek_server::requests::PgRequests::with_caps(pool, small)).await;
         }
+    }
+}
+
+/// Box runs kept for the next mek (mek#387): in memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_runs_on_test_backend() {
+    use mek_server::boxes::runs::{MemBoxRuns, conformance};
+    conformance::run(&MemBoxRuns::default()).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = &test_database().await {
+        test_migrator(Some(db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+        conformance::run(&mek_server::boxes::PgBoxRuns::new(pool)).await;
     }
 }
 

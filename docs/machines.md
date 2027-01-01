@@ -33,13 +33,14 @@ log, and the log then ends with a line that says so. It is no guarantee, so a jo
 stored by a mek before this is masked each time its summary is shown. A check already posted on GitHub stays as it was.
 
 Two other texts are not masked. `mek box` output goes only to the developer who ran the command and to whoever holds
-`MEK_DAEMON_TOKEN`, is kept in memory and never enters a check: masking it would hide the developer's own output from
-them. An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
+`MEK_DAEMON_TOKEN`, and never enters a check: masking it would hide the developer's own output from
+them. What mek stores of it for the next mek is masked ([boxes.md](boxes.md#over-a-deploy)). An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
 app paths, and only its own person can read it.
 
 Masking took 5.9 ms for a log of 48 KiB, 126 ms for 1 MiB and 1.5 s for 8 MiB, the longest log mek keeps (2027-01-01,
 Apple M3 Max with other builds running, best of 5; `cargo nextest run --release -p mek-github --lib --run-ignored only
---no-capture -E 'test(how_long_masking_takes)'`). It runs off the async threads.
+--no-capture -E 'test(how_long_masking_takes)'`). It runs off the async threads. In place, as what is stored of `mek box` output, it
+took the same (1.0 s for 8 MiB; the same test).
 
 `test({ on: "mac" })` runs the same spec on the repository owner's own Mac, through a runner that asks mek for
 work ([runners.md](runners.md)): nothing is booked, as it costs mek nothing. With no runner of the owner's
@@ -253,6 +254,7 @@ now almost all before the command: the push reaching mek, the machine's start an
   `scripts/ci`, which `shellTest` runs).
 - repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
   repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
+- tlala at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, for `verify({ check: "tla" })`.
 - Go at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own near the end, for `goFormat`
   and `goTest`: 195 MB without its own tests and documentation (276 MB with; 70 MB to download; unpacked on a Mac,
   2026-12-28, `du -sh`). `go` is on every job's `PATH`.

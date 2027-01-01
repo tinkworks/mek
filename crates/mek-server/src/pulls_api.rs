@@ -33,7 +33,7 @@ const TURN: Duration = Duration::from_secs(2);
 /// How long a request's reads may take, all together.
 const LIMIT: Duration = Duration::from_secs(8);
 
-fn refuse(status: StatusCode, code: &'static str, message: &str) -> Response {
+pub(crate) fn refuse(status: StatusCode, code: &'static str, message: &str) -> Response {
     no_store(ApiError::new(status, code, message))
 }
 
@@ -45,7 +45,7 @@ fn unavailable(what: &str) -> Response {
     refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", what)
 }
 
-fn why(refused: &Refused) -> Response {
+pub(crate) fn why(refused: &Refused) -> Response {
     match refused {
         Refused::Repository => refuse(StatusCode::NOT_FOUND, "not_found", "mek doesn't serve this repository"),
         Refused::Missing => refuse(StatusCode::NOT_FOUND, "not_found", "no such pull request"),
@@ -68,7 +68,7 @@ fn why(refused: &Refused) -> Response {
 }
 
 /// Runs `work` when its turn comes, and no longer than [`LIMIT`].
-async fn read<T: Serialize>(state: &AppState, work: impl Future<Output = Result<T, Response>>) -> Response {
+pub(crate) async fn read<T: Serialize>(state: &AppState, work: impl Future<Output = Result<T, Response>>) -> Response {
     let Ok(Ok(_turn)) = tokio::time::timeout(TURN, state.0.pull_turns.acquire()).await else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many reads at once: ask again");
     };
@@ -79,7 +79,7 @@ async fn read<T: Serialize>(state: &AppState, work: impl Future<Output = Result<
     }
 }
 
-fn reads(state: &AppState) -> Result<Arc<PullReads>, Response> {
+pub(crate) fn reads(state: &AppState) -> Result<Arc<PullReads>, Response> {
     state.0.github.as_ref().map(mek_github::Receiver::pulls).ok_or_else(|| why(&Refused::Repository))
 }
 
@@ -102,7 +102,7 @@ fn asked(query: Option<&str>) -> Result<(bool, u32), &'static str> {
 }
 
 /// A number from 1, in digits alone.
-fn number(text: &str) -> Option<u64> {
+pub(crate) fn number(text: &str) -> Option<u64> {
     Some(text).filter(|t| t.bytes().all(|b| b.is_ascii_digit()))?.parse().ok().filter(|n| *n > 0)
 }
 
