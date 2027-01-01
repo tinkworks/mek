@@ -19,6 +19,9 @@ use crate::money::Cents;
 /// Where a slot's volume is mounted: `mek job` reads it as `MEK_JOB_CACHE`.
 pub const MOUNT: &str = "/cache";
 
+/// The environment variable with a slot's number on its machine, for `mek job`'s log.
+pub const SLOT_ENV: &str = "MEK_SLOT";
+
 /// The metadata key that names a machine's slot.
 pub const SLOT_KEY: &str = "mek_slot";
 

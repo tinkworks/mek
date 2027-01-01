@@ -429,6 +429,7 @@ pub fn job_time_line(job: &Job) -> Option<String> {
             ready_ms: ms("ready_ms"),
             run_ms: ms("run_ms"),
             publish_ms: ms("publish_ms"),
+            slot: p.get("slot").and_then(|s| serde_json::from_value(s.clone()).ok()),
             ..machine::Phases::default()
         }
     });
@@ -1152,7 +1153,7 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
         "exit": done.report.as_ref().and_then(|r| r.exit),
         "phases": {
             "spec_ms": phases.spec_ms, "fetch_ms": phases.fetch_ms, "source_ms": phases.source_ms, "ready_ms": phases.ready_ms,
-            "run_ms": phases.run_ms, "publish_ms": phases.publish_ms,
+            "run_ms": phases.run_ms, "publish_ms": phases.publish_ms, "slot": phases.slot,
         },
         "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms},
         "cents": done.cost.0,
@@ -1192,7 +1193,23 @@ pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<
         parts.push(format!("settle {}", secs(timing.settle_ms)));
     }
     let total = timing.start_ms.saturating_add(timing.report_ms).saturating_add(timing.settle_ms);
-    format!("Time: {} in all: {}.", secs(total), parts.join(", "))
+    let slot = phases.and_then(|p| p.slot).map_or_default(|s| format!(" {}", on_slot(&s)));
+    format!("Time: {} in all: {}.{slot}", secs(total), parts.join(", "))
+}
+
+/// What a job found on its warm slot, which explains its command's time: after the `Time:` line, on the same one.
+fn on_slot(s: &machine::OnSlot) -> String {
+    let gib = |bytes: u64| format!("{}.{} GiB", bytes >> 30, (bytes & ((1 << 30) - 1)) * 10 >> 30);
+    let free = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_owned(), gib);
+    let mut parts = vec![s.rewritten.map_or_else(|| "its checkout failed".to_owned(), |n| format!("files rewritten {n}"))];
+    if s.rewritten.is_some() {
+        parts.push(s.differ.map_or_else(|| "no build of this command known".to_owned(), |n| format!("changed since this command {n}")));
+    }
+    if s.dropped > 0 {
+        parts.push(format!("dropped for room {}", gib(s.dropped)));
+    }
+    parts.push(format!("free {} before, {} after", free(s.free_before), free(s.free_after)));
+    format!("Slot{}: {}.", s.n.map_or_default(|n| format!(" {n}")), parts.join(", "))
 }
 
 /// Whether a call asked not to run: `when: false`, already refused when it wasn't a boolean.
@@ -3327,6 +3344,30 @@ mod tests {
         );
         let bare = mek_machines::dispatch::Timing { start_steps: String::new(), ..timing };
         assert_eq!(time_line(&bare, None), "Time: 7.54 s in all: start 1.23 s, waiting 6.00 s, settle 0.31 s.");
+    }
+
+    #[test]
+    fn a_job_on_a_slot_says_how_warm_it_was() {
+        let timing = mek_machines::dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 2_000, settle_ms: 0 };
+        let of = |slot| time_line(&timing, Some(&machine::Phases { slot, ..machine::Phases::default() }));
+        let slot = machine::OnSlot {
+            n: Some(3),
+            rewritten: Some(12),
+            differ: Some(310),
+            dropped: 3 << 30,
+            free_before: Some(5 << 30),
+            free_after: Some((4 << 30) - 1),
+        };
+        assert!(
+            of(Some(slot)).ends_with(
+                "command 0.00 s. Slot 3: files rewritten 12, changed since this command 310, dropped for room 3.0 GiB, \
+                 free 5.0 GiB before, 3.9 GiB after."
+            ),
+            "{}",
+            of(Some(slot))
+        );
+        assert!(of(Some(machine::OnSlot::default())).ends_with(" Slot: its checkout failed, free unknown before, unknown after."));
+        assert!(of(None).ends_with("command 0.00 s."));
     }
 
     /// A build that puts its archive (#407) says how long that took, and the time line still adds up.
