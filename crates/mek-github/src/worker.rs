@@ -693,6 +693,14 @@ impl<S: Sleeper> Worker<S> {
         Ok(Some(verdict.conclusion))
     }
 
+    /// The packages that `job`'s repository names; `None`: it never set any. A store that doesn't answer isn't "never
+    /// set": the run waits for the retry rather than see packages its repository doesn't name.
+    async fn named_packages(&self, job: &Job) -> Result<Option<Vec<&'static mek_core::packages::Package>>, Error> {
+        let Some(packages) = &self.packages else { return Ok(None) };
+        let named = packages.named(&job.repository.to_string()).await;
+        named.map_err(|e| Error::Runs(mek_runs::Error::Store(format!("the `packages` setting: {e}"))))
+    }
+
     /// Makes a source token for `job`'s repository whenever it is called: a machine job's, as it is dispatched.
     fn mint_for(&self, job: &Job) -> crate::archive::Mint {
         let (github, installation, repository) = (self.github.clone(), job.installation, job.repository.clone());
@@ -771,14 +779,7 @@ impl<S: Sleeper> Worker<S> {
             }
             _ => false,
         };
-        // A store that doesn't answer isn't "never set": the run waits for the retry rather than see packages its repository doesn't name.
-        let packages = match &self.packages {
-            Some(packages) => packages
-                .named(&job.repository.to_string())
-                .await
-                .map_err(|e| Error::Runs(mek_runs::Error::Store(format!("the `packages` setting: {e}"))))?,
-            None => None,
-        };
+        let packages = self.named_packages(job).await?;
         let context = pipeline::Context {
             trust_local,
             packages,

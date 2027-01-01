@@ -186,7 +186,7 @@ async fn what_cannot_be_judged_makes_no_run() {
     world.app.github.move_branch("trunk", &git(&world.source, &["rev-parse", "HEAD"]));
     world.fetch();
     world.send(world.change(&[("b", Some("3\n"))])).await;
-    assert!(world.listed().await.is_empty());
+    assert_eq!(world.listed().await, []);
 }
 
 /// A run that a deploy cut off is ended by the next start, which has none of its files.

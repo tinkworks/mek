@@ -130,13 +130,7 @@ impl<S: Sleeper> Worker<S> {
         };
         *lock(open) = Some(held);
         // As its push's run reads it: the setting is one of a job's inputs.
-        let packages = match &self.packages {
-            Some(packages) => packages
-                .named(&job.repository.to_string())
-                .await
-                .map_err(|e| Error::Runs(mek_runs::Error::Store(format!("the `packages` setting: {e}"))))?,
-            None => None,
-        };
+        let packages = self.named_packages(job).await?;
         let context = pipeline::Context {
             github: &github,
             workflows: None,
