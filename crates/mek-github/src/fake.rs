@@ -14,7 +14,7 @@ use mek_core::clock::{SharedClock, lock};
 use mek_github_app::AppKey;
 use ring::{hmac, signature};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -261,6 +261,8 @@ struct State {
     branches: BTreeMap<String, String>,
     /// The files at each commit, by commit and path.
     files: BTreeMap<(String, String), Vec<u8>>,
+    /// The repository's tags, by name.
+    tags: BTreeSet<String>,
     /// Each commit's parents, for those that tests make.
     parents: BTreeMap<String, Vec<String>>,
     /// The tree of a commit that has one of another's; a commit with no entry has a tree of its own, named by its id.
@@ -567,6 +569,11 @@ impl FakeGithub {
         if let Some(pull) = lock(&self.state).pulls.get_mut(&number) {
             pull.fork = true;
         }
+    }
+
+    /// The repository has the tag `name`.
+    pub fn tag(&self, name: &str) {
+        lock(&self.state).tags.insert(name.to_owned());
     }
 
     /// Gives a commit this file.
@@ -1160,12 +1167,8 @@ impl State {
             let branch = decoded(branch);
             return self.branches.get(&branch).map_or_else(missing, |sha| ok(&json!({"commit": {"sha": sha}})));
         }
-        if let Some(at) = path.strip_prefix("/git/commits/") {
-            return self.parents.get(at).map_or_else(missing, |parents| {
-                let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
-                let tree = self.trees.get(at).map_or(at, String::as_str);
-                ok(&json!({"sha": at, "parents": parents, "tree": {"sha": tree}}))
-            });
+        if let Some(answered) = self.git_object(path) {
+            return answered;
         }
         if let Some(tree) = path.strip_prefix("/git/trees/").and_then(|p| p.strip_suffix("?recursive=1")) {
             self.reads.push(format!("tree@{tree}"));
@@ -1234,6 +1237,21 @@ impl State {
             return self.all_checks(at, per_page, page);
         }
         self.check_runs(path)
+    }
+
+    /// `/git/ref/tags/{tag}` and `/git/commits/{sha}`.
+    fn git_object(&self, path: &str) -> Option<Answered> {
+        let missing = || refused(StatusCode::NOT_FOUND);
+        if let Some(tag) = path.strip_prefix("/git/ref/tags/") {
+            let tag = decoded(tag);
+            return Some(if self.tags.contains(&tag) { ok(&json!({"ref": format!("refs/tags/{tag}")})) } else { missing() });
+        }
+        let at = path.strip_prefix("/git/commits/")?;
+        Some(self.parents.get(at).map_or_else(missing, |parents| {
+            let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
+            let tree = self.trees.get(at).map_or(at, String::as_str);
+            ok(&json!({"sha": at, "parents": parents, "tree": {"sha": tree}}))
+        }))
     }
 
     /// `/commits/{sha}/check-runs`: the App's checks on a commit, newest first.

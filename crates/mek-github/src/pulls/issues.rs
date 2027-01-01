@@ -195,11 +195,12 @@ mod tests {
 
     /// The review of #651: 51 issues changed in one minute, and one of them changes again between two pages. It goes to
     /// the list's end and the 51st moves into what was read already: it was lost, with the import said to be complete.
+    /// One is caught by reading the last issue again with the next page; more only by starting again.
     #[tokio::test]
     async fn an_issue_that_changes_between_two_pages_hides_no_other() {
         use mek_issues::{Ask, MemStore, Scope, Store};
         for pages_before in 1..=6 {
-            for changed in [1, 25, 50, 51] {
+            for changed in [&[1][..], &[25], &[50], &[51], &[1, 2], &[49, 50], &[1, 25, 50]] {
                 let (reads, github) = reads();
                 for number in 1..=51 {
                     github.listed_issue(issue(number, 5));
@@ -208,9 +209,11 @@ mod tests {
                 let mut pages = 0;
                 loop {
                     if pages == pages_before {
-                        let mut again = issue(changed, 9);
-                        again["title"] = json!("changed");
-                        github.listed_issue(again);
+                        for number in changed {
+                            let mut again = issue(*number, 9);
+                            again["title"] = json!("changed");
+                            github.listed_issue(again);
+                        }
                     }
                     let from = store.synced(&scope).await.expect("read").unwrap_or_default().at;
                     let page = reads.issues_from(REPOSITORY, from).await.expect("a page");
@@ -222,9 +225,9 @@ mod tests {
                     }
                 }
                 let kept = store.list(&scope, Ask { limit: 100, ..Ask::default() }).await.expect("list");
-                assert_eq!(kept.len(), 51, "issue {changed} changed after page {pages_before}");
-                let titles = kept.iter().filter(|e| e.issue.title == "changed").map(|e| e.issue.number);
-                assert_eq!(titles.collect::<Vec<_>>(), [changed], "after page {pages_before}");
+                assert_eq!(kept.len(), 51, "{changed:?} changed after page {pages_before}");
+                let titles = kept.iter().rev().filter(|e| e.issue.title == "changed").map(|e| e.issue.number);
+                assert_eq!(titles.collect::<Vec<_>>(), changed, "after page {pages_before}");
             }
         }
     }

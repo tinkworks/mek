@@ -83,6 +83,8 @@ lock-rules = { version = "0.5.4", default-features = false }
 ci-verdict = { version = "=0.4.3", default-features = false }
 # Which crates a change reaches (mek-github's `plan({ reach: true })`). Without `cli`: the library is std alone.
 one-unit = { version = "=0.3.7", default-features = false }
+# Decides what a merge would release (mek-github's `release()`). Without `cli`, as lock-rules.
+release-plan = { version = "=0.5.1", default-features = false }
 # Checks repo-rules.toml (mek-github's `repoRules()`). Without `cli`, as lock-rules.
 repo-rules = { version = "=0.5.1", default-features = false }
 # Secret scanning and redaction before content leaves a machine (mek-cli) and after it arrives
