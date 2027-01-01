@@ -81,7 +81,7 @@ Parallel PRs conflict on shared append points and long lines, not on code:
 
 ## CI and deploys
 
-Four jobs: `rust`, `lint`, `policy` and the required `ci`. Add a step, not a job: each job with tests
+Four jobs: `rust` (two halves), `lint`, `policy` and the required `ci`. Add a step, not a job: each job with tests
 compiles the workspace again. What was cut is in docs/ci.md. When CI passes on main, `deploy.yml` deploys that
 commit to Fly.
 

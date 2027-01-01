@@ -399,7 +399,7 @@ async fn a_runs_trace(db: Option<&super::TestDb>) {
     assert!(run.outcome.is_some(), "{run:?}");
     let trace = store.traces(run.id).await.expect("its traces").remove(0);
     let names = |of: &str| trace.spans().map(|(_, s)| s.name.as_str()).filter(|name| name.starts_with(of)).collect::<Vec<_>>();
-    assert_eq!(names("runs."), ["runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"], "{trace}");
+    assert_eq!(names("runs."), ["runs.end_others", "runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"], "{trace}");
     assert!(names("posted.").ends_with(&["posted.begin", "posted.end"]), "{trace}");
     assert_eq!(names("github ").last(), Some(&"github POST /repos/{owner}/{repo}/check-runs"), "{trace}");
     for (id, query) in trace.spans().filter(|(_, s)| s.name.starts_with("runs.") || s.name.starts_with("posted.")) {

@@ -2,11 +2,13 @@
 
 CI is four jobs in one workflow, `ci.yml`, for pull requests and pushes to main. `lint` runs beside `rust`
 because they share only the dependencies, which a cache has: clippy and docs check mek's crates, and the tests compile
-them anyway. Another job with tests would compile them again, so a new test is a step of `rust`.
+them anyway. `rust` runs on two runners at once, each with half of the tests (nextest's `--partition`). Each compiles
+mek's crates, which costs a second runner's time and no waiting. A test is in the same half until its name changes. What
+isn't split is a step of one half. A new test needs no job and no step.
 
 | Job | What |
 | --- | --- |
-| `rust` | every test, the data-layer tests on Postgres 17 and Valkey 8 |
+| `rust` | in two halves: every test, the data-layer tests on Postgres 17 and Valkey 8 |
 | `lint` | rustfmt, clippy (default and all features), docs |
 | `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, new migrations ([below](#migrations)), `cargo deny` (with RustSec advisories), `cargo shear`, tlala on the TLA+ specs and the core-Lean proof |
 | `ci` | red unless each check the plan needs passed (`ci-verdict result`). The one check to require |
@@ -101,7 +103,8 @@ When a push to main is red, the `ci` job's summary lists the merges since the la
 commands that find the one that broke it (ci-verdict's `red-main`). They start `ci.yml` with its `job`, `ref`
 and `test` inputs: one job at one commit. `test` is
 a nextest filter. Such a run's last job is named `partial`, not `ci`, so that it never passes for the required check;
-the run's conclusion is the job's.
+the run's conclusion is the job's. When both halves of `rust` failed, as after a merge that doesn't compile, the summary
+has no such list yet ([ci-verdict#154](https://github.com/tinkworks/ci-verdict/issues/154)), and mek's own search below still runs.
 
 mek runs the same search by itself ([hosting.md](hosting.md)): it starts the failed job at the middle merge, goes on
 from each result, and posts the check `mek: red main` on the red commit with the merge that broke it and each
@@ -121,7 +124,7 @@ Only a push to main saves, after everything passed, and only what ci-setup didn'
   keyed on `.bazelversion`, `MODULE.bazel`, `Cargo.lock` and Bazel's patches; `bazel.yml` saves it.
 - **The dependencies**, keyed on `rust-toolchain.toml`, `Cargo.lock`, every `Cargo.toml` and
   `.cargo/config.toml`. When one of them changes, but not the toolchain, a run starts from the nearest entry,
-  and main saves a new one, for each of the two jobs. mek's own crates are cleaned out first: they change with every merge.
+  and main saves a new one, for each of the two jobs (the first half of `rust`). mek's own crates are cleaned out first: they change with every merge.
 
 A new entry keeps the crates that the last one had, so it grows until the toolchain changes
 ([ci-setup#17](https://github.com/tinkworks/ci-setup/issues/17)). To start over, delete the entries:

@@ -11,6 +11,7 @@
 
 use crate::lock::findings;
 use crate::mirrored::Mirror;
+use crate::parser::Running;
 use crate::pipeline::{Context, digest, options_of};
 use mek_runs::{Answer, Inputs, Job, Kind, Outcome};
 use rune_a11y_lint::{Names, read_files, rules};
@@ -30,8 +31,8 @@ const READS: &str = "1";
 ///
 /// The total keeps the peak of densely written code near nagz's (`MAX_PARSED`), as the server has 1 GB: 622 MB at the
 /// worst of the shapes measured with 1.5 MiB (2 files of `a;a;a;`; 798 MB with 2 MiB). Release build of b530e694 on a
-/// Mac, 2027-01-01, `/usr/bin/time -l rune-a11y-lint`. It doesn't bound code whose cost grows faster than its length
-/// (above): only that a fork's isn't read does.
+/// Mac, 2027-01-01, `/usr/bin/time -l rune-a11y-lint`. It doesn't bound code whose cost grows faster than its length:
+/// the limit on a parse does that for memory (`parser.rs`), and for time only that a fork's isn't read (above).
 const MAX_FILES: usize = 1_000;
 const MAX_FILE: usize = 1 << 20;
 const MAX_TOTAL: usize = 3 << 19;
@@ -107,7 +108,7 @@ fn unchecked(why: impl Into<String>) -> Result<Answer, mek_runs::Error> {
 }
 
 /// The rules' answer on `files`, each with its path from `root`.
-fn lint(root: &str, files: Vec<(PathBuf, String)>) -> Result<Answer, mek_runs::Error> {
+pub(crate) fn lint(root: &str, files: Vec<(PathBuf, String)>) -> Result<Answer, mek_runs::Error> {
     let under = if root.is_empty() { String::new() } else { format!("{root}/") };
     if files.is_empty() {
         return neutral("No .rs file", &[format!("there is no `.rs` file under `{under}`")]);
@@ -146,8 +147,9 @@ fn lint(root: &str, files: Vec<(PathBuf, String)>) -> Result<Answer, mek_runs::E
     Answer::new(outcome, value, &findings(&[("Notes", &notes), ("Findings", &lines)]))
 }
 
-/// The files at `wanted` (path from the root, blob id) read from the mirror, then [`lint`]. Blocks.
-fn read_and_lint(mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Result<Answer, mek_runs::Error> {
+/// The files at `wanted` (path from the root, blob id) read from the mirror, then [`lint`] within the limits on a parse
+/// ([`crate::parser`]). Blocks.
+fn read_and_lint(running: &Running, mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Result<Answer, mek_runs::Error> {
     let mut files = Vec::with_capacity(wanted.len());
     let mut total = 0usize;
     for some in wanted.chunks(AT_ONCE) {
@@ -168,11 +170,10 @@ fn read_and_lint(mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Re
             if total > MAX_TOTAL {
                 return unchecked(format!("the `.rs` files are over {} KiB, the most mek reads for one call", MAX_TOTAL >> 10));
             }
-            let Ok(text) = String::from_utf8(bytes) else { return unchecked(format!("`{path}` isn't UTF-8 text")) };
-            files.push((PathBuf::from(path), text));
+            files.push((path.clone(), bytes));
         }
     }
-    lint(root, files)
+    crate::parser::a11y(running, root, files).or_else(|unjudged| unchecked(unjudged.why()))
 }
 
 /// Runs `work` on a thread of its own, as one of at most the permits of `limit`, and waits at most `wait` for a permit
@@ -248,7 +249,9 @@ impl Context<'_> {
             } else if wanted.len() > MAX_FILES {
                 unchecked(format!("there are over {MAX_FILES} `.rs` files, the most mek reads for one call"))
             } else {
-                limited(&PARSING, TIME_LIMIT, move || read_and_lint(&mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
+                let running = Running::default();
+                let _ends = running.ends_with_run();
+                limited(&PARSING, TIME_LIMIT, move || read_and_lint(&running, &mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
             }
         } else {
             neutral("No mirror", &["mek keeps no mirror of this repository, and doesn't read its files one by one.".to_owned()])
