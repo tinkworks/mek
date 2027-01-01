@@ -270,7 +270,7 @@ Actions are limited to chosen ones, allow `superfly/flyctl-actions`, `tinkworks/
 mek can post one check, `mek / Cargo.lock`, on the pull requests of the repositories in
 `MEK_GITHUB_REPOSITORIES` that are for the default branch. At deploy that is the repository variable
 of the same name (`fly.toml`'s value is tinkworks' default). It does that as a GitHub App, which needs
-three secrets. Without them `/github/webhook` is a 404 and everything else works. The same if one of them
+three secrets. Without them `/github/webhook` is a 404, a warning in the log says so, and everything else works. The same if one of them
 is missing or malformed; then the log also has an error, "the GitHub App is off", with the variable's name
 and never its value.
 
