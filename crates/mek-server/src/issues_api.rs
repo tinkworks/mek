@@ -2,7 +2,7 @@
 //! mek's store (`mek_issues`), for the app (`mek_ux::wire`). Behind the same gate as `read_api`: the routes exist only
 //! with Cloudflare Access and the GitHub App, and each handler asks for the admin.
 //!
-//! A read first brings the store up to date with GitHub, at most once in [`FRESH_FOR`] and for [`LIMIT`]; nothing runs
+//! A read first brings the store up to date with GitHub, at most once a minute and for 5 seconds; nothing runs
 //! on a timer, so an idle mek asks neither GitHub nor the database. When GitHub can't be read, what is kept is
 //! answered and [`wire::IssueSync`] says why it may be behind.
 //!
