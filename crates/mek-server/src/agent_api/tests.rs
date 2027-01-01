@@ -177,13 +177,13 @@ async fn one_fixer_at_a_time() {
         assert_eq!((status, &held["error"]["code"], &held["claim"]), (409, &json!("held"), &claim));
     }
 
-    app.clock.advance(Duration::from_secs(9 * 60));
+    app.clock.advance(Duration::from_mins(9));
     assert_eq!(app.call("PUT", "claims/red-main", WES, r#"{"minutes":10,"claim":1}"#).await.0, 403, "only the holder renews");
     let (status, renewed) = app.call("PUT", "claims/red-main", FIXER, r#"{"minutes":10,"claim":1}"#).await;
     assert_eq!((status, renewed["until_ms"].as_u64()), (200, Some(2_140_000)));
-    app.clock.advance(Duration::from_secs(9 * 60));
+    app.clock.advance(Duration::from_mins(9));
     assert_eq!(app.call("GET", "claims", SCOUT, "").await.1["claims"], json!([renewed]));
-    app.clock.advance(Duration::from_secs(60));
+    app.clock.advance(Duration::from_mins(1));
     assert_eq!(app.call("GET", "claims", SCOUT, "").await.1["claims"], json!([]), "it lapsed by itself");
     let (status, over) = app.call("PUT", "claims/red-main", FIXER, r#"{"claim":1}"#).await;
     assert_eq!((status, &over["error"]["code"]), (409, &json!("over")));

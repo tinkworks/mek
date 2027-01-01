@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Longer than an old mek lives beside a new one: fly.toml's `wait_timeout` and `kill_timeout` are under 3 minutes.
-pub(super) const SETTLE: Duration = Duration::from_secs(10 * 60);
+pub(super) const SETTLE: Duration = Duration::from_mins(10);
 
 #[derive(Default)]
 struct Head {

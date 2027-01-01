@@ -155,15 +155,14 @@ pub fn allows(tenant: &Scope, grant: Grant, action: Action, scope: &Scope) -> bo
     }
     match (grant, action) {
         (Grant::Role(role), Action::WriteSettings | Action::ReadRequests) => role >= Role::Maintain,
-        // A person with any role reads settings and checks. An agent reads checks only with `checks:read`,
+        // A person with any role reads settings, checks and what agents say. An agent reads checks only with `checks:read`,
         // which reads nothing else, and settings only with a settings grant. Strangers' requests never
         // reach an agent, so no agent's grant reads them (docs/platform.md).
-        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks) => true,
+        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks | Action::ReadAgents) => true,
         (Grant::Agent(may), Action::ReadSettings) => may.settings.is_some(),
         (Grant::Agent(may), Action::WriteSettings) => may.settings == Some(Access::Write),
         (Grant::Agent(may), Action::ReadChecks) => may.checks,
         (Grant::Agent(_), Action::ReadRequests) => false,
-        (Grant::Role(_), Action::ReadAgents) => true,
         (Grant::Role(role), Action::WriteAgents) => role >= Role::Write,
         (Grant::Agent(may), Action::ReadAgents) => may.agents.is_some(),
         (Grant::Agent(may), Action::WriteAgents) => may.agents == Some(Access::Write),
