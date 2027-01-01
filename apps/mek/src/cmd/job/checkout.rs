@@ -71,7 +71,7 @@ fn new_repository(git_dir: &Path, url: &str, token: &str) -> anyhow::Result<()> 
 }
 
 /// Moves `src` to `commit`, and records the job in `git_dir` ([`slot::record`]). A file whose content is the same in the
-/// commit `src` was at keeps its modification time, whoever's commit that was. One that differs gets a new time, also when
+/// commit `src` was at keeps its modification time, whosever commit that was. One that differs gets a new time, also when
 /// the checkout goes back to an earlier commit: its old time would have cargo take for fresh what was built in between.
 fn move_to(git_dir: &Path, src: &Path, token: &str, commit: &str, kind: &str) -> anyhow::Result<Moved> {
     // The work tree is the job's: a link in its place would have root write elsewhere.

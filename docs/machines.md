@@ -156,7 +156,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   its last one with this same command, each with how many files differ from this job's commit, and `cut off` when its
   command didn't end; how many files the checkout rewrote; how long git took; what was dropped for room; the free space.
   The numbers are at the end of the check's `Time:` line too (`Slot <n>: ...`). The checkout leaves the modification time
-  of every file that is the same in the slot's last commit, whoever's that was. One that went to another content and back
+  of every file that is the same in the slot's last commit, whosever that was. One that went to another content and back
   gets a new time, and its crates are built again: with its old time cargo would take the build of the content in between
   for its own. A lock that a machine stopped in the middle of a checkout left in `/cache/git` is removed first.
 - **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's

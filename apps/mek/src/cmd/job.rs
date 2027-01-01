@@ -191,7 +191,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     phases.run_ms = ms(running.elapsed());
     if let (Some(on), Some(cache)) = (&mut phases.slot, slot_for(&spec)) {
         on.free_after = room::space(&cache).map(|s| s.free);
-        if moved.is_some() && ending != Ending::Broken {
+        if moved.is_some() && matches!(ending, Ending::Passed | Ending::Failed) {
             let Source::Tarball { commit, .. } = &spec.source;
             checkout::ended(&cache, commit, &kind);
         }
