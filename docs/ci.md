@@ -4,7 +4,7 @@ CI is four jobs in one workflow, `ci.yml`, for pull requests and pushes to main.
 because they share only the dependencies, which a cache has: clippy and docs check mek's crates, and the tests compile
 them anyway. `rust` runs on two runners at once, each with half of the tests (nextest's `--partition`). Each compiles
 mek's crates, which costs a second runner's time and no waiting. A test is in the same half until its name changes. What
-isn't split, like the spec of the provenance log, is a step of the first half. A new test needs no job and no step.
+isn't split is a step of one half. A new test needs no job and no step.
 
 | Job | What |
 | --- | --- |
@@ -103,7 +103,8 @@ When a push to main is red, the `ci` job's summary lists the merges since the la
 commands that find the one that broke it (ci-verdict's `red-main`). They start `ci.yml` with its `job`, `ref`
 and `test` inputs: one job at one commit. `test` is
 a nextest filter. Such a run's last job is named `partial`, not `ci`, so that it never passes for the required check;
-the run's conclusion is the job's.
+the run's conclusion is the job's. When both halves of `rust` failed, as after a merge that doesn't compile, the summary
+has no such list yet ([ci-verdict#154](https://github.com/tinkworks/ci-verdict/issues/154)), and mek's own search below still runs.
 
 mek runs the same search by itself ([hosting.md](hosting.md)): it starts the failed job at the middle merge, goes on
 from each result, and posts the check `mek: red main` on the red commit with the merge that broke it and each

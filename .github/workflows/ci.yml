@@ -122,10 +122,10 @@ jobs:
           MEK_TEST_VALKEY_URL: redis://localhost:6379/0
           # The crash model of the runs: one seed on a pull request, all of them on main and by hand.
           MEK_TEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '' }}
-      # The test that needs tlala, already built with the others (docs/verification/provenance.md). From here on, the first
-      # half does it all.
+      # The test that needs tlala, already built with the others (docs/verification/provenance.md). In the second half: the
+      # first has loom.
       - name: The provenance log's runs against its spec
-        if: matrix.half == 1 && steps.plan.outputs.rust == 'true' && !inputs.test
+        if: matrix.half == 2 && steps.plan.outputs.rust == 'true' && !inputs.test
         run: |
           tlala=$(scripts/ci/pinned-binary.sh tinkworks/tlala)
           TLALA="$tlala" cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci \
@@ -138,7 +138,8 @@ jobs:
       - name: loom
         if: matrix.half == 1 && steps.plan.outputs.rust == 'true' && steps.plan.outputs.loom == 'true' && !inputs.test
         run: scripts/verify.sh --require loom
-      # Only main saves, so a stranger's pull request never fills a cache that main reads.
+      # Only main saves, so a stranger's pull request never fills a cache that main reads. The first half, which also built
+      # loom's dependencies.
       - if: matrix.half == 1 && github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
