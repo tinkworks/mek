@@ -236,7 +236,7 @@ pub static ACTIONS: &[Action] = &[
     action("people.transfer-start", "Hand the org on", None, ("transfer", "start")),
     action("people.transfer-withdraw", "Withdraw the transfer", None, ("transfer", "withdraw")),
     action("people.undo", "Undo a level", None, ("trust", "undo")),
-    action("people.unhide", "Show report", None, ("vouch", "unhide")),
+    action("people.unhide", "Unhide report", None, ("vouch", "unhide")),
     action("people.vouch", "Vouch for a person", None, ("vouch", "add")),
     action("settings.access", "Who can do what", Some("g p"), ("access", "list")),
     action("settings.archive", "Remove repository", None, ("repo", "archive")),
