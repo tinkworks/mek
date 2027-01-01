@@ -301,6 +301,8 @@ struct State {
     actions_tokens: Vec<String>,
     /// Each Actions run's jobs, as name and conclusion.
     jobs: BTreeMap<u64, Vec<(String, String)>>,
+    /// The log of each job that has one, by the job's id.
+    job_logs: BTreeMap<u64, Vec<u8>>,
     /// Every workflow started, oldest first, as `{workflow, ref, inputs}`.
     dispatches: Vec<Value>,
     /// The runs of the bisect's tests, oldest first, as GitHub shows them.
@@ -382,6 +384,7 @@ struct Issue {
     body: String,
     by: Author,
     labels: Vec<String>,
+    closed: bool,
     /// Each comment's text and who wrote it.
     comments: Vec<(String, Author)>,
 }
@@ -391,6 +394,14 @@ const FIRST_ISSUE: u64 = 1000;
 
 /// The first id of a run a dispatch started with `return_run_details`.
 const DISPATCHED_RUNS: u64 = 70_000;
+
+/// Where GitHub's storage host keeps the jobs' logs, each under its job's id.
+const STORED_LOGS: &str = "https://logs.example/";
+
+/// The id of the `at`th job of Actions run `run`.
+fn job_id(run: u64, at: u64) -> u64 {
+    run.saturating_mul(1_000).saturating_add(at)
+}
 
 /// The first id of a run of the bisect's.
 const TESTS: u64 = 60_000;
@@ -694,7 +705,7 @@ impl FakeGithub {
         lock(&self.state).members_refused = true;
     }
 
-    /// The installation hasn't accepted "Issues: read".
+    /// The installation hasn't accepted "Issues".
     pub fn refuse_issues_token(&self) {
         lock(&self.state).issues_refused = true;
     }
@@ -784,6 +795,41 @@ impl FakeGithub {
     pub fn jobs(&self, run: u64, jobs: &[(&str, &str)]) {
         let jobs = jobs.iter().map(|(name, conclusion)| ((*name).to_owned(), (*conclusion).to_owned())).collect();
         lock(&self.state).jobs.insert(run, jobs);
+    }
+
+    /// The log of each failed job of Actions run `run`, whose jobs are set already, as GitHub keeps it.
+    pub fn failed_logs(&self, run: u64, log: &str) {
+        let mut state = lock(&self.state);
+        let failed = |(at, (_, conclusion)): (u64, &(String, String))| (conclusion == "failure").then(|| job_id(run, at));
+        let ids: Vec<u64> = (0..).zip(state.jobs.get(&run).into_iter().flatten()).filter_map(failed).collect();
+        state.job_logs.extend(ids.into_iter().map(|id| (id, log.as_bytes().to_vec())));
+    }
+
+    /// What GitHub's storage host answers for a job's log, a part of it with `Range`. A token sent there is refused.
+    fn stored_log(&self, id: &str, headers: &HeaderMap) -> Answered {
+        let state = lock(&self.state);
+        let Some(log) = id.parse().ok().and_then(|id: u64| state.job_logs.get(&id)) else { return refused(StatusCode::NOT_FOUND) };
+        if headers.contains_key(header::AUTHORIZATION) {
+            return refused(StatusCode::BAD_REQUEST);
+        }
+        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("bytes="));
+        let Some((from, to)) = range.and_then(|range| range.split_once('-')) else {
+            return (StatusCode::OK, HeaderMap::new(), log.clone());
+        };
+        // As GitHub's storage: a range from the end alone is ignored.
+        let Ok(from) = from.parse::<usize>() else { return (StatusCode::OK, HeaderMap::new(), log.clone()) };
+        let to = to.parse::<usize>().map_or(log.len(), |to| to.saturating_add(1)).min(log.len());
+        let Some(part) = log.get(from..to).filter(|part| !part.is_empty()) else { return refused(StatusCode::RANGE_NOT_SATISFIABLE) };
+        let said = format!("bytes {from}-{}/{}", to.saturating_sub(1), log.len());
+        let headers = HeaderMap::from_iter([(header::CONTENT_RANGE, HeaderValue::from_str(&said).expect("a header"))]);
+        (StatusCode::PARTIAL_CONTENT, headers, part.to_vec())
+    }
+
+    /// Someone closes issue `number`.
+    pub fn close_issue(&self, number: u64) {
+        if let Some(issue) = lock(&self.state).issue(number) {
+            issue.closed = true;
+        }
     }
 
     /// The runs of the bisect's tests, oldest first.
@@ -1054,7 +1100,7 @@ impl State {
         // The members token: that permission alone, no repository. An installation that hasn't accepted it
         // refuses it, as it refuses every token that asks for more than it has.
         let reads_issues = asked(crate::pulls::ISSUE_PERMISSIONS);
-        if reads_issues && self.issues_refused {
+        if (reads_issues || issues) && self.issues_refused {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
         }
         let members = asked(crate::api::Github::MEMBERS) && body.get("repositories").is_none();
@@ -1427,11 +1473,21 @@ impl State {
                     let listed = jobs.iter().enumerate().skip(first).take(100);
                     let page = |i: usize| format!("https://github.com/{REPOSITORY}/actions/runs/{run}/job/{i}");
                     let listed: Vec<Value> = listed
-                        .map(|(i, (name, conclusion))| json!({"name": name, "conclusion": conclusion, "html_url": page(i)}))
+                        .map(|(i, (name, conclusion))| {
+                            let id = job_id(run.parse().unwrap_or_default(), u64::try_from(i).unwrap_or(u64::MAX));
+                            json!({"id": id, "name": name, "conclusion": conclusion, "html_url": page(i)})
+                        })
                         .collect();
                     ok(&json!({"total_count": jobs.len(), "jobs": listed}))
                 },
             );
+        }
+        if let Some(id) = path.strip_prefix("jobs/").and_then(|p| p.strip_suffix("/logs")) {
+            if !id.parse().is_ok_and(|id: u64| self.job_logs.contains_key(&id)) {
+                return refused(StatusCode::NOT_FOUND);
+            }
+            let to = HeaderValue::from_str(&format!("{STORED_LOGS}{id}")).expect("a header");
+            return (StatusCode::FOUND, HeaderMap::from_iter([(header::LOCATION, to)]), Vec::new());
         }
         if let Some(query) = path.strip_prefix("workflows/ci.yml/runs?") {
             let actor = APP_LOGIN.replace('[', "%5B").replace(']', "%5D");
@@ -1497,7 +1553,7 @@ impl State {
     }
 
     fn open_issue(&mut self, title: &str, body: &str, by: Author, labels: Vec<String>) -> u64 {
-        self.issues.push(Issue { title: title.to_owned(), body: body.to_owned(), by, labels, comments: Vec::new() });
+        self.issues.push(Issue { title: title.to_owned(), body: body.to_owned(), by, labels, closed: false, comments: Vec::new() });
         FIRST_ISSUE.saturating_add(u64::try_from(self.issues.len()).unwrap_or(u64::MAX)).saturating_sub(1)
     }
 
@@ -1542,7 +1598,7 @@ impl State {
         ok(&json!(listed))
     }
 
-    /// `/issues…`: the open issues, newest first, `per_page` to a page, filtered by `labels` and `creator`
+    /// `/issues…`: the issues, newest first, `per_page` to a page, filtered by `labels` and `creator`
     /// as on GitHub; opening one (only with labels the repository has), editing its body and commenting,
     /// which only a token that may write to Issues can. What the App wrote says so in
     /// `performed_via_github_app` and `user`, as on GitHub.
@@ -1558,10 +1614,14 @@ impl State {
             if query.get("sort").map(String::as_str) == Some("updated") {
                 return self.changed_issues(&query, headers, per_page, page);
             }
-            if query.get("state").map(String::as_str) != Some("open") {
+            let state = query.get("state").map_or("open", String::as_str);
+            if !["open", "closed", "all"].contains(&state) {
                 return refused(StatusCode::UNPROCESSABLE_ENTITY);
             }
             let wanted = |issue: &Issue| {
+                if state != "all" && issue.closed != (state == "closed") {
+                    return false;
+                }
                 let labeled =
                     query.get("labels").is_none_or(|labels| labels.split(',').all(|label| issue.labels.iter().any(|l| l == label)));
                 let creator = issue.by.json().0["login"].as_str().unwrap_or_default().to_owned();
@@ -1670,7 +1730,10 @@ impl Http for FakeGithub {
         let headers: HeaderMap = headers.iter().cloned().collect();
         let web = url.strip_prefix("https://github.com").filter(|path| path.starts_with("/login/"));
         let path = url.strip_prefix("https://api.github.com").or(web).unwrap_or_default();
-        let answer = self.answer(&method, path, &headers, &body.unwrap_or_default());
+        let answer = match url.strip_prefix(STORED_LOGS) {
+            Some(id) => Some(self.stored_log(id, &headers)),
+            None => self.answer(&method, path, &headers, &body.unwrap_or_default()),
+        };
         Box::pin(std::future::ready(match answer {
             None => Err(mek_client::Error::Timeout(std::time::Duration::from_secs(20))),
             Some((_, _, body)) if body.len() > MAX_TREE => Err(mek_client::Error::TooLarge(MAX_TREE)),

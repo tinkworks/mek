@@ -33,6 +33,7 @@ pub mod grotz;
 mod group;
 #[cfg(test)]
 mod installer_tests;
+mod job_log;
 mod lock;
 pub mod logs;
 mod machines;
@@ -68,7 +69,6 @@ pub use lock::{Conclusion, Verdict};
 pub use machines::{Machines, Resumed, Running, RunsOf, Stoppable, booking_id};
 pub use pipeline::{PLACES, VERDICT, check_name, excluded_from_workspace, external_id, job_time_line, job_title, job_verdict, run_verdict};
 pub use provenance::{Logged, ProvenanceLog};
-pub use red_main::{Cause, RedMain, Reported};
 pub use rerun::{KEPT as KEPT_NOTE, with_round};
 pub use scrub::{Masking, masked_text, may_hold_secret};
 pub use settings::{Repository, Settings, SettingsError};
