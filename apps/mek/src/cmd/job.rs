@@ -195,6 +195,7 @@ fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&P
     host.hand_over(dir, home)?;
     if let Some(root) = root {
         host.give(root)?;
+        handoff::toolchains(root)?;
     }
     let Some(cache) = slot else { return Ok(String::new()) };
     let note = host.ready_cache(&cache, spec)?;
@@ -1194,7 +1195,7 @@ impl Host {
         };
         let made = room::make_room(cache, &room::ladder(reads), need, build, &mut || room::space(cache))?;
         let note = made.map_or_default(|m| m.line());
-        let rustup = cache.join("rustup");
+        let rustup = cache.join(TOOLCHAINS);
         let seeded = match std::env::var_os("RUSTUP_HOME").map(PathBuf::from) {
             Some(image) if image.is_dir() && !rustup.exists() => {
                 copy_tree(&image, &rustup)?;
@@ -1224,6 +1225,9 @@ impl Host {
         Ok(())
     }
 }
+
+/// The directory on a slot's volume that is the job's `RUSTUP_HOME`.
+const TOOLCHAINS: &str = "rustup";
 
 /// The directory on a slot's volume that is the job's `~/.cache` ([`Host::keep_home_cache`]).
 const HOME_CACHE: &str = "home-cache";
@@ -1304,7 +1308,7 @@ fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&
         let bin = cache.join("cargo/bin").display().to_string();
         env.push(("CARGO_HOME".to_owned(), cache.join("cargo").display().to_string()));
         env.push(("CARGO_TARGET_DIR".to_owned(), cache.join("target").display().to_string()));
-        env.push(("RUSTUP_HOME".to_owned(), cache.join("rustup").display().to_string()));
+        env.push(("RUSTUP_HOME".to_owned(), cache.join(TOOLCHAINS).display().to_string()));
         env.push(("PATH".to_owned(), path.map_or_else(|| bin.clone(), |p| format!("{bin}:{p}"))));
     } else {
         env.push(("CARGO_HOME".to_owned(), home.join(".cargo").display().to_string()));

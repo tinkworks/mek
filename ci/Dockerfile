@@ -46,7 +46,7 @@ RUN --mount=type=cache,id=first-cargo-registry,target=/usr/local/cargo/registry 
 # stage, so BuildKit builds it beside the server. It takes Rune's `web-build.sh` and `rune` CLI from a
 # checkout of the revision app/Cargo.toml pins, which must name the same one.
 FROM rust:1.100.1-slim-trixie AS web
-ARG RUNE_REV=85ff08c8e227c109537c6e6c2aa177ff53583ddd
+ARG RUNE_REV=4152d10f0851e4ccf59921f4c1870e01fdf9b9eb
 ARG WASM_BINDGEN=0.2.129
 # Python 3.13 (trixie's) for web-build.sh, with Brotli for app/web/finish.py; git for the Rune
 # checkout and the app's git dependencies.
@@ -75,7 +75,7 @@ RUN grep -q "rev = \"$RUNE_REV\"" app/Cargo.toml || { echo "app/Cargo.toml pins 
 RUN --mount=type=cache,id=web-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=web-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=trixie-web-target,target=/src/app/target \
-    cd app && PATH="/tools/bin:$PATH" RUNE_CLI=/tools/bin/rune /rune/scripts/web-build.sh mek-app --split --dual-gpu --webgl-lto fat --out /web
+    cd app && PATH="/tools/bin:$PATH" RUNE_CLI=/tools/bin/rune /rune/scripts/web-build.sh mek-app --split --out /web
 # The page with the first frame and the preloads, and a Brotli and a gzip copy of every file mek serves.
 COPY --from=first /first /first
 RUN python3 app/web/finish.py /web --first-light /first/light.html --first-dark /first/dark.html

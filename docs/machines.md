@@ -305,8 +305,14 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    build. A job whose source isn't there (a slot's checkout failed, and the tarball went to `/work/src`) ends with "mek
    handoff failed" before its command (point 6). `CARGO_TARGET_DIR` in the call's `env` moves `target/` where the share does
    not look: don't.
-   The e2e test `the_shares_of_an_archive_run_every_test_once` has a test of each of the three kinds, which pass
-   with the archive extracted and fail without it.
+   `env!("CARGO")` is the toolchain's own path, on a slot `/cache/rustup/toolchains/<name>/bin/cargo`, while the image's
+   toolchains are in `/opt/rustup`: on a machine with no slot `mek job` links `/cache/rustup` there (`handoff::toolchains`), and
+   what its `rustup show` installs is at both paths. Compiling the image's path on a slot too would have meant another
+   `RUSTUP_HOME` there, and one cold build for each slot. Two limits: a repository that pins no toolchain gets the image's
+   default, which can be newer than the one a slot copied; and a share fetches no crate, so a test that has cargo build or
+   resolve something with dependencies finds none.
+   The e2e test `the_shares_of_an_archive_run_every_test_once` has a test of each of the four kinds, which pass
+   with the archive extracted and the toolchains linked, and fail without.
 4. **Which shares take one build:** the same build options (`packages`, `features`, `noDefaultFeatures`, `profile`, `env`,
    `incremental`, `workspace`), the same n and the same commit. Shares that differ in `filter`, `threads` or `ignored` share it
    too. The archive's key is in every dispatch key of its build and shares (`machines::dispatch_key`), so after a restart no
@@ -326,7 +332,7 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    check ("built once for every share"). What they cost is in mek's database, never in a check.
 
 **No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list, and a
-share that builds for itself (point 6) takes the same tests as it would from the archive. `the_shares_of_an_archive_run_every_test_once` builds a 16-test workspace as a
+share that builds for itself (point 6) takes the same tests as it would from the archive. `the_shares_of_an_archive_run_every_test_once` builds a 17-test workspace as a
 whole `test()` does, then into an archive with the command a machine runs, which compiles nothing more. It
 moves the build's directories away and runs the three shares in fresh checkouts at the same path with no `target/`: the union
 of what they ran is the `nextest list` of the archive, each once, and the output has no "Compiling".

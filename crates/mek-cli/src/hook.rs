@@ -13,7 +13,7 @@
 //! (`tool_name`, `tool_use_id`, `tool_input.file_path`, `cwd`); only a single file's tools are recorded.
 
 use crate::daemon::git_text;
-use crate::error::Error;
+use crate::error::{Error, why_unreachable};
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderValue, Method};
 use mek_client::{ClientOptions, HttpClient};
@@ -157,7 +157,7 @@ pub async fn send(edit: &Edit, key: &SigningKey, dir: &Path, server: &str, token
         let answer = http
             .send(Method::POST, &format!("{server}/daemon/provenance/records"), &headers, Some(body.into()))
             .await
-            .map_err(|e| Error::Unreachable { what: "sending an edit record", host: server.to_owned(), why: e.to_string() })?;
+            .map_err(|e| Error::Unreachable { what: "sending an edit record", host: server.to_owned(), why: why_unreachable(&e) })?;
         if answer.status.is_success() {
             sent += 1;
         } else if answer.status.is_client_error() && answer.status.as_u16() != 429 {

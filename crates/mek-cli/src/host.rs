@@ -97,13 +97,12 @@ pub fn mek_server(around: &dyn Surroundings) -> Result<String, Error> {
 /// can't be read as a host is refused too.
 pub(crate) fn mek_url(url: &str, source: &str) -> Result<String, Error> {
     let not_mek = || Error::Usage(format!("{source} isn't mek's server: write https://HOST, or http:// for one on this machine"));
-    let url = crate::daemon::server_url(url).map_err(|_| not_mek())?;
-    let (host, _) = endpoint(&url).ok_or_else(not_mek)?;
+    let (host, _) = endpoint(url).ok_or_else(not_mek)?;
     let github = ["github.com", "ghe.com"].iter().any(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
     if github {
         return Err(Error::Usage(format!("{source} is GitHub's, not mek's server: mek's token never goes to GitHub")));
     }
-    Ok(url)
+    crate::daemon::server_url(url).map_err(|_| not_mek())
 }
 
 /// Where a URL goes: its host, lowercase and without a final dot, and its port, the scheme's if none is
