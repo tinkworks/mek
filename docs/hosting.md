@@ -73,6 +73,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD`, `MEK_ADMIN_EMAILS` | Cloudflare Access in front of the pages ([access.md](access.md)) | the pages are public, `/admin/` is off, and the boot log says so |
 | `MEK_GITHUB_ACTIONS_CLIENT_ID`, `MEK_GITHUB_ACTIONS_CLIENT_SECRET` | the client id and secret of the second GitHub App, which only acts as people ([access.md](access.md#acting-as-yourself-on-github)); the secret has no default, and changing it ends every sign-in. Needs `MEK_ACCESS_*` and an `https://` `MEK_PUBLIC_URL` | signing in to GitHub is off; the boot log names the missing variable |
 | `MEK_ACCOUNTS_KEY` | seals authenticator apps' secrets ([accounts.md](accounts.md)): 32 random bytes in base64 (`openssl rand -base64 32`); a secret, no default. Changing it turns off every account's two-factor in effect, so keep it | two-factor can't be turned on, and an account that has it can't finish signing in; the boot log names `MEK_ACCOUNTS_KEY` |
+| `MEK_BREACH_CHECK` | `off` stops asking Have I Been Pwned whether a new password is in a known breach ([accounts.md](accounts.md#how-it-is-kept-safe)); not a secret | new passwords are checked |
 | `MEK_MAIL_ACCOUNT_ID`, `MEK_MAIL_TOKEN`, `MEK_MAIL_FROM` | mail to people through Cloudflare Email ([accounts.md](accounts.md#mail)): the Cloudflare account's id, an API token that may send email (a secret, no default), and the sender, an address on a domain onboarded in Email Service | no mail: no address can be verified and no password reset; the boot log names the missing variable |
 | `MEK_PUBLIC_URL` | the `https://` address the mailed links lead to and passkeys are bound to; not a secret. Changing its host makes every passkey stop working | on Fly, `https://<app>.fly.dev`; elsewhere no mail and no passkeys. `fly.toml` sets `https://mekkee.com` |
 | `MEK_MACHINE_URL` | the `https://` address machines and runners fetch a job's spec from and send its log and report to; not a secret. Not the public address behind Cloudflare Access, which answers them with a 302 to its sign-in | the Fly app's own address, else `MEK_PUBLIC_URL` |
@@ -361,6 +362,12 @@ merge queue is off. A deploy that rolls back leaves `group/<number>` runs in the
 allows for a scope the mek before doesn't know: it reports such a run when it takes runs over and leaves it, and
 never writes to it. But its runs page and `Store::recent` fail while one is among the newest runs, until newer runs
 push it out (measured by no test: the mek before isn't in this repository).
+
+**Other queues** go behind the same interface, `MergeQueue` in `crates/mek-github/src/group/queues.rs`: which delivery
+is a candidate of the queue's, what it was made on and whose pull requests it holds, where the answer is posted, and how
+a pull request is taken out. Plugins are mek's own code. Besides `merge_group`, a push of a branch other than the default
+one, and a pull request that a bot opened from a branch of the repository itself, are offered to each queue. GitHub's is
+the only one so far, and it takes neither. Nothing calls for a pull request to be taken out yet (#427).
 
 Recording an organization's first owner (#481) needs one more, which the owner adds in the App's settings. It
 can be added at any time, because no other token asks for it: the only request that does asks for a token of

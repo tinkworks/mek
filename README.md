@@ -228,7 +228,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/account/sessions` | public | the signed-in account's sessions: an id, the device's label (`"Firefox on macOS"`), the network, when it started and was last used, and which is the asking one |
 | `POST /api/account/sessions/end` | public | `{"id": "..."}`: ends that session (204), or 404 |
 | `POST /api/account/sessions/end-others` | public | ends every session of the account but the asking one: `{"ended": n}` |
-| `GET /api/account/events` | public | the signed-in account's security log, newest first, the latest 100 of 90 days: sign-ins, wrong passwords, sign-outs, ended sessions and security changes, with the network and device |
+| `GET /api/account/events` | public | the signed-in account's security log, newest first, the latest 100 of 90 days: sign-ins, wrong passwords (those in a row as one entry, with `count` and `first`), sign-outs, ended sessions and security changes, with the network and device |
 | `POST /api/account/delete` | public | `{"confirm": "<the account's address>"}` in sudo mode: deletes the account and everything kept for it, mails the owner and clears the cookie (204); 400 `confirm` if the address differs |
 | `POST /api/account/device/code` | public | `{}`: starts a command line's sign-in (RFC 8628): a `device_code` it keeps, a `user_code` such as `BCDF-GHJK` its person approves at `/account/device`, good for 15 minutes, and the `interval` to poll at. JSON, rate-limited per network |
 | `POST /api/account/device/token` | public | `{"device_code": "..."}`: once approved, the command line's own session (`access_token`), given once; until then 400 `authorization_pending`, `slow_down`, `access_denied` or `expired_token` |

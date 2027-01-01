@@ -3,6 +3,7 @@
 use super::files::has_pipeline;
 use super::{Worker, receipt};
 use crate::api::{CHECK, Error, InstallationApi, Pull, Sha};
+use crate::group::queues::Report;
 use crate::lock::{Conclusion, JUDGE, Verdict};
 use crate::pipeline::{self, VERDICT};
 use crate::queue::{Job, Kind};
@@ -16,20 +17,29 @@ use std::time::Duration;
 /// them for a verdict.
 pub(super) const KEEP_LIMIT: Duration = Duration::from_millis(500);
 
+/// Posts a check; a merge queue's candidate's goes where its queue reads it.
+pub(super) async fn post(github: &InstallationApi<'_>, job: &Job, at: &Sha, name: &str, id: &str, verdict: &Verdict) -> Result<(), Error> {
+    let began = receipt(job);
+    match &job.kind {
+        Kind::Group(group) => group.queue.report(github, at, &Report { name, id, verdict, began }).await,
+        Kind::Pull(_) | Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => github.post_check(at, name, id, verdict, began).await,
+    }
+}
+
 /// Posts the check unless the newest of its name has this id and nobody asked for it `again`. `None` if it is there.
 pub(super) async fn post_once(
     github: &InstallationApi<'_>,
+    job: &Job,
     at: &Sha,
     name: &str,
     id: &str,
     verdict: &Verdict,
-    began: Option<i64>,
     again: bool,
 ) -> Result<Option<Conclusion>, Error> {
     if !again && github.newest_check(at, name).await?.as_deref() == Some(id) {
         return Ok(None);
     }
-    github.post_check(at, name, id, verdict, began).await?;
+    post(github, job, at, name, id, verdict).await?;
     Ok(Some(verdict.conclusion))
 }
 
@@ -74,21 +84,21 @@ impl<S: Sleeper> Worker<S> {
     pub(super) async fn legacy(
         &self,
         github: &InstallationApi<'_>,
+        job: &Job,
         pull: &Pull,
-        began: Option<i64>,
         again: bool,
     ) -> Result<Option<Conclusion>, Error> {
         let base = github.merge_base(&pull.base, &pull.head).await?;
-        self.legacy_at(github, &base, &pull.head, began, again).await
+        self.legacy_at(github, job, &base, &pull.head, again).await
     }
 
     /// The check on `Cargo.lock` at `head`, against `base`. `None` if it is there.
     pub(super) async fn legacy_at(
         &self,
         github: &InstallationApi<'_>,
+        job: &Job,
         base: &Sha,
         head: &Sha,
-        began: Option<i64>,
         again: bool,
     ) -> Result<Option<Conclusion>, Error> {
         // Everything the verdict depends on, besides the commit the check is on.
@@ -97,7 +107,7 @@ impl<S: Sleeper> Worker<S> {
             return Ok(None);
         }
         let verdict = self.judge.judge(github.lockfile(base).await?, github.lockfile(head).await?).await?;
-        github.post_check(head, CHECK, &id, &verdict, began).await?;
+        post(github, job, head, CHECK, &id, &verdict).await?;
         Ok(Some(verdict.conclusion))
     }
 
@@ -110,7 +120,7 @@ impl<S: Sleeper> Worker<S> {
     pub(super) async fn record_verdict(&self, job: &Job, run: RunId, mut timing: Timing, trace: Option<&Trace>) {
         let (kind, start) = match &job.kind {
             Kind::Pull(pull) => ("pull", pull.push_time),
-            Kind::Group(group) => ("group", group.made),
+            Kind::Group(group) => ("group", group.candidate.made),
             Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => ("pull", None),
         };
         if let Some(start) = start {

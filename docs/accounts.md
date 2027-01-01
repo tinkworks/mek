@@ -33,6 +33,11 @@ set up ([Mail](#mail)): `on` for admins only, `open` for anyone ([Who can reach 
   The string carries its cost, so a sign-in with a hash made at a lower cost writes a new one.
 - **The rule for a new password** is GitHub's: 15 characters, or 8 with a digit and a lowercase letter;
   at most 128; never the account's own address. No other composition rule (NIST SP 800-63B).
+- **Breached passwords** are refused at sign-up and at a reset. mek asks Have I Been Pwned's range API for the first 5
+  hex digits of the password's SHA-1, and nothing else leaves mek; the answer lists the rest of every breached
+  password that starts so, padded to hide how many. Without an answer within 3 seconds the password is allowed, and
+  the log says that it wasn't checked. At a reset, 10 passwords are checked, then one a minute per account.
+  `MEK_BREACH_CHECK=off` turns the check off.
 - **Addresses** are folded to lowercase, so two accounts never differ only in case. Quotes, spaces,
   control characters and a domain without a dot are refused.
 - **Sessions** are 32 random bytes, handed to the browser once in the cookie `__Host-mek_session`
@@ -46,7 +51,7 @@ set up ([Mail](#mail)): `on` for admins only, `open` for anyone ([Who can reach 
   Argon2id work: an address with no account is checked against a dummy hash.
 - **Rate limits**, in memory per process: sign-in 20 tries per network, then one every 30 seconds, and 10
   per address, then one every 5 minutes; sign-up 5 per network, then one every 10 minutes. An IPv6
-  network is its /64. A refused try isn't counted, a form refused before hashing costs nothing, and a
+  network is its /64. A refused try isn't counted, a form the rule refuses costs nothing, and a
   sign-in that succeeds gives its tries back, so guessing at someone's address slows it but never locks
   its owner out. 429 answers carry `Retry-After`.
 - **Two-factor**: codes from an authenticator app (RFC 6238: HMAC-SHA-1, 30 seconds, 6 digits, one step
@@ -66,7 +71,11 @@ set up ([Mail](#mail)): `on` for admins only, `open` for anyone ([Who can reach 
   can't be used to flood a mailbox; reset requests also count per network.
 - **A reset** sets the password, signs every device out, verifies the address (the link came to it), and
   mails the owner. It signs no one in: with two-factor on, the next sign-in still asks for a code, so a
-  mailbox alone never opens such an account. A password the rule refuses keeps the link for another try.
+  mailbox alone never opens such an account. A password mek refuses keeps the link for another try. It also ends
+  sign-ins waiting for a code and command lines approved but not yet signed in, and removes the passkeys added before
+  the address was verified; the mail says so if there were any. The reset is one transaction, and it moves the account
+  to its next generation: what is written for an account names the generation its person proved themselves at, and is
+  refused if that is over.
 - **The owner is mailed** of a changed password, two-factor turned on or off, new recovery codes, a
   sign-in from a new browser and a deleted account.
   Every such mail says what to do if it wasn't them.
@@ -88,8 +97,9 @@ set up ([Mail](#mail)): `on` for admins only, `open` for anyone ([Who can reach 
 - **The security log** keeps, for 90 days, sign-ins, wrong passwords for the account, sign-outs, ended
   sessions, a verified address, a changed password, two-factor on or off, new recovery codes and passkeys
   added or removed, with the network and the device's label; `GET /api/account/events` shows the latest
-  100. A wrong password is written in the background after the answer, so the time it takes doesn't say
-  whether the address has an account.
+  100. Wrong passwords in a row are one entry, with their count and the first and last time, and the network if they
+  came from one (migration `000043_account_event_count`). A wrong password is written in the background after the
+  answer, so the time it takes doesn't say whether the address has an account.
 - **A new browser**: a sign-in from a browser and system the account hasn't signed in from within 90 days
   mails the owner its label and network, but not the first sign-in within an hour of sign-up (decided by
   the account's age, so a log flooded or trimmed can't make a later sign-in look like the first).
@@ -210,9 +220,6 @@ settings and sessions routes then take the account's command-line session as the
 - **App sessions** ([sessions.md](sessions.md)) are the account's own, the same in every tenant; it needs a role in
   one. They go with the account.
 - Kept in `mek_account_grant` and `mek_account_grant_log` (migration `000036_account_grants`).
-- **Before `MEK_ACCOUNTS=open`:** a password reset must also drop the passkeys and the device codes made before the
-  address was verified. It ends every session today but keeps those, so whoever signed up with someone else's
-  address could get back in after its owner took the account by a reset.
 - **Not yet:** `mek access grant`, `revoke` and `list`, and a page for them.
 
 ## Change request or pull request
@@ -256,7 +263,3 @@ the status and Cloudflare's error codes, never the mail or the address. Setting 
   account may not do comes with the features that need it (sign-in with GitHub linking, notifications).
 - Agents: account changes will be person-only operations (`Safety::Person`), and a password or code is
   never a flag, a file or an MCP argument; `mek auth` has no MCP tool.
-- Wrong passwords are logged for anyone who knows the address, at most 10 per 5 minutes; enough of them
-  push other entries past the 100 shown. Folding repeated failures into one entry is a follow-up.
-- Breached passwords: a follow-up asks Have I Been Pwned's range API, which receives only the first 5 hex digits
-  of the password's SHA-1, and accepts the password if it can't be reached.

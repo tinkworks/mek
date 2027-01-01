@@ -40,6 +40,9 @@ pub enum Weak {
     TooLong,
     #[error("a password can't be the account's own email address")]
     IsTheAddress,
+    /// [`crate::breach`] found it.
+    #[error("this password is in a known data breach: choose another one")]
+    Breached,
 }
 
 /// Checks a new password against the rule. Characters are Unicode scalar values.

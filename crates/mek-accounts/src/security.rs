@@ -5,7 +5,7 @@
 //!   all but the one they use; no sudo mode needed, since ending a session only takes access away.
 //! - **The log** keeps sign-ins, wrong passwords, sign-outs, ended sessions and every security change for
 //!   [`Policy::log_keep`](crate::Policy::log_keep). A wrong password is written after the answer, so its
-//!   timing doesn't say the account exists.
+//!   timing doesn't say the account exists, and those in a row are one entry, with their count.
 //! - **A new browser**: a sign-in from a label the account hasn't signed in from within that time mails
 //!   the owner, except the account's first.
 //! - **Deleting the account** takes sudo mode and the account's address typed again, and takes everything
@@ -53,6 +53,8 @@ impl Accounts {
             kind,
             network: network.map(str::to_owned),
             agent: agent.map(str::to_owned),
+            count: 1,
+            first_ms: self.now_ms(),
         };
         if let Err(error) = self.store.log(&event, self.stale()).await {
             tracing::warn!(%error, account, kind = kind.as_str(), "a security log entry wasn't written");
@@ -61,7 +63,9 @@ impl Accounts {
 
     /// [`Accounts::record`], in the background.
     pub(crate) fn record_later(&self, account: &str, kind: EventKind, network: Option<&str>) {
-        let event = Event { account: account.to_owned(), at_ms: self.now_ms(), kind, network: network.map(str::to_owned), agent: None };
+        let now = self.now_ms();
+        let network = network.map(str::to_owned);
+        let event = Event { account: account.to_owned(), at_ms: now, kind, network, agent: None, count: 1, first_ms: now };
         let (store, stale) = (self.store.clone(), self.stale());
         tokio::spawn(async move {
             if let Err(error) = store.log(&event, stale).await {
@@ -280,6 +284,25 @@ mod tests {
         assert_eq!(log[3].network.as_deref(), Some("203.0.113.9"));
         assert_eq!(log[2].agent.as_deref(), Some("Firefox on macOS"));
         assert_eq!(log[0].agent.as_deref(), Some("Chrome on Android"), "the session's own");
+    }
+
+    /// However many wrong passwords, the sign-in before them is still among the entries shown.
+    #[tokio::test]
+    async fn wrong_passwords_dont_push_the_rest_out_of_the_log() {
+        let (a, _, clock) = accounts();
+        a.sign_up("ada@example.com", PASSWORD, NET).await.expect("sign up");
+        let s = sign_in(&a, FIREFOX, NET).await;
+        for _ in 0..120 {
+            clock.advance(Duration::from_mins(5));
+            assert_eq!(a.sign_in("ada@example.com", "a wrong password, long", "203.0.113.9").await.err(), Some(Refused::Wrong));
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let log = a.security_log(s.token.reveal()).await.expect("log");
+        assert_eq!(log.iter().map(|e| (e.kind, e.count)).collect::<Vec<_>>(), [(EventKind::SignInFailed, 120), (EventKind::SignIn, 1)]);
+        assert_eq!(log[0].at_ms - log[0].first_ms, 119 * 5 * 60 * 1000);
+        assert_eq!(log[0].network.as_deref(), Some("203.0.113.9"));
     }
 
     #[tokio::test]
