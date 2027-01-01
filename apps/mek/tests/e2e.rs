@@ -391,7 +391,8 @@ fn test_env(var: &str) -> Option<String> {
 #[cfg(feature = "postgres")]
 struct TestDb {
     url: String,
-    backend: TestDbBackend,
+    /// Held for its drop: it stops the server, or drops the database.
+    _backend: TestDbBackend,
 }
 
 #[cfg(feature = "postgres")]
@@ -405,17 +406,6 @@ impl TestDb {
     fn url(&self) -> &str {
         &self.url
     }
-
-    /// True on pgmem, after saying which check is skipped there: pgmem's `pg_stat_activity` lists only
-    /// the asking session, with no wait event (tinkworks/pgmem#328), so a check that watches
-    /// sessions wait on a lock is real Postgres's alone.
-    fn skips_wait_observation(&self, check: &str) -> bool {
-        let pgmem = matches!(self.backend, TestDbBackend::Pgmem { .. });
-        if pgmem {
-            eprintln!("skipping on pgmem ({check}): its pg_stat_activity shows no waiting sessions (tinkworks/pgmem#328)");
-        }
-        pgmem
-    }
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -428,10 +418,10 @@ async fn test_database() -> Option<TestDb> {
     if let Some(base) = mek_db::testdb::url_from_env() {
         let database = mek_db::testdb::TestDatabase::create(&base).await.expect("create test database");
         let url = database.url().to_owned();
-        return Some(TestDb { url, backend: TestDbBackend::External { _database: database } });
+        return Some(TestDb { url, _backend: TestDbBackend::External { _database: database } });
     }
     let server = pgmem::Server::start().expect("start pgmem");
-    Some(TestDb { url: server.dsn(), backend: TestDbBackend::Pgmem { _server: server } })
+    Some(TestDb { url: server.dsn(), _backend: TestDbBackend::Pgmem { _server: server } })
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -471,11 +461,7 @@ async fn two_owners_stop_the_one_owner_migration_and_force_is_the_way_out_on_tes
         c.execute("INSERT INTO mek_trust (tenant, subject, level) VALUES ('acme', $1, 'owner')", &[&who]).await.expect("an owner");
     }
     let failed = m.up_one().await;
-    if !matches!(failed, Err(MigrateError::Failed { version: 29, .. })) {
-        // A server that doesn't enforce a partial unique index can't show it: the contract is the real one's.
-        assert!(db.skips_wait_observation("a partial unique index"), "{failed:?}");
-        return;
-    }
+    assert!(matches!(failed, Err(MigrateError::Failed { version: 29, .. })), "{failed:?}");
     let st = m.status().await.expect("status");
     assert_eq!((st.current, st.dirty), (Some(29), true));
     assert_eq!(m.up_one().await, Err(MigrateError::Dirty(29)), "it stays dirty until forced");
@@ -3001,10 +2987,7 @@ async fn hold_trust_lock(tx: &mek_db::pg::tokio_postgres::Transaction<'_>, tenan
 async fn two_trust_founds_at_once_one_wins_on_test_backend() {
     use mek_settings::action::Name;
     use mek_settings::trust::{ChangeError, Level, Refused, Store};
-    let Some((db, pool, trust, _)) = trust_on_test_backend().await else { return };
-    if db.skips_wait_observation("two founds waiting on the tenant's lock") {
-        return;
-    }
+    let Some((_db, pool, trust, _)) = trust_on_test_backend().await else { return };
     let acme = Name::new("acme").expect("name");
     let mut holder = pool.get().await.expect("conn");
     let tx = holder.transaction().await.expect("tx");
@@ -3031,10 +3014,7 @@ async fn two_trust_founds_at_once_one_wins_on_test_backend() {
 async fn two_trust_undos_at_once_one_wins_on_test_backend() {
     use mek_settings::action::{Name, Principal, State, Store as _};
     use mek_settings::trust::{ChangeError, Level, Refused, Store};
-    let Some((db, pool, trust, actions)) = trust_on_test_backend().await else { return };
-    if db.skips_wait_observation("two undos waiting on the tenant's lock") {
-        return;
-    }
+    let Some((_db, pool, trust, actions)) = trust_on_test_backend().await else { return };
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
     trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("found");
     let change = trust.change(&acme, &Principal::person(olive.clone()), &sam, Level::Vetted).await.expect("promote");
@@ -3065,10 +3045,7 @@ async fn two_trust_undos_at_once_one_wins_on_test_backend() {
 async fn a_trust_change_and_a_plain_append_at_once_on_test_backend() {
     use mek_settings::action::{self, Action, AppendError, Name, Principal, State, Store as _};
     use mek_settings::trust::{Level, Store, VERB, target};
-    let Some((db, pool, trust, actions)) = trust_on_test_backend().await else { return };
-    if db.skips_wait_observation("a change and an append waiting on their locks") {
-        return;
-    }
+    let Some((_db, pool, trust, actions)) = trust_on_test_backend().await else { return };
     let actions = Arc::new(actions);
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
     let person = Principal::person(olive.clone());
@@ -3145,9 +3122,6 @@ async fn two_action_steps_at_once_one_passes_on_test_backend() {
     use mek_settings::action::{Action, AppendError, Exception, Name, PgStore, Principal, Refused, State, Store};
     use std::sync::atomic::{AtomicBool, Ordering};
     let Some(db) = test_database().await else { return };
-    if db.skips_wait_observation("two appends waiting on one action's lock") {
-        return;
-    }
     test_migrator(Some(&db)).up_all().await.expect("migrations");
     {
         let pool = mek_db::pg::pool(db.url(), 1).expect("pool");
@@ -3840,17 +3814,16 @@ async fn transfers_at_once(
     }
 }
 
-/// Transfers of ownership at once, in memory and on Postgres (on a real server the steps wait on the tenant's
-/// lock together first).
+/// Transfers of ownership at once, in memory and on Postgres (there the steps wait on the tenant's lock
+/// together first).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfers_at_once_on_test_backend() {
     use mek_settings::{action, trust};
     let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
     transfers_at_once(Arc::new(trust::MemStore::new(actions.clone())), actions, 6, |_| None).await;
     #[cfg(feature = "postgres")]
-    if let Some((db, pool, trust, actions)) = trust_on_test_backend().await {
-        let observed = !db.skips_wait_observation("steps of a transfer waiting on the tenant's lock");
-        transfers_at_once(trust, Arc::new(actions), 2, |tenant| observed.then(|| (pool.clone(), tenant.to_owned()))).await;
+    if let Some((_db, pool, trust, actions)) = trust_on_test_backend().await {
+        transfers_at_once(trust, Arc::new(actions), 2, |tenant| Some((pool.clone(), tenant.to_owned()))).await;
     }
 }
 
