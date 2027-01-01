@@ -168,8 +168,8 @@ impl Board {
         Some(e.spec.clone())
     }
 
-    /// Adds `piece` to job `id`'s log, dropping what is past [`MAX_LOG`] and the rest of a line whose start is lost
-    /// ([`Board::post_again`]); `false` for an unknown job.
+    /// Adds `piece` to job `id`'s log, dropping what is past [`MAX_LOG`] and the rest of a line whose start an earlier
+    /// mek lost; `false` for an unknown job.
     pub fn append(&self, id: &str, piece: &[u8]) -> bool {
         let mut jobs = lock(&self.jobs);
         let Some(e) = jobs.get_mut(id).filter(|_| !self.is_closed()) else { return false };
