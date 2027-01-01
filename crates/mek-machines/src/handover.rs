@@ -48,8 +48,8 @@ pub struct Handed {
 pub trait JobLogs: Send + Sync {
     /// Keeps `log`, in place of an earlier one of the same job.
     fn keep<'a>(&'a self, log: &'a Handed) -> BoxFut<'a, Result<(), LogsError>>;
-    /// Deletes all of them, and gives those kept within [`FRESH_SECS`], by id.
-    fn take(&self) -> BoxFut<'_, Result<Vec<Handed>, LogsError>>;
+    /// Deletes all of them, and gives `each` of those kept within [`FRESH_SECS`], one after the other, in any order.
+    fn take<'a>(&'a self, each: &'a mut (dyn FnMut(Handed) + Send)) -> BoxFut<'a, Result<(), LogsError>>;
 }
 
 /// Keeps in `logs` what `board`, [closed](Board::close) before, has of the jobs that go on; gives how many. The shortest
@@ -70,20 +70,22 @@ pub async fn hand_over(board: &Board, logs: &dyn JobLogs) -> Result<usize, LogsE
     Ok(count)
 }
 
-/// Gives `board` the logs the mek before handed over, for when their jobs are posted; gives how many.
+/// Gives `board` the logs the mek before handed over, for when their jobs are posted; gives how many. Each is opened as it
+/// comes, so that no more than one is here twice.
 ///
 /// # Errors
-/// The store failed: the jobs go on with what their machines send from now on.
+/// The store failed: the jobs whose logs hadn't come go on with what their machines send from now on.
 pub async fn take_over(board: &Board, logs: &dyn JobLogs) -> Result<usize, LogsError> {
     let mut count: usize = 0;
-    for Handed { id, sealed, kept_ms } in logs.take().await? {
+    let mut each = |Handed { id, sealed, kept_ms }: Handed| {
         if let Some((log, dropped)) = open(board.secret(), &id, sealed) {
             board.hand(id, Left { log, dropped, kept_ms });
             count = count.saturating_add(1);
         } else {
             tracing::warn!(job = id, "a handed-over log doesn't open: was it sealed under another MEK_MACHINE_SECRET?");
         }
-    }
+    };
+    logs.take(&mut each).await?;
     Ok(count)
 }
 
@@ -124,9 +126,9 @@ impl JobLogs for MemJobLogs {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn take(&self) -> BoxFut<'_, Result<Vec<Handed>, LogsError>> {
-        let all = std::mem::take(&mut *lock(&self.0));
-        Box::pin(std::future::ready(Ok(all.into_values().collect())))
+    fn take<'a>(&'a self, each: &'a mut (dyn FnMut(Handed) + Send)) -> BoxFut<'a, Result<(), LogsError>> {
+        std::mem::take(&mut *lock(&self.0)).into_values().for_each(each);
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 
@@ -136,6 +138,7 @@ pub use pg::PgJobLogs;
 #[cfg(feature = "postgres")]
 mod pg {
     use super::{BoxFut, FRESH_SECS, Handed, JobLogs, LogsError};
+    use futures_util::TryStreamExt as _;
     use mek_db::pg::Pool;
 
     /// [`JobLogs`] in Postgres, in the table `mek_job_log` (migration `000048_job_log`).
@@ -164,17 +167,22 @@ mod pg {
             })
         }
 
-        fn take(&self) -> BoxFut<'_, Result<Vec<Handed>, LogsError>> {
-            let take = "DELETE FROM mek_job_log RETURNING job, sealed, (extract(epoch FROM kept_at) * 1000)::bigint AS kept_ms,
-                        kept_at > now() - make_interval(secs => $1) AS fresh";
+        fn take<'a>(&'a self, each: &'a mut (dyn FnMut(Handed) + Send)) -> BoxFut<'a, Result<(), LogsError>> {
+            // One statement deletes them all, so that none is left for a later mek with a gap after it. Of a stale one only
+            // the row's being there is sent, and the rows are read as they come.
+            let take = "DELETE FROM mek_job_log
+                        RETURNING job, (extract(epoch FROM kept_at) * 1000)::bigint AS kept_ms,
+                                  CASE WHEN kept_at > now() - make_interval(secs => $1) THEN sealed END AS sealed";
             Box::pin(async move {
                 let client = self.pool.get().await.map_err(store)?;
-                let rows = client.query(take, &[&f64::from(FRESH_SECS)]).await.map_err(store)?;
-                let fresh = rows.iter().filter(|row| row.get("fresh"));
-                let handed = fresh.map(|row| Handed { id: row.get("job"), sealed: row.get("sealed"), kept_ms: Some(row.get("kept_ms")) });
-                let mut logs: Vec<Handed> = handed.collect();
-                logs.sort_by(|a, b| a.id.cmp(&b.id));
-                Ok(logs)
+                let rows = client.query_raw(take, [f64::from(FRESH_SECS)]).await.map_err(store)?;
+                let mut rows = std::pin::pin!(rows);
+                while let Some(row) = rows.try_next().await.map_err(store)? {
+                    if let Some(sealed) = row.get("sealed") {
+                        each(Handed { id: row.get("job"), sealed, kept_ms: Some(row.get("kept_ms")) });
+                    }
+                }
+                Ok(())
             })
         }
     }
@@ -183,24 +191,32 @@ mod pg {
 /// What every [`JobLogs`] does.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{Handed, JobLogs};
+    use super::{Handed, JobLogs, LogsError};
+
+    /// What [`JobLogs::take`] gives, by id.
+    pub async fn taken(store: &dyn JobLogs) -> Result<Vec<Handed>, LogsError> {
+        let mut all = Vec::new();
+        store.take(&mut |handed| all.push(handed)).await?;
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(all)
+    }
 
     /// Runs the suite on `store`, which holds nothing yet.
     pub async fn run(store: &dyn JobLogs) {
         let log = |id: &str, sealed: &[u8]| Handed { id: id.to_owned(), sealed: sealed.to_vec(), kept_ms: None };
-        assert_eq!(store.take().await, Ok(vec![]), "nothing yet");
+        assert_eq!(taken(store).await, Ok(vec![]), "nothing yet");
         for handed in [log("b", b"1"), log("a", &[0, 255]), log("b", b"2")] {
             store.keep(&handed).await.expect("kept");
         }
-        let taken = store.take().await.expect("taken");
-        let without_time: Vec<Handed> = taken.iter().cloned().map(|handed| Handed { kept_ms: None, ..handed }).collect();
+        let all = taken(store).await.expect("taken");
+        let without_time: Vec<Handed> = all.iter().cloned().map(|handed| Handed { kept_ms: None, ..handed }).collect();
         assert_eq!(without_time, vec![log("a", &[0, 255]), log("b", b"2")], "the last of each, by id");
-        assert!(taken.iter().all(|handed| handed.kept_ms.is_some()), "with when it was kept");
-        assert_eq!(store.take().await, Ok(vec![]), "once");
-        for handed in &taken {
+        assert!(all.iter().all(|handed| handed.kept_ms.is_some()), "with when it was kept");
+        assert_eq!(taken(store).await, Ok(vec![]), "once");
+        for handed in &all {
             store.keep(handed).await.expect("kept on");
         }
-        assert_eq!(store.take().await, Ok(taken), "one handed on keeps its time");
+        assert_eq!(taken(store).await, Ok(all), "one handed on keeps its time");
     }
 }
 
@@ -289,6 +305,21 @@ mod tests {
         }
         let _posted = boards[2].post(spec("j1", "test"));
         assert_eq!(boards[2].log("j1"), Some((b"before\n".to_vec(), 0)));
+    }
+
+    /// The first mek crashed, and the second stops before the line its machine was in has ended: the third leaves out the
+    /// rest of that line.
+    #[tokio::test]
+    async fn a_line_whose_start_is_lost_is_left_out_by_a_third_mek_too() {
+        let (second, third, logs) = (Board::new(SECRET.to_vec()), Board::new(SECRET.to_vec()), MemJobLogs::default());
+        let _posted = second.post_again(spec("j1", "test"));
+        assert!(second.append("j1", b"half "));
+        second.close();
+        assert_eq!(hand_over(&second, &logs).await, Ok(0), "an empty log would say that the next piece begins a line");
+        assert_eq!(take_over(&third, &logs).await, Ok(0));
+        let _posted = third.post_again(spec("j1", "test"));
+        assert!(third.append("j1", b"a line\nwhole\n"));
+        assert_eq!(third.log("j1"), Some((b"whole\n".to_vec(), 0)));
     }
 
     #[test]

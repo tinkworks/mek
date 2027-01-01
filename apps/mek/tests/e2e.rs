@@ -5286,7 +5286,7 @@ async fn handed_over_logs_on_test_backend() {
             conformance::run(&store).await;
             store.keep(&Handed { id: "left".to_owned(), sealed: vec![1], kept_ms: None }).await.expect("kept");
             conn.execute("UPDATE mek_job_log SET kept_at = now() - interval '11 minutes'", &[]).await.expect("older");
-            assert_eq!(store.take().await, Ok(vec![]), "one that nobody took in time is deleted");
+            assert_eq!(conformance::taken(&store).await, Ok(vec![]), "one that nobody took in time is deleted");
             assert_eq!(conn.query_one("SELECT count(*) FROM mek_job_log", &[]).await.expect("count").get::<_, i64>(0), 0);
         }
     }

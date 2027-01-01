@@ -114,8 +114,8 @@ and no wait.
 A job's log goes on over a handover (#415). The old one keeps what it has of each job without a report in `mek_job_log`,
 whole, for at most 3 s and the shortest first, and the new one takes it over before it resumes a run, for at
 most 5 s. A new one that stops before a run asks for its job hands that job's log on. A log isn't masked before the job's end, so it is stored encrypted, under a key made from `MEK_MACHINE_SECRET`,
-and the new one deletes the rows as it reads them. After a crash, or when the database fails, the log begins with what came
-after; the job still goes on.
+and the new one deletes the rows as it reads them. After a crash, or when the database fails, the log begins with the
+first whole line that came after; the job still goes on.
 
 A box run goes on over a handover: once nothing reaches the old one's routes it stores the runs' logs, for at most 3 s and
 before it releases, and the new one goes on with them when it holds ([boxes.md](boxes.md#over-a-deploy)). In those 3 s each
