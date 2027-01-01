@@ -173,9 +173,10 @@ impl Asked<'_> {
         }
     }
 
-    /// Refuses `text` that holds a secret (422), or that can't be scanned (503).
-    fn scan(&self, text: &str) -> Result<(), Response> {
-        match self.api.scan.scan(text.as_bytes()) {
+    /// Refuses text that holds a secret (422), or that can't be scanned (503). Both as it was sent and as it would
+    /// be kept: cleaning joins the lines of a key, and takes out what may hide one.
+    fn scan(&self, sent: &str, kept: &str) -> Result<(), Response> {
+        match self.api.scan.scan(format!("{sent}\n{kept}").as_bytes()) {
             Ok(report) if report.is_empty() => Ok(()),
             Ok(_) => Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -186,10 +187,10 @@ impl Asked<'_> {
         }
     }
 
-    /// Records what `event` makes of it, scanned as it would be kept, and answers it.
-    async fn record(&self, event: Result<NewEvent, Refused>) -> Result<Response, Response> {
+    /// Records the event made of `sent`, once scanned, and answers it.
+    async fn record(&self, sent: &str, event: Result<NewEvent, Refused>) -> Result<Response, Response> {
         let event = event.map_err(|e| bad(&e))?;
-        self.scan(&event.text())?;
+        self.scan(sent, &event.text())?;
         let store = self.api.store.clone();
         let kept = self.write(async move { store.record(&event).await }).await?;
         tracing::info!(scope = %self.scope, by = %self.by, kind = kept.kind, about = kept.about, "an agent's word was kept");
@@ -197,14 +198,18 @@ impl Asked<'_> {
     }
 }
 
-/// The body as `T`, after its declared size (413), its real one (413) and its shape (400).
-async fn body<T: serde::de::DeserializeOwned>(request: HttpRequest, shape: &'static str) -> Result<T, Response> {
+/// The body as `T`, and every text in it, after its declared size (413), its real one (413) and its shape (400).
+async fn body<T: serde::de::DeserializeOwned>(request: HttpRequest, shape: &'static str) -> Result<(T, String), Response> {
     let too_large = || refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is over {MAX_BODY} bytes"));
     if content_length(request.headers()).is_some_and(|length| length > MAX_BODY) {
         return Err(too_large());
     }
     let bytes = axum::body::to_bytes(request.into_body(), MAX_BODY).await.map_err(|_| too_large())?;
-    serde_json::from_slice(&bytes).map_err(|_| refuse(StatusCode::BAD_REQUEST, "malformed", format!("the body is `{shape}`")))
+    let read = serde_json::from_slice::<JsonValue>(&bytes).and_then(|value| {
+        let texts = mek_agents::texts(&value);
+        Ok((serde_json::from_value(value)?, texts))
+    });
+    read.map_err(|_| refuse(StatusCode::BAD_REQUEST, "malformed", format!("the body is `{shape}`")))
 }
 
 fn shown_by(by: &By) -> JsonValue {
@@ -308,7 +313,7 @@ async fn claim(
 ) -> Result<Response, Response> {
     let asked = ask(&s, request.headers(), &owner, &repo, Action::WriteAgents)?;
     let subject = Subject::new(&subject).map_err(|e| bad(&e))?;
-    let sent: SentClaim =
+    let (sent, texts): (SentClaim, String) =
         body(request, r#"{"minutes": 30, "note": "..."}` to take it, `{"minutes": 30, "claim": ID}` to renew it"#).await?;
     let (store, now) = (asked.api.store.clone(), now_ms(&s));
     if let Some(id) = sent.claim {
@@ -321,7 +326,7 @@ async fn claim(
         return Ok(Json(shown_claim(&renewed)).into_response());
     }
     let new = NewClaim::new(asked.scope.clone(), subject, &sent.note, sent.minutes, asked.by.clone(), now).map_err(|e| bad(&e))?;
-    asked.scan(new.note())?;
+    asked.scan(&texts, new.note())?;
     let taken = asked.write(async move { store.take(&new).await }).await?;
     tracing::info!(scope = %asked.scope, by = %asked.by, subject = taken.subject, id = taken.id, "a claim was taken");
     Ok((StatusCode::CREATED, Json(shown_claim(&taken))).into_response())
@@ -362,11 +367,12 @@ async fn verdict(
     request: HttpRequest,
 ) -> Result<Response, Response> {
     let asked = ask(&s, request.headers(), &owner, &repo, Action::WriteAgents)?;
-    let sent: SentVerdict = body(request, r#"{"commit": "...", "name": "...", "conclusion": "pass", "summary": "..."}"#).await?;
+    let (sent, texts): (SentVerdict, String) =
+        body(request, r#"{"commit": "...", "name": "...", "conclusion": "pass", "summary": "..."}"#).await?;
     let conclusion = Conclusion::parse(&sent.conclusion)
         .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "bad_request", "`conclusion` is `pass`, `fail` or `neutral`"))?;
     let verdict = Verdict::new(&sent.commit, &sent.name, conclusion, &sent.summary).map_err(|e| bad(&e))?;
-    asked.record(verdict.event(asked.scope.clone(), asked.by.clone(), now_ms(&s))).await
+    asked.record(&texts, verdict.event(asked.scope.clone(), asked.by.clone(), now_ms(&s))).await
 }
 
 #[derive(serde::Deserialize)]
@@ -399,10 +405,10 @@ async fn review(
 ) -> Result<Response, Response> {
     let asked = ask(&s, request.headers(), &owner, &repo, Action::WriteAgents)?;
     let shape = r#"{"pull": 1, "commit": "...", "decision": "ship", "summary": "...", "findings": [{"path": "...", "line": 1, "blocking": false, "text": "..."}]}"#;
-    let sent: SentReview = body(request, shape).await?;
+    let (sent, texts): (SentReview, String) = body(request, shape).await?;
     let decision = Decision::parse(&sent.decision)
         .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "bad_request", "`decision` is `ship`, `block` or `comment`"))?;
     let findings = sent.findings.iter().map(|f| Finding::new(&f.path, f.line, f.blocking, &f.text)).collect::<Result<Vec<_>, _>>();
     let review = findings.and_then(|f| Review::new(sent.pull, &sent.commit, decision, &sent.summary, f)).map_err(|e| bad(&e))?;
-    asked.record(review.event(asked.scope.clone(), asked.by.clone(), now_ms(&s))).await
+    asked.record(&texts, review.event(asked.scope.clone(), asked.by.clone(), now_ms(&s))).await
 }

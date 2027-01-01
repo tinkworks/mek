@@ -366,22 +366,9 @@ pub struct NewEvent {
 }
 
 impl NewEvent {
-    /// Every text someone wrote in it, a line or more each, for a scanner of secrets.
+    /// Every text in its detail, for a scanner of secrets.
     pub fn text(&self) -> String {
-        fn strings(value: &JsonValue, out: &mut String) {
-            match value {
-                JsonValue::String(text) => {
-                    out.push_str(text);
-                    out.push('\n');
-                }
-                JsonValue::Array(items) => items.iter().for_each(|v| strings(v, out)),
-                JsonValue::Object(fields) => fields.values().for_each(|v| strings(v, out)),
-                _ => {}
-            }
-        }
-        let mut out = String::new();
-        strings(&self.detail, &mut out);
-        out
+        texts(&self.detail)
     }
 
     fn kept(&self, id: u64) -> Event {
@@ -394,6 +381,24 @@ impl NewEvent {
             detail: self.detail.clone(),
         }
     }
+}
+
+/// Every text in `value`, each ended by a newline.
+pub fn texts(value: &JsonValue) -> String {
+    fn add(value: &JsonValue, out: &mut String) {
+        match value {
+            JsonValue::String(text) => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            JsonValue::Array(items) => items.iter().for_each(|v| add(v, out)),
+            JsonValue::Object(fields) => fields.values().for_each(|v| add(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    add(value, &mut out);
+    out
 }
 
 /// One line of a repository's log.
