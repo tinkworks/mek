@@ -1,4 +1,5 @@
-//! Postgres [`Sessions`], over `mek-db`'s pool (migration `000013_app_sessions`). A put takes an advisory
+//! Postgres [`Sessions`], over `mek-db`'s pool (migration `000013_app_sessions`; an
+//! account's go with the account, `000036_account_grants`). A put takes an advisory
 //! lock for its person, so the upsert and dropping past [`MAX_KEPT`] happen as one.
 
 use super::{Client, Kept, MAX_KEPT, Owner, Sessions, StoreError};
@@ -43,11 +44,11 @@ impl Sessions for PgSessions {
             let whose = format!("{}/{}", owner.tenant, owner.user);
             tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &whose]).await.map_err(store)?;
             tx.execute(
-                "INSERT INTO mek_app_session (tenant, person, id, client, updated_ms, seq, text) \
-                 VALUES ($1, $2, $3, $4, $5, nextval('mek_app_session_seq'), $6) \
+                "INSERT INTO mek_app_session (tenant, person, id, client, updated_ms, seq, text, account) \
+                 VALUES ($1, $2, $3, $4, $5, nextval('mek_app_session_seq'), $6, $7) \
                  ON CONFLICT (tenant, person, id) DO UPDATE SET client = EXCLUDED.client, updated_ms = EXCLUDED.updated_ms, \
                  seq = EXCLUDED.seq, text = EXCLUDED.text",
-                &[&owner.tenant, &owner.user, &session.id, &session.client.as_str(), &updated, &session.text],
+                &[&owner.tenant, &owner.user, &session.id, &session.client.as_str(), &updated, &session.text, &owner.account_id()],
             )
             .await
             .map_err(store)?;

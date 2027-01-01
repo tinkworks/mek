@@ -17,7 +17,8 @@ no content of what the panes showed, only where they were.
 
 On mek's server, per person and tenant: `PUT /api/sessions/{id}` keeps a window, `GET /api/sessions`
 lists yours newest first, `GET /api/sessions/{id}` reads one. The token is a person's from
-`MEK_API_TOKENS`; an agent's is refused, and no one reads another's. A person keeps at most 20; the
+`MEK_API_TOKENS`, or what `mek auth login` got for an account with a role in some tenant
+([accounts.md](accounts.md#roles-in-a-tenant)); an agent's is refused, and no one reads another's. A person keeps at most 20; the
 oldest goes in the same write that keeps a new one, never on a timer (docs/hosting.md). Without
 `DATABASE_URL` they are in memory and lost on a restart. Migration `000013_app_sessions` adds a table
 and a sequence only, so the version before it keeps working.

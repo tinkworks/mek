@@ -1226,6 +1226,7 @@ fn readme_route_table_matches_the_routers() {
     };
     let mut routers = [
         routes("pub fn router(", "public"),
+        routes("fn access_routes(", "public"),
         routes("fn account_routes(", "public"),
         routes("fn people_routes(", "public"),
         routes("fn limit_routes(", "public"),
@@ -1233,6 +1234,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn code_routes(", "public"),
         routes("fn pull_routes(", "public"),
         routes("fn act_routes(", "public"),
+        routes("fn settings_routes(", "public"),
         routes("fn write_routes(", "public"),
         routes("pub fn internal_router(", "internal"),
     ]
@@ -4352,9 +4354,40 @@ async fn app_sessions_on_test_backend() {
             let conn = pool.get().await.expect("conn");
             conn.execute("TRUNCATE mek_app_session", &[]).await.expect("truncate");
             drop(conn);
-            mek_server::sessions::conformance::run(&mek_server::sessions::PgSessions::new(pool)).await;
+            let sessions = mek_server::sessions::PgSessions::new(pool.clone());
+            mek_server::sessions::conformance::run(&sessions).await;
+            an_accounts_app_sessions_go_with_it(&sessions, pool).await;
         }
     }
+}
+
+/// A hash of no password in use, which reads as one.
+#[cfg(feature = "postgres")]
+const ACCOUNT_HASH: &str = "$argon2id$v=19$m=64,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+
+/// An account's app sessions are deleted with the account (migration `000036_account_grants`), and no one else's are.
+#[cfg(feature = "postgres")]
+async fn an_accounts_app_sessions_go_with_it(sessions: &mek_server::sessions::PgSessions, pool: mek_db::pg::Pool) {
+    use mek_accounts::Store as _;
+    use mek_server::sessions::{Client, Kept, Owner, Sessions as _};
+    let accounts = mek_accounts::store::PgStore::new(pool);
+    let account = mek_accounts::Account {
+        id: "app-session-owner".into(),
+        email: mek_accounts::Email::parse("app-session-owner@example.com").expect("an address"),
+        password: mek_accounts::password::Hash::parse(ACCOUNT_HASH).expect("a hash"),
+        created_ms: 1,
+        verified_ms: Some(1),
+    };
+    accounts.delete_account(&account.id, 2).await.expect("none left by an earlier run");
+    accounts.create(&account).await.expect("create");
+    let (mine, other) = (Owner::account(&account.id), Owner { tenant: "acme".into(), user: account.id.clone() });
+    let kept = Kept { id: "w-1".into(), client: Client::Web, updated_ms: 1, text: "mek-session 1\n".into() };
+    for owner in [&mine, &other] {
+        sessions.put(owner, &kept).await.expect("put");
+    }
+    assert!(accounts.delete_account(&account.id, 2).await.expect("delete"));
+    assert_eq!(sessions.list(&mine).await.expect("list"), []);
+    assert_eq!(sessions.list(&other).await.expect("list").len(), 1, "a person of MEK_API_TOKENS by the same name");
 }
 
 const SESSION_ALICE: &str = "e2e-session-alice-token-1111111111111111111";

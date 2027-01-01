@@ -67,6 +67,10 @@ impl AccountsApi {
         self
     }
 
+    pub(crate) fn accounts(&self) -> &Accounts {
+        &self.accounts
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
