@@ -1098,6 +1098,15 @@ impl InstallationApi<'_> {
         Ok(Sha::parse(answer.tree.sha, "reading a commit's tree")?.to_string())
     }
 
+    /// Whether the repository has the tag `tag`: GitHub's reference of exactly that name.
+    pub(crate) async fn has_tag(&self, tag: &str) -> Result<bool, Error> {
+        let what = "looking for a tag";
+        let path = format!("/repos/{}/git/ref/tags/{}", self.repository, encoded(tag));
+        let token = self.fresh(Tokens::MARGIN_MS).await?;
+        let answer = self.counted().call(what, Method::GET, &path, &token, false, None).await?;
+        if answer.status == StatusCode::NOT_FOUND { Ok(false) } else { success(what, &answer).map(|()| true) }
+    }
+
     /// `Cargo.lock` at the root, at the commit.
     pub(crate) async fn lockfile(&self, at: &Sha) -> Result<File, Error> {
         self.file("reading Cargo.lock", at, "Cargo.lock", crate::lock::MAX_LOCK).await

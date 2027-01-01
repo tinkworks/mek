@@ -31,6 +31,7 @@ crate.from_cargo(
         "//:Cargo.toml",
         "//apps/mek:Cargo.toml",
         "//crates/mek-accounts:Cargo.toml",
+        "//crates/mek-agents:Cargo.toml",
         "//crates/mek-classify:Cargo.toml",
         "//crates/mek-cli:Cargo.toml",
         "//crates/mek-client:Cargo.toml",

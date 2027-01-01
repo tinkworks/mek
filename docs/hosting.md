@@ -28,6 +28,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/machine/seats/*` | a reused machine's `mek job` asks which job it was started for; a 404 before `MEK_MACHINE_SECRET` is set | the machine's own token, an HMAC of its id (a spare started for no job is told so with a 410); anything else gets the same 404 |
 | `https://mek.fly.dev/api/owners/*`, `/api/repos/*` | the settings stored for a tenant or a repository, and their audit log ([settings.md](settings.md)); a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant; changing needs `maintain`, `admin` or an agent's `settings:write`. Others get a 401 or a 403. The trust ladder and vouches ([platform.md](platform.md), [vouching.md](vouching.md)) are on these paths too, with the lower of the token's role and the person's level: a level changes with `maintain` or `admin`, a statement with `triage` or more |
 | `https://mek.fly.dev/api/owners/*/limits` | a tenant's [monthly limits](#monthly-limits) and spending; a 404 before `MEK_API_TOKENS` is set | a person whose token has `maintain` or `admin` in that tenant; changing needs `admin`. Never an agent. Others get a 401 or 403 that names no amount |
+| `https://mek.fly.dev/api/repos/*/agents/*` | claims, verdicts, reviews and events of agents ([mek-agents](../crates/mek-agents/README.md)) for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant: a person, or an agent with `agents:read`; posting needs `write` or `agents:write`. Others get a 401 or a 403 |
 | `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for 30 days, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers only `received`. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
 | port 9091: `/metrics`, `/readyz`, `/mirrors` | request counts and latency, push-to-verdict timing; database probe; the git mirrors' state | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
 | port 9091: `POST /jobs/ping` | adds a `ping` job, deduped per message per minute; only with `MEK_JOBS` | the same |
@@ -499,12 +500,25 @@ share its rate limit.
 a reseetz check receipt ([its format](https://github.com/tinkworks/reseetz/blob/main/docs/check-receipt.md)). The route
 is off unless `MEK_DAEMON_TOKEN`, `MEK_LOCAL_SIGNERS` and `DATABASE_URL` are set, and asks for the daemon token and
 shares its rate limit. Before anything is stored: the receipt's size (1 KiB at most), its strict format and
-signature, a key `MEK_LOCAL_SIGNERS` lists (403 otherwise), the repository in the path being the receipt's, and mek
-having seen a run of that repository. A receipt is kept in `mek_run_local` for the pull request in the path, which
-the receipt doesn't sign: the first pull request a receipt is sent for keeps it, so another holder of the daemon token
-could replay it to another pull request first and make the owner's own send fail, but never make it answer a job whose
-inputs differ. Removing a key from `MEK_LOCAL_SIGNERS` stops new receipts, but answers it already sent still count
-until main contradicts them. Only a job of a
+signature, a key `MEK_LOCAL_SIGNERS` lists (403 otherwise), the same key's signature over the pull request, the
+repository in the path being the receipt's, and mek having seen a run of that repository. The receipt names the
+repository and the inputs, not the pull request, so the sender signs that too: the header `Mek-Pull-Signature` is an
+Ed25519 signature, as 128 hex digits, over `mek-local-pull/1`, a zero byte, the pull request's number as 8 bytes
+(highest first) and the SHA-256 of the receipt's bytes (`mek_server::local::pull_message`). Without it, or with another
+pull request's, the answer is a 422 and nothing is kept. Receipts and signatures are kept in `mek_run_local`.
+
+An answer that a mek before the signature kept answers no new job; its signer can send the same receipt again with the
+header. After a rollback to such a mek, it ignores the header and takes receipts as it did, and what it keeps then
+doesn't count once mek is deployed forward again.
+
+Removing a key from `MEK_LOCAL_SIGNERS`, or the variable, revokes that key's answers when mek starts with the new list,
+once the mek before has stopped: no job takes one any more, a job of an open run that had one runs on a machine, and a
+job of an ended run is marked as taken back. That run's outcome and its check on GitHub stay as they were; the log names
+the runs, to run again by hand. Listing the key again brings nothing back: a new receipt is needed. With a list that
+doesn't read, or a value that names no key (an empty one too), nothing is revoked and no local answer counts until it is
+corrected or the variable removed.
+
+Only a job of a
 repository whose `trust` is `local`, and only a platform-neutral one, takes it. To turn it on for a repository: set
 `MEK_LOCAL_SIGNERS` to the keys `mek check` signs with, yours and one per agent (`owner=<hex>,agent-1=<hex>`), then `trust` to `local` for that repository
 ([settings.md](settings.md)).
@@ -792,6 +806,10 @@ Neon suspends a database that nobody queries, and bills the hours it is awake.
   a malformed body, a limited client or another repository never does. At most 2 a second, so a
   stranger can keep Neon awake by sending one every few minutes, at the cost of the compute hours.
   Expired requests are deleted in the same transaction, never on a timer.
+
+- **An agent** (`/api/repos/*/agents/*`, with a token) asks once per write, per read of the claims and per read of
+  events that may have something new. One that asks for events again from where they end is answered from memory, by a
+  mek up for more than 10 minutes that has read that end once since its last write. Nothing runs on a timer: claims lapse when read.
 
 Neon suspends after [5 minutes](https://neon.com/docs/introduction/scale-to-zero) without a query, so
 a poll every 5 minutes keeps it awake all month, and one every 15 minutes still

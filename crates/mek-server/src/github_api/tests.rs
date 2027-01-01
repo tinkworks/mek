@@ -33,8 +33,9 @@ fn served(with_tokens: bool, with_app: bool) -> Served {
     github.about(1, json!({"title": "A title", "auto_merge": {"merge_method": "squash", "commit_message": "hidden"}}));
     let (receiver, _) =
         mek_github::start(FakeGithub::settings(&pem, "https://api.github.com"), github.clone(), clock.clone(), mek_client::TokioSleeper);
-    let tokens =
-        format!("user:bob octo read {READER}\nagent:scout@bob octo settings:write+checks:read {AGENT}\nuser:eve other admin {STRANGER}");
+    let tokens = format!(
+        "user:bob octo read {READER}\nagent:scout@bob octo settings:write+checks:read+agents:write {AGENT}\nuser:eve other admin {STRANGER}"
+    );
     let tokens = ApiTokens::parse(&tokens).expect("tokens");
     let checks = with_tokens.then(|| ChecksApi::new(tokens, Arc::new(MemStore::with_clock(clock))));
     let config = Config { checks, github: with_app.then_some(receiver), request_timeout: Duration::from_secs(600), ..Config::default() };

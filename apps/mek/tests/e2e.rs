@@ -775,6 +775,49 @@ async fn postgres_runs_stand_what_mek_didnt_write() {
     assert_eq!(store.end(copy, Ending::Done, "").await.expect("end").outcome, Some(Outcome::NoAnswer));
 }
 
+/// A local answer that the mek before kept, whose pull request nobody signed (mek#432): it answers no job, and its
+/// signer's word on the pull request replaces the sender's.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_unsigned_local_answers_wait_for_a_signature() {
+    use mek_runs::{Answer, Call, Commit, Inputs, LocalAnswer, NewRun, Opened, Outcome, PgStore, Repository, Scope, Store};
+
+    let Some(db) = test_database().await else { return };
+    test_migrator(Some(&db)).up_all().await.expect("migrate");
+    let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+    let store = PgStore::new(pool.clone());
+    let boot = store.boot().await.expect("boot");
+    let repository = Repository { id: 432, name: "a/b".to_owned() };
+    let inputs = Inputs::new("format", &serde_json::Value::Null, [], []);
+    let format = Call::new("format", serde_json::Value::Null, true, Some(inputs)).expect("a call").trusting_local();
+    let called = async |pull: u64, n: u8| {
+        let files = Commit::new(&format!("{n:02x}").repeat(20)).expect("a commit");
+        let run = NewRun { repository: repository.clone(), scope: Scope::Pull(pull), files, head: None, round: 1 };
+        let Opened::New(held) = store.open(boot, &run).await.expect("open") else { panic!("a new run") };
+        store.call(held, &format).await.expect("call").local_from
+    };
+
+    let c = pool.get().await.expect("a connection");
+    let (key, receipt) = ([7u8; 32], [1u8, 2, 3]);
+    let before = "INSERT INTO mek_run_local (repository, scope, inputs, signer, receipt, outcome, value, summary)
+                  VALUES (432, 'pull/1', $1, $2, $3, 'passed', 'null', '') RETURNING id";
+    let id: i64 = c.query_one(before, &[&inputs.digest().as_slice(), &key.as_slice(), &receipt.as_slice()]).await.expect("insert").get(0);
+    assert_eq!(called(1, 1).await, None, "nobody signed for pull request 1");
+
+    let signed = |pull| LocalAnswer {
+        repository: repository.clone(),
+        scope: Scope::Pull(pull),
+        inputs,
+        signer: key,
+        receipt: receipt.to_vec(),
+        pull_signature: [9; 64],
+        answer: Answer::new(Outcome::Passed, serde_json::Value::Null, "").expect("an answer"),
+    };
+    assert_eq!(store.report_local(&signed(2)).await, Ok(id), "its signer sends it for pull request 2");
+    assert_eq!((called(1, 2).await, called(2, 3).await), (None, Some(id)));
+    assert!(matches!(store.report_local(&signed(1)).await, Err(mek_runs::Error::Refused(_))), "once signed it stays");
+}
+
 #[cfg(feature = "valkey")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn valkey_cache_get_set_incr() {
@@ -1175,7 +1218,7 @@ fn readme_command_table_matches_the_cli() {
 /// route has to be written down as one. The account, people, limit, run, code, pull and sign-in routes are the public router's, each in its own function.
 #[test]
 fn readme_route_table_matches_the_routers() {
-    let src = repo_file("crates/mek-server/src/api.rs");
+    let src = repo_file("crates/mek-server/src/api.rs") + &repo_file("crates/mek-server/src/agent_api.rs");
     let routes = |function: &str, who: &str| {
         let body = &src[src.find(function).unwrap_or_else(|| panic!("api.rs has {function}"))..];
         let body = &body[..body.find("\n}\n").expect("the function ends")];
@@ -1194,6 +1237,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn github_routes(", "public"),
         routes("fn settings_routes(", "public"),
         routes("fn write_routes(", "public"),
+        routes("fn agent_routes(", "public"),
         routes("pub fn internal_router(", "internal"),
     ]
     .concat();
@@ -4293,6 +4337,62 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     assert!(lines[0].ends_with("local -> unset") && lines[1].ends_with("unset -> local"), "{log}");
     assert_eq!(log.lines().filter(|l| l.contains("  acme  nav ")).count(), 2, "{log}");
     srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The API for agents (#42): the store on both backends. Its routes are tested in mek-server.
+// ---------------------------------------------------------------------------------------------
+
+/// The agents store contract runs in memory always, and on Postgres when a test database is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_on_test_backend() {
+    async fn run(store: Arc<dyn mek_agents::Store>) {
+        mek_agents::conformance::run(&*store).await;
+        one_of_many_claimants_wins(store).await;
+    }
+    let small = mek_agents::conformance::SMALL;
+    run(Arc::new(mek_agents::MemStore::with_caps(small))).await;
+    #[cfg(feature = "postgres")]
+    {
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
+            let conn = pool.get().await.expect("conn");
+            conn.execute("TRUNCATE mek_agent_event, mek_agent_claim", &[]).await.expect("truncate");
+            drop(conn);
+            run(Arc::new(mek_agents::PgStore::with_caps(pool, small))).await;
+        }
+    }
+}
+
+/// Eight workers post and claim the same work at once: one holds it, and the log's ids have no gap.
+async fn one_of_many_claimants_wins(store: Arc<dyn mek_agents::Store>) {
+    use mek_agents::{Ask, By, Conclusion, MAX_PAGE, NewClaim, Subject, Verdict};
+    let here = mek_settings::store::Scope::repository("acme", "race").expect("a repository");
+    let workers: Vec<_> = (0..8)
+        .map(|n| {
+            let (store, here) = (store.clone(), here.clone());
+            tokio::spawn(async move {
+                let by = By { agent: Some(format!("a{n}")), user: "alice".into(), grant: "agents:write".into() };
+                let verdict = Verdict::new(&"b2".repeat(20), "x", Conclusion::Pass, "").expect("a verdict");
+                store.record(&verdict.event(here.clone(), by.clone(), 1).expect("an event")).await.expect("recorded");
+                let claim = NewClaim::new(here, Subject::new("red-main").expect("a subject"), "", 10, by, 1).expect("a claim");
+                match store.take(&claim).await {
+                    Ok(_) => 1,
+                    Err(mek_agents::StoreError::Held(_)) => 0,
+                    Err(e) => panic!("{e}"),
+                }
+            })
+        })
+        .collect();
+    let mut won = 0;
+    for worker in workers {
+        won += worker.await.expect("a worker");
+    }
+    assert_eq!(won, 1, "one fixer at a time");
+    let page = store.events(&here, &Ask { limit: MAX_PAGE, ..Ask::default() }).await.expect("events");
+    assert_eq!(page.events.iter().map(|e| e.id).collect::<Vec<_>>(), (1..=9).collect::<Vec<u64>>());
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -51,6 +51,8 @@ pub struct Config {
     /// Strangers' requests (`MEK_API_TOKENS` names the tenants that take them, and their maintainers).
     /// `None`: their routes are a 404.
     pub requests: Option<RequestsApi>,
+    /// What agents post and read (`MEK_API_TOKENS` and the store). `None`: their routes are a 404.
+    pub agents: Option<crate::agent_api::AgentsApi>,
     /// The app's sessions (`MEK_API_TOKENS` and the store). `None`: their routes are a 404.
     pub sessions: Option<SessionsApi>,
     /// GitHub's check-runs and status routes over mek's runs (`MEK_API_TOKENS` and a run store).
@@ -97,6 +99,7 @@ impl Default for Config {
             bookings: None,
             people: None,
             requests: None,
+            agents: None,
             sessions: None,
             checks: None,
             runs: None,
@@ -132,6 +135,7 @@ pub(crate) struct Inner {
     pub bookings: Option<Arc<dyn mek_machines::Bookings>>,
     pub people: Option<PeopleApi>,
     pub requests: Option<RequestsApi>,
+    pub agents: Option<crate::agent_api::AgentsApi>,
     pub sessions: Option<SessionsApi>,
     pub checks: Option<ChecksApi>,
     pub runs: Option<Arc<dyn mek_runs::Store>>,
@@ -170,6 +174,7 @@ impl AppState {
             bookings: cfg.bookings,
             people: cfg.people,
             requests: cfg.requests,
+            agents: cfg.agents,
             sessions: cfg.sessions,
             checks: cfg.checks,
             runs: cfg.runs,

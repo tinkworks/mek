@@ -445,14 +445,14 @@ Measure first, then decide: whether mek's own server should sleep when nothing h
 
 Besides the language's own objects, these names are all a program can reach: no network, files,
 environment or imports. No function takes a version, a URL, a secret or a shell command.
-Of the table's functions, `release`, `checkUnsafe`, `verify`, `dependencyPolicy`, `unusedDependencies` and
+Of the table's functions, `checkUnsafe`, `verify`, `dependencyPolicy`, `unusedDependencies` and
 `publicApi` are not built yet: a pipeline can't call them.
 
 | Function | Does | With |
 | --- | --- | --- |
 | `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones, those whose `reads` in `[package.metadata.one-unit]` name a changed file or a directory that holds one, and those that use them, or every crate when it can't tell, a `reads` it can't read or place in the repository included, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
-| `release({ changelog })` | decides what merging would release | release-plan, no machine |
+| `release({ changelog })` | decides what merging would release: whether the merge raises the root `Cargo.toml`'s version to one with no `v{version}` tag, and then, with a `changelog`, whether that file has an entry for it. Reads the manifest at the target and the merge, the changelog at the merge and the tag | release-plan, no machine |
 | `repoRules()` | checks `repo-rules.toml` | repo-rules |
 | `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`, and so does anything nagz didn't check (its exit 4), while a `mod` that only some targets lack is a warning shown; neutral with no Rust file, and without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
 | `actions({ workflow, inputs })` | a job of the repository's own GitHub Actions, for what mek's machines can't run yet (Windows, `/dev/kvm`): starts `workflow` from the default branch with `inputs` and `ref` (the merge), waits for the run (read every 15 s, at most 90 minutes) and takes its conclusion. Never for a fork's pull request. Needs the App's Actions write | GitHub's runners |
@@ -1059,8 +1059,9 @@ system may count for a Linux job (owner, 2026-12-19); the pipeline marks which c
 `clippy`, tests or builds, whose Bazel actions are reused through grotz instead. The worker reads `trust` for each
 pull request from the repository itself (`mek_github::trust`); a CR's own `Mek-Trust` trailer is not read there yet.
 Receipts arrive on `POST /daemon/local/{owner}/{repo}/pulls/{number}` (`mek_server::local`), and count only when
-signed by a key in `MEK_LOCAL_SIGNERS`: the owner's own keys and one per agent of theirs, each named, so the
-check says whose machine answered (owner, 2026-12-19; hosting.md). Main still runs every job
+signed by a key in `MEK_LOCAL_SIGNERS`, which signs the pull request's number too: the owner's own keys and one per
+agent of theirs, each named, so the check says whose machine answered (owner, 2026-12-19; hosting.md). Removing a key
+revokes its answers. Main still runs every job
 after the merge, and a local answer that main contradicts is taken back with every job that has it.
 
 ### Which lines an agent wrote

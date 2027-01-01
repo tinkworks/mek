@@ -47,6 +47,7 @@ nagz.workspace = true
 ra-ap-rustc_lexer.workspace = true
 # Runs a repository's pipeline (docs/design.md).
 psychoscript.workspace = true
+release-plan.workspace = true
 repo-rules.workspace = true
 ring.workspace = true
 rustc-demangle.workspace = true
