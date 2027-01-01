@@ -71,6 +71,7 @@ pub(crate) const MAX_SOURCE: usize = 64 << 10;
 /// Every function but `plan` takes `advisory`, `report` and `when`; `plan`'s one object is its config, whose keys are
 /// listed here.
 const FUNCTIONS: &[(&str, &[&str])] = &[
+    ("a11yLint", &["advisory", "report", "root", "when"]),
     ("actions", &["advisory", "inputs", "report", "when", "workflow"]),
     ("lockRules", &["advisory", "allowDuplicate", "report", "second", "stale", "warn", "when"]),
     ("nagz", &["advisory", "allowWarnings", "report", "when"]),
@@ -1021,6 +1022,7 @@ fn worse(a: Conclusion, b: Conclusion) -> Conclusion {
 /// are refused at the call, before any job is made of them.
 fn validate_call(function: &str, arguments: &Value) -> Result<(), String> {
     match function {
+        "a11yLint" => crate::rune_lint::root_option(options_of(arguments)).map(|_| ()),
         "plan" => plan_config(arguments).map(|_| ()),
         "lockRules" => lock_options(function, arguments).map(|_| ()),
         "actions" => crate::actions::options(options_of(arguments)).map(|_| ()),
@@ -2052,6 +2054,7 @@ impl Context<'_> {
         } else {
             let started = self.clock.now();
             let answer = match job.function.as_str() {
+                "a11yLint" => self.a11y_lint(&job).await,
                 "lockRules" => self.lock_rules(&job).await,
                 "plan" => self.plan(&job).await,
                 "repoRules" => self.repo_rules().await,
@@ -2128,6 +2131,7 @@ impl Context<'_> {
         match function {
             "lockRules" => self.lock_inputs(arguments).await,
             "repoRules" => self.repo_inputs(arguments).await,
+            "a11yLint" => self.a11y_inputs(arguments).await,
             "nagz" => self.nagz_inputs(arguments).await,
             "release" => self.release_inputs(arguments).await,
             // `plan`'s answer is ci-verdict on its config (already in the arguments) and the pull request's
@@ -2744,7 +2748,10 @@ impl Context<'_> {
         if links.len() > crate::nagz::MAX_LINKS {
             return failed(format!("The merge has over {} symbolic links, more than mek follows.", crate::nagz::MAX_LINKS));
         }
+        // One parse at a time with `a11yLint()`'s, held until this one ends.
+        let turn = crate::rune_lint::turn().await;
         let work = tokio::task::spawn_blocking(move || -> Result<crate::nagz::Linted, String> {
+            let _turn = turn;
             // Every byte read for this call, held files read later too, counts towards one limit.
             let mut total = 0usize;
             let mut read = |wanted: &[(String, String)]| -> Result<Vec<Vec<u8>>, String> {

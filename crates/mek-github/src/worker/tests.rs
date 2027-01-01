@@ -14,6 +14,7 @@ mod amounts;
 mod mask;
 mod release;
 mod rerun;
+mod rune_lint;
 mod shared_level;
 mod shell_inputs;
 mod sweep;

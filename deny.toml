@@ -44,6 +44,8 @@ exceptions = [
     { crate = "one-unit", allow = ["FSL-1.1-ALv2"] },
     # A sibling tinkworks tool: its library answers `release()` (#522).
     { crate = "release-plan", allow = ["FSL-1.1-ALv2"] },
+    # A sibling tinkworks tool: its library answers `a11yLint()` (#471).
+    { crate = "rune-a11y-lint", allow = ["FSL-1.1-ALv2"] },
     # A sibling tinkworks tool: its library answers `repoRules()`; 0.5 moved it to mek's own license, as ci-verdict.
     { crate = "repo-rules", allow = ["FSL-1.1-ALv2"] },
 ]
@@ -96,9 +98,11 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # reseetz's check receipts (mek-server) come from git until reseetz publishes them.
 # nagz (`nagz()`, #367) comes from git until its first release is on crates.io.
 # tlala-trace (dev-dependency only) comes from git: tlala publishes no crate for it yet.
+# rune-a11y-lint (`a11yLint()`, #471) comes from git: it has no release yet.
 allow-git = [
     "https://github.com/anomalyco/tear",
     "https://github.com/tinkworks/nagz",
     "https://github.com/tinkworks/reseetz",
+    "https://github.com/tinkworks/rune-a11y-lint",
     "https://github.com/tinkworks/tlala",
 ]
