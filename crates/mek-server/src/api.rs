@@ -231,6 +231,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   the trust ladder and vouches, only when `MEK_API_TOKENS` is set (`people`)
 /// - `POST /api/repos/{owner}/{repo}/requests` takes a stranger's request with no token, for a tenant
 ///   `MEK_API_TOKENS` names; `GET` lists them to its maintainers, never to an agent (`requests`)
+/// - `/api/repos/{owner}/{repo}/agents/...` takes and reads what agents say of a repository, only when
+///   `MEK_API_TOKENS` is set (`agent_api`)
 /// - `GET /api/sessions`, `GET` and `PUT /api/sessions/{id}`: the app's sessions of the person holding
 ///   the token, never an agent's, only when `MEK_API_TOKENS` is set (`sessions`)
 /// - `POST /api/account/signup`, `/signin`, `/signin/code`, `/signout` and `/sudo`, the two-factor
@@ -358,6 +360,7 @@ pub fn router(state: AppState) -> Router {
     if state.0.sessions.is_some() {
         app = app.route("/api/sessions", get(sessions::list)).route("/api/sessions/{id}", get(sessions::get).put(sessions::put));
     }
+    app = crate::agent_api::agent_routes(app, &state);
     app = with_accounts(app, &state);
     app.layer(
         ServiceBuilder::new()
@@ -486,8 +489,12 @@ async fn arrived(mut req: Request) -> Request {
     req
 }
 
-/// The address a request is logged with. Under `/auth/` without its query: GitHub sends a sign-in's code there.
+/// The address a request is logged with. Under `/auth/` without its query: GitHub sends a sign-in's code there. Of
+/// the agents' routes only which one: a claim's subject is text someone wrote, and it isn't scanned for secrets yet.
 fn logged(uri: &axum::http::Uri) -> String {
+    if let Some((repository, route)) = uri.path().split_once("/agents/").filter(|(before, _)| before.starts_with("/api/repos/")) {
+        return format!("{repository}/agents/{}", route.split('/').next().unwrap_or_default());
+    }
     if uri.path().starts_with("/auth/") { uri.path().to_owned() } else { uri.to_string() }
 }
 
@@ -1060,5 +1067,15 @@ mod tests {
         for made_up in ["AAA", "BBB", "/x1", "/x2"] {
             assert!(!text.contains(made_up), "{made_up}: {text}");
         }
+    }
+
+    /// A claim's subject and an event's filter are text someone wrote: the log has neither.
+    #[test]
+    fn an_agents_route_is_logged_without_what_it_names() {
+        let logged = |uri: &str| super::logged(&uri.parse().expect("a uri"));
+        assert_eq!(logged("/api/repos/acme/widgets/agents/claims/some-text?claim=1"), "/api/repos/acme/widgets/agents/claims");
+        assert_eq!(logged("/api/repos/acme/widgets/agents/events?about=some-text"), "/api/repos/acme/widgets/agents/events");
+        assert_eq!(logged("/auth/github/callback?code=x"), "/auth/github/callback");
+        assert_eq!(logged("/api/app/runs?limit=5"), "/api/app/runs?limit=5");
     }
 }
