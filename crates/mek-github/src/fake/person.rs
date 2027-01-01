@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 pub const CLIENT_ID: &str = "Iv23FakeClient";
 pub const CLIENT_SECRET: &str = "a-client-secret-for-tests";
 pub const USER: &str = "octocat";
+pub const USER_ID: u64 = 583_231;
 
 #[derive(Default)]
 pub(super) struct People {
@@ -48,6 +49,11 @@ impl FakeGithub {
     /// The App's user tokens stop expiring, or start again.
     pub fn lasting_user_tokens(&self, lasting: bool) {
         lock(&self.state).people.lasting = lasting;
+    }
+
+    /// `token`, which begins with `ghu_`, is [`USER`]'s from now on.
+    pub fn user_token(&self, token: &str) {
+        lock(&self.state).people.tokens.push(token.to_owned());
     }
 
     /// The tokens people were given that still work.
@@ -109,7 +115,7 @@ impl State {
             return Some(refused(StatusCode::UNAUTHORIZED));
         }
         if path == "/user" && *method == Method::GET {
-            return Some(ok(&json!({"login": USER})));
+            return Some(ok(&json!({"login": USER, "id": USER_ID})));
         }
         let Some(rest) = path.strip_prefix(&format!("/repos/{REPOSITORY}")) else { return Some(refused(StatusCode::NOT_FOUND)) };
         Some(state.of_person(method, rest, token, body))

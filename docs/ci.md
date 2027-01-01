@@ -1,11 +1,13 @@
 # CI
 
-CI is three jobs in one workflow, `ci.yml`, for pull requests and pushes to main. One Rust job
-compiles the workspace once; more of them would each compile it again.
+CI is four jobs in one workflow, `ci.yml`, for pull requests and pushes to main. `lint` runs beside `rust`
+because they share only the dependencies, which a cache has: clippy and docs check mek's crates, and the tests compile
+them anyway. Another job with tests would compile them again, so a new test is a step of `rust`.
 
 | Job | What |
 | --- | --- |
-| `rust` | rustfmt, clippy (default and all features), docs, every test, the data-layer tests on Postgres 17 and Valkey 8 |
+| `rust` | every test, the data-layer tests on Postgres 17 and Valkey 8 |
+| `lint` | rustfmt, clippy (default and all features), docs |
 | `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, new migrations ([below](#migrations)), `cargo deny` (with RustSec advisories), `cargo shear`, tlala on the TLA+ specs and the core-Lean proof |
 | `ci` | red unless each check the plan needs passed (`ci-verdict result`). The one check to require |
 
@@ -17,7 +19,7 @@ only a push to main writes a cache.
 
 A pull request runs only the steps its files can affect: [ci-verdict](https://github.com/tinkworks/ci-verdict)
 decides from `ci-verdict.toml` as each job's first step (`scripts/ci/verdict.sh plan`), so a docs-only
-change still reports green. The job ids are the names of its checks; `tla` and `migrations` are steps
+change still reports green. The job ids are the names of its checks, and `lint` counts as a part of `rust`; `tla` and `migrations` are steps
 of `policy`, `loom` of `rust`. The config is strict: a change to a file that no rule covers fails, and names the
 file. `mek-classify` reads the same file, and its tests fail when a tracked file has no rule or when a
 test reads a file whose change would skip that test. Main runs everything, and the crash model of the runs (`mek-runs`) on Postgres for
@@ -32,7 +34,7 @@ pgmem is a model, not Postgres: what passes on it still has to pass on Postgres 
 0.2.2 its `pg_stat_activity` shows sessions that wait on a lock, so the tests that wait for that run on both.
 
 [nagz](https://github.com/tinkworks/nagz), the clippy-parity linter, has no step here: the `mek` check already runs
-it on each pull request (`mek/pull-request.js`), and the `rust` job's clippy, on pull requests and on main, covers its lints
+it on each pull request (`mek/pull-request.js`), and the `lint` job's clippy, on pull requests and on main, covers its lints
 and more. Before a push `scripts/prepush.sh` runs the release that `ci/tools.txt` pins, on what the change adds, right
 before clippy; it is advisory there and never stops the push.
 
@@ -103,12 +105,13 @@ the run's conclusion is the job's.
 
 mek runs the same search by itself ([hosting.md](hosting.md)): it starts the failed job at the middle merge, goes on
 from each result, and posts the check `mek: red main` on the red commit with the merge that broke it and each
-run linked. Its runs are named `mek bisect ...`. Fix forward on a branch. A red main deploys nothing, and
+run linked. Then it opens one issue with the evidence, labeled `mek: red main`, and adds each later red run to it. Its
+runs are named `mek bisect ...`. Fix forward on a branch. A red main deploys nothing, and
 neither does a run of the bisect.
 
 ## Caches
 
-`rust` starts with [ci-setup](https://github.com/tinkworks/ci-setup), which fetches the code, the toolchain and
+`rust` and `lint` start with [ci-setup](https://github.com/tinkworks/ci-setup), which fetches the code, the toolchain and
 the dependencies at the same time. If a cache fails, it warns and the job goes on without it.
 
 Only a push to main saves, after everything passed, and only what ci-setup didn't find:
@@ -118,7 +121,7 @@ Only a push to main saves, after everything passed, and only what ci-setup didn'
   keyed on `.bazelversion`, `MODULE.bazel`, `Cargo.lock` and Bazel's patches; `bazel.yml` saves it.
 - **The dependencies**, keyed on `rust-toolchain.toml`, `Cargo.lock`, every `Cargo.toml` and
   `.cargo/config.toml`. When one of them changes, but not the toolchain, a run starts from the nearest entry,
-  and main saves a new one. mek's own crates are cleaned out first: they change with every merge.
+  and main saves a new one, for each of the two jobs. mek's own crates are cleaned out first: they change with every merge.
 
 A new entry keeps the crates that the last one had, so it grows until the toolchain changes
 ([ci-setup#17](https://github.com/tinkworks/ci-setup/issues/17)). To start over, delete the entries:

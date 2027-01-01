@@ -40,6 +40,7 @@ pub(super) const SETTINGS_LIST: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[OWNER, SERVER],
     fields: &["settings", "warnings"],
+    built: true,
     handler: list,
 };
 pub(super) const SETTINGS_GET: Operation = Operation {
@@ -48,6 +49,7 @@ pub(super) const SETTINGS_GET: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[KEY, OWNER, SERVER],
     fields: &["key", "source", "value"],
+    built: true,
     handler: get,
 };
 pub(super) const SETTINGS_SET: Operation = Operation {
@@ -56,6 +58,7 @@ pub(super) const SETTINGS_SET: Operation = Operation {
     safety: Safety::Limited { idempotent: true },
     params: &[KEY, VALUE, OWNER, SERVER],
     fields: &["entry", "setting"],
+    built: true,
     handler: set,
 };
 pub(super) const SETTINGS_DELETE: Operation = Operation {
@@ -64,6 +67,7 @@ pub(super) const SETTINGS_DELETE: Operation = Operation {
     safety: Safety::Limited { idempotent: true },
     params: &[KEY, OWNER, SERVER],
     fields: &["entry", "setting"],
+    built: true,
     handler: delete,
 };
 pub(super) const SETTINGS_LOG: Operation = Operation {
@@ -72,6 +76,7 @@ pub(super) const SETTINGS_LOG: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[LIMIT, OWNER, SERVER],
     fields: &["entries"],
+    built: true,
     handler: log,
 };
 

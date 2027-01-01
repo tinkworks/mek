@@ -36,14 +36,28 @@ pub(crate) struct Args {
     tls: ServerTls,
 }
 
+/// The GitHub App's settings. Without them, or with wrong ones, mek serves the rest and says so.
+fn github_settings() -> Option<mek_github::Settings> {
+    match mek_github::Settings::from_env(|name| std::env::var(name).ok()) {
+        Ok(None) => {
+            tracing::warn!(
+                "no GitHub App is set up, so mek checks no pull requests and /github/webhook is a 404: see docs/hosting.md, \"The first check\""
+            );
+            None
+        }
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::error!(%error, "the GitHub App is off, and /github/webhook is a 404, until this is corrected");
+            None
+        }
+    }
+}
+
 pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
     // A wrong secret costs the checks, not the server: Fly replaces the one machine in place, so a mek that
     // doesn't start is a mek that is gone (docs/hosting.md).
-    let github = mek_github::Settings::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|error| {
-        tracing::error!(%error, "the GitHub App is off, and /github/webhook is a 404, until this is corrected");
-        None
-    });
+    let github = github_settings();
     // The repositories mek acts on are the ones that take strangers' requests.
     let served: Vec<String> = github.iter().flat_map(|s| s.repositories().iter().map(ToString::to_string)).collect();
     let tls = a.tls.config(&[mek_tls::ALPN_H2, mek_tls::ALPN_HTTP11])?;

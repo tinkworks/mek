@@ -14,6 +14,7 @@ const WINDOWS: &str = "x86_64-pc-windows-msvc";
 fn keeping(function: &str) -> String {
     let call = match function {
         "bazel" => "bazel({ targets: [\"//a\"], when: p.cache })".to_owned(),
+        "clippy" => format!("clippy({{ sets: [{{ name: \"linux\" }}, {{ name: \"windows\", target: \"{WINDOWS}\" }}], when: p.cache }})"),
         other => format!("{other}({{ target: \"{WINDOWS}\", when: p.cache }})"),
     };
     format!("const p = await plan({{ check: {{ cache: {{ paths: [\"**\"] }} }} }}); await {call};")
@@ -58,7 +59,7 @@ fn object(url: &str) -> String {
 /// made `clean`. No level is written by every run.
 #[tokio::test]
 async fn no_function_that_keeps_files_writes_a_level_every_run_reads_from_a_pull_requests_job() {
-    for function in ["bazel", "lint", "docs", "check"] {
+    for function in ["bazel", "lint", "docs", "check", "clippy"] {
         let (specs, _) = runs_of(function).await;
         assert_eq!(specs.len(), 3, "{function}: main's job, then each pull request's");
         for (spec, writes) in specs.iter().zip(["main", "pr-5", "pr-6"]) {

@@ -204,7 +204,7 @@ fn read_manifest(url: &str, scratch: &Path) -> Result<String, Missed> {
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl").map_err(Missed::Broken)?;
     // A refusal is a missing object's: a 404, or a store's 403 to whoever may not list what is there.
-    curl_ended(out.status, &out.stderr).map_err(|e| if e.http >= 400 { Missed::Missing } else { Missed::Broken(e.into()) })?;
+    curl_ended(out.status, &out.stderr).map_err(|e| if e.http >= 400 { Missed::Missing(e.http) } else { Missed::Broken(e.into()) })?;
     String::from_utf8(out.stdout).map_err(|_| Missed::Broken(anyhow::anyhow!("the manifest isn't text")))
 }
 
@@ -216,14 +216,15 @@ pub(super) fn has(level: &Object, t: &Tools<'_>) -> bool {
 /// Why a level wasn't restored.
 #[derive(Debug)]
 enum Missed {
-    Missing,
+    /// With the store's status: a 404 is a level nobody saved, a 403 can be a URL it doesn't take.
+    Missing(u16),
     Broken(anyhow::Error),
 }
 
 impl std::fmt::Display for Missed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Missed::Missing => f.write_str("not there"),
+            Missed::Missing(http) => write!(f, "not there (HTTP {http})"),
             Missed::Broken(e) => write!(f, "{e:#}"),
         }
     }
@@ -600,7 +601,7 @@ mod tests {
         assert!(volume.join("bazel/output").is_file() && home.join(".cache").is_symlink());
         let broke = unpack_home(&paths, &home, |dir| {
             level(dir);
-            Err(Missed::Missing)
+            Err(Missed::Missing(404))
         });
         assert!(broke.is_err() && !volume.join(RESTORING).exists());
     }
@@ -686,7 +687,7 @@ mod tests {
         assert!(server.requests().iter().any(|r| r.method == "PUT" && r.body == b"saved"));
         for status in [302, 403, 404] {
             let (manifest, part, saved, got) = all(status);
-            assert_eq!(matches!(manifest, Err(Missed::Missing)), status >= 400, "{status}: {manifest:?}");
+            assert_eq!(matches!(manifest, Err(Missed::Missing(said)) if said == status), status >= 400, "{status}: {manifest:?}");
             assert!(manifest.is_err() && part.is_err() && got.is_err(), "{status}: {manifest:?} {part:?} {got:?}");
             assert!(saved.is_err(), "{status}: a refused upload counts as saved");
         }

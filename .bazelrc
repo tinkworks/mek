@@ -28,6 +28,7 @@ build:fly --config=rbe
 
 # The address, key and who is calling (never committed; laptop, ci, lane or mek):
 #   build:cache --remote_cache=grpcs://<app>.fly.dev
+#   build:cache --remote_header=x-grotz-tenant=<owner/repo>  (with a repository's own key)
 #   build:cache --remote_header=x-grotz-key=<key>
 #   build:cache --remote_header=x-grotz-client=tinkworks/mek/laptop
 #   build:rbe --remote_executor=grpcs://<app>.fly.dev

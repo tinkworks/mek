@@ -163,6 +163,12 @@ pub struct Handoff {
     pub key: String,
     /// Where the file is, relative to the job's home, inside it (no `..`): the command writes or reads it there.
     pub path: String,
+    /// The directory that holds the source (`src`) and cargo's `target` on every machine of the handoff, so that paths
+    /// compiled into what one builds lead to the same files on the others: where a warm slot has them
+    /// ([`crate::slots::MOUNT`]), so the build runs on one, and a machine with no slot puts them there too. `None`, from a
+    /// mek before this: the machine's own directory, and no slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
     /// A signed URL to fetch it from before the command; the machine checks nothing but that it came.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub get: Option<String>,
@@ -409,7 +415,13 @@ mod tests {
         assert!(!json.contains("handoff"), "a spec with no handoff reads as before: {json}");
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), spec);
         let handed = Spec {
-            handoff: Some(Handoff { key: "k".to_owned(), path: "a.tar.zst".to_owned(), get: None, put: Some("https://x/y".to_owned()) }),
+            handoff: Some(Handoff {
+                key: "k".to_owned(),
+                path: "a.tar.zst".to_owned(),
+                root: None,
+                get: None,
+                put: Some("https://x/y".to_owned()),
+            }),
             ..spec
         };
         let json = serde_json::to_string(&handed).expect("json");

@@ -17,12 +17,30 @@ use mek_machines::job::{Ending, HANDOFF_FAILED, Handoff, MAX_HANDOFF, Phases, Sp
 use super::Tools;
 use super::fetching::{STATUS, config, curl_ended, say};
 
-/// Where the handoff's file is in the job's home, or why its path is no good. Not on a warm slot: the archive holds
-/// the build's `target/`, which the shares put back where the build had it, in a source at the same path, and a slot's
-/// source and target directory are not a clean machine's.
+/// The directory that has to hold the source and cargo's `target` and is no slot's, for a job with a handoff on a machine
+/// with no slot ([`Handoff::root`]): this program makes it there.
+pub(super) fn root(spec: &Spec, slot: Option<&Path>) -> Option<PathBuf> {
+    spec.handoff.as_ref().filter(|_| slot.is_none())?.root.as_ref().map(PathBuf::from).filter(|root| root.is_absolute())
+}
+
+/// Refuses a job with a handoff whose source, now in `src`, isn't where the run's other machines have theirs: what this
+/// one builds would have the wrong paths compiled in, or what it runs would look for its files elsewhere. A slot's
+/// checkout that failed leaves the source elsewhere. And one that gets its file never runs on a slot, whose kept
+/// `target/` the archive's would go over.
+pub(super) fn placed(spec: &Spec, src: &Path, slot: Option<&Path>) -> anyhow::Result<()> {
+    let Some(h) = &spec.handoff else { return Ok(()) };
+    let fits = match (&h.root, slot) {
+        (None, slot) => slot.is_none(),
+        (Some(root), None) => src == Path::new(root).join("src"),
+        (Some(root), Some(slot)) => h.get.is_none() && slot == Path::new(root) && src == slot.join("src"),
+    };
+    anyhow::ensure!(fits, "{HANDOFF_FAILED}: the source is in {}, not where the run's other machines have it", src.display());
+    Ok(())
+}
+
+/// Where the handoff's file is in the job's home, or why its path is no good.
 fn file(h: &Handoff, home: &Path) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(inside(&h.path), "`{}` isn't a path inside the job's home", h.path);
-    anyhow::ensure!(super::job_cache().is_none(), "a job with a handoff runs on a clean machine, not a warm slot");
     Ok(home.join(&h.path))
 }
 
@@ -62,9 +80,17 @@ fn fetch(url: &str, to: &Path, scratch: &Path) -> anyhow::Result<()> {
 }
 
 /// After the command: puts its handoff when it passed, and says in the report when that failed, since the run's other jobs
-/// would wait for a file that isn't there. Anything else ended as it was.
+/// would wait for a file that isn't there. So does a command that failed and left the machine's own disk full, which the
+/// archive, and on a machine with no slot `target/` too, are on: mek runs the call as it would without a handoff, and that
+/// says whether the code fails. Anything else ended as it was.
 pub(super) async fn after(spec: &Spec, t: &Tools<'_>, ending: Ending, summary: String, phases: &mut Phases) -> (Ending, String) {
-    let (Ending::Passed, Some(h)) = (ending, &spec.handoff) else { return (ending, summary) };
+    let Some(h) = &spec.handoff else { return (ending, summary) };
+    if ending == Ending::Failed && t.host.switches_user() && super::room::is_full(None) {
+        return (Ending::Broken, format!("{HANDOFF_FAILED}: {summary}, with the machine's disk full (mek's limit, not the repository's)"));
+    }
+    if ending != Ending::Passed {
+        return (ending, summary);
+    }
     let began = Instant::now();
     let put = publish(h, t).await;
     phases.publish_ms = super::ms(began.elapsed());
@@ -139,6 +165,41 @@ async fn publish(h: &Handoff, t: &Tools<'_>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job with a handoff builds or runs only where the run's other machines have the source and `target`: on a slot
+    /// only to build, and never in the source a slot's failed checkout left elsewhere.
+    #[test]
+    fn a_job_with_a_handoff_runs_only_where_the_others_have_the_source() {
+        let spec = |root: Option<&str>, get: bool| {
+            let end = |is: bool| is.then(|| "https://x/y".to_owned());
+            let mut spec: Spec = serde_json::from_value(serde_json::json!({
+                "id": "1", "function": "test", "source": {"kind": "tarball", "url": "", "token": "", "commit": ""},
+                "workspace": "", "argv": [], "env": {}, "time_limit_secs": 1,
+            }))
+            .expect("a spec");
+            spec.handoff =
+                Some(Handoff { key: "k".to_owned(), path: "a".to_owned(), root: root.map(str::to_owned), get: end(get), put: end(!get) });
+            spec
+        };
+        let slot = Some(Path::new("/cache"));
+        let fits = |spec: &Spec, src: &str, slot: Option<&Path>| placed(spec, Path::new(src), slot).map_err(|e| e.to_string());
+        let (build, share) = (spec(Some("/cache"), false), spec(Some("/cache"), true));
+        for (job, slot) in [(&build, slot), (&build, None), (&share, None)] {
+            assert_eq!(fits(job, "/cache/src", slot), Ok(()));
+            let elsewhere = fits(job, "/work/src", slot).expect_err("the tarball a failed checkout falls back to");
+            assert!(elsewhere.starts_with(HANDOFF_FAILED), "mek runs the call without a handoff then: {elsewhere}");
+        }
+        assert!(fits(&share, "/cache/src", slot).is_err(), "the archive's target would go over the slot's");
+        assert!(fits(&build, "/cache/src", Some(Path::new("/other"))).is_err(), "a slot kept elsewhere has other paths");
+        assert_eq!(root(&build, None).as_deref(), slot, "a machine with no slot makes the directory");
+        assert_eq!(root(&build, slot), None, "a slot has it");
+        // From a mek before the root: the machine's own directory, and no slot.
+        let old = spec(None, false);
+        assert_eq!((root(&old, None), fits(&old, "/work/src", None)), (None, Ok(())));
+        assert!(fits(&old, "/cache/src", slot).is_err());
+        let none = Spec { handoff: None, ..old };
+        assert_eq!((root(&none, None), fits(&none, "/work/src", slot)), (None, Ok(())), "any other job is as it was");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_store_that_refuses_hands_nothing_over() {

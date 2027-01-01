@@ -31,7 +31,7 @@ nothing = [
 [check.policy]
 always = true
 
-# The job `rust`: fmt, clippy, docs and every test. Tests read files outside the crates too:
+# The jobs `rust` (every test) and `lint` (fmt, clippy, docs). Tests read files outside the crates too:
 # `mek-classify audit` finds such reads, and fails when a change to one would skip its reader.
 [check.rust]
 paths = [

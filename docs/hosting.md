@@ -270,7 +270,7 @@ Actions are limited to chosen ones, allow `superfly/flyctl-actions`, `tinkworks/
 mek can post one check, `mek / Cargo.lock`, on the pull requests of the repositories in
 `MEK_GITHUB_REPOSITORIES` that are for the default branch. At deploy that is the repository variable
 of the same name (`fly.toml`'s value is tinkworks' default). It does that as a GitHub App, which needs
-three secrets. Without them `/github/webhook` is a 404 and everything else works. The same if one of them
+three secrets. Without them `/github/webhook` is a 404, a warning in the log says so, and everything else works. The same if one of them
 is missing or malformed; then the log also has an error, "the GitHub App is off", with the variable's name
 and never its value.
 
@@ -308,10 +308,14 @@ inputs (`bisect`, `job`, `ref`, `test`) and the `run-name` of this repository's 
 GitHub shows it, and a choice, so that GitHub refuses one the workflow doesn't have. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
 tell: a job that fails at an older merge for another reason (a broken download) counts as failed there.
 
-Writing to Issues comes with the issue for a red
-main (#41): its report asks for a token of its own, with Actions read, Issues write and Pull requests read,
-and nothing calls it until the owner grants the App Issues write. It makes the label `mek: red main` if the
-repository lacks it, and lists only the open issues with that label its bot opened.
+Once the bisect names a merge, or when main was never green, mek opens an issue (#41): the run and its failed job, the
+merge and its pull request, the bisect's runs and the part of the job's log around the error, masked and with no
+mention in it. One issue stays main's until a run passes: each later red run is a comment there, also if the issue was
+closed. Nothing is opened when the results disagree, or when main passed meanwhile. The report asks for a token of its
+own, with Actions read, Issues write and Pull requests read. Where the installation hasn't accepted Issues write,
+GitHub refuses it: mek's log has one warning for each red run, and the check is posted as before. It makes the label
+`mek: red main` if the repository lacks it, and lists only the issues with that label its bot opened. mek never closes
+the issue.
 
 Watching main's Actions runs (milestone 2, #39) needs more, which the owner added by hand in the App's
 settings on 2026-12-15 and accepted on the organization's installation — mek must not ask for them until
