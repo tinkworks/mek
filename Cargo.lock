@@ -1625,6 +1625,7 @@ dependencies = [
  "release-plan",
  "repo-rules",
  "ring",
+ "rune-a11y-lint",
  "rustc-demangle",
  "serde",
  "serde_json",
@@ -3027,6 +3028,17 @@ dependencies = [
  "memoffset",
  "rustc-hash 1.1.0",
  "text-size",
+]
+
+[[package]]
+name = "rune-a11y-lint"
+version = "0.1.0"
+source = "git+https://github.com/tinkworks/rune-a11y-lint?rev=b530e694da4a7293e065baf666b47d4e0f35004d#b530e694da4a7293e065baf666b47d4e0f35004d"
+dependencies = [
+ "clap",
+ "proc-macro2",
+ "syn 3.0.10",
+ "toml",
 ]
 
 [[package]]

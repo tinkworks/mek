@@ -344,7 +344,7 @@ impl<S: Sleeper> Worker<S> {
                 busy.push(job.clone());
                 handles.push(handle);
                 looking.push(async move {
-                    let _ = futures_util::future::Abortable::new(me.look(&job), registration).await;
+                    me.look_until(&job, registration).await;
                     job
                 });
                 continue;
@@ -441,24 +441,36 @@ impl<S: Sleeper> Worker<S> {
         tracing::info!(listed = deliveries.len(), missed = missed.len(), "asked GitHub again for the deliveries mek missed");
     }
 
+    /// Looks at one job until it is done or `stop` says so, and keeps the trace of the run it was about, if any (#190).
+    async fn look_until(&self, job: &Job, stop: futures_util::future::AbortRegistration) {
+        let root = if matches!(job.kind, Kind::Push) { "main" } else { "push to verdict" };
+        let stages = Stages::picked(root, receipt(job), &*self.clock);
+        // Boxed: a look is a large future, and this one is a part of others.
+        let look = Box::pin(self.look(job, &stages));
+        let _ = futures_util::future::Abortable::new(look, stop).await;
+        // A look that came to no verdict ends its trace here.
+        stages.finish(&*self.clock);
+        self.keep_traces(&stages).await;
+    }
+
     /// Looks at one job and logs what came of it. The log has nothing the delivery's author wrote:
     /// what was found is in the check only.
-    async fn look(&self, job: &Job) {
+    async fn look(&self, job: &Job, stages: &Stages) {
         match &job.kind {
-            Kind::Pull(pull) => self.look_pull(job, pull).await,
+            Kind::Pull(pull) => self.look_pull(job, pull, stages).await,
             Kind::Run(run) => self.look_run(job, run).await,
-            Kind::Group(group) => self.look_group(job, group).await,
+            Kind::Group(group) => self.look_group(job, group, stages).await,
             Kind::Mirror => self.look_mirror(job).await,
-            Kind::Push => self.look_push(job).await,
+            Kind::Push => self.look_push(job, stages).await,
             Kind::Rerun(rerun) => self.look_rerun(job, rerun).await,
         }
     }
 
-    async fn look_pull(&self, job: &Job, pull: &PullJob) {
+    async fn look_pull(&self, job: &Job, pull: &PullJob, stages: &Stages) {
         let repository = &job.repository;
         let number = pull.number;
         let look = self.reruns.look(&repository.to_string(), number);
-        let tried = self.attempts(job, number).await;
+        let tried = self.attempts(job, number, stages).await;
         let outcome = tried.as_ref().ok().copied();
         match tried {
             Ok(outcome) => {
@@ -469,7 +481,8 @@ impl<S: Sleeper> Worker<S> {
             }
             Err(error) => {
                 tracing::error!(%repository, number, %error, "could not check a pull request");
-                match self.give_up(job, number).await {
+                stages.answered(&*self.clock);
+                match self.give_up(job, number, stages).await {
                     Ok(posted) => tracing::warn!(%repository, number, posted, "gave up on a pull request"),
                     Err(error) => tracing::error!(%repository, number, %error, "could not settle what the pull request shows"),
                 }
@@ -511,19 +524,22 @@ impl<S: Sleeper> Worker<S> {
         }
     }
 
-    async fn attempts(&self, job: &Job, number: u64) -> Result<Outcome, Error> {
-        let receipt = match &job.kind {
-            Kind::Pull(pull) => Some(pull.receipt),
-            Kind::Group(group) => Some(group.receipt),
-            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => None,
-        };
-        let stages = Stages::picked(receipt, &*self.clock);
-        self.retry.run(|_| self.try_once(job, number, &stages), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop }).await
+    async fn attempts(&self, job: &Job, number: u64, stages: &Stages) -> Result<Outcome, Error> {
+        self.retry.run(|_| self.try_once(job, number, stages), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop }).await
     }
 
     /// [`Worker::check`], and after a rate limit that ends soon, the wait for its end.
     async fn try_once(&self, job: &Job, number: u64, stages: &Stages) -> Result<Outcome, Error> {
-        let outcome = self.check(job, number, stages).await;
+        self.timed(self.check(job, number, stages), stages).await
+    }
+
+    /// One try, and after a rate limit that ends soon, the wait for its end. A try that fails ends its stage.
+    async fn timed(&self, tried: impl Future<Output = Result<Outcome, Error>>, stages: &Stages) -> Result<Outcome, Error> {
+        stages.tries(&*self.clock);
+        let outcome = tried.await;
+        if outcome.is_err() {
+            stages.failed(&*self.clock);
+        }
         if let Err(Error::RateLimited { wait, .. }) = &outcome
             && *wait <= MAX_WAIT
         {
@@ -572,6 +588,7 @@ impl<S: Sleeper> Worker<S> {
                 }
             };
             if polls > 0 {
+                stages.note("merge_polls", polls);
                 tracing::info!(repository = %job.repository, number, polls, "waited for GitHub's merge commit");
             }
             let again = self.wanted(job, &pull.head);
@@ -650,11 +667,15 @@ impl<S: Sleeper> Worker<S> {
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
         let verdict = pipeline::run_verdict_with_jobs(&run, &jobs, subject.note.as_deref());
         let id = crate::rerun::with_round(&id, run.about.round);
+        stages.opened(run_id);
+        stages.answered(&*self.clock);
         github.post_check(subject.head, VERDICT, &id, &verdict, receipt(job)).await?;
+        let traced = stages.finish(&*self.clock);
         if let Some(mut timing) = timing {
             timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
-            self.record_verdict(job, run_id, timing, stages).await;
+            self.record_verdict(job, run_id, timing, traced.as_ref()).await;
         }
+        self.keep_traces(stages).await;
         Ok(Some(verdict.conclusion))
     }
 
@@ -707,6 +728,7 @@ impl<S: Sleeper> Worker<S> {
                 held
             }
         };
+        stages.opened(held.run());
         supersede(held.run()).await;
         if let Scope::Pull(_) = subject.scope {
             self.show_running(github, subject.head, &about, shown, receipt(job)).await?;

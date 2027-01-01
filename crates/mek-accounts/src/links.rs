@@ -79,15 +79,18 @@ impl Accounts {
     /// Sets a new password with a reset link, and signs every device out ([`Store::reset`]). A password mek refuses
     /// keeps the link for another try.
     pub async fn reset(&self, link: &str, new_password: &str) -> Result<(), Refused> {
-        let kept = self.take_link(link, Purpose::Reset, self.policy.reset_life).await?;
-        let Some(account) = self.store.by_id(&kept.account).await? else { return Err(Refused::Link) };
-        if let Err(refused) = self.may_reset_to(&account, new_password).await {
-            self.store.mail_token(&kept).await?;
-            return Err(refused);
+        let Some(token) = Token::presented(link) else { return Err(Refused::Link) };
+        // Left where it is until the reset takes it, so nothing that goes wrong before loses it.
+        let Some(kept) = self.store.find_mail_token(&token.digest(), Purpose::Reset).await? else { return Err(Refused::Link) };
+        if self.since_ms(kept.created_ms) > self.policy.reset_life {
+            return Err(Refused::Link);
         }
+        let Some(account) = self.store.by_id(&kept.account).await? else { return Err(Refused::Link) };
+        self.may_reset_to(&account, new_password).await?;
         let (cost, typed) = (self.policy.cost, new_password.to_owned());
         let hash = self.off_workers(move || password::hash_with(cost, &typed)).await?.map_err(failed)?;
-        let passkeys = self.store.reset(&account.id, &hash, self.now_ms()).await?;
+        let reset = self.store.reset(&account.id, &hash, &kept.digest, self.now_ms()).await?;
+        let Some(passkeys) = reset else { return Err(Refused::Link) };
         self.sign_in_address.give_back(account.email.as_str());
         self.notify(|l| l.password_changed(&account.email, passkeys));
         self.record(&account.id, EventKind::PasswordChanged, None, None).await;
@@ -263,7 +266,7 @@ mod tests {
         let key = crate::webauthn::PublicKey::Ed25519(vec![7; 32]);
         let passkey =
             Passkey { id: "cred".into(), account: account.clone(), key, counter: 0, name: "laptop".into(), created_ms: 0, used_ms: None };
-        a.store.add_passkey(&passkey).await.expect("add");
+        a.store.add_passkey(&passkey, 0).await.expect("add");
         a.reset_start("ada@example.com", NET).expect("asked");
         a.reset(&link(mail(&outbox).await.last().expect("a reset link")), NEW).await.expect("reset");
         assert_eq!(a.store.passkeys(&account).await.expect("list"), []);

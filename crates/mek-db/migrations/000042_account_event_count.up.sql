@@ -3,3 +3,6 @@
 -- writes neither column and reads such an entry as its last one.
 ALTER TABLE mek_account_event ADD COLUMN count bigint NOT NULL DEFAULT 1;
 ALTER TABLE mek_account_event ADD COLUMN first_ms bigint;
+-- How many times the account's password was reset by a mailed link. What is written for an account on an earlier proof
+-- (a password, a session) names the generation it was proved at, and is refused once that is over.
+ALTER TABLE mek_account ADD COLUMN generation bigint NOT NULL DEFAULT 0;

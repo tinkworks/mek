@@ -158,7 +158,11 @@ pub enum Refused {
 
 impl From<StoreError> for Refused {
     fn from(e: StoreError) -> Self {
-        Refused::Failed(e.to_string())
+        match e {
+            // Whoever asked proved who they are before the password was reset.
+            StoreError::Superseded => Refused::SignedOut,
+            e => Refused::Failed(e.to_string()),
+        }
     }
 }
 
@@ -349,6 +353,7 @@ impl Accounts {
             password: hash,
             created_ms: self.now_ms(),
             verified_ms: None,
+            generation: 0,
         };
         // Both answers mail the address once, under the same limit, so neither says which it was.
         let mail = self.mails.take(account.email.as_str()).is_ok();
@@ -408,14 +413,24 @@ impl Accounts {
         let account = self.upgrade(account, password).await;
         if self.store.totp(&account.id).await?.sealed.is_some() {
             let challenge = Token::new().map_err(|e| Refused::Failed(e.to_string()))?;
-            let c = Challenge { digest: challenge.digest(), account: account.id.clone(), created_ms: self.now_ms() };
-            self.store.challenge(&c).await?;
+            let (id, generation) = (account.id.clone(), account.generation);
+            let c = Challenge { digest: challenge.digest(), account: id, created_ms: self.now_ms(), generation };
+            if let Err(e) = self.store.challenge(&c).await {
+                return Err(if e == StoreError::Superseded { Refused::Wrong } else { e.into() });
+            }
             return Ok(SignIn::Code { challenge });
         }
-        Ok(SignIn::Done(self.start(account).await?))
+        let started = self.start(account).await;
+        Ok(SignIn::Done(started.map_err(|e| if e == Refused::SignedOut { Refused::Wrong } else { e })?))
     }
 
-    /// A new session for an account whose person just proved it is them: sudo mode starts with it.
+    /// The account, if its password wasn't reset since `generation`, which a proof was read with.
+    pub(crate) async fn account_at(&self, id: &str, generation: u64) -> Result<Option<Account>, Refused> {
+        Ok(self.store.by_id(id).await?.filter(|a| a.generation == generation))
+    }
+
+    /// A new session for an account whose person just proved it is them: sudo mode starts with it. `account` was read
+    /// before the proof or with it: [`Refused::SignedOut`] if its password was reset since.
     pub(crate) async fn start(&self, account: Account) -> Result<SignedIn, Refused> {
         self.start_as(account, false).await
     }
@@ -433,6 +448,7 @@ impl Accounts {
             agent: None,
             network: None,
             cli,
+            generation: account.generation,
         };
         self.store.start(&session).await?;
         Ok(SignedIn { token, account, session })
@@ -457,7 +473,7 @@ impl Accounts {
         }
         let (cost, typed) = (self.policy.cost, password.to_owned());
         if let Ok(Ok(hash)) = self.off_workers(move || password::hash_with(cost, &typed)).await
-            && self.store.set_password(&account.id, &hash).await.is_ok()
+            && self.store.set_password(&account.id, &hash, account.generation).await.is_ok()
         {
             account.password = hash;
         }
@@ -481,7 +497,7 @@ impl Accounts {
             self.store.end(&digest).await?;
             return Ok(None);
         }
-        let Some(account) = self.store.by_id(&session.account).await? else {
+        let Some(account) = self.account_at(&session.account, session.generation).await? else {
             self.store.end(&digest).await?;
             return Ok(None);
         };
@@ -707,7 +723,14 @@ mod tests {
         let old = password::hash_with(Cost { memory_kib: 32, passes: 1, lanes: 1 }, PASSWORD).expect("hash");
         let email = Email::parse("ada@example.com").expect("addr");
         store
-            .create(&Account { id: "old".into(), email: email.clone(), password: old.clone(), created_ms: 0, verified_ms: None })
+            .create(&Account {
+                id: "old".into(),
+                email: email.clone(),
+                password: old.clone(),
+                created_ms: 0,
+                verified_ms: None,
+                generation: 0,
+            })
             .await
             .expect("create");
         signed(&a, "ada@example.com", PASSWORD, NET).await.expect("sign in");
@@ -715,6 +738,35 @@ mod tests {
         assert_ne!(now, old);
         assert!(!now.outdated(cheap().cost));
         assert!(signed(&a, "ada@example.com", PASSWORD, NET).await.is_ok());
+    }
+
+    /// A sign-in that read the account, then waits to hash while the password is reset: no session, no challenge and not
+    /// the old hash again.
+    #[tokio::test]
+    async fn a_sign_in_under_way_ends_with_a_reset() {
+        for two_factor in [false, true] {
+            let (a, store, _) = accounts(cheap());
+            let old = password::hash_with(Cost { memory_kib: 32, passes: 1, lanes: 1 }, PASSWORD).expect("hash");
+            let email = Email::parse("ada@example.com").expect("addr");
+            let ada = Account { id: "a1".into(), email, password: old, created_ms: 0, verified_ms: None, generation: 0 };
+            store.create(&ada).await.expect("create");
+            if two_factor {
+                store.enable_totp("a1", b"sealed", 1, 1, &[], 0).await.expect("enable");
+            }
+            let busy = a.hashing.acquire_many(4).await.expect("every permit");
+            let mut signing = Box::pin(a.sign_in("ada@example.com", PASSWORD, NET));
+            let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(signing.as_mut().poll(cx).is_pending())).await;
+            assert!(polled, "waiting to hash");
+            let link = Token::new().expect("token").digest();
+            let kept = MailToken { digest: link.clone(), account: "a1".into(), purpose: Purpose::Reset, created_ms: 0 };
+            store.mail_token(&kept).await.expect("keep");
+            let new = password::hash_with(cheap().cost, "a new and longer password").expect("hash");
+            assert_eq!(store.reset("a1", &new, &link, 1).await, Ok(Some(0)));
+            drop(busy);
+            assert_eq!(signing.await.err(), Some(Refused::Wrong), "two-factor: {two_factor}");
+            assert_eq!(store.sessions("a1").await, Ok(vec![]));
+            assert_eq!(store.by_id("a1").await.expect("read").expect("there").password, new);
+        }
     }
 
     #[tokio::test]

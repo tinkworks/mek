@@ -912,6 +912,7 @@ fn tool_pins_have_their_checksums() {
         wants.push(file.replace("{}", &pinned));
     };
     in_the_image("go", "GO", "go{}.linux-amd64.tar.gz");
+    in_the_image("tlala", "TLALA", "tlala-x86_64-unknown-linux-musl-v{}.tar.gz");
     in_the_image("uv", "UV", "uv-{}-x86_64-unknown-linux-gnu.tar.gz");
     in_the_image("yamllint", "YAMLLINT", "yamllint-{}-py3-none-any.whl");
     // Each wheel by the name the image downloads: yamllint's own, checked above, and the ones it needs.
@@ -4492,6 +4493,7 @@ async fn an_accounts_app_sessions_go_with_it(sessions: &mek_server::sessions::Pg
         password: mek_accounts::password::Hash::parse(ACCOUNT_HASH).expect("a hash"),
         created_ms: 1,
         verified_ms: Some(1),
+        generation: 0,
     };
     accounts.delete_account(&account.id, 2).await.expect("none left by an earlier run");
     accounts.create(&account).await.expect("create");

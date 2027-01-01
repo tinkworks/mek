@@ -39,7 +39,7 @@ impl PgStore {
     }
 }
 
-const ACCOUNT: &str = "SELECT id, email, password, created_ms, verified_ms FROM mek_account";
+const ACCOUNT: &str = "SELECT id, email, password, created_ms, verified_ms, generation FROM mek_account";
 
 fn account(row: &Row) -> Result<Account, StoreError> {
     let email: String = row.get("email");
@@ -50,6 +50,7 @@ fn account(row: &Row) -> Result<Account, StoreError> {
         password: Hash::parse(&password).map_err(|_| store("a kept password hash doesn't read"))?,
         created_ms: back(row.get("created_ms"))?,
         verified_ms: row.get::<_, Option<i64>>("verified_ms").map(back).transpose()?,
+        generation: back(row.get("generation"))?,
     })
 }
 
@@ -63,15 +64,29 @@ fn session(row: &Row) -> Result<Session, StoreError> {
         agent: row.get("agent"),
         network: row.get("network"),
         cli: row.get("cli"),
+        generation: back(row.get("generation"))?,
     })
 }
 
-const DEVICE: &str = "SELECT digest, user_code, created_ms, network, agent, state, account FROM mek_account_device";
+/// A session, with its account's generation, read in the same statement: a reset between two would say the new one.
+const SESSION: &str = "SELECT digest, account, created_ms, seen_ms, sudo_ms, agent, network, cli, \
+    (SELECT generation FROM mek_account WHERE id = account) AS generation FROM mek_account_session";
+
+const DEVICE: &str = "SELECT digest, user_code, created_ms, network, agent, state, account, \
+    (SELECT generation FROM mek_account WHERE id = account) AS generation FROM mek_account_device";
+
+/// Waits for a reset of the account's password under way, then refuses if `generation` is no longer the account's. It
+/// stays so until the transaction ends.
+async fn still(tx: &Transaction<'_>, account: &str, generation: u64) -> Result<(), StoreError> {
+    let row = tx.query_opt("SELECT generation FROM mek_account WHERE id = $1 FOR SHARE", &[&account]).await.map_err(store)?;
+    let now: i64 = row.ok_or_else(|| store(format!("no account {account}")))?.get("generation");
+    if back(now)? == generation { Ok(()) } else { Err(StoreError::Superseded) }
+}
 
 fn grant_columns(grant: &Grant) -> (&'static str, Option<&str>) {
     match grant {
         Grant::Waiting => ("waiting", None),
-        Grant::Approved(account) => ("approved", Some(account.as_str())),
+        Grant::Approved { account, .. } => ("approved", Some(account.as_str())),
         Grant::Denied => ("denied", None),
     }
 }
@@ -81,7 +96,7 @@ fn device(row: &Row) -> Result<DeviceGrant, StoreError> {
     let account: Option<String> = row.get("account");
     let grant = match (state.as_str(), account) {
         ("waiting", _) => Grant::Waiting,
-        ("approved", Some(account)) => Grant::Approved(account),
+        ("approved", Some(account)) => Grant::Approved { account, generation: back(row.get("generation"))? },
         ("denied", _) => Grant::Denied,
         _ => return Err(store("a kept sign-in's state doesn't read")),
     };
@@ -108,6 +123,11 @@ fn passkey(row: &Row) -> Result<Passkey, StoreError> {
         created_ms: back(row.get("created_ms"))?,
         used_ms: row.get::<_, Option<i64>>("used_ms").map(back).transpose()?,
     })
+}
+
+fn mail_token(row: &Row, purpose: Purpose) -> Result<MailToken, StoreError> {
+    let created_ms = back(row.get("created_ms"))?;
+    Ok(MailToken { digest: Digest::stored(row.get("digest")), account: row.get("account"), purpose, created_ms })
 }
 
 fn role(name: &str) -> Result<Role, StoreError> {
@@ -143,9 +163,9 @@ impl Store for PgStore {
             let client = self.pool.get().await.map_err(store)?;
             let made = client
                 .execute(
-                    "INSERT INTO mek_account (id, email, password, created_ms, verified_ms) VALUES ($1, $2, $3, $4, $5) \
+                    "INSERT INTO mek_account (id, email, password, created_ms, verified_ms, generation) VALUES ($1, $2, $3, $4, $5, $6) \
                      ON CONFLICT DO NOTHING",
-                    &[&a.id, &a.email.as_str(), &a.password.as_str(), &ms(a.created_ms)?, &verified],
+                    &[&a.id, &a.email.as_str(), &a.password.as_str(), &ms(a.created_ms)?, &verified, &ms(a.generation)?],
                 )
                 .await
                 .map_err(store)?;
@@ -169,29 +189,35 @@ impl Store for PgStore {
         })
     }
 
-    fn set_password<'a>(&'a self, id: &'a str, hash: &'a Hash) -> BoxFut<'a, Result<(), StoreError>> {
+    fn set_password<'a>(&'a self, id: &'a str, hash: &'a Hash, generation: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
-            client.execute("UPDATE mek_account SET password = $2 WHERE id = $1", &[&id, &hash.as_str()]).await.map_err(store)?;
-            Ok(())
+            let set = "UPDATE mek_account SET password = $2 WHERE id = $1 AND generation = $3";
+            let n = client.execute(set, &[&id, &hash.as_str(), &ms(generation)?]).await.map_err(store)?;
+            if n == 0 { Err(StoreError::Superseded) } else { Ok(()) }
         })
     }
 
-    fn reset<'a>(&'a self, id: &'a str, hash: &'a Hash, at_ms: u64) -> BoxFut<'a, Result<u64, StoreError>> {
+    fn reset<'a>(&'a self, id: &'a str, hash: &'a Hash, link: &'a Digest, at_ms: u64) -> BoxFut<'a, Result<Option<u64>, StoreError>> {
         Box::pin(async move {
             let at = ms(at_ms)?;
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
             let changed = tx
                 .query_opt(
-                    "UPDATE mek_account SET password = $2, verified_ms = LEAST(COALESCE(verified_ms, $3), $3) WHERE id = $1 \
-                     RETURNING verified_ms",
+                    "UPDATE mek_account SET password = $2, verified_ms = LEAST(COALESCE(verified_ms, $3), $3), \
+                     generation = generation + 1 WHERE id = $1 RETURNING verified_ms",
                     &[&id, &hash.as_str(), &at],
                 )
                 .await
                 .map_err(store)?;
-            let Some(row) = changed else { return Ok(0) };
+            let Some(row) = changed else { return Ok(None) };
             let verified: i64 = row.get("verified_ms");
+            let taken = "DELETE FROM mek_account_mail_token WHERE digest = $1 AND account = $2 AND purpose = 'reset'";
+            if tx.execute(taken, &[&link.as_str(), &id]).await.map_err(store)? == 0 {
+                // Used by another reset meanwhile: the transaction is dropped, and with it the change.
+                return Ok(None);
+            }
             for gone in [
                 "DELETE FROM mek_account_session WHERE account = $1",
                 "DELETE FROM mek_account_challenge WHERE account = $1",
@@ -206,44 +232,39 @@ impl Store for PgStore {
                 .await
                 .map_err(store)?;
             tx.commit().await.map_err(store)?;
-            Ok(passkeys)
+            Ok(Some(passkeys))
         })
     }
 
     fn start<'a>(&'a self, s: &'a Session) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(store)?;
-            client
-                .execute(
-                    "INSERT INTO mek_account_session (digest, account, created_ms, seen_ms, sudo_ms, agent, network, cli) \
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            still(&tx, &s.account, s.generation).await?;
+            tx.execute(
+                "INSERT INTO mek_account_session (digest, account, created_ms, seen_ms, sudo_ms, agent, network, cli) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                    &[
-                        &s.digest.as_str(),
-                        &s.account,
-                        &ms(s.created_ms)?,
-                        &ms(s.seen_ms)?,
-                        &s.sudo_ms.map(ms).transpose()?,
-                        &s.agent,
-                        &s.network,
-                        &s.cli,
-                    ],
-                )
-                .await
-                .map_err(store)?;
-            Ok(())
+                &[
+                    &s.digest.as_str(),
+                    &s.account,
+                    &ms(s.created_ms)?,
+                    &ms(s.seen_ms)?,
+                    &s.sudo_ms.map(ms).transpose()?,
+                    &s.agent,
+                    &s.network,
+                    &s.cli,
+                ],
+            )
+            .await
+            .map_err(store)?;
+            tx.commit().await.map_err(store)
         })
     }
 
     fn session<'a>(&'a self, digest: &'a Digest) -> BoxFut<'a, Result<Option<Session>, StoreError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
-            let row = client
-                .query_opt(
-                    "SELECT digest, account, created_ms, seen_ms, sudo_ms, agent, network, cli FROM mek_account_session WHERE digest = $1",
-                    &[&digest.as_str()],
-                )
-                .await
-                .map_err(store)?;
+            let row = client.query_opt(&format!("{SESSION} WHERE digest = $1"), &[&digest.as_str()]).await.map_err(store)?;
             row.as_ref().map(session).transpose()
         })
     }
@@ -330,10 +351,12 @@ impl Store for PgStore {
         step: u64,
         at_ms: u64,
         recovery: &'a [Digest],
+        generation: u64,
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
+            still(&tx, account, generation).await?;
             tx.execute(
                 "INSERT INTO mek_account_totp (account, sealed, pending, last_step, enabled_ms) VALUES ($1, $2, NULL, $3, $4) \
                  ON CONFLICT (account) DO UPDATE SET sealed = EXCLUDED.sealed, pending = NULL, last_step = EXCLUDED.last_step, \
@@ -367,20 +390,22 @@ impl Store for PgStore {
         })
     }
 
-    fn disable_two_factor<'a>(&'a self, account: &'a str) -> BoxFut<'a, Result<(), StoreError>> {
+    fn disable_two_factor<'a>(&'a self, account: &'a str, generation: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
+            still(&tx, account, generation).await?;
             tx.execute("DELETE FROM mek_account_totp WHERE account = $1", &[&account]).await.map_err(store)?;
             tx.execute("DELETE FROM mek_account_recovery WHERE account = $1", &[&account]).await.map_err(store)?;
             tx.commit().await.map_err(store)
         })
     }
 
-    fn set_recovery<'a>(&'a self, account: &'a str, codes: &'a [Digest]) -> BoxFut<'a, Result<(), StoreError>> {
+    fn set_recovery<'a>(&'a self, account: &'a str, codes: &'a [Digest], generation: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
+            still(&tx, account, generation).await?;
             tx.execute("DELETE FROM mek_account_recovery WHERE account = $1", &[&account]).await.map_err(store)?;
             for code in codes {
                 tx.execute("INSERT INTO mek_account_recovery (account, digest) VALUES ($1, $2)", &[&account, &code.as_str()])
@@ -413,15 +438,16 @@ impl Store for PgStore {
 
     fn challenge<'a>(&'a self, c: &'a Challenge) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(store)?;
-            client
-                .execute(
-                    "INSERT INTO mek_account_challenge (digest, account, created_ms) VALUES ($1, $2, $3)",
-                    &[&c.digest.as_str(), &c.account, &ms(c.created_ms)?],
-                )
-                .await
-                .map_err(store)?;
-            Ok(())
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            still(&tx, &c.account, c.generation).await?;
+            tx.execute(
+                "INSERT INTO mek_account_challenge (digest, account, created_ms) VALUES ($1, $2, $3)",
+                &[&c.digest.as_str(), &c.account, &ms(c.created_ms)?],
+            )
+            .await
+            .map_err(store)?;
+            tx.commit().await.map_err(store)
         })
     }
 
@@ -429,11 +455,20 @@ impl Store for PgStore {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
             let row = client
-                .query_opt("DELETE FROM mek_account_challenge WHERE digest = $1 RETURNING digest, account, created_ms", &[&digest.as_str()])
+                .query_opt(
+                    "DELETE FROM mek_account_challenge WHERE digest = $1 RETURNING digest, account, created_ms, \
+                     (SELECT generation FROM mek_account WHERE id = account) AS generation",
+                    &[&digest.as_str()],
+                )
                 .await
                 .map_err(store)?;
             row.map(|r| {
-                Ok(Challenge { digest: Digest::stored(r.get("digest")), account: r.get("account"), created_ms: back(r.get("created_ms"))? })
+                Ok(Challenge {
+                    digest: Digest::stored(r.get("digest")),
+                    account: r.get("account"),
+                    created_ms: back(r.get("created_ms"))?,
+                    generation: back(r.get("generation"))?,
+                })
             })
             .transpose()
         })
@@ -464,6 +499,15 @@ impl Store for PgStore {
         })
     }
 
+    fn find_mail_token<'a>(&'a self, digest: &'a Digest, purpose: Purpose) -> BoxFut<'a, Result<Option<MailToken>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let find = "SELECT digest, account, created_ms FROM mek_account_mail_token WHERE digest = $1 AND purpose = $2";
+            let row = client.query_opt(find, &[&digest.as_str(), &purpose.as_str()]).await.map_err(store)?;
+            row.map(|r| mail_token(&r, purpose)).transpose()
+        })
+    }
+
     fn take_mail_token<'a>(&'a self, digest: &'a Digest, purpose: Purpose) -> BoxFut<'a, Result<Option<MailToken>, StoreError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
@@ -474,15 +518,7 @@ impl Store for PgStore {
                 )
                 .await
                 .map_err(store)?;
-            row.map(|r| {
-                Ok(MailToken {
-                    digest: Digest::stored(r.get("digest")),
-                    account: r.get("account"),
-                    purpose,
-                    created_ms: back(r.get("created_ms"))?,
-                })
-            })
-            .transpose()
+            row.map(|r| mail_token(&r, purpose)).transpose()
         })
     }
 
@@ -523,11 +559,13 @@ impl Store for PgStore {
         })
     }
 
-    fn add_passkey<'a>(&'a self, p: &'a Passkey) -> BoxFut<'a, Result<(), StoreError>> {
+    fn add_passkey<'a>(&'a self, p: &'a Passkey, generation: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let used = p.used_ms.map(ms).transpose()?;
-            let client = self.pool.get().await.map_err(store)?;
-            let made = client
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            still(&tx, &p.account, generation).await?;
+            let made = tx
                 .execute(
                     "INSERT INTO mek_account_passkey (id, account, public_key, counter, name, created_ms, used_ms) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
@@ -535,7 +573,7 @@ impl Store for PgStore {
                 )
                 .await
                 .map_err(store)?;
-            if made == 0 { Err(StoreError::Taken) } else { Ok(()) }
+            if made == 0 { Err(StoreError::Taken) } else { tx.commit().await.map_err(store) }
         })
     }
 
@@ -624,11 +662,7 @@ impl Store for PgStore {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
             let rows = client
-                .query(
-                    "SELECT digest, account, created_ms, seen_ms, sudo_ms, agent, network, cli FROM mek_account_session \
-                     WHERE account = $1 ORDER BY created_ms DESC, digest",
-                    &[&account],
-                )
+                .query(&format!("{SESSION} WHERE account = $1 ORDER BY created_ms DESC, digest"), &[&account])
                 .await
                 .map_err(store)?;
             rows.iter().map(session).collect()
@@ -752,9 +786,13 @@ impl Store for PgStore {
 
     fn device_decide<'a>(&'a self, user_code: &'a str, grant: &'a Grant, stale_before_ms: u64) -> BoxFut<'a, Result<bool, StoreError>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(store)?;
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            if let Grant::Approved { account, generation } = grant {
+                still(&tx, account, *generation).await?;
+            }
             let (state, account) = grant_columns(grant);
-            let n = client
+            let n = tx
                 .execute(
                     "UPDATE mek_account_device SET state = $2, account = $3 \
                      WHERE user_code = $1 AND created_ms >= $4 AND state = 'waiting'",
@@ -762,6 +800,7 @@ impl Store for PgStore {
                 )
                 .await
                 .map_err(store)?;
+            tx.commit().await.map_err(store)?;
             Ok(n > 0)
         })
     }
@@ -774,7 +813,8 @@ impl Store for PgStore {
             let taken = client
                 .query_opt(
                     "DELETE FROM mek_account_device WHERE digest = $1 AND created_ms >= $2 AND state <> 'waiting' \
-                     RETURNING digest, user_code, created_ms, network, agent, state, account",
+                     RETURNING digest, user_code, created_ms, network, agent, state, account, \
+                     (SELECT generation FROM mek_account WHERE id = account) AS generation",
                     &[&digest.as_str(), &since],
                 )
                 .await

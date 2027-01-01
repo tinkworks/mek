@@ -6,10 +6,15 @@ use crate::api::{CHECK, Error, InstallationApi, Pull, Sha};
 use crate::lock::{Conclusion, JUDGE, Verdict};
 use crate::pipeline::{self, VERDICT};
 use crate::queue::{Job, Kind};
-use crate::stages::Stages;
+use crate::stages::{self, Stages};
 use crate::time;
 use mek_core::retry::Sleeper;
-use mek_runs::{RunId, Timing};
+use mek_runs::{RunId, Timing, Trace};
+use std::time::Duration;
+
+/// How long a look waits for the store to take its traces: some round trips to the database, and no more, as nobody needs
+/// them for a verdict.
+pub(super) const KEEP_LIMIT: Duration = Duration::from_millis(500);
 
 /// Posts the check unless the newest of its name has this id and nobody asked for it `again`. `None` if it is there.
 pub(super) async fn post_once(
@@ -36,7 +41,7 @@ impl<S: Sleeper> Worker<S> {
     ///
     /// Another mek can post its answer between that question and this check. Then it looks at the pull request
     /// once more, which puts an answer back on top.
-    pub(super) async fn give_up(&self, job: &Job, number: u64) -> Result<bool, Error> {
+    pub(super) async fn give_up(&self, job: &Job, number: u64, stages: &Stages) -> Result<bool, Error> {
         let github = self.github.installation(job.installation, &job.repository).await?;
         let pull = github.pull(number).await?;
         if !pull.open || !pull.into_default {
@@ -59,7 +64,7 @@ impl<S: Sleeper> Worker<S> {
         github.post_check(&pull.head, name, &id, &verdict, receipt(job)).await?;
         let others: Vec<String> = github.all_checks(&pull.head, name).await?.into_iter().filter(|other| *other != id).collect();
         if !others.is_empty() && self.answers_now(job, &pull.head, &others).await? {
-            self.attempts(job, number).await?;
+            self.attempts(job, number, stages).await?;
         }
         Ok(true)
     }
@@ -102,7 +107,7 @@ impl<S: Sleeper> Worker<S> {
     ///
     /// For a merge group, push-to-verdict is from when the queue made the group's commit, and its metrics are the
     /// queue's own, apart from the pull requests'.
-    pub(super) async fn record_verdict(&self, job: &Job, run: RunId, mut timing: Timing, stages: &Stages) {
+    pub(super) async fn record_verdict(&self, job: &Job, run: RunId, mut timing: Timing, trace: Option<&Trace>) {
         let (kind, start) = match &job.kind {
             Kind::Pull(pull) => ("pull", pull.push_time),
             Kind::Group(group) => ("group", group.made),
@@ -123,12 +128,45 @@ impl<S: Sleeper> Worker<S> {
                     if let Some(calls) = timing.api_calls {
                         metrics.observe_api_calls(kind, calls);
                     }
-                    let trace = stages.observe(metrics, &*self.clock);
-                    tracing::info!(run, trace = %trace, "push to verdict");
+                    if let Some(trace) = trace {
+                        stages::observe_parts(metrics, trace);
+                        tracing::info!(run, %trace, "push to verdict");
+                    }
                 }
             }
             Ok(false) => {}
             Err(error) => tracing::warn!(run, %error, "could not record a run's timing"),
+        }
+    }
+
+    /// Keeps where the time of each finished attempt at a run went, and observes its spans. Best effort, as the timing,
+    /// and only for [`KEEP_LIMIT`]: the job keeps its place meanwhile, and a newer push of its pull request waits for it.
+    /// What the store hasn't taken by then is dropped, not tried again.
+    pub(super) async fn keep_traces(&self, stages: &Stages) {
+        let kept = |trace: &Trace| {
+            stages.kept();
+            if let Some(metrics) = &self.metrics {
+                stages::observe(metrics, trace);
+            }
+        };
+        let writes = async {
+            while let Some((run, trace)) = stages.unkept() {
+                if let Err(error) = self.runs.record_trace(run, &trace).await {
+                    tracing::warn!(run, %error, "could not keep a run's trace");
+                }
+                kept(&trace);
+            }
+        };
+        tokio::select! {
+            // The store first: one that answers at once starts no timer.
+            biased;
+            () = writes => {}
+            () = async { self.retry.sleeper().sleep(KEEP_LIMIT).await } => {
+                while let Some((run, trace)) = stages.unkept() {
+                    tracing::warn!(run, "the store took too long: a run's trace is dropped");
+                    kept(&trace);
+                }
+            }
         }
     }
 }

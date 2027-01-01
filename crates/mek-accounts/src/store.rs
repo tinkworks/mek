@@ -27,6 +27,9 @@ pub struct Account {
     pub created_ms: u64,
     /// When the address was shown to receive mail. `None` until then.
     pub verified_ms: Option<u64>,
+    /// How many times its password was reset by a mailed link. What a person proved before the latest ([`Session`],
+    /// [`Challenge`], an approval) has an earlier one, and a write that names it is [`StoreError::Superseded`].
+    pub generation: u64,
 }
 
 /// A signed-in browser or device.
@@ -47,14 +50,19 @@ pub struct Session {
     /// Whether the command line holds it (`mek auth login`), as a bearer token. A browser's cookie never
     /// carries one, so it can't change the account.
     pub cli: bool,
+    /// The account's [`Account::generation`], read with the session: a reset ends every session.
+    pub generation: u64,
 }
 
 /// Where a command line's sign-in stands (RFC 8628).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Grant {
     Waiting,
-    /// The account's person approved it.
-    Approved(String),
+    /// The account's person approved it, at this [`Account::generation`].
+    Approved {
+        account: String,
+        generation: u64,
+    },
     Denied,
 }
 
@@ -160,6 +168,8 @@ pub struct Challenge {
     pub digest: Digest,
     pub account: String,
     pub created_ms: u64,
+    /// The account's [`Account::generation`], read with the challenge: a reset ends every one.
+    pub generation: u64,
 }
 
 /// What a link mailed to a person does.
@@ -247,11 +257,17 @@ pub enum StoreError {
     /// Another account has the address.
     #[error("the address has an account")]
     Taken,
+    /// The account's password was reset after the proof the write goes by. Nothing was written.
+    #[error("the account's password was reset meanwhile")]
+    Superseded,
     #[error("accounts store: {0}")]
     Store(String),
 }
 
 /// Where accounts and sessions are kept. A session goes with its account.
+///
+/// A write that names a generation (its own argument, or its record's) is [`StoreError::Superseded`] unless it is the
+/// account's: checked with the write, one at a time with [`Store::reset`].
 pub trait Store: Send + Sync {
     /// Keeps a new account; [`StoreError::Taken`] if its address has one.
     fn create<'a>(&'a self, account: &'a Account) -> BoxFut<'a, Result<(), StoreError>>;
@@ -260,13 +276,14 @@ pub trait Store: Send + Sync {
 
     fn by_id<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<Account>, StoreError>>;
 
-    /// Replaces an account's password hash (a new password, or a stronger hash of the same).
-    fn set_password<'a>(&'a self, id: &'a str, hash: &'a Hash) -> BoxFut<'a, Result<(), StoreError>>;
+    /// Replaces an account's password hash with a stronger one of the same password.
+    fn set_password<'a>(&'a self, id: &'a str, hash: &'a Hash, generation: u64) -> BoxFut<'a, Result<(), StoreError>>;
 
-    /// A password reset by a mailed link at `at_ms`, all at once: the new hash, the address verified, and every session,
-    /// sign-in waiting for a code, passkey challenge, approved command line and reset link of the account gone, with the
-    /// passkeys added before its address was verified. Answers how many passkeys went.
-    fn reset<'a>(&'a self, id: &'a str, hash: &'a Hash, at_ms: u64) -> BoxFut<'a, Result<u64, StoreError>>;
+    /// A password reset at `at_ms` by the mailed link `link`, all at once: the new hash, the address verified, the next
+    /// generation, and every session, sign-in waiting for a code, passkey challenge, approved command line and reset link
+    /// of the account gone, with the passkeys added before its address was verified. Answers how many passkeys went, or
+    /// `None`, with nothing changed, if the link isn't there any more.
+    fn reset<'a>(&'a self, id: &'a str, hash: &'a Hash, link: &'a Digest, at_ms: u64) -> BoxFut<'a, Result<Option<u64>, StoreError>>;
 
     fn start<'a>(&'a self, session: &'a Session) -> BoxFut<'a, Result<(), StoreError>>;
 
@@ -299,6 +316,7 @@ pub trait Store: Send + Sync {
         step: u64,
         at_ms: u64,
         recovery: &'a [Digest],
+        generation: u64,
     ) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Accepts a code's step if it is later than the last accepted, at once, so two sign-ins racing
@@ -306,10 +324,10 @@ pub trait Store: Send + Sync {
     fn use_step<'a>(&'a self, account: &'a str, step: u64) -> BoxFut<'a, Result<bool, StoreError>>;
 
     /// Turns two-factor off: the secrets and the recovery codes go.
-    fn disable_two_factor<'a>(&'a self, account: &'a str) -> BoxFut<'a, Result<(), StoreError>>;
+    fn disable_two_factor<'a>(&'a self, account: &'a str, generation: u64) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Replaces the recovery codes.
-    fn set_recovery<'a>(&'a self, account: &'a str, codes: &'a [Digest]) -> BoxFut<'a, Result<(), StoreError>>;
+    fn set_recovery<'a>(&'a self, account: &'a str, codes: &'a [Digest], generation: u64) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Uses a recovery code: answers whether it was one, and it is gone either way.
     fn use_recovery<'a>(&'a self, account: &'a str, code: &'a Digest) -> BoxFut<'a, Result<bool, StoreError>>;
@@ -327,6 +345,9 @@ pub trait Store: Send + Sync {
 
     fn mail_token<'a>(&'a self, token: &'a MailToken) -> BoxFut<'a, Result<(), StoreError>>;
 
+    /// A mailed link's token of `purpose`, left where it is.
+    fn find_mail_token<'a>(&'a self, digest: &'a Digest, purpose: Purpose) -> BoxFut<'a, Result<Option<MailToken>, StoreError>>;
+
     /// Takes a mailed link's token of `purpose`: it is gone after this. One of another purpose stays.
     fn take_mail_token<'a>(&'a self, digest: &'a Digest, purpose: Purpose) -> BoxFut<'a, Result<Option<MailToken>, StoreError>>;
 
@@ -341,7 +362,7 @@ pub trait Store: Send + Sync {
     fn set_term<'a>(&'a self, account: &'a str, term: Term) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Keeps a new passkey; [`StoreError::Taken`] if its credential id is kept already.
-    fn add_passkey<'a>(&'a self, passkey: &'a Passkey) -> BoxFut<'a, Result<(), StoreError>>;
+    fn add_passkey<'a>(&'a self, passkey: &'a Passkey, generation: u64) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// An account's passkeys, oldest first.
     fn passkeys<'a>(&'a self, account: &'a str) -> BoxFut<'a, Result<Vec<Passkey>, StoreError>>;
@@ -445,6 +466,15 @@ struct Mem {
 }
 
 impl Mem {
+    /// Whether `generation` is still the account's.
+    fn still(&self, account: &str, generation: u64) -> Result<(), StoreError> {
+        match self.accounts.get(account) {
+            None => Err(StoreError::Store(format!("no account {account}"))),
+            Some(a) if a.generation != generation => Err(StoreError::Superseded),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Whether the session is there and its account an admin of `tenant`.
     fn is_admin(&self, by: &CliSession, tenant: &str) -> bool {
         self.sessions.get(&by.session).is_some_and(|s| s.account == by.account)
@@ -478,39 +508,43 @@ impl Store for MemStore {
         Box::pin(async move { Ok(lock(&self.inner).accounts.get(id).cloned()) })
     }
 
-    fn set_password<'a>(&'a self, id: &'a str, hash: &'a Hash) -> BoxFut<'a, Result<(), StoreError>> {
+    fn set_password<'a>(&'a self, id: &'a str, hash: &'a Hash, generation: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            if let Some(a) = lock(&self.inner).accounts.get_mut(id) {
+            let mut m = lock(&self.inner);
+            m.still(id, generation)?;
+            if let Some(a) = m.accounts.get_mut(id) {
                 a.password = hash.clone();
             }
             Ok(())
         })
     }
 
-    fn reset<'a>(&'a self, id: &'a str, hash: &'a Hash, at_ms: u64) -> BoxFut<'a, Result<u64, StoreError>> {
+    fn reset<'a>(&'a self, id: &'a str, hash: &'a Hash, link: &'a Digest, at_ms: u64) -> BoxFut<'a, Result<Option<u64>, StoreError>> {
         Box::pin(async move {
             let mut m = lock(&self.inner);
-            let Some(a) = m.accounts.get_mut(id) else { return Ok(0) };
+            if !m.mail_tokens.get(link).is_some_and(|t| t.account == id && t.purpose == Purpose::Reset) {
+                return Ok(None);
+            }
+            let Some(a) = m.accounts.get_mut(id) else { return Ok(None) };
+            a.generation = a.generation.saturating_add(1);
             a.password = hash.clone();
             let verified = a.verified_ms.map_or(at_ms, |was| was.min(at_ms));
             a.verified_ms = Some(verified);
             m.sessions.retain(|_, s| s.account != id);
             m.challenges.retain(|_, c| c.account != id);
             m.passkey_challenges.retain(|_, c| c.account.as_deref() != Some(id));
-            m.devices.retain(|_, d| !matches!(&d.grant, Grant::Approved(account) if account == id));
+            m.devices.retain(|_, d| !matches!(&d.grant, Grant::Approved { account, .. } if account == id));
             m.mail_tokens.retain(|_, t| t.account != id || t.purpose != Purpose::Reset);
             let before = m.passkeys.len();
             m.passkeys.retain(|p| p.account != id || p.created_ms > verified);
-            Ok(u64::try_from(before.saturating_sub(m.passkeys.len())).unwrap_or(u64::MAX))
+            Ok(Some(u64::try_from(before.saturating_sub(m.passkeys.len())).unwrap_or(u64::MAX)))
         })
     }
 
     fn start<'a>(&'a self, session: &'a Session) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut m = lock(&self.inner);
-            if !m.accounts.contains_key(&session.account) {
-                return Err(StoreError::Store(format!("no account {}", session.account)));
-            }
+            m.still(&session.account, session.generation)?;
             m.sessions.insert(session.digest.clone(), session.clone());
             Ok(())
         })
@@ -572,9 +606,11 @@ impl Store for MemStore {
         step: u64,
         at_ms: u64,
         recovery: &'a [Digest],
+        generation: u64,
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut m = lock(&self.inner);
+            m.still(account, generation)?;
             m.totp.insert(
                 account.to_owned(),
                 TotpState { sealed: Some(sealed.to_vec()), pending: None, last_step: Some(step), enabled_ms: Some(at_ms) },
@@ -596,18 +632,21 @@ impl Store for MemStore {
         })
     }
 
-    fn disable_two_factor<'a>(&'a self, account: &'a str) -> BoxFut<'a, Result<(), StoreError>> {
+    fn disable_two_factor<'a>(&'a self, account: &'a str, generation: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut m = lock(&self.inner);
+            m.still(account, generation)?;
             m.totp.remove(account);
             m.recovery.remove(account);
             Ok(())
         })
     }
 
-    fn set_recovery<'a>(&'a self, account: &'a str, codes: &'a [Digest]) -> BoxFut<'a, Result<(), StoreError>> {
+    fn set_recovery<'a>(&'a self, account: &'a str, codes: &'a [Digest], generation: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            lock(&self.inner).recovery.insert(account.to_owned(), codes.to_vec());
+            let mut m = lock(&self.inner);
+            m.still(account, generation)?;
+            m.recovery.insert(account.to_owned(), codes.to_vec());
             Ok(())
         })
     }
@@ -628,7 +667,9 @@ impl Store for MemStore {
 
     fn challenge<'a>(&'a self, challenge: &'a Challenge) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            lock(&self.inner).challenges.insert(challenge.digest.clone(), challenge.clone());
+            let mut m = lock(&self.inner);
+            m.still(&challenge.account, challenge.generation)?;
+            m.challenges.insert(challenge.digest.clone(), challenge.clone());
             Ok(())
         })
     }
@@ -655,6 +696,10 @@ impl Store for MemStore {
             m.mail_tokens.insert(token.digest.clone(), token.clone());
             Ok(())
         })
+    }
+
+    fn find_mail_token<'a>(&'a self, digest: &'a Digest, purpose: Purpose) -> BoxFut<'a, Result<Option<MailToken>, StoreError>> {
+        Box::pin(async move { Ok(lock(&self.inner).mail_tokens.get(digest).filter(|t| t.purpose == purpose).cloned()) })
     }
 
     fn take_mail_token<'a>(&'a self, digest: &'a Digest, purpose: Purpose) -> BoxFut<'a, Result<Option<MailToken>, StoreError>> {
@@ -686,12 +731,10 @@ impl Store for MemStore {
         })
     }
 
-    fn add_passkey<'a>(&'a self, passkey: &'a Passkey) -> BoxFut<'a, Result<(), StoreError>> {
+    fn add_passkey<'a>(&'a self, passkey: &'a Passkey, generation: u64) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut m = lock(&self.inner);
-            if !m.accounts.contains_key(&passkey.account) {
-                return Err(StoreError::Store(format!("no account {}", passkey.account)));
-            }
+            m.still(&passkey.account, generation)?;
             if m.passkeys.iter().any(|p| p.id == passkey.id) {
                 return Err(StoreError::Taken);
             }
@@ -825,10 +868,8 @@ impl Store for MemStore {
     fn device_decide<'a>(&'a self, user_code: &'a str, grant: &'a Grant, stale_before_ms: u64) -> BoxFut<'a, Result<bool, StoreError>> {
         Box::pin(async move {
             let mut m = lock(&self.inner);
-            if let Grant::Approved(account) = grant
-                && !m.accounts.contains_key(account)
-            {
-                return Err(StoreError::Store(format!("no account {account}")));
+            if let Grant::Approved { account, generation } = grant {
+                m.still(account, *generation)?;
             }
             let found =
                 m.devices.values_mut().find(|d| d.user_code == user_code && d.created_ms >= stale_before_ms && d.grant == Grant::Waiting);
@@ -925,7 +966,7 @@ impl Store for MemStore {
             m.passkeys.retain(|p| p.account != id);
             m.passkey_challenges.retain(|_, c| c.account.as_deref() != Some(id));
             m.events.retain(|e| e.account != id);
-            m.devices.retain(|_, d| d.grant != Grant::Approved(id.to_owned()));
+            m.devices.retain(|_, d| !matches!(&d.grant, Grant::Approved { account, .. } if account == id));
             let given_up: Vec<TenantRole> = m.roles.extract_if(.., |r| r.account == id).collect();
             for r in given_up {
                 m.role_log.push((r.tenant, RoleChange { account: r.account, role: None, actor: account_name(id), at_ms }));
@@ -957,6 +998,7 @@ pub mod conformance {
             password: Hash::parse(HASH).expect("a hash"),
             created_ms: 1_000,
             verified_ms: None,
+            generation: 0,
         }
     }
 
@@ -971,6 +1013,7 @@ pub mod conformance {
             agent: None,
             network: None,
             cli: false,
+            generation: 0,
         }
     }
 
@@ -990,6 +1033,8 @@ pub mod conformance {
         the_security_log_keeps_recent_entries(store).await;
         wrong_passwords_in_a_row_are_one_entry(store).await;
         a_reset_ends_what_came_before_it(store).await;
+        what_was_proved_before_a_reset_writes_nothing_after(store).await;
+        a_write_racing_a_reset_never_outlives_it(store).await;
         an_account_is_deleted_with_everything_kept_for_it(store).await;
         a_role_is_one_tenants_and_every_change_is_logged(store).await;
         a_change_by_an_account_needs_its_session_and_admin(store).await;
@@ -1010,9 +1055,9 @@ pub mod conformance {
             created_ms: 3_000,
             used_ms: None,
         };
-        store.add_passkey(&passkey("cred-a", "p1a1", 5)).await.expect("add");
-        store.add_passkey(&passkey("cred-z", "p1a1", 0)).await.expect("add");
-        assert_eq!(store.add_passkey(&passkey("cred-a", "p1a2", 0)).await, Err(StoreError::Taken), "an id is one passkey's");
+        store.add_passkey(&passkey("cred-a", "p1a1", 5), 0).await.expect("add");
+        store.add_passkey(&passkey("cred-z", "p1a1", 0), 0).await.expect("add");
+        assert_eq!(store.add_passkey(&passkey("cred-a", "p1a2", 0), 0).await, Err(StoreError::Taken), "an id is one passkey's");
         assert_eq!(store.passkeys("p1a1").await.expect("list").len(), 2);
         assert_eq!(store.passkeys("p1a2").await.expect("list"), []);
         assert_eq!(store.passkey("cred-a").await.expect("read"), Some(passkey("cred-a", "p1a1", 5)));
@@ -1102,7 +1147,7 @@ pub mod conformance {
         let t = store.totp("c4a1").await.expect("totp");
         assert_eq!((t.sealed, t.pending.as_deref()), (None, Some(&b"second"[..])));
         let codes = [Digest::stored("1".repeat(64)), Digest::stored("2".repeat(64))];
-        store.enable_totp("c4a1", b"second", 7, 3_000, &codes).await.expect("enable");
+        store.enable_totp("c4a1", b"second", 7, 3_000, &codes, 0).await.expect("enable");
         let on = store.totp("c4a1").await.expect("totp");
         assert_eq!(on, TotpState { sealed: Some(b"second".to_vec()), pending: None, last_step: Some(7), enabled_ms: Some(3_000) });
         assert_eq!(store.recovery_left("c4a1").await.expect("left"), 2);
@@ -1110,14 +1155,14 @@ pub mod conformance {
         assert!(!store.use_recovery("c4a1", &codes[0]).await.expect("use"), "once");
         assert!(!store.use_recovery("c4a2", &codes[1]).await.expect("use"), "another account's");
         assert_eq!(store.recovery_left("c4a1").await.expect("left"), 1);
-        store.set_recovery("c4a1", &[Digest::stored("3".repeat(64))]).await.expect("set");
+        store.set_recovery("c4a1", &[Digest::stored("3".repeat(64))], 0).await.expect("set");
         assert!(!store.use_recovery("c4a1", &codes[1]).await.expect("use"), "replaced");
         let mut s = session("e", "c4a1");
         store.start(&s).await.expect("start");
         store.sudo(&s.digest, 4_000).await.expect("sudo");
         s.sudo_ms = Some(4_000);
         assert_eq!(store.session(&s.digest).await.expect("session"), Some(s));
-        store.disable_two_factor("c4a1").await.expect("disable");
+        store.disable_two_factor("c4a1", 0).await.expect("disable");
         assert_eq!(store.totp("c4a1").await.expect("totp"), TotpState::default());
         assert_eq!(store.recovery_left("c4a1").await.expect("left"), 0);
     }
@@ -1126,7 +1171,7 @@ pub mod conformance {
     pub async fn a_code_is_accepted_once(store: &dyn Store) {
         store.create(&account("c5a1", "margaret@example.com")).await.expect("create");
         assert!(!store.use_step("c5a1", 10).await.expect("step"), "off");
-        store.enable_totp("c5a1", b"s", 10, 1, &[]).await.expect("enable");
+        store.enable_totp("c5a1", b"s", 10, 1, &[], 0).await.expect("enable");
         assert!(!store.use_step("c5a1", 10).await.expect("step"), "the confirming code's step");
         assert!(store.use_step("c5a1", 11).await.expect("step"));
         assert!(!store.use_step("c5a1", 11).await.expect("step"));
@@ -1135,7 +1180,7 @@ pub mod conformance {
 
     pub async fn a_challenge_is_taken_once(store: &dyn Store) {
         store.create(&account("c6a1", "frances@example.com")).await.expect("create");
-        let c = Challenge { digest: Digest::stored("f".repeat(64)), account: "c6a1".into(), created_ms: 5 };
+        let c = Challenge { digest: Digest::stored("f".repeat(64)), account: "c6a1".into(), created_ms: 5, generation: 0 };
         store.challenge(&c).await.expect("challenge");
         assert_eq!(store.take_challenge(&c.digest).await.expect("take"), Some(c.clone()));
         assert_eq!(store.take_challenge(&c.digest).await.expect("take"), None);
@@ -1159,7 +1204,7 @@ pub mod conformance {
     pub async fn a_password_is_replaced(store: &dyn Store) {
         store.create(&account("c2a1", "alan@example.com")).await.expect("create");
         let other = Hash::parse(OTHER).expect("a hash");
-        store.set_password("c2a1", &other).await.expect("set");
+        store.set_password("c2a1", &other, 0).await.expect("set");
         assert_eq!(store.by_id("c2a1").await.expect("by id").map(|a| a.password), Some(other));
     }
 
@@ -1281,7 +1326,10 @@ pub mod conformance {
             store.create(&account(id, email)).await.expect("create");
             let digest = |kind: &str| Digest::stored(format!("{kind}{letter}").repeat(32));
             store.start(&Session { digest: digest("a"), ..session("a", id) }).await.expect("start");
-            store.challenge(&Challenge { digest: digest("b"), account: id.into(), created_ms: 6_000 }).await.expect("challenge");
+            store
+                .challenge(&Challenge { digest: digest("b"), account: id.into(), created_ms: 6_000, generation: 0 })
+                .await
+                .expect("challenge");
             let asked = PasskeyChallenge { digest: digest("c"), account: Some(id.into()), ceremony: Ceremony::Register, created_ms: 9_000 };
             store.passkey_challenge(&asked, 0).await.expect("challenge");
             let code = format!("code-{letter}");
@@ -1294,7 +1342,7 @@ pub mod conformance {
                 grant: Grant::Waiting,
             };
             store.device_start(&grant, 0).await.expect("start");
-            assert!(store.device_decide(&code, &Grant::Approved(id.into()), 0).await.expect("decide"));
+            assert!(store.device_decide(&code, &Grant::Approved { account: id.into(), generation: 0 }, 0).await.expect("decide"));
             let link = MailToken { digest: digest("e"), account: id.into(), purpose: Purpose::Reset, created_ms: 6_000 };
             store.mail_token(&link).await.expect("keep");
             for created_ms in [4_000, 6_000] {
@@ -1307,14 +1355,18 @@ pub mod conformance {
                     created_ms,
                     used_ms: None,
                 };
-                store.add_passkey(&passkey).await.expect("add");
+                store.add_passkey(&passkey, 0).await.expect("add");
             }
         }
         store.set_verified("z2a1", 5_000).await.expect("verify");
         let other = Hash::parse(OTHER).expect("a hash");
-        assert_eq!(store.reset("z2a1", &other, 7_000).await, Ok(1), "the one from before it was verified");
-        assert_eq!(store.reset("z2a2", &other, 7_000).await, Ok(2), "never verified: both");
-        assert_eq!(store.reset("z2a9", &other, 7_000).await, Ok(0), "no account");
+        let (one, two) = (Digest::stored("e1".repeat(32)), Digest::stored("e2".repeat(32)));
+        assert_eq!(store.reset("z2a3", &other, &one, 7_000).await, Ok(None), "another account's link");
+        assert_eq!(store.find_mail_token(&one, Purpose::Verify).await, Ok(None), "not for that");
+        assert!(store.find_mail_token(&one, Purpose::Reset).await.expect("read").is_some(), "left where it is");
+        assert_eq!(store.reset("z2a1", &other, &one, 7_000).await, Ok(Some(1)), "the one from before it was verified");
+        assert_eq!(store.reset("z2a1", &other, &one, 7_000).await, Ok(None), "once");
+        assert_eq!(store.reset("z2a2", &other, &two, 7_000).await, Ok(Some(2)), "never verified: both");
         for (id, letter, verified_ms, reset, kept) in [
             ("z2a1", "1", Some(5_000), true, &["z2a1-6000"][..]),
             ("z2a2", "2", Some(7_000), true, &[]),
@@ -1322,7 +1374,7 @@ pub mod conformance {
         ] {
             let digest = |kind: &str| Digest::stored(format!("{kind}{letter}").repeat(32));
             let a = store.by_id(id).await.expect("read").expect("there");
-            assert_eq!((a.verified_ms, a.password == other), (verified_ms, reset), "{id}");
+            assert_eq!((a.verified_ms, a.password == other, a.generation), (verified_ms, reset, u64::from(reset)), "{id}");
             let passkeys = store.passkeys(id).await.expect("list");
             assert_eq!(passkeys.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), kept, "{id}");
             assert_eq!(store.session(&digest("a")).await.expect("session").is_none(), reset, "{id}");
@@ -1330,6 +1382,109 @@ pub mod conformance {
             assert_eq!(store.take_passkey_challenge(&digest("c")).await.expect("take").is_none(), reset, "{id}");
             assert_eq!(store.device_poll(&digest("d"), 0).await.expect("poll").is_none(), reset, "{id}");
             assert_eq!(store.take_mail_token(&digest("e"), Purpose::Reset).await.expect("take").is_none(), reset, "{id}");
+        }
+    }
+
+    /// Resets the password of `id` by a new link.
+    async fn reset(store: &dyn Store, id: &str, n: u64) {
+        let link = MailToken { digest: Digest::stored(format!("{n:064}")), account: id.into(), purpose: Purpose::Reset, created_ms: 1 };
+        store.mail_token(&link).await.expect("keep");
+        let gone = store.reset(id, &Hash::parse(OTHER).expect("a hash"), &link.digest, 7_000).await.expect("reset");
+        assert!(gone.is_some(), "the link was there");
+    }
+
+    fn a_passkey(id: &str, account: &str) -> Passkey {
+        let key = PublicKey::Ed25519(vec![7; 32]);
+        Passkey { id: id.into(), account: account.into(), key, counter: 0, name: "laptop".into(), created_ms: 1_000, used_ms: None }
+    }
+
+    fn a_device(code: &str) -> super::DeviceGrant {
+        super::DeviceGrant {
+            digest: Digest::stored(code.repeat(8)),
+            user_code: code.into(),
+            created_ms: 30_000,
+            network: "192.0.2.9".into(),
+            agent: None,
+            grant: super::Grant::Waiting,
+        }
+    }
+
+    /// Every write that goes by an earlier proof is refused once the password was reset; one at the new generation isn't.
+    pub async fn what_was_proved_before_a_reset_writes_nothing_after(store: &dyn Store) {
+        use super::Grant;
+        let id = "g1a1";
+        store.create(&account(id, "gen-1@example.com")).await.expect("create");
+        store.enable_totp(id, b"kept", 1, 1, &[Digest::stored("4".repeat(64))], 0).await.expect("enable");
+        store.device_start(&a_device("gen-dev1"), 0).await.expect("start");
+        reset(store, id, 9_001).await;
+        let (s, mine) = (session("m", id), Digest::stored("n".repeat(64)));
+        let c = Challenge { digest: mine.clone(), account: id.into(), created_ms: 5, generation: 0 };
+        let approved = |generation| Grant::Approved { account: id.into(), generation };
+        let old = Hash::parse(HASH).expect("a hash");
+        let refused = Err(StoreError::Superseded);
+        assert_eq!(store.start(&s).await, refused);
+        assert_eq!(store.challenge(&c).await, refused);
+        assert_eq!(store.add_passkey(&a_passkey("gen-1", id), 0).await, refused);
+        assert_eq!(store.set_password(id, &old, 0).await, refused);
+        assert_eq!(store.enable_totp(id, b"other", 2, 2, &[], 0).await, refused);
+        assert_eq!(store.disable_two_factor(id, 0).await, refused);
+        assert_eq!(store.set_recovery(id, &[], 0).await, refused);
+        assert_eq!(store.device_decide("gen-dev1", &approved(0), 0).await, Err(StoreError::Superseded));
+
+        assert_eq!(store.session(&s.digest).await, Ok(None));
+        assert_eq!(store.take_challenge(&mine).await, Ok(None));
+        assert_eq!(store.passkeys(id).await, Ok(vec![]));
+        assert_ne!(store.by_id(id).await.expect("read").expect("there").password, old);
+        assert_eq!(store.totp(id).await.expect("totp").sealed.as_deref(), Some(&b"kept"[..]));
+        assert_eq!(store.recovery_left(id).await, Ok(1));
+        assert_eq!(store.device_by_code("gen-dev1", 0).await.expect("read").map(|d| d.grant), Some(Grant::Waiting));
+
+        // A record read back says the generation it is of.
+        let (s, c) = (Session { generation: 1, ..s }, Challenge { generation: 1, ..c });
+        store.start(&s).await.expect("start");
+        assert_eq!(store.session(&s.digest).await, Ok(Some(s.clone())));
+        assert_eq!(store.sessions(id).await, Ok(vec![s]));
+        store.challenge(&c).await.expect("challenge");
+        assert_eq!(store.take_challenge(&mine).await, Ok(Some(c)));
+        store.add_passkey(&a_passkey("gen-1", id), 1).await.expect("add");
+        store.set_password(id, &old, 1).await.expect("set");
+        assert_eq!(store.device_decide("gen-dev1", &approved(1), 0).await, Ok(true));
+        assert_eq!(store.device_by_code("gen-dev1", 0).await.expect("read").map(|d| d.grant), Some(approved(1)));
+        let polled = store.device_poll(&a_device("gen-dev1").digest, 0).await.expect("poll");
+        assert_eq!(polled.map(|d| d.grant), Some(approved(1)));
+    }
+
+    /// Writes at the same time as a reset: each is refused, or is gone with the rest. Whichever comes first, nothing of
+    /// before the reset is left.
+    pub async fn a_write_racing_a_reset_never_outlives_it(store: &dyn Store) {
+        use super::Grant;
+        let id = "g2a1";
+        store.create(&account(id, "gen-2@example.com")).await.expect("create");
+        let old = Hash::parse(HASH).expect("a hash");
+        for round in 0..20_u64 {
+            let s = Session { generation: round, ..session("o", id) };
+            let c = Challenge { digest: Digest::stored("o".repeat(64)), account: id.into(), created_ms: 5, generation: round };
+            let (passkey, code) = (a_passkey("gen-2", id), format!("gen-r{round:03}"));
+            store.device_start(&a_device(&code), 0).await.expect("start");
+            let approved = Grant::Approved { account: id.into(), generation: round };
+            let (started, asked, added, set, decided, ()) = tokio::join!(
+                store.start(&s),
+                store.challenge(&c),
+                store.add_passkey(&passkey, round),
+                store.set_password(id, &old, round),
+                store.device_decide(&code, &approved, 0),
+                reset(store, id, round),
+            );
+            for written in [started, asked, added, set, decided.map(|_| ())] {
+                assert!(matches!(written, Ok(()) | Err(StoreError::Superseded)), "round {round}: {written:?}");
+            }
+            let a = store.by_id(id).await.expect("read").expect("there");
+            assert_eq!((a.generation, a.password.as_str()), (round.saturating_add(1), OTHER), "round {round}");
+            assert_eq!(store.sessions(id).await, Ok(vec![]), "round {round}");
+            assert_eq!(store.take_challenge(&c.digest).await, Ok(None), "round {round}");
+            assert_eq!(store.passkeys(id).await, Ok(vec![]), "round {round}");
+            let left = store.device_by_code(&code, 0).await.expect("read").map(|d| d.grant);
+            assert!(!matches!(left, Some(Grant::Approved { .. })), "round {round}: {left:?}");
         }
     }
 
@@ -1356,7 +1511,7 @@ pub mod conformance {
         let p = Digest::stored("p".repeat(64));
         assert_eq!(store.device_poll(&p, 0).await.expect("poll").map(|g| g.grant), Some(Grant::Waiting), "waiting stays");
         assert!(!store.device_decide("BCDF-GHJK", &Grant::Denied, 2_000).await.expect("decide"), "stale");
-        let approved = Grant::Approved("v8a1".into());
+        let approved = Grant::Approved { account: "v8a1".into(), generation: 0 };
         assert!(store.device_decide("BCDF-GHJK", &approved, 0).await.expect("decide"));
         assert!(!store.device_decide("BCDF-GHJK", &Grant::Denied, 0).await.expect("decide"), "decided once");
         assert_eq!(store.device_poll(&p, 0).await.expect("poll").map(|g| g.grant), Some(approved), "taken");

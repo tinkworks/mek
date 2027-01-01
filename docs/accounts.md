@@ -73,7 +73,9 @@ set up ([Mail](#mail)): `on` for admins only, `open` for anyone ([Who can reach 
   mails the owner. It signs no one in: with two-factor on, the next sign-in still asks for a code, so a
   mailbox alone never opens such an account. A password mek refuses keeps the link for another try. It also ends
   sign-ins waiting for a code and command lines approved but not yet signed in, and removes the passkeys added before
-  the address was verified; the mail says so if there were any.
+  the address was verified; the mail says so if there were any. The reset is one transaction, and it moves the account
+  to its next generation: what is written for an account names the generation its person proved themselves at, and is
+  refused if that is over.
 - **The owner is mailed** of a changed password, two-factor turned on or off, new recovery codes, a
   sign-in from a new browser and a deleted account.
   Every such mail says what to do if it wasn't them.

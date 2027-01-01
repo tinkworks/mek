@@ -14,10 +14,12 @@ mod amounts;
 mod mask;
 mod release;
 mod rerun;
+mod rune_lint;
 mod shared_level;
 mod shell_inputs;
 mod sweep;
 mod together;
+mod traces;
 
 #[test]
 fn git_reads_from_the_host_the_api_belongs_to() {
@@ -25,6 +27,13 @@ fn git_reads_from_the_host_the_api_belongs_to() {
     assert_eq!(git_host("https://api.github.com/"), "https://github.com");
     assert_eq!(git_host("https://ghe.example.com/api/v3"), "https://ghe.example.com");
     assert_eq!(git_host("http://127.0.0.1:9000"), "http://127.0.0.1:9000");
+}
+
+impl<S: Sleeper> Worker<S> {
+    /// A look that nothing stops.
+    async fn look_all(&self, job: &Job) {
+        self.look_until(job, futures_util::future::AbortHandle::new_pair().1).await;
+    }
 }
 
 struct App {
@@ -90,7 +99,7 @@ impl App {
 
     async fn work(&self) {
         while let Some(job) = self.worker.queue.take(false) {
-            self.worker.look(&job).await;
+            self.worker.look_all(&job).await;
         }
     }
 

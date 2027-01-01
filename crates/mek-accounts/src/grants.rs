@@ -195,6 +195,7 @@ mod tests {
             password: Hash::parse("$argon2id$v=19$m=64,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc").expect("a hash"),
             created_ms: 1,
             verified_ms: None,
+            generation: 0,
         };
         store.create(&account).await.expect("create");
         let op = By::Token("user:op".into());
