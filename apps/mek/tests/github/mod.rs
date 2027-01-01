@@ -316,7 +316,7 @@ async fn the_http_client_stops_at_its_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trust_ids_backfill_on_test_backend() {
     use mek_settings::trust::conformance::VersionBefore as _;
-    use mek_settings::trust::{Level, Store as _};
+    use mek_settings::trust::{AccountStore as _, Level, Store as _};
     let Some((db, _pool, trust, _)) = super::trust_on_test_backend().await else { return };
     let name = |text: &str| mek_settings::action::Name::new(text).expect("a name");
     let account = |login: &str, id| mek_settings::trust::conformance::account_with(&name(login), id);

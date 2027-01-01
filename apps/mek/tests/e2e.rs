@@ -3146,7 +3146,7 @@ async fn hold_trust_lock(tx: &mek_db::pg::tokio_postgres::Transaction<'_>, tenan
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_trust_founds_at_once_one_wins_on_test_backend() {
     use mek_settings::action::Name;
-    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    use mek_settings::trust::{AccountStore, ChangeError, Level, Refused, Store};
     let Some((_db, pool, trust, _)) = trust_on_test_backend().await else { return };
     let acme = Name::new("acme").expect("name");
     let mut holder = pool.get().await.expect("conn");
@@ -3173,7 +3173,7 @@ async fn two_trust_founds_at_once_one_wins_on_test_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_trust_undos_at_once_one_wins_on_test_backend() {
     use mek_settings::action::{Name, Principal, State, Store as _};
-    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    use mek_settings::trust::{AccountStore, ChangeError, Level, Refused, Store};
     let Some((_db, pool, trust, actions)) = trust_on_test_backend().await else { return };
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
     trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("found");
@@ -3204,7 +3204,7 @@ async fn two_trust_undos_at_once_one_wins_on_test_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trust_change_and_a_plain_append_at_once_on_test_backend() {
     use mek_settings::action::{self, Action, AppendError, Name, Principal, State, Store as _};
-    use mek_settings::trust::{Level, Store, VERB, target};
+    use mek_settings::trust::{AccountStore, Level, Store, VERB, target};
     let Some((_db, pool, trust, actions)) = trust_on_test_backend().await else { return };
     let actions = Arc::new(actions);
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
@@ -3248,7 +3248,7 @@ async fn a_trust_change_and_a_plain_append_at_once_on_test_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trust_level_from_a_newer_mek_on_test_backend() {
     use mek_settings::action::{Name, Principal};
-    use mek_settings::trust::{ChangeError, Level, Refused, Store};
+    use mek_settings::trust::{AccountStore, ChangeError, Level, Refused, Store};
     let Some((_db, pool, trust, _)) = trust_on_test_backend().await else { return };
     let name = |n: &str| Name::new(n).expect("name");
     let (acme, olive, sam) = (name("acme"), name("olive"), name("sam"));
@@ -4167,7 +4167,7 @@ const PEOPLE_NICK: &str = "e2e-nick-token-cccccccccccccccccccccccccccccccc";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
     use mek_settings::action::{self, Name, Principal, Store as _};
-    use mek_settings::trust::{self, Level, Store as _};
+    use mek_settings::trust::{self, AccountStore as _, Level, Store as _};
     use serde_json::json;
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
     let actions = Arc::new(action::MemStore::new(clock.clone()));
@@ -4248,7 +4248,7 @@ async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vouch_past_the_limit_is_refused_through_the_api() {
     use mek_settings::action::{self, Name, Principal};
-    use mek_settings::trust::{self, Store as _};
+    use mek_settings::trust::{self, AccountStore as _};
     use mek_settings::vouch::{self, MAX_VOUCHES, Project, Statement, Store as _};
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
     let actions = Arc::new(action::MemStore::new(clock.clone()));
@@ -4280,7 +4280,7 @@ async fn a_vouch_past_the_limit_is_refused_through_the_api() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_maintainer_changes_a_level_and_hides_a_report_through_the_api_and_mek() {
     use mek_settings::action::{self, Name, Principal, Store as _};
-    use mek_settings::trust::{self, Level, Store as _};
+    use mek_settings::trust::{self, AccountStore as _, Level, Store as _};
     use serde_json::json;
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
     let actions = Arc::new(action::MemStore::new(clock.clone()));
