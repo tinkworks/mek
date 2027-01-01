@@ -133,13 +133,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
             match ready {
                 Ok(made) => {
-                    let mut note = made.as_ref().map_or_default(room::Made::line);
-                    if slot_for(&spec).is_some() && host.switches_user() {
-                        let (n, moved) = (slot::number(), moved.as_ref());
-                        note.push_str(&slot::line(n, moved, made.as_ref()));
-                        phases.slot = Some(slot::figures(n, moved, made.as_ref()));
-                    }
-                    fetching::say(&tools, note).await;
+                    fetching::say(&tools, found(&spec, &host, moved.as_ref(), made.as_ref(), &mut phases)).await;
                     fetch_with_figures(&spec, &src.join(&spec.workspace), &tools, cache.as_deref(), &mut phases).await.map(|()| src)
                 }
                 Err(e) => Err(e),
@@ -189,16 +183,32 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     }
     drop(proxy);
     phases.run_ms = ms(running.elapsed());
-    if let (Some(on), Some(cache)) = (&mut phases.slot, slot_for(&spec)) {
-        on.free_after = room::space(&cache).map(|s| s.free);
-        if moved.is_some() && matches!(ending, Ending::Passed | Ending::Failed) {
-            let Source::Tarball { commit, .. } = &spec.source;
-            checkout::ended(&cache, commit, &kind);
-        }
-    }
+    left(&spec, &kind, moved.is_some(), ending, &mut phases);
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&host) }).await
+}
+
+/// What the job found on its warm slot, for its log and in `phases` ([`slot`]), with what was dropped for room.
+fn found(spec: &Spec, host: &Host, moved: Option<&slot::Moved>, made: Option<&room::Made>, phases: &mut Phases) -> String {
+    let mut note = made.map_or_default(room::Made::line);
+    if slot_for(spec).is_some() && host.switches_user() {
+        let n = slot::number();
+        note.push_str(&slot::line(n, moved, made));
+        phases.slot = Some(slot::figures(n, moved, made));
+    }
+    note
+}
+
+/// After the command of a job on a warm slot: the free space it left and, when it ran to its end on the slot's checkout
+/// (`moved`), the slot's record of it.
+fn left(spec: &Spec, kind: &str, moved: bool, ending: Ending, phases: &mut Phases) {
+    let (Some(on), Some(cache)) = (&mut phases.slot, slot_for(spec)) else { return };
+    on.free_after = room::space(&cache).map(|s| s.free);
+    if moved && matches!(ending, Ending::Passed | Ending::Failed) {
+        let Source::Tarball { commit, .. } = &spec.source;
+        checkout::ended(&cache, commit, kind);
+    }
 }
 
 /// Hands the source in `src`, the home and, on a slot, its cache to the job's user; `root` is where a job with a handoff has

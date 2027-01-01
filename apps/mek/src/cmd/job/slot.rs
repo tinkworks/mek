@@ -140,9 +140,10 @@ pub(super) fn line(n: Option<u8>, moved: Option<&Moved>, made: Option<&Made>) ->
         }
     }
     if let Some(made) = made {
-        let _ = match made.dropped.is_empty() {
-            true => write!(out, "; nothing dropped for room, {} free", gib(made.after.free)),
-            false => write!(out, "; dropped for room: {}", made.filled()),
+        let _ = if made.dropped.is_empty() {
+            write!(out, "; nothing dropped for room, {} free", gib(made.after.free))
+        } else {
+            write!(out, "; dropped for room: {}", made.filled())
         };
     }
     out.push('\n');

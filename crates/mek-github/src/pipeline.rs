@@ -1201,7 +1201,10 @@ pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<
 
 /// What a job found on its warm slot, which explains its command's time: after the `Time:` line, on the same one.
 fn on_slot(s: &machine::OnSlot) -> String {
-    let gib = |bytes: u64| format!("{}.{} GiB", bytes >> 30, (bytes & ((1 << 30) - 1)) * 10 >> 30);
+    let gib = |bytes: u64| {
+        let tenths = bytes.saturating_mul(10) >> 30;
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    };
     let free = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_owned(), gib);
     let mut parts = vec![s.rewritten.map_or_else(|| "its checkout failed".to_owned(), |n| format!("files rewritten {n}"))];
     if s.rewritten.is_some() {
