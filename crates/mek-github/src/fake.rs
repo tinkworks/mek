@@ -1270,6 +1270,18 @@ impl State {
         Some(ok(&json!({"total_count": listed.len(), name: listed})))
     }
 
+    /// `/contents/<file>?ref=<at>`: a file's bytes, for who asks for them raw.
+    fn contents(&mut self, file: &str, at: &str, headers: &HeaderMap) -> Answered {
+        let file = decoded(file);
+        if file == "Cargo.lock" {
+            self.files_read.push(at.to_owned());
+        }
+        self.reads.push(format!("{file}@{at}"));
+        let raw = headers.get(header::ACCEPT).is_some_and(|v| v == "application/vnd.github.raw+json");
+        let bytes = self.files.get(&(at.to_owned(), file)).filter(|_| raw);
+        bytes.map_or_else(|| refused(StatusCode::NOT_FOUND), |bytes| (StatusCode::OK, HeaderMap::new(), bytes.clone()))
+    }
+
     fn repository(&mut self, method: &Method, path: &str, headers: &HeaderMap, body: Value) -> Answered {
         let missing = || refused(StatusCode::NOT_FOUND);
         if *method == Method::GET
@@ -1343,14 +1355,7 @@ impl State {
             return ok(&json!({"files": files}));
         }
         if let Some((file, at)) = path.strip_prefix("/contents/").and_then(|p| p.split_once("?ref=")) {
-            let file = decoded(file);
-            if file == "Cargo.lock" {
-                self.files_read.push(at.to_owned());
-            }
-            self.reads.push(format!("{file}@{at}"));
-            let raw = headers.get(header::ACCEPT).is_some_and(|v| v == "application/vnd.github.raw+json");
-            let bytes = self.files.get(&(at.to_owned(), file.clone())).filter(|_| raw);
-            return bytes.map_or_else(missing, |bytes| (StatusCode::OK, HeaderMap::new(), bytes.clone()));
+            return self.contents(file, at, headers);
         }
         if let Some(actions) = path.strip_prefix("/actions/") {
             return self.actions(method, actions, headers, &body);

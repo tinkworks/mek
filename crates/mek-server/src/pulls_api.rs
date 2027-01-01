@@ -377,7 +377,7 @@ mod tests {
         assert!(!body.to_string().contains("cents") && !body.to_string().contains("javascript:"), "{body}");
         let checks: wire::PullChecks = serde_json::from_value(body).expect("checks");
         assert_eq!((checks.head, checks.truncated), (sha(1), false));
-        assert_eq!(checks.runs.iter().map(|r| (r.run.what.as_str(), r.jobs.len())).collect::<Vec<_>>(), [("#1", 1)]);
+        assert_eq!(checks.runs.iter().map(|r| (r.run.what.as_str(), r.jobs.len())).collect::<Vec<_>>(), [("gh-1", 1)]);
         let other: Vec<_> = checks.checks.iter().map(|c| (c.name.as_str(), c.conclusion.as_str(), c.url.is_some())).collect();
         assert_eq!(other, [("lint", "timed_out", false), ("build", "running", true)]);
     }

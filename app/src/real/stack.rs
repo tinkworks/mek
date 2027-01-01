@@ -22,9 +22,9 @@ pub(super) fn may_land(stack: &wire::PullStack, number: u64) -> bool {
     stack.hold.is_none() && !layers.is_empty() && layers.iter().all(|layer| layer.hold.is_none())
 }
 
-/// The layers by number, as in "#410, #412 and #415".
+/// The layers by number, as in "gh-410, gh-412 and gh-415".
 pub(super) fn named(numbers: impl IntoIterator<Item = u64>) -> String {
-    let all: Vec<String> = numbers.into_iter().map(|n| format!("#{n}")).collect();
+    let all: Vec<String> = numbers.into_iter().map(|n| format!("gh-{n}")).collect();
     match all.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
@@ -45,7 +45,7 @@ fn layer(repo: &str, one: &wire::StackLayer, me: bool, p: &Pal) -> El {
         "pending" => (Status::Working, "pending"),
         _ => (Status::Idle, "no checks"),
     };
-    let name = format!("#{} {}", one.number, one.title);
+    let name = format!("gh-{} {}", one.number, one.title);
     let line = joined([Some(said.to_owned()), reused(one), Some(format!("head {}", short(&one.head))), Some(format!("on {}", one.base))]);
     let held = one.hold.as_ref().map(|why| format!("Held: {why}."));
     let mut r = row()
@@ -91,7 +91,7 @@ pub(super) fn one(real: &Real, repo: &str, number: u64, stack: &wire::PullStack,
             c = c.child(t(format!("mek pr land {number}"), ui::mono(), p.muted).key("real-land-command"));
         } else {
             let held = named(up_to(stack, number).iter().filter(|l| l.hold.is_some()).map(|l| l.number));
-            c = c.child(note("real-land-held", format!("Up to #{number} they land all at once or not at all. Held: {held}."), p));
+            c = c.child(note("real-land-held", format!("Up to gh-{number} they land all at once or not at all. Held: {held}."), p));
         }
     }
     c.children(act::land(real, repo, number, stack, p))

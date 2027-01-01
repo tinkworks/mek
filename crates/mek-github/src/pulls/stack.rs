@@ -439,11 +439,11 @@ async fn judged(ask: &Ask<'_>, number: u64) -> Result<Stack, Refused> {
     let first = ask.layer(number).await?;
     let into = first.base.repo.default_branch.clone();
     if !first.is_one() {
-        return Ok(held(&into, format!("#{number} isn't an open pull request from a branch of this repository")));
+        return Ok(held(&into, format!("gh-{number} isn't an open pull request from a branch of this repository")));
     }
     let (numbers, forks_above) = match ask.numbers(&first).await? {
         Ok(found) => found,
-        Err(why) => return Ok(held(&into, format!("#{number} is in no stack that can land: {why}"))),
+        Err(why) => return Ok(held(&into, format!("gh-{number} is in no stack that can land: {why}"))),
     };
     // A list doesn't say whether GitHub would merge one: each is read on its own.
     let layers = try_join_all(numbers.iter().map(|number| ask.layer(*number))).await?;

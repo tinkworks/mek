@@ -76,8 +76,18 @@ fn behind(sync: &wire::IssueSync, p: &Pal) -> Option<El> {
     Some(col().key("real-issue-sync").role("status").w_full().py(ui::sp::X1).child(ui::para(why, p.warn)))
 }
 
+/// A blocker, kept as `#12` or `owner/name#12`, as mek shows GitHub's issues: `gh-12` or `owner/name gh-12`.
+fn blocker(kept: &str) -> String {
+    match kept.split_once('#') {
+        Some(("", number)) => format!("gh-{number}"),
+        Some((repository, number)) => format!("{repository} gh-{number}"),
+        None => kept.to_owned(),
+    }
+}
+
 fn waits(issue: &wire::Issue) -> Option<String> {
-    (!issue.blocked_by.is_empty()).then(|| format!("blocked by {}", issue.blocked_by.join(", ")))
+    let blockers: Vec<String> = issue.blocked_by.iter().map(|kept| blocker(kept)).collect();
+    (!blockers.is_empty()).then(|| format!("blocked by {}", blockers.join(", ")))
 }
 
 fn decides(issue: &wire::Issue) -> Option<String> {
@@ -102,7 +112,7 @@ fn issue_row(real: &Real, repo: &str, issue: &wire::Issue, in_milestone: bool, p
         ago(real.now_ms, issue.updated_ms).map(|when| format!("updated {when}")),
     ]);
     let to = Page::Issue { repo: repo.to_owned(), number: issue.number };
-    entry(format!("issue-{}", issue.number), format!("#{} {}", issue.number, issue.title), line, Some(to), p)
+    entry(format!("issue-{}", issue.number), format!("gh-{} {}", issue.number, issue.title), line, Some(to), p)
 }
 
 pub(super) fn list(real: &Real, repo: &str, closed: bool, page: &wire::Issues, p: &Pal) -> El {

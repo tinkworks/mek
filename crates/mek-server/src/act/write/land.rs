@@ -121,7 +121,7 @@ impl Stop {
     /// The answer when nothing was done before it.
     fn response(self, number: u64) -> Response {
         match self {
-            Stop::Held(why) => conflict(wire::STACK_HELD, &format!("#{number}: {why}")),
+            Stop::Held(why) => conflict(wire::STACK_HELD, &format!("gh-{number}: {why}")),
             Stop::Before(error) => why(error, false),
             Stop::Merging(error) => why(error, true),
         }
@@ -147,7 +147,7 @@ impl Act {
             return Err(moved());
         }
         let held: Vec<String> =
-            layers.iter().filter_map(|layer| layer.hold.as_ref().map(|hold| format!("#{}: {hold}", layer.number))).collect();
+            layers.iter().filter_map(|layer| layer.hold.as_ref().map(|hold| format!("gh-{}: {hold}", layer.number))).collect();
         if !held.is_empty() {
             return Err(conflict(wire::STACK_HELD, &held.join("; ")));
         }
@@ -186,7 +186,7 @@ impl Act {
             // The layers that landed skipped main's workflows for a next one that didn't come.
             tracing::warn!(why = stop.said(), number = step.number, landed = landed.layers.len(), "a stack's landing stopped");
             landed.stopped = Some(format!(
-                "#{} didn't land: {}. Look at it: it may be on {into} now. The layers above it are as they were. {into}'s workflows \
+                "gh-{} didn't land: {}. Look at it: it may be on {into} now. The layers above it are as they were. {into}'s workflows \
                  skipped what landed: the next push to {into} checks it.",
                 step.number,
                 stop.said()

@@ -167,6 +167,7 @@ text. A line above says when the copy is unfinished or may be behind GitHub, and
 the issue on GitHub. "Milestones" lists them from GitHub, the least done first, each with its closed share and when it is
 due; one shows its issues. Their addresses are `/app/o/r/issues` (`?state=closed`), `/issues/7`, `/milestones` and
 `/milestones/7`. These only read, as `mek issue list`, `issue view` and `milestone list` will.
+Issues and pull requests here are GitHub's, so issue 12 is shown as `gh-12`: plain numbers are for mek's own issues.
 
 A pull request, its diff and its conversation also act on GitHub as the person looking (`src/real/act.rs`,
 docs/access.md, "Acting as yourself"): who is signed in to GitHub, with "Sign in" and "Sign out"; a comment,

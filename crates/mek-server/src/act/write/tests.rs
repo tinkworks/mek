@@ -424,7 +424,7 @@ async fn a_stack_that_moved_or_is_held_lands_nothing() {
     w.served.github.other_check(json!({"head_sha": sha(2), "name": "lint", "status": "completed", "conclusion": "failure"}));
     let answer = w.post(&land, &asked).await;
     assert_eq!((answer.status, &answer.body["error"]["code"]), (StatusCode::CONFLICT, &json!(wire::STACK_HELD)));
-    assert_eq!(answer.body["error"]["message"], "#2: a check is red");
+    assert_eq!(answer.body["error"]["message"], "gh-2: a check is red");
     assert_eq!(done(&w).len(), 0);
 }
 
@@ -472,7 +472,7 @@ async fn a_landing_that_stops_says_what_landed() {
     let (layers, stopped, going) = landed(&w.post(&wire::pull_land(REPOSITORY, 3), &asked).await);
     assert_eq!((layers, going), (vec![1], false));
     let stopped = stopped.expect("it stopped");
-    assert!(stopped.starts_with("#2 didn't land: GitHub refused: Base can't be changed."), "{stopped}");
+    assert!(stopped.starts_with("gh-2 didn't land: GitHub refused: Base can't be changed."), "{stopped}");
 
     // Nothing landed: a refusal, or nobody knows.
     let w = stacked().await;

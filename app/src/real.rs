@@ -258,7 +258,7 @@ impl Page {
         | Page::Diff { number, .. }
         | Page::Conversation { number, .. } = self
         {
-            up.push(crumb(format!("#{number}"), Page::Pull { repo: repo.clone(), number: *number }));
+            up.push(crumb(format!("gh-{number}"), Page::Pull { repo: repo.clone(), number: *number }));
         }
         if let Page::Diff { number, .. } = self {
             up.push(crumb("Files".to_owned(), Page::Files { repo: repo.clone(), number: *number }));
@@ -1037,15 +1037,15 @@ fn title(page: &Page, load: &Load) -> String {
         (Page::Log { .. }, _) => "Job".to_owned(),
         (Page::Pulls { closed: false, .. }, _) => "Open pull requests".to_owned(),
         (Page::Pulls { closed: true, .. }, _) => "Closed pull requests".to_owned(),
-        (Page::Pull { number, .. }, _) => format!("Pull request #{number}"),
-        (Page::Checks { number, .. }, _) => format!("Checks of #{number}"),
-        (Page::Stack { number, .. }, _) => format!("Stack of #{number}"),
-        (Page::Files { number, .. }, _) => format!("Files of #{number}"),
+        (Page::Pull { number, .. }, _) => format!("Pull request gh-{number}"),
+        (Page::Checks { number, .. }, _) => format!("Checks of gh-{number}"),
+        (Page::Stack { number, .. }, _) => format!("Stack of gh-{number}"),
+        (Page::Files { number, .. }, _) => format!("Files of gh-{number}"),
         (Page::Diff { path, .. }, _) => path.rsplit('/').next().unwrap_or(path).to_owned(),
-        (Page::Conversation { number, .. }, _) => format!("Conversation of #{number}"),
+        (Page::Conversation { number, .. }, _) => format!("Conversation of gh-{number}"),
         (Page::Issues { closed: false, .. }, _) => "Open issues".to_owned(),
         (Page::Issues { closed: true, .. }, _) => "Closed issues".to_owned(),
-        (Page::Issue { number, .. }, _) => format!("Issue #{number}"),
+        (Page::Issue { number, .. }, _) => format!("Issue gh-{number}"),
         (Page::Milestones { closed: false, .. }, _) => "Open milestones".to_owned(),
         (Page::Milestones { closed: true, .. }, _) => "Closed milestones".to_owned(),
         (Page::Milestone { .. }, _) => "Milestone".to_owned(),

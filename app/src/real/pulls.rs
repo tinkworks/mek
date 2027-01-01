@@ -98,7 +98,7 @@ pub(super) fn list(real: &Real, repo: &str, closed: bool, page: &wire::Pulls, p:
             Some(branches(repo, pull)),
         ]);
         let to = Page::Pull { repo: repo.to_owned(), number: pull.number };
-        c = c.child(entry(format!("pull-{}", pull.number), format!("#{} {}", pull.number, pull.title), line, Some(to), p));
+        c = c.child(entry(format!("pull-{}", pull.number), format!("gh-{} {}", pull.number, pull.title), line, Some(to), p));
     }
     more(real, c, page.next.is_some(), "More pull requests", p)
 }
