@@ -121,7 +121,8 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek pr list\|view\|diff\|create\|merge\|close`, `mek review view\|approve\|comment\|claim\|handoff\|resolve` | changes and review on mek: designed, and not served yet |
 | `mek inbox list\|done\|snooze\|delegate`, `mek queue list`, `mek flaky list`, `mek pipeline view` | what needs you, main and the queue, flaky tests, the pipeline: designed, not served yet |
 | `mek issue list\|view\|create\|claim\|close\|import`, `mek milestone list`, `mek alert list\|view\|delegate\|dismiss`, `mek advisory list\|view\|report\|publish` | issues, milestones, security alerts, private advisories: designed, not served yet |
-| `mek repo view\|add\|archive\|restore\|export`, `mek code view\|refs`, `mek search code\|repos` | repositories and code: designed, not served yet |
+| `mek repo view` | a repository mek serves: whether mek's git mirror of it is current, behind, missing or failing, its last push and last fetch; asks mek with `MEK_TOKEN`, a person's |
+| `mek repo add\|archive\|restore\|export`, `mek code view\|refs`, `mek search code\|repos` | repositories and code: designed, not served yet |
 | `mek billing view\|limit\|request`, `mek access list\|grant\|revoke` | money and who may do what: designed, not served yet. Each is an action in the app too ([crates/mek-ux](crates/mek-ux/README.md)) |
 | `mek auth login\|status\|logout` | sign this command line in to your mek account by approving a code on the account pages, in a browser where you are signed in; the token is kept in a file only you can read (`~/.config/mek/hosts.toml`), and `MEK_TOKEN` wins when set; needs a server with `MEK_ACCOUNTS=open` ([docs/accounts.md](docs/accounts.md#command-line)) |
 | `mek mcp` | the same as tools for an agent, over stdin and stdout |
@@ -213,6 +214,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `PUT, DELETE /api/owners/{owner}/access/{account}` | public | `{"role": "maintain"}` gives a verified account a role in the tenant, `DELETE` takes it away; the same |
 | `GET /api/owners/{owner}/settings/log` | public | the tenant's audit log, its repositories' included, newest first (`?limit=`, at most 100); the same token |
 | `GET, PUT, DELETE /api/owners/{owner}/settings/{key}` | public | one setting; `PUT {"value": "..."}` stores it for the tenant, `DELETE` removes it. Changing needs `maintain`, `admin` or an agent's `settings:write` |
+| `GET /api/repos/{owner}/{repo}` | public | whether mek's git mirror of a repository of `MEK_GITHUB_REPOSITORIES` is there and current, its last push and fetch and its size ([docs/hosting.md](docs/hosting.md#git-mirrors)); a person's token from `MEK_API_TOKENS` with a role in the tenant, never an agent's. A 404 without `MEK_GIT_DIR` and `MEK_API_TOKENS` |
 | `GET /api/repos/{owner}/{repo}/settings` | public | every setting of a repository, as for a tenant |
 | `GET /api/repos/{owner}/{repo}/settings/log` | public | the repository's audit log, newest first |
 | `GET, PUT, DELETE /api/repos/{owner}/{repo}/settings/{key}` | public | one setting of the repository; set and remove as for a tenant |

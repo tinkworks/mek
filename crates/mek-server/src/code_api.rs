@@ -90,6 +90,23 @@ impl CodeApi {
         (behind, failing, watch.failed())
     }
 
+    /// The configured repository that `asked` (`owner/name`, in any case) names.
+    pub(crate) fn served(&self, asked: &str) -> Option<Name> {
+        self.repositories.iter().find(|r| r.eq_ignore_ascii_case(asked)).and_then(|r| Name::parse(r))
+    }
+
+    /// One repository's mirror as it is now; `None` when no turn came.
+    pub(crate) async fn mirror(self: &Arc<CodeApi>, name: Name) -> Option<wire::Mirror> {
+        let turn = tokio::time::timeout(TURN, self.turns.clone().acquire_owned()).await.ok()?.ok()?;
+        let code = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            mirror(&code.store, &name)
+        })
+        .await
+        .ok()
+    }
+
     /// Every repository's mirror as it is now; `None` when no turn came. All of it in one turn.
     pub(crate) async fn mirrors(self: &Arc<CodeApi>) -> Option<wire::Mirrors> {
         let turn = tokio::time::timeout(TURN, self.turns.clone().acquire_owned()).await.ok()?.ok()?;

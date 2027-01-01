@@ -507,6 +507,15 @@ pub struct Disk {
     pub used: u64,
 }
 
+/// `GET /api/repos/{owner}/{repo}`, which `mek repo view` shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryView {
+    /// `owner/name`, as mek's settings have it.
+    pub name: String,
+    /// mek's git mirror of it. `fetched.error` says that a fetch failed, not why.
+    pub mirror: Mirror,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repositories {
     pub repositories: Vec<Repository>,
