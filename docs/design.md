@@ -312,8 +312,7 @@ copied from the round before. A fork still gets no machine.
   who judged. At the next event of an open pull request whose run has ended, an answer of another judge gets the files
   a new round, as if someone had asked for that job alone: it is judged again, and every other job keeps its answer as
   after a press. If mek restarts in the middle of that round, it goes on as any round does (above). A merge group has no
-  rounds, so a run of it that has ended, or that the deploy interrupted after `lockRules()` had answered, keeps the
-  old judge's answer.
+  rounds for this, so a run of it that has come to its end keeps the old judge's answer.
 - *The repository is renamed:* mek finds a commit's runs by the repository's name, so a press then finds no later round
   and posts the first round's verdict. Push a commit instead.
 
@@ -339,6 +338,26 @@ are now. A machine job may get the report of the machine that ran on, or a new m
 called again with other inputs than it has, it loses them, so its answer counts for its own run and is never reused.
 
 psychoscript cancels a program's jobs when its run is dropped. mek must not let a shutdown do that.
+
+### When nobody waits for a run
+
+A run that nobody works on any more is ended as cancelled, with why in its summary, never left "running":
+
+| What happened | When the run ends |
+| --- | --- |
+| A newer push stopped it, or its target moved | At the look at the newer files: "Superseded by" its commit |
+| The pull request was closed, or goes into another branch | At the next look at it |
+| mek gave up on it, or a bug stopped the look | Then, and the commit gets a red check. A later round that mek gave up on stays open: the next event goes on with it, as what was asked is known only there |
+| A deploy or a crash | The next start goes on with it. A merge group's run, or one it can't go on with, ends there. While GitHub doesn't say whether the App is installed, the run stays open for the next event or start |
+
+`Store::end_others` ends every open run of the pull request (or of main's pushes) but the newest files', whichever start
+of mek opened it, so one that an earlier version left is found too. Nothing asks for them on a timer. The answers it has
+are reused like any other, and its open jobs are cancelled, which is no answer: if the same files are judged again (the
+pull request is opened again, or the branch is set back), they get a new round, which runs those jobs. A merge group's
+files do too. Main's own run gets none: the next push runs its jobs.
+
+What a run's machines do then: one that this mek started goes on until its job ends, then is stopped and paid as always,
+and one of an earlier start is stopped by [the sweep](#the-sweep).
 
 ## The monthly limit
 
@@ -1024,7 +1043,7 @@ with that key already, the open booking is too small for the attempt, or the key
   stop, the other mek can start a job there, and that job is stopped. The look is the call right before the stop, so the
   gap is one call to Fly. Fly's lease on a machine might close it, at two more calls for each stop and with a start that
   has to handle a refusal; that was not built or tried. Production replaces its one Fly machine in place.
-- A run stays open when its repository is no longer in mek's list or the App's installation can't be read. Its booking
+- A run stays open while GitHub doesn't say whether the App is still installed, until the next event or start. Its booking
   stays open too, at the most it could cost.
 - A booking with no machine, or with a slot that can't be told yet, waits for the next run that ends after the 15
   minutes, or the next start. Until then it counts at the most it could cost, and after it too if no machine is found. So

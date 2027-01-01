@@ -1200,7 +1200,11 @@ fn ci_takes_the_bisects_inputs_and_names_its_runs() {
         "    name: ${{ (inputs.job && inputs.job != 'all' || inputs.ref || inputs.test || inputs.bisect) && 'partial' || 'ci' }}",
         "          sha: ${{ inputs.ref }}",
         // ci-verdict's commands send a whole nextest filter.
-        "          if [[ -n \"$TEST\" ]]; then only=(-E \"$TEST\" --no-tests=pass); fi",
+        "          if [[ -n \"$TEST\" ]]; then only+=(-E \"$TEST\" --no-tests=pass); fi",
+        // Both halves of the tests run, and the bisect can start the one that failed by its job's name.
+        "    name: ${{ matrix.half && 'rust' }}",
+        "        half: [1, 2]",
+        "          only=(--partition \"hash:$HALF/2\")",
     ] {
         assert!(ci.lines().any(|l| l == line), "ci.yml lost: {line}");
     }
