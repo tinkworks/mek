@@ -1,15 +1,20 @@
 //! Answering `git clone` and `git fetch` from a mirror (#185): one `git upload-pack` per request, as git's own
 //! `http-backend` runs it, for protocol v2 and reading only.
 //!
-//! **Whoever may ask may read every object of the repository.** Protocol v2 serves an object to whoever names its id,
-//! whether or not a branch has it. The caller decides who may read the repository before it asks here.
+//! **Only what a branch or a tag reaches.** git itself would give any object of the mirror to whoever names its id:
+//! deleted and force-pushed commits, and the merge commits mek fetched for pull requests. So each command is checked
+//! before git sees it (`admit`). The caller decides who may read the repository before it asks here.
 //!
 //! **Every answer ends.** [`Limits`] holds the bytes an answer may have, the time it may take, and how long git or the
 //! client may stay silent. Past one of them, or when the client goes away, git is stopped, its children included.
 //!
 //! **Memory is bounded**: the answer passes through in a few chunks, and `CONFIG` holds git's own buffers small.
 
+mod admit;
+
+use crate::browse::{Deadline, Failure};
 use crate::{Error, Name, Store, git};
+use admit::Refused;
 use bytes::{Bytes, BytesMut};
 use mek_core::clock::SharedClock;
 use std::process::{ExitStatus, Stdio};
@@ -36,6 +41,10 @@ const CONFIG: &[&str] = &[
     "pack.threads=1",
     "pack.windowMemory=32m",
     "uploadpack.allowFilter=true",
+    // The last that matches decides: branches and tags, and nothing else a mirror might have.
+    "uploadpack.hideRefs=refs",
+    "uploadpack.hideRefs=!refs/heads",
+    "uploadpack.hideRefs=!refs/tags",
     "uploadpackfilter.allow=false",
     "uploadpackfilter.blob:limit.allow=true",
     "uploadpackfilter.blob:none.allow=true",
@@ -57,7 +66,9 @@ pub enum Ask {
 pub struct Limits {
     /// The most bytes it may have.
     pub bytes: u64,
-    /// How long it may take, all of it.
+    /// How long the check of what it asks for may take, before git starts. The client hears nothing meanwhile.
+    pub check: Duration,
+    /// How long git may take, all of it.
     pub total: Duration,
     /// How long git may print nothing, or the client take nothing. git says something at least every 5 s while it
     /// makes a pack.
@@ -76,7 +87,7 @@ pub enum Stopped {
     /// The client went away.
     #[error("the client went away")]
     Gone,
-    /// git's output couldn't be read.
+    /// git couldn't be started, or its output not read.
     #[error("git's output can't be read")]
     Unreadable,
 }
@@ -85,44 +96,77 @@ pub enum Stopped {
 pub type Answer = mpsc::Receiver<Result<Bytes, Stopped>>;
 
 impl Store {
-    /// Starts git's answer to `ask` from `name`'s mirror, which must be there ([`Store::exists`]). `held` is dropped
-    /// once git has ended, whatever ends it: the caller's turn. Call it on a tokio runtime.
-    ///
-    /// # Errors
-    /// [`Error::Start`] if git couldn't be started.
-    pub fn serve(&self, clock: SharedClock, name: &Name, ask: Ask, limits: Limits, held: impl Send + 'static) -> Result<Answer, Error> {
+    /// git's answer to `ask` from `name`'s mirror, which must be there ([`Store::exists`]). `held` is dropped once git
+    /// has ended, whatever ends it: the caller's turn. Call it on a tokio runtime.
+    #[must_use]
+    pub fn serve(&self, clock: SharedClock, name: &Name, ask: Ask, limits: Limits, held: impl Send + 'static) -> Answer {
+        let (answers, answer) = mpsc::channel(WAITING);
+        let (store, name) = (self.clone(), name.clone());
+        tokio::spawn(async move {
+            let _held = held;
+            store.reply(&clock, &name, ask, limits, &answers).await;
+        });
+        answer
+    }
+
+    async fn reply(&self, clock: &SharedClock, name: &Name, ask: Ask, limits: Limits, answers: &mpsc::Sender<Result<Bytes, Stopped>>) {
+        let (repository, started) = (name.full_name(), clock.now());
+        let since = |start| clock.now().saturating_duration_since(start).as_millis();
+        let input = match ask {
+            Ask::Capabilities => None,
+            Ask::Command(body) => match self.admitted(clock, name, body, limits.check).await {
+                Ok(command) => Some(command),
+                Err(why) => {
+                    tracing::warn!(repository, ms = since(started), %why, "refused a git request");
+                    let _ = tokio::time::timeout(limits.idle, answers.send(Ok(why.packet()))).await;
+                    return;
+                }
+            },
+        };
+        let check_ms = since(started);
+        let mut child = match self.upload_pack(name, input.is_none()) {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::error!(repository, %error, "could not serve git");
+                let _ = tokio::time::timeout(limits.idle, answers.send(Err(Stopped::Unreadable))).await;
+                return;
+            }
+        };
+        let ended = deliver(&mut child, &input.unwrap_or_default(), limits, answers).await;
+        let ms = since(started);
+        match ended {
+            Ok((bytes, status, _)) if status.success() => tracing::info!(repository, bytes, check_ms, ms, "served git"),
+            // git has told the client why, in the protocol.
+            Ok((bytes, status, stderr)) => tracing::warn!(repository, bytes, check_ms, ms, %status, ?stderr, "git refused a request"),
+            Err(why) => tracing::warn!(repository, check_ms, ms, %why, "stopped serving git"),
+        }
+    }
+
+    /// The command to give git ([`admit`]), off the async runtime and within `limit`.
+    async fn admitted(&self, clock: &SharedClock, name: &Name, body: Bytes, limit: Duration) -> Result<Bytes, Refused> {
+        let (store, name, clock) = (self.clone(), name.clone(), clock.clone());
+        let checked = tokio::task::spawn_blocking(move || {
+            let now = clock.now();
+            admit::admit(&store, &name, &body, Deadline { clock: &*clock, at: now.checked_add(limit).unwrap_or(now) })
+        });
+        checked.await.unwrap_or_else(|_| Err(Refused::Unchecked(Failure::Git(Error::Read("the check stopped".to_owned())))))
+    }
+
+    /// `git upload-pack`, started on `name`'s mirror: for its capabilities, or for one command on its stdin.
+    fn upload_pack(&self, name: &Name, capabilities: bool) -> Result<Child, Error> {
         let path = self.path(name);
         let mut command = git(&path);
         for setting in CONFIG {
             command.args(["-c", setting]);
         }
         command.args(["upload-pack", "--strict", "--stateless-rpc"]);
-        let input = match ask {
-            Ask::Capabilities => {
-                command.arg("--advertise-refs");
-                Bytes::new()
-            }
-            Ask::Command(body) => body,
-        };
+        if capabilities {
+            command.arg("--advertise-refs");
+        }
         command.arg(&path).env("GIT_PROTOCOL", "version=2");
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         sys::own_group(&mut command);
-        let mut child = Command::from(command).kill_on_drop(true).spawn().map_err(|source| Error::Start { what: "upload-pack", source })?;
-        let (answers, answer) = mpsc::channel(WAITING);
-        let repository = name.full_name();
-        tokio::spawn(async move {
-            let _held = held;
-            let started = clock.now();
-            let ended = deliver(&mut child, &input, limits, &answers).await;
-            let ms = clock.now().saturating_duration_since(started).as_millis();
-            match ended {
-                Ok((bytes, status, _)) if status.success() => tracing::info!(repository, bytes, ms, "served git"),
-                // git has told the client why, in the protocol: an object it doesn't have, say.
-                Ok((bytes, status, stderr)) => tracing::warn!(repository, bytes, ms, %status, ?stderr, "git refused a request"),
-                Err(why) => tracing::warn!(repository, ms, %why, "stopped serving git"),
-            }
-        });
-        Ok(answer)
+        Command::from(command).kill_on_drop(true).spawn().map_err(|source| Error::Start { what: "upload-pack", source })
     }
 }
 
@@ -234,7 +278,7 @@ mod sys {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mek_core::clock::System;
     use mek_testkit::Scratch;
@@ -243,7 +287,7 @@ mod tests {
 
     /// Generous: a test that waits for it has failed.
     const LONG: Duration = Duration::from_secs(60);
-    const LIMITS: Limits = Limits { bytes: 1 << 20, total: LONG, idle: LONG };
+    const LIMITS: Limits = Limits { bytes: 1 << 20, check: LONG, total: LONG, idle: LONG };
 
     fn mirror(scratch: &Scratch) -> (Store, Name) {
         let source = scratch.join("remote");
@@ -256,7 +300,7 @@ mod tests {
     }
 
     /// The answer's bytes, and why it was cut short if it was.
-    async fn whole(mut answer: Answer) -> (Vec<u8>, Option<Stopped>) {
+    pub(crate) async fn whole(mut answer: Answer) -> (Vec<u8>, Option<Stopped>) {
         let mut all = Vec::new();
         while let Some(piece) = answer.recv().await {
             match piece {
@@ -277,14 +321,14 @@ mod tests {
         let scratch = Scratch::new("git-serve");
         let (store, name) = mirror(&scratch);
         let (turn, ended) = oneshot::channel::<()>();
-        let answer = store.serve(Arc::new(System), &name, Ask::Capabilities, LIMITS, turn).expect("git");
+        let answer = store.serve(Arc::new(System), &name, Ask::Capabilities, LIMITS, turn);
         let (said, cut) = whole(answer).await;
         let said = String::from_utf8_lossy(&said).into_owned();
         assert!(cut.is_none() && said.starts_with("000eversion 2\n"), "{said}");
         assert!(said.contains("fetch=") && said.contains("filter") && said.contains("shallow"), "{said}");
         assert!(ended.await.is_err(), "the turn is dropped");
 
-        let (refs, cut) = whole(store.serve(Arc::new(System), &name, ls_refs(), LIMITS, ()).expect("git")).await;
+        let (refs, cut) = whole(store.serve(Arc::new(System), &name, ls_refs(), LIMITS, ())).await;
         let refs = String::from_utf8_lossy(&refs).into_owned();
         assert!(cut.is_none() && refs.contains("refs/heads/main"), "{refs}");
     }
@@ -295,9 +339,139 @@ mod tests {
         let (store, name) = mirror(&scratch);
         let (turn, ended) = oneshot::channel::<()>();
         let limits = Limits { bytes: 10, ..LIMITS };
-        let (said, cut) = whole(store.serve(Arc::new(System), &name, ls_refs(), limits, turn).expect("git")).await;
+        let (said, cut) = whole(store.serve(Arc::new(System), &name, ls_refs(), limits, turn)).await;
         assert_eq!((said.len(), cut), (0, Some(Stopped::TooLarge)));
         assert!(ended.await.is_err(), "the turn is dropped");
+    }
+
+    /// A `fetch` of `lines`.
+    fn fetch(lines: &[&str]) -> Ask {
+        let packet = |line: &str| format!("{:04x}{line}\n", line.len().saturating_add(5));
+        let lines: String = lines.iter().map(|line| packet(line)).collect();
+        Ask::Command(Bytes::from(format!("{}0001{lines}0000", packet("command=fetch"))))
+    }
+
+    /// What `store` answers to a `fetch` of `id` alone: a pack, or not.
+    pub(crate) async fn gives(store: &Store, name: &Name, id: &str) -> bool {
+        let want = format!("want {id}");
+        let (said, cut) = whole(store.serve(Arc::new(System), name, fetch(&[&want, "done"]), LIMITS, ())).await;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        assert_eq!(cut, None);
+        if said.starts_with("000dpackfile\n") {
+            return true;
+        }
+        assert_eq!(said, format!("004aERR upload-pack: not our ref {id}\n"), "nothing else is said");
+        false
+    }
+
+    /// The source's objects that its branches and tags reach, and those they don't any more, after a deleted branch, a
+    /// deleted tag, a force push and a pull request's merge commit that mek fetched by id. The mirror has them all.
+    fn left_behind(scratch: &Scratch) -> (Store, Name, Vec<String>, Vec<String>) {
+        let (store, name) = mirror(scratch);
+        let source = scratch.join("remote");
+        let work = |args: &[&str]| {
+            let mut command = git(&source.join(".git"));
+            command.arg("--work-tree").arg(&source).args(args);
+            for who in ["AUTHOR", "COMMITTER"] {
+                command.env(format!("GIT_{who}_NAME"), "t").env(format!("GIT_{who}_EMAIL"), "t@example.com");
+            }
+            let output = crate::run("test", &mut command).expect("git in the remote");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let change = |text: &str| {
+            std::fs::write(source.join("a.txt"), text).expect("write");
+            work(&["commit", "--quiet", "-a", "-m", text]);
+            work(&["rev-parse", "HEAD"])
+        };
+        let object = |rev: &str| work(&["rev-parse", rev]);
+        let remote = source.to_str().expect("UTF-8");
+        let mirrored = || drop(store.fetch(&System, &name, remote, None).expect("fetch"));
+
+        // Reached: an old commit, its directory and its file, a tag, and a tag that only another tag names.
+        let old = object("main");
+        work(&["tag", "-a", "inner", "-m", "inner"]);
+        work(&["tag", "-a", "outer", "-m", "outer", "inner"]);
+        work(&["tag", "file", "main:a.txt"]);
+        let reached = vec![old.clone(), object("main^{tree}"), object("main:a.txt"), object("outer"), object("inner")];
+        work(&["tag", "-d", "inner"]);
+
+        // A deleted branch of two commits, a deleted tag, and a commit of main that a force push takes away.
+        work(&["checkout", "--quiet", "-b", "gone"]);
+        let mut gone = vec![change("secret"), object("gone^{tree}"), object("gone:a.txt")];
+        gone.push(change("more"));
+        work(&["tag", "-a", "gone-tag", "-m", "gone", "main"]);
+        gone.push(object("gone-tag"));
+        work(&["checkout", "--quiet", "main"]);
+        gone.push(change("pushed by mistake"));
+        mirrored();
+        work(&["branch", "-D", "gone"]);
+        work(&["tag", "-d", "gone-tag"]);
+        work(&["reset", "--quiet", "--hard", &old]);
+        change("instead");
+        mirrored();
+        // GitHub's merge of a pull request, which mek fetches by its id.
+        let merge = work(&["commit-tree", "-p", "main", "-p", &gone[0], "-m", "merge", "main^{tree}"]);
+        store.fetch_objects(&System, &name, remote, None, &[&merge]).expect("the merge commit");
+        gone.push(merge);
+
+        let all: Vec<&str> = reached.iter().chain(&gone).map(String::as_str).collect();
+        assert!(store.has(&name, &all).expect("has"), "the mirror has them all");
+        (store, name, reached, gone)
+    }
+
+    /// An object is served by its id only while a branch or a tag reaches it. What the mirror still has beside that is
+    /// refused in the same words as what it never had.
+    #[tokio::test]
+    async fn only_what_a_branch_or_a_tag_reaches_is_served() {
+        let scratch = Scratch::new("git-serve-unreached");
+        let (store, name, reached, gone) = left_behind(&scratch);
+        for id in &reached {
+            assert!(gives(&store, &name, id).await, "{id}");
+        }
+        for id in gone.iter().map(String::as_str).chain([&*"12".repeat(20)]) {
+            assert!(!gives(&store, &name, id).await, "{id}");
+        }
+        // One refused want refuses the request.
+        let (wants, limits) = ([format!("want {}", reached[0]), format!("want {}", gone[0])], LIMITS);
+        let (said, _) = whole(store.serve(Arc::new(System), &name, fetch(&[&wants[0], &wants[1], "done"]), limits, ())).await;
+        assert!(String::from_utf8_lossy(&said).contains("not our ref") && said.len() == 0x4a, "no pack");
+    }
+
+    /// Nor does git learn of it from a client that says it has it: no acknowledgement, and no parent of a shallow
+    /// commit when the history is deepened.
+    #[tokio::test]
+    async fn an_unreached_object_cant_be_had_as_a_shared_or_shallow_one() {
+        let scratch = Scratch::new("git-serve-known");
+        let (store, name, reached, gone) = left_behind(&scratch);
+        let main = store.refs(&name).expect("refs").into_iter().find(|r| r.name == "refs/heads/main").expect("main").object;
+        let ask = async |lines: &[&str]| {
+            let (said, cut) = whole(store.serve(Arc::new(System), &name, fetch(lines), LIMITS, ())).await;
+            assert_eq!(cut, None);
+            String::from_utf8_lossy(&said).into_owned()
+        };
+        let want = format!("want {main}");
+        let said = ask(&[&want, &format!("have {}", reached[0])]).await;
+        assert!(said.contains(&format!("ACK {}", reached[0])), "{said}");
+        for id in &gone {
+            let said = ask(&[&want, &format!("have {id}")]).await;
+            assert!(said.contains("NAK") && !said.contains(id.as_str()), "{said}");
+        }
+        // `gone[3]`'s parent is `gone[0]`: git would send it to whoever has the one and not its history.
+        let shallow = format!("shallow {}", gone[3]);
+        let said = ask(&[&want, &shallow, "deepen 2147483647", "done"]).await;
+        assert!(said.contains("packfile") && !said.contains(&format!("unshallow {}", gone[3])), "{said}");
+    }
+
+    /// A request that can't be checked in time is refused, never served unchecked.
+    #[tokio::test]
+    async fn without_its_check_nothing_is_served() {
+        let scratch = Scratch::new("git-serve-unchecked");
+        let (store, name) = mirror(&scratch);
+        let main = store.refs(&name).expect("refs")[0].object.clone();
+        let limits = Limits { check: Duration::ZERO, ..LIMITS };
+        let (said, cut) = whole(store.serve(Arc::new(System), &name, fetch(&[&format!("want {main}"), "done"]), limits, ())).await;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        assert!(cut.is_none() && said.contains("ERR mek can't check this request now"), "{said}");
     }
 
     /// A client that reads nothing, or one that goes away, can't keep the turn.

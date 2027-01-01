@@ -589,13 +589,17 @@ git clone https://mek.fly.dev/tinkworks/mek.git   # any user name; the password 
 
 - **Who.** A person whose token has any role in the tenant; not an agent yet. Every clone needs a token, a public
   repository's too: mek doesn't know which ones are public.
-- **What.** The mirror's branches and tags as of its last fetch, and any object in it by id, also one that no branch has any
-  more. Shallow clones, `--filter=blob:none`, `blob:limit=<n>` and `tree:0` work; git refuses other filters. A mirror that
+- **What.** What the mirror's branches and tags reach, as of its last fetch. An object can be asked for by id while one of them
+  reaches it, and not after: the commits of a deleted or force-pushed branch and the merge commits mek fetches for pull
+  requests stay in the mirror and in object storage, and are refused as unknown ids are (git alone would serve them in
+  protocol v2). Each request is checked for this before git sees it (`crates/mek-git/src/serve/admit.rs`): a clone or a fetch
+  of branches costs nothing more, a commit by id a walk of the commits, a file by id, as the checkout of a partial clone asks
+  for, a walk of the objects until it is found. Shallow clones, `--filter=blob:none`, `blob:limit=<n>` and `tree:0` work; git refuses other filters. A mirror that
   isn't filled yet is a 503.
 - **Limits** (`crates/mek-server/src/git_http.rs`): 3 requests run git at once and the next waits 3 s, then gets a 503;
   a request has at most 4 MiB, zipped or not; an answer has at most 2 GiB and 10 minutes, and ends when either side is silent
-  for 30 s. git makes a pack with one thread and small buffers. A stop cuts off a clone that outlasts the 10 s mek drains for.
-- **The log** says `served git` with the repository, the bytes and the milliseconds of each answer.
+  for 30 s; the check has 30 s before that. git makes a pack with one thread and small buffers. A stop cuts off a clone that outlasts the 10 s mek drains for.
+- **The log** says `served git` with the repository, the bytes and the milliseconds of each answer, and of its check (`check_ms`).
 - **The address.** With Cloudflare Access in front of the whole domain, git can't sign in there: use `https://mek.fly.dev`.
 
 ### The mirrors in object storage

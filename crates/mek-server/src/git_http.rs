@@ -10,7 +10,8 @@
 //! too, is the same 401. A token of another tenant gets the 404 of a repository mek doesn't serve, and an agent's a 403
 //! whatever repository it names, so neither says what exists. A person with any role in the tenant reads.
 //!
-//! Only the configured repositories are served. A few requests run git at once, each with a limit of bytes and time
+//! Only the configured repositories are served, and of each only what a branch or a tag of its mirror reaches: never a
+//! deleted or force-pushed commit by its id (`mek_git::serve`). A few requests run git at once, each with a limit of bytes and time
 //! (`mek_git::serve`); a request's body has a limit too, before and after it is unzipped. Errors are plain text, which
 //! git shows its user.
 #![deny(clippy::arithmetic_side_effects)]
@@ -40,7 +41,8 @@ const TURN: Duration = Duration::from_secs(3);
 /// asks for them.
 const MAX_COMMAND: usize = 4 << 20;
 /// What one answer may take.
-const LIMITS: Limits = Limits { bytes: 2 << 30, total: Duration::from_secs(600), idle: Duration::from_secs(30) };
+const LIMITS: Limits =
+    Limits { bytes: 2 << 30, check: Duration::from_secs(30), total: Duration::from_secs(600), idle: Duration::from_secs(30) };
 
 const SERVICE: &str = "git-upload-pack";
 
@@ -96,17 +98,10 @@ impl GitHttp {
 
     /// git's answer, streamed. `turn` is held until git ends, whether or not the client still reads.
     fn answer(&self, name: &Name, ask: Ask, turn: OwnedSemaphorePermit, kind: &'static str) -> Response {
-        match self.store.serve(self.clock.clone(), name, ask, LIMITS, turn) {
-            Ok(answer) => {
-                let pieces = futures_util::stream::unfold(answer, async |mut answer| answer.recv().await.map(|piece| (piece, answer)));
-                let headers = [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-store")];
-                (headers, Body::from_stream(pieces)).into_response()
-            }
-            Err(error) => {
-                tracing::error!(%error, "could not serve git");
-                refuse(StatusCode::SERVICE_UNAVAILABLE, "mek can't read its mirror now: try again")
-            }
-        }
+        let answer = self.store.serve(self.clock.clone(), name, ask, LIMITS, turn);
+        let pieces = futures_util::stream::unfold(answer, async |mut answer| answer.recv().await.map(|piece| (piece, answer)));
+        let headers = [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-store")];
+        (headers, Body::from_stream(pieces)).into_response()
     }
 }
 

@@ -108,6 +108,28 @@ async fn git_clones_and_fetches_from_mek() {
     let (ok, said) = client(&full, &["fetch", &url, &"12".repeat(20)]).await;
     assert!(!ok && said.contains("not our ref"), "{said}");
 
+    // Nor does one that the mirror still has, once a force push took it from its branch.
+    git(&source, &["reset", "--quiet", "--hard", &head]);
+    store.fetch(&System, &name, &remote, None).expect("the mirror");
+    assert!(store.has(&name, &[&next]).expect("has"), "the mirror still has it");
+    let other = at.join("other");
+    std::fs::create_dir(&other).expect("dir");
+    git(&other, &["init", "--quiet"]);
+    commit(&other, &["own.txt"], "own", "a history mek knows nothing of");
+    for what in [vec![], vec!["--depth", "1"], vec!["--filter=blob:none"]] {
+        let (ok, said) = client(&other, &[&["fetch"][..], &what, &[&url, &next]].concat()).await;
+        assert!(!ok && said.contains("not our ref"), "{what:?}: {said}");
+    }
+    works(&other, &["fetch", "--quiet", &url, "main"]).await;
+    assert_eq!(works(&other, &["rev-parse", "FETCH_HEAD"]).await, head);
+    // A clone that has it goes on fetching.
+    let after = commit(&source, &["d.txt"], "four", "after the force push");
+    store.fetch(&System, &name, &remote, None).expect("the mirror");
+    for clone in ["full", "shallow", "partial"] {
+        works(&at.join(clone), &["fetch", "--quiet"]).await;
+        assert_eq!(works(&at.join(clone), &["rev-parse", "origin/main"]).await, after, "{clone}");
+    }
+
     let bare = format!("http://{}/acme/widgets.git", srv.addr);
     let wrong = format!("http://any:not-a-token@{}/acme/widgets.git", srv.addr);
     let unknown = format!("http://any:{TOKEN}@{}/acme/gadgets.git", srv.addr);
