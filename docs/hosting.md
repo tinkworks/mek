@@ -549,7 +549,7 @@ share its rate limit.
 
 ## Answers from the owner's machine
 
-`mek check` (not built yet) will send each job it ran on the owner's machine to `POST /daemon/local/{owner}/{repo}/pulls/{number}`, as
+`mek check --pr N` ([cli.md](cli.md#mek-check)) sends each job that passed on the owner's machine to `POST /daemon/local/{owner}/{repo}/pulls/{number}`, as
 a reseetz check receipt ([its format](https://github.com/tinkworks/reseetz/blob/main/docs/check-receipt.md)). The route
 is off unless `MEK_DAEMON_TOKEN`, `MEK_LOCAL_SIGNERS` and `DATABASE_URL` are set, and asks for the daemon token and
 shares its rate limit. Before anything is stored: the receipt's size (1 KiB at most), its strict format and

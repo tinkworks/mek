@@ -2812,6 +2812,152 @@ fn daemon_server(store: Arc<dyn mek_server::unpushed::Unpushed>) -> impl std::fu
     async move { Server::start_app(mek_server::router(state.clone()), state, None).await }
 }
 
+/// A checkout for `mek check`: a default branch `main` at its remote, a pipeline of `textLint` and `shellLint`, and stand-ins
+/// for their tools in `bin`, which print the versions mek pins; typos fails on a file that says `mistake`.
+#[cfg(unix)]
+fn check_repo(tag: &str) -> mek_testkit::Scratch {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = mek_testkit::Scratch::new(tag);
+    let (work, bin) = (s.join("work"), s.join("bin"));
+    std::fs::create_dir_all(work.join("mek")).expect("dir");
+    std::fs::create_dir_all(&bin).expect("dir");
+    let pins = repo_file("ci/tools.txt");
+    for (tool, does) in
+        [("typos", "if grep -rq mistake .; then echo 'error: a mistake'; exit 2; fi"), ("shellcheck", "exit 0"), ("shfmt", "exit 0")]
+    {
+        let pin = pins.lines().find(|l| l.split_whitespace().next() == Some(tool)).expect("a pin");
+        let version = pin.split_whitespace().nth(1).expect("a version");
+        let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{tool} {version}'; exit 0; fi\n{does}\n");
+        std::fs::write(bin.join(tool), script).expect("write");
+        std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    std::fs::write(work.join("mek/pull-request.js"), "await Promise.all([textLint({ tools: ['typos'] }), shellLint(), test()]);")
+        .expect("write");
+    std::fs::write(work.join("a.md"), "the text\n").expect("write");
+    git(&work, &["init", "-q", "--initial-branch=main"]);
+    for (key, value) in [("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")] {
+        git(&work, &["config", key, value]);
+    }
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "initial"]);
+    git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    s
+}
+
+/// Runs `mek check` in `check_repo`'s checkout: its exit code and what it printed.
+#[cfg(unix)]
+fn check(s: &mek_testkit::Scratch, extra: &[&str]) -> (Option<i32>, String) {
+    let path = format!("{}:{}", s.join("bin").display(), std::env::var("PATH").expect("PATH"));
+    let out = std::process::Command::new(mek_bin())
+        .args(["check", "--repo", "o/r", "--worktree"])
+        .arg(s.join("work"))
+        .args(extra)
+        .env("PATH", path)
+        .env("MEK_DAEMON_TOKEN", "token")
+        .env("XDG_CONFIG_HOME", s.join("config"))
+        .env("TMPDIR", s.join("tmp"))
+        .env_remove("MEK_CHECK_KEY")
+        .env_remove("MEK_URL")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run mek check");
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// `mek check` from a change to the job that takes its answer: the first run does the work, signs it and sends it, the next
+/// one reuses it, and a failure is shown and never sent. The key is made here.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_check_sends_what_passed_and_reuses_it() {
+    use mek_runs::Store as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = check_repo("e2e-check");
+    std::fs::create_dir_all(s.join("tmp")).expect("dir");
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a key");
+    let public = mek_server::local_key::LocalKey::from_pkcs8(pkcs8.as_ref()).expect("a key").public_hex();
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
+    let runs = Arc::new(mek_runs::MemStore::with_clock(clock.clone()));
+    let boot = runs.boot().await.expect("boot");
+    let about = mek_runs::NewRun {
+        repository: mek_runs::Repository { id: 42, name: "o/r".to_owned() },
+        scope: mek_runs::Scope::Pull(7),
+        files: mek_runs::Commit::new(&"ab".repeat(20)).expect("a commit"),
+        head: None,
+        round: 1,
+    };
+    let mek_runs::Opened::New(held) = runs.open(boot, &about).await.expect("open") else { panic!("a new run") };
+    let daemon = mek_server::Daemon::new(
+        mek_server::DaemonToken::new("token".into()),
+        Arc::new(mek_server::unpushed::MemUnpushed::new()),
+        clock.clone(),
+    );
+    let signers = mek_server::local::LocalIntake::parse_signers(&public).expect("a signer");
+    let local = mek_server::local::LocalIntake::new(signers, runs.clone());
+    let state = AppState::new(Config { daemon: Some(daemon), local: Some(local), ..Config::default() });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let server = srv.url("http", "");
+
+    // Without a key: nothing is signed, nothing may be sent, and nothing is made.
+    std::fs::write(s.join("work/a.md"), "the new text\n").expect("write");
+    std::fs::write(s.join("work/secret"), "a mistake\n").expect("write");
+    let (code, said) = check(&s, &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("Checking 1 changed file on origin/main") && said.contains("1 untracked file left out"), "{said}");
+    assert!(said.contains("2 passed in") && said.contains("not signed: no signing key") && said.contains("Left to mek: test."), "{said}");
+    let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
+    assert!(code != Some(0) && said.contains("reseetz key new") && !said.contains("passed"), "{said}");
+
+    let key = s.join("config/reseetz/key.pk8");
+    std::fs::create_dir_all(key.parent().expect("a directory")).expect("dir");
+    std::fs::write(&key, pkcs8.as_ref()).expect("write");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let (code, said) = check(&s, &[]);
+    assert!(code != Some(0) && said.contains("chmod 600"), "a key that others can read: {said}");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("2 passed in") && said.contains("Sent 2 answers for #7"), "{said}");
+
+    // The server has them: a job with the same inputs takes one, and only in that pull request.
+    let store = mek_git::Store::new(s.join("git"));
+    let name = mek_git::Name::parse("o/r").expect("a name");
+    git(&s.join("work"), &["commit", "-qam", "the work"]);
+    let head = git(&s.join("work"), &["rev-parse", "HEAD"]);
+    let base = git(&s.join("work"), &["rev-parse", "origin/main"]);
+    let remote = s.join("work");
+    store.fetch(&mek_core::clock::System, &name, remote.to_str().expect("UTF-8"), None).expect("mirror");
+    let planned = mek_github::local::plan(store, name, &base, &head).await.expect("planned").expect("a pipeline");
+    for job in &planned.jobs {
+        let inputs = mek_runs::Inputs::from_digest(job.inputs);
+        let call = mek_runs::Call::new(&job.function, serde_json::Value::Null, true, Some(inputs)).expect("a call").trusting_local();
+        let taken = runs.call(held, &call).await.expect("call");
+        assert_eq!(taken.source(), mek_runs::Source::Local, "{}", job.name);
+    }
+
+    // The same files again: nothing runs. Then only what a change can reach does, and its failure is shown, not sent.
+    let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
+    assert!(code == Some(0) && said.contains("2 reused in") && said.contains("Sent 2 answers"), "{said}");
+    std::fs::write(s.join("work/a.md"), "a mistake\n").expect("write");
+    let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("1 failed, 1 reused in") && said.contains("error: a mistake") && said.contains("Sent 1 answer "), "{said}");
+
+    // Another version of a tool may answer otherwise: its pass isn't signed. Without the tool, the job isn't run.
+    std::fs::write(s.join("work/a.md"), "the other text\n").expect("write");
+    let typos = std::fs::read_to_string(s.join("bin/typos")).expect("read");
+    std::fs::write(s.join("bin/typos"), typos.replace("echo 'typos ", "echo 'typos 0.")).expect("write");
+    let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
+    assert!(code == Some(0) && said.contains("(not signed: typos 0.") && said.contains("Sent 1 answer "), "{said}");
+
+    // A server that lists another key, and nothing left behind in the worktree or in the temporary directory.
+    std::fs::write(&key, ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a key").as_ref())
+        .expect("write");
+    let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
+    assert!(code == Some(3) && said.contains("Not sent: mek doesn't list your key in MEK_LOCAL_SIGNERS"), "{said}");
+    assert_eq!(git(&s.join("work"), &["status", "--porcelain"]), "M a.md\n?? secret");
+    assert_eq!(std::fs::read_dir(s.join("tmp")).expect("read").count(), 0);
+}
+
 /// The store contract runs on the in-memory store always, and on Postgres when a test database is set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unpushed_on_test_backend() {

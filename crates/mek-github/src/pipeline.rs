@@ -41,6 +41,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
+pub mod local;
+
 /// Where the answer to a wait goes.
 type Reply = oneshot::Sender<Result<Value, String>>;
 
@@ -1312,6 +1314,21 @@ pub(crate) fn machine_tools() -> String {
     TOOLS.clone()
 }
 
+/// What a [neutral](commands::is_neutral) function's answer depends on beside the files, where jobs see `packages`.
+fn neutral_facts(packages: Option<&[&'static Package]>) -> Vec<(String, String)> {
+    let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
+    // What the job sees, not how the setting says it: never set and all of them named are the same programs.
+    let seen = mek_core::packages::seen(packages);
+    facts.extend(seen.iter().map(|p| ("package".to_owned(), format!("{} {}", p.name, p.version))));
+    facts
+}
+
+/// `entries` without the files that `shellLint` doesn't read.
+fn shell_kept(entries: Vec<TreeEntry>) -> Vec<TreeEntry> {
+    let input = |entry: &TreeEntry| !matches!(entry.kind, Kind::File | Kind::Executable) || !shell_inputs::is_left_out(&entry.path);
+    entries.into_iter().filter(input).collect()
+}
+
 /// [`Inputs::new`] over owned facts and files, as naming a job's inputs gathers them.
 pub(crate) fn digest(function: &str, arguments: &Value, facts: &[(String, String)], files: &[(String, Kind, String)]) -> Inputs {
     Inputs::new(
@@ -2366,14 +2383,7 @@ impl Context<'_> {
                     entries
                 };
                 let files: Vec<(String, Kind, String)> = entries.iter().map(|e| (e.path.clone(), e.kind, e.sha.clone())).collect();
-                let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
-                // What the job sees, not how the setting says it: never set and all of them named are the same programs.
-                facts.extend(
-                    mek_core::packages::seen(self.packages.as_deref())
-                        .iter()
-                        .map(|p| ("package".to_owned(), format!("{} {}", p.name, p.version))),
-                );
-                Ok(Some(digest(function, arguments, &facts, &files)))
+                Ok(Some(digest(function, arguments, &neutral_facts(self.packages.as_deref()), &files)))
             }
             _ => Ok(None),
         }
@@ -2394,8 +2404,7 @@ impl Context<'_> {
                 }
             }
         }
-        let input = |entry: &TreeEntry| !matches!(entry.kind, Kind::File | Kind::Executable) || !shell_inputs::is_left_out(&entry.path);
-        Ok(entries.into_iter().filter(input).collect())
+        Ok(shell_kept(entries))
     }
 
     /// `lockRules` inputs: each judged lockfile at the target's commit and at the merge, by slot, path,

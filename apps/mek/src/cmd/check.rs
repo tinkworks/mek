@@ -1,0 +1,429 @@
+//! `mek check`: a pipeline's platform-neutral jobs, run on this machine before the push (#430; docs/cli.md, "Before the
+//! push"). Each that passes is signed with the user's reseetz key, kept in the git directory for the next `mek check`,
+//! and, with `--pr`, sent to mek, whose run of that pull request takes it where the inputs are the same.
+//!
+//! The files are the worktree's tracked ones merged with the branch they go to, as mek tests them, in a directory of their
+//! own: a job never sees what is untracked, and never writes in the worktree. An answer is signed only when the job's
+//! tools have the versions of mek's machines.
+
+mod ran;
+mod send;
+mod tree;
+
+use anyhow::Context as _;
+use mek_github::local::{Neutral, Planned};
+use mek_server::local_key::{LocalKey, Passed};
+use ran::{Ended, Place, run_job, tools_of};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+/// Run the pipeline's checks that answer the same on every machine, and let the push take the answers.
+///
+/// Reads `mek/pull-request.js` and runs the `format`, `goFormat`, `shellLint` and `textLint` jobs it calls for. It starts
+/// only rustfmt and cargo metadata, gofmt, shellcheck, shfmt, actionlint, zizmor, yamllint, typos and lychee from your
+/// PATH, and no script of the repository. They run as you, with your network and without your environment.
+///
+/// It checks your tracked files, committed or not, merged with the branch they go to as you last fetched it. Untracked
+/// files are left out.
+///
+/// With --pr, each pass is signed with your reseetz key and sent to mek. mek takes it for that pull request alone, when
+/// your key is one it lists, the repository's `trust` setting is `local`, and the push has the same files on the same
+/// main. Main runs every job itself.
+///
+/// Exit codes: 0 all passed, 1 one failed, 3 an answer wasn't sent, 8 a job couldn't run here.
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// The pull request to send the answers for. Without it nothing leaves this machine.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pr: Option<u64>,
+    /// The branch or commit the change goes to. Default: the remote's default branch, as last fetched.
+    #[arg(long, value_name = "REF")]
+    base: Option<String>,
+    /// Run every job, also one that passed on the same files before.
+    #[arg(long)]
+    fresh: bool,
+    /// The worktree to check. Default: the current directory.
+    #[arg(long, env = "MEK_WORKTREE")]
+    worktree: Option<PathBuf>,
+    /// The repository, OWNER/NAME. Default: the git remote (upstream, else origin, else the only one).
+    #[arg(long)]
+    repo: Option<String>,
+    /// The signing key's file, as `reseetz key new` makes it; an agent has one of its own. Default: `MEK_CHECK_KEY`, else
+    /// `$XDG_CONFIG_HOME/reseetz/key.pk8` (or `~/.config`).
+    #[arg(long, env = "MEK_CHECK_KEY")]
+    key: Option<PathBuf>,
+    /// mek's server. Default: `MEK_URL`, else <https://mek.fly.dev>. `https://` unless the host is loopback.
+    #[arg(long, env = "MEK_URL")]
+    server: Option<String>,
+}
+
+/// How a job of this `mek check` ended.
+enum Said {
+    Passed {
+        took: Duration,
+        /// The signed receipt, or why there is none.
+        receipt: Result<Vec<u8>, String>,
+    },
+    Reused {
+        receipt: Vec<u8>,
+        ago: Duration,
+    },
+    Failed {
+        took: Duration,
+        log: String,
+    },
+    NotRun(String),
+}
+
+pub(crate) async fn run(a: Args) -> anyhow::Result<ExitCode> {
+    tokio::select! {
+        biased;
+        // The jobs are in the terminal's process group, so they were told too. What was made is removed as this drops.
+        _ = tokio::signal::ctrl_c() => Ok(ExitCode::from(130)),
+        done = check(a) => done,
+    }
+}
+
+async fn check(a: Args) -> anyhow::Result<ExitCode> {
+    let began = Instant::now();
+    let worktree = a.worktree.map_or_else(std::env::current_dir, Ok)?;
+    let repository = match a.repo {
+        Some(repo) => repo,
+        None => mek_cli::daemon::remote_repo(&worktree)?,
+    };
+    // Before any work: what --pr can't do without.
+    let key = key(a.key, a.pr.is_some())?;
+    let sender = match a.pr {
+        Some(number) => Some(send::Sender::new(number, &repository, a.server.as_deref())?),
+        None => None,
+    };
+
+    let tree = tree::Tree::of(&worktree, &repository, a.base.as_deref())?;
+    println!("{}", tree.line());
+    for left in &tree.left_out {
+        println!("  left out: {left}");
+    }
+    let planned = mek_github::local::plan(tree.store(), tree.name.clone(), &tree.base, &tree.merge).await.map_err(anyhow::Error::msg)?;
+    let Some(planned) = planned else { anyhow::bail!("these files have no mek/pull-request.js, so mek has no jobs to run") };
+
+    let kept = Kept::of(&worktree)?;
+    let (jobs, mut ended) = (planned.jobs.clone(), Vec::new());
+    let mut to_run = Vec::new();
+    for job in jobs {
+        match key.as_ref().filter(|_| !a.fresh).and_then(|key| kept.find(key, &repository, &job)) {
+            Some((receipt, ago)) => ended.push(show(job, Said::Reused { receipt, ago })),
+            None => to_run.push(job),
+        }
+    }
+    if !to_run.is_empty() {
+        let place = std::sync::Arc::new(Place::new(&tree)?);
+        let (done, mut each) = tokio::sync::mpsc::unbounded_channel();
+        for job in to_run {
+            let (place, done) = (place.clone(), done.clone());
+            tokio::task::spawn_blocking(move || {
+                let ran = one(&place, &job);
+                let _ = done.send((job, ran));
+            });
+        }
+        drop(done);
+        while let Some((job, ran)) = each.recv().await {
+            let said = match ran {
+                Ok((ran, tools)) => judge(ran, tools, key.as_ref(), &repository, &job, &kept)?,
+                Err(why) => Said::NotRun(why),
+            };
+            ended.push(show(job, said));
+        }
+    }
+    let sent = match sender {
+        Some(sender) => send_all(&sender, key.as_ref(), &ended, &tree).await,
+        None => None,
+    };
+    Ok(finish(&planned, &ended, began.elapsed(), sent))
+}
+
+/// One job's run, and why its tools' answer isn't mek's, if so. The error says why it couldn't run.
+fn one(place: &Place, job: &Neutral) -> Result<(Ended, Option<String>), String> {
+    if let Some(why) = &job.refused {
+        return Err(why.clone());
+    }
+    let tools = tools_of(place, job)?;
+    run_job(place, job).map(|ended| (ended, tools)).map_err(|e| format!("{e:#}"))
+}
+
+/// What a job's end comes to: a pass on mek's own tools is signed and kept.
+fn judge(
+    ran: Ended,
+    other_tools: Option<String>,
+    key: Option<&LocalKey>,
+    repository: &str,
+    job: &Neutral,
+    kept: &Kept,
+) -> anyhow::Result<Said> {
+    if !ran.passed {
+        return Ok(Said::Failed { took: ran.took, log: ran.log });
+    }
+    let receipt = match (other_tools, key) {
+        (Some(why), _) => Err(why),
+        (None, None) => Err("no signing key".to_owned()),
+        (None, Some(key)) => {
+            let passed = Passed {
+                repository: repository.to_owned(),
+                function: job.function.clone(),
+                inputs: job.inputs,
+                started_ns: ran.started_ns,
+                elapsed_ns: u64::try_from(ran.took.as_nanos()).unwrap_or(u64::MAX),
+                log: mek_cli::daemon::sha256(ran.log.as_bytes()),
+            };
+            let receipt = key.receipt(&passed).map_err(anyhow::Error::msg)?;
+            kept.keep(job, &receipt);
+            Ok(receipt)
+        }
+    };
+    Ok(Said::Passed { took: ran.took, receipt })
+}
+
+/// Prints a job's line as it ends.
+fn show(job: Neutral, said: Said) -> (Neutral, Said) {
+    println!("{}", line(&job.name, &said));
+    (job, said)
+}
+
+fn line(name: &str, said: &Said) -> String {
+    let name = mek_cli::Text::line(name);
+    let name = name.as_str();
+    match said {
+        Said::Passed { took, receipt: Ok(_) } => format!("  passed   {name}  {}", secs(*took)),
+        Said::Passed { took, receipt: Err(why) } => format!("  passed   {name}  {} (not signed: {why})", secs(*took)),
+        Said::Reused { ago, .. } => format!("  reused   {name}  passed on the same files {} ago", span(*ago)),
+        Said::Failed { took, .. } => format!("  failed   {name}  {}", secs(*took)),
+        Said::NotRun(why) => format!("  not run  {name}  {}", mek_cli::Text::line(why).as_str()),
+    }
+}
+
+/// The most of a failed job's output that is shown: its end.
+const SHOWN_LINES: usize = 40;
+const SHOWN_BYTES: usize = 8 << 10;
+
+/// What is said after the jobs' lines, and the exit code.
+fn finish(planned: &Planned, ended: &[(Neutral, Said)], took: Duration, sent: Option<Result<String, String>>) -> ExitCode {
+    for (job, said) in ended {
+        if let Said::Failed { log, .. } = said {
+            let (end, cut) = mek_cli::Text::block(log).tail(Some(SHOWN_LINES), SHOWN_BYTES);
+            println!("\n{} failed{}:\n{}", job.function, if cut { ", the end of what it said" } else { "" }, end.as_str());
+        }
+    }
+    println!();
+    if let Some(why) = &planned.broken {
+        println!("The pipeline stopped early: {}", mek_cli::Text::line(why).as_str());
+    }
+    let names = |names: &std::collections::BTreeSet<String>| names.iter().cloned().collect::<Vec<_>>().join(", ");
+    if !planned.not_needed.is_empty() {
+        println!("Not needed for this change: {}.", names(&planned.not_needed));
+    }
+    if !planned.elsewhere.is_empty() {
+        println!("Left to mek: {}.", names(&planned.elsewhere));
+    }
+    println!("{}", tally(ended, took));
+    let unsent = match sent {
+        Some(Ok(said)) => {
+            println!("{said}");
+            false
+        }
+        Some(Err(why)) => {
+            println!("Not sent: {why}");
+            true
+        }
+        None => false,
+    };
+    ExitCode::from(exit(planned, ended, unsent))
+}
+
+/// Green means that all of it passed (docs/cli.md).
+fn exit(planned: &Planned, ended: &[(Neutral, Said)], unsent: bool) -> u8 {
+    if ended.iter().any(|(_, said)| matches!(said, Said::Failed { .. })) {
+        1
+    } else if planned.broken.is_some() || ended.iter().any(|(_, said)| matches!(said, Said::NotRun(_))) {
+        8
+    } else if unsent {
+        3
+    } else {
+        0
+    }
+}
+
+fn tally(ended: &[(Neutral, Said)], took: Duration) -> String {
+    if ended.is_empty() {
+        return format!("No job here for mek check: the pipeline calls no format or text lint for this change ({}).", secs(took));
+    }
+    let count = |of: fn(&Said) -> bool| ended.iter().filter(|(_, said)| of(said)).count();
+    let all = [
+        (count(|s| matches!(s, Said::Failed { .. })), "failed"),
+        (count(|s| matches!(s, Said::NotRun(_))), "not run"),
+        (count(|s| matches!(s, Said::Passed { .. })), "passed"),
+        (count(|s| matches!(s, Said::Reused { .. })), "reused"),
+    ];
+    let said: Vec<String> = all.iter().filter(|(n, _)| *n > 0).map(|(n, word)| format!("{n} {word}")).collect();
+    format!("{} in {}.", said.join(", "), secs(took))
+}
+
+/// Sends every signed pass. `None` when there is none to send.
+async fn send_all(
+    sender: &send::Sender,
+    key: Option<&LocalKey>,
+    ended: &[(Neutral, Said)],
+    tree: &tree::Tree,
+) -> Option<Result<String, String>> {
+    let key = key?;
+    let receipts: Vec<&[u8]> = ended
+        .iter()
+        .filter_map(|(_, said)| match said {
+            Said::Passed { receipt: Ok(receipt), .. } | Said::Reused { receipt, .. } => Some(receipt.as_slice()),
+            _ => None,
+        })
+        .collect();
+    if receipts.is_empty() {
+        return None;
+    }
+    for (at, receipt) in receipts.iter().enumerate() {
+        if let Err(why) = sender.send(key, receipt).await {
+            return Some(Err(if at == 0 { why } else { format!("{why} ({at} of {} were sent)", receipts.len()) }));
+        }
+    }
+    let answers = if receipts.len() == 1 { "1 answer".to_owned() } else { format!("{} answers", receipts.len()) };
+    Some(Ok(format!("Sent {answers} for #{}: for a push of these files, while {} is at {}.", sender.number, tree.onto, short(&tree.base))))
+}
+
+/// The signing key; `None` without a file at the default place, unless it is `needed`.
+fn key(given: Option<PathBuf>, needed: bool) -> anyhow::Result<Option<LocalKey>> {
+    let named = given.is_some();
+    let path = match given {
+        Some(path) => path,
+        None => match default_key() {
+            Some(path) => path,
+            None if needed => anyhow::bail!("set MEK_CHECK_KEY, XDG_CONFIG_HOME or HOME"),
+            None => return Ok(None),
+        },
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named && !needed => return Ok(None),
+        Err(e) => anyhow::bail!("reading the signing key {}: {e} (`reseetz key new` makes one)", path.display()),
+    };
+    if let Ok(Some(mode)) = mek_tls::keyfile::exposed(&path) {
+        anyhow::bail!("{} is readable by others (mode {mode:o}); chmod 600 it", path.display());
+    }
+    LocalKey::from_pkcs8(&bytes).map(Some).with_context(|| format!("{} isn't a key that `reseetz key new` makes", path.display()))
+}
+
+/// Where reseetz keeps the user's key.
+fn default_key() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let config = set("XDG_CONFIG_HOME").or_else(|| set("HOME").map(|home| home.join(".config")))?;
+    Some(config.join("reseetz/key.pk8"))
+}
+
+/// The receipts of earlier passes, in the git directory that a repository's worktrees share. Each is read back only with
+/// the key that signed it, so nobody else can put one there.
+struct Kept(PathBuf);
+
+/// The most receipts that are kept, each a few hundred bytes.
+const MAX_KEPT: usize = 200;
+
+impl Kept {
+    fn of(worktree: &Path) -> anyhow::Result<Kept> {
+        let dir = tree::git(worktree, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        Ok(Kept(PathBuf::from(dir).join("mek-check")))
+    }
+
+    fn file(&self, job: &Neutral) -> PathBuf {
+        self.0.join(mek_cli::daemon::hex(&job.inputs))
+    }
+
+    /// The receipt of a pass on the same inputs, and how long ago that was.
+    fn find(&self, key: &LocalKey, repository: &str, job: &Neutral) -> Option<(Vec<u8>, Duration)> {
+        let receipt = std::fs::read(self.file(job)).ok()?;
+        let passed = key.read(&receipt, repository, &job.function, job.inputs)?;
+        Some((receipt, Duration::from_nanos(ran::now_ns().saturating_sub(passed.started_ns))))
+    }
+
+    /// Keeps a receipt, and drops the oldest past [`MAX_KEPT`]. A failure costs the next `mek check` a run, no more.
+    fn keep(&self, job: &Neutral, receipt: &[u8]) {
+        if let Err(error) = super::write_atomic(&self.file(job), receipt) {
+            tracing::warn!(%error, "couldn't keep an answer for the next mek check");
+        }
+        let Ok(files) = std::fs::read_dir(&self.0) else { return };
+        let mut files: Vec<_> = files.flatten().filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path()))).collect();
+        files.sort();
+        for (_, old) in files.iter().take(files.len().saturating_sub(MAX_KEPT)) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn secs(took: Duration) -> String {
+    format!("{:.1}s", took.as_secs_f64())
+}
+
+fn span(ago: Duration) -> String {
+    match ago.as_secs() {
+        s @ 0..60 => format!("{s}s"),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s @ 3600..86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(name: &str) -> Neutral {
+        Neutral {
+            function: name.to_owned(),
+            name: name.to_owned(),
+            workspace: String::new(),
+            argv: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            needs: Vec::new(),
+            refused: None,
+            inputs: [1; 32],
+        }
+    }
+
+    #[test]
+    fn a_job_is_one_line_that_says_why() {
+        let took = Duration::from_millis(1240);
+        let lines = [
+            (Said::Passed { took, receipt: Ok(vec![1]) }, "  passed   format  1.2s"),
+            (Said::Passed { took, receipt: Err("no signing key".to_owned()) }, "  passed   format  1.2s (not signed: no signing key)"),
+            (Said::Reused { receipt: vec![1], ago: Duration::from_mins(12) }, "  reused   format  passed on the same files 12m ago"),
+            (Said::Failed { took, log: String::new() }, "  failed   format  1.2s"),
+            (Said::NotRun("needs typos 1.53.0\u{1b}[31m".to_owned()), "  not run  format  needs typos 1.53.0"),
+        ];
+        for (said, want) in lines {
+            assert_eq!(line("format", &said), want);
+        }
+    }
+
+    /// A job that couldn't run, and a pipeline that stopped, are never green; a failure comes before both.
+    #[test]
+    fn green_is_all_of_it() {
+        let passed = || (job("format"), Said::Passed { took: Duration::ZERO, receipt: Ok(vec![1]) });
+        let failed = || (job("textLint"), Said::Failed { took: Duration::ZERO, log: String::new() });
+        let not_run = || (job("shellLint"), Said::NotRun("no shfmt".to_owned()));
+        let planned = Planned::default();
+        assert_eq!(exit(&planned, &[], false), 0);
+        assert_eq!(exit(&planned, &[passed()], false), 0);
+        assert_eq!(exit(&planned, &[passed()], true), 3);
+        assert_eq!(exit(&planned, &[passed(), not_run()], true), 8);
+        assert_eq!(exit(&planned, &[passed(), not_run(), failed()], true), 1);
+        let broken = Planned { broken: Some("TypeError".to_owned()), ..Planned::default() };
+        assert_eq!(exit(&broken, &[passed()], false), 8);
+        assert_eq!(tally(&[passed(), not_run(), failed()], Duration::from_secs(3)), "1 failed, 1 not run, 1 passed in 3.0s.");
+    }
+}
