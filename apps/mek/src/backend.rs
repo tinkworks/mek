@@ -170,6 +170,17 @@ pub(crate) fn people_stores(a: &DbArgs, clock: SharedClock) -> anyhow::Result<Pe
     Ok((trust.clone(), Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust)), actions))
 }
 
+/// Where agents' claims and events are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost
+/// on a restart). It connects only when an agent posts, or reads what it hasn't been told is unchanged.
+pub(crate) fn agents_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_agents::Store>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Arc::new(mek_agents::PgStore::new(p)));
+    }
+    Ok(Arc::new(mek_agents::MemStore::new()))
+}
+
 /// Where the app's sessions are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on
 /// a restart). It connects only when a session is kept or read.
 pub(crate) fn sessions_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_server::sessions::Sessions>> {
