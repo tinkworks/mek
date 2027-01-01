@@ -1082,6 +1082,22 @@ fn hosting_files_agree() {
     assert_eq!((fly.matches("internal_port").count(), fly.matches("[[services").count()), (1, 0), "one public port");
     let dockerfile = fly.lines().find_map(|l| l.trim().strip_prefix("dockerfile = \"")?.strip_suffix('"')).expect("a dockerfile");
     assert!(repo_root().join(dockerfile).is_file(), "fly.toml builds {dockerfile}");
+    // A deploy compiles mek once, on GitHub's runner, and both images take that binary. Where that failed the builder
+    // compiles it, also once: both images have the same `build` stage and arguments, so the second finds it in its cache.
+    assert_eq!(deploy.matches("--build-arg \"MEK_FROM=$MEK_FROM\"").count(), 2, "both images take the runner's binary");
+    let build_stage = |text: &str| -> Vec<String> {
+        let code = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
+        let stage = code.skip_while(|l| !(l.starts_with("FROM ") && l.ends_with(" AS build")));
+        stage.enumerate().take_while(|(n, l)| *n == 0 || !l.starts_with("FROM ")).map(|(_, l)| l.to_owned()).collect()
+    };
+    let build_args = |text: &str| -> toml::Value {
+        let config: toml::Value = toml::from_str(text).expect("a fly.toml");
+        config["build"]["args"].clone()
+    };
+    let stage = build_stage(&repo_file(dockerfile));
+    assert!(stage.iter().any(|l| l.contains("cargo build")), "{dockerfile} has no build stage");
+    assert_eq!(stage, build_stage(&repo_file("ci/machine/Dockerfile")), "the two images' build stages");
+    assert_eq!(build_args(&fly), build_args(&repo_file("ci/machine/fly.toml")), "the two images' build arguments");
     // The image builds the app's web build and serves it under /app/, from the Rune that app/ pins.
     let image = repo_file(dockerfile);
     assert!(image.contains("COPY --from=web /web /app\n") && image.contains("ENV MEK_APP_DIR=/app\n"), "the image serves the app");
