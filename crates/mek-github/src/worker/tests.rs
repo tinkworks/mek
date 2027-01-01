@@ -860,6 +860,8 @@ async fn test_runs_on_a_machine_and_its_report_is_the_check() {
 struct Scripted {
     ending: fn(&mek_machines::job::Spec) -> Option<mek_machines::job::Ending>,
     specs: std::sync::Mutex<Vec<mek_machines::job::Spec>>,
+    /// The warm slot each of `specs` may take.
+    pools: std::sync::Mutex<Vec<Option<mek_machines::provider::Pool>>>,
     /// Once set, every machine fails with a log of 100,000 bytes.
     loud: std::sync::atomic::AtomicBool,
 }
@@ -868,11 +870,12 @@ impl crate::Machines for Scripted {
     fn run(
         &self,
         _tenant: String,
-        _pool: Option<mek_machines::provider::Pool>,
+        pool: Option<mek_machines::provider::Pool>,
         _job: String,
         _size: mek_machines::Size,
         spec: mek_machines::job::Spec,
     ) -> crate::Running {
+        mek_core::clock::lock(&self.pools).push(pool);
         let loud = self.loud.load(std::sync::atomic::Ordering::SeqCst);
         let ending = if loud { Some(mek_machines::job::Ending::Failed) } else { (self.ending)(&spec) };
         mek_core::clock::lock(&self.specs).push(spec);
@@ -926,7 +929,8 @@ fn archiving_app(
         };
         app.worker.fetch_cache = Some(Arc::new(mek_machines::store::Bucket::from_env(env).expect("a bucket")));
     }
-    let machines = Arc::new(Scripted { ending, specs: std::sync::Mutex::default(), loud: false.into() });
+    let machines =
+        Arc::new(Scripted { ending, specs: std::sync::Mutex::default(), pools: std::sync::Mutex::default(), loud: false.into() });
     app.worker.machines = Some(machines.clone());
     (app, machines)
 }
@@ -947,6 +951,11 @@ async fn a_partitioned_test_builds_once_and_its_shares_run_from_the_archive() {
     let put = specs[0].handoff.as_ref().and_then(|h| h.put.as_deref()).expect("the build puts the archive");
     assert!(put.contains(&format!("/handoff/octo/repo/{}/", sha(9))), "{put}");
     assert!(specs[0].handoff.as_ref().is_some_and(|h| h.get.is_none() && h.path == "mek-tests.tar.zst"));
+    assert!(specs.iter().all(|s| s.handoff.as_ref().is_some_and(|h| h.root.as_deref() == Some("/cache"))), "one place on every machine");
+    let pools = mek_core::clock::lock(&machines.pools).clone();
+    let kind = pools[0].as_ref().map(|p| (p.repo.as_str(), p.kind.as_str()));
+    assert_eq!(kind, Some(("octo/repo", "test")), "the build takes the slot a whole `test()` keeps warm");
+    assert_eq!(pools[1..], [None, None], "a share takes no slot");
     assert!(specs[0].argv.windows(2).any(|w| w == ["--archive-file", "~/mek-tests.tar.zst"]), "{:?}", specs[0].argv);
     let mut shares = Vec::new();
     for run in &specs[1..] {
@@ -958,7 +967,7 @@ async fn a_partitioned_test_builds_once_and_its_shares_run_from_the_archive() {
         shares.push(run.argv.last().cloned().unwrap_or_default());
     }
     shares.sort();
-    assert_eq!(shares, ["count:1/2", "count:2/2"]);
+    assert_eq!(shares, ["slice:1/2", "slice:2/2"]);
     let named = app.named();
     assert_eq!(named.last().map(String::as_str), Some("mek success"), "{named:?}");
     let all = app.summary("mek");
@@ -1111,7 +1120,7 @@ async fn a_failed_build_is_one_failure_and_starts_no_share() {
 async fn a_share_that_fails_its_tests_fails_alone() {
     use mek_machines::job::Ending;
     let (app, machines) = archiving_app(TWO_SHARES, true, |spec| {
-        Some(if spec.argv.last().is_some_and(|a| a == "count:2/2") { Ending::Failed } else { Ending::Passed })
+        Some(if spec.argv.last().is_some_and(|a| a == "slice:2/2") { Ending::Failed } else { Ending::Passed })
     });
     app.deliver("opened");
     app.work().await;
@@ -1259,8 +1268,12 @@ async fn a_fork_or_a_merge_group_gets_no_archive_build_and_no_share() {
     assert!(app.named().contains(&"mek failure".to_owned()), "{:?}", app.named());
     let mut app = group_app(&lockfile("three"));
     app.github.file_at(&sha(3), crate::pipeline::FILE, TWO_SHARES);
-    let machines =
-        Arc::new(Scripted { ending: |_| Some(mek_machines::job::Ending::Passed), specs: std::sync::Mutex::default(), loud: false.into() });
+    let machines = Arc::new(Scripted {
+        ending: |_| Some(mek_machines::job::Ending::Passed),
+        specs: std::sync::Mutex::default(),
+        pools: std::sync::Mutex::default(),
+        loud: false.into(),
+    });
     app.worker.machines = Some(machines.clone());
     app.worker.fetch_cache = Some(Arc::new(
         mek_machines::store::Bucket::from_env(|n| {

@@ -7,6 +7,7 @@
 //! argv is `mek tool …`, mek's own code in the machine's image (`apps/mek/src/cmd/tool.rs`), never a script of
 //! the repository's.
 
+use mek_machines::slots::MOUNT;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -132,7 +133,7 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     let o = Options { function, fields };
     // Only for a repository that asks: its tests must not read the build machine's paths (see `ARCHIVE`).
     let asked = function == "test" && o.flag("archive")?;
-    let Some((_, n)) = o.share()?.filter(|_| asked) else { return Ok(None) };
+    let Some((m, n)) = o.share()?.filter(|_| asked) else { return Ok(None) };
     let whole = command(function, options)?;
     let mut build_env = BTreeMap::from([("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]);
     o.env(&mut build_env)?;
@@ -145,12 +146,15 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     // The runners keep the call's environment but build nothing: nextest runs the archive's binaries, which
     // `--workspace-remap` points at the checkout for the files the tests read.
     let mut argv = words(&["cargo", "nextest", "run", "--no-fail-fast", "--archive-file"]);
-    // The archive's `target/` goes back where the build had it, in the source at the same path on an identical machine, so
-    // the paths compiled into the tests (`CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*`, `OUT_DIR`) lead to what they name.
-    argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned(), "--extract-to".to_owned(), ".".to_owned()]);
+    // The archive's `target/` goes back where the build had it, beside the source at the same path
+    // (`mek_machines::job::Handoff::root`), so the paths compiled into the tests (`CARGO_MANIFEST_DIR`,
+    // `CARGO_BIN_EXE_*`, `OUT_DIR`) lead to what they name.
+    argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned(), "--extract-to".to_owned(), MOUNT.to_owned()]);
     argv.push("--extract-overwrite".to_owned());
     argv.extend(o.selection(fields)?);
-    argv.extend(o.partition()?);
+    // Every n-th test of the whole list, which the shares read from one archive. `count:` starts again at each binary, so
+    // the first share gets every binary's first test: all of those that have only one.
+    argv.extend(["--partition".to_owned(), format!("slice:{m}/{n}")]);
     let run = Command { prepare: vec![rustup_show()], argv, env: whole.env, limit_secs: LIMIT_SECS };
     let shared: Map<String, Value> =
         fields.iter().filter(|(k, _)| ARCHIVE_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -1114,8 +1118,8 @@ mod tests {
         );
         assert_eq!(
             run,
-            "cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite --test-threads 4 --run-ignored all -E test(t) \
-             --partition count:2/3"
+            "cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst --workspace-remap . --extract-to /cache --extract-overwrite --test-threads 4 --run-ignored all -E test(t) \
+             --partition slice:2/3"
         );
         assert!(both.build.prepare.iter().any(|p| p.join(" ").contains("cargo fetch")), "the build fetches the crates");
         assert!(both.run.prepare.iter().all(|p| !p.join(" ").contains("cargo fetch")), "a share builds nothing: no crates");
