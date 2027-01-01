@@ -140,7 +140,7 @@ async fn local(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Option
         .query_opt(
             "SELECT l.id FROM mek_run_local l
              JOIN mek_run mine ON mine.id = $1
-             WHERE l.inputs = $2 AND l.outcome = 'passed' AND l.taken_back_at IS NULL
+             WHERE l.inputs = $2 AND l.outcome = 'passed' AND l.taken_back_at IS NULL AND l.pull_signature IS NOT NULL
                AND l.repository = mine.repository AND l.scope = mine.scope AND mine.scope <> 'main'
              ORDER BY l.id DESC LIMIT 1 FOR SHARE OF l",
             &[&run, &inputs],
@@ -322,11 +322,19 @@ impl PgStore {
         let c = self.client().await?;
         let (repository, scope, inputs) = (local.repository.number()?, local.scope.to_string(), local.inputs.0.as_slice());
         let (signer, receipt, outcome) = (local.signer.as_slice(), local.receipt.as_slice(), local.answer.outcome.as_str());
+        let pull_signature = local.pull_signature.as_slice();
+        // A mek before the signature over the pull request kept the receipt for the one in the sender's URL: what its
+        // signer says now counts instead.
         let row = c
             .query_opt(
-                "INSERT INTO mek_run_local (repository, scope, inputs, signer, receipt, outcome, value, summary)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (receipt) DO NOTHING RETURNING id",
-                &[&repository, &scope, &inputs, &signer, &receipt, &outcome, &local.answer.value, &local.answer.summary],
+                "INSERT INTO mek_run_local (repository, scope, inputs, signer, receipt, outcome, value, summary, pull_signature)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (receipt) DO UPDATE
+                     SET scope = EXCLUDED.scope, value = EXCLUDED.value, summary = EXCLUDED.summary,
+                         pull_signature = EXCLUDED.pull_signature
+                     WHERE mek_run_local.pull_signature IS NULL
+                 RETURNING id",
+                &[&repository, &scope, &inputs, &signer, &receipt, &outcome, &local.answer.value, &local.answer.summary, &pull_signature],
             )
             .await
             .map_err(err)?;
@@ -371,6 +379,28 @@ impl PgStore {
         let runs = tx.query(runs, &[&first]).await.map_err(err)?;
         tx.commit().await.map_err(err)?;
         Ok(runs.iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn revoke_signers_but(&self, keep: &[[u8; 32]]) -> Result<Vec<RunId>, Error> {
+        let keep: Vec<&[u8]> = keep.iter().map(<[u8; 32]>::as_slice).collect();
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(err)?;
+        // The local answers first, as `take_back_answer` does.
+        let revoke = "UPDATE mek_run_local SET taken_back_at = now() WHERE taken_back_at IS NULL AND NOT (signer = ANY($1))";
+        tx.execute(revoke, &[&keep]).await.map_err(err)?;
+        let theirs = "local_from IN (SELECT id FROM mek_run_local WHERE NOT (signer = ANY($1)))";
+        let open = "run_id IN (SELECT id FROM mek_run WHERE ended_at IS NULL)";
+        let again = format!(
+            "UPDATE mek_run_job SET outcome = NULL, value = NULL, summary = NULL, ended_at = NULL, local_from = NULL,
+                 taken_back_at = NULL
+             WHERE {theirs} AND {open}"
+        );
+        tx.execute(&again, &[&keep]).await.map_err(err)?;
+        let mark = format!("UPDATE mek_run_job SET taken_back_at = now() WHERE {theirs} AND taken_back_at IS NULL RETURNING run_id");
+        let ended = tx.query(&mark, &[&keep]).await.map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        let ended: std::collections::BTreeSet<RunId> = ended.iter().map(|row| row.get(0)).collect();
+        Ok(ended.into_iter().collect())
     }
 
     async fn runs_at_head(&self, name: &str, head: &Commit) -> Result<Vec<Listed>, Error> {
@@ -497,6 +527,10 @@ impl Store for PgStore {
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
         Box::pin(self.take_back_answer(job))
+    }
+
+    fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> BoxFut<'a, Result<Vec<RunId>, Error>> {
+        Box::pin(self.revoke_signers_but(keep))
     }
 
     fn look(&self, id: RunId) -> BoxFut<'_, Result<Option<Seen>, Error>> {

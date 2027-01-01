@@ -6,6 +6,7 @@ use super::{
     StoreError, TotpState,
 };
 use crate::address::Email;
+use crate::grants::{CliSession, Role, RoleChange, TenantRole, Written, account_name};
 use crate::password::Hash;
 use crate::token::Digest;
 use crate::webauthn::PublicKey;
@@ -13,7 +14,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
-use mek_db::pg::tokio_postgres::Row;
+use mek_db::pg::tokio_postgres::{Row, Transaction};
 use mek_ux::term::Term;
 
 pub struct PgStore {
@@ -108,6 +109,28 @@ fn passkey(row: &Row) -> Result<Passkey, StoreError> {
         used_ms: row.get::<_, Option<i64>>("used_ms").map(back).transpose()?,
     })
 }
+
+fn role(name: &str) -> Result<Role, StoreError> {
+    Role::parse(name).ok_or_else(|| store("a kept role doesn't read"))
+}
+
+/// The lock's first half: changes of accounts' roles. The second is the tenant's hash.
+const LOCK: i32 = 1_505_733_267;
+
+/// Waits for the tenant's other changes of roles, then says whether `by` may make one: always without one, else if its
+/// session is there and its account an admin. The session stays until the transaction ends, and with it the account.
+async fn may_change(tx: &Transaction<'_>, tenant: &str, by: Option<&CliSession>) -> Result<bool, StoreError> {
+    tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &tenant]).await.map_err(store)?;
+    let Some(by) = by else { return Ok(true) };
+    let session = "SELECT 1 FROM mek_account_session WHERE digest = $1 AND account = $2 FOR SHARE";
+    if tx.query_opt(session, &[&by.session.as_str(), &by.account]).await.map_err(store)?.is_none() {
+        return Ok(false);
+    }
+    let admin = "SELECT 1 FROM mek_account_grant WHERE account = $1 AND tenant = $2 AND role = 'admin'";
+    Ok(tx.query_opt(admin, &[&by.account, &tenant]).await.map_err(store)?.is_some())
+}
+
+const LOG_ROLE: &str = "INSERT INTO mek_account_grant_log (tenant, account, role, actor, at_ms) VALUES ($1, $2, $3, $4, $5)";
 
 fn sealed(text: Option<String>) -> Result<Option<Vec<u8>>, StoreError> {
     text.map(|t| STANDARD.decode(t).map_err(|_| store("a sealed secret isn't base64"))).transpose()
@@ -719,12 +742,141 @@ impl Store for PgStore {
         })
     }
 
-    fn delete_account<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<bool, StoreError>> {
+    fn role<'a>(&'a self, account: &'a str, tenant: &'a str) -> BoxFut<'a, Result<Option<Role>, StoreError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(store)?;
-            // Every table kept for an account references it ON DELETE CASCADE.
-            let n = client.execute("DELETE FROM mek_account WHERE id = $1", &[&id]).await.map_err(store)?;
-            Ok(n > 0)
+            let row = client
+                .query_opt("SELECT role FROM mek_account_grant WHERE account = $1 AND tenant = $2", &[&account, &tenant])
+                .await
+                .map_err(store)?;
+            row.map(|r| role(r.get("role"))).transpose()
+        })
+    }
+
+    fn has_role<'a>(&'a self, account: &'a str) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let row = client
+                .query_one("SELECT EXISTS (SELECT 1 FROM mek_account_grant WHERE account = $1) AS any_role", &[&account])
+                .await
+                .map_err(store)?;
+            Ok(row.get("any_role"))
+        })
+    }
+
+    fn give_role<'a>(&'a self, g: &'a TenantRole, by: Option<&'a CliSession>) -> BoxFut<'a, Result<Written, StoreError>> {
+        Box::pin(async move {
+            let at = ms(g.at_ms)?;
+            let role = g.role.as_str();
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            if !may_change(&tx, &g.tenant, by).await? {
+                return Ok(Written::NotAdmin);
+            }
+            let n = tx
+                .execute(
+                    "INSERT INTO mek_account_grant AS g (account, tenant, role, actor, at_ms) VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (account, tenant) DO UPDATE SET role = EXCLUDED.role, actor = EXCLUDED.actor, at_ms = EXCLUDED.at_ms \
+                     WHERE g.role <> EXCLUDED.role",
+                    &[&g.account, &g.tenant, &role, &g.actor, &at],
+                )
+                .await
+                .map_err(store)?;
+            if n > 0 {
+                tx.execute(LOG_ROLE, &[&g.tenant, &g.account, &Some(role), &g.actor, &at]).await.map_err(store)?;
+            }
+            tx.commit().await.map_err(store)?;
+            Ok(if n > 0 { Written::Changed } else { Written::Same })
+        })
+    }
+
+    fn take_role<'a>(
+        &'a self,
+        tenant: &'a str,
+        change: &'a RoleChange,
+        by: Option<&'a CliSession>,
+    ) -> BoxFut<'a, Result<Written, StoreError>> {
+        Box::pin(async move {
+            let at = ms(change.at_ms)?;
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            if !may_change(&tx, tenant, by).await? {
+                return Ok(Written::NotAdmin);
+            }
+            let n = tx
+                .execute("DELETE FROM mek_account_grant WHERE account = $1 AND tenant = $2", &[&change.account, &tenant])
+                .await
+                .map_err(store)?;
+            if n > 0 {
+                tx.execute(LOG_ROLE, &[&tenant, &change.account, &None::<&str>, &change.actor, &at]).await.map_err(store)?;
+            }
+            tx.commit().await.map_err(store)?;
+            Ok(if n > 0 { Written::Changed } else { Written::Same })
+        })
+    }
+
+    fn roles_in<'a>(&'a self, tenant: &'a str) -> BoxFut<'a, Result<Vec<TenantRole>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let rows = client
+                .query("SELECT account, tenant, role, actor, at_ms FROM mek_account_grant WHERE tenant = $1 ORDER BY account", &[&tenant])
+                .await
+                .map_err(store)?;
+            rows.iter()
+                .map(|r| {
+                    Ok(TenantRole {
+                        account: r.get("account"),
+                        tenant: r.get("tenant"),
+                        role: role(r.get("role"))?,
+                        actor: r.get("actor"),
+                        at_ms: back(r.get("at_ms"))?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn role_log<'a>(&'a self, tenant: &'a str, limit: u32) -> BoxFut<'a, Result<Vec<RoleChange>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(store)?;
+            let rows = client
+                .query(
+                    "SELECT account, role, actor, at_ms FROM mek_account_grant_log WHERE tenant = $1 ORDER BY id DESC LIMIT $2",
+                    &[&tenant, &i64::from(limit)],
+                )
+                .await
+                .map_err(store)?;
+            rows.iter()
+                .map(|r| {
+                    Ok(RoleChange {
+                        account: r.get("account"),
+                        role: r.get::<_, Option<&str>>("role").map(role).transpose()?,
+                        actor: r.get("actor"),
+                        at_ms: back(r.get("at_ms"))?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn delete_account<'a>(&'a self, id: &'a str, at_ms: u64) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let at = ms(at_ms)?;
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            // Locked first, so that no new role is given to it meanwhile and lost without a log entry.
+            if tx.query_opt("SELECT 1 FROM mek_account WHERE id = $1 FOR UPDATE", &[&id]).await.map_err(store)?.is_none() {
+                return Ok(false);
+            }
+            let roles = tx.query("DELETE FROM mek_account_grant WHERE account = $1 RETURNING tenant", &[&id]).await.map_err(store)?;
+            for role in roles {
+                let tenant: String = role.get("tenant");
+                tx.execute(LOG_ROLE, &[&tenant, &id, &None::<&str>, &account_name(id), &at]).await.map_err(store)?;
+            }
+            // Every other table kept for an account references it ON DELETE CASCADE.
+            tx.execute("DELETE FROM mek_account WHERE id = $1", &[&id]).await.map_err(store)?;
+            tx.commit().await.map_err(store)?;
+            Ok(true)
         })
     }
 }

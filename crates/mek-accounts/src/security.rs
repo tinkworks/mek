@@ -149,7 +149,7 @@ impl Accounts {
         if !typed.trim().eq_ignore_ascii_case(account.email.as_str()) {
             return Err(Refused::Confirm);
         }
-        self.store.delete_account(&account.id).await?;
+        self.store.delete_account(&account.id, self.now_ms()).await?;
         self.notify(|l| l.account_deleted(&account.email));
         tracing::info!(account = %account.id, "account deleted");
         Ok(())

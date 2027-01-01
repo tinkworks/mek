@@ -2,6 +2,7 @@
 
 use crate::error::Error;
 use crate::host::{Repository, Surroundings, mek_server};
+use crate::hosts::Hosts;
 use crate::model::{Checks, Filter, Job, Quota, Run, Runs, Stack};
 use crate::text::Text;
 use crate::token::MekToken;
@@ -90,7 +91,7 @@ fn unsupported<'a, T: Send + 'a>(host: &str, why: &'static str, operation: &'sta
     Box::pin(std::future::ready(Err(error)))
 }
 
-/// mek's own server: where it is and its token, `MEK_TOKEN`, which goes there and nowhere else. It
+/// mek's own server: where it is and its token, `MEK_TOKEN` or what `mek auth login` kept, which goes there and nowhere else. It
 /// answers no question about runs yet (docs/cli.md names the endpoints it needs); what is mek's alone,
 /// such as `mek settings`, asks it whatever host the repository is on.
 #[derive(Clone, Debug)]
@@ -98,19 +99,25 @@ pub struct Mek {
     /// The URL, or why `MEK_URL` names none, said when it is asked.
     server: Result<String, String>,
     token: Option<MekToken>,
+    /// The tokens `mek auth login` got, each for its own server.
+    hosts: Hosts,
 }
 
 impl Mek {
     /// The server `MEK_URL` names, else mek's, with `MEK_TOKEN` if it is set. Neither is checked until
     /// the server is asked, so a question for GitHub doesn't fail on them.
     pub fn of(around: &dyn Surroundings) -> Mek {
-        Mek { server: mek_server(around).map_err(|e| e.to_string()), token: MekToken::find(around) }
+        Mek { server: mek_server(around).map_err(|e| e.to_string()), token: MekToken::find(around), hosts: Hosts::of_user(around) }
     }
 
     /// A server at `server`, a URL without a final slash, with `token`.
     #[cfg(test)]
     pub(crate) fn at(server: &str, token: Option<&str>) -> Mek {
-        Mek { server: Ok(server.to_owned()), token: token.map(|t| MekToken(t.to_owned())) }
+        Mek {
+            server: Ok(server.to_owned()),
+            token: token.map(|t| MekToken(t.to_owned())),
+            hosts: Hosts::of_user(&crate::fake::Around::default()),
+        }
     }
 
     /// Its URL, without a final slash.
@@ -123,6 +130,18 @@ impl Mek {
         self.token.as_ref().ok_or_else(|| Error::SignIn {
             host: "mek".into(),
             hint: "set MEK_TOKEN to your mek API token; it is never taken from the command line".into(),
+        })
+    }
+
+    /// The token for what an account may ask too: `MEK_TOKEN` when it is set, else the one `mek auth login` kept for
+    /// `server`, and for no other server.
+    pub(crate) fn token_or_login(&self, server: &str) -> Result<MekToken, Error> {
+        if let Some(token) = &self.token {
+            return Ok(token.clone());
+        }
+        self.hosts.token(server).map_err(|e| Error::Usage(e.to_string()))?.ok_or_else(|| Error::SignIn {
+            host: server.to_owned(),
+            hint: "run `mek auth login`, or set MEK_TOKEN to your mek API token".into(),
         })
     }
 }
