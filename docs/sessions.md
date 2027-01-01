@@ -18,7 +18,8 @@ no content of what the panes showed, only where they were.
 On mek's server, per person and tenant: `PUT /api/sessions/{id}` keeps a window, `GET /api/sessions`
 lists yours newest first, `GET /api/sessions/{id}` reads one. The token is a person's from
 `MEK_API_TOKENS`, or what `mek auth login` got for an account with a role in some tenant
-([accounts.md](accounts.md#roles-in-a-tenant)); an agent's is refused, and no one reads another's. A person keeps at most 20; the
+([accounts.md](accounts.md#roles-in-a-tenant)). The app itself uses the browser's sign-in, which needs no role: the
+same account's sessions, in the same store. An agent's token is refused, and no one reads another's. A person keeps at most 20; the
 oldest goes in the same write that keeps a new one, never on a timer (docs/hosting.md). Without
 `DATABASE_URL` they are in memory and lost on a restart. Migration `000013_app_sessions` adds a table
 and a sequence only, so the version before it keeps working.
@@ -27,13 +28,16 @@ and a sequence only, so the version before it keeps working.
 
 - **The app** keeps the focused window as a session (`session_of`) and opens one
   (`restore`): "Resume where you left off" (`inbox.resume`) and "Your sessions" (`inbox.sessions`).
-  Until the app talks to the server, these say which command would run, as every app action does.
+  Signed in to an account in the browser, it keeps its window there when the page is hidden, if the window changed
+  (`POST /api/account/app-sessions/{id}`, with the cookie), and the two actions read the kept windows: the newest
+  that isn't this window as it is, or a list to choose from. A tab keeps its id over a reload. An address is never
+  replaced by a kept window unless the person asks. Signed out, the two say which command would run.
 - **The command line**: `mek session list` and `mek session view ID`, whose `open:` line is the address
   of the focused pane. The MCP tools `session_list` and `session_view` answer the same, to a person's
   token only.
 
 ## Not yet
 
-- The app sends nothing to the server until it is served with sign-in (tenants, #63); a choice such as
-  the tab list's place lasts the session until then.
-- Opening a whole session from an address (`/app?session=ID`) waits for the same.
+- The desktop app has no sign-in, so it keeps nothing.
+- The windows kept are those of the app's sample surfaces (`/app/?sample`), the only ones with panes so far.
+- Opening a whole session from an address (`/app?session=ID`).

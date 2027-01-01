@@ -248,10 +248,9 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         None => None,
     };
-    let sessions = match &tokens {
-        Some(tokens) => Some(mek_server::sessions::SessionsApi::new(tokens.clone(), crate::backend::sessions_store(&a.db)?)),
-        None => None,
-    };
+    // One store: what the app keeps for an account, `mek session` reads.
+    let windows = crate::backend::sessions_store(&a.db)?;
+    let sessions = tokens.as_ref().map(|tokens| mek_server::sessions::SessionsApi::new(tokens.clone(), windows.clone()));
     let agents = match &tokens {
         Some(tokens) => Some(
             mek_server::agent_api::AgentsApi::new(tokens.clone(), crate::backend::agents_store(&a.db)?, clock.clone())
@@ -260,7 +259,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         None => None,
     };
     let access = access(&clock);
-    let accounts = accounts(&a.db, &clock, access.is_some())?;
+    let accounts = accounts(&a.db, &clock, access.is_some())?.map(|api| api.with_sessions(windows));
     let act = act(access.is_some(), &clock, actions)?;
     let signers = local_signers();
     let local = signers.as_ref().and_then(|signers| local_intake(signers.clone(), daemon.is_some(), runs.as_ref()));

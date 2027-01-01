@@ -4763,16 +4763,13 @@ async fn mek_serve_signs_anyone_in_only_with_accounts_open() {
         .and_then(|v| v.split(';').next())
         .expect("a session cookie")
         .to_owned();
-    let me = http
-        .send(
-            http::Method::GET,
-            &format!("{public}/api/account"),
-            &[(http::header::COOKIE, http::HeaderValue::try_from(cookie).expect("cookie"))],
-            None,
-        )
-        .await
-        .expect("an answer");
+    let cookie = [(http::header::COOKIE, http::HeaderValue::try_from(cookie).expect("cookie"))];
+    let me = http.send(http::Method::GET, &format!("{public}/api/account"), &cookie, None).await.expect("an answer");
     let me: Value = serde_json::from_slice(&me.body).expect("json");
+    // The app's windows are kept without MEK_API_TOKENS too.
+    let windows = http.send(http::Method::GET, &format!("{public}/api/account/app-sessions"), &cookie, None).await.expect("an answer");
+    assert_eq!(windows.status, 200);
+    assert_eq!(String::from_utf8_lossy(&windows.body), r#"{"sessions":[]}"#);
     assert_eq!((me["email"].as_str(), me["verified"].as_bool()), (Some("ada@example.com"), Some(false)));
     drop(on);
 }
