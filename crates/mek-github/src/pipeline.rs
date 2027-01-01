@@ -2786,7 +2786,9 @@ impl Context<'_> {
         // Whether the mirror failed, which says nothing of the code.
         let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let broke = Arc::clone(&unread);
-        let work = tokio::task::spawn_blocking(move || -> Result<crate::nagz::Linted, String> {
+        let running = crate::parser::Running::default();
+        let _ends = running.ends_with_run();
+        let work = tokio::task::spawn_blocking(move || -> Result<Answer, crate::parser::Unjudged> {
             let _turn = turn;
             // Every byte read for this call, held files read later too, counts towards one limit.
             let mut total = 0usize;
@@ -2828,15 +2830,14 @@ impl Context<'_> {
                     paths.iter().filter_map(|path| ids.get(path).map(|id| (path.clone(), id.clone()))).collect();
                 read(&wanted)
             };
-            let threads = std::thread::available_parallelism().map_or(1, usize::from);
-            crate::nagz::lint(merge, &mut load, allow, threads)
+            crate::parser::nagz(&running, merge, &mut load, allow)
         });
         let done = work.await;
         let unread = unread.load(std::sync::atomic::Ordering::Relaxed);
         match done {
-            Ok(Err(why)) if !unread => failed(why),
-            Ok(Ok(linted)) if !unread => crate::nagz::answer(&linted).map_err(Error::Runs),
-            Ok(Err(why)) => unanswered("Not linted", &why),
+            Ok(Err(crate::parser::Unjudged::Files(why))) if !unread => failed(why),
+            Ok(Ok(answer)) if !unread => Ok(answer),
+            Ok(Err(crate::parser::Unjudged::Files(why) | crate::parser::Unjudged::Stopped(why))) => unanswered("Not linted", &why),
             Ok(Ok(_)) => unanswered("Not linted", "the mirror couldn't read every file"),
             Err(_) => unanswered("Not linted", "mek's nagz run stopped"),
         }

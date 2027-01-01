@@ -38,7 +38,8 @@ pub(crate) const MAX_SUBMODULES: usize = 1_000;
 
 /// The largest Rust file nagz parses, and the most Rust it parses for one job; what is over either isn't parsed, and the
 /// check passes with a warning on its title (the owner, 2026-12-20). nagz keeps what it parsed until the run ends, and the
-/// server has 1 GB: the caps keep the worst shape measured under 650 MB, with room for the server's own use. Release build
+/// server has 1 GB. What bounds the memory whatever the text is the limit on a parse (`parser.rs`); these keep the usual shapes
+/// of generated code within it. Release build
 /// of nagz 06c7d635, one thread, on a Mac, 2026-12-20, `/usr/bin/time -l` on an example that lints the files as modules
 /// of one crate: three 4 MiB chains of `else if` peaked at 609 MB, six 2 MiB ones at 538 MB, three 4 MiB files of flat
 /// `const` arrays at 280 MB and of one-line `fn`s at 388 MB; mek's own 5.5 MB of Rust at 43 MB.
