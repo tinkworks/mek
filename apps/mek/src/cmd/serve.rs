@@ -932,17 +932,23 @@ fn with_mail(accounts: mek_accounts::Accounts, public: Option<&str>) -> mek_acco
     }
 }
 
-/// The keys whose check receipts count, from `MEK_LOCAL_SIGNERS`: `name=key` entries, Ed25519 public keys in hex,
-/// separated by commas, the owner's and their agents'. Empty without the variable; `None` when it doesn't read.
+/// The keys whose check receipts count, from `MEK_LOCAL_SIGNERS`, or `None` when it doesn't read ([`read_signers`]).
 fn local_signers() -> Option<Vec<mek_server::local::Signer>> {
-    let text = std::env::var("MEK_LOCAL_SIGNERS").unwrap_or_default();
-    let signers = mek_server::local::LocalIntake::parse_signers(&text);
+    let signers = read_signers(std::env::var_os("MEK_LOCAL_SIGNERS").as_deref());
     if signers.is_none() {
         tracing::error!(
-            "MEK_LOCAL_SIGNERS is not a list of name=key entries with 64-digit hex keys and no name or key twice: /daemon/local/* is off and answers 404, and no local answer counts, until it is corrected"
+            "MEK_LOCAL_SIGNERS is not a list of name=key entries with 64-digit hex keys and no name or key twice: /daemon/local/* is off and answers 404, and no local answer counts, until it is corrected or removed"
         );
     }
     signers
+}
+
+/// `name=key` entries, Ed25519 public keys in hex, separated by commas: the owner's and their agents'. Empty only
+/// without the variable, since that revokes every stored answer for good: a value that isn't UTF-8 or names no key, an
+/// empty one too, is as unreadable as a malformed one.
+fn read_signers(value: Option<&std::ffi::OsStr>) -> Option<Vec<mek_server::local::Signer>> {
+    let Some(value) = value else { return Some(Vec::new()) };
+    mek_server::local::LocalIntake::parse_signers(value.to_str()?).filter(|signers| !signers.is_empty())
 }
 
 /// `POST /daemon/local/*`: answers from the owner's machine, as reseetz check receipts signed by one of `signers`. It
@@ -1145,5 +1151,28 @@ mod volume_tests {
             .map(|(tenant, server, warns)| (tenant.to_owned(), Budget { limit: Cents(4_200), server: Cents(server), warns }));
         assert_eq!(bookings.budgets().await.expect("budgets"), expected);
         assert_eq!(bookings.limit_log("acme", 10).await.expect("log").len(), 1, "a start isn't a change of a limit");
+    }
+}
+
+#[cfg(test)]
+mod signer_tests {
+    use super::read_signers;
+
+    #[test]
+    fn only_a_missing_signer_list_is_empty() {
+        let read = |value: &str| read_signers(Some(value.as_ref()));
+        assert_eq!(read_signers(None), Some(Vec::new()), "no variable: every key was removed");
+        for unreadable in ["", " ", ",", " , ,\n", "owner=zz"] {
+            assert_eq!(read(unreadable), None, "{unreadable:?}");
+        }
+        let signers = read(&format!("owner={},", "ab".repeat(32))).expect("a good list");
+        assert_eq!(signers.iter().map(|s| (s.name.as_str(), s.key)).collect::<Vec<_>>(), [("owner", [0xab; 32])]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signer_list_that_is_not_utf8_is_unreadable() {
+        use std::os::unix::ffi::OsStrExt as _;
+        assert_eq!(read_signers(Some(std::ffi::OsStr::from_bytes(b"owner=\xff"))), None);
     }
 }

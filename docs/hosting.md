@@ -514,7 +514,8 @@ Removing a key from `MEK_LOCAL_SIGNERS`, or the variable, revokes that key's ans
 once the mek before has stopped: no job takes one any more, a job of an open run that had one runs on a machine, and a
 job of an ended run is marked as taken back. That run's outcome and its check on GitHub stay as they were; the log names
 the runs, to run again by hand. Listing the key again brings nothing back: a new receipt is needed. With a list that
-doesn't read, nothing is revoked and no local answer counts until it is corrected.
+doesn't read, or a value that names no key (an empty one too), nothing is revoked and no local answer counts until it is
+corrected or the variable removed.
 
 Only a job of a
 repository whose `trust` is `local`, and only a platform-neutral one, takes it. To turn it on for a repository: set
