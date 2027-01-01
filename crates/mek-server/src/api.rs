@@ -25,7 +25,7 @@ use serde::Serialize;
 use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
-use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::request_id::{MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -208,6 +208,11 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/account/verify/resend", post(accounts::verify_resend))
 }
 
+/// Zips answers, but not git's: a pack is compressed already.
+fn compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().gzip(true).compress_when(DefaultPredicate::new().and(NotForContentType::new("application/x-git")))
+}
+
 /// The public router: everything in it answers anyone on the internet, with no secret.
 ///
 /// - `GET /` is a static page that says what mek is
@@ -372,10 +377,7 @@ pub fn router(state: AppState) -> Router {
             // Before the deadline starts, for the writes that must answer within it (`act::write`).
             .layer(middleware::map_request(arrived))
             .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))
-            // A pack is compressed already.
-            .layer(
-                CompressionLayer::new().gzip(true).compress_when(DefaultPredicate::new().and(NotForContentType::new("application/x-git"))),
-            )
+            .layer(compression())
             .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
             .layer(SetResponseHeaderLayer::if_not_present(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))
             .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))),
