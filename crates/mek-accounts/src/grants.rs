@@ -7,6 +7,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::service::{Accounts, Refused};
+use crate::token::Digest;
 use std::fmt;
 
 /// What a person may do in a tenant: GitHub's fixed repository roles, lowest first.
@@ -63,6 +64,56 @@ pub struct RoleChange {
     pub at_ms: u64,
 }
 
+/// The session of a command line, and the account it is signed in to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliSession {
+    pub account: String,
+    pub session: Digest,
+}
+
+/// Who changes a role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum By {
+    /// A token the server itself holds, by its person's name in the audit logs. The server checked it.
+    Token(String),
+    /// An account: the store checks again, as it writes, that the session is there and the role still `admin`.
+    Account(CliSession),
+}
+
+/// The name an account goes by in audit logs. No person of `MEK_API_TOKENS` has one like it: theirs are `user:NAME`.
+pub fn account_name(id: &str) -> String {
+    format!("account:{id}")
+}
+
+impl fmt::Display for By {
+    /// As the audit logs name them, without the session.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            By::Token(name) => f.write_str(name),
+            By::Account(a) => f.write_str(&account_name(&a.account)),
+        }
+    }
+}
+
+impl By {
+    fn session(&self) -> Option<&CliSession> {
+        match self {
+            By::Token(_) => None,
+            By::Account(a) => Some(a),
+        }
+    }
+}
+
+/// What a store did with a change of a role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    Changed,
+    /// It was so already: nothing is logged.
+    Same,
+    /// The asking session has ended, or its account is no longer an admin of the tenant.
+    NotAdmin,
+}
+
 /// What giving a role came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gave {
@@ -72,6 +123,8 @@ pub enum Gave {
     NoAccount,
     /// The account's address isn't verified.
     Unverified,
+    /// Who asked is no longer an admin of the tenant.
+    NotAdmin,
 }
 
 impl Accounts {
@@ -85,19 +138,25 @@ impl Accounts {
         Ok(self.store.has_role(account).await?)
     }
 
-    /// Gives an account a role in `tenant`, in place of the one it had. The caller checked that `actor` may.
-    pub async fn give_role(&self, account: &str, tenant: &str, role: Role, actor: &str) -> Result<Gave, Refused> {
+    /// Gives an account a role in `tenant`, in place of the one it had. The caller checked that `by` may; an
+    /// account is checked again in the write, which may come long after.
+    pub async fn give_role(&self, account: &str, tenant: &str, role: Role, by: &By) -> Result<Gave, Refused> {
         let Some(found) = self.store.by_id(account).await? else { return Ok(Gave::NoAccount) };
         if found.verified_ms.is_none() {
             return Ok(Gave::Unverified);
         }
-        let given = TenantRole { account: found.id, tenant: tenant.to_owned(), role, actor: actor.to_owned(), at_ms: self.now_ms() };
-        Ok(if self.store.give_role(&given).await? { Gave::Changed } else { Gave::Same })
+        let given = TenantRole { account: found.id, tenant: tenant.to_owned(), role, actor: by.to_string(), at_ms: self.now_ms() };
+        Ok(match self.store.give_role(&given, by.session()).await? {
+            Written::Changed => Gave::Changed,
+            Written::Same => Gave::Same,
+            Written::NotAdmin => Gave::NotAdmin,
+        })
     }
 
-    /// Takes an account's role in `tenant` away. Answers whether it had one.
-    pub async fn take_role(&self, account: &str, tenant: &str, actor: &str) -> Result<bool, Refused> {
-        Ok(self.store.take_role(account, tenant, actor, self.now_ms()).await?)
+    /// Takes an account's role in `tenant` away, checked as [`Accounts::give_role`] is. `Same`: it had none.
+    pub async fn take_role(&self, account: &str, tenant: &str, by: &By) -> Result<Written, Refused> {
+        let change = RoleChange { account: account.to_owned(), role: None, actor: by.to_string(), at_ms: self.now_ms() };
+        Ok(self.store.take_role(tenant, &change, by.session()).await?)
     }
 
     /// Who has a role in `tenant`, and the latest `limit` changes, newest first.
@@ -138,12 +197,13 @@ mod tests {
             verified_ms: None,
         };
         store.create(&account).await.expect("create");
-        assert_eq!(a.give_role("nope", "acme", Role::Read, "user:op").await, Ok(Gave::NoAccount));
-        assert_eq!(a.give_role("a1", "acme", Role::Read, "user:op").await, Ok(Gave::Unverified));
+        let op = By::Token("user:op".into());
+        assert_eq!(a.give_role("nope", "acme", Role::Read, &op).await, Ok(Gave::NoAccount));
+        assert_eq!(a.give_role("a1", "acme", Role::Read, &op).await, Ok(Gave::Unverified));
         assert_eq!(a.role("a1", "acme").await, Ok(None));
         store.set_verified("a1", 2).await.expect("verify");
-        assert_eq!(a.give_role("a1", "acme", Role::Read, "user:op").await, Ok(Gave::Changed));
-        assert_eq!(a.give_role("a1", "acme", Role::Read, "user:op").await, Ok(Gave::Same));
+        assert_eq!(a.give_role("a1", "acme", Role::Read, &op).await, Ok(Gave::Changed));
+        assert_eq!(a.give_role("a1", "acme", Role::Read, &op).await, Ok(Gave::Same));
         assert_eq!(a.role("a1", "acme").await, Ok(Some(Role::Read)));
     }
 }

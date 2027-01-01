@@ -1,5 +1,5 @@
 //! Postgres [`Sessions`], over `mek-db`'s pool (migration `000013_app_sessions`; an
-//! account's go with the account, `000039_account_grants`). A put takes an advisory
+//! account's go with the account, `000036_account_grants`). A put takes an advisory
 //! lock for its person, so the upsert and dropping past [`MAX_KEPT`] happen as one.
 
 use super::{Client, Kept, MAX_KEPT, Owner, Sessions, StoreError};

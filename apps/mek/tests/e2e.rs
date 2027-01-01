@@ -4244,7 +4244,7 @@ async fn app_sessions_on_test_backend() {
 #[cfg(feature = "postgres")]
 const ACCOUNT_HASH: &str = "$argon2id$v=19$m=64,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
 
-/// An account's app sessions are deleted with the account (migration `000039_account_grants`), and no one else's are.
+/// An account's app sessions are deleted with the account (migration `000036_account_grants`), and no one else's are.
 #[cfg(feature = "postgres")]
 async fn an_accounts_app_sessions_go_with_it(sessions: &mek_server::sessions::PgSessions, pool: mek_db::pg::Pool) {
     use mek_accounts::Store as _;
@@ -4257,14 +4257,14 @@ async fn an_accounts_app_sessions_go_with_it(sessions: &mek_server::sessions::Pg
         created_ms: 1,
         verified_ms: Some(1),
     };
-    accounts.delete_account(&account.id).await.expect("none left by an earlier run");
+    accounts.delete_account(&account.id, 2).await.expect("none left by an earlier run");
     accounts.create(&account).await.expect("create");
     let (mine, other) = (Owner::account(&account.id), Owner { tenant: "acme".into(), user: account.id.clone() });
     let kept = Kept { id: "w-1".into(), client: Client::Web, updated_ms: 1, text: "mek-session 1\n".into() };
     for owner in [&mine, &other] {
         sessions.put(owner, &kept).await.expect("put");
     }
-    assert!(accounts.delete_account(&account.id).await.expect("delete"));
+    assert!(accounts.delete_account(&account.id, 2).await.expect("delete"));
     assert_eq!(sessions.list(&mine).await.expect("list"), []);
     assert_eq!(sessions.list(&other).await.expect("list").len(), 1, "a person of MEK_API_TOKENS by the same name");
 }

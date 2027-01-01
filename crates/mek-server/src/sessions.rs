@@ -253,9 +253,9 @@ async fn person(state: &AppState, api: &SessionsApi, headers: &HeaderMap) -> Res
     match grants::asker(state, &api.tokens, headers).await? {
         Asker::Token(Principal::User(user), tenant, _) => Ok(Owner { tenant: tenant_name(tenant), user: user.clone() }),
         Asker::Token(Principal::Agent { .. }, ..) => forbidden(no_agent),
-        Asker::Account(_) if grants::by_agent(headers) => forbidden(no_agent),
-        Asker::Account(account) if grants::has_role(state, &account).await? => Ok(Owner::account(&account.id)),
-        Asker::Account(_) => forbidden("this account has no role in any tenant yet: an admin of one gives it"),
+        Asker::Account(..) if grants::by_agent(headers) => forbidden(no_agent),
+        Asker::Account(signed) if grants::has_role(state, &signed.account).await? => Ok(Owner::account(&signed.account)),
+        Asker::Account(..) => forbidden("this account has no role in any tenant yet: an admin of one gives it"),
     }
 }
 

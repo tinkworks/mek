@@ -186,8 +186,8 @@ An account may do nothing in a tenant until an admin of it gives the account a r
 settings and sessions routes then take the account's command-line session as they take such a token.
 
 - **Who gives one:** a person with `admin` in the tenant, by a token of `MEK_API_TOKENS` or by their own
-  account. Never an agent, nor a request that says an agent sent it. The first admin's account gets its role
-  from a token:
+  account. Never an agent, nor a request that says an agent sent it. Only a token gives `admin` itself, so a
+  stolen session can't make another admin:
 
   ```
   curl -X PUT https://mekkee.com/api/owners/OWNER/access/ACCOUNT_ID \
@@ -198,15 +198,21 @@ settings and sessions routes then take the account's command-line session as the
   `GET /api/owners/OWNER/access` lists the roles and the latest 100 changes.
 - **Only a verified address** gets a role: an address mistyped at sign-up is someone else's, who could take
   the account and its role with a password reset.
-- **It is read on every request,** so a role taken away, or a session ended, counts at once.
+- **It is read on every request,** so a role taken away, or a session ended, counts at once. A `PUT` is
+  checked again once its body is there; a change of a role is checked in its own transaction, one at a time per
+  tenant.
 - **Only with `MEK_ACCOUNTS=open`.** While accounts are private, these routes take no account's session, since
   they can't ask for Cloudflare Access, and the `access` routes are a 404.
 - **Never a browser's session,** as a cookie or as a bearer token.
 - **The logs** name the account by its id, `account:ID`, and an agent that used its session
-  `agent:mek for account:ID`, which may change settings only if the account may. Entries outlive the account.
+  `agent:mek for account:ID`, which may change settings only if the account may. Entries outlive the account, and deleting
+  it logs each role it gave up.
 - **App sessions** ([sessions.md](sessions.md)) are the account's own, the same in every tenant; it needs a role in
   one. They go with the account.
-- Kept in `mek_account_grant` and `mek_account_grant_log` (migration `000039_account_grants`).
+- Kept in `mek_account_grant` and `mek_account_grant_log` (migration `000036_account_grants`).
+- **Before `MEK_ACCOUNTS=open`:** a password reset must also drop the passkeys and the device codes made before the
+  address was verified. It ends every session today but keeps those, so whoever signed up with someone else's
+  address could get back in after its owner took the account by a reset.
 - **Not yet:** `mek access grant`, `revoke` and `list`, and a page for them.
 
 ## Change request or pull request

@@ -412,9 +412,10 @@ struct Put {
     value: String,
 }
 
-/// `PUT` with a value, `DELETE` without. The token is checked before a byte of the body is read.
+/// `PUT` with a value, `DELETE` without. The token is checked before a byte of the body is read, and again after it:
+/// whoever asks may hold the body back until they may no longer change settings.
 async fn change(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option<&str>, name: &str, body: Option<Body>) -> Response {
-    let asked = match ask(state, headers, owner, repo, Action::WriteSettings).await {
+    let mut asked = match ask(state, headers, owner, repo, Action::WriteSettings).await {
         Ok(asked) => asked,
         Err(r) => return r,
     };
@@ -431,6 +432,10 @@ async fn change(state: &AppState, headers: &HeaderMap, owner: &str, repo: Option
             };
             let Ok(put) = serde_json::from_slice::<Put>(&bytes) else {
                 return refuse(StatusCode::BAD_REQUEST, "malformed", "the body is `{\"value\": \"...\"}`");
+            };
+            asked = match ask(state, headers, owner, repo, Action::WriteSettings).await {
+                Ok(asked) => asked,
+                Err(r) => return r,
             };
             match Write::set(asked.scope.clone(), key, &put.value, asked.actor.clone(), at_ms) {
                 Ok(w) => w,
