@@ -11,7 +11,7 @@ use crate::lock::{Conclusion, Judge, Verdict};
 use crate::pipeline::{self, VERDICT};
 use crate::queue::{Job, Kind, PullJob, Queue};
 use crate::settings::Settings;
-use crate::stages::Stages;
+use crate::stages::{self, Stages};
 use crate::time;
 use crate::webhook::Receiver;
 use mek_core::clock::SharedClock;
@@ -648,13 +648,13 @@ impl<S: Sleeper> Worker<S> {
             return Ok(None);
         }
         let gone = |id| Error::Runs(mek_runs::Error::Store(format!("run {id} is gone")));
-        let (mut run_id, mut timing) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+        let (mut run_id, mut timing, mut fell_back) = self.open_and_run(github, job, subject, files, shown, stages).await?;
         let (mut run, mut jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         // A run that a deploy interrupted can end with the old judge's answer. Its verdict isn't posted, not even for a
         // moment, as a green one could merge the pull request: the round that judges again comes first.
         let stale = jobs.iter().any(crate::rerun::judged_by_another);
         if stale && run.outcome.is_some() && matches!(subject.scope, Scope::Pull(_)) {
-            (run_id, timing) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+            (run_id, timing, fell_back) = self.open_and_run(github, job, subject, files, shown, stages).await?;
             (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         }
         if run.outcome.is_none() {
@@ -666,7 +666,9 @@ impl<S: Sleeper> Worker<S> {
             return Ok(None);
         }
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
-        let verdict = pipeline::run_verdict_with_jobs(&run, &jobs, subject.note.as_deref());
+        let note: Vec<&str> = subject.note.as_deref().into_iter().chain(fell_back).collect();
+        let note = (!note.is_empty()).then(|| note.join("\n\n"));
+        let verdict = pipeline::run_verdict_with_jobs(&run, &jobs, note.as_deref());
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
@@ -694,7 +696,8 @@ impl<S: Sleeper> Worker<S> {
 
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
-    /// recorded when it first ended, or can't be measured.
+    /// recorded when it first ended, or can't be measured. Last, why it read from GitHub's API although mek keeps
+    /// mirrors, for its check.
     async fn open_and_run(
         &self,
         github: &InstallationApi<'_>,
@@ -703,7 +706,7 @@ impl<S: Sleeper> Worker<S> {
         files: &Pipeline,
         shown: Option<&str>,
         stages: &Stages,
-    ) -> Result<(RunId, Option<Timing>), Error> {
+    ) -> Result<(RunId, Option<Timing>, Option<&'static str>), Error> {
         let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await.map_err(Error::Runs)?;
         let commit = |sha: &Sha| mek_runs::Commit::new(sha.as_str()).ok_or(Error::Answer { what: "reading the pull request" });
         let repository = mek_runs::Repository { id: subject.repository_id, name: job.repository.to_string() };
@@ -724,7 +727,7 @@ impl<S: Sleeper> Worker<S> {
                 let found = self.runs.take_over(boot).await.map_err(Error::Runs)?.runs.into_iter().find(|(held, _)| held.run() == run);
                 let Some((held, _)) = found else {
                     supersede(run).await;
-                    return Ok((run, None));
+                    return Ok((run, None, None));
                 };
                 held
             }
@@ -740,7 +743,12 @@ impl<S: Sleeper> Worker<S> {
             Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => (None, 0),
         };
         let change = subject.change.clone();
-        let mirror = self.run_mirror(github, job, files).await;
+        let (mirror, no_mirror) = match self.run_mirror(github, job, files).await {
+            Ok(mirror) => (mirror, None),
+            Err(why) => (None, Some(why)),
+        };
+        // Shares what the run's reads note.
+        let read_from = mirror.clone();
         let nap = |wait| -> futures_util::future::BoxFuture<'_, ()> { Box::pin(self.retry.sleeper().sleep(wait)) };
         let workflows = crate::actions::Workflows {
             github: &self.github,
@@ -803,9 +811,14 @@ impl<S: Sleeper> Worker<S> {
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
+        let fell_back = no_mirror.or_else(|| read_from.as_ref().and_then(crate::mirrored::Mirror::fell_back));
+        if let Some(why) = fell_back {
+            // Kept with the run's trace, where the app reads it.
+            stages.note(stages::MIRROR_FALLBACK, why);
+        }
         stages.answered(&*self.clock);
         self.run_ended(held.run());
-        ran.map(|(run, timing)| (run.id, Some(timing)))
+        ran.map(|(run, timing)| (run.id, Some(timing), fell_back))
     }
 }
 

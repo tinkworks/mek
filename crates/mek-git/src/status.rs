@@ -20,6 +20,9 @@ pub const DISK_WARNING: u64 = 80;
 /// The most of an error that is kept, in characters.
 const MAX_ERROR: usize = 300;
 
+/// Fetches given up on in a row at which a mirror is failing (#542).
+pub const ALERT_AFTER: u32 = 3;
+
 /// A `push` delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
@@ -49,7 +52,7 @@ pub struct Status {
     pub delivered: Option<Delivery>,
     /// The newest try at a fetch.
     pub fetched: Option<Fetch>,
-    /// Tries that failed since the last one that didn't.
+    /// Fetches given up on ([`Watch::gave_up`]) since the last try that didn't fail. A fetch's retries are one.
     pub failed_in_a_row: u32,
     /// Whether the mirror is current: `None` when this mek has neither fetched it nor been told of a push.
     pub current: Option<bool>,
@@ -74,7 +77,7 @@ impl Seen {
     fn current(&self) -> Option<bool> {
         match self.covers {
             Some(covers) => Some(covers == self.deliveries && self.holds),
-            None => (self.deliveries > 0 || self.failed_in_a_row > 0).then_some(false),
+            None => (self.deliveries > 0 || self.fetched.is_some()).then_some(false),
         }
     }
 }
@@ -126,6 +129,24 @@ impl Watch {
         lock(&self.0).failed
     }
 
+    /// Records a try at a fetch that failed, `total` after it began: one that [`Store::fetch`] made records itself,
+    /// so this is for a try that never got as far, such as one with no token.
+    pub fn try_failed(&self, clock: &dyn Clock, name: &Name, total: Duration, error: &str) {
+        let at_ms = i64::try_from(clock.unix().as_millis()).unwrap_or(i64::MAX);
+        let mut state = lock(&self.0);
+        state.failed = state.failed.saturating_add(1);
+        let error = Some(error.chars().take(MAX_ERROR).collect());
+        state.mirrors.entry(name.clone()).or_default().fetched = Some(Fetch { at_ms, total, error });
+    }
+
+    /// Records that a fetch of `name` failed after every try it gets; how many have in a row.
+    pub fn gave_up(&self, name: &Name) -> u32 {
+        let mut state = lock(&self.0);
+        let seen = state.mirrors.entry(name.clone()).or_default();
+        seen.failed_in_a_row = seen.failed_in_a_row.saturating_add(1);
+        seen.failed_in_a_row
+    }
+
     pub(crate) fn begin(&self, name: &Name) -> Begun {
         lock(&self.0)
             .mirrors
@@ -143,21 +164,18 @@ impl Watch {
         total: Duration,
         result: Result<&[Ref], String>,
     ) {
-        let holds = result.as_ref().is_ok_and(|refs| begun.default.as_ref().is_none_or(|d| holds(store, name, d, refs)));
+        let refs = match result {
+            Ok(refs) => refs,
+            Err(error) => return self.try_failed(clock, name, total, &error),
+        };
+        let holds = begun.default.as_ref().is_none_or(|d| holds(store, name, d, refs));
         let at_ms = i64::try_from(clock.unix().as_millis()).unwrap_or(i64::MAX);
         let mut state = lock(&self.0);
         let seen = state.mirrors.entry(name.clone()).or_default();
-        let error = result.err().map(|error| error.chars().take(MAX_ERROR).collect());
-        let failed = error.is_some();
-        seen.fetched = Some(Fetch { at_ms, total, error });
-        if failed {
-            seen.failed_in_a_row = seen.failed_in_a_row.saturating_add(1);
-            state.failed = state.failed.saturating_add(1);
-        } else {
-            seen.failed_in_a_row = 0;
-            seen.covers = Some(begun.deliveries);
-            seen.holds = holds;
-        }
+        seen.fetched = Some(Fetch { at_ms, total, error: None });
+        seen.failed_in_a_row = 0;
+        seen.covers = Some(begun.deliveries);
+        seen.holds = holds;
     }
 }
 
@@ -258,14 +276,19 @@ mod tests {
         let second = head(&source, "HEAD");
         store.watch().delivered(&name, delivery("refs/heads/topic", &second), false);
         assert_eq!(status().current, Some(false));
-        for failures in 1..=2 {
+        // Two tries of one fetch: one in a row, once it is given up on.
+        for _ in 0..2 {
             store.fetch(&clock, &name, "/nowhere/at/all", None).expect_err("no remote");
             let now = status();
-            assert_eq!((now.current, now.failed_in_a_row), (Some(false), failures));
+            assert_eq!((now.current, now.failed_in_a_row), (Some(false), 0));
             assert!(now.fetched.and_then(|f| f.error).is_some_and(|e| e.contains("fetch")));
         }
+        assert_eq!((store.watch().gave_up(&name), store.watch().gave_up(&name)), (1, 2));
+        assert_eq!(status().failed_in_a_row, 2);
+        store.watch().try_failed(&clock, &name, Duration::ZERO, "no token");
+        assert_eq!(status().fetched.and_then(|f| f.error).as_deref(), Some("no token"));
         store.fetch(&clock, &name, &url, None).expect("fetch");
-        assert_eq!((status().current, status().failed_in_a_row, store.watch().failed()), (Some(true), 0, 2));
+        assert_eq!((status().current, status().failed_in_a_row, store.watch().failed()), (Some(true), 0, 3));
 
         // A delivery overtaken by the next one names a commit the mirror has.
         store.watch().delivered(&name, delivery("refs/heads/main", &first), true);

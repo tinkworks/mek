@@ -16,6 +16,9 @@ use std::sync::Mutex;
 /// The stage between a try that failed and the next one: the wait that the retry or GitHub's rate limit asks for.
 pub(crate) const RETRY: &str = "retry";
 
+/// The note on a run's jobs stage that says why it read from GitHub's API although mek keeps mirrors (#542).
+pub const MIRROR_FALLBACK: &str = "mirror_fallback";
+
 /// One look's trace while it goes on.
 pub(crate) struct Stages(Mutex<State>);
 

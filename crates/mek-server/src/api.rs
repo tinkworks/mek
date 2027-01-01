@@ -670,8 +670,8 @@ async fn jobs_ping(State(s): State<AppState>, Json(req): Json<PingRequest>) -> R
 
 async fn metrics(State(s): State<AppState>) -> Response {
     if let Some(code) = &s.0.code {
-        let (behind, failed) = code.behind();
-        s.metrics().set_mirrors(behind, failed);
+        let (behind, failing, failed) = code.behind();
+        s.metrics().set_mirrors(behind, failing, failed);
     }
     ([(header::CONTENT_TYPE, mek_telemetry::metrics::CONTENT_TYPE)], s.metrics().render()).into_response()
 }
