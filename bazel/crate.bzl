@@ -34,8 +34,10 @@ def crate_files():
         visibility = ["//visibility:public"],
     )
 
-def mek_library(name, deps = [], dev_deps = [], compile_data = [], data = [], crate_features = [], rustc_env = {}, test_env = {}):
-    """A library crate. `deps` and `dev_deps` are the workspace's own crates; the rest is in Cargo.toml."""
+def mek_library(name, deps = [], dev_deps = [], compile_data = [], data = [], crate_features = [], rustc_env = {}, test_env = {}, test_timeout = None):
+    """A library crate. `deps` and `dev_deps` are the workspace's own crates; the rest is in Cargo.toml.
+
+    `test_timeout` is for unit tests that need more than a small test's 60 s."""
     crate_files()
     rust_library(
         name = name,
@@ -53,6 +55,7 @@ def mek_library(name, deps = [], dev_deps = [], compile_data = [], data = [], cr
     rust_test(
         name = "unit",
         size = "small",
+        timeout = test_timeout,
         aliases = aliases(normal_dev = True, proc_macro_dev = True),
         crate = ":" + name,
         data = [":repo_files", "//:Cargo.toml"] + data,

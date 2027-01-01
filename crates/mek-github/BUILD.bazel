@@ -26,6 +26,8 @@ mek_library(
     # The e2e suite uses the fake; Cargo turns this on for every test build too.
     crate_features = ["fake"],
     dev_deps = ["//crates/mek-testkit"],
+    # Over 600 tests that take a minute of CPU between them: on a busy build machine they pass 60 s, with no test slow.
+    test_timeout = "moderate",
     deps = [
         "//crates/mek-client",
         "//crates/mek-core",
