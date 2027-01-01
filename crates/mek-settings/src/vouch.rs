@@ -1957,7 +1957,7 @@ mod tests {
                 let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
                 // Everyone is vetted, so that vouches are theirs to make: alice installed the App.
                 rt.block_on(async {
-                    use crate::trust::Store as _;
+                    use crate::trust::{AccountStore as _, Store as _};
                     let (acme, alice) = (name("acme"), Principal::person(name("alice")));
                     trust.found(&trust::conformance::account(&acme), &trust::conformance::account(&name("alice"))).await.expect("found");
                     for other in ["bob", "carol"] {

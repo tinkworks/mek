@@ -52,11 +52,13 @@ pub struct Verdict {
     pub conclusion: Conclusion,
     pub title: String,
     pub summary: String,
+    /// The page that GitHub's link "Details" opens. Without one it opens the App's homepage.
+    pub(crate) details: Option<String>,
 }
 
 impl Verdict {
     pub(crate) fn new(conclusion: Conclusion, title: impl Into<String>, summary: impl Into<String>) -> Verdict {
-        Verdict { conclusion, title: title.into(), summary: summary.into() }
+        Verdict { conclusion, title: title.into(), summary: summary.into(), details: None }
     }
 
     /// What mek posts when GitHub didn't let it find an answer.

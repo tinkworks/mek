@@ -9,7 +9,7 @@ use crate::time;
 use mek_core::clock::SharedClock;
 use mek_github_app::WebhookSecret;
 use mek_runs::{Commit, RunConclusion, RunStatus};
-use mek_settings::trust::Account;
+use mek_settings::trust::{Account, AccountStore};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -242,9 +242,10 @@ pub struct Receiver {
 /// which is harmless: a delivery again finds the owner and is kept.
 pub(crate) const FOUNDING_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 
-/// The trust store that records first owners, and a way to wait that tests can make instant.
+/// The trust store that records first owners, as a delivery may use it (by account, never by login alone), and a way to
+/// wait that tests can make instant.
 pub(crate) struct Founding {
-    pub(crate) store: Arc<dyn mek_settings::trust::Store>,
+    pub(crate) store: Arc<dyn AccountStore>,
     pub(crate) pause: Box<dyn Fn(std::time::Duration) -> mek_core::cache::BoxFut<'static, ()> + Send + Sync>,
 }
 
@@ -271,7 +272,7 @@ impl Receiver {
     /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder"). `sleeper` times
     /// the limit on the store (4 seconds): the tokio timer in production, a fake in tests.
     #[must_use]
-    pub fn with_founding(mut self, store: Arc<dyn mek_settings::trust::Store>, sleeper: impl mek_core::retry::Sleeper + 'static) -> Self {
+    pub fn with_founding(mut self, store: Arc<dyn AccountStore>, sleeper: impl mek_core::retry::Sleeper + 'static) -> Self {
         let sleeper = Arc::new(sleeper);
         let pause = move |d| -> mek_core::cache::BoxFut<'static, ()> {
             let sleeper = sleeper.clone();
@@ -569,8 +570,7 @@ mod tests {
     use crate::fake::{self, REPOSITORY, delivery, group_delivery, run_delivery, sha, sign};
     use mek_core::cache::BoxFut;
     use mek_settings::action::Entry;
-    use mek_settings::action::{Name, Principal};
-    use mek_settings::trust::{Accepted, Account, Bind, ChangeError, Ladder, Level, StoreError, Transfer};
+    use mek_settings::trust::{Account, ChangeError, Level};
     use serde_json::json;
 
     fn receiver() -> Receiver {
@@ -601,49 +601,12 @@ mod tests {
         fails: bool,
     }
 
-    impl mek_settings::trust::Store for Stuck {
-        fn level<'a>(&'a self, _: &'a Name, _: &'a Name) -> BoxFut<'a, Result<Level, StoreError>> {
-            unimplemented!("not used")
-        }
-        fn members<'a>(&'a self, _: &'a Name) -> BoxFut<'a, Result<Vec<(Name, Level)>, StoreError>> {
-            unimplemented!("not used")
-        }
+    impl AccountStore for Stuck {
         fn level_of_account<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<Level, ChangeError>> {
             unimplemented!("not used")
         }
         fn found<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>> {
             if self.fails { Box::pin(async { Err(ChangeError::Store("down".to_owned())) }) } else { Box::pin(std::future::pending()) }
-        }
-        fn change_as<'a>(
-            &'a self,
-            _: &'a Name,
-            _: &'a Principal,
-            _: &'a Name,
-            _: Level,
-            _: Option<Bind>,
-        ) -> BoxFut<'a, Result<Entry, ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn ladders(&self) -> BoxFut<'_, Result<Vec<Ladder>, StoreError>> {
-            unimplemented!("not used")
-        }
-        fn bind_owner<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<(), ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn undo<'a>(&'a self, _: &'a Name, _: &'a Principal, _: u64) -> BoxFut<'a, Result<Entry, ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn transfer<'a>(&'a self, _: &'a Name) -> BoxFut<'a, Result<Option<Transfer>, StoreError>> {
-            unimplemented!("not used")
-        }
-        fn start_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal, _: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn withdraw_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal) -> BoxFut<'a, Result<Entry, ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn accept_transfer_as<'a>(&'a self, _: &'a Name, _: &'a Principal, _: Option<Bind>) -> BoxFut<'a, Result<Accepted, ChangeError>> {
-            unimplemented!("not used")
         }
     }
 

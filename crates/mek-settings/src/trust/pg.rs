@@ -9,8 +9,8 @@
 //! alone and keeps them. The version before writes rows without them.
 
 use super::{
-    Accepted, Account, Bind, ChangeError, GithubId, Ladder, Level, Plan, Refused, Rows, Seen, Store, StoreError, Transfer, VERB, agents_of,
-    capped, judge_account, judge_bind, plan_change, plan_found, plan_undo, split, target, transfer,
+    Accepted, Account, AccountStore, Bind, ChangeError, GithubId, Ladder, Level, Plan, Refused, Rows, Seen, Store, StoreError, Transfer,
+    VERB, agents_of, capped, judge_account, judge_bind, plan_change, plan_found, plan_undo, split, target, transfer,
 };
 use crate::action::{self, Entry, Name, Principal};
 use mek_core::cache::BoxFut;
@@ -238,21 +238,7 @@ async fn any_in(c: &impl GenericClient, tenant: &Name) -> Result<bool, String> {
     Ok(row.is_some())
 }
 
-impl Store for PgStore {
-    fn level<'a>(&'a self, tenant: &'a Name, who: &'a Name) -> BoxFut<'a, Result<Level, StoreError>> {
-        Box::pin(async move {
-            let client = self.pool.get().await.map_err(|e| StoreError::Store(e.to_string()))?;
-            effective_of(&**client, tenant, who).await.map_err(StoreError::Store)
-        })
-    }
-
-    fn members<'a>(&'a self, tenant: &'a Name) -> BoxFut<'a, Result<Vec<(Name, Level)>, StoreError>> {
-        Box::pin(async move {
-            let client = self.pool.get().await.map_err(|e| StoreError::Store(e.to_string()))?;
-            members_of(&**client, tenant).await.map_err(StoreError::Store)
-        })
-    }
-
+impl AccountStore for PgStore {
     fn level_of_account<'a>(&'a self, tenant: &'a Account, who: &'a Account) -> BoxFut<'a, Result<Level, ChangeError>> {
         Box::pin(async move {
             let client = self.pool.get().await.map_err(|e| ChangeError::Store(e.to_string()))?;
@@ -275,6 +261,22 @@ impl Store for PgStore {
             bind_both(tx, tenant, owner).await.map_err(failed)?;
             Ok(entry)
         }))
+    }
+}
+
+impl Store for PgStore {
+    fn level<'a>(&'a self, tenant: &'a Name, who: &'a Name) -> BoxFut<'a, Result<Level, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(|e| StoreError::Store(e.to_string()))?;
+            effective_of(&**client, tenant, who).await.map_err(StoreError::Store)
+        })
+    }
+
+    fn members<'a>(&'a self, tenant: &'a Name) -> BoxFut<'a, Result<Vec<(Name, Level)>, StoreError>> {
+        Box::pin(async move {
+            let client = self.pool.get().await.map_err(|e| StoreError::Store(e.to_string()))?;
+            members_of(&**client, tenant).await.map_err(StoreError::Store)
+        })
     }
 
     fn change_as<'a>(

@@ -15,7 +15,7 @@ use mek_settings::action::Name;
 use mek_settings::trust::Account;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -1675,28 +1675,20 @@ impl InstallationApi<'_> {
         verdict: &Verdict,
         started_ms: Option<i64>,
     ) -> Result<(), Error> {
-        let what = "posting the running check";
-        let now = crate::time::unix_ms(&*self.github.clock);
-        let mut body = json!({
+        let body = json!({
             "name": name,
             "head_sha": at.to_string(),
             "external_id": id,
             "status": "in_progress",
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
-        if let Some(started) = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339) {
-            body["started_at"] = json!(started);
-        }
-        let path = format!("/repos/{}/check-runs", self.repository);
-        let token = self.fresh(Tokens::MARGIN_MS).await?;
-        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
+        self.post_run("posting the running check", body, verdict.details.as_deref(), started_ms).await
     }
 
     /// Posts a finished check. With `started_ms`, when its work began (milliseconds since the Unix epoch), it
     /// carries `started_at`, and GitHub shows how long it took. `completed_at` is left to GitHub: it orders
     /// `filter=latest` by it, and the newest check must be the last posted by GitHub's clock, not mek's.
     pub(crate) async fn post_check(&self, at: &Sha, name: &str, id: &str, verdict: &Verdict, started_ms: Option<i64>) -> Result<(), Error> {
-        let what = "posting the check";
         let body = json!({
             "name": name,
             "head_sha": at.to_string(),
@@ -1705,22 +1697,31 @@ impl InstallationApi<'_> {
             "conclusion": verdict.conclusion.as_str(),
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
+        self.post_run("posting the check", body, verdict.details.as_deref(), started_ms).await
+    }
+
+    /// Posts `check` with its link and its start. GitHub refuses a start after its own now, and a link it can't read. The
+    /// check matters more than either: then it is posted without them.
+    async fn post_run(&self, what: &'static str, check: Value, link: Option<&str>, started_ms: Option<i64>) -> Result<(), Error> {
         let path = format!("/repos/{}/check-runs", self.repository);
         let now = crate::time::unix_ms(&*self.github.clock);
         // 0 is a delivery restored without its time; a start after now is mek's clock running ahead.
         let started = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339);
-        if let Some(started) = started {
-            let mut timed = body.clone();
-            timed["started_at"] = json!(started);
+        if started.is_some() || link.is_some() {
+            let mut whole = check.clone();
+            for (key, value) in [("started_at", started.as_deref()), ("details_url", link)] {
+                if let Some(value) = value {
+                    whole[key] = json!(value);
+                }
+            }
             let token = self.fresh(Tokens::MARGIN_MS).await?;
-            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(timed)).await?;
-            // GitHub refuses a start after its own now. The check matters more than its time: post it without.
+            let answer = self.counted().call(what, Method::POST, &path, &token, false, Some(whole)).await?;
             if answer.status != StatusCode::UNPROCESSABLE_ENTITY {
                 return success(what, &answer);
             }
         }
         let token = self.fresh(Tokens::MARGIN_MS).await?;
-        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(body)).await?)
+        success(what, &self.counted().call(what, Method::POST, &path, &token, false, Some(check)).await?)
     }
 }
 

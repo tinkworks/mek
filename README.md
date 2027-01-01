@@ -39,8 +39,8 @@ The live service at <https://mek.fly.dev> does this for this repository's pull r
 
 **Planned, not built.** GitHub's runners taking over a fork's machine jobs, and those past the
 limit, and running machine jobs on unpushed changes. A pull request from a fork never gets a
-machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) is
-built, but shows sample data.
+machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) shows
+runs, their logs and pull requests; its other screens show sample data.
 
 How it will work, what a pipeline looks like, and what comes first: [docs/design.md](docs/design.md).
 Settings (server, tenant, repository, CR trailers): [docs/settings.md](docs/settings.md).
@@ -94,6 +94,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek get`, `mek loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
 | `mek cert` | self-signed certificates for development |
 | `mek grotz login` | let this checkout's Bazel use a tenant's grotz: writes the address and key that grotz's `tenant.sh` keeps on this computer to `user.bazelrc`, which git must ignore, and prints neither (`--tenant`, `--client laptop\|lane`, `--output FILE`; [docs/bazel.md](docs/bazel.md#using-grotz)) |
+| `mek grotz assign` | for mek's operator, where the server runs: make a grotz app a tenant's own and its `grotz` setting (`--tenant`, then `--app APP`, or `--shared` for the one `GROTZ_APP` names; it never prints the name; [docs/settings.md](docs/settings.md#whose-a-grotz-name-is)) |
 | `mek hook keygen\|pre\|post` | the agent harness's hooks: sign a record of each edit and send it to mek's provenance log (`--key`, `--server`) |
 | `mek settings list\|get\|set\|delete\|log` | the settings mek's server stores for a repository (`-R OWNER/NAME`) or a tenant (`--owner OWNER`), and who changed them; the token is `MEK_TOKEN` |
 | `mek transfer show\|start\|withdraw\|accept` | hand an org's ownership to a maintainer (`--owner OWNER`, required to start and to accept, else the repository's): only the owner starts, with the login as the ladder keys it shown; it takes effect when that person accepts, and the old owner becomes a maintainer; a person's, never an agent's ([docs/platform.md](docs/platform.md)) |

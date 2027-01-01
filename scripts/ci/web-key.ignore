@@ -14,6 +14,7 @@
 ^BUILD\.bazel$ :: Bazel's file; the stages run Cargo
 ^MODULE\.bazel$ :: Bazel's file; the stages run Cargo
 ^bazel/ :: Bazel's files; the stages run Cargo
+^Cargo\.toml$ :: the script adds the part of it that the app's crates can read
 ^Cargo\.lock$ :: the root workspace's lock; app/ is a workspace of its own with its own Cargo.lock
 ^(bacon|clippy|deny|rustfmt|_typos)\.toml$ :: lint and format settings; no effect on the compiled output
 ^(ci-verdict|repo-rules)\.toml$ :: which CI jobs run
@@ -22,4 +23,4 @@
 ^scripts/ :: CI and development scripts; the stages run none of them
 ^ci/ :: the Dockerfile's stages are hashed as text below; the rest is for the server's stage and machines
 ^apps/ :: the server's CLI; the app compiles none of it (checked against app/Cargo.toml)
-^crates/mek-(accounts|classify|cli|client|db|git|github|jobs|machines|provenance|runs|server|settings|telemetry|testkit|tls)/ :: crates only the server uses (checked against app/Cargo.toml)
+^crates/mek-(accounts|agents|classify|cli|client|db|git|github|github-app|issues|jobs|machines|provenance|runs|server|settings|telemetry|testkit|tls)/ :: crates only the server uses (checked against app/Cargo.toml)
