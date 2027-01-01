@@ -164,6 +164,14 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 mkdir /tmp
     && ln -s /opt/yamllint/bin/yamllint /usr/local/bin/yamllint && [ "$(yamllint --version)" = "yamllint ${YAMLLINT}" ] \
     && rm -rf /tmp/wheels /root/.cache/uv
 
+# tlala, for `verify({ check: "tla" })`, at ci/tools.txt's version, checked against ci/tools.sha256.
+ARG TLALA=0.1.7
+RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
+    && f="tlala-x86_64-unknown-linux-musl-v${TLALA}.tar.gz" \
+    && curl -fsSL -o "$f" "https://github.com/tinkworks/tlala/releases/download/v${TLALA}/$f" \
+    && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
+    && tar xzf "$f" -C /usr/local/bin tlala && rm "$f"
+
 COPY --from=build /mek /usr/local/bin/mek
 RUN mkdir /work
 WORKDIR /work
