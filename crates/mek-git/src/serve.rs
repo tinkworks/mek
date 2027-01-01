@@ -113,22 +113,32 @@ impl Store {
         tokio::spawn(async move {
             let _held = held;
             let started = clock.now();
-            let ended = tokio::time::timeout(limits.total, pump(&mut child, &input, limits, &answers)).await;
+            let ended = deliver(&mut child, &input, limits, &answers).await;
             let ms = clock.now().saturating_duration_since(started).as_millis();
-            match ended.unwrap_or(Err(Stopped::Timeout)) {
+            match ended {
                 Ok((bytes, status, _)) if status.success() => tracing::info!(repository, bytes, ms, "served git"),
                 // git has told the client why, in the protocol: an object it doesn't have, say.
                 Ok((bytes, status, stderr)) => tracing::warn!(repository, bytes, ms, %status, ?stderr, "git refused a request"),
-                Err(why) => {
-                    sys::stop(&mut child).await;
-                    tracing::warn!(repository, ms, %why, "stopped serving git");
-                    // So that the answer breaks off, instead of looking whole.
-                    let _ = tokio::time::timeout(limits.idle, answers.send(Err(why))).await;
-                }
+                Err(why) => tracing::warn!(repository, ms, %why, "stopped serving git"),
             }
         });
         Ok(answer)
     }
+}
+
+/// [`pump`] within [`Limits::total`]. Cut short, git is stopped, and the answer breaks off instead of looking whole.
+async fn deliver(
+    child: &mut Child,
+    input: &[u8],
+    limits: Limits,
+    answers: &mpsc::Sender<Result<Bytes, Stopped>>,
+) -> Result<(u64, ExitStatus, String), Stopped> {
+    let ended = tokio::time::timeout(limits.total, pump(child, input, limits, answers)).await.unwrap_or(Err(Stopped::Timeout));
+    if let Err(why) = &ended {
+        sys::stop(child).await;
+        let _ = tokio::time::timeout(limits.idle, answers.send(Err(*why))).await;
+    }
+    ended
 }
 
 /// Gives git `input` and passes what it prints on, until it ends: how many bytes, how it ended, and the start of its
@@ -283,9 +293,11 @@ mod tests {
     async fn an_answer_past_its_bytes_is_cut_short() {
         let scratch = Scratch::new("git-serve-large");
         let (store, name) = mirror(&scratch);
+        let (turn, ended) = oneshot::channel::<()>();
         let limits = Limits { bytes: 10, ..LIMITS };
-        let (said, cut) = whole(store.serve(Arc::new(System), &name, ls_refs(), limits, ()).expect("git")).await;
+        let (said, cut) = whole(store.serve(Arc::new(System), &name, ls_refs(), limits, turn).expect("git")).await;
         assert_eq!((said.len(), cut), (0, Some(Stopped::TooLarge)));
+        assert!(ended.await.is_err(), "the turn is dropped");
     }
 
     /// A client that reads nothing, or one that goes away, can't keep the turn.
@@ -303,16 +315,23 @@ mod tests {
         assert_eq!(pass(silent, limits, &answers).await, Err(Stopped::Timeout));
     }
 
-    /// Past the whole time git is stopped, whatever it is doing, and the turn comes back.
+    /// Past the whole time git is stopped. A stand-in that never ends by itself: only the limit can end it, however
+    /// slow the host.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_answer_past_its_time_is_stopped() {
-        let scratch = Scratch::new("git-serve-late");
-        let (store, name) = mirror(&scratch);
-        let (turn, ended) = oneshot::channel::<()>();
-        let limits = Limits { total: Duration::ZERO, ..LIMITS };
-        let (_, cut) = whole(store.serve(Arc::new(System), &name, ls_refs(), limits, turn).expect("git")).await;
-        assert_eq!(cut, Some(Stopped::Timeout));
-        assert!(ended.await.is_err(), "the turn is dropped");
+        #[expect(clippy::disallowed_methods, reason = "a stand-in for a git that never ends")]
+        let mut command = std::process::Command::new("sleep");
+        command.arg("600").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        sys::own_group(&mut command);
+        let mut child = Command::from(command).kill_on_drop(true).spawn().expect("sleep");
+        let (answers, answer) = mpsc::channel(1);
+        let limits = Limits { total: Duration::from_millis(1), ..LIMITS };
+        let ended = deliver(&mut child, b"", limits, &answers).await;
+        drop(answers);
+        assert_eq!(ended.err(), Some(Stopped::Timeout));
+        assert!(child.id().is_none(), "it is stopped and reaped");
+        assert_eq!(whole(answer).await, (Vec::new(), Some(Stopped::Timeout)), "the client sees it break off");
     }
 
     /// Stopping git stops what it started: the group's other process holds the pipe open until it is dead.
