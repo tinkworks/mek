@@ -70,6 +70,17 @@ pub enum Error {
     Answer { what: &'static str, host: String },
 }
 
+/// Why a host gave no answer, for [`Error::Unreachable`]: the cause, such as a refused connection, and never the URL.
+pub(crate) fn why_unreachable(error: &mek_client::Error) -> String {
+    match error {
+        mek_client::Error::Timeout(after) => format!("nothing within {} s", after.as_secs()),
+        // Its own text can hold the URL, and a log's URL is a password for that log.
+        mek_client::Error::Url(..) => "not a URL".to_owned(),
+        mek_client::Error::Request(e) => std::error::Error::source(e).map_or_else(|| "no connection".to_owned(), ToString::to_string),
+        other => other.to_string(),
+    }
+}
+
 impl Error {
     /// A stable name.
     pub fn code(&self) -> &'static str {

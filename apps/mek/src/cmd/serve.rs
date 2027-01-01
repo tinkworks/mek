@@ -54,8 +54,6 @@ fn github_settings() -> Option<mek_github::Settings> {
 }
 
 pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
-    // Without its own path mek can't parse within a limit: the empty one starts nothing, and those jobs say so.
-    mek_github::parser::use_program(std::env::current_exe().unwrap_or_default());
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
     // A wrong secret costs the checks, not the server: Fly replaces the one machine in place, so a mek that
     // doesn't start is a mek that is gone (docs/hosting.md).
@@ -72,6 +70,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         tracing::info!(?applied, "migrations applied");
     }
     let metrics = Arc::new(mek_telemetry::metrics::Metrics::new("mek", env!("CARGO_PKG_VERSION")));
+    // Without its own path mek can't parse within a limit: the empty one starts nothing, and those jobs say so.
+    mek_github::parser::use_program(std::env::current_exe().unwrap_or_default(), metrics.clone());
     // Closed while another mek still holds (docs/hosting.md, "Handover"): what acts on shared state waits on it.
     let (open, gate) = Gate::closed();
     // Says when this mek stops acting on machines, before it releases.

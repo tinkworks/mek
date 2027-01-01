@@ -3,13 +3,13 @@
 
     finish.py OUT --first-light LIGHT.html --first-dark DARK.html
 
-OUT is the folder `web-build.sh mek-app --split --dual-gpu` wrote. LIGHT and DARK are the app's
+OUT is the folder `web-build.sh mek-app --split` wrote. LIGHT and DARK are the app's
 first frame as static HTML, from `mek-app --html` (a debug build) with `web/first-frame.html` as
 the template. This script:
 
 - writes OUT/index.html from `web/index.html`: both first frames, and the addresses the page
-  preloads (main's wasm of the variant the loader will pick, its chunk loader, manifest, `shared`
-  and the opened surface's chunk), read from the build's own `loader.js` and manifests;
+  loads (main's JS and wasm, the chunk loader, the manifest, `shared` and the opened surface's
+  chunk), from the build's own files;
 - writes a Brotli (quality 11) and a gzip (level 9) copy beside every wasm, script, manifest and
   font, which `mek serve` sends to a browser that takes that encoding (crates/mek-server/src/app.rs).
 
@@ -21,7 +21,6 @@ import gzip
 import hashlib
 import json
 import os
-import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -40,44 +39,35 @@ def fail(message):
     sys.exit(f"finish.py: {message}")
 
 
-def versions(out):
-    """`loader.js`'s BUILD_VERSIONS: the `?v=` hash of each file it loads."""
-    text = (out / "loader.js").read_text()
-    found = re.search(r"^const BUILD_VERSIONS = (\{.*\});$", text, re.M)
-    if not found:
-        fail("loader.js has no BUILD_VERSIONS: was the build made with --split --dual-gpu?")
-    return json.loads(found.group(1))
-
-
-def variant(out, v, stem, manifest_name):
-    manifest = json.loads((out / manifest_name).read_text())
-    chunks = {c["name"]: f"./{c['file']}" for c in manifest["chunks"]}
-    return {
-        "js": f"./{stem}.js?v={v['js']}",
-        "wasm": f"./{stem}_bg.wasm?v={v['wasm']}",
-        "manifest": f"./{manifest_name}?v={v['manifest']}",
-        "shared": f"./{manifest['shared']['file']}",
-        "chunks": chunks,
-    }
+def address(out, name):
+    """The file's address, with its hash as web-build.sh stamps it: the first 16 hex digits of its SHA-256."""
+    path = out / name
+    if not path.is_file():
+        fail(f"the build has no {name}: was it made with --split, and without --dual-gpu?")
+    return f"./{name}?v={hashlib.sha256(path.read_bytes()).hexdigest()[:16]}"
 
 
 def page(out, light, dark):
-    v = versions(out)
+    if (out / "loader.js").exists():
+        fail("the build has a loader.js: make it without --dual-gpu, in an empty folder")
     build = {
         "key": KEY,
         "home": HOME,
-        "chunkLoader": f"./chunk-loader.js?v={v['chunkLoader']}",
-        "webgpu": variant(out, v["webgpu"], "app", "split-manifest.json"),
-        "webgl": variant(out, v["webgl"], "app-webgl", "split-manifest-webgl.json"),
+        "js": address(out, "app.js"),
+        "wasm": address(out, "app_bg.wasm"),
+        "chunkLoader": address(out, "chunk-loader.js"),
+        "manifest": address(out, "split-manifest.json"),
     }
-    # As web-build.sh stamps it: the first 16 hex digits of the file's SHA-256.
-    loader_v = hashlib.sha256((out / "loader.js").read_bytes()).hexdigest()[:16]
+    manifest = json.loads((out / "split-manifest.json").read_text())
+    build["shared"] = f"./{manifest['shared']['file']}"
+    build["chunks"] = {c["name"]: f"./{c['file']}" for c in manifest["chunks"]}
     text = (HERE / "index.html").read_text()
     for frame, name in ((light, "light"), (dark, "dark")):
         if "data-rune-static" not in frame or "</template>" in frame or "<script" in frame:
             fail(f"the {name} first frame isn't a static export")
     filled = (
-        text.replace("<!-- mek:loader -->", loader_v)
+        text.replace("<!-- mek:js -->", build["js"])
+        .replace("<!-- mek:chunk-loader -->", build["chunkLoader"])
         .replace("<!-- mek:build -->", json.dumps(build, separators=(",", ":")))
         .replace("<!-- mek:first-light -->", light.strip())
         .replace("<!-- mek:first-dark -->", dark.strip())
@@ -98,7 +88,7 @@ def compress_one(path):
 
 def compress(out):
     files = [p for p in out.rglob("*") if p.is_file() and p.suffix in COMPRESSED]
-    # Brotli 11 of the two `main` wasms is most of this script's time: biggest first, one thread per
+    # Brotli 11 of `main`'s wasm is most of this script's time: biggest first, one thread per
     # core (the compressors release the GIL), so the largest files overlap instead of waiting in a queue.
     files.sort(key=lambda p: (-p.stat().st_size, p.name))
     total = {"raw": 0, "br": 0, "gzip": 0}

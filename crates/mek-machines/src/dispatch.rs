@@ -231,7 +231,7 @@ impl<P: List> Dispatcher<P> {
                             (Ok(cost), Ok(others)) => sum(cost, others),
                             _ => booked.most,
                         };
-                        let _ = self.bookings.settle(&id, cost).await;
+                        self.close(&id, cost).await;
                     } else if booked.size == request.size.name && request.size.cost(limit).is_some_and(|most| most <= booked.most) {
                         return self.again(id, request, limit).await;
                     }
@@ -488,6 +488,14 @@ impl<P: List> Dispatcher<P> {
         Ok(self.finish(Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, reported }).await)
     }
 
+    /// Closes booking `id` at `cost`; if that write fails, the next sweep has it to do.
+    async fn close(&self, id: &str, cost: Cents) {
+        if let Err(error) = self.bookings.settle(id, cost).await {
+            tracing::warn!(booking = id, %error, "a booking wasn't settled; the sweep does it");
+            self.unsettled.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Waits for job `id`'s report on `machine`, stops it and settles its booking. Machines that earlier attempts may have
     /// made are ended and paid too; if that fails the booking stays open for the sweep.
     ///
@@ -515,8 +523,17 @@ impl<P: List> Dispatcher<P> {
             if let Some(holds) = done.report.as_ref().and_then(|r| r.output_base) {
                 self.provider.note_output_base(machine, holds);
             }
+            let left = match self.provider.leave(machine, id).await {
+                Ok(cost) => cost,
+                Err(ProviderError::Unknown(_)) => None,
+                Err(error) => {
+                    tracing::warn!(booking = id, %machine, %error, "a job's machine may still run; the sweep stops it");
+                    self.unsettled.store(true, Ordering::Relaxed);
+                    None
+                }
+            };
             // Gone already, or another job's by now: what mek saw.
-            Ok(self.provider.leave(machine, id).await.ok().flatten().unwrap_or_else(seen))
+            Ok(left.unwrap_or_else(seen))
         };
         let all = match ended {
             Ok(cost) if attempt != Attempt::First => self.others(id, machine).await.map(|others| sum(cost, others)),
@@ -524,7 +541,7 @@ impl<P: List> Dispatcher<P> {
         };
         let cost = match all {
             Ok(cost) => {
-                let _ = self.bookings.settle(id, cost).await;
+                self.close(id, cost).await;
                 cost
             }
             Err(error) => {
@@ -710,6 +727,30 @@ mod tests {
         assert_eq!(w.provider.running(), vec![]);
         assert!(!w.board.has(&id), "the board forgets the job");
         assert_eq!(w.bookings.get(&id).await.expect("store").expect("booked").cost, Some(Cents(9)));
+    }
+
+    /// A booking that wasn't closed, or a machine that may still run, is the next sweep's: mek says there is one to do.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_fails_is_left_to_the_next_sweep() {
+        for settles in [true, false] {
+            let w = world(100).await;
+            if settles {
+                w.bookings.fail_settles(1);
+            } else {
+                w.provider.fail_statuses(1);
+            }
+            let d = w.dispatcher.clone();
+            let run = tokio::spawn(async move { d.run(request(600)).await });
+            machine(&w, Duration::from_hours(1), Some(passed())).await;
+            let done = run.await.expect("joined").expect("dispatched");
+            assert_eq!((done.report, done.cost), (Some(passed()), Cents(9)));
+            assert!(w.dispatcher.unsettled());
+            assert_eq!(w.bookings.get(&done.id).await.expect("store").expect("booked").closed, !settles);
+            let ended = |jobs: Vec<String>| async { Ok(jobs.into_iter().map(|job| (job, RunState::Ended(None))).collect()) };
+            w.dispatcher.sweep(ended).await.expect("swept");
+            assert!(w.bookings.get(&done.id).await.expect("store").expect("booked").closed);
+            assert!(!w.dispatcher.unsettled());
+        }
     }
 
     /// A machine that never reported has no answer to hurry: it is told of only by the end.

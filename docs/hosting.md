@@ -308,7 +308,8 @@ inputs (`bisect`, `job`, `ref`, `test`) and the `run-name` of this repository's 
 GitHub shows it, and a choice, so that GitHub refuses one the workflow doesn't have. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
 tell: a job that fails at an older merge for another reason (a broken download) counts as failed there.
 
-Once the bisect names a merge, or when main was never green, mek opens an issue (#41): the run and its failed job, the
+Once the bisect names a merge, or when main was never green, mek opens an issue (#41): the run and its failed job (each of
+up to four failed jobs of that name, as the halves of `rust` are), the
 merge and its pull request, the bisect's runs and the part of the job's log around the error, masked and with no
 mention in it. One issue stays main's until a run passes: each later red run is a comment there, also if the issue was
 closed. Nothing is opened when the results disagree, or when main passed meanwhile. The report asks for a token of its
@@ -838,10 +839,14 @@ other as the Dockerfile has them, Cargo's registry and git caches and every targ
 | the same, `web/finish.py` | 129 | 61 |
 | No change at all (a rebuild without the key): `web-build.sh` | 248 | not measured |
 
+Since the app moved to Rune 4152d10 it is built once: `--dual-gpu` and the WebGL variant are gone, as Rune has no WebGL2
+renderer any more (its `webgl` feature is empty) and falls back to the CPU canvas by itself. What the table and the notes
+below say of two variants is from before that.
+
 What each number says:
 
-- **Rune compiles for the wasm twice because the app has two variants** (`--dual-gpu`: WebGPU in
-  `app_bg.wasm`, the fallback in `app-webgl_bg.wasm`), and it needs both: the loader picks one in the
+- **Rune compiled for the wasm twice because the app had two variants** (`--dual-gpu`: WebGPU in
+  `app_bg.wasm`, the fallback in `app-webgl_bg.wasm`), and the loader picked one in the
   browser. The variants differ by the `rune/webgl` feature, which only `rune` and the app compile again. But
   Rune's script gives the fallback thin LTO and the first one fat, a different profile, so Cargo built all 101
   units twice (about 620 CPU seconds each, in `cargo --timings`). `--webgl-lto fat` makes the profiles equal:
@@ -926,7 +931,9 @@ names in it, each query of the run stores, with the wait for a pooled connection
 (`github.token`, with `kept` if GitHub wasn't asked) and waits. They have numbers as attributes, never a token, a name or a
 text. What is about no run (main's Actions runs, the mirrors, the sweep, re-runs, the start) has traces of its own: in the
 metrics, and as a tree in the debug log. `mek_jobs_claim_wait_seconds{kind=...}` is how long a background job was due before
-a runner claimed it. A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
+a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz()` and `a11yLint()`, and
+`mek_parse_cpu_seconds{outcome=...}` has their processor time: `judged`, `refused`, past a limit (`size`, `work`, `wait`),
+`stopped` or `busy` (its turn didn't come). A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
 `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
 attempt at a run, main's own runs included; an attempt that a stopping mek left in the middle has none.
 

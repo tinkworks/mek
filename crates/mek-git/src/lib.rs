@@ -40,10 +40,11 @@ pub mod fake;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use mek_core::clock::Clock;
+use mek_core::clock::{Clock, lock};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// What is fetched: every branch and every tag, as they are on the remote. A ref the remote deleted
@@ -370,7 +371,7 @@ impl Store {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().map(std::io::BufReader::new);
         if let (Some(stdin), Some(stdout)) = (stdin, stdout) {
-            return Ok(Reader { child, stdin, stdout });
+            return Ok(Reader { child: Arc::new(Mutex::new(child)), stdin, stdout });
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -426,12 +427,29 @@ pub enum Blob {
 /// One `git cat-file --batch` process, which reads file after file without starting git again. Stopped
 /// when dropped.
 pub struct Reader {
-    child: std::process::Child,
+    child: Arc<Mutex<std::process::Child>>,
     stdin: std::process::ChildStdin,
     stdout: std::io::BufReader<std::process::ChildStdout>,
 }
 
+/// Stops a [`Reader`]'s git from another thread, which ends the read it is at with an error.
+pub struct Stopper(Arc<Mutex<std::process::Child>>);
+
+impl Stopper {
+    /// Doesn't wait: when the reader holds its git it is ending it already.
+    pub fn stop(&self) {
+        if let Ok(mut child) = self.0.try_lock() {
+            let _ = child.kill();
+        }
+    }
+}
+
 impl Reader {
+    /// What stops this reader while it reads.
+    pub fn stopper(&self) -> Stopper {
+        Stopper(Arc::clone(&self.child))
+    }
+
     /// The file at `path` in `commit`, if it has at most `max` bytes.
     ///
     /// # Errors
@@ -459,7 +477,7 @@ impl Reader {
         for id in ids {
             hex(id)?;
         }
-        let (stdin, stdout, child) = (&mut self.stdin, &mut self.stdout, &mut self.child);
+        let (stdin, stdout, child) = (&mut self.stdin, &mut self.stdout, &self.child);
         std::thread::scope(|scope| {
             let writer = scope.spawn(move || -> std::io::Result<()> {
                 let mut out = std::io::BufWriter::new(stdin);
@@ -475,7 +493,7 @@ impl Reader {
                     Ok(blob) => blobs.push(blob),
                     Err(error) => {
                         // A writer blocked on a full pipe ends only when git does.
-                        let _ = child.kill();
+                        let _ = lock(child).kill();
                         read = Err(error);
                         break;
                     }
@@ -522,8 +540,9 @@ fn answer(stdout: &mut std::io::BufReader<std::process::ChildStdout>, max: usize
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -621,6 +640,21 @@ pub(crate) mod tests {
     use super::*;
     use mek_core::clock::System;
     use mek_testkit::Scratch;
+
+    /// A program that never answers, in git's place: the read ends when it is stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_reader_ends_the_read_it_is_at() {
+        #[expect(clippy::disallowed_methods, reason = "a process that says nothing")]
+        let mut command = Command::new("/usr/bin/tail");
+        let mut child = command.args(["-f", "/dev/null"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("started");
+        let (stdin, stdout) = (child.stdin.take().expect("a pipe"), child.stdout.take().expect("a pipe"));
+        let mut reader = Reader { child: Arc::new(Mutex::new(child)), stdin, stdout: std::io::BufReader::new(stdout) };
+        let stopper = reader.stopper();
+        let read = std::thread::spawn(move || reader.read_many(&["abcd"], 1));
+        stopper.stop();
+        assert!(matches!(read.join().expect("no panic"), Err(Error::Read(_))));
+    }
 
     /// A working repository at `dir` with one commit on `main`, as the remote.
     pub(crate) fn remote(dir: &Path) -> String {
