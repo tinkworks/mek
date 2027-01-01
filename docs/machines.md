@@ -288,7 +288,7 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    either left in the slot's `target/` is fresh for the other. With no free slot it gets a spare or a clean machine.
 2. **The shares** are the call's other copies. Each waits for the build, then starts a machine that gets the archive before its
    command, runs `rustup show` only and then `cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst
-   --workspace-remap . --extract-to /cache --extract-overwrite --partition slice:m/n`, with the call's `threads`, `ignored`,
+   --workspace-remap . --extract-to /cache --extract-overwrite --partition count:m/n`, with the call's `threads`, `ignored`,
    `filter` and `env`. Nothing is compiled and no crate is fetched. A share takes no slot.
 3. **Same paths:** paths compiled into tests (`env!("CARGO_MANIFEST_DIR")`, `env!("CARGO_BIN_EXE_*")`, `env!("OUT_DIR")`) lead
    where the build had them: every machine of the call has the source in `/cache/src` and cargo's target directory in
@@ -318,9 +318,8 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
 10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line is on its
    check ("built once for every share"). What they cost is in mek's database, never in a check.
 
-**No test is lost or run twice:** every share runs nextest's `slice:m/n` over the same archive, so they split one list: every
-n-th test of all binaries together. (`count:m/n`, which a call with no `archive` runs, starts again at each binary, so the
-first share gets every binary's first test.) `the_shares_of_an_archive_run_every_test_once` builds a 16-test workspace as a
+**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list, and a
+share that builds for itself (point 6) takes the same tests as it would from the archive. `the_shares_of_an_archive_run_every_test_once` builds a 16-test workspace as a
 whole `test()` does, then into an archive with the command a machine runs, which compiles nothing more. It
 moves the build's directories away and runs the three shares in fresh checkouts at the same path with no `target/`: the union
 of what they ran is the `nextest list` of the archive, each once, and the output has no "Compiling".
@@ -353,7 +352,7 @@ nothing. Open with its machine running: stopped and paid at what it cost. Ended:
 most it could cost. Open and naming no machine: left to the [sweep](design.md#the-sweep), as one may have started all the same. A failure (the store of bookings, the provider) is logged and fails no share; the next share of
 the key tries again, and nothing does on a timer. An archive deleted between the question and a share's `GET` makes that share run as
 a call with no `archive` (point 6), never a green check without its tests. Not measured: the live cost of the `HEAD` on R2.
-The split is by count, so a slow test lands where it falls, and the
+The split is by count in each binary, so a slow test lands where it falls and the first share gets the test of every binary that has one, and the
 archive is one file, not binaries stored by hash: both are what is left of #407. A build that got no slot has its machine's
 8 GB disk for the source, the crates, `target/` and the archive, and a share has the same for the source, the archive and what
 is in it: one that fills it costs its time, and then the call builds on each share's machine (point 6). `workspace` must be the Cargo workspace's root, not a member, or the shares fail.

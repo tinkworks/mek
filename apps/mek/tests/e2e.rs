@@ -2216,9 +2216,7 @@ fn the_shares_of_an_archive_run_every_test_once() {
             .map(|(_, t)| t.trim().split_once(") ").map_or(t.trim(), |(_, name)| name).to_owned())
             .collect()
     };
-    let each: Vec<Vec<String>> = shares.iter().map(|(_, run)| ran(run)).collect();
-    assert_eq!(each.iter().map(Vec::len).collect::<Vec<_>>(), [6, 5, 5], "the whole list is split, not each binary's: {each:?}");
-    let mut union: Vec<String> = each.concat();
+    let mut union: Vec<String> = shares.iter().flat_map(|(_, run)| ran(run)).collect();
     union.sort();
     let listed = real(
         &to_strings(&[

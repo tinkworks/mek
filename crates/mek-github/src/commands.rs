@@ -133,7 +133,7 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     let o = Options { function, fields };
     // Only for a repository that asks: its tests must not read the build machine's paths (see `ARCHIVE`).
     let asked = function == "test" && o.flag("archive")?;
-    let Some((m, n)) = o.share()?.filter(|_| asked) else { return Ok(None) };
+    let Some((_, n)) = o.share()?.filter(|_| asked) else { return Ok(None) };
     let whole = command(function, options)?;
     let mut build_env = BTreeMap::from([("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]);
     o.env(&mut build_env)?;
@@ -152,9 +152,9 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned(), "--extract-to".to_owned(), MOUNT.to_owned()]);
     argv.push("--extract-overwrite".to_owned());
     argv.extend(o.selection(fields)?);
-    // Every n-th test of the whole list, which the shares read from one archive. `count:` starts again at each binary, so
-    // the first share gets every binary's first test: all of those that have only one.
-    argv.extend(["--partition".to_owned(), format!("slice:{m}/{n}")]);
+    // Split as a call with no archive is: one share may run from the archive while another, which couldn't get it, builds
+    // for itself, and two ways to split one list would lose tests.
+    argv.extend(o.partition()?);
     let run = Command { prepare: vec![rustup_show()], argv, env: whole.env, limit_secs: LIMIT_SECS };
     let shared: Map<String, Value> =
         fields.iter().filter(|(k, _)| ARCHIVE_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -1101,6 +1101,18 @@ mod tests {
         );
     }
 
+    /// A share that can't get the archive builds for itself while the others run from it: both take the same tests.
+    #[test]
+    fn a_share_has_the_same_tests_with_the_archive_and_without() {
+        for share in ["1/3", "2/3", "3/3"] {
+            let archived = archived_of(json!({"partition": share})).expect("allowed").expect("partitioned");
+            let alone = argv("test", json!({"partition": share, "archive": true}));
+            let split = |argv: &str| argv.split(" --partition ").nth(1).map(str::to_owned);
+            assert_eq!(split(&archived.run.argv.join(" ")), Some(format!("count:{share}")));
+            assert_eq!(split(&alone), Some(format!("count:{share}")));
+        }
+    }
+
     /// A partitioned test is one build and a run from its archive (#407): the build is `cargo nextest archive` with the
     /// call's build options and none of its run options, the run has the run options and the share and no build options.
     #[test]
@@ -1119,7 +1131,7 @@ mod tests {
         assert_eq!(
             run,
             "cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst --workspace-remap . --extract-to /cache --extract-overwrite --test-threads 4 --run-ignored all -E test(t) \
-             --partition slice:2/3"
+             --partition count:2/3"
         );
         assert!(both.build.prepare.iter().any(|p| p.join(" ").contains("cargo fetch")), "the build fetches the crates");
         assert!(both.run.prepare.iter().all(|p| !p.join(" ").contains("cargo fetch")), "a share builds nothing: no crates");

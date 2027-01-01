@@ -125,14 +125,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let fetched = match sourced {
         Ok(src) => {
             let readying = Instant::now();
-            let ready = handoff::placed(&spec, &src, job_cache().as_deref())
-                .and_then(|()| packages::here(&spec, &mek))
-                .and_then(|()| host.hand_over(&a.dir, &home))
-                .and_then(|()| root.as_deref().map_or(Ok(()), |root| host.give(root)))
-                .and_then(|()| match job_cache() {
-                    Some(c) => host.ready_cache(&c, &spec).and_then(|note| host.keep_home_cache(&c, &home).map(|()| note)),
-                    None => Ok(String::new()),
-                });
+            let ready = hand_to_job(&spec, &src, &a.dir, &home, root.as_deref(), &host, &mek);
             phases.ready_ms = ms(readying.elapsed());
             let cache = job_cache().filter(|_| host.switches_user());
             let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
@@ -195,6 +188,22 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base() }).await
+}
+
+/// Hands the source in `src`, the home and, on a slot, its cache to the job's user; `root` is where a job with a handoff has
+/// its source on a machine with no slot ([`handoff::root`]). What to say of it in the job's log.
+fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&Path>, host: &Host, mek: &Mek) -> anyhow::Result<String> {
+    let slot = job_cache();
+    handoff::placed(spec, src, slot.as_deref())?;
+    packages::here(spec, mek)?;
+    host.hand_over(dir, home)?;
+    if let Some(root) = root {
+        host.give(root)?;
+    }
+    let Some(cache) = slot else { return Ok(String::new()) };
+    let note = host.ready_cache(&cache, spec)?;
+    host.keep_home_cache(&cache, home)?;
+    Ok(note)
 }
 
 /// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume.

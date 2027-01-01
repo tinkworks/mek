@@ -967,7 +967,7 @@ async fn a_partitioned_test_builds_once_and_its_shares_run_from_the_archive() {
         shares.push(run.argv.last().cloned().unwrap_or_default());
     }
     shares.sort();
-    assert_eq!(shares, ["slice:1/2", "slice:2/2"]);
+    assert_eq!(shares, ["count:1/2", "count:2/2"]);
     let named = app.named();
     assert_eq!(named.last().map(String::as_str), Some("mek success"), "{named:?}");
     let all = app.summary("mek");
@@ -1120,7 +1120,7 @@ async fn a_failed_build_is_one_failure_and_starts_no_share() {
 async fn a_share_that_fails_its_tests_fails_alone() {
     use mek_machines::job::Ending;
     let (app, machines) = archiving_app(TWO_SHARES, true, |spec| {
-        Some(if spec.argv.last().is_some_and(|a| a == "slice:2/2") { Ending::Failed } else { Ending::Passed })
+        Some(if spec.argv.last().is_some_and(|a| a == "count:2/2") { Ending::Failed } else { Ending::Passed })
     });
     app.deliver("opened");
     app.work().await;

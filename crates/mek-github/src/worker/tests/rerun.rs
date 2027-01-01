@@ -839,7 +839,7 @@ async fn a_passed_job_named_beside_all_runs() {
 }
 
 /// Machines for a partitioned `test()`: they note each spec (its round and its archive's object), end the share of
-/// `slice:1/2` in round 1 as failed, and everything else as passed.
+/// `count:1/2` in round 1 as failed, and everything else as passed.
 #[derive(Default)]
 struct Archived {
     specs: Mutex<Vec<Spec>>,
@@ -854,7 +854,7 @@ impl crate::Machines for Archived {
         _size: mek_machines::Size,
         spec: Spec,
     ) -> crate::Running {
-        let failing = spec.round <= 1 && spec.argv.last().is_some_and(|a| a == "slice:1/2");
+        let failing = spec.round <= 1 && spec.argv.last().is_some_and(|a| a == "count:1/2");
         lock(&self.specs).push(spec);
         let ending = if failing { Ending::Failed } else { Ending::Passed };
         Box::pin(async move {
