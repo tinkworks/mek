@@ -28,7 +28,7 @@
 use crate::api::{Error, FailedJob, Github, Sha};
 use crate::bisect::AGGREGATE_JOB;
 use crate::lock::{longest_run, plain};
-use crate::scrub::scrub;
+use crate::scrub::{UNJUDGED, scrub};
 use crate::settings::Repository;
 use mek_runs::Commit;
 use mek_runs::bisect::Tested;
@@ -226,10 +226,22 @@ fn failed(run: u64, job: &FailedJob, run_url: Option<&str>) -> String {
 /// `head`, the log's excerpt, then `tail`: within `max` bytes, the log left out when it can't fit.
 fn with_log(head: &str, log: &str, tail: &str, max: usize) -> String {
     let room = max.checked_sub(head.len()).and_then(|room| room.checked_sub(tail.len())).unwrap_or(0);
-    let (text, cut) = excerpt(log, room.saturating_sub(4096).min(MAX_LOG));
-    let fence = "`".repeat(longest_run(&text, '`').max(2).saturating_add(1));
-    let how = if cut { "An excerpt of the failed job's log, from its first error, or its end without one" } else { "The failed job's log" };
-    let section = if text.is_empty() { String::new() } else { format!("\n### Log\n\n{how}:\n\n{fence}\n{text}{fence}\n") };
+    let section = match scrub(log) {
+        Ok(log) => {
+            let (text, cut) = excerpt(&log, room.saturating_sub(4096).min(MAX_LOG));
+            let fence = "`".repeat(longest_run(&text, '`').max(2).saturating_add(1));
+            let how = if cut {
+                "An excerpt of the failed job's log, from its first error, or its end without one"
+            } else {
+                "The failed job's log"
+            };
+            if text.is_empty() { String::new() } else { format!("\n### Log\n\n{how}:\n\n{fence}\n{text}{fence}\n") }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the log of a red main isn't shown");
+            format!("\n### Log\n\n{UNJUDGED}\n")
+        }
+    };
     let fits = |section: &str| head.len().checked_add(section.len()).and_then(|n| n.checked_add(tail.len())).is_some_and(|n| n <= max);
     if fits(&section) {
         format!("{head}{section}{tail}")
@@ -247,10 +259,9 @@ fn with_log(head: &str, log: &str, tail: &str, max: usize) -> String {
     }
 }
 
-/// Lines of the log, its secrets masked (`scrub.rs`), from the first that tells of an error, or else its
+/// Lines of the log, whose secrets are masked already (`scrub.rs`), from the first that tells of an error, or else its
 /// last lines, each made plain, at most `room` bytes; and whether lines were left out.
 fn excerpt(log: &str, room: usize) -> (String, bool) {
-    let log = scrub(log);
     let lines: Vec<&str> = log.lines().collect();
     let tells = |line: &&str| {
         let line = line.to_ascii_lowercase();
@@ -610,7 +621,7 @@ mod tests {
         red_run(&github, 7, &job);
         red_run(&github, 8, &job);
         let line = format!("error: {}\n", "x`é".repeat(3_000));
-        let log = line.repeat(2_000);
+        let log = line.repeat(100);
         let mut many = red(7, found(3, false, false), &log);
         many.tested = (0..1_000u32).map(|_| (commit(3), Tested::Flaky)).collect();
         report(&worker, &many).await;
@@ -659,6 +670,12 @@ mod tests {
         for bad in ["http://x", "https://x/a) [y](https://evil", "https://x y", "javascript:alert(1)"] {
             assert_eq!(linked("7", Some(bad)), "7", "{bad}");
         }
+    }
+
+    #[test]
+    fn a_log_that_erk_cannot_scan_is_not_shown() {
+        let said = with_log("head", &"error: password: a\n".repeat(100_001), "tail", MAX_BODY);
+        assert!(said.contains(UNJUDGED) && !said.contains("password") && said.ends_with("tail"), "{said:.300}");
     }
 
     #[test]

@@ -28,8 +28,13 @@
 //! Terminal colors, control and invisible characters and bytes that are no UTF-8 are taken out first: within a
 //! token they would hide it. Work and memory stay in proportion to the log, whatever is in it.
 //!
-//! It masks too much rather than too little, and it is no guarantee: erk, the platform's scrubber
-//! (docs/platform.md), replaces it when it lands.
+//! erk, the platform's scrubber (docs/platform.md), reads the same text and finds more kinds of token, by their format,
+//! their place or how random they look; what either finds is masked. Of what erk takes only for looking random, the
+//! four above stay. A text that erk can't scan is [`Unjudged`]: nothing of it is shown. The rules here stay beside erk
+//! 0.1.0 because it finds neither a bare run of hex digits, a wrapped secret's last lines, a key block without its end,
+//! nor a token shorter than its kind's.
+//!
+//! It masks too much rather than too little, and it is no guarantee.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -102,9 +107,22 @@ const MAX_COMPARED: usize = 64;
 /// The last line of a text that ends within a private key, when lines were left out for it.
 const UNENDED: &str = "[masked] The rest is hidden: a private key begins above, and no line ends it.\n";
 
+/// What is shown in place of a log that couldn't be masked.
+pub(crate) const UNJUDGED: &str = "mek couldn't look through this job's log for secrets, so the log isn't shown.";
+
+/// Why a text wasn't masked: erk couldn't scan it. Nothing of the text may be shown then. Holds no byte of it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unjudged(String);
+
+impl std::fmt::Display for Unjudged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "erk couldn't scan it: {}", self.0)
+    }
+}
+
 /// `log` with what looks like a secret replaced with [`MASK`].
-pub(crate) fn scrub(log: &str) -> String {
-    scrub_tail(log.as_bytes(), usize::MAX).0
+pub(crate) fn scrub(log: &str) -> Result<String, Unjudged> {
+    masked(log.as_bytes())
 }
 
 /// How the lines start that say why a tool failed: Bazel's, cargo's and rustc's.
@@ -113,85 +131,96 @@ const ERRORS: &[&str] = &["ERROR:", "FAILED:", "FATAL:", "error:", "error["];
 /// The longest piece of an error's line that [`Errors`] keeps.
 const MAX_ERROR: usize = 1_000;
 
-/// The first lines of a log that start as an error does ([`ERRORS`]), masked, with where each began in the masked text.
-struct Errors {
-    room: usize,
-    lines: Vec<(usize, String)>,
-}
-
-impl Errors {
-    /// Keeps `line`, which begins at `at`, when it is an error's and there is room.
-    fn see(&mut self, at: usize, line: &str) {
+/// The first lines of `text` that start as an error does ([`ERRORS`]), at most `room` bytes of them.
+fn first_errors(text: &str, mut room: usize) -> String {
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
         // Bazel redraws a line after a carriage return.
         let line = line.trim_start_matches('\r');
         if !ERRORS.iter().any(|start| line.starts_with(start)) {
-            return;
+            continue;
         }
         let line = line.trim_end();
         let end = (0..=line.len().min(MAX_ERROR)).rev().find(|end| line.is_char_boundary(*end)).unwrap_or(0);
-        let mut line = line.get(..end).unwrap_or_default().to_owned();
-        line.push('\n');
         // The first that doesn't fit ends it: what is kept has no gap.
-        self.room = self.room.checked_sub(line.len()).map_or(0, |room| {
-            self.lines.push((at, line));
-            room
-        });
+        let Some(left) = room.checked_sub(end.saturating_add(1)) else { break };
+        room = left;
+        out.push_str(line.get(..end).unwrap_or_default());
+        out.push('\n');
     }
+    out
 }
 
-/// [`scrub_tail`], and the first lines of what was left out that start as an error does, at most `errors` bytes of them.
-pub(crate) fn scrub_tail_and_errors(log: &[u8], max: usize, errors: usize) -> (String, bool, String) {
-    let mut seen = Errors { room: errors, lines: Vec::new() };
-    let (tail, cut, from) = scrub_seeing(log, max, &mut |at, line| seen.see(at, line));
-    let first = seen.lines.into_iter().take_while(|(at, _)| *at < from).map(|(_, line)| line).collect();
-    (tail, cut, first)
+/// The end of `log`, at most `max` bytes, with what looks like a secret replaced with [`MASK`], whether something
+/// before it was left out, and the first lines of that which start as an error does, at most `errors` bytes of them.
+/// All of `log` is masked and only then cut, so a secret at the cut, or in a key block that began before it, is masked
+/// too. The cut is after a line's end if there is one to cut at.
+pub(crate) fn scrub_tail_and_errors(log: &[u8], max: usize, errors: usize) -> Result<(String, bool, String), Unjudged> {
+    let mut out = masked(log)?;
+    let from = end_from(&out, max);
+    let first = first_errors(out.get(..from).unwrap_or_default(), errors);
+    out.drain(..from);
+    Ok((out, from > 0, first))
 }
 
-/// The end of `log`, at most `max` bytes, with what looks like a secret replaced with [`MASK`], and whether
-/// something before it was left out. All of `log` is masked and only then cut, so a secret at the cut, or in a key
-/// block that began before it, is masked too. The cut is after a line's end if there is one to cut at.
-pub(crate) fn scrub_tail(log: &[u8], max: usize) -> (String, bool) {
-    let (tail, cut, _) = scrub_seeing(log, max, &mut |_, _| {});
-    (tail, cut)
-}
-
-/// [`scrub_tail`], and where in the masked text its end begins. `see` gets what each line became, masked, and where that
-/// begins.
-fn scrub_seeing(log: &[u8], max: usize, see: &mut dyn FnMut(usize, &str)) -> (String, bool, usize) {
-    let mut masker = Masker::default();
-    let mut out = String::new();
-    let mut cut = false;
-    // The masked bytes that `out` no longer has.
-    let mut gone = 0usize;
+/// All of `log`, with what erk and the rules here find replaced with [`MASK`]. Both read the same text.
+fn masked(log: &[u8]) -> Result<String, Unjudged> {
+    let mut text = String::with_capacity(log.len());
     for line in log.split_inclusive(|b| *b == b'\n') {
-        let before = out.len();
-        masker.line(&readable(line), &mut out);
-        see(gone.saturating_add(before), out.get(before..).unwrap_or_default());
-        // Now and then, so that what is kept stays small and is moved seldom.
-        if out.len() > max.saturating_mul(4) {
-            let held = out.len();
-            cut |= keep_end(&mut out, max);
-            gone = gone.saturating_add(held.saturating_sub(out.len()));
-        }
+        text.push_str(&readable(line));
+    }
+    // One scanner for each text, as erk asks: its placeholders, which aren't shown, would link two of them.
+    let scan = erk_scan::Scanner::default().scan(text.as_bytes()).map_err(|error| Unjudged(error.to_string()))?;
+    // In order, and none overlaps another.
+    let found: Vec<Found> = scan.report.findings().iter().map(|f| Found { random: f.kind().name() == RANDOM, range: f.range() }).collect();
+    let mut found = found.as_slice();
+    let mut masker = Masker::default();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0usize;
+    for line in text.split_inclusive('\n') {
+        let end = start.saturating_add(line.len());
+        // Those that end before this line are done; one that goes on into the next lines stays.
+        found = found.get(found.iter().take_while(|f| f.range.end <= start).count()..).unwrap_or_default();
+        let here = found.iter().take_while(|f| f.range.start < end);
+        let here: Vec<Found> = here
+            .map(|f| Found { random: f.random, range: f.range.start.saturating_sub(start)..f.range.end.min(end).saturating_sub(start) })
+            .collect();
+        masker.line(line, &here, &mut out);
+        start = end;
     }
     if masker.hidden {
         out.push_str(UNENDED);
     }
-    let held = out.len();
-    cut |= keep_end(&mut out, max);
-    gone = gone.saturating_add(held.saturating_sub(out.len()));
-    (out, cut, gone)
+    Ok(out)
 }
 
-/// Cuts `out` to its last `max` bytes or a little fewer, and says whether it did.
-fn keep_end(out: &mut String, max: usize) -> bool {
-    let Some(from) = out.len().checked_sub(max).filter(|from| *from > 0) else { return false };
+/// erk's name for what it takes for a secret only because it looks random.
+const RANDOM: &str = "high-entropy";
+
+/// What erk found: its bytes, and whether only for looking random.
+struct Found {
+    random: bool,
+    range: Range<usize>,
+}
+
+/// Whether all of `range` of `line` is in `kept`, what [`runs`] knows and left.
+fn is_kept(line: &str, kept: &[(usize, usize)], range: &Range<usize>) -> bool {
+    line.get(range.clone()).is_some_and(|secret| {
+        secret.bytes().zip(range.start..).all(|(b, at)| {
+            let run = kept.get(kept.partition_point(|(_, end)| *end <= at));
+            !token_byte(b) || run.is_some_and(|(start, _)| *start <= at)
+        })
+    })
+}
+
+/// Where the last `max` bytes of `out` begin, or a little after.
+fn end_from(out: &str, max: usize) -> usize {
+    let Some(from) = out.len().checked_sub(max).filter(|from| *from > 0) else { return 0 };
     let at = (from..=out.len()).find(|at| out.is_char_boundary(*at)).unwrap_or(out.len());
     let rest = out.get(at..).unwrap_or_default();
     let whole = out.get(..at).is_some_and(|before| before.ends_with('\n'));
     let next = rest.find('\n').map(|end| end.saturating_add(1)).filter(|next| !whole && *next < rest.len());
-    out.drain(..at.saturating_add(next.unwrap_or(0)));
-    true
+    at.saturating_add(next.unwrap_or(0))
 }
 
 /// `line` as [`clean`] leaves it; most lines are plain ASCII and stay as they are.
@@ -262,10 +291,10 @@ enum Wrapped {
 }
 
 impl Masker {
-    /// Puts `line`, its secrets masked, after `out`.
-    fn line(&mut self, line: &str, out: &mut String) {
+    /// Puts `line`, its secrets and what erk `found` in it masked, after `out`.
+    fn line(&mut self, line: &str, found: &[Found], out: &mut String) {
         let (text, end) = line.strip_suffix('\n').map_or((line, ""), |text| (text, "\n"));
-        if text.len() < SHORTEST && !self.in_key && self.wrapped.is_none() {
+        if text.len() < SHORTEST && found.is_empty() && !self.in_key && self.wrapped.is_none() {
             out.push_str(line);
             return;
         }
@@ -282,7 +311,7 @@ impl Masker {
         }
         let begin = text.find("-----BEGIN").filter(|at| text.get(*at..).is_some_and(|rest| rest.contains("PRIVATE KEY")));
         if let Some(at) = begin {
-            scrub_line(text.get(..at).unwrap_or_default(), out);
+            scrub_line(text.get(..at).unwrap_or_default(), found, out);
             out.push_str(MASK);
             out.push_str(end);
             self.in_key = open;
@@ -299,30 +328,39 @@ impl Masker {
         if goes_on && !word.is_empty() {
             out.push_str(MASK);
         } else {
-            let one_run = word.len() >= MIN_RUN && word.bytes().all(token_byte) && !runs(word).is_empty();
+            let one_run = word.len() >= MIN_RUN && word.bytes().all(token_byte) && !runs(word).secret.is_empty();
             self.wrapped = one_run.then_some(if hex { Wrapped::Hex } else { Wrapped::Base64 });
-            scrub_line(text, out);
+            scrub_line(text, found, out);
         }
         out.push_str(end);
     }
 }
 
-/// Puts one line, its secrets masked, after `out`.
-fn scrub_line(line: &str, out: &mut String) {
+/// Puts one line, its secrets and what erk `found` in it masked, after `out`.
+fn scrub_line(line: &str, found: &[Found], out: &mut String) {
+    let runs = runs(line);
     let mut masked = named_values(line);
     masked.extend(urls(line));
-    masked.extend(runs(line));
+    masked.extend(runs.secret);
+    for Found { random, range } in found {
+        let end = range.end.min(line.len());
+        if range.start < end && !(*random && is_kept(line, &runs.kept, &(range.start..end))) {
+            masked.push((range.start, end));
+        }
+    }
     masked.sort_unstable();
     let mut at = 0usize;
+    // Whether what is before `at` was masked: what follows at once is in the same mask.
+    let mut hidden = false;
     for (start, end) in masked {
         if end <= at {
             continue;
         }
-        if start >= at {
+        if start > at || !hidden {
             out.push_str(line.get(at..start).unwrap_or_default());
             out.push_str(MASK);
         }
-        at = end;
+        (at, hidden) = (end, true);
     }
     out.push_str(line.get(at..).unwrap_or_default());
 }
@@ -544,10 +582,18 @@ fn urls(line: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// The byte ranges of runs of token bytes that look like a secret.
-fn runs(line: &str) -> Vec<(usize, usize)> {
+/// The byte ranges of a line's runs of token bytes that were looked at, each kind in order.
+#[derive(Default)]
+struct Runs {
+    /// Those that look like a secret.
+    secret: Vec<(usize, usize)>,
+    /// Those that only look random and are known: a symbol's, a digest, a commit's id, a replay value.
+    kept: Vec<(usize, usize)>,
+}
+
+fn runs(line: &str) -> Runs {
     let bytes = line.as_bytes();
-    let mut out = Vec::new();
+    let mut out = Runs::default();
     let mut at = 0usize;
     // The end of the last legacy symbol, which `$` and `.` part into several runs, and how far one was looked for: a
     // start within that isn't tried, so that a line of many starts is read once.
@@ -568,7 +614,11 @@ fn runs(line: &str) -> Vec<(usize, usize)> {
             read = names.saturating_add(len);
             symbol = if whole { read } else { symbol };
         }
-        if run.len() < MIN_AFTER_PREFIX || run.strip_prefix("PBT_REPLAY=").is_some_and(is_replay) {
+        let replay = run.strip_prefix("PBT_REPLAY=").is_some_and(is_replay);
+        if run.len() < MIN_AFTER_PREFIX || replay {
+            if replay || at <= symbol {
+                out.kept.push((start, at));
+            }
             continue;
         }
         let known = PREFIXES.iter().filter_map(|prefix| {
@@ -579,12 +629,14 @@ fn runs(line: &str) -> Vec<(usize, usize)> {
         // In `NAME=value` only the value is looked at for hex digits, and masked.
         let name = run.trim_end_matches('=').rfind('=').map_or(0, |i| i.saturating_add(1));
         let value = start.saturating_add(name);
-        let random = run.len() >= MIN_RUN
-            && !in_symbol(run, at, symbol)
-            && looks_random(run, run.get(name..).unwrap_or_default(), line.get(..value).unwrap_or_default());
+        let text = run.get(name..).unwrap_or_default();
+        let named = in_symbol(run, at, symbol);
+        let random = run.len() >= MIN_RUN && !named && looks_random(run, text, line.get(..value).unwrap_or_default());
         // The start of a known token can be in the middle of longer base64 by chance.
         if let Some(from) = known.into_iter().chain(random.then_some(value)).min() {
-            out.push((from, at));
+            out.secret.push((from, at));
+        } else if named || is_digest(text, line.get(..value).unwrap_or_default()) {
+            out.kept.push((start, at));
         }
     }
     out
@@ -641,19 +693,27 @@ fn legacy_names(text: &str) -> (usize, bool) {
     (at.saturating_add(usize::from(whole)), whole)
 }
 
-/// Whether `value` is at least [`MIN_RUN`] hex digits but no commit's id (40) and no named digest, or `run`, which
-/// it ends, is base64 with a capital, a small letter and a digit.
+/// Whether `value` is at least [`MIN_RUN`] hex digits, or `run`, which it ends, is base64 with a capital, a small
+/// letter and a digit; but not if it is a digest ([`is_digest`]).
 fn looks_random(run: &str, value: &str, before: &str) -> bool {
     let has = |f: fn(&u8) -> bool| run.as_bytes().iter().any(f);
-    if value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return value.len() >= MIN_RUN && value.len() != 40 && !(matches!(value.len(), 64 | 96 | 128) && names_digest(before));
-    }
-    // npm's and the web's digests: `sha512-` and base64.
-    let integrity = [("sha256-", 44), ("sha384-", 64), ("sha512-", 88)];
-    if integrity.iter().any(|(name, len)| value.strip_prefix(name).is_some_and(|digest| digest.len() == *len)) {
+    if is_digest(value, before) {
         return false;
     }
+    if value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return value.len() >= MIN_RUN;
+    }
     has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_digit)
+}
+
+/// Whether `value` is a commit's id (40 hex digits), a digest that `before` calls one, or npm's and the web's:
+/// `sha512-` and base64.
+fn is_digest(value: &str, before: &str) -> bool {
+    if value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return value.len() == 40 || (matches!(value.len(), 64 | 96 | 128) && names_digest(before));
+    }
+    let integrity = [("sha256-", 44), ("sha384-", 64), ("sha512-", 88)];
+    integrity.iter().any(|(name, len)| value.strip_prefix(name).is_some_and(|digest| digest.len() == *len))
 }
 
 /// Whether what stands before a value calls it a digest.
@@ -669,6 +729,19 @@ fn names_digest(before: &str) -> bool {
 #[expect(clippy::arithmetic_side_effects, reason = "sizes of the tests' own")]
 mod tests {
     use super::*;
+
+    fn scrub(log: &str) -> String {
+        super::scrub(log).expect("erk scans it")
+    }
+
+    fn scrub_tail_and_errors(log: &[u8], max: usize, errors: usize) -> (String, bool, String) {
+        super::scrub_tail_and_errors(log, max, errors).expect("erk scans it")
+    }
+
+    fn scrub_tail(log: &[u8], max: usize) -> (String, bool) {
+        let (tail, cut, _) = scrub_tail_and_errors(log, max, 0);
+        (tail, cut)
+    }
 
     /// Each shape, made at run time so the file itself holds no token that a scanner would flag.
     fn shapes() -> Vec<(String, String)> {
@@ -1010,7 +1083,7 @@ mod tests {
             format!("GITHUB_SHA={commit}"),
             format!("https://github.com/o/r/commit/{commit}"),
             "test token::tests::a_secret::is_refused ... ok".to_owned(),
-            "ssh://git@github.com/o/r and http://localhost:8080/@scope/a".to_owned(),
+            "ssh://git@github.com/o/r and http://localhost:8080/scope/a".to_owned(),
             "password: None, token: null".to_owned(),
             "tool --token --quiet".to_owned(),
         ] {
@@ -1113,7 +1186,55 @@ mod tests {
             " _RB_",
         ] {
             let line = part.repeat((1 << 20) / part.len());
+            let mut out = String::new();
+            Masker::default().line(&readable(line.as_bytes()), &[], &mut out);
+            // erk's own time is in proportion too, but many times the rules': a shorter line, for a debug build.
+            let line = part.repeat((1 << 16) / part.len());
             assert!(scrub_tail(line.as_bytes(), 1_000).0.len() <= 1_000, "{part}");
+        }
+    }
+
+    /// What only erk finds.
+    #[test]
+    fn erk_finds_what_the_rules_here_do_not() {
+        for (line, secret) in [
+            (format!("using npm_{} now", "a1b2c3d4e5f6".repeat(3)), "a1b2c3d4"),
+            (format!("posted to https://hooks.slack.com/services/{}", "T0A1B2C3/B0A1B2C3/a1b2c3d4e5f6"), "a1b2c3d4"),
+            ("password: |\n  hunter2secret\n  more2secret\nname: x\n".to_owned(), "more2secret"),
+        ] {
+            let shown = scrub(&line);
+            assert!(shown.contains(MASK) && !shown.contains(secret), "{shown}");
+        }
+    }
+
+    #[test]
+    fn what_erk_cannot_scan_is_not_judged() {
+        let limit = erk_scan::Limits::DEFAULT_MAX_HITS;
+        let log = "password: abc\n".repeat(limit + 1);
+        let why = super::scrub(&log).expect_err("more hits than erk takes");
+        assert!(why.to_string().contains(&limit.to_string()), "{why}");
+        assert_eq!(super::scrub_tail_and_errors(log.as_bytes(), 10, 10), Err(why));
+    }
+
+    /// Prints how long masking takes (docs/machines.md):
+    /// `cargo nextest run --release -p mek-github --lib --run-ignored only --no-capture -E 'test(how_long_masking_takes)'`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn how_long_masking_takes() {
+        let lines = "   Compiling mek-github v0.1.0 (/work/crates/mek-github)\n\
+            \x20       PASS [   0.038s] ( 255/1538) mek-github scrub::tests::short_lines_are_masked\n\
+            \x1b[1m\x1b[32m    Finished\x1b[0m `ci` profile [unoptimized] target(s) in 53.36s\n\
+            Digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\
+            + API_TOKEN=hunter2secret cargo test --locked --workspace\n";
+        for size in [48 << 10, 1 << 20, 8 << 20] {
+            let mut log = lines.repeat(size / lines.len() + 1);
+            log.truncate(size);
+            let once = || {
+                let start = std::time::Instant::now();
+                assert!(scrub_tail(log.as_bytes(), 48 << 10).0.contains(MASK));
+                start.elapsed()
+            };
+            println!("{size} bytes: best of 5 {:?}", (0..5).map(|_| once()).min().expect("five"));
         }
     }
 

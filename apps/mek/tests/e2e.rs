@@ -391,7 +391,8 @@ fn test_env(var: &str) -> Option<String> {
 #[cfg(feature = "postgres")]
 struct TestDb {
     url: String,
-    backend: TestDbBackend,
+    /// Held for its drop: it stops the server, or drops the database.
+    _backend: TestDbBackend,
 }
 
 #[cfg(feature = "postgres")]
@@ -405,17 +406,6 @@ impl TestDb {
     fn url(&self) -> &str {
         &self.url
     }
-
-    /// True on pgmem, after saying which check is skipped there: pgmem's `pg_stat_activity` lists only
-    /// the asking session, with no wait event (tinkworks/pgmem#328), so a check that watches
-    /// sessions wait on a lock is real Postgres's alone.
-    fn skips_wait_observation(&self, check: &str) -> bool {
-        let pgmem = matches!(self.backend, TestDbBackend::Pgmem { .. });
-        if pgmem {
-            eprintln!("skipping on pgmem ({check}): its pg_stat_activity shows no waiting sessions (tinkworks/pgmem#328)");
-        }
-        pgmem
-    }
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -428,10 +418,10 @@ async fn test_database() -> Option<TestDb> {
     if let Some(base) = mek_db::testdb::url_from_env() {
         let database = mek_db::testdb::TestDatabase::create(&base).await.expect("create test database");
         let url = database.url().to_owned();
-        return Some(TestDb { url, backend: TestDbBackend::External { _database: database } });
+        return Some(TestDb { url, _backend: TestDbBackend::External { _database: database } });
     }
     let server = pgmem::Server::start().expect("start pgmem");
-    Some(TestDb { url: server.dsn(), backend: TestDbBackend::Pgmem { _server: server } })
+    Some(TestDb { url: server.dsn(), _backend: TestDbBackend::Pgmem { _server: server } })
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -471,11 +461,7 @@ async fn two_owners_stop_the_one_owner_migration_and_force_is_the_way_out_on_tes
         c.execute("INSERT INTO mek_trust (tenant, subject, level) VALUES ('acme', $1, 'owner')", &[&who]).await.expect("an owner");
     }
     let failed = m.up_one().await;
-    if !matches!(failed, Err(MigrateError::Failed { version: 29, .. })) {
-        // A server that doesn't enforce a partial unique index can't show it: the contract is the real one's.
-        assert!(db.skips_wait_observation("a partial unique index"), "{failed:?}");
-        return;
-    }
+    assert!(matches!(failed, Err(MigrateError::Failed { version: 29, .. })), "{failed:?}");
     let st = m.status().await.expect("status");
     assert_eq!((st.current, st.dirty), (Some(29), true));
     assert_eq!(m.up_one().await, Err(MigrateError::Dirty(29)), "it stays dirty until forced");
@@ -1197,6 +1183,7 @@ fn readme_route_table_matches_the_routers() {
     };
     let mut routers = [
         routes("pub fn router(", "public"),
+        routes("fn access_routes(", "public"),
         routes("fn account_routes(", "public"),
         routes("fn people_routes(", "public"),
         routes("fn limit_routes(", "public"),
@@ -1205,6 +1192,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn pull_routes(", "public"),
         routes("fn issue_routes(", "public"),
         routes("fn act_routes(", "public"),
+        routes("fn settings_routes(", "public"),
         routes("fn write_routes(", "public"),
         routes("pub fn internal_router(", "internal"),
     ]
@@ -2783,6 +2771,40 @@ async fn issues_on_test_backend() {
     }
 }
 
+/// A `grotz` name stored without an owner, by hand or through a migration down and up, is not free for another tenant
+/// (#489): on memory always, on Postgres when a test database is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grotz_name_without_an_owner_on_test_backend() {
+    use mek_settings::Key;
+    use mek_settings::store::{Actor, MemStore, Scope, Store, StoreError, Write};
+
+    async fn run(store: &dyn Store) {
+        let owner = Actor::new("user:alice").expect("an actor");
+        let scope = |tenant: &str| Scope::tenant(tenant).expect("tenant");
+        let set = |tenant: &str, app: &str| Write::set(scope(tenant), Key::Grotz, app, owner.clone(), 1).expect("write");
+        let unset = Write::unset(scope("acme"), Key::Grotz, owner.clone(), 2);
+        assert_eq!(store.write(&set("other", "grotz-by-hand")).await, Err(StoreError::Taken), "acme has it, with no owner's row");
+        store.write(&unset).await.expect("unset");
+        assert_eq!(store.write(&set("other", "grotz-by-hand")).await, Err(StoreError::Taken), "once held");
+        store.write(&set("acme", "grotz-by-hand")).await.expect("its own back");
+    }
+
+    let memory = MemStore::new();
+    memory.insert_raw(&Scope::tenant("acme").expect("tenant"), "grotz", "grotz-by-hand");
+    run(&memory).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = &test_database().await {
+        test_migrator(Some(db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+        let conn = pool.get().await.expect("conn");
+        conn.execute("TRUNCATE mek_setting, mek_setting_audit, mek_setting_owner", &[]).await.expect("truncate");
+        let by_hand = "INSERT INTO mek_setting (tenant, repository, key, value) VALUES ('acme', '', 'grotz', 'grotz-by-hand')";
+        conn.execute(by_hand, &[]).await.expect("insert");
+        drop(conn);
+        run(&mek_settings::store::PgStore::new(pool)).await;
+    }
+}
+
 /// Two repositories of different tenants get two grotz apps and two different keys from their tenants' `grotz`
 /// settings, and one with no tenant grotz the fallback: on memory always, on Postgres when a test database is set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3038,10 +3060,7 @@ async fn hold_trust_lock(tx: &mek_db::pg::tokio_postgres::Transaction<'_>, tenan
 async fn two_trust_founds_at_once_one_wins_on_test_backend() {
     use mek_settings::action::Name;
     use mek_settings::trust::{ChangeError, Level, Refused, Store};
-    let Some((db, pool, trust, _)) = trust_on_test_backend().await else { return };
-    if db.skips_wait_observation("two founds waiting on the tenant's lock") {
-        return;
-    }
+    let Some((_db, pool, trust, _)) = trust_on_test_backend().await else { return };
     let acme = Name::new("acme").expect("name");
     let mut holder = pool.get().await.expect("conn");
     let tx = holder.transaction().await.expect("tx");
@@ -3068,10 +3087,7 @@ async fn two_trust_founds_at_once_one_wins_on_test_backend() {
 async fn two_trust_undos_at_once_one_wins_on_test_backend() {
     use mek_settings::action::{Name, Principal, State, Store as _};
     use mek_settings::trust::{ChangeError, Level, Refused, Store};
-    let Some((db, pool, trust, actions)) = trust_on_test_backend().await else { return };
-    if db.skips_wait_observation("two undos waiting on the tenant's lock") {
-        return;
-    }
+    let Some((_db, pool, trust, actions)) = trust_on_test_backend().await else { return };
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
     trust.found(&trust_account(&acme), &trust_account(&olive)).await.expect("found");
     let change = trust.change(&acme, &Principal::person(olive.clone()), &sam, Level::Vetted).await.expect("promote");
@@ -3102,10 +3118,7 @@ async fn two_trust_undos_at_once_one_wins_on_test_backend() {
 async fn a_trust_change_and_a_plain_append_at_once_on_test_backend() {
     use mek_settings::action::{self, Action, AppendError, Name, Principal, State, Store as _};
     use mek_settings::trust::{Level, Store, VERB, target};
-    let Some((db, pool, trust, actions)) = trust_on_test_backend().await else { return };
-    if db.skips_wait_observation("a change and an append waiting on their locks") {
-        return;
-    }
+    let Some((_db, pool, trust, actions)) = trust_on_test_backend().await else { return };
     let actions = Arc::new(actions);
     let (acme, olive, sam) = (Name::new("acme").expect("name"), Name::new("olive").expect("name"), Name::new("sam").expect("name"));
     let person = Principal::person(olive.clone());
@@ -3182,9 +3195,6 @@ async fn two_action_steps_at_once_one_passes_on_test_backend() {
     use mek_settings::action::{Action, AppendError, Exception, Name, PgStore, Principal, Refused, State, Store};
     use std::sync::atomic::{AtomicBool, Ordering};
     let Some(db) = test_database().await else { return };
-    if db.skips_wait_observation("two appends waiting on one action's lock") {
-        return;
-    }
     test_migrator(Some(&db)).up_all().await.expect("migrations");
     {
         let pool = mek_db::pg::pool(db.url(), 1).expect("pool");
@@ -3911,17 +3921,16 @@ async fn transfers_at_once(
     }
 }
 
-/// Transfers of ownership at once, in memory and on Postgres (on a real server the steps wait on the tenant's
-/// lock together first).
+/// Transfers of ownership at once, in memory and on Postgres (there the steps wait on the tenant's lock
+/// together first).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfers_at_once_on_test_backend() {
     use mek_settings::{action, trust};
     let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
     transfers_at_once(Arc::new(trust::MemStore::new(actions.clone())), actions, 6, |_| None).await;
     #[cfg(feature = "postgres")]
-    if let Some((db, pool, trust, actions)) = trust_on_test_backend().await {
-        let observed = !db.skips_wait_observation("steps of a transfer waiting on the tenant's lock");
-        transfers_at_once(trust, Arc::new(actions), 2, |tenant| observed.then(|| (pool.clone(), tenant.to_owned()))).await;
+    if let Some((_db, pool, trust, actions)) = trust_on_test_backend().await {
+        transfers_at_once(trust, Arc::new(actions), 2, |tenant| Some((pool.clone(), tenant.to_owned()))).await;
     }
 }
 
@@ -4339,9 +4348,40 @@ async fn app_sessions_on_test_backend() {
             let conn = pool.get().await.expect("conn");
             conn.execute("TRUNCATE mek_app_session", &[]).await.expect("truncate");
             drop(conn);
-            mek_server::sessions::conformance::run(&mek_server::sessions::PgSessions::new(pool)).await;
+            let sessions = mek_server::sessions::PgSessions::new(pool.clone());
+            mek_server::sessions::conformance::run(&sessions).await;
+            an_accounts_app_sessions_go_with_it(&sessions, pool).await;
         }
     }
+}
+
+/// A hash of no password in use, which reads as one.
+#[cfg(feature = "postgres")]
+const ACCOUNT_HASH: &str = "$argon2id$v=19$m=64,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+
+/// An account's app sessions are deleted with the account (migration `000036_account_grants`), and no one else's are.
+#[cfg(feature = "postgres")]
+async fn an_accounts_app_sessions_go_with_it(sessions: &mek_server::sessions::PgSessions, pool: mek_db::pg::Pool) {
+    use mek_accounts::Store as _;
+    use mek_server::sessions::{Client, Kept, Owner, Sessions as _};
+    let accounts = mek_accounts::store::PgStore::new(pool);
+    let account = mek_accounts::Account {
+        id: "app-session-owner".into(),
+        email: mek_accounts::Email::parse("app-session-owner@example.com").expect("an address"),
+        password: mek_accounts::password::Hash::parse(ACCOUNT_HASH).expect("a hash"),
+        created_ms: 1,
+        verified_ms: Some(1),
+    };
+    accounts.delete_account(&account.id, 2).await.expect("none left by an earlier run");
+    accounts.create(&account).await.expect("create");
+    let (mine, other) = (Owner::account(&account.id), Owner { tenant: "acme".into(), user: account.id.clone() });
+    let kept = Kept { id: "w-1".into(), client: Client::Web, updated_ms: 1, text: "mek-session 1\n".into() };
+    for owner in [&mine, &other] {
+        sessions.put(owner, &kept).await.expect("put");
+    }
+    assert!(accounts.delete_account(&account.id, 2).await.expect("delete"));
+    assert_eq!(sessions.list(&mine).await.expect("list"), []);
+    assert_eq!(sessions.list(&other).await.expect("list").len(), 1, "a person of MEK_API_TOKENS by the same name");
 }
 
 const SESSION_ALICE: &str = "e2e-session-alice-token-1111111111111111111";
