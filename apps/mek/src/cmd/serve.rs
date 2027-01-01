@@ -204,16 +204,20 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     };
     let settings = tokens.as_ref().map(|tokens| mek_server::settings::SettingsApi::new(tokens.clone(), settings_store.clone()));
     let limits = tokens.as_ref().map(|tokens| mek_server::limits::LimitsApi::new(tokens.clone(), bookings.clone()));
+    // A level granted over the routes is bound to the GitHub account that has the login then.
+    let accounts_on_github = github.as_ref().map(mek_github::Receiver::accounts);
     let people = match (&tokens, people_stores) {
         (Some(tokens), Some((trust, vouches, actions))) => {
             tracing::info!(
                 "the trust ladder and vouches on /api/owners/*/people and /api/repos/*/statements, authorized by MEK_API_TOKENS"
             );
-            Some(
-                mek_server::people::PeopleApi::new(tokens.clone(), trust, vouches, actions)
-                    .for_repositories(&served)
-                    .with_settings(settings_store.clone()),
-            )
+            let api = mek_server::people::PeopleApi::new(tokens.clone(), trust, vouches, actions)
+                .for_repositories(&served)
+                .with_settings(settings_store.clone());
+            Some(match accounts_on_github {
+                Some(accounts) => api.with_accounts(accounts),
+                None => api,
+            })
         }
         _ => None,
     };

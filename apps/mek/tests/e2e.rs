@@ -3954,6 +3954,43 @@ async fn a_login_is_its_account_on_test_backend() {
     }
 }
 
+/// A grant that names the accounts binds the person's with the level (mek#540). In memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_binds_the_account_on_test_backend() {
+    use mek_settings::trust::conformance::a_grant_binds_the_account as check;
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    check(&trust::MemStore::new(actions.clone()), actions.as_ref()).await;
+    #[cfg(feature = "postgres")]
+    if let Some((_db, _pool, trust, actions)) = trust_on_test_backend().await {
+        check(trust.as_ref(), &actions).await;
+    }
+}
+
+/// An owner recorded before migration 32 keeps Owner once their ids are stored (mek#540). In memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_from_before_the_ids_is_bound_on_test_backend() {
+    use mek_settings::trust::conformance::an_owner_from_before_the_ids_is_bound as check;
+    use mek_settings::{action, trust};
+    let actions = Arc::new(action::MemStore::new(Arc::new(mek_core::clock::Fake::default())));
+    check(&trust::MemStore::new(actions.clone()), actions.as_ref()).await;
+    #[cfg(feature = "postgres")]
+    if let Some((_db, _pool, trust, actions)) = trust_on_test_backend().await {
+        check(trust.as_ref(), &actions).await;
+    }
+}
+
+/// `mek trust-ids backfill` needs the server's database and GitHub App, and says which is missing.
+#[tokio::test]
+async fn trust_ids_backfill_says_what_it_needs() {
+    let run = |args: &[&str]| mek_cli(["trust-ids", "backfill", "--dry-run"].iter().chain(args).map(ToString::to_string).collect());
+    for (args, missing) in [(&[][..], "DATABASE_URL"), (&["--database-url", "postgres://u:p@127.0.0.1:1/x"][..], "MEK_GITHUB_")] {
+        let out = run(args).await;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(missing) && !err.contains("u:p@"), "{err}");
+    }
+}
+
 /// The transfer's model (docs/platform.md) on the store, from fixed seeds: in memory and on Postgres.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_model_on_test_backend() {
