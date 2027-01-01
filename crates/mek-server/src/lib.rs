@@ -25,6 +25,7 @@ pub mod limits;
 pub mod local;
 pub mod machine_jobs;
 pub mod mail;
+mod milestones_api;
 pub mod people;
 pub mod provenance;
 mod pulls_api;

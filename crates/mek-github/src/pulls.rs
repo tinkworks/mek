@@ -9,6 +9,7 @@ mod as_github;
 mod conversation;
 mod files;
 mod issues;
+mod milestones;
 mod stack;
 
 pub use as_github::{Answered, Ask};
@@ -94,6 +95,8 @@ enum Key {
     Files(String, u64, String, u32),
     Conversation(String, u64),
     Stack(String, u64),
+    Milestones(String, bool, u32),
+    Milestone(String, u64, bool, u32),
 }
 
 impl Key {
@@ -105,7 +108,9 @@ impl Key {
             | Key::MergeBase(of, ..)
             | Key::Files(of, ..)
             | Key::Conversation(of, _)
-            | Key::Stack(of, _) => of,
+            | Key::Stack(of, _)
+            | Key::Milestones(of, ..)
+            | Key::Milestone(of, ..) => of,
         }
     }
 }
@@ -119,6 +124,8 @@ enum Value {
     Files(Arc<wire::PullFiles>),
     Conversation(Arc<wire::Conversation>),
     Stack(Arc<Stack>),
+    Milestones(Arc<wire::Milestones>),
+    Milestone(Arc<wire::MilestoneDetail>),
 }
 
 #[derive(Default)]

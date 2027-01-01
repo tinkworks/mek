@@ -37,7 +37,7 @@ pub(crate) fn refuse(status: StatusCode, code: &'static str, message: &str) -> R
     no_store(ApiError::new(status, code, message))
 }
 
-fn bad(message: &str) -> Response {
+pub(crate) fn bad(message: &str) -> Response {
     refuse(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn reads(state: &AppState) -> Result<Arc<PullReads>, Response> {
 
 /// `state=open|closed` and `after=<page>`: whether the open ones, and which page. Unknown names are ignored; a value
 /// that doesn't read is refused, never taken for no value.
-fn asked(query: Option<&str>) -> Result<(bool, u32), &'static str> {
+pub(crate) fn asked(query: Option<&str>) -> Result<(bool, u32), &'static str> {
     let (mut open, mut page) = (true, 1);
     for pair in query.unwrap_or_default().split('&') {
         match pair.split_once('=') {

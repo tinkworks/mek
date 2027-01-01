@@ -20,7 +20,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `/admin/`, `/app/`, `/limits/`, `/runs/` | who is signed in; the app; each tenant's monthly limit and spending; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/`, `/limits/` and `/runs/` are a 404 without it ([access.md](access.md)) |
 | `/auth/github/*`, `/api/app/github*` | signing an admin in to GitHub to act as themselves ([access.md](access.md#acting-as-yourself-on-github)); a 404 before Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET` are set | only an admin signed in through Cloudflare Access |
 | `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, stack landings, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
-| `/api/app/repositories/*/issues*` | mek's copy of a configured repository's [issues](#the-apps-issues) | only an admin signed in through Cloudflare Access; a 404 before Access and the GitHub App are set up |
+| `/api/app/repositories/*/issues*`, `/api/app/repositories/*/milestones*` | mek's copy of a configured repository's [issues](#the-apps-issues), and its milestones from GitHub | only an admin signed in through Cloudflare Access; a 404 before Access and the GitHub App are set up |
 | `/account`, `/api/account` | people's [accounts](accounts.md): the pages and their API; a 404 before `MEK_ACCOUNTS` is set | only an admin signed in through Cloudflare Access, a 403 otherwise; anyone with `MEK_ACCOUNTS=open` |
 | `https://mek.fly.dev/healthz` | `{"status":"ok"}` | anyone |
 | `https://mek.fly.dev/github/webhook` | takes a delivery, once [the GitHub App](#the-first-check) is set up; a 404 before | whoever has the webhook secret: GitHub. Others get a 401 |
@@ -549,6 +549,10 @@ minute for a repository, by a token that may read issues and nothing else, under
 the installation hasn't accepted the App's "Issues" permission, or GitHub can't be read, they answer what is kept, and
 `sync.problem` says why: `issues_refused`, `github_budget_low` or `github_unread`. Issues of a private repository are
 kept too, with everything a stranger wrote in them, unmasked.
+
+`/api/app/repositories/{owner}/{repo}/milestones` and `milestones/{number}` read GitHub as they are asked, as the pull
+requests above do, with the same token as the issues; nothing of them is stored. Without the permission they are a 503
+`issues_refused`.
 
 ## Logs
 

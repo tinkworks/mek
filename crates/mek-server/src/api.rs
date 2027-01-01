@@ -99,7 +99,7 @@ fn code_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/commits", get(crate::code_api::commits))
 }
 
-/// The configured repositories' pull requests for the app, read from GitHub (`pulls_api`): only with the GitHub
+/// The configured repositories' pull requests and milestones (`milestones_api`) for the app, read from GitHub (`pulls_api`): only with the GitHub
 /// App, and behind the pages' gate.
 fn pull_routes(app: Router<AppState>) -> Router<AppState> {
     app.route("/api/app/repositories/{owner}/{repo}/pulls", get(crate::pulls_api::pulls))
@@ -109,6 +109,8 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/files", get(crate::pulls_api::files))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/stack", get(crate::pulls_api::stack))
+        .route("/api/app/repositories/{owner}/{repo}/milestones", get(crate::milestones_api::milestones))
+        .route("/api/app/repositories/{owner}/{repo}/milestones/{number}", get(crate::milestones_api::milestone))
 }
 
 /// The configured repositories' issues for the app, from mek's store (`issues_api`): only with the GitHub App, and
@@ -292,6 +294,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   it has the commits, else from GitHub) and what was said on it, and `.../stack` the stack it is in, behind the same
 /// - `GET /api/app/repositories/{owner}/{repo}/issues` and `.../issues/{number}` answer mek's copy of its issues, brought
 ///   up to date with GitHub as they are read, behind the same (`issues_api`)
+/// - `GET /api/app/repositories/{owner}/{repo}/milestones` and `.../milestones/{number}` answer its milestones and one's
+///   issues from GitHub, behind the same (`milestones_api`)
 ///
 /// - `GET /auth/github/start` and `/auth/github/callback` sign the admin in to GitHub, `GET /api/app/github` says who
 ///   is, and `POST /api/app/github/signout` ends it, only with Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and
