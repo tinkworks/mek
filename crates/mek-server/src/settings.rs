@@ -110,6 +110,9 @@ pub enum Action {
     WriteSettings,
     /// Read a repository's runs as GitHub's checks and statuses (docs/github-api.md).
     ReadChecks,
+    /// Read a repository's code and pull requests in GitHub's shapes (docs/github-api.md). A person only: no
+    /// agent's grant names it yet.
+    ReadRepository,
     /// Read the requests strangers sent a repository (docs/requests.md). A person only: no agent's grant
     /// names it, ever.
     ReadRequests,
@@ -143,14 +146,14 @@ pub fn allows(tenant: &Scope, grant: Grant, action: Action, scope: &Scope) -> bo
     }
     match (grant, action) {
         (Grant::Role(role), Action::WriteSettings | Action::ReadRequests) => role >= Role::Maintain,
-        // A person with any role reads settings and checks. An agent reads checks only with `checks:read`,
+        // A person with any role reads settings, checks, code and pull requests, as GitHub's read role does. An agent reads checks only with `checks:read`,
         // which reads nothing else, and settings only with a settings grant. Strangers' requests never
         // reach an agent, so no agent's grant reads them (docs/platform.md).
-        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks) => true,
+        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks | Action::ReadRepository) => true,
         (Grant::Agent(may), Action::ReadSettings) => may.settings.is_some(),
         (Grant::Agent(may), Action::WriteSettings) => may.settings == Some(Access::Write),
         (Grant::Agent(may), Action::ReadChecks) => may.checks,
-        (Grant::Agent(_), Action::ReadRequests) => false,
+        (Grant::Agent(_), Action::ReadRequests | Action::ReadRepository) => false,
     }
 }
 
@@ -849,7 +852,7 @@ mod tests {
         assert!(allows(&acme, Grant::READ_CHECKS, Action::ReadChecks, &widgets));
         assert!(allows(&acme, both, Action::ReadChecks, &widgets));
         assert!(!allows(&acme, Grant::READ_CHECKS, Action::ReadChecks, &other), "never another tenant");
-        for action in [Action::ReadSettings, Action::WriteSettings, Action::ReadRequests] {
+        for action in [Action::ReadSettings, Action::WriteSettings, Action::ReadRequests, Action::ReadRepository] {
             assert!(!allows(&acme, Grant::READ_CHECKS, action, &widgets), "{action:?}");
         }
         assert!(allows(&acme, both, Action::WriteSettings, &widgets), "settings:write still writes");

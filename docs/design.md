@@ -387,7 +387,7 @@ its answer came from.
 
 Only the owner can read it, also for a public repository: for now Cloudflare Access signs them in and mek
 checks its token ([access.md](access.md)). Without that the routes it reads aren't served; the
-[GitHub-shaped API](github-api.md)'s check routes need an API token instead. Other people see what mek
+[GitHub-shaped API](github-api.md)'s routes need an API token instead. Other people see what mek
 posts on GitHub: one `mek` check per commit, with each job's result and reason in its summary
 (owner, 2026-12-19: one GitHub write per commit, not one per job). A repository may name a few jobs that also get a check of their own, as each ends: [`report`](#a-jobs-own-answer-report).
 

@@ -91,6 +91,24 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
 }
 
+/// A repository, its pull requests and its code in GitHub's shapes (`github_api`): only with `MEK_API_TOKENS`, a run
+/// store and the GitHub App. Another method on these paths is a 501, as every GitHub API shape mek doesn't serve.
+fn github_routes(app: Router<AppState>) -> Router<AppState> {
+    use crate::github_api::{branch, commit, commit_pulls, compare, contents, pull, pull_list, pulls, repository, top, tree};
+    app.route("/repos/{owner}/{repo}", get(repository).fallback(fallback))
+        .route("/repos/{owner}/{repo}/branches/{*branch}", get(branch).fallback(fallback))
+        .route("/repos/{owner}/{repo}/commits/{ref}", get(commit).fallback(fallback))
+        .route("/repos/{owner}/{repo}/commits/{ref}/pulls", get(commit_pulls).fallback(fallback))
+        .route("/repos/{owner}/{repo}/compare/{*range}", get(compare).fallback(fallback))
+        .route("/repos/{owner}/{repo}/contents", get(top).fallback(fallback))
+        .route("/repos/{owner}/{repo}/contents/", get(top).fallback(fallback))
+        .route("/repos/{owner}/{repo}/contents/{*path}", get(contents).fallback(fallback))
+        .route("/repos/{owner}/{repo}/git/trees/{*ref}", get(tree).fallback(fallback))
+        .route("/repos/{owner}/{repo}/pulls", get(pulls).fallback(fallback))
+        .route("/repos/{owner}/{repo}/pulls/{number}", get(pull).fallback(fallback))
+        .route("/repos/{owner}/{repo}/pulls/{number}/{list}", get(pull_list).fallback(fallback))
+}
+
 /// The app's routes that depend on what is set up: [`code_routes`] only with mirrors, [`pull_routes`] only with the
 /// GitHub App, [`act_routes`] only with the second one.
 fn repository_routes(mut app: Router<AppState>, state: &AppState) -> Router<AppState> {
@@ -216,6 +234,9 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   routes, only with `MEK_ACCOUNTS` set (`account_pages`)
 /// - `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` and `.../status` answer a commit's checks in
 ///   GitHub's shapes, from mek's runs, only when `MEK_API_TOKENS` is set and there is a run store
+/// - `GET /repos/{owner}/{repo}` and, under it, `/pulls`, `/commits/{ref}`, `/branches/{branch}`, `/compare/{range}`,
+///   `/git/trees/{ref}` and `/contents/{path}` answer a configured repository in GitHub's shapes to a person of its
+///   tenant, with the same and the GitHub App (`github_api`)
 /// - `GET /app/` and `GET /app/{*path}` serve the app's web build, only with `mek serve --app-dir`
 /// - `GET /admin/` says which admin is signed in, only when Cloudflare Access is configured
 /// - `GET /limits/` lists every tenant's spending limit and month, only with Access
@@ -306,6 +327,9 @@ pub fn router(state: AppState) -> Router {
         app = app
             .route("/repos/{owner}/{repo}/commits/{ref}/check-runs", get(checks::check_runs))
             .route("/repos/{owner}/{repo}/commits/{ref}/status", get(checks::status));
+        if state.0.github.is_some() {
+            app = github_routes(app);
+        }
     }
     if state.0.settings.is_some() {
         use settings::{owner_delete, owner_get, owner_list, owner_log, owner_put, repo_delete, repo_get, repo_list, repo_log, repo_put};
@@ -379,7 +403,7 @@ fn github_api_shape(path: &str) -> Option<&'static str> {
 
 /// The public fallback: an unserved GitHub API shape answers 501, because mek plans to serve that
 /// API (docs/github-api.md); every other unknown path is a 404.
-async fn fallback(uri: axum::http::Uri) -> Response {
+pub(crate) async fn fallback(uri: axum::http::Uri) -> Response {
     match github_api_shape(uri.path()) {
         Some(shape) => ApiError::new(
             StatusCode::NOT_IMPLEMENTED,

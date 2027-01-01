@@ -138,6 +138,8 @@ pub(crate) struct Inner {
     pub code: Option<Arc<crate::code_api::CodeApi>>,
     /// The turns of the app's reads of GitHub (`pulls_api`).
     pub pull_turns: tokio::sync::Semaphore,
+    /// The turns of the GitHub-shaped API's reads of GitHub (`github_api`): its callers can't use up the app's.
+    pub github_turns: tokio::sync::Semaphore,
     pub act: Option<Arc<crate::act::ActApi>>,
     pub accounts: Option<AccountsApi>,
     pub app: Option<std::path::PathBuf>,
@@ -174,6 +176,7 @@ impl AppState {
             code: cfg.code,
             act: cfg.act,
             pull_turns: tokio::sync::Semaphore::new(crate::pulls_api::AT_ONCE),
+            github_turns: tokio::sync::Semaphore::new(crate::github_api::AT_ONCE),
             accounts: cfg.accounts,
             app: cfg.app,
             machine_jobs: cfg.machine_jobs,

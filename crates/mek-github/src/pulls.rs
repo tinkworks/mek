@@ -5,9 +5,11 @@
 //! `APP_FLOOR` calls left, or while GitHub asks to be left alone, only what is kept is answered.
 //! Nothing runs on a timer.
 
+mod as_github;
 mod conversation;
 mod files;
 
+pub use as_github::{Answered, Ask};
 pub use files::{FILE_PAGES, FILES_PAGE, MAX_PATCH, MAX_PATCH_LINES};
 
 use crate::READ_PERMISSIONS;
