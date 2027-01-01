@@ -48,7 +48,14 @@ was at; until then it answers 503, not `no_run`.
 - **A mek that crashes** hands no log over: the output so far is lost, which the command line says, and the run goes on
   when the same machine starts mek again. Another machine waits 3 minutes before it takes over, as long as `mek job`
   waits, so the run may then end with no result.
-- **What is stored**: the command with its arguments until the run ends, and its output until an hour after, dropped
+- **What is stored** is masked first, by what masks a job's log ([machines.md](machines.md)). The output is masked in
+  place, a `*` for each byte of a secret, so the follower goes on at the same byte. Until a deploy a developer sees their own
+  output as it is; what they read from the mek after it has stars for what came before, also for the word and the rest
+  of the line that the deploy cut, as either may be part of a secret. Output that erk can't scan, or that mek has no
+  time for (1.5 s when a report comes or mek stops), is stored as stars.
+- **A command that may hold a secret isn't stored at all.** Its run goes on over a deploy, but one that had no machine yet
+  doesn't start after it.
+- **For how long**: the command until the run ends, and its output until an hour after, dropped
   when the next run starts or the next mek does, never on a timer. A mek that takes over reads at most 64 MiB of ended
   runs' output, the latest first; it doesn't know the ended runs beyond that.
 - Without a database nothing is kept, and a restart still loses the runs.

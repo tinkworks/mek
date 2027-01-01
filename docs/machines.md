@@ -33,8 +33,8 @@ log, and the log then ends with a line that says so. It is no guarantee, so a jo
 stored by a mek before this is masked each time its summary is shown. A check already posted on GitHub stays as it was.
 
 Two other texts are not masked. `mek box` output goes only to the developer who ran the command and to whoever holds
-`MEK_DAEMON_TOKEN`, is kept in memory and never enters a check: masking it would hide the developer's own output from
-them. An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
+`MEK_DAEMON_TOKEN`, and never enters a check: masking it would hide the developer's own output from
+them. What mek stores of it for the next mek is masked ([boxes.md](boxes.md#over-a-deploy)). An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
 app paths, and only its own person can read it.
 
 Masking took 5.9 ms for a log of 48 KiB, 126 ms for 1 MiB and 1.5 s for 8 MiB, the longest log mek keeps (2027-01-01,

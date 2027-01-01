@@ -1,4 +1,4 @@
-//! Postgres [`BoxRuns`], over `mek-db`'s pool (migration `000036_box_runs`).
+//! Postgres [`BoxRuns`], over `mek-db`'s pool (migration `000038_box_runs`).
 
 use super::runs::{BoxRuns, Left, NewRun, StoreError, fitting};
 use mek_core::cache::BoxFut;
@@ -49,9 +49,9 @@ impl BoxRuns for PgBoxRuns {
         })
     }
 
-    fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8]) -> BoxFut<'a, Result<(), StoreError>> {
-        let update = "UPDATE mek_box_run SET log = $2 WHERE run = $1 AND report IS NULL AND ended IS NULL";
-        Box::pin(async move { self.write(update, &[&run, &log]).await })
+    fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8], masking: &'a str) -> BoxFut<'a, Result<(), StoreError>> {
+        let update = "UPDATE mek_box_run SET log = $2, masking = $3 WHERE run = $1 AND report IS NULL AND ended IS NULL";
+        Box::pin(async move { self.write(update, &[&run, &log, &masking]).await })
     }
 
     fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, StoreError>> {
@@ -72,10 +72,10 @@ impl BoxRuns for PgBoxRuns {
                 })
                 .collect();
             let runs = fitting(sizes?, ended_bytes);
-            let read = "SELECT run, job, who, request, started_ms, lost, log, report, ended FROM mek_box_run \
+            let read = "SELECT run, job, who, request, started_ms, lost, log, masking, report, ended FROM mek_box_run \
                         WHERE run = ANY($1) ORDER BY started_ms, run";
             let rows = tx.query(read, &[&runs]).await.map_err(store)?;
-            let taken = "UPDATE mek_box_run SET log = NULL WHERE report IS NULL AND ended IS NULL AND log IS NOT NULL";
+            let taken = "UPDATE mek_box_run SET log = NULL, masking = NULL WHERE report IS NULL AND ended IS NULL AND log IS NOT NULL";
             tx.execute(taken, &[]).await.map_err(store)?;
             tx.commit().await.map_err(store)?;
             rows.iter()
@@ -90,6 +90,7 @@ impl BoxRuns for PgBoxRuns {
                         },
                         lost: u32::try_from(row.get::<_, i32>("lost")).map_err(store)?,
                         log: row.get::<_, Option<Vec<u8>>>("log").unwrap_or_default(),
+                        masking: row.get("masking"),
                         report: row.get("report"),
                         ended: row.get("ended"),
                     })

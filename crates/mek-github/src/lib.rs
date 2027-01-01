@@ -66,6 +66,7 @@ pub use pipeline::{PLACES, VERDICT, check_name, excluded_from_workspace, externa
 pub use provenance::{Logged, ProvenanceLog};
 pub use red_main::{Cause, RedMain, Reported};
 pub use rerun::{KEPT as KEPT_NOTE, with_round};
+pub use scrub::{Masking, masked_text, may_hold_secret};
 pub use settings::{Repository, Settings, SettingsError};
 pub use webhook::{Answer, MAX_DELIVERY, Receiver, Signature};
 pub use worker::{Worker, start};

@@ -32,6 +32,7 @@ use base64::Engine as _;
 use mek_core::clock::{SharedClock, lock};
 use mek_core::retry::{Executor, Policy, Verdict};
 use mek_github::boxes::{Boxes, Refused, Request};
+use mek_github::{Masking, masked_text, may_hold_secret};
 use mek_machines::Size;
 use mek_machines::board::Board;
 use mek_machines::job::{OverlayFile, Report};
@@ -79,6 +80,14 @@ const MAX_TAKEN: usize = 64 << 20;
 /// How long keeping a report may hold up the machine that sends it: under `mek job`'s and the server's own timeouts.
 const KEEP_REPORT: Duration = Duration::from_secs(3);
 
+/// How long the logs are masked that hold something up, a machine with its report or mek's own stop: what isn't looked
+/// through by then is hidden whole. It leaves the store its part of [`KEEP_REPORT`] and of `mek serve`'s limit.
+const MASK_FOR: Duration = Duration::from_millis(1_500);
+
+/// What a run is given to do in place of a command that isn't kept, as it may hold a secret.
+const NOT_KEPT: &str =
+    "echo 'mek restarted before this run began, and does not keep a command that may hold a secret: run it again' >&2; exit 125";
+
 /// How long a developer's box token lasts: then `mek box login` again.
 pub const TOKEN_LIFETIME: Duration = Duration::from_hours(30 * 24);
 
@@ -100,6 +109,8 @@ pub struct BoxApi {
     kept: Option<(Arc<dyn BoxRuns>, SharedClock)>,
     /// The runs of the mek before may still come ([`BoxApi::resume`]): a run not known here isn't unknown yet.
     taking_over: AtomicBool,
+    /// This mek stops ([`BoxApi::hand_over`]): nothing starts to mask a log any more.
+    stopping: Arc<AtomicBool>,
 }
 
 struct SignIn {
@@ -121,6 +132,7 @@ impl BoxApi {
             may_start: None,
             kept: None,
             taking_over: AtomicBool::new(false),
+            stopping: Arc::default(),
         }
     }
 
@@ -172,13 +184,19 @@ impl BoxApi {
     }
 
     fn take_over(self: &Arc<Self>, left: Left, now: Duration) {
-        let Left { new: NewRun { run: id, job, who, request, started_ms }, lost, log, report, ended } = left;
+        let Left { new: NewRun { run: id, job, who, request, started_ms }, lost, log, masking, report, ended } = left;
         if lock(&self.runs).contains_key(&id) {
             return tracing::warn!(run = id, "a box run is this mek's own already: not taken over");
         }
         let started = Duration::from_millis(started_ms);
         let (tell, _) = watch::channel(None);
-        let run = Arc::new(Run { id: id.clone(), job: job.clone(), who, ended: tell, started, lost });
+        let masking = if report.is_some() || ended.is_some() {
+            Masking::after(log.len())
+        } else {
+            // Without it the log was lost, or can't be gone on with for sure: what comes next may begin within a secret.
+            masking.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_else(|| Masking::amid(log.len()))
+        };
+        let run = Arc::new(Run { id: id.clone(), job: job.clone(), who, ended: tell, started, lost, masking });
         if let Some(ended) = ended {
             match serde_json::from_str::<Ended>(&ended) {
                 Ok(ended) => drop(run.ended.send_replace(Some(Arc::new(Ended { log, ..ended })))),
@@ -206,14 +224,14 @@ impl BoxApi {
         keep(self, &id, run.clone(), now);
         let fresh = now.saturating_sub(started) < FRESH;
         tokio::spawn(async move {
-            let Some(request) = Kept::read(&request, &run.id) else {
+            let Some((request, whole)) = Kept::read(&request, &run.id) else {
                 let log = api.board.take_kept(&run.job).unwrap_or_default();
                 let cents = api.settled(&run).await;
                 return api.end(&run, Ended::broken(log, "what it was asked to run doesn't read".to_owned(), cents)).await;
             };
             let resumed = patiently()
                 .run(
-                    |_| api.boxes.resume(&request, run.job.clone(), fresh),
+                    |_| api.boxes.resume(&request, run.job.clone(), fresh && whole),
                     |why| match why {
                         Refused::Github(..) | Refused::Settings(_) => Verdict::Retry,
                         Refused::NoBox(_) | Refused::Invalid(_) => Verdict::Stop,
@@ -243,15 +261,33 @@ impl BoxApi {
         }
     }
 
-    /// Keeps the logs of the runs that go on for the next mek. Once nothing more reaches this one's routes, and before
-    /// it lets the next one act.
+    /// Keeps the logs of the runs that go on for the next mek, masked. Once nothing more reaches this one's routes, and
+    /// before it lets the next one act. What can't be masked within [`MASK_FOR`] is handed over hidden.
     pub async fn hand_over(&self) {
-        let Some((store, _)) = &self.kept else { return };
+        self.stopping.store(true, Ordering::Release);
+        let Some((store, clock)) = &self.kept else { return };
         let open: Vec<Arc<Run>> = lock(&self.runs).values().filter(|run| run.ended.borrow().is_none()).cloned().collect();
-        for run in open {
-            let log = self.board.log_so_far(&run.job).unwrap_or_default();
-            match store.hand_over(&run.id, &log).await {
-                Ok(()) => tracing::info!(run = run.id, bytes = log.len(), "handed a box run over"),
+        let late = late(clock);
+        let masked: Vec<_> = open
+            .into_iter()
+            .map(|run| {
+                let (mut log, mut masking) = (self.board.log_so_far(&run.job).unwrap_or_default(), run.masking.clone());
+                let late = late.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    let judged = masking.mask(&mut log, true, &late);
+                    (log, masking, judged)
+                });
+                (run, task)
+            })
+            .collect();
+        for (run, task) in masked {
+            let Ok((log, masking, judged)) = task.await else {
+                tracing::error!(run = run.id, "masking a box run's log failed: it isn't handed over");
+                continue;
+            };
+            let Ok(masking) = serde_json::to_string(&masking) else { continue };
+            match store.hand_over(&run.id, &log, &masking).await {
+                Ok(()) => tracing::info!(run = run.id, bytes = log.len(), judged, "handed a box run over"),
                 Err(error) => tracing::warn!(run = run.id, %error, "couldn't hand a box run's log over"),
             }
         }
@@ -265,19 +301,28 @@ impl BoxApi {
         }
     }
 
-    /// Keeps the report of job `job` and its log, when it is a box run's, before its machine is told that mek has it: a
-    /// mek that stops right after loses nothing.
+    /// Keeps the report of job `job` and its log, masked, when it is a box run's, before its machine is told that mek has
+    /// it: a mek that stops right after loses nothing.
     pub(crate) async fn reported(&self, job: &str, report: &Report) {
-        let Some((store, _)) = &self.kept else { return };
-        if !lock(&self.runs).values().any(|run| run.job == job) {
-            return;
-        }
-        let Ok(text) = serde_json::to_string(report) else { return };
-        let log = self.board.log_so_far(job).unwrap_or_default();
-        match tokio::time::timeout(KEEP_REPORT, store.reported(job, &text, &log)).await {
+        let Some((store, clock)) = &self.kept else { return };
+        let Some(run) = lock(&self.runs).values().find(|run| run.job == job).cloned() else { return };
+        let (mut log, mut masking) = (self.board.log_so_far(job).unwrap_or_default(), run.masking.clone());
+        // Of the rest nothing is read again.
+        let mut report = Report { parts: None, output_base: None, ..report.clone() };
+        let late = late(clock);
+        let keep = async {
+            let masked = tokio::task::spawn_blocking(move || {
+                masking.mask(&mut log, false, &late);
+                report.summary = masked_text(&report.summary);
+                (serde_json::to_string(&report).unwrap_or_default(), log)
+            });
+            let (text, log) = masked.await.map_err(|error| runs::StoreError(error.to_string()))?;
+            store.reported(job, &text, &log).await
+        };
+        match tokio::time::timeout(KEEP_REPORT, keep).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(job, %error, "a box run's report isn't kept: a restart now would lose it"),
-            Err(_) => tracing::warn!(job, "keeping a box run's report got no answer: a restart now would lose it"),
+            Err(_) => tracing::warn!(job, "keeping a box run's report took too long: a restart now would lose it"),
         }
     }
 
@@ -303,13 +348,25 @@ impl BoxApi {
         self.end(&run, ended).await;
     }
 
-    /// Tells `run`'s follower how it ended, and keeps that for the next mek.
+    /// Tells `run`'s follower how it ended, and keeps that, masked, for the next mek. Unless this one stops meanwhile:
+    /// the next has the report then.
     async fn end(&self, run: &Run, ended: Ended) {
         let ended = Arc::new(ended);
         run.ended.send_replace(Some(ended.clone()));
         let Some((store, clock)) = &self.kept else { return };
-        let Ok(text) = serde_json::to_string(&*ended) else { return };
-        if let Err(error) = store.ended(&run.id, &text, &ended.log, ms(clock.unix())).await {
+        let (mut masking, stopping) = (run.masking.clone(), self.stopping.clone());
+        let masked = tokio::task::spawn_blocking(move || {
+            let mut kept = Ended { summary: masked_text(&ended.summary), ..(*ended).clone() };
+            masking.mask(&mut kept.log, false, &|| stopping.load(Ordering::Acquire));
+            (serde_json::to_string(&kept).unwrap_or_default(), kept.log)
+        });
+        let Ok((text, log)) = masked.await else {
+            return tracing::error!(run = run.id, "masking a box run's end failed: it isn't kept");
+        };
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = store.ended(&run.id, &text, &log, ms(clock.unix())).await {
             tracing::warn!(run = run.id, %error, "a box run's end isn't kept: after a restart nobody can read it");
         }
     }
@@ -438,18 +495,24 @@ fn patiently() -> Executor<mek_client::TokioSleeper> {
     Executor::new(policy, mek_client::TokioSleeper)
 }
 
+/// Says so once [`MASK_FOR`] has passed from now.
+fn late(clock: &SharedClock) -> impl Fn() -> bool + Clone + Send + 'static {
+    let (clock, began) = (clock.clone(), clock.now());
+    move || clock.now().saturating_duration_since(began) >= MASK_FOR
+}
+
 fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// What a run was asked for, as [`NewRun::request`] keeps it. argv can hold anything a developer typed, so it is never
-/// logged.
+/// logged, and not kept if it may hold a secret: a masked command could only run as another one.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     repository: String,
     base: String,
     overlay: Vec<OverlayFile>,
-    argv: Vec<String>,
+    argv: Option<Vec<String>>,
     /// The size's and the tier's names, as the request had them.
     size: String,
     network: String,
@@ -461,15 +524,19 @@ impl Kept {
     fn text(request: &Request, size: &str, network: &str) -> String {
         let Request { repository, base, overlay, argv, limit_secs, .. } = request;
         let (size, network, limit_secs) = (size.to_owned(), network.to_owned(), *limit_secs);
-        let (repository, base, overlay, argv) = (repository.clone(), base.clone(), overlay.clone(), argv.clone());
+        let argv = (!may_hold_secret(&argv.join(" "))).then(|| argv.clone());
+        let (repository, base, overlay) = (repository.clone(), base.clone(), overlay.clone());
         serde_json::to_string(&Kept { repository, base, overlay, argv, size, network, limit_secs }).unwrap_or_default()
     }
 
-    /// What `text` asked for run `run`; `None` when it doesn't read.
-    fn read(text: &str, run: &str) -> Option<Request> {
+    /// What `text` asked for run `run`, and whether its command is in it: without, the request has one that only says so,
+    /// for a machine that is up and hasn't asked for its job yet. `None` when it doesn't read.
+    fn read(text: &str, run: &str) -> Option<(Request, bool)> {
         let Kept { repository, base, overlay, argv, size, network, limit_secs } = serde_json::from_str(text).ok()?;
         let (size, tier) = (Size::of_box(&size)?, mek_machines::net::Tier::named(&network)?);
-        Some(Request { repository, base, overlay, argv, size, limit_secs, run: run.to_owned(), tier })
+        let whole = argv.is_some();
+        let argv = argv.unwrap_or_else(|| ["sh", "-c", NOT_KEPT].map(str::to_owned).to_vec());
+        Some((Request { repository, base, overlay, argv, size, limit_secs, run: run.to_owned(), tier }, whole))
     }
 }
 
@@ -483,10 +550,12 @@ struct Run {
     started: Duration,
     /// How many times a restart lost its log so far: a follower that knows of fewer reads from the start again.
     lost: u32,
+    /// How much of its log came masked from the mek before, and how masking goes on after that.
+    masking: Masking,
 }
 
 /// How a run ended, as its follower is told.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Ended {
     /// Kept beside the rest ([`runs::Left::log`]).
     #[serde(skip)]
@@ -606,7 +675,12 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
         run: run.clone(),
         tier,
     };
-    let kept = Kept::text(&request, size_name, name);
+    let kept = tokio::task::spawn_blocking({
+        let (request, size, network) = (request.clone(), size_name.to_owned(), name.to_owned());
+        move || Kept::text(&request, &size, &network)
+    });
+    // One that failed reads as none: the next mek ends such a run.
+    let kept = kept.await.unwrap_or_default();
     let started = match api.boxes.start(request).await {
         Ok(started) => started,
         Err(Refused::NoBox(repository)) => {
@@ -630,7 +704,15 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
     // Before its machine starts, so that no machine runs for a run the next mek doesn't know.
     let new = NewRun { run: run.clone(), job: job.clone(), who: developer.clone(), request: kept, started_ms: ms(now) };
     api.add(&new, now).await;
-    let entry = Arc::new(Run { id: run.clone(), job: job.clone(), who: developer.clone(), ended, started: now, lost: 0 });
+    let entry = Arc::new(Run {
+        id: run.clone(),
+        job: job.clone(),
+        who: developer.clone(),
+        ended,
+        started: now,
+        lost: 0,
+        masking: Masking::default(),
+    });
     keep(api, &run, entry.clone(), now);
     tracing::info!(run, job, repository = manifest.repository, developer, "box run started");
     let following = api.clone();

@@ -145,6 +145,43 @@ async fn each_host_gets_its_own_token_and_no_other() {
     assert!(refused.to_string().contains("mek's token never goes to GitHub"), "{refused}");
 }
 
+/// Without `MEK_TOKEN`, `mek settings` and `mek session` ask with the token `mek auth login` kept for that server,
+/// and for no other; a route that takes no account's session never gets it.
+#[tokio::test]
+async fn settings_and_sessions_take_the_signed_in_accounts_token() {
+    use crate::fake::{FakeServer, Reply};
+    use serde_json::json;
+    let mek = FakeServer::start(|_, _| Reply::json(&json!({"key": "trust", "value": "local", "sessions": []}))).await;
+    let url = format!("http://{}", mek.address);
+    let scratch = mek_testkit::Scratch::new("settings-signed-in");
+    let home = scratch.path().to_str().expect("a path");
+    // Wherever this system keeps a user's configuration.
+    let around = Around::default().var("MEK_URL", &url).var("XDG_CONFIG_HOME", home).var("APPDATA", home);
+    let hosts = crate::hosts::Hosts::of_user(&around);
+    let ask = async |around: &Around, command: (&'static str, &'static str), args: serde_json::Value| {
+        let asked = Asked { host: Some("mek".to_owned()), repo: Some("acme/widgets".to_owned()) };
+        let ctx = connect(&asked, around, Limits::TERMINAL, None, |_| ()).expect("a context");
+        let operation = OPERATIONS.iter().find(|o| o.command == command).expect("an operation");
+        operation.call(&ctx, args.as_object().cloned().expect("an object")).await.map(drop)
+    };
+    let get = ("settings", "get");
+    let key = || json!({"key": "trust"});
+
+    hosts.save("https://elsewhere.example", &crate::MekToken::new("elsewheres".into())).expect("save");
+    let out = ask(&around, get, key()).await.expect_err("signed in elsewhere only");
+    assert_eq!((out.exit(), out.to_string().contains("run `mek auth login`")), (4, true), "{out}");
+    assert!(mek.requests().is_empty(), "nothing was sent");
+
+    hosts.save(&url, &crate::MekToken::new("the-accounts".into())).expect("save");
+    ask(&around, get, key()).await.expect("with the account's");
+    ask(&around, ("session", "list"), json!({})).await.expect("with the account's");
+    let out = ask(&around, ("vouch", "report"), json!({"about": "lee", "reason": "spam"})).await.expect_err("takes no account");
+    assert!(out.to_string().contains("MEK_TOKEN"), "{out}");
+    ask(&around.clone().var("MEK_TOKEN", "the-variable"), get, key()).await.expect("with the variable");
+    let sent: Vec<_> = mek.requests().iter().map(|r| r.header("authorization").map(str::to_owned)).collect();
+    assert_eq!(sent, ["Bearer the-accounts", "Bearer the-accounts", "Bearer the-variable"].map(|t| Some(t.to_owned())));
+}
+
 /// An agent, or a program without a terminal, says so when it asks mek's server with a token: the server
 /// reads the request as its person's agent's (a report of it is queued) and never as the person's. A
 /// person at a terminal says nothing of the kind. The same holds through `mek mcp`, whose context is an

@@ -110,23 +110,31 @@ impl Mek {
     }
 
     async fn ask_to_run(&self) -> (StatusCode, Value) {
+        self.ask_to_run_command(&["cargo", "test"]).await
+    }
+
+    async fn ask_to_run_command(&self, argv: &[&str]) -> (StatusCode, Value) {
         let manifest = json!({
             "version": 1, "repository": REPOSITORY, "base": "a".repeat(40), "ref": "work", "worktree": "b".repeat(64),
             "files": [], "skipped": [],
         });
-        let body = json!({"manifest": manifest, "argv": ["cargo", "test"], "size": "8x"}).to_string();
+        let body = json!({"manifest": manifest, "argv": argv, "size": "8x"}).to_string();
         self.ask("POST", "/api/v1/box/runs", OPERATOR, body).await
     }
 
-    async fn machine_says(&self, job: &str, text: &'static str) -> StatusCode {
-        self.ask("POST", &format!("/machine/jobs/{job}/log"), &job_token(SECRET, job), text).await.0
+    async fn machine_says(&self, job: &str, text: &str) -> StatusCode {
+        self.ask("POST", &format!("/machine/jobs/{job}/log"), &job_token(SECRET, job), text.to_owned()).await.0
     }
 
     async fn machine_reports(&self, job: &str) -> StatusCode {
+        self.machine_reports_that(job, "7 is what it said").await
+    }
+
+    async fn machine_reports_that(&self, job: &str, summary: &str) -> StatusCode {
         let report = Report {
             ending: Ending::Failed,
             exit: Some(7),
-            summary: "7 is what it said".to_owned(),
+            summary: summary.to_owned(),
             phases: Phases::default(),
             parts: None,
             output_base: None,
@@ -294,8 +302,8 @@ impl BoxRuns for FirstTakeFails {
         self.store.ended(run, ended, log, at_ms)
     }
 
-    fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8]) -> BoxFut<'a, Result<(), runs::StoreError>> {
-        self.store.hand_over(run, log)
+    fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8], masking: &'a str) -> BoxFut<'a, Result<(), runs::StoreError>> {
+        self.store.hand_over(run, log, masking)
     }
 
     fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, runs::StoreError>> {
@@ -348,4 +356,108 @@ async fn a_mek_never_takes_its_own_run_over() {
     assert_eq!(mek.machine_reports(&job).await, StatusCode::NO_CONTENT);
     let (said, end) = to_the_end(&mek, &run, 0, 0).await;
     assert_eq!((said.as_str(), end["exit"].as_i64()), ("one\ntwo\n", Some(7)));
+}
+
+/// Everything the store holds, as a mek that takes over reads it, without taking a log that is handed over.
+impl World {
+    async fn stored(&self) -> Vec<Left> {
+        self.kept.clone_rows().take(0, usize::MAX).await.expect("take")
+    }
+}
+
+/// A token GitHub's would look like, made here so that no scanner flags this file.
+fn secret() -> String {
+    format!("ghp_{}", "a1B2c3D4".repeat(5))
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_secret_in_the_output_is_stored_and_the_follower_misses_no_byte() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    let secret = secret();
+    // The deploy cuts the second one in two.
+    let (first, second) = (format!("with {secret} in\nand {}", &secret[..9]), format!("{} too\nthe end\n", &secret[9..]));
+    assert_eq!(old.machine_says(&job, &first).await, StatusCode::NO_CONTENT);
+    let (_, piece) = old.log(&run, 0, 0).await;
+    assert_eq!(text(&piece), first, "its developer sees their own output");
+    old.stops().await;
+    let handed = world.stored().await.remove(0);
+    let masked = format!("with {} in\nand {}", "*".repeat(44), "*".repeat(9));
+    assert_eq!(String::from_utf8(handed.log).expect("text"), masked);
+
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(&job).await;
+    assert_eq!(new.machine_says(&job, &second).await, StatusCode::NO_CONTENT);
+    assert_eq!(new.machine_reports_that(&job, &format!("failed with {secret}")).await, StatusCode::NO_CONTENT);
+    let (said, end) = to_the_end(&new, &run, u64::try_from(first.len()).expect("small"), 0).await;
+    assert_eq!((said, end["exit"].as_i64()), (second, Some(7)), "from the byte it was at");
+    while world.stored().await.remove(0).ended.is_none() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let ended = world.stored().await.remove(0);
+    let rest = format!("{}\nthe end\n", "*".repeat(39));
+    assert_eq!(String::from_utf8(ended.log.clone()).expect("text"), format!("{masked}{rest}"));
+    let all = format!("{ended:?}");
+    assert!(!all.contains(&secret[9..]) && !all.contains("a1B2"), "{all}");
+    assert!(all.contains("failed with [masked]"), "{all}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_is_stored_masked_too() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (_, job) = old.run().await;
+    world.started(&job).await;
+    old.stop.send_replace(true);
+    assert_eq!(old.machine_says(&job, &format!("with {}\n", secret())).await, StatusCode::NO_CONTENT);
+    assert_eq!(old.machine_reports_that(&job, &format!("failed with {}", secret())).await, StatusCode::NO_CONTENT);
+    let kept = world.stored().await.remove(0);
+    assert!(kept.report.as_ref().is_some_and(|report| report.contains("failed with [masked]")), "{kept:?}");
+    assert_eq!(kept.log, format!("with {}\n", "*".repeat(44)).into_bytes());
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_crash_the_rest_of_a_line_is_not_stored_as_it_may_end_a_secret() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    assert_eq!(old.machine_says(&job, "API_KEY=hun").await, StatusCode::NO_CONTENT);
+    old.stop.send_replace(true);
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(&job).await;
+    assert_eq!(new.machine_says(&job, "ter2\nplain words\n").await, StatusCode::NO_CONTENT);
+    assert_eq!(text(&new.log(&run, 0, 1).await.1), "ter2\nplain words\n");
+    new.stops().await;
+    assert_eq!(world.stored().await.remove(0).log, b"****\nplain words\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_that_may_hold_a_secret_is_not_stored_and_its_run_goes_on() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (status, answer) = old.ask_to_run_command(&["deploy", "--token", "hunter2"]).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let (run, job) = (answer["run"].as_str().expect("run"), answer["job"].as_str().expect("job"));
+    world.started(job).await;
+    assert_eq!(old.board.spec(job).expect("posted").argv, ["deploy", "--token", "hunter2"]);
+    let kept = world.stored().await.remove(0);
+    assert!(!kept.new.request.contains("hunter2") && kept.new.request.contains(REPOSITORY), "{kept:?}");
+    old.stops().await;
+
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(job).await;
+    // For a machine that hasn't asked for its job before: it says so, and runs nothing else.
+    assert_eq!(new.board.spec(job).expect("posted").argv, ["sh", "-c", NOT_KEPT]);
+    assert_eq!(new.machine_reports(job).await, StatusCode::NO_CONTENT);
+    assert_eq!(to_the_end(&new, run, 0, 0).await.1["exit"].as_i64(), Some(7));
 }
