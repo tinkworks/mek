@@ -1427,6 +1427,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "mek-accounts",
+ "mek-agents",
  "mek-cli",
  "mek-client",
  "mek-core",
@@ -1467,6 +1468,18 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "mek-agents"
+version = "0.1.0"
+dependencies = [
+ "mek-core",
+ "mek-db",
+ "mek-settings",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1710,6 +1723,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mek-accounts",
+ "mek-agents",
  "mek-client",
  "mek-core",
  "mek-db",

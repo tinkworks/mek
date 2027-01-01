@@ -1218,7 +1218,7 @@ fn readme_command_table_matches_the_cli() {
 /// route has to be written down as one. The account, people, limit, run, code, pull and sign-in routes are the public router's, each in its own function.
 #[test]
 fn readme_route_table_matches_the_routers() {
-    let src = repo_file("crates/mek-server/src/api.rs");
+    let src = repo_file("crates/mek-server/src/api.rs") + &repo_file("crates/mek-server/src/agent_api.rs");
     let routes = |function: &str, who: &str| {
         let body = &src[src.find(function).unwrap_or_else(|| panic!("api.rs has {function}"))..];
         let body = &body[..body.find("\n}\n").expect("the function ends")];
@@ -1236,6 +1236,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn act_routes(", "public"),
         routes("fn settings_routes(", "public"),
         routes("fn write_routes(", "public"),
+        routes("fn agent_routes(", "public"),
         routes("pub fn internal_router(", "internal"),
     ]
     .concat();
@@ -4335,6 +4336,62 @@ async fn mek_settings_changes_a_repository_and_logs_who() {
     assert!(lines[0].ends_with("local -> unset") && lines[1].ends_with("unset -> local"), "{log}");
     assert_eq!(log.lines().filter(|l| l.contains("  acme  nav ")).count(), 2, "{log}");
     srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The API for agents (#42): the store on both backends. Its routes are tested in mek-server.
+// ---------------------------------------------------------------------------------------------
+
+/// The agents store contract runs in memory always, and on Postgres when a test database is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_on_test_backend() {
+    async fn run(store: Arc<dyn mek_agents::Store>) {
+        mek_agents::conformance::run(&*store).await;
+        one_of_many_claimants_wins(store).await;
+    }
+    let small = mek_agents::conformance::SMALL;
+    run(Arc::new(mek_agents::MemStore::with_caps(small))).await;
+    #[cfg(feature = "postgres")]
+    {
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
+            let conn = pool.get().await.expect("conn");
+            conn.execute("TRUNCATE mek_agent_event, mek_agent_claim", &[]).await.expect("truncate");
+            drop(conn);
+            run(Arc::new(mek_agents::PgStore::with_caps(pool, small))).await;
+        }
+    }
+}
+
+/// Eight workers post and claim the same work at once: one holds it, and the log's ids have no gap.
+async fn one_of_many_claimants_wins(store: Arc<dyn mek_agents::Store>) {
+    use mek_agents::{Ask, By, Conclusion, MAX_PAGE, NewClaim, Subject, Verdict};
+    let here = mek_settings::store::Scope::repository("acme", "race").expect("a repository");
+    let workers: Vec<_> = (0..8)
+        .map(|n| {
+            let (store, here) = (store.clone(), here.clone());
+            tokio::spawn(async move {
+                let by = By { agent: Some(format!("a{n}")), user: "alice".into(), grant: "agents:write".into() };
+                let verdict = Verdict::new(&"b2".repeat(20), "x", Conclusion::Pass, "").expect("a verdict");
+                store.record(&verdict.event(here.clone(), by.clone(), 1).expect("an event")).await.expect("recorded");
+                let claim = NewClaim::new(here, Subject::new("red-main").expect("a subject"), "", 10, by, 1).expect("a claim");
+                match store.take(&claim).await {
+                    Ok(_) => 1,
+                    Err(mek_agents::StoreError::Held(_)) => 0,
+                    Err(e) => panic!("{e}"),
+                }
+            })
+        })
+        .collect();
+    let mut won = 0;
+    for worker in workers {
+        won += worker.await.expect("a worker");
+    }
+    assert_eq!(won, 1, "one fixer at a time");
+    let page = store.events(&here, &Ask { limit: MAX_PAGE, ..Ask::default() }).await.expect("events");
+    assert_eq!(page.events.iter().map(|e| e.id).collect::<Vec<_>>(), (1..=9).collect::<Vec<u64>>());
 }
 
 // ---------------------------------------------------------------------------------------------
