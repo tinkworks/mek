@@ -44,13 +44,13 @@ pub struct IssuesApi {
     store: Arc<dyn Store>,
     /// By repository.
     checked: Mutex<HashMap<String, Checked>>,
-    /// One import at a time, so that two readers don't read GitHub twice.
-    importing: tokio::sync::Mutex<()>,
+    /// By repository: one import of it at a time, so that two readers don't read GitHub twice.
+    importing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl IssuesApi {
     pub fn new(store: Arc<dyn Store>) -> IssuesApi {
-        IssuesApi { store, checked: Mutex::default(), importing: tokio::sync::Mutex::default() }
+        IssuesApi { store, checked: Mutex::default(), importing: Mutex::default() }
     }
 
     fn fresh(&self, repository: &str, now: Instant) -> Option<Checked> {
@@ -65,7 +65,9 @@ impl IssuesApi {
         repository: &str,
         scope: &Scope,
     ) -> Result<Option<&'static str>, StoreError> {
-        let _turn = self.importing.lock().await;
+        // Only a configured repository gets here, so there are few.
+        let turn = lock(&self.importing).entry(repository.to_owned()).or_default().clone();
+        let _turn = turn.lock().await;
         let now = state.0.clock.now();
         if let Some(checked) = self.fresh(repository, now) {
             return Ok(checked.problem);

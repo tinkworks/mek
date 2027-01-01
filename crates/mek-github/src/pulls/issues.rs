@@ -14,9 +14,11 @@ use serde::de::IgnoredAny;
 /// What reading issues takes.
 pub(crate) const ISSUE_PERMISSIONS: &[(&str, &str)] = &[("issues", "read")];
 
-/// Issues to a page, and to one asked for after a page too large to read: five of GitHub's longest are under 5 MB.
+/// The most issues to a page, and to one asked for after a page too large to read.
 const PER_PAGE: u64 = 50;
-const SMALL_PAGE: u64 = 5;
+const SMALL_PAGE: u64 = 11;
+/// The longest small page read: eleven of GitHub's longest issues are under 10.1 MB.
+const MAX_SMALL: usize = 11 << 20;
 /// How far before the last change seen an import asks again: GitHub may list a change a moment after a later one.
 const OVERLAP_MS: i64 = 60_000;
 
@@ -28,40 +30,63 @@ struct Listed {
     pull_request: Option<IgnoredAny>,
 }
 
-/// The query for `size` changes at `from`. The time has no fraction, as GitHub documents it.
-fn query(from: Cursor, size: u64) -> String {
-    let page = from.skip.checked_div(size).unwrap_or(0).saturating_add(1);
-    let since = rfc3339(from.since_ms.saturating_sub(OVERLAP_MS)).and_then(|text| text.get(..19).map(|t| format!("&since={t}Z")));
+/// The page to ask for at `skip`: how many to a page, at most `most`, and which. GitHub's pages start at multiples of
+/// their size, and this one starts before `skip`, so that the last issue read is in it again.
+fn page_at(skip: u64, most: u64) -> (u64, u64) {
+    let size = if skip == 0 {
+        most
+    } else {
+        let new = |size: &u64| match skip.checked_rem(*size) {
+            None | Some(0) => 0,
+            Some(again) => size.saturating_sub(again),
+        };
+        (2..=most).max_by_key(new).unwrap_or(most)
+    };
+    (size, skip.checked_div(size).unwrap_or(0).saturating_add(1))
+}
+
+/// The query for page `page`, `size` to a page, of the changes from `since_ms` on. The time has no fraction, as GitHub
+/// documents it.
+fn query(since_ms: i64, size: u64, page: u64) -> String {
+    let since = rfc3339(since_ms.saturating_sub(OVERLAP_MS)).and_then(|text| text.get(..19).map(|t| format!("&since={t}Z")));
     format!("/issues?state=all&sort=updated&direction=asc&per_page={size}&page={page}{}", since.unwrap_or_default())
 }
 
 impl PullReads {
     /// The page of issues of `repository` that GitHub changed from `from` on, oldest change first, without the pull
-    /// requests.
+    /// requests. When the list moved since `from` was reached, its `next` starts again at `from.since_ms`.
     pub async fn issues_from(&self, repository: &str, from: Cursor) -> Result<Page, Refused> {
         let what = "listing the changed issues";
         let repository = self.repository(repository)?;
         let api = self.api_for(repository, ISSUE_PERMISSIONS).await?;
-        // After a small page the next ones are small too, until the two line up again.
-        let mut size = if from.skip.is_multiple_of(PER_PAGE) { PER_PAGE } else { SMALL_PAGE };
-        let listed: Vec<Listed> = loop {
-            match api.get_keeping(&self.etags, what, &query(from, size), MAX_LIST).await.map_err(refused) {
-                Err(Refused::TooLarge) if size > SMALL_PAGE => size = SMALL_PAGE,
-                answer => break answer?,
+        let (mut size, mut page) = page_at(from.skip, PER_PAGE);
+        let large = api.get_keeping(&self.etags, what, &query(from.since_ms, size, page), MAX_LIST).await.map_err(refused);
+        let listed: Vec<Listed> = match large {
+            Err(Refused::TooLarge) => {
+                (size, page) = page_at(from.skip, SMALL_PAGE);
+                api.get_keeping(&self.etags, what, &query(from.since_ms, size, page), MAX_SMALL).await.map_err(refused)?
             }
+            listed => listed?,
         };
         let count = u64::try_from(listed.len()).unwrap_or(u64::MAX);
         let full = count >= size;
+        let before = size.saturating_mul(page.saturating_sub(1));
+        // The last issue read before must still be where it was: pull requests count, as GitHub counts them.
+        let again = from.skip.checked_sub(before).and_then(|n| n.checked_sub(1)).and_then(|n| usize::try_from(n).ok());
+        let moved = from.skip > 0 && again.and_then(|n| listed.get(n)).is_none_or(|last| last.issue.number != from.anchor);
         let mut issues = Vec::with_capacity(listed.len());
         let mut last = None;
         for Listed { issue, pull_request } in listed {
             let changed = issue.updated_at.as_deref().and_then(rfc3339_ms).ok_or(Refused::Github(Error::Answer { what }))?;
-            last = last.max(Some(changed));
+            last = Some((changed, issue.number));
             if pull_request.is_none() {
                 issues.push((issue, changed));
             }
         }
-        Ok(Page { issues, next: from.after(count, last, full), complete: !full })
+        if moved {
+            return Ok(Page { issues, next: Cursor::since(from.since_ms), complete: false });
+        }
+        Ok(Page { issues, next: from.after(before.saturating_add(count), last, full), complete: !full })
     }
 }
 
@@ -151,11 +176,57 @@ mod tests {
 
     #[test]
     fn a_query_asks_a_minute_early_and_without_a_fraction() {
-        let at = Cursor { since_ms: 1_700_000_000_000, skip: 50 };
         let asked = "/issues?state=all&sort=updated&direction=asc&per_page=50&page=2&since=2023-11-14T22:12:20Z";
-        assert_eq!(query(at, PER_PAGE), asked);
-        assert!(!query(Cursor::default(), PER_PAGE).contains("since"));
-        assert!(query(Cursor { skip: 55, ..at }, SMALL_PAGE).contains("per_page=5&page=12&"));
+        assert_eq!(query(1_700_000_000_000, 50, 2), asked);
+        assert!(!query(0, 50, 1).contains("since"));
+    }
+
+    #[test]
+    fn a_later_page_has_the_last_issue_read_and_new_ones() {
+        assert_eq!((page_at(0, PER_PAGE), page_at(0, SMALL_PAGE)), ((50, 1), (11, 1)));
+        for most in [PER_PAGE, SMALL_PAGE] {
+            for skip in 1..20_000 {
+                let (size, page) = page_at(skip, most);
+                let start = size * (page - 1);
+                assert!(size <= most && start < skip && skip < start + size, "{skip}: {size} {page}");
+            }
+        }
+    }
+
+    /// The review of #651: 51 issues changed in one minute, and one of them changes again between two pages. It goes to
+    /// the list's end and the 51st moves into what was read already: it was lost, with the import said to be complete.
+    #[tokio::test]
+    async fn an_issue_that_changes_between_two_pages_hides_no_other() {
+        use mek_issues::{Ask, MemStore, Scope, Store};
+        for pages_before in 1..=6 {
+            for changed in [1, 25, 50, 51] {
+                let (reads, github) = reads();
+                for number in 1..=51 {
+                    github.listed_issue(issue(number, 5));
+                }
+                let (store, scope) = (MemStore::new(), Scope::parse(REPOSITORY).expect("a repository"));
+                let mut pages = 0;
+                loop {
+                    if pages == pages_before {
+                        let mut again = issue(changed, 9);
+                        again["title"] = json!("changed");
+                        github.listed_issue(again);
+                    }
+                    let from = store.synced(&scope).await.expect("read").unwrap_or_default().at;
+                    let page = reads.issues_from(REPOSITORY, from).await.expect("a page");
+                    assert_eq!(store.import(&scope, from, &page).await, Ok(true));
+                    pages += 1;
+                    assert!(pages < 50, "the import never ends");
+                    if page.complete && pages > pages_before {
+                        break;
+                    }
+                }
+                let kept = store.list(&scope, Ask { limit: 100, ..Ask::default() }).await.expect("list");
+                assert_eq!(kept.len(), 51, "issue {changed} changed after page {pages_before}");
+                let titles = kept.iter().filter(|e| e.issue.title == "changed").map(|e| e.issue.number);
+                assert_eq!(titles.collect::<Vec<_>>(), [changed], "after page {pages_before}");
+            }
+        }
     }
 
     /// More than two pages changed in one second, and pull requests are among them.

@@ -12,7 +12,7 @@ fn issue(number: u64, state: &str, title: &str) -> Issue {
 pub async fn run(store: &dyn Store) {
     let here = Scope::repository("acme", "issues").expect("a repository");
     let there = Scope::repository("acme", "other").expect("a repository");
-    let (start, second) = (Cursor::default(), Cursor { since_ms: 30, skip: 0 });
+    let (start, second) = (Cursor::default(), Cursor::since(30));
     let all = Ask { limit: 10, ..Ask::default() };
     assert_eq!(store.synced(&here).await, Ok(None));
     assert_eq!(store.list(&here, all).await, Ok(Vec::new()));
@@ -52,7 +52,7 @@ pub async fn run(store: &dyn Store) {
     assert!(matches!(store.set_own(&here, 1, 1, &bad).await, Err(StoreError::Refused(_))));
 
     // Two imports asked at the same place: the second keeps nothing.
-    let third = Cursor { since_ms: 40, skip: 0 };
+    let third = Cursor::since(40);
     let next = Page {
         // Issue 2 as it was before the change that is kept, issue 1 twice, the last of them closed.
         issues: vec![(issue(2, "open", "old"), 15), (issue(1, "open", "stale"), 40), (issue(1, "closed", "renamed"), 40)],
@@ -69,7 +69,9 @@ pub async fn run(store: &dyn Store) {
     assert_eq!(numbers(Ask { open: Some(true), ..all }).await, [3]);
 
     // Complete once is complete, also while a later import is under way.
-    let more = Page { issues: Vec::new(), next: Cursor { since_ms: 40, skip: 50 }, complete: false };
+    let more = Page { issues: Vec::new(), next: Cursor { since_ms: 40, skip: 50, anchor: 1 }, complete: false };
     assert_eq!(store.import(&here, third, &more).await, Ok(true));
     assert_eq!(store.synced(&here).await, Ok(Some(Synced { at: more.next, complete: true })));
+    let elsewhere = Cursor { anchor: 2, ..more.next };
+    assert_eq!(store.import(&here, elsewhere, &more).await, Ok(false), "another anchor is another place");
 }

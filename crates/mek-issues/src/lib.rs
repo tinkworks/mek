@@ -161,23 +161,36 @@ pub struct Entry {
 }
 
 /// Where an import goes on: the issues GitHub changed at `since_ms` or later, without the first `skip` of them.
+///
+/// GitHub's list moves while it is read: an issue that changes goes to its end, and every one after it moves up. So a
+/// cursor that skips also names the last one it skips, and when another is in its place the import starts again at
+/// `since_ms`: going on would pass over an issue for good.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub since_ms: i64,
     pub skip: u64,
+    /// The number of the last one skipped; 0 when `skip` is.
+    pub anchor: u64,
 }
 
 impl Cursor {
-    /// Where to go on after a page of `listed` changes, the last at `last_ms`; `full` when there may be more.
+    /// The start of what changed at `since_ms` or later.
+    #[must_use]
+    pub fn since(since_ms: i64) -> Cursor {
+        Cursor { since_ms, ..Cursor::default() }
+    }
+
+    /// Where to go on once the first `read` changes from `since_ms` on are read, when the last of them was `last` (when
+    /// it changed, and its number); `full` when there may be more.
     ///
     /// A full page whose end is no later than where it began is skipped over, not asked for again: more issues than a
     /// page holds can change in one second (a label renamed, say).
     #[must_use]
-    pub fn after(self, listed: u64, last_ms: Option<i64>, full: bool) -> Cursor {
-        match last_ms {
-            Some(last) if last > self.since_ms => Cursor { since_ms: last, skip: 0 },
-            _ if full => Cursor { skip: self.skip.saturating_add(listed), ..self },
-            _ => Cursor { skip: 0, ..self },
+    pub fn after(self, read: u64, last: Option<(i64, u64)>, full: bool) -> Cursor {
+        match last {
+            Some((last_ms, _)) if last_ms > self.since_ms => Cursor::since(last_ms),
+            Some((_, anchor)) if full => Cursor { skip: read, anchor, ..self },
+            _ => Cursor::since(self.since_ms),
         }
     }
 }
@@ -261,13 +274,13 @@ mod tests {
 
     #[test]
     fn a_cursor_always_moves_on_from_a_full_page() {
-        let at = Cursor { since_ms: 5, skip: 0 };
-        assert_eq!(at.after(50, Some(9), true), Cursor { since_ms: 9, skip: 0 });
-        let second = at.after(50, Some(5), true);
-        assert_eq!(second, Cursor { since_ms: 5, skip: 50 });
+        let at = Cursor::since(5);
+        assert_eq!(at.after(50, Some((9, 7)), true), Cursor::since(9));
+        let second = at.after(50, Some((5, 7)), true);
+        assert_eq!(second, Cursor { since_ms: 5, skip: 50, anchor: 7 });
         // The overlap an import asks for can end before where it began.
-        assert_eq!(second.after(5, Some(3), true), Cursor { since_ms: 5, skip: 55 });
-        assert_eq!(second.after(2, Some(5), false), at, "the end: from there again next time");
+        assert_eq!(second.after(55, Some((3, 8)), true), Cursor { since_ms: 5, skip: 55, anchor: 8 });
+        assert_eq!(second.after(52, Some((5, 9)), false), at, "the end: from there again next time");
         assert_eq!(at.after(0, None, false), at);
     }
 

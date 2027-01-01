@@ -43,9 +43,10 @@ impl Store for PgStore {
         Box::pin(async move {
             let (owner, name) = names(scope)?;
             let client = self.pool.get().await.map_err(store)?;
-            let sql = "SELECT since_ms, skip, complete FROM mek_issue_sync WHERE tenant = $1 AND repository = $2";
+            let sql = "SELECT since_ms, skip, anchor, complete FROM mek_issue_sync WHERE tenant = $1 AND repository = $2";
             let Some(row) = client.query_opt(sql, &[&owner, &name]).await.map_err(store)? else { return Ok(None) };
-            let at = Cursor { since_ms: row.get("since_ms"), skip: u64::try_from(row.get::<_, i64>("skip")).map_err(store)? };
+            let count = |column: &str| u64::try_from(row.get::<_, i64>(column)).map_err(store);
+            let at = Cursor { since_ms: row.get("since_ms"), skip: count("skip")?, anchor: count("anchor")? };
             Ok(Some(Synced { at, complete: row.get("complete") }))
         })
     }
@@ -57,17 +58,27 @@ impl Store for PgStore {
             let tx = client.transaction().await.map_err(store)?;
             let start = Cursor::default();
             tx.execute(
-                "INSERT INTO mek_issue_sync (tenant, repository, since_ms, skip, complete) VALUES ($1, $2, $3, $4, FALSE) \
+                "INSERT INTO mek_issue_sync (tenant, repository, since_ms, skip, anchor, complete) VALUES ($1, $2, $3, $4, $5, FALSE) \
                  ON CONFLICT (tenant, repository) DO NOTHING",
-                &[&owner, &name, &start.since_ms, &big(start.skip)?],
+                &[&owner, &name, &start.since_ms, &big(start.skip)?, &big(start.anchor)?],
             )
             .await
             .map_err(store)?;
             let moved = tx
                 .execute(
-                    "UPDATE mek_issue_sync SET since_ms = $5, skip = $6, complete = complete OR $7 \
-                     WHERE tenant = $1 AND repository = $2 AND since_ms = $3 AND skip = $4",
-                    &[&owner, &name, &from.since_ms, &big(from.skip)?, &page.next.since_ms, &big(page.next.skip)?, &page.complete],
+                    "UPDATE mek_issue_sync SET since_ms = $6, skip = $7, anchor = $8, complete = complete OR $9 \
+                     WHERE tenant = $1 AND repository = $2 AND since_ms = $3 AND skip = $4 AND anchor = $5",
+                    &[
+                        &owner,
+                        &name,
+                        &from.since_ms,
+                        &big(from.skip)?,
+                        &big(from.anchor)?,
+                        &page.next.since_ms,
+                        &big(page.next.skip)?,
+                        &big(page.next.anchor)?,
+                        &page.complete,
+                    ],
                 )
                 .await
                 .map_err(store)?;

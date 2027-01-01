@@ -2747,7 +2747,7 @@ async fn issues_on_test_backend() {
                 let (store, here) = (store.clone(), here.clone());
                 tokio::spawn(async move {
                     let issue = mek_issues::Issue { number, state: "open".into(), ..mek_issues::Issue::default() };
-                    let next = mek_issues::Cursor { since_ms: 5, skip: 0 };
+                    let next = mek_issues::Cursor::since(5);
                     let page = mek_issues::Page { issues: vec![(issue, 5)], next, complete: true };
                     store.import(&here, mek_issues::Cursor::default(), &page).await.expect("import")
                 })
