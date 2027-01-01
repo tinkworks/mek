@@ -100,9 +100,11 @@ fn code_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/commits", get(crate::code_api::commits))
 }
 
-/// `git clone` and `git fetch` (`git_http`), only with mirrors and `MEK_API_TOKENS`. `{repo}` is `name.git` or `name`.
+/// `git clone` and `git fetch` (`git_http`), where `{repo}` is `name.git` or `name`, and what `mek repo view` shows
+/// (`repo_api`): only with mirrors and `MEK_API_TOKENS`.
 fn git_routes(app: Router<AppState>) -> Router<AppState> {
-    app.route("/{owner}/{repo}/info/refs", get(crate::git_http::info_refs))
+    app.route("/api/repos/{owner}/{repo}", get(crate::repo_api::view))
+        .route("/{owner}/{repo}/info/refs", get(crate::git_http::info_refs))
         .route("/{owner}/{repo}/git-upload-pack", post(crate::git_http::upload_pack))
 }
 
@@ -291,6 +293,8 @@ fn compression() -> CompressionLayer<impl Predicate> {
 /// - `GET /{owner}/{repo}.git/info/refs` and `POST /{owner}/{repo}.git/git-upload-pack` serve `git clone` and `git
 ///   fetch` of a configured repository to a person with a role in its tenant, only when `MEK_API_TOKENS` is set and
 ///   there are mirrors (`git_http`)
+/// - `GET /api/repos/{owner}/{repo}` says whether a configured repository's mirror is there and current, to the same
+///   person (`repo_api`)
 /// - `GET /repos/{owner}/{repo}` and, under it, `/pulls`, `/commits/{ref}`, `/branches/{branch}`, `/compare/{range}`,
 ///   `/git/trees/{ref}` and `/contents/{path}` answer a configured repository in GitHub's shapes to a person of its
 ///   tenant, with the same and the GitHub App (`github_api`)

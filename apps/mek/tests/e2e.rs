@@ -4,6 +4,7 @@
 
 mod git_http;
 mod github;
+mod mirrors;
 mod pipelines;
 mod questions;
 

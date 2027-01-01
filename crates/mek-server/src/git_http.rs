@@ -62,6 +62,10 @@ impl GitHttp {
         GitHttp { store, repositories: repositories.to_vec(), tokens, clock, turns: Arc::new(Semaphore::new(AT_ONCE)) }
     }
 
+    pub(crate) fn tokens(&self) -> &ApiTokens {
+        &self.tokens
+    }
+
     /// The repository a request may read. The token is checked before anything else.
     fn admit(&self, headers: &HeaderMap, owner: &str, repo: &str) -> Result<Name, Response> {
         let token = token(headers);

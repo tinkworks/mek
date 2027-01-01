@@ -230,9 +230,9 @@ fn writes(around: &dyn Surroundings) -> Option<Arc<Writes>> {
 async fn ask(question: Question, around: &dyn Surroundings) -> Result<u8, Error> {
     let writes = writes(around);
     question.operation.before_sign_in(writes.is_some())?;
-    // Settings, sessions, trust and vouches live on mek's own server, so asking for them needs no GitHub token.
+    // Settings, sessions, trust, vouches and mek's view of a repository live on mek's own server, so asking for them needs no GitHub token.
     let mut asked = question.asked.clone();
-    if matches!(question.operation.command.0, "settings" | "session" | "transfer" | "trust" | "vouch") && asked.host.is_none() {
+    if matches!(question.operation.command.0, "repo" | "settings" | "session" | "transfer" | "trust" | "vouch") && asked.host.is_none() {
         asked.host = Some("mek".to_owned());
     }
     let mut ctx = connect(&asked, around, Limits::TERMINAL, None, |doing| eprintln!("{doing}"))?;
