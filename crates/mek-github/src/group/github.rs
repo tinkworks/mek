@@ -33,6 +33,11 @@ impl MergeQueue for GithubQueue {
         Box::pin(name(asked, &candidate.head, hint(&candidate.head_ref), &line.merges))
     }
 
+    /// A `merge_group` event is GitHub's alone to send: a branch that someone gave such a name has none.
+    fn newest(&self, candidate: &Candidate) -> Option<u64> {
+        hint(&candidate.head_ref)
+    }
+
     /// The queue reads the required checks on the group's commit.
     fn report<'a>(&'a self, github: &'a InstallationApi<'a>, at: &'a Sha, report: &'a Report<'a>) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(report.check(github, at))

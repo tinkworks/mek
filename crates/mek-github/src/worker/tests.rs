@@ -19,6 +19,7 @@ mod rerun;
 mod rune_lint;
 mod shared_level;
 mod shell_inputs;
+mod split;
 mod sweep;
 mod together;
 mod traces;
