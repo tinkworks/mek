@@ -1885,6 +1885,91 @@ async fn mek_job_runs_its_command_on_the_source_and_reports() {
     server.shutdown().await;
 }
 
+/// What stands before mek while a deploy has two: it passes each connection on to the one that serves now.
+async fn front(to: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<SocketAddr>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (serving, now) = tokio::sync::watch::channel(to);
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let to = *now.borrow();
+            tokio::spawn(async move {
+                if let Ok(mut to) = tokio::net::TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                }
+            });
+        }
+    });
+    (addr, serving)
+}
+
+/// A deploy in the middle of a runner's job (#415): one mek hands it out, the next one takes its report. The job is
+/// the same process throughout, runs its command once, and the answer has its whole log: also what it wrote before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runners_job_goes_on_over_a_deploy_with_its_whole_log() {
+    use mek_machines::runner::{Claim, RunnerDispatcher, Runners};
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
+    let scratch = mek_testkit::Scratch::new("mek-job-deploy");
+    let logs = mek_machines::handover::MemJobLogs::default();
+    let (old, old_board) = job_server(&scratch).await;
+    let (address, serving) = front(old.addr).await;
+    let at = scratch.join("").display().to_string();
+    let script =
+        format!("echo run >> {at}/runs; echo before the deploy; until test -f {at}/go; do sleep 0.05; done; echo after the deploy; exit 3");
+    let mut spec = job_spec(&old, "", &["sh", "-c", &script], 60);
+    spec.prepare.clear();
+    let mek = |board: &Arc<mek_server::machine_jobs::Board>| {
+        let registry = vec![("mac".to_owned(), "acme".to_owned())];
+        let runners = Arc::new(Runners::new(b"a runner secret of 32 characters".to_vec(), registry, clock.clone()));
+        let ids: Arc<dyn mek_core::idgen::IdGen> = Arc::new(mek_core::idgen::Random::default());
+        let dispatcher = RunnerDispatcher::new(runners.clone(), board.clone(), ids, &format!("http://{address}"));
+        let spec = spec.clone();
+        (runners, tokio::spawn(async move { dispatcher.run("acme", spec, Some("the call")).await }))
+    };
+
+    let (runners, waiting) = mek(&old_board);
+    let free = Claim { free: 1, running: vec![] };
+    let job = runners.claim("mac", &free, Duration::from_secs(30)).await.job.expect("a job");
+    let token = job.env.iter().find(|(k, _)| k == "MEK_JOB_TOKEN").map(|(_, v)| v.clone()).expect("a token");
+    #[expect(clippy::disallowed_methods, reason = "runs the built `mek job` as a runner would")]
+    let mut command = std::process::Command::new(mek_bin());
+    command.args(["job", "--host-network", "--server", &format!("http://{address}"), "--dir"]).arg(scratch.join("work"));
+    command.arg("--scratch").arg(scratch.join("work.scratch")).env("MEK_JOB", &job.id).env("MEK_JOB_TOKEN", &token);
+    let process = tokio::task::spawn_blocking(move || command.output().expect("mek job"));
+    mek_core::wait::until(&*clock, &mek_client::TokioSleeper, "the log before the deploy", mek_core::wait::Budget::TEST, || {
+        let (log, _) = old_board.log(&job.id)?;
+        String::from_utf8_lossy(&log).contains("before the deploy\n").then_some(())
+    })
+    .await
+    .expect("logged");
+
+    // The new one serves before it may act: it knows no job. Then the old one stops, and hands over.
+    let (new, new_board) = job_server(&scratch).await;
+    serving.send_replace(new.addr);
+    old.shutdown().await;
+    waiting.abort();
+    old_board.close();
+    mek_machines::handover::hand_over(&old_board, &logs).await.expect("handed over");
+    assert!(!old_board.append(&job.id, b"late"), "what comes to the old one now would be lost: it is refused");
+    mek_machines::handover::take_over(&new_board, &logs).await.expect("taken over");
+    let (runners, waiting) = mek(&new_board);
+    let running = Claim { free: 1, running: vec![job.id.clone()] };
+    assert_eq!(runners.claim("mac", &running, Duration::from_secs(1)).await.job, None, "it isn't handed out again");
+
+    std::fs::write(scratch.join("go"), "").expect("go");
+    let done = waiting.await.expect("joined").expect("dispatched");
+    let out = process.await.expect("joined");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(done.id, job.id);
+    assert_eq!(done.report.map(|r| (r.ending, r.exit)), Some((mek_machines::job::Ending::Failed, Some(3))));
+    let log = String::from_utf8_lossy(&done.log).into_owned();
+    let (before, after) = (log.find("before the deploy\n"), log.find("after the deploy\n"));
+    assert!(before.is_some() && before < after, "the whole log, in order: {log}");
+    assert_eq!(log.matches("before the deploy\n").count(), 1, "once: {log}");
+    assert_eq!(std::fs::read_to_string(scratch.join("runs")).expect("runs"), "run\n", "the command ran once");
+    new.shutdown().await;
+}
+
 /// The fetch phase: a pinned download lands in `~/bin`, on the command's `PATH`; a cache no level has is
 /// saved to the job's own level after `prepare`; the next job restores it and downloads nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5178,6 +5263,30 @@ async fn machine_bookings_on_test_backend() {
             test_migrator(Some(db)).up_all().await.expect("migrations");
             let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
             mek_machines::bookings::conformance::run(&mek_machines::bookings::PgBookings::new(pool)).await;
+        }
+    }
+}
+
+/// What a stopping mek hands to the next (`mek_machines::handover`), in memory always and on a test database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handed_over_logs_on_test_backend() {
+    use mek_machines::handover::{MemJobLogs, conformance};
+    conformance::run(&MemJobLogs::default()).await;
+    #[cfg(feature = "postgres")]
+    {
+        use mek_machines::handover::{Handed, JobLogs as _, PgJobLogs};
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+            let conn = pool.get().await.expect("conn");
+            conn.execute("TRUNCATE mek_job_log", &[]).await.expect("truncate");
+            let store = PgJobLogs::new(pool);
+            conformance::run(&store).await;
+            store.keep(&Handed { id: "left".to_owned(), sealed: vec![1], kept_ms: None }).await.expect("kept");
+            conn.execute("UPDATE mek_job_log SET kept_at = now() - interval '11 minutes'", &[]).await.expect("older");
+            assert_eq!(store.take().await, Ok(vec![]), "one that nobody took in time is deleted");
+            assert_eq!(conn.query_one("SELECT count(*) FROM mek_job_log", &[]).await.expect("count").get::<_, i64>(0), 0);
         }
     }
 }

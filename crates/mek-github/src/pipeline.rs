@@ -3624,6 +3624,56 @@ mod tests {
         }
     }
 
+    /// A log that reached its limit in the middle of a line goes on over a deploy (`mek_machines::handover`): what the machine
+    /// sends the next mek begins in the middle of one too. Of neither half anything is shown.
+    #[tokio::test]
+    async fn a_full_log_handed_over_shows_no_half_line() {
+        use mek_machines::board::Board;
+        use mek_machines::handover::{MemJobLogs, hand_over, take_over};
+        let token = format!("ghs_{}", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+        let spec = || Spec {
+            id: "job00001".to_owned(),
+            function: "test".to_owned(),
+            source: machine::Source::Tarball { url: "u".to_owned(), token: "t".to_owned(), commit: "c".to_owned() },
+            workspace: String::new(),
+            prepare: vec![],
+            fetch: fetch::Fetch::default(),
+            argv: vec!["true".to_owned()],
+            env: BTreeMap::new(),
+            time_limit_secs: 60,
+            overlay: Vec::new(),
+            git: false,
+            packages: None,
+            network: machine::Network::None,
+            handoff: None,
+            round: 0,
+            parts: Vec::new(),
+        };
+        let board = || Board::new(b"a secret of thirty-two characters".to_vec());
+        // Also when the machine has nothing more to send: the log's own end is the half line then.
+        for (shown, more) in [(20, true), (20, false)] {
+            let (old, new, logs) = (board(), board(), MemJobLogs::default());
+            let _posted = old.post(spec());
+            let line = "a line\n";
+            let end = format!("the last whole line\nvalue {}", &token[..shown]);
+            let mut log = line.repeat((machine::MAX_LOG - end.len()) / line.len());
+            log.insert_str(0, &"x".repeat(machine::MAX_LOG - end.len() - log.len()));
+            log.push_str(&end);
+            let (next, rest) = token[shown..].split_at(2);
+            assert!(old.append("job00001", log.as_bytes()) && old.append("job00001", next.as_bytes()));
+            old.close();
+            hand_over(&old, &logs).await.expect("handed over");
+            take_over(&new, &logs).await.expect("taken over");
+            let _posted = new.post(spec());
+            assert!(!more || new.append("job00001", format!("{rest}\nafter\n").as_bytes()));
+            let (log, dropped) = new.log("job00001").expect("the log");
+            let shown = mask_done(&printed(log, dropped)).unwrap_or_else(|_| panic!("masked")).log;
+            assert!(shown.contains("the last whole line"), "{shown:.300}");
+            assert!(shown.contains("wrote more than mek keeps"), "{shown:.300}");
+            assert!(!shown.contains("value") && !shown.contains(rest) && !shown.contains("after"), "no half line");
+        }
+    }
+
     /// The first errors are a second way from the log into the check: masked too, also where their line is cut (#550).
     #[test]
     fn a_token_in_the_first_errors_is_masked_also_at_their_cut() {

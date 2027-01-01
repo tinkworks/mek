@@ -1,12 +1,13 @@
 //! Jobs waiting for a machine or running on one: what mek's `/machine/jobs/*` routes serve (`mek-server`'s
 //! `machine_jobs`) and what a [`Dispatcher`](crate::dispatch::Dispatcher) posts and waits on.
 //!
-//! The board is in memory: a job whose mek restarts is lost here, its booking stays open until the sweep
-//! stops its machine, and the job is asked for again. A run's jobs are short (an hour at most), so
-//! this costs one job's time, not a run's correctness.
+//! The board is in memory. A mek that stops [closes](Board::close) it and hands the logs of the jobs that go on to the
+//! next one ([`handover`](crate::handover)), which posts each job again under the same id when its run asks for it. One
+//! that crashes loses the logs so far.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mek_core::clock::lock;
@@ -24,8 +25,26 @@ pub struct Board {
     spares: Mutex<std::collections::HashSet<String>>,
     /// The logs an earlier mek handed over, by job, until the job is posted here ([`Board::keep_log`]).
     kept: Mutex<HashMap<String, Vec<u8>>>,
+    /// The logs of checks' jobs the mek before handed over, by job, until the job is posted here
+    /// ([`handover`](crate::handover)). Locked after `jobs`.
+    handed: Mutex<HashMap<String, Left>>,
+    /// Set by [`Board::close`], while it holds `jobs`.
+    closed: AtomicBool,
     /// Told whenever a job's log grows or its report comes, for a reader that follows a log (a box run, #279).
     changed: tokio::sync::Notify,
+}
+
+/// The function of a box run's job.
+const BOX: &str = "box";
+
+/// What a mek had of a job's log as it stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Left {
+    pub(crate) log: Vec<u8>,
+    /// As an entry's: once a byte of a log is dropped, all after it are, or a check could show half a line for a whole one.
+    pub(crate) dropped: usize,
+    /// When it was handed over first, in Unix milliseconds; `None` for now.
+    pub(crate) kept_ms: Option<i64>,
 }
 
 struct Entry {
@@ -73,6 +92,8 @@ impl Board {
             seats: Mutex::default(),
             spares: Mutex::default(),
             kept: Mutex::default(),
+            handed: Mutex::default(),
+            closed: AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
         }
     }
@@ -81,8 +102,16 @@ impl Board {
     pub fn post(&self, spec: Spec) -> Posted {
         let token = job::token(&self.secret, &spec.id);
         let (tx, rx) = watch::channel(None);
-        let log = self.take_kept(&spec.id).unwrap_or_default();
-        lock(&self.jobs).insert(spec.id.clone(), Entry { spec, log, dropped: 0, report: tx });
+        let kept = self.take_kept(&spec.id);
+        let mut jobs = lock(&self.jobs);
+        let handed = lock(&self.handed).remove(&spec.id);
+        let (log, dropped) = match (kept, handed) {
+            (Some(log), _) => (log, 0),
+            (None, Some(left)) => (left.log, left.dropped),
+            (None, None) => (Vec::new(), 0),
+        };
+        jobs.insert(spec.id.clone(), Entry { spec, log, dropped, report: tx });
+        drop(jobs);
         Posted { token, report: rx }
     }
 
@@ -106,7 +135,10 @@ impl Board {
     /// Whether `presented` is job `id`'s token and the job is here. The token is checked first, in constant
     /// time; an unknown job and a wrong token answer alike.
     pub fn known(&self, id: &str, presented: &str) -> bool {
-        job::verify(&self.secret, id, presented) && lock(&self.jobs).contains_key(id)
+        job::verify(&self.secret, id, presented) && {
+            let jobs = lock(&self.jobs);
+            !self.is_closed() && jobs.contains_key(id)
+        }
     }
 
     /// Job `id`'s spec.
@@ -117,13 +149,53 @@ impl Board {
     /// Adds `piece` to job `id`'s log, dropping what is past [`MAX_LOG`]; `false` for an unknown job.
     pub fn append(&self, id: &str, piece: &[u8]) -> bool {
         let mut jobs = lock(&self.jobs);
-        let Some(e) = jobs.get_mut(id) else { return false };
-        let take = MAX_LOG.saturating_sub(e.log.len()).min(piece.len());
+        let Some(e) = jobs.get_mut(id).filter(|_| !self.is_closed()) else { return false };
+        let room = if e.dropped > 0 { 0 } else { MAX_LOG.saturating_sub(e.log.len()) };
+        let take = room.min(piece.len());
         e.log.extend_from_slice(&piece[..take]);
         e.dropped = e.dropped.saturating_add(piece.len().saturating_sub(take));
         drop(jobs);
         self.changed.notify_waiters();
         true
+    }
+
+    /// Takes nothing from a machine any more, as this mek stops: from now on each job's routes answer as for an unknown
+    /// job, so its machine keeps what it has and sends it to the next mek. A report that came before counts here.
+    pub fn close(&self) {
+        let _jobs = lock(&self.jobs);
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// The jobs whose logs the next mek needs, with each log's length, the shortest first: those here without a report,
+    /// and those an earlier mek handed over whose run hasn't asked for them yet. No box run: it hands over its own.
+    pub(crate) fn going_on(&self) -> Vec<(String, usize)> {
+        let jobs = lock(&self.jobs);
+        let here = jobs.iter().filter(|(_, e)| e.report.borrow().is_none() && e.spec.function != BOX);
+        let mut all: Vec<(String, usize)> = here.map(|(id, e)| (id.clone(), e.log.len())).collect();
+        all.extend(lock(&self.handed).iter().map(|(id, left)| (id.clone(), left.log.len())));
+        all.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+        all
+    }
+
+    /// A copy of what the next mek needs of job `id`, one of [`Board::going_on`].
+    pub(crate) fn left_of(&self, id: &str) -> Option<Left> {
+        let jobs = lock(&self.jobs);
+        let here = jobs.get(id).map(|e| Left { log: e.log.clone(), dropped: e.dropped, kept_ms: None });
+        here.or_else(|| lock(&self.handed).get(id).cloned())
+    }
+
+    /// Keeps what the mek before had of job `id`'s log, for when the job is posted here.
+    pub(crate) fn hand(&self, id: String, left: Left) {
+        lock(&self.handed).insert(id, left);
+    }
+
+    /// Read with `jobs` held where it has to agree with what [`Board::close`] gave.
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn secret(&self) -> &[u8] {
+        &self.secret
     }
 
     /// What tells a follower that some job's log grew or its report came: make the [`Notify::notified`] future
@@ -148,7 +220,7 @@ impl Board {
     /// Job `id`'s report. The first counts: a second changes nothing. `false` for an unknown job.
     pub fn finish(&self, id: &str, report: Report) -> bool {
         let jobs = lock(&self.jobs);
-        let Some(e) = jobs.get(id) else { return false };
+        let Some(e) = jobs.get(id).filter(|_| !self.is_closed()) else { return false };
         e.report.send_if_modified(|r| {
             if r.is_some() {
                 return false;
@@ -210,7 +282,7 @@ impl Board {
     /// token is checked first, in constant time; a wrong token, a machine with no seat and a seat whose job
     /// is gone all answer `None`.
     pub fn seated(&self, machine: &str, presented: &str) -> Option<job::Seat> {
-        if !job::verify_machine(&self.secret, machine, presented) {
+        if !job::verify_machine(&self.secret, machine, presented) || self.is_closed() {
             return None;
         }
         let id = lock(&self.seats).get(machine).cloned()?;

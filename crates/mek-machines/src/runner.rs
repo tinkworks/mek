@@ -41,6 +41,11 @@ pub const ONLINE: Duration = Duration::from_secs(90);
 /// between the runner and mek.
 pub const LONG_POLL: Duration = Duration::from_secs(25);
 
+/// How long a mek that has just started to act waits for the first claims of a tenant's runners before it queues a job or
+/// answers that none is online: a runner whose claim the mek before held or cut off asks again only after that claim's end and, when it failed,
+/// another 5 s.
+pub const FIRST_CLAIM: Duration = Duration::from_secs(15);
+
 /// How long a finished job is remembered, for the dispatcher's last `status`.
 const KEEP_DONE: Duration = Duration::from_secs(3600);
 
@@ -124,6 +129,8 @@ struct Inner {
     seen: BTreeMap<String, Duration>,
     /// The jobs each runner named as running in its last claim, by name: after a restart, what it may adopt.
     running: BTreeMap<String, Vec<String>>,
+    /// Until when a job waits for the first claims of a tenant's runners, by tenant: [`FIRST_CLAIM`] after its first job.
+    first: BTreeMap<String, tokio::time::Instant>,
     jobs: BTreeMap<String, Queued>,
     seq: u64,
 }
@@ -172,6 +179,31 @@ impl Runners {
             .iter()
             .filter(|(_, t)| t.as_str() == tenant)
             .any(|(name, _)| inner.seen.get(name).is_some_and(|at| now.saturating_sub(*at) <= ONLINE))
+    }
+
+    /// Waits until each of `tenant`'s runners has claimed since this mek started, at most [`FIRST_CLAIM`] from the tenant's first job: after a
+    /// deploy a run is resumed at once, and the runner that still works for it may not have asked yet (#415). Each, as another
+    /// one would be given the job a second time.
+    async fn first_claim(&self, tenant: &str) {
+        let names: Vec<&String> = self.registry.iter().filter(|(_, t)| t.as_str() == tenant).map(|(name, _)| name).collect();
+        if names.is_empty() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let until = *lock(&self.inner).first.entry(tenant.to_owned()).or_insert_with(|| now.checked_add(FIRST_CLAIM).unwrap_or(now));
+        loop {
+            // Registered before looking, as in `claim`.
+            let woken = self.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            let claimed = {
+                let inner = lock(&self.inner);
+                names.iter().all(|name| inner.seen.contains_key(*name))
+            };
+            if claimed || tokio::time::timeout_at(until, woken).await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Queues job `id` for `tenant`'s runners, or, when one of them named it as running in its last claim
@@ -223,7 +255,7 @@ impl Runners {
         let now = self.clock.unix();
         let tenant = self.registry.get(name);
         let mut inner = lock(&self.inner);
-        inner.seen.insert(name.to_owned(), now);
+        let first = inner.seen.insert(name.to_owned(), now).is_none();
         inner.running.insert(name.to_owned(), running.iter().take(MAX_RUNNING).cloned().collect());
         for id in running.iter().take(MAX_RUNNING) {
             if let Some(j) = inner.jobs.get_mut(id)
@@ -245,6 +277,10 @@ impl Runners {
             if let Some(j) = inner.jobs.get_mut(&id) {
                 j.stage = Stage::Done { at: now };
             }
+        }
+        drop(inner);
+        if first {
+            self.wake.notify_waiters();
         }
     }
 
@@ -366,6 +402,7 @@ impl RunnerDispatcher {
         let env = vec![("MEK_URL".to_owned(), self.server.clone()), ("MEK_JOB_TOKEN".to_owned(), posted.token.clone())];
         let provider = RunnerProvider::new(self.runners.clone(), tenant);
         let job = Job { id: id.clone(), size: crate::money::Size::OWN, time_limit: limit, env, pool: None };
+        self.runners.first_claim(tenant).await;
         let machine = match provider.start(&job).await {
             Ok(machine) => machine,
             Err(e) => {
@@ -643,6 +680,58 @@ mod tests {
         assert!(board.finish(&got.id, report.clone()));
         let done = running.await.expect("join").expect("done");
         assert_eq!((done.id, done.report), (got.id, Some(report)));
+    }
+
+    /// A deploy: the run is resumed before the runner, whose last claim failed, asks the new mek for the first time.
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_job_waits_for_its_runners_first_claim() {
+        let (_, runners, _) = world();
+        let board = Arc::new(crate::board::Board::new(b"jobs".to_vec()));
+        let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
+        let dispatcher = Arc::new(RunnerDispatcher::new(runners.clone(), board.clone(), ids, "https://mek.example"));
+        let id = crate::dispatch::stable_id("acme", "c test");
+        let resumed = {
+            let dispatcher = dispatcher.clone();
+            tokio::spawn(async move { dispatcher.run("acme", spec(), Some("c test")).await })
+        };
+        tokio::time::sleep(Duration::from_secs(13)).await;
+        assert!(!resumed.is_finished(), "it isn't refused while the Mac still runs it");
+        let claim = runners.claim("mac", &free(1, std::slice::from_ref(&id.as_str())), Duration::from_secs(1)).await;
+        assert_eq!(claim, Claimed::default(), "the Mac's own already");
+        let report = crate::job::Report {
+            ending: crate::job::Ending::Passed,
+            exit: Some(0),
+            summary: String::new(),
+            phases: crate::job::Phases::default(),
+            parts: None,
+            output_base: None,
+        };
+        assert!(board.finish(&id, report.clone()));
+        assert_eq!(resumed.await.expect("joined").expect("adopted").report, Some(report.clone()));
+
+        // With two runners, the one that has nothing to do asks first: it isn't given the other's job.
+        let registry = ["busy", "idle"].map(|name| (name.to_owned(), "acme".to_owned())).to_vec();
+        let two = Arc::new(Runners::new(b"secret".to_vec(), registry, Arc::new(Fake::at_unix(T0))));
+        let board_of_two = Arc::new(crate::board::Board::new(b"jobs".to_vec()));
+        let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
+        let dispatcher = RunnerDispatcher::new(two.clone(), board_of_two.clone(), ids, "https://mek.example");
+        let resumed = tokio::spawn(async move { dispatcher.run("acme", spec(), Some("c test")).await });
+        assert_eq!(two.claim("idle", &free(1, &[]), Duration::from_secs(5)).await, Claimed::default(), "the other may run it");
+        let claim = two.claim("busy", &free(0, std::slice::from_ref(&id.as_str())), Duration::from_secs(1)).await;
+        assert_eq!(claim, Claimed::default());
+        assert_eq!(two.claim("idle", &free(1, &[]), Duration::from_secs(1)).await, Claimed::default(), "and does");
+        assert!(board_of_two.finish(&id, report.clone()));
+        assert_eq!(resumed.await.expect("joined").expect("adopted").report, Some(report));
+
+        // A Mac that is asleep costs its first job that time, and the next ones none.
+        let (_, asleep, _) = world();
+        let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
+        let dispatcher = RunnerDispatcher::new(asleep, board, ids, "https://mek.example");
+        for waited in [FIRST_CLAIM, Duration::ZERO] {
+            let began = tokio::time::Instant::now();
+            assert!(matches!(dispatcher.run("acme", spec(), None).await, Err(ProviderError::Refused(_))));
+            assert_eq!(began.elapsed(), waited);
+        }
     }
 
     fn spec() -> crate::job::Spec {

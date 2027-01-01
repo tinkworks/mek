@@ -32,6 +32,7 @@ pub mod fake;
 pub mod fetch;
 pub mod fly;
 pub mod grotz;
+pub mod handover;
 pub mod job;
 pub mod ledger;
 pub mod money;

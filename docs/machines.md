@@ -41,7 +41,8 @@ stored by a mek before this is masked each time its summary is shown. A check al
 
 Two other texts are not masked. `mek box` output goes only to the developer who ran the command and to whoever holds
 `MEK_DAEMON_TOKEN`, and never enters a check: masking it would hide the developer's own output from
-them. What mek stores of it for the next mek is masked ([boxes.md](boxes.md#over-a-deploy)). An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
+them. What mek stores of it for the next mek is masked ([boxes.md](boxes.md#over-a-deploy)). A check's log that a deploy interrupts is stored
+encrypted instead, until the next mek takes it, and masked at the job's end as any ([hosting.md](hosting.md#handover)). An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
 app paths, and only its own person can read it.
 
 Masking took 5.9 ms for a log of 48 KiB, 126 ms for 1 MiB and 1.5 s for 8 MiB, the longest log mek keeps (2027-01-01,
