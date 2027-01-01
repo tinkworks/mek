@@ -93,6 +93,10 @@ pub(crate) const TARGETS: &[&str] =
 /// this target compiles no C ([`Options::xwin`]).
 const XWIN: &str = "x86_64-pc-windows-msvc";
 
+/// What cargo-xwin downloads the libraries for: [`XWIN`]'s processor alone. Its default is ARM64's too, which no target here
+/// builds for. A cache that holds both still serves: cargo-xwin downloads only when one it is asked for is missing.
+const XWIN_ARCH: &str = "x86_64";
+
 /// What cargo-xwin keeps of the MSVC CRT and Windows SDK, relative to the job's home: `cargo xwin cache xwin` took
 /// 1,064 s of a 20-minute Windows lint on a machine without it (simee, 2026-12-19), so it goes in the fetch phase's cache.
 const XWIN_CACHE: &str = ".cache/cargo-xwin";
@@ -503,6 +507,10 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         }
         _ => return Err(format!("mek has no machine function {function:.100}")),
     };
+    // The download and every build read it: a build that asked for more than the download got would download again.
+    if kept(&prepare).is_some() {
+        env.insert("XWIN_ARCH".to_owned(), XWIN_ARCH.to_owned());
+    }
     Ok(Command { prepare, argv, env, limit_secs })
 }
 
@@ -1246,9 +1254,14 @@ mod tests {
         assert_eq!(cmd.prepare.last(), Some(&words(&["cargo", "xwin", "cache", "xwin"])));
         assert_eq!(kept(&cmd.prepare).map(|(paths, _)| paths), Some(vec![XWIN_CACHE]), "the SDK is kept between machines");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
+        // Every function that can download it asks for the same, whichever of them filled the cache.
+        for function in ["check", "docs", "lint", "rustdoc"] {
+            let cmd = run(function, json!({"target": "x86_64-pc-windows-msvc"})).expect(function);
+            assert_eq!(cmd.env.get("XWIN_ARCH").map(String::as_str), Some("x86_64"), "{function}");
+        }
         let arm = run("lint", json!({"target": "aarch64-unknown-linux-gnu"})).expect("arm");
         assert!(arm.argv.starts_with(&words(&["cargo", "clippy"])));
-        assert!(!arm.env.contains_key("XWIN_ACCEPT_LICENSE"));
+        assert!(!arm.env.contains_key("XWIN_ACCEPT_LICENSE") && !arm.env.contains_key("XWIN_ARCH"));
     }
 
     #[test]
@@ -1539,6 +1552,7 @@ mod tests {
         assert!(prepare.contains(&"cargo xwin cache xwin".to_owned()));
         assert!(prepare.iter().any(|p| p.contains("--key desktop/Cargo.lock") && p.ends_with("desktop")), "{prepare:?}");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
+        assert_eq!(cmd.env.get("XWIN_ARCH").map(String::as_str), Some("x86_64"));
         let text = cmd.argv.join(" ");
         assert!(
             text.contains(r#""program":["cargo","xwin"]"#)
