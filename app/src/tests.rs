@@ -618,6 +618,27 @@ fn each_screen(mut f: impl FnMut(&Runtime<State>, &str, (f32, f32))) {
     }
 }
 
+/// Opened, "Actions" takes more lines, not more width than the window.
+#[test]
+fn opened_actions_stay_inside_the_window() {
+    for &size in SIZES {
+        let mut rt = runtime_at(size);
+        for s in SURFACES {
+            open(&mut rt, s.chunk);
+            if rt.find("actions-more").is_none() {
+                continue;
+            }
+            if !rt.state.is_open("actions-more") {
+                rt.click("actions-more");
+                settle(&mut rt);
+            }
+            assert_eq!(overflow(&rt, size.0), Vec::<String>::new(), "{} at {size:?}", s.chunk);
+            rt.click("actions-more");
+            settle(&mut rt);
+        }
+    }
+}
+
 /// One filled button per screen (owner, 2026-12-17); the rest are quiet.
 #[test]
 fn at_most_one_primary_button_per_screen() {
