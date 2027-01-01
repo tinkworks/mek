@@ -1174,6 +1174,10 @@ fn a_fork_reaches_no_secret_and_no_environment() {
             assert!(!text.lines().any(|l| l.starts_with("concurrency")), "deploy.yml: the concurrency group goes on the job");
             assert!(lines.contains(&"group: deploy-production"), "deploy.yml deploys one at a time");
             assert!(!has("pull_request") && !has("workflow_dispatch"), "deploy.yml runs after CI on main and no other way");
+            // What a deploy links in comes from an earlier deploy. GitHub's cache has what any run on main wrote, and
+            // who may write an artifact of a deploy's run depends on `workflow_run` being the only trigger.
+            assert!(!has("actions/cache") && !has("cache-mode"), "deploy.yml takes nothing from GitHub's cache");
+            assert!(has("scripts/ci/mek-deps.sh fetch") && !has("actions/download-artifact"), "deploy.yml checks whose artifact it takes");
         } else if name == "bazel.yml" {
             // Its two secrets reach grotz's cache; GitHub gives none of them to a fork's pull request.
             let others = lines
