@@ -64,7 +64,11 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         Arc::new(mek_github::Stoppable::new(machines, machines_stopping.clone()))
     };
     // One store for the worker that writes the runs and the routes that read them.
-    let runs = crate::backend::run_store(&a.db)?;
+    let logs = log_storage(&clock);
+    let runs = crate::backend::run_store(&a.db)?.map(|runs| match &logs {
+        Some(logs) => Arc::new(mek_github::logs::LoggedRuns::new(runs, logs.clone())) as Arc<dyn mek_runs::Store>,
+        None => runs,
+    });
     // One settings store for the worker that reads `trust` and the routes that write it.
     let settings_store = crate::backend::settings_store(&a.db)?;
     let tokens = api_tokens();
@@ -195,6 +199,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             made.map(|made| {
                 let gate = gate.clone();
                 let api = box_api(made, board.clone(), settings_store.clone(), &clock).held_until(Arc::new(move || gate.is_open()));
+                let api = match &logs {
+                    Some(logs) => api.with_logs(logs.clone()),
+                    None => api,
+                };
                 Arc::new(match kept {
                     Some(kept) => api.with_runs(kept, clock.clone()),
                     None => api,
@@ -458,6 +466,28 @@ const HAND_OVER_LIMIT: Duration = Duration::from_secs(3);
 
 /// The longest a boot waits for the mirrors to fill from object storage before it takes over anyway.
 const WARM_LIMIT: Duration = Duration::from_mins(3);
+
+/// Where logs are kept (docs/hosting.md, "Logs"): the fetch cache's bucket, when its variables are there. Otherwise
+/// `None`, and mek's log names what is missing: Postgres then keeps them.
+fn log_storage(clock: &mek_core::clock::SharedClock) -> Option<Arc<mek_github::logs::Logs>> {
+    let bucket = match mek_client::s3::Bucket::from_env(|name| std::env::var(name).ok()) {
+        Ok(bucket) => bucket,
+        Err(variable) => {
+            tracing::info!(variable, "no bucket for logs: the database keeps them");
+            return None;
+        }
+    };
+    match mek_github::logs::Logs::over_https(bucket, clock.clone()) {
+        Ok(logs) => {
+            tracing::info!(prefix = mek_github::logs::PREFIX, "logs are kept in the fetch cache's bucket for 7 days");
+            Some(Arc::new(logs))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "no client for the logs' bucket: the database keeps them");
+            None
+        }
+    }
+}
 
 /// The mirrors in object storage, when `MEK_GIT_DIR`, `DATABASE_URL` and the bucket's variables are there
 /// (docs/hosting.md). Otherwise `None`, and the log names what is missing.

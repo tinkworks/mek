@@ -156,13 +156,15 @@ each review thread under the last line it is on (above the hunks when it is on t
 a line they don't show). "Conversation" has the comments and reviews, oldest first, as text without the
 Markdown marks. Both are virtual rows, so only those in view are built. A list or a diff of another head than
 the one last read says the pull request moved and offers to refresh. Their addresses are `/pulls/7/files`,
-`/pulls/7/diff?path=…&page=…` and `/pulls/7/conversation`; `mek` has no command for these.
+`/pulls/7/diff?path=…&page=…` and `/pulls/7/conversation`; `mek` has no command for these. "Stack"
+(`src/real/stack.rs`, `/pulls/7/stack`) lists the layers of the stack it is in, as `mek pr stack` does, and lands them.
 
 A pull request, its diff and its conversation also act on GitHub as the person looking (`src/real/act.rs`,
 docs/access.md, "Acting as yourself"): who is signed in to GitHub, with "Sign in" and "Sign out"; a comment,
 approve, request changes or a review comment; a reply in a thread and a comment on one line of a diff (a press on
-its numbers); merge, close and reopen. Merge and close are asked a second time, naming the pull request, the base
-branch and the way. A review, a line comment and a merge name the head on screen, and a merge the base too. A write
+its numbers); merge, close and reopen; landing a stack. Merge, land and close are asked a second time, naming the pull
+requests, the base branch and the way. A review, a line comment and a merge name the head on screen, and a merge the base too; a landing
+names every layer's head and the branch. A write
 is sent once, and after an answer that doesn't say whether it happened the pull request takes no other until the
 screen that would show it is read again. No press leaves the focus on a button that sends. While signing in is off
 none of this is shown. The line numbers that start a comment are 20 points tall, under the 44 of other targets on a phone.
@@ -174,6 +176,7 @@ The commands these stand for, where `mek` has one in its table (none is served y
 | Approve | `mek review approve` | it approves a scope, the button the pull request |
 | Comment on a line | `mek review comment` | it takes a scope, not a line |
 | Merge | `mek pr merge` | it queues an approved, green change and takes no method; the button merges now |
+| Land | `mek pr land` | |
 | Close | `mek pr close` | |
 | Reopen, comment, request changes, review comment, reply | none | no `mek pr reopen`, `pr comment` or `review` verbs for them |
 | Sign in to GitHub, sign out | none | `mek auth` signs in to mek, not to GitHub |

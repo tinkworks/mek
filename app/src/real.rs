@@ -20,6 +20,7 @@ pub mod act;
 pub mod code;
 pub mod diff;
 mod pulls;
+mod stack;
 pub use act::Act;
 pub use code::{Code, Shown};
 pub use diff::{Files, Rows, Talk};
@@ -54,6 +55,11 @@ pub enum Page {
     },
     /// The checks on a pull request's head.
     Checks {
+        repo: String,
+        number: u64,
+    },
+    /// The stack a pull request is in.
+    Stack {
         repo: String,
         number: u64,
     },
@@ -106,6 +112,7 @@ impl Page {
             ["pulls"] => Page::Pulls { repo, closed: query.split('&').any(|p| p == "state=closed") },
             ["pulls", number] => pull(number).map_or(Page::Repositories, |number| Page::Pull { repo, number }),
             ["pulls", number, "checks"] => pull(number).map_or(Page::Repositories, |number| Page::Checks { repo, number }),
+            ["pulls", number, "stack"] => pull(number).map_or(Page::Repositories, |number| Page::Stack { repo, number }),
             ["pulls", number, "files"] => pull(number).map_or(Page::Repositories, |number| Page::Files { repo, number }),
             ["pulls", number, "conversation"] => pull(number).map_or(Page::Repositories, |number| Page::Conversation { repo, number }),
             ["pulls", number, "diff"] => pull(number).map_or(Page::Repositories, |number| {
@@ -138,6 +145,7 @@ impl Page {
             Page::Pulls { repo, closed: true } => format!("{BASE}/{repo}/pulls?state=closed"),
             Page::Pull { repo, number } => format!("{BASE}/{repo}/pulls/{number}"),
             Page::Checks { repo, number } => format!("{BASE}/{repo}/pulls/{number}/checks"),
+            Page::Stack { repo, number } => format!("{BASE}/{repo}/pulls/{number}/stack"),
             Page::Files { repo, number } => format!("{BASE}/{repo}/pulls/{number}/files"),
             Page::Diff { repo, number, path, page } => {
                 format!("{BASE}/{repo}/pulls/{number}/diff?path={}&page={page}", wire::encoded(path))
@@ -157,6 +165,7 @@ impl Page {
             Page::Pulls { repo, closed } => wire::pulls(repo, closed.then_some("closed"), None),
             Page::Pull { repo, number } => wire::pull(repo, *number),
             Page::Checks { repo, number } => wire::pull_checks(repo, *number),
+            Page::Stack { repo, number } => wire::pull_stack(repo, *number),
             Page::Files { repo, number } => wire::pull_files(repo, *number, None),
             Page::Diff { repo, number, path, page } => wire::pull_patch(repo, *number, path, *page),
             Page::Conversation { repo, number } => wire::pull_conversation(repo, *number),
@@ -175,6 +184,7 @@ impl Page {
             | Page::Pulls { repo, .. }
             | Page::Pull { repo, .. }
             | Page::Checks { repo, .. }
+            | Page::Stack { repo, .. }
             | Page::Files { repo, .. }
             | Page::Diff { repo, .. }
             | Page::Conversation { repo, .. }
@@ -188,11 +198,20 @@ impl Page {
         if let Page::Log { run, .. } = self {
             up.push(crumb(format!("Run {run}"), Page::Run { repo: repo.clone(), run: *run }));
         }
-        if let Page::Pull { .. } | Page::Checks { .. } | Page::Files { .. } | Page::Diff { .. } | Page::Conversation { .. } = self {
+        if let Page::Pull { .. }
+        | Page::Checks { .. }
+        | Page::Stack { .. }
+        | Page::Files { .. }
+        | Page::Diff { .. }
+        | Page::Conversation { .. } = self
+        {
             up.push(crumb("Pull requests".to_owned(), Page::Pulls { repo: repo.clone(), closed: false }));
         }
-        if let Page::Checks { number, .. } | Page::Files { number, .. } | Page::Diff { number, .. } | Page::Conversation { number, .. } =
-            self
+        if let Page::Checks { number, .. }
+        | Page::Stack { number, .. }
+        | Page::Files { number, .. }
+        | Page::Diff { number, .. }
+        | Page::Conversation { number, .. } = self
         {
             up.push(crumb(format!("#{number}"), Page::Pull { repo: repo.clone(), number: *number }));
         }
@@ -296,6 +315,7 @@ pub enum Data {
     Pulls(wire::Pulls),
     Pull(Box<wire::PullDetail>),
     Checks(wire::PullChecks),
+    Stack(wire::PullStack),
     Files(Files),
     Patch(Box<wire::PullPatch>),
     Conversation(Box<wire::Conversation>),
@@ -311,6 +331,7 @@ impl Data {
             Page::Pulls { .. } => Data::Pulls(serde_json::from_str(body).ok()?),
             Page::Pull { .. } => Data::Pull(serde_json::from_str(body).ok()?),
             Page::Checks { .. } => Data::Checks(serde_json::from_str(body).ok()?),
+            Page::Stack { .. } => Data::Stack(serde_json::from_str(body).ok()?),
             Page::Files { .. } => Data::Files(Files::new(serde_json::from_str(body).ok()?)),
             Page::Diff { .. } => Data::Patch(serde_json::from_str(body).ok()?),
             Page::Conversation { .. } => Data::Conversation(serde_json::from_str(body).ok()?),
@@ -908,6 +929,7 @@ fn title(page: &Page, load: &Load) -> String {
         (Page::Pulls { closed: true, .. }, _) => "Closed pull requests".to_owned(),
         (Page::Pull { number, .. }, _) => format!("Pull request #{number}"),
         (Page::Checks { number, .. }, _) => format!("Checks of #{number}"),
+        (Page::Stack { number, .. }, _) => format!("Stack of #{number}"),
         (Page::Files { number, .. }, _) => format!("Files of #{number}"),
         (Page::Diff { path, .. }, _) => path.rsplit('/').next().unwrap_or(path).to_owned(),
         (Page::Conversation { number, .. }, _) => format!("Conversation of #{number}"),
@@ -1013,6 +1035,10 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
         },
         Load::Ready(Data::Checks(checks)) => match &real.page {
             Page::Checks { repo, .. } => pulls::checks(real, repo, checks, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Stack(stack)) => match &real.page {
+            Page::Stack { repo, number } => stack::one(real, repo, *number, stack, &p),
             _ => placeholder(&p),
         },
         Load::Ready(Data::Tree(tree)) => match &real.page {

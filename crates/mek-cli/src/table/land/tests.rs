@@ -151,6 +151,27 @@ async fn a_failed_landing_says_what_landed_and_is_red() {
     assert_eq!(sleeps.len(), 0, "only a 405 is asked again");
 }
 
+#[tokio::test]
+async fn a_rule_of_the_branch_stops_a_layer_once_it_is_there() {
+    let script = Script { stack: Some(three([true; 3])), blocks: vec![2], ..Default::default() };
+    let changes = script.changes.clone();
+    let (answer, _) = call("pr_land", 3, script).await;
+    let note = stack_of(&answer).note.clone().unwrap_or_default();
+    assert!(note.starts_with("#1 landed; #2 didn't: a rule of the branch it lands on blocks it"), "{note}");
+    assert!(!lock(&changes).iter().any(|c| c.starts_with("land 2") || c.ends_with("3 main")), "no merge is asked for");
+}
+
+#[tokio::test]
+async fn a_layer_github_never_says_is_mergeable_doesnt_land() {
+    for (unsure, landed, sleeps) in [(2, true, 2), (99, false, 4)] {
+        let (script, changes) = script(three([true; 3]), &[]);
+        *lock(&script.unsure) = unsure;
+        let (answer, slept) = call("pr_land", 1, script).await;
+        assert_eq!((stack_of(&answer).landed, slept.len()), (landed, sleeps));
+        assert_eq!(lock(&changes).iter().any(|c| c.starts_with("land 1")), landed);
+    }
+}
+
 mod props {
     use super::*;
     use tear_pbt::prelude::*;

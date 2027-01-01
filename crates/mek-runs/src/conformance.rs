@@ -2,7 +2,7 @@
 //! on `PgStore` too. [`replay`] is its model test: meks that crash, restart and overlap at any point.
 
 use crate::{
-    Answer, Boot, Call, Commit, Ending, Error, Held, Inputs, Job, JobId, LocalAnswer, MAX_ATTEMPTS, MAX_JOBS, NewRun, Opened, Outcome,
+    Answer, Boot, Call, Commit, Ending, Error, Held, Inputs, Job, JobId, LocalAnswer, Log, MAX_ATTEMPTS, MAX_JOBS, NewRun, Opened, Outcome,
     Repository, Run, RunId, Scope, Seen, Source, Store, Timing, Trace,
 };
 use mek_core::random::{Pcg32, Random as _};
@@ -816,6 +816,38 @@ pub async fn what_a_job_started_is_kept_per_attempt(s: &dyn Store) {
     assert_eq!(s.started(job.id, 1).await, Ok(Some("run 7".to_owned())), "kept after the run ends");
 }
 
+/// A job's log is its key or its text. The text is there for 7 days from when the job ran, also in a job that reuses the
+/// answer; a key says itself how old it is. `later` lets that many hours pass for the store.
+pub async fn a_log_is_kept_for_7_days_from_when_its_job_ran(s: &dyn Store, later: impl AsyncFn(u32)) {
+    let (text, key) = (Log::Text("the log".to_owned()), Log::Key("logs/1/job/1/a".to_owned()));
+    let run = async |files: u8, function: &str| {
+        let held = opened(s, &about("conformance/logs", Scope::Pull(1), files)).await;
+        (held, s.call(held, &call(function, true, Some("1"))).await.expect("call"))
+    };
+    for (files, function, log) in [(1, "text", &text), (2, "key", &key)] {
+        let (held, job) = run(files, function).await;
+        let passed = Answer { log: Some(log.clone()), ..answer(Outcome::Passed) };
+        assert_eq!(s.finish(held, job.id, 1, &passed).await.expect("finish").answer, Some(passed));
+    }
+    let reused = async |files: u8, function: &str| {
+        let job = run(files, function).await.1;
+        assert!(job.answer_from.is_some(), "{job:?}");
+        job.answer.and_then(|answer| answer.log)
+    };
+    assert_eq!((reused(3, "text").await, reused(4, "key").await), (Some(text.clone()), Some(key.clone())));
+    later(100).await;
+    assert_eq!(reused(5, "text").await, Some(text.clone()));
+    let logs = async || {
+        let runs = s.recent(Some("conformance/logs")).await.expect("runs");
+        runs.into_iter().flat_map(|listed| listed.jobs).map(|(job, _)| job.answer.and_then(|answer| answer.log)).collect::<Vec<_>>()
+    };
+    let (text, key, gone) = (Some(text), Some(key), Some(Log::Expired));
+    assert_eq!(logs().await, [text.clone(), key.clone(), text.clone(), key.clone(), text]);
+    later(69).await;
+    assert_eq!(logs().await, [gone.clone(), key.clone(), gone.clone(), key.clone(), gone.clone()], "the copies end with the first");
+    assert_eq!((reused(6, "text").await, reused(7, "key").await), (gone, key), "reusing an answer doesn't bring its log back");
+}
+
 /// What the sweep of machines asks: the run of a job is open until it ends, and then says when, if the store keeps time.
 pub async fn a_job_names_its_run_and_whether_it_goes_on(s: &dyn Store) {
     let (open, ended) = (
@@ -1384,6 +1416,13 @@ mod tests {
         run_all(Arc::new(MemStore::default())).await;
         let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::at_unix(1_700_000_000));
         run_all(Arc::new(MemStore::with_clock(clock))).await;
+    }
+
+    #[tokio::test]
+    async fn mem_store_keeps_a_log_for_7_days() {
+        let clock = Arc::new(mek_core::clock::Fake::at_unix(1_700_000_000));
+        let later = async |hours: u32| clock.advance(std::time::Duration::from_hours(hours.into()));
+        a_log_is_kept_for_7_days_from_when_its_job_ran(&MemStore::with_clock(clock.clone()), later).await;
     }
 
     mod model {

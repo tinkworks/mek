@@ -31,6 +31,8 @@ pub(super) struct People {
     forbidden_merges: [bool; 3],
     /// What a merge is refused with.
     merge_refusal: Option<(u16, String)>,
+    /// What moving a pull request onto another branch is refused with.
+    move_refusal: Option<(u16, String)>,
 }
 
 impl FakeGithub {
@@ -66,6 +68,11 @@ impl FakeGithub {
     /// GitHub refuses every merge with `status` and `message`.
     pub fn refuse_merge(&self, status: u16, message: &str) {
         lock(&self.state).people.merge_refusal = Some((status, message.to_owned()));
+    }
+
+    /// GitHub refuses to move a pull request onto another branch with `status` and `message`.
+    pub fn refuse_moves(&self, status: u16, message: &str) {
+        lock(&self.state).people.move_refusal = Some((status, message.to_owned()));
     }
 
     /// GitHub ends every person's token, as when they revoke the App.
@@ -143,7 +150,9 @@ impl State {
                     return (status, HeaderMap::new(), json!({"message": message}).to_string().into_bytes());
                 }
                 let Some(pull) = self.pulls.get_mut(&number) else { return missing() };
-                if !pull.open {
+                let unsettled = self.unsettled.entry(number).or_default();
+                if !pull.open || *unsettled > 0 {
+                    *unsettled = unsettled.saturating_sub(1);
                     return refused(StatusCode::METHOD_NOT_ALLOWED);
                 }
                 if body["sha"].as_str() != Some(pull.head.as_str()) {
@@ -154,6 +163,15 @@ impl State {
             }
             ("PATCH", Some("pulls"), []) => {
                 let Some(pull) = self.pulls.get_mut(&number) else { return missing() };
+                if let Some(base) = body["base"].as_str() {
+                    if let Some((status, message)) = &self.people.move_refusal {
+                        let status = StatusCode::from_u16(*status).unwrap_or_default();
+                        return (status, HeaderMap::new(), json!({"message": message}).to_string().into_bytes());
+                    }
+                    base.clone_into(&mut pull.target);
+                    self.unsettled.insert(number, self.settles_after);
+                    return ok(&json!({"base": {"ref": base}}));
+                }
                 pull.open = body["state"] == "open";
                 ok(&json!({"state": body["state"]}))
             }

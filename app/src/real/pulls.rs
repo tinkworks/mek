@@ -74,7 +74,8 @@ pub(super) fn tools(page: &Page, p: &Pal) -> Option<El> {
             vec![
                 go("real-changed", "Files", Page::Files { repo: repo.clone(), number }, p),
                 go("real-conversation", "Conversation", Page::Conversation { repo: repo.clone(), number }, p),
-                go("real-checks", "Checks", Page::Checks { repo, number }, p),
+                go("real-checks", "Checks", Page::Checks { repo: repo.clone(), number }, p),
+                go("real-stack-of", "Stack", Page::Stack { repo, number }, p),
             ]
         }
         _ => return None,

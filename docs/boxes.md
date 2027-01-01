@@ -38,8 +38,8 @@ mek box run --size 16x-64gb --limit 45m -- cargo build --release
 
 A run goes on while mek is replaced ([#387](https://github.com/tinkworks/mek/issues/387)): its machine works on, `mek job`
 keeps the log and the report until a mek takes them (3 minutes), and `mek box run` asks again for up to 5 minutes.
-Postgres has a row for each run (`mek_box_run`): what was asked for, the log as the stopping mek hands it over, the
-machine's report, kept before the machine is told it was taken, and how the run ended. The next mek reads the rows once
+Postgres has a row for each run (`mek_box_run`): what was asked for, the key of the log as the stopping mek hands it over
+(the log itself is [in object storage](hosting.md#logs), or in the row when that doesn't take it), the machine's report, kept before the machine is told it was taken, and how the run ended. The next mek reads the rows once
 [it may act](hosting.md#handover), takes the machine over under the same booking and answers the follower from the byte it
 was at; until then it answers 503, not `no_run`.
 
@@ -55,9 +55,9 @@ was at; until then it answers 503, not `no_run`.
   time for (1.5 s when a report comes or mek stops), is stored as stars.
 - **A command that may hold a secret isn't stored at all.** Its run goes on over a deploy, but one that had no machine yet
   doesn't start after it.
-- **For how long**: the command until the run ends, and its output until an hour after, dropped
-  when the next run starts or the next mek does, never on a timer. A mek that takes over reads at most 64 MiB of ended
-  runs' output, the latest first; it doesn't know the ended runs beyond that.
+- **For how long**: the command until the run ends, and its output for 7 days after, or for an hour when it is in Postgres.
+  The row is dropped when the next run starts or the next mek does, never on a timer. An hour after its end a run leaves
+  mek's memory; who asks for it later gets it from object storage, if it is theirs.
 - Without a database nothing is kept, and a restart still loses the runs.
 
 ## Network tiers

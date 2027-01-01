@@ -31,7 +31,8 @@ use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use seal::Sealer;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The cookie with the sealed token.
@@ -57,6 +58,8 @@ pub struct ActApi {
     clock: SharedClock,
     /// Where merges, closes and reopens are written down. `None`: they are only in mek's log.
     actions: Option<Arc<dyn mek_settings::action::Store>>,
+    /// The repositories a stack is being landed in.
+    landing: Mutex<HashSet<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +101,7 @@ impl ActApi {
             origin: public.to_ascii_lowercase(),
             clock,
             actions: None,
+            landing: Mutex::default(),
         })
     }
 

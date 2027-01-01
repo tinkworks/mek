@@ -53,7 +53,8 @@ async fn a_secret_a_job_prints_is_in_no_answer_and_no_check() {
         app.work().await;
         let jobs = jobs_of(&app, 5, &sha(9), &sha(2)).await;
         let stored = job_of(&jobs, "test").answer.clone().expect("an answer");
-        assert!(stored.summary.contains(MASK) && !stored.summary.contains(&token), "{way:?}: {}", stored.summary);
+        let kept = format!("{}\n{:?}", stored.summary, stored.log);
+        assert!(kept.contains(MASK) && !kept.contains(&token), "{way:?}: {kept}");
         assert!(!stored.value.to_string().contains(&token), "{way:?}: {}", stored.value);
         let checks = app.github.checks();
         let said = |name: &str| checks.iter().rev().find(|c| c["name"] == name).expect("the check")["output"].to_string();
