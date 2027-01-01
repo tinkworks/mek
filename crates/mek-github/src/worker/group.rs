@@ -2,7 +2,7 @@
 
 use super::post::post_once;
 use super::{Outcome, Pipeline, Subject, Worker, receipt};
-use crate::api::{CHECK, Error, File, InstallationApi, MAX_WAIT, Sha};
+use crate::api::{CHECK, Error, File, InstallationApi, Sha};
 use crate::group;
 use crate::lock::{JUDGE, Verdict};
 use crate::pipeline::{self, VERDICT};
@@ -14,18 +14,18 @@ use serde_json::json;
 impl<S: Sleeper> Worker<S> {
     /// Judges a group of the merge queue, and posts a red "not judged" if that fails, so that the queue
     /// doesn't wait for a check that never comes.
-    pub(super) async fn look_group(&self, job: &Job, group: &GroupJob) {
+    pub(super) async fn look_group(&self, job: &Job, group: &GroupJob, stages: &Stages) {
         let repository = &job.repository;
         let head = group.head.as_str();
-        let stages = Stages::picked(Some(group.receipt), &*self.clock);
         let tried = self
             .retry
-            .run(|_| self.try_group(job, group, &stages), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
+            .run(|_| self.try_group(job, group, stages), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
             .await;
         match tried {
             Ok(outcome) => tracing::info!(%repository, head, ?outcome, "looked at a merge group"),
             Err(error) => {
                 tracing::error!(%repository, head, %error, "could not check a merge group");
+                stages.answered(&*self.clock);
                 match self.give_up_group(job, group).await {
                     Ok(posted) => tracing::warn!(%repository, head, posted, "gave up on a merge group"),
                     Err(error) => tracing::error!(%repository, head, %error, "could not settle what the merge group shows"),
@@ -36,13 +36,7 @@ impl<S: Sleeper> Worker<S> {
 
     /// [`Worker::check_group`], and after a rate limit that ends soon, the wait for its end.
     async fn try_group(&self, job: &Job, group: &GroupJob, stages: &Stages) -> Result<Outcome, Error> {
-        let outcome = self.check_group(job, group, stages).await;
-        if let Err(Error::RateLimited { wait, .. }) = &outcome
-            && *wait <= MAX_WAIT
-        {
-            self.retry.sleeper().sleep(*wait).await;
-        }
-        outcome
+        self.timed(self.check_group(job, group, stages), stages).await
     }
 
     /// Judges the group's commit against the queue's base, as a pull request's merge is judged against its

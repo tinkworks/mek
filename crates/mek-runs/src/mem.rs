@@ -2,8 +2,8 @@
 
 use crate::{
     Answer, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD, MAX_ATTEMPTS,
-    MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing, check_note,
-    no_such_job, nothing_to_take_back, shown, verdict,
+    MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing, Trace,
+    check_note, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_core::clock::{SharedClock, lock};
@@ -44,6 +44,8 @@ struct Row {
     epoch: i32,
     /// In the order of the calls.
     jobs: Vec<Entry>,
+    /// In the order of the attempts.
+    traces: Vec<Trace>,
 }
 
 struct Entry {
@@ -138,7 +140,7 @@ impl Inner {
         }
         let id = self.runs.last_key_value().map_or(1, |(id, _)| id + 1);
         let run = Run { id, about: run.clone(), outcome: None, summary: None, timing: None };
-        let row = Row { run, times: Times { started_ms: now, ended_ms: None }, epoch: boot.0, jobs: Vec::new() };
+        let row = Row { run, times: Times { started_ms: now, ended_ms: None }, epoch: boot.0, jobs: Vec::new(), traces: Vec::new() };
         self.runs.insert(id, row);
         Opened::New(Held { run: id, epoch: boot.0 })
     }
@@ -360,6 +362,16 @@ impl Inner {
         row.run.timing = Some(timing);
         true
     }
+
+    fn record_trace(&mut self, run: RunId, trace: &Trace) -> Result<i32, Error> {
+        stored_trace(trace)?;
+        let traces = &mut self.runs.get_mut(&run).ok_or_else(|| no_such_run(run))?.traces;
+        let at = traces.iter().position(|kept| kept == trace).unwrap_or_else(|| {
+            traces.push(trace.clone());
+            traces.len() - 1
+        });
+        i32::try_from(at + 1).map_err(|e| Error::Store(e.to_string()))
+    }
 }
 
 fn ready<'a, T: Send + 'a>(value: T) -> BoxFut<'a, T> {
@@ -427,6 +439,14 @@ impl Store for MemStore {
 
     fn record_timing(&self, run: RunId, timing: Timing) -> BoxFut<'_, Result<bool, Error>> {
         ready(Ok(lock(&self.inner).record_timing(run, timing)))
+    }
+
+    fn record_trace<'a>(&'a self, run: RunId, trace: &'a Trace) -> BoxFut<'a, Result<i32, Error>> {
+        ready(lock(&self.inner).record_trace(run, trace))
+    }
+
+    fn traces(&self, run: RunId) -> BoxFut<'_, Result<Vec<Trace>, Error>> {
+        ready(Ok(lock(&self.inner).runs.get(&run).map_or_default(|row| row.traces.clone())))
     }
 
     fn at_head<'a>(&'a self, name: &'a str, head: &'a Commit) -> BoxFut<'a, Result<Vec<Listed>, Error>> {

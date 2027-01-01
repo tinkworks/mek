@@ -47,6 +47,7 @@ mod queue;
 mod red_main;
 mod release;
 mod rerun;
+mod rune_lint;
 mod scrub;
 mod settings;
 mod sources;

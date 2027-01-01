@@ -912,6 +912,7 @@ fn tool_pins_have_their_checksums() {
         wants.push(file.replace("{}", &pinned));
     };
     in_the_image("go", "GO", "go{}.linux-amd64.tar.gz");
+    in_the_image("tlala", "TLALA", "tlala-x86_64-unknown-linux-musl-v{}.tar.gz");
     in_the_image("uv", "UV", "uv-{}-x86_64-unknown-linux-gnu.tar.gz");
     in_the_image("yamllint", "YAMLLINT", "yamllint-{}-py3-none-any.whl");
     // Each wheel by the name the image downloads: yamllint's own, checked above, and the ones it needs.
