@@ -2360,6 +2360,7 @@ mod tests {
             spec,
             pool: pooled("x").pool,
             key: Some("k".to_owned()),
+            reported: None,
         };
         // On a clean machine it would wait for a report that never comes.
         let _ = tokio::time::timeout(Duration::from_secs(60), d.run(request)).await;
@@ -2454,6 +2455,7 @@ mod tests {
                 spec: spec(""),
                 pool: None,
                 key: Some("k".to_owned()),
+                reported: None,
             };
             let ran = tokio::time::timeout(Duration::from_secs(60), d.run(request)).await;
             assert!(ran.is_ok(), "it waits for a report that can't come");

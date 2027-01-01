@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use mek_core::clock::{SharedClock, lock};
 use mek_core::idgen::IdGen;
+use tokio::sync::oneshot;
 
 use crate::board::{Board, Posted};
 use crate::bookings::{Ask, BookingError, Bookings, Over};
@@ -33,7 +34,7 @@ const LOOKS: u32 = 5;
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// What a job asks for.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Request {
     /// Whose limit pays.
     pub tenant: String,
@@ -49,6 +50,11 @@ pub struct Request {
     /// is derived from it, so a mek that starts again in the middle of the job finds its machine still running
     /// and takes its report instead of starting another ([`Dispatcher::run`]). `None`: a random id.
     pub key: Option<String>,
+    /// Gets the job's end as soon as its machine has reported, for an answer that doesn't wait until the machine is
+    /// stopped and the booking settled (#408): [`Dispatcher::run`] goes on to do both, so its future must still be run
+    /// to its end. What is sent has no [`Timing::settle_ms`], and its cost is the price of the time mek saw the machine
+    /// run. Nothing is sent for a job with no report.
+    pub reported: Option<oneshot::Sender<Done>>,
 }
 
 /// The booking id for `key` of `tenant`: 32 hex digits of their SHA-256, a valid booking and job id.
@@ -72,7 +78,7 @@ pub struct Done {
     /// The log as it came, and how many bytes past its cap were dropped.
     pub log: Vec<u8>,
     pub dropped: usize,
-    /// What the booking was settled at.
+    /// What the booking was settled at, or an estimate before that ([`Request::reported`]).
     pub cost: Cents,
     /// The tenant's month past its limit when this was booked, for a budget that only warns; `None` too
     /// for a job taken over from a mek that stopped.
@@ -91,7 +97,8 @@ pub struct Timing {
     pub start_steps: String,
     /// From the machine's start to its report: its boot, then the phases it reports, then the report's way back.
     pub report_ms: u64,
-    /// Stopping the machine, asking what it cost and settling the booking.
+    /// Stopping the machine, asking what it cost and settling the booking; 0 when the answer didn't wait for it
+    /// ([`Request::reported`]).
     pub settle_ms: u64,
 }
 
@@ -132,6 +139,20 @@ enum Attempt {
     Next,
     /// An earlier one.
     Adopted,
+}
+
+/// A job whose machine has started, until its booking is settled.
+struct Started {
+    id: String,
+    machine: MachineId,
+    posted: Posted,
+    size: Size,
+    limit: Duration,
+    attempt: Attempt,
+    over: Option<Over>,
+    start_ms: u64,
+    start_steps: String,
+    reported: Option<oneshot::Sender<Done>>,
 }
 
 /// Starts machines for jobs, within each tenant's budget.
@@ -197,7 +218,8 @@ impl<P: List> Dispatcher<P> {
             let id = stable_id(&request.tenant, key);
             match self.bookings.get(&id).await? {
                 None => return self.start(id, request, limit).await,
-                // Two of this mek's jobs with one key at a time: each has its own booking.
+                // Two of this mek's jobs with one key at a time, or one that has answered and isn't settled yet: each has
+                // its own booking.
                 Some(_) if self.board.has(&id) => {}
                 Some(booked) if !booked.closed => {
                     if let Some(machine) = booked.machine.map(MachineId) {
@@ -351,7 +373,19 @@ impl<P: List> Dispatcher<P> {
         // A reused machine that asks again after the restart finds its job.
         self.board.seat(&machine.0, &id);
         let _ = self.bookings.placed(&id, &machine.0).await;
-        self.finish(id, machine, posted, request.size, limit, Attempt::Adopted).await
+        self.finish(Started {
+            id,
+            machine,
+            posted,
+            size: request.size,
+            limit,
+            attempt: Attempt::Adopted,
+            over: None,
+            start_ms: 0,
+            start_steps: String::new(),
+            reported: request.reported,
+        })
+        .await
     }
 
     /// Ends `machine` if it still works for job `id`, and gives what the job cost there: `most` if that is unknown, as the
@@ -449,43 +483,49 @@ impl<P: List> Dispatcher<P> {
         // The machine is known now; if this write fails, the sweep still finds it by its label.
         let _ = self.bookings.placed(&id, &machine.0).await;
         let start_ms = ms(self.clock.now().saturating_duration_since(starting));
-        let mut done = self.finish(id, machine, posted, request.size, limit, attempt).await;
-        done.over = over;
-        done.timing.start_ms = start_ms;
-        done.timing.start_steps = crate::provider::steps_text(&steps);
-        Ok(done)
+        let start_steps = crate::provider::steps_text(&steps);
+        let (size, reported) = (request.size, request.reported);
+        Ok(self.finish(Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, reported }).await)
     }
 
     /// Waits for job `id`'s report on `machine`, stops it and settles its booking. Machines that earlier attempts may have
     /// made are ended and paid too; if that fails the booking stays open for the sweep.
-    async fn finish(&self, id: String, machine: MachineId, posted: Posted, size: Size, limit: Duration, attempt: Attempt) -> Done {
+    ///
+    /// The job stays on the board until then: the sweep leaves its booking alone, and a job with its key doesn't take its
+    /// machine for one that still works.
+    async fn finish(&self, job: Started) -> Done {
+        let Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, reported } = job;
         let started = self.clock.unix();
         let waiting = self.clock.now();
         let report = posted.report(limit).await;
         let report_ms = ms(self.clock.now().saturating_duration_since(waiting));
         let settling = self.clock.now();
         let (log, dropped) = self.board.log(&id).unwrap_or_default();
-        self.board.forget(&id);
-        // Gone already: the price for the time mek saw it run, which is no less than it ran.
+        // The price for the time mek saw it run, which is no less than it ran.
         let seen = || size.cost(self.clock.unix().saturating_sub(started)).unwrap_or(Cents(u64::MAX));
+        let timing = Timing { start_ms, start_steps, report_ms, settle_ms: 0 };
+        let mut done = Done { id, machine, report, log, dropped, cost: seen(), over, timing };
+        let answered = done.report.is_some() && reported.is_some_and(|reported| reported.send(done.clone()).is_ok());
+        let (id, machine) = (&done.id, &done.machine);
         // `mek job` ends after its report and the machine removes itself; stopping is for one that didn't.
         let ended = if attempt == Attempt::Adopted {
             // Nothing here holds it for this job, so it may work for another by now.
-            self.ended(&id, &machine, size.cost(limit).unwrap_or(Cents(u64::MAX))).await
+            self.ended(id, machine, size.cost(limit).unwrap_or(Cents(u64::MAX))).await
         } else {
-            if let Some(holds) = report.as_ref().and_then(|r| r.output_base) {
-                self.provider.note_output_base(&machine, holds);
+            if let Some(holds) = done.report.as_ref().and_then(|r| r.output_base) {
+                self.provider.note_output_base(machine, holds);
             }
-            let _ = self.provider.stop(&machine).await;
-            Ok(self.provider.status(&machine).await.map_or_else(|_| seen(), |status| status.cost))
+            let _ = self.provider.stop(machine).await;
+            // Gone already: what mek saw.
+            Ok(self.provider.status(machine).await.map_or_else(|_| seen(), |status| status.cost))
         };
         let all = match ended {
-            Ok(cost) if attempt != Attempt::First => self.others(&id, &machine).await.map(|others| sum(cost, others)),
+            Ok(cost) if attempt != Attempt::First => self.others(id, machine).await.map(|others| sum(cost, others)),
             ended => ended,
         };
         let cost = match all {
             Ok(cost) => {
-                let _ = self.bookings.settle(&id, cost).await;
+                let _ = self.bookings.settle(id, cost).await;
                 cost
             }
             Err(error) => {
@@ -494,8 +534,13 @@ impl<P: List> Dispatcher<P> {
                 seen()
             }
         };
+        self.board.forget(id);
         let settle_ms = ms(self.clock.now().saturating_duration_since(settling));
-        Done { id, machine, report, log, dropped, cost, over: None, timing: Timing { report_ms, settle_ms, ..Timing::default() } }
+        if answered {
+            tracing::info!(booking = id, settle_ms, "ended a job's machine after its answer");
+        }
+        (done.cost, done.timing.settle_ms) = (cost, settle_ms);
+        done
     }
 }
 
@@ -569,7 +614,15 @@ mod tests {
             round: 0,
             parts: Vec::new(),
         };
-        Request { tenant: "tinkworks".to_owned(), job: "run1-test".to_owned(), size: Size::PERFORMANCE_2X, spec, pool: None, key: None }
+        Request {
+            tenant: "tinkworks".to_owned(),
+            job: "run1-test".to_owned(),
+            size: Size::PERFORMANCE_2X,
+            spec,
+            pool: None,
+            key: None,
+            reported: None,
+        }
     }
 
     fn passed() -> Report {
@@ -615,6 +668,62 @@ mod tests {
         assert!(w.board.spec(&done.id).is_none(), "the board forgets the job");
         let booked = w.bookings.get(&done.id).await.expect("store").expect("booked");
         assert_eq!((booked.closed, booked.cost, booked.machine), (true, Some(Cents(9)), Some(done.machine.0.clone())));
+    }
+
+    /// #408: the answer comes with the report, while the machine still stops. Until the booking is settled the job is
+    /// this mek's: a sweep leaves it alone, though its run has ended, and the same key gets a machine of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_is_told_before_the_machine_is_stopped_and_settled() {
+        let w = world(100).await;
+        w.provider.hold_stops();
+        let keyed = |reported| Request { key: Some("k".to_owned()), reported, ..request(600) };
+        let (reported, mut told) = oneshot::channel();
+        let d = w.dispatcher.clone();
+        let whole = tokio::spawn(async move { d.run(keyed(Some(reported))).await });
+        while w.provider.running().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let id = stable_id("tinkworks", "k");
+        assert!(told.try_recv().is_err(), "nothing is told before the report");
+        w.clock.advance(Duration::from_hours(1));
+        assert!(w.board.finish(&id, passed()));
+        let early = told.await.expect("told");
+        assert_eq!((&early.id, &early.report), (&id, &Some(passed())));
+        assert_eq!((early.cost, early.timing.settle_ms, early.timing.report_ms), (Cents(9), 0, 3_600_000));
+        assert_eq!(early.timing.start_steps, "create 0.00 s");
+        assert_eq!(w.provider.running(), vec![early.machine.clone()]);
+        assert!(!w.bookings.get(&id).await.expect("store").expect("booked").closed);
+
+        let ended = |jobs: Vec<String>| async { Ok(jobs.into_iter().map(|job| (job, RunState::Ended(None))).collect()) };
+        let swept = w.dispatcher.sweep(ended).await.expect("swept");
+        assert_eq!((swept.kept, swept.stopped.len(), swept.closed.len()), (1, 0, 0), "{swept:?}");
+        let d = w.dispatcher.clone();
+        let again = tokio::spawn(async move { d.run(keyed(None)).await });
+        while w.provider.running().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert!(w.board.finish("job00001", passed()), "a job of its own, not the machine that has reported");
+
+        w.provider.let_stops();
+        let done = whole.await.expect("joined").expect("dispatched");
+        assert_eq!((&done.id, &done.report, done.cost), (&early.id, &early.report, Cents(9)));
+        assert_eq!(again.await.expect("joined").expect("dispatched").id, "job00001");
+        assert_eq!(w.provider.running(), vec![]);
+        assert!(!w.board.has(&id), "the board forgets the job");
+        assert_eq!(w.bookings.get(&id).await.expect("store").expect("booked").cost, Some(Cents(9)));
+    }
+
+    /// A machine that never reported has no answer to hurry: it is told of only by the end.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_with_no_report_is_not_told_early() {
+        let w = world(100).await;
+        let (reported, told) = oneshot::channel();
+        let d = w.dispatcher.clone();
+        let whole = tokio::spawn(async move { d.run(Request { reported: Some(reported), ..request(60) }).await });
+        machine(&w, Duration::from_mins(6), None).await;
+        assert!(told.await.is_err());
+        assert_eq!(whole.await.expect("joined").expect("dispatched").report, None);
+        assert_eq!(w.provider.running(), vec![]);
     }
 
     #[tokio::test(start_paused = true)]
