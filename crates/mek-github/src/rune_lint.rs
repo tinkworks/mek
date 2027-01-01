@@ -11,6 +11,7 @@
 
 use crate::lock::findings;
 use crate::mirrored::Mirror;
+use crate::parser::Running;
 use crate::pipeline::{Context, digest, options_of};
 use mek_runs::{Answer, Inputs, Job, Kind, Outcome};
 use rune_a11y_lint::{Names, read_files, rules};
@@ -146,9 +147,9 @@ pub(crate) fn lint(root: &str, files: Vec<(PathBuf, String)>) -> Result<Answer, 
     Answer::new(outcome, value, &findings(&[("Notes", &notes), ("Findings", &lines)]))
 }
 
-/// The files at `wanted` (path from the root, blob id) read from the mirror, then [`lint`] within the limit on a parse
+/// The files at `wanted` (path from the root, blob id) read from the mirror, then [`lint`] within the limits on a parse
 /// ([`crate::parser`]). Blocks.
-fn read_and_lint(mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Result<Answer, mek_runs::Error> {
+fn read_and_lint(running: &Running, mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Result<Answer, mek_runs::Error> {
     let mut files = Vec::with_capacity(wanted.len());
     let mut total = 0usize;
     for some in wanted.chunks(AT_ONCE) {
@@ -172,7 +173,7 @@ fn read_and_lint(mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Re
             files.push((path.clone(), bytes));
         }
     }
-    crate::parser::a11y(root, files).or_else(|unjudged| unchecked(unjudged.why()))
+    crate::parser::a11y(running, root, files).or_else(|unjudged| unchecked(unjudged.why()))
 }
 
 /// Runs `work` on a thread of its own, as one of at most the permits of `limit`, and waits at most `wait` for a permit
@@ -248,7 +249,9 @@ impl Context<'_> {
             } else if wanted.len() > MAX_FILES {
                 unchecked(format!("there are over {MAX_FILES} `.rs` files, the most mek reads for one call"))
             } else {
-                limited(&PARSING, TIME_LIMIT, move || read_and_lint(&mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
+                let running = Running::default();
+                let _ends = running.ends_with_run();
+                limited(&PARSING, TIME_LIMIT, move || read_and_lint(&running, &mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
             }
         } else {
             neutral("No mirror", &["mek keeps no mirror of this repository, and doesn't read its files one by one.".to_owned()])

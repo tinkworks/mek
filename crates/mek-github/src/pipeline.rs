@@ -2782,6 +2782,8 @@ impl Context<'_> {
         // Whether the mirror failed, which says nothing of the code.
         let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let broke = Arc::clone(&unread);
+        let running = crate::parser::Running::default();
+        let _ends = running.ends_with_run();
         let work = tokio::task::spawn_blocking(move || -> Result<Answer, crate::parser::Unjudged> {
             let _turn = turn;
             // Every byte read for this call, held files read later too, counts towards one limit.
@@ -2824,7 +2826,7 @@ impl Context<'_> {
                     paths.iter().filter_map(|path| ids.get(path).map(|id| (path.clone(), id.clone()))).collect();
                 read(&wanted)
             };
-            crate::parser::nagz(merge, &mut load, allow)
+            crate::parser::nagz(&running, merge, &mut load, allow)
         });
         let done = work.await;
         let unread = unread.load(std::sync::atomic::Ordering::Relaxed);

@@ -1,35 +1,51 @@
-//! The size limit of a parse. A syntax tree is many times larger than its text, by a factor that depends on the text,
+//! The size and time limits of a parse. A syntax tree is many times larger than its text, by a factor that depends on the text,
 //! so a limit on bytes doesn't bound what a parse takes. `nagz()` and `a11yLint()` therefore parse in a process of their
-//! own, this same binary started as `mek __parse`, which ends itself once it holds more than `MOST_MIB`. What was being
-//! judged then has no answer, and its job says so and doesn't pass.
+//! own, this same binary started as `mek __parse`, which ends itself once it is past one of its [`Limits`]. What was being
+//! judged then has no answer, and its job says so and doesn't pass. The server ends it too when the run is dropped.
 //!
 //! The server sends the files and the process sends back the answer, with one question in between when nagz asks for a
 //! file that mek holds back. Each message is a frame: eight bytes of length, then the bytes. The process gets none of the
 //! server's environment, so none of its secrets.
 
 use crate::nagz::{Load, Merge};
+use mek_core::clock::lock;
 use mek_runs::{Answer, Outcome};
 use serde_json::{Value, json};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The first argument that makes `mek` the process that parses. It is no command of `mek`'s: only the server starts it.
 const ARGUMENT: &str = "__parse";
 
-/// The most memory one parse may hold, in MiB: half of the server's machine (fly.toml). mek's own 8.2 MiB of Rust takes
-/// 70 MB on one thread (peak resident size of an example that calls `nagz::lint` on this repository's files, release build
-/// on a Mac, 2027-01-01).
-const MOST_MIB: u64 = 512;
+/// What one parse may take.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Memory, in MiB.
+    pub mib: u64,
+    /// Processor time, of all its threads together. What says that the files are too much is this and not the time on the
+    /// clock: the server's one shared core may be busy or slowed down, and that is no fault of the files.
+    pub work: Duration,
+    /// Time on the clock. Past it the process ends so that the next parse gets its turn, and nobody knows of the files.
+    pub wait: Duration,
+}
 
-/// How often the process looks at what it holds. It may pass the limit by what it takes between two looks.
+/// Half the memory of the server's machine (fly.toml), and times under the minute that the next parse waits for its turn
+/// (`rune_lint::turn`). mek's own 8.2 MiB of Rust takes 70 MB on one thread (peak resident size of an example that calls
+/// `nagz::lint` on this repository's files, release build on a Mac, 2027-01-01).
+pub const LIMITS: Limits = Limits { mib: 512, work: Duration::from_secs(45), wait: Duration::from_secs(55) };
+
+/// How often the process looks at what it took. It may pass a limit by what it takes between two looks.
 const EVERY: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 5 } else { 50 });
 
-/// The codes the process exits with when it held too much, and when it couldn't tell.
+/// The codes the process exits with when it held too much, when it couldn't tell, when it worked too long and when the
+/// clock ran out.
 const OVER: u8 = 86;
 const UNWATCHED: u8 = 87;
+const LONG: u8 = 88;
+const LATE: u8 = 89;
 
 /// The stack of the thread that judges: a11yLint's reader lets through code nested 2,000 levels deep. Only what is used
 /// takes memory.
@@ -54,14 +70,14 @@ pub fn child() -> Option<u8> {
     if args.next()? != ARGUMENT {
         return None;
     }
-    let most = args.next().and_then(|mib| mib.to_str()?.parse::<u64>().ok()).and_then(|mib| mib.checked_mul(1 << 20));
-    let Some(most) = most else { return Some(UNWATCHED) };
+    let began = Instant::now();
+    let Some(limits) = limits_of(args) else { return Some(UNWATCHED) };
     // Should the machine itself run out first, the system ends this process and not the server.
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
-    if let Err(code) = look(most) {
+    if let Err(code) = look(limits, began) {
         return Some(code);
     }
-    let watching = std::thread::Builder::new().name("parse-size".to_owned()).spawn(move || watch(most));
+    let watching = std::thread::Builder::new().name("parse-limits".to_owned()).spawn(move || watch(limits, began));
     if watching.is_err() {
         return Some(UNWATCHED);
     }
@@ -70,11 +86,22 @@ pub fn child() -> Option<u8> {
     Some(u8::from(!matches!(judged, Ok(Ok(Ok(()))))))
 }
 
-/// Ends the process once it holds more than `most` bytes, or when the server that started it is gone.
-fn watch(most: u64) -> ! {
+/// [`Limits`] as the arguments of the process, and back.
+fn arguments(limits: Limits) -> [String; 3] {
+    [limits.mib.to_string(), limits.work.as_millis().to_string(), limits.wait.as_millis().to_string()]
+}
+
+fn limits_of(args: impl Iterator<Item = std::ffi::OsString>) -> Option<Limits> {
+    let numbers: Vec<u64> = args.map(|arg| arg.to_str()?.parse().ok()).collect::<Option<_>>()?;
+    let [mib, work, wait] = numbers[..] else { return None };
+    Some(Limits { mib, work: Duration::from_millis(work), wait: Duration::from_millis(wait) })
+}
+
+/// Ends the process once it is past one of `limits`, or when the server that started it is gone.
+fn watch(limits: Limits, began: Instant) -> ! {
     let parent = std::os::unix::process::parent_id();
     loop {
-        if let Err(code) = look(most) {
+        if let Err(code) = look(limits, began) {
             std::process::exit(i32::from(code));
         }
         if std::os::unix::process::parent_id() != parent {
@@ -85,27 +112,48 @@ fn watch(most: u64) -> ! {
     }
 }
 
-/// The code to exit with when the process holds more than `most` bytes, or can't tell.
-fn look(most: u64) -> Result<(), u8> {
-    match held() {
-        Some(bytes) if bytes <= most => Ok(()),
-        Some(_) => Err(OVER),
-        None => Err(UNWATCHED),
+/// The code to exit with when the process, which `began` then, is past one of `limits` or can't tell.
+fn look(limits: Limits, began: Instant) -> Result<(), u8> {
+    let (held, worked) = taken().ok_or(UNWATCHED)?;
+    if held > limits.mib.saturating_mul(1 << 20) {
+        Err(OVER)
+    } else if worked > limits.work {
+        Err(LONG)
+    } else if began.elapsed() > limits.wait {
+        Err(LATE)
+    } else {
+        Ok(())
     }
 }
 
-/// The most bytes of memory this process has held.
+/// The most bytes of memory this process has held, and the processor time it has used.
 #[cfg(target_os = "linux")]
-fn held() -> Option<u64> {
-    peak_of(&std::fs::read_to_string("/proc/self/status").ok()?)
+fn taken() -> Option<(u64, Duration)> {
+    let held = peak_of(&std::fs::read_to_string("/proc/self/status").ok()?)?;
+    Some((held, worked_of(&std::fs::read_to_string("/proc/self/stat").ok()?)?))
 }
 
-/// The bytes of memory this process holds. For a server on a developer's Mac.
+/// The bytes of memory this process holds, and the processor time it has used. For a server on a developer's Mac.
 #[cfg(not(target_os = "linux"))]
-fn held() -> Option<u64> {
+fn taken() -> Option<(u64, Duration)> {
     #[expect(clippy::disallowed_methods, reason = "no safe call says it here, and only a developer's server runs this")]
-    let out = Command::new("/bin/ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().ok()?;
-    String::from_utf8(out.stdout).ok()?.trim().parse::<u64>().ok()?.checked_mul(1 << 10)
+    let out = Command::new("/bin/ps").args(["-o", "rss=", "-o", "time=", "-p", &std::process::id().to_string()]).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let (held, worked) = text.trim().split_once(' ')?;
+    // `12:03.45`: minutes and seconds.
+    let (minutes, seconds) = worked.trim().split_once(':')?;
+    let worked = minutes.parse::<u32>().ok().and_then(|n| Duration::from_mins(1).checked_mul(n))?;
+    let worked = worked.checked_add(Duration::try_from_secs_f64(seconds.parse().ok()?).ok()?)?;
+    Some((held.parse::<u64>().ok()?.checked_mul(1 << 10)?, worked))
+}
+
+/// The processor time, in the program and in the system, in the text of `/proc/self/stat`: its 14th and 15th fields, in
+/// hundredths of a second. The second field is the program's name, in parentheses, and may hold any character.
+#[cfg(any(test, target_os = "linux"))]
+fn worked_of(stat: &str) -> Option<Duration> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let mut ticks = || fields.next()?.parse::<u64>().ok();
+    Some(Duration::from_millis(ticks()?.checked_add(ticks()?)?.checked_mul(10)?))
 }
 
 /// The peak in the text of `/proc/self/status`, in bytes.
@@ -118,7 +166,7 @@ fn peak_of(status: &str) -> Option<u64> {
 /// Why nothing was judged.
 #[derive(Debug)]
 pub enum Unjudged {
-    /// The files: over the limit, or refused. Another attempt ends the same.
+    /// The files: over a limit, or refused. Another attempt ends the same.
     Files(String),
     /// The process didn't start, or stopped by itself: it says nothing of the files.
     Stopped(String),
@@ -251,63 +299,112 @@ fn ask(
     }
 }
 
-/// A started process, ended and waited for when it is dropped.
-struct Started(Child);
+/// The process of one call, for the run that waits for it: the run may be dropped while the parse goes on.
+#[derive(Clone, Default)]
+pub(crate) struct Running(Arc<Mutex<Process>>);
 
-impl Started {
-    /// Ends it if it still runs, and gives how it ended.
-    fn end(&mut self) -> Option<std::process::ExitStatus> {
-        let _ = self.0.kill();
-        self.0.wait().ok()
+#[derive(Default)]
+struct Process {
+    child: Option<Child>,
+    /// The run was dropped: nothing starts any more.
+    dropped: bool,
+}
+
+/// Ends the process of [`Running`] when it is dropped, with the run that holds it.
+pub(crate) struct EndsWithRun(Running);
+
+impl Drop for EndsWithRun {
+    fn drop(&mut self) {
+        let mut process = lock(&self.0.0);
+        process.dropped = true;
+        // Whoever reads from it waits for it.
+        if let Some(child) = &mut process.child {
+            let _ = child.kill();
+        }
     }
 }
 
-impl Drop for Started {
+impl Running {
+    pub(crate) fn ends_with_run(&self) -> EndsWithRun {
+        EndsWithRun(self.clone())
+    }
+
+    fn start(&self, command: &mut Command) -> io::Result<Started<'_>> {
+        let mut process = lock(&self.0);
+        if process.dropped {
+            return Err(io::Error::other("nobody waits for its answer"));
+        }
+        let mut child = command.spawn()?;
+        let pipes = (child.stdin.take(), child.stdout.take());
+        process.child = Some(child);
+        let ends = Ends(self);
+        drop(process);
+        let (Some(input), Some(output)) = pipes else { return Err(io::Error::other("it has no pipes")) };
+        Ok((input, output, ends))
+    }
+}
+
+/// What a started process reads from and writes to, and what ends it.
+type Started<'a> = (std::process::ChildStdin, std::process::ChildStdout, Ends<'a>);
+
+/// A started process, ended and waited for when it is dropped.
+struct Ends<'a>(&'a Running);
+
+impl Ends<'_> {
+    /// Ends it if it still runs, and gives how it ended.
+    fn end(&self) -> Option<std::process::ExitStatus> {
+        let mut child = lock(&self.0.0).child.take()?;
+        let _ = child.kill();
+        child.wait().ok()
+    }
+}
+
+impl Drop for Ends<'_> {
     fn drop(&mut self) {
         self.end();
     }
 }
 
-/// Whether a process whose pipe gave `error` and that ended with `status` held too much: it said so, or the system ended
-/// it, which it does when the machine has no memory left.
-fn held_too_much(status: std::process::ExitStatus, error: &io::Error) -> bool {
-    use std::os::unix::process::ExitStatusExt as _;
-    const KILLED: i32 = 9;
-    let gone = matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe);
-    status.code() == Some(i32::from(OVER)) || (gone && status.signal() == Some(KILLED))
+/// Why nothing was judged when the process exited with `code` within `limits`. Only its own word says that it is the files:
+/// the system may end a process that holds little.
+fn unjudged(code: Option<i32>, limits: Limits) -> Unjudged {
+    let is = |known: u8| code == Some(i32::from(known));
+    if is(OVER) {
+        let most = limits.mib;
+        Unjudged::Files(format!("nothing was judged: parsing these files takes more than {most} MiB of memory, the most mek gives one run"))
+    } else if is(LONG) {
+        let most = limits.work.as_secs_f64();
+        Unjudged::Files(format!(
+            "nothing was judged: checking these files takes more than {most} s of processor time, the most mek gives one run"
+        ))
+    } else if is(LATE) {
+        Unjudged::Stopped("nothing was judged: mek was too busy to check these files in time".to_owned())
+    } else {
+        Unjudged::Stopped("nothing was judged: the process that parses stopped before its answer".to_owned())
+    }
 }
 
-/// [`ask`]s a process of `program`, which may hold `most` MiB.
+/// [`ask`]s a process of `program`, which has `limits`.
 fn ask_process(
-    program: &Path,
-    most: u64,
+    (program, limits, running): (&Path, Limits, &Running),
     question: &Value,
     files: impl Iterator<Item = Vec<u8>>,
     load: &mut Load<'_>,
 ) -> Result<Answer, Unjudged> {
-    let stopped = |why: &str| Unjudged::Stopped(why.to_owned());
-    #[expect(clippy::disallowed_methods, reason = "only a process's memory can be bounded and given back, whatever it parses")]
+    #[expect(clippy::disallowed_methods, reason = "only a process can be bounded and ended, whatever it parses")]
     let mut command = Command::new(program);
-    command.arg(ARGUMENT).arg(most.to_string()).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut started = command.spawn().map(Started).map_err(|error| {
+    command.arg(ARGUMENT).args(arguments(limits)).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped());
+    let (input, output, process) = running.start(&mut command).map_err(|error| {
         tracing::error!(%error, "the process that parses didn't start");
-        stopped("nothing was judged: mek couldn't start the process that parses")
+        Unjudged::Stopped("nothing was judged: mek couldn't start the process that parses".to_owned())
     })?;
-    let (Some(input), Some(output)) = (started.0.stdin.take(), started.0.stdout.take()) else {
-        return Err(stopped("nothing was judged: mek couldn't reach the process that parses"));
-    };
     match ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files, load) {
         Ok(answer) => Ok(answer),
         Err(Stopped::Said(why)) => Err(Unjudged::Files(why)),
         Err(Stopped::Broke(error)) => {
-            let status = started.end();
-            if status.is_some_and(|status| held_too_much(status, &error)) {
-                return Err(Unjudged::Files(format!(
-                    "nothing was judged: parsing these files takes more than {most} MiB of memory, the most mek gives one run"
-                )));
-            }
+            let status = process.end();
             tracing::warn!(?status, %error, "the process that parses stopped");
-            Err(stopped("nothing was judged: the process that parses stopped before its answer"))
+            Err(unjudged(status.and_then(|status| status.code()), limits))
         }
     }
 }
@@ -333,27 +430,34 @@ fn nagz_question(merge: Merge, allow_warnings: bool) -> (Value, impl Iterator<It
     (question, bytes.into_iter())
 }
 
-/// `nagz()`'s answer for `merge`, within the limit. Blocks.
-pub(crate) fn nagz(merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, Unjudged> {
+/// `nagz()`'s answer for `merge`, within the limits. Blocks.
+pub(crate) fn nagz(running: &Running, merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, Unjudged> {
     let Some(program) = PROGRAM.get() else { return nagz_here(merge, load, allow_warnings).map_err(Unjudged::Files) };
     let (question, files) = nagz_question(merge, allow_warnings);
-    ask_process(program, MOST_MIB, &question, files, load)
+    ask_process((program, LIMITS, running), &question, files, load)
 }
 
-/// `a11yLint()`'s answer for `files`, each with its path from `root`, within the limit. Blocks.
-pub(crate) fn a11y(root: &str, files: Vec<(String, Vec<u8>)>) -> Result<Answer, Unjudged> {
+/// `a11yLint()`'s answer for `files`, each with its path from `root`, within the limits. Blocks.
+pub(crate) fn a11y(running: &Running, root: &str, files: Vec<(String, Vec<u8>)>) -> Result<Answer, Unjudged> {
     let Some(program) = PROGRAM.get() else { return rune(root, files).map_err(Unjudged::Files) };
     let (paths, bytes): (Vec<String>, Vec<Vec<u8>>) = files.into_iter().unzip();
     let none = &mut |_: &[String]| Err("a11yLint asks for no file".to_owned());
-    ask_process(program, MOST_MIB, &json!({"root": root, "files": paths}), bytes.into_iter(), none)
+    ask_process((program, LIMITS, running), &json!({"root": root, "files": paths}), bytes.into_iter(), none)
 }
 
-/// `nagz()`'s answer for `files` from a process of `program` that may hold `most` MiB, for the e2e suite, which has the
-/// binary.
+/// `nagz()`'s answer for `files` from a process of `program` with `limits`, for the e2e suite, which has the binary.
 #[cfg(any(test, feature = "fake"))]
-pub fn nagz_by(program: &Path, most: u64, files: Vec<(String, Vec<u8>)>) -> Result<Answer, Unjudged> {
-    let (question, files) = nagz_question(Merge { files, ..Merge::default() }, false);
-    ask_process(program, most, &question, files, &mut |_: &[String]| Err("nothing is held".to_owned()))
+pub fn nagz_by(program: &Path, limits: Limits, files: Vec<(String, Vec<u8>)>) -> Result<Answer, Unjudged> {
+    let (paths, bytes): (Vec<String>, Vec<Vec<u8>>) = files.into_iter().unzip();
+    nagz_sent(program, limits, &paths, bytes.into_iter())
+}
+
+/// [`nagz_by`], with the files' `bytes` made as they are sent.
+#[cfg(any(test, feature = "fake"))]
+pub fn nagz_sent(program: &Path, limits: Limits, paths: &[String], bytes: impl Iterator<Item = Vec<u8>>) -> Result<Answer, Unjudged> {
+    let question = json!({"files": paths, "held": [], "links": [], "submodules": [], "allowWarnings": false});
+    let none = &mut |_: &[String]| Err("nothing is held".to_owned());
+    ask_process((program, limits, &Running::default()), &question, bytes, none)
 }
 
 #[cfg(test)]
@@ -432,21 +536,58 @@ mod tests {
 
     #[test]
     fn a_program_that_cannot_start_judges_nothing() {
-        let why = nagz_by(Path::new("/nonexistent/mek"), 1, Vec::new()).expect_err("no program");
+        let why = nagz_by(Path::new("/nonexistent/mek"), LIMITS, Vec::new()).expect_err("no program");
         assert!(matches!(&why, Unjudged::Stopped(why) if why.contains("couldn't start")), "{why:?}");
     }
 
     /// Only an end that the files caused is one that another attempt can't change.
     #[test]
-    fn over_the_limit_is_told_from_a_process_that_stopped() {
-        use std::os::unix::process::ExitStatusExt as _;
-        let status = std::process::ExitStatus::from_raw;
-        let (gone, nonsense) = (io::Error::from(io::ErrorKind::UnexpectedEof), wrong("no answer"));
-        assert!(held_too_much(status(i32::from(OVER) << 8), &gone));
-        assert!(held_too_much(status(9), &gone), "the system ended it");
-        assert!(!held_too_much(status(9), &nonsense), "mek ended it");
-        assert!(!held_too_much(status(i32::from(UNWATCHED) << 8), &gone));
-        assert!(!held_too_much(status(1 << 8), &gone));
+    fn over_a_limit_is_told_from_a_process_that_stopped() {
+        let files = |code: Option<i32>| matches!(unjudged(code, LIMITS), Unjudged::Files(_));
+        assert!(files(Some(i32::from(OVER))) && files(Some(i32::from(LONG))));
+        // `None`: a signal ended it, the server's or the system's.
+        for code in [None, Some(1), Some(i32::from(UNWATCHED)), Some(i32::from(LATE))] {
+            assert!(!files(code), "{code:?}");
+        }
+        assert!(unjudged(Some(i32::from(LONG)), LIMITS).why().contains("more than 45 s"));
+    }
+
+    #[test]
+    fn the_limits_go_through_the_arguments() {
+        let back = limits_of(arguments(LIMITS).into_iter().map(Into::into)).expect("limits");
+        assert_eq!((back.mib, back.work, back.wait), (LIMITS.mib, LIMITS.work, LIMITS.wait));
+        assert!(limits_of(["1", "2"].into_iter().map(Into::into)).is_none());
+        assert!(limits_of(["1", "2", "x"].into_iter().map(Into::into)).is_none());
+    }
+
+    /// A program that says nothing and waits, as a long parse does, ends with the run.
+    #[test]
+    fn the_process_ends_when_its_run_is_dropped() {
+        let running = Running::default();
+        let run = running.ends_with_run();
+        #[expect(clippy::disallowed_methods, reason = "a process to end")]
+        let mut waits = Command::new("/bin/cat");
+        waits.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let (input, mut output, process) = running.start(&mut waits).expect("started");
+        drop(run);
+        // The end of what it writes, with its input still open.
+        assert_eq!(output.read_to_end(&mut Vec::new()).expect("its end"), 0);
+        assert_eq!(process.end().expect("waited for").code(), None, "a signal ended it");
+        drop(input);
+        assert!(running.start(&mut waits).is_err(), "nothing starts for a run that is gone");
+    }
+
+    #[test]
+    fn the_time_is_read_from_the_stat_file() {
+        assert_eq!(worked_of("7 (a) b) S 1 2 3 4 5 6 7 8 9 10 150 25 9 9"), Some(Duration::from_millis(1_750)));
+        assert_eq!(worked_of("7 (mek) S 1 2"), None);
+    }
+
+    /// Of this process, on whatever system the test runs.
+    #[test]
+    fn a_process_can_tell_what_it_took() {
+        let (held, _) = taken().expect("what it took");
+        assert!(held > 1 << 20, "{held}");
     }
 
     #[test]

@@ -1439,20 +1439,38 @@ fn mek_bin() -> std::path::PathBuf {
     if bin.is_absolute() { bin.to_path_buf() } else { std::env::current_dir().expect("cwd").join(bin) }
 }
 
-/// The process that parses gives the answer within its limit, and over it says that nothing was judged.
+/// The process that parses gives the answer within its limits. Past one, which it looks for while it is at work, it says
+/// that nothing was judged.
 #[test]
-fn a_parse_has_a_size_limit() {
-    let files = || {
-        let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-        [("Cargo.toml", manifest), ("src/lib.rs", "pub fn f() -> u8 {\n    1\n}\n")]
-            .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
-            .to_vec()
-    };
-    let within = mek_github::parser::nagz_by(&mek_bin(), 512, files()).expect("an answer");
+fn a_parse_has_a_size_and_a_time_limit() {
+    use mek_github::parser::{LIMITS, Limits, Unjudged, nagz_by, nagz_sent};
+    let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let files = [("Cargo.toml", manifest), ("src/lib.rs", "pub fn f() -> u8 {\n    1\n}\n")]
+        .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
+        .to_vec();
+    let within = nagz_by(&mek_bin(), LIMITS, files).expect("an answer");
     assert_eq!((within.outcome, &within.value["title"]), (mek_runs::Outcome::Passed, &serde_json::json!("No findings")));
-    let over = mek_github::parser::nagz_by(&mek_bin(), 1, files()).expect_err("over the limit");
-    let mek_github::parser::Unjudged::Files(why) = over else { panic!("another attempt would end the same: {over:?}") };
-    assert!(why.contains("nothing was judged") && why.contains("more than 1 MiB"), "{why}");
+
+    // It reads files until it is past the limit: no time is waited for.
+    let past = |limits: Limits| {
+        let paths: Vec<String> = (0..2_000).map(|n| format!("{n}.rs")).collect();
+        let mut sent = 0;
+        let bytes = paths.iter().map(|_| {
+            sent += 1;
+            vec![b' '; 1 << 20]
+        });
+        let why = nagz_sent(&mek_bin(), limits, &paths, bytes).expect_err("past a limit");
+        // More than a pipe holds: it was at work, and its first look was within the limits.
+        assert!((3..2_000).contains(&sent), "{sent} files sent: {why:?}");
+        why
+    };
+    let size = past(Limits { mib: 64, ..LIMITS });
+    assert!(matches!(&size, Unjudged::Files(why) if why.contains("more than 64 MiB")), "{size:?}");
+    let work = past(Limits { mib: 4_096, work: Duration::from_millis(60), ..LIMITS });
+    assert!(matches!(&work, Unjudged::Files(why) if why.contains("more than 0.06 s of processor time")), "{work:?}");
+    // The clock says nothing of the files.
+    let wait = past(Limits { mib: 4_096, wait: Duration::from_millis(60), ..LIMITS });
+    assert!(matches!(&wait, Unjudged::Stopped(why) if why.contains("too busy")), "{wait:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
