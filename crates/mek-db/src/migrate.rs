@@ -67,6 +67,7 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(36, "account_grants", "000036_account_grants"),
     migration!(37, "local_pull_signature", "000037_local_pull_signature"),
     migration!(38, "agents", "000038_agents"),
+    migration!(39, "box_runs", "000039_box_runs"),
     migration!(41, "issues", "000041_issues"),
 ];
 

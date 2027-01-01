@@ -214,6 +214,17 @@ pub(crate) fn accounts_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_accounts:
     Ok(Arc::new(mek_accounts::MemStore::new()))
 }
 
+/// Where box runs are kept for the next mek (`mek_server::boxes::runs`): Postgres, or `None` without a database, where
+/// there is no other mek to hand over to. It connects only when a run starts or ends and when mek starts or stops.
+pub(crate) fn box_runs(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_server::boxes::runs::BoxRuns>>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Some(Arc::new(mek_server::boxes::PgBoxRuns::new(p))));
+    }
+    Ok(None)
+}
+
 /// Where strangers' requests are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on a
 /// restart). It connects only when a request is sent or read.
 pub(crate) fn requests_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_server::requests::Requests>> {

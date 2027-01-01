@@ -22,6 +22,8 @@ pub struct Board {
     seats: Mutex<HashMap<String, String>>,
     /// The reused machines this mek started for no job ([`Board::spare`]).
     spares: Mutex<std::collections::HashSet<String>>,
+    /// The logs an earlier mek handed over, by job, until the job is posted here ([`Board::keep_log`]).
+    kept: Mutex<HashMap<String, Vec<u8>>>,
     /// Told whenever a job's log grows or its report comes, for a reader that follows a log (a box run, #279).
     changed: tokio::sync::Notify,
 }
@@ -65,15 +67,40 @@ impl Posted {
 impl Board {
     /// A board whose tokens are HMACs under `secret`.
     pub fn new(secret: Vec<u8>) -> Self {
-        Board { secret, jobs: Mutex::default(), seats: Mutex::default(), spares: Mutex::default(), changed: tokio::sync::Notify::new() }
+        Board {
+            secret,
+            jobs: Mutex::default(),
+            seats: Mutex::default(),
+            spares: Mutex::default(),
+            kept: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+        }
     }
 
     /// Posts `spec` for a machine to take, replacing a job with the same id.
     pub fn post(&self, spec: Spec) -> Posted {
         let token = job::token(&self.secret, &spec.id);
         let (tx, rx) = watch::channel(None);
-        lock(&self.jobs).insert(spec.id.clone(), Entry { spec, log: Vec::new(), dropped: 0, report: tx });
+        let log = self.take_kept(&spec.id).unwrap_or_default();
+        lock(&self.jobs).insert(spec.id.clone(), Entry { spec, log, dropped: 0, report: tx });
         Posted { token, report: rx }
+    }
+
+    /// Keeps `log`, what an earlier mek had of job `id`'s, for when the job is posted here: what its machine sends next
+    /// goes after it.
+    pub fn keep_log(&self, id: &str, log: Vec<u8>) {
+        lock(&self.kept).insert(id.to_owned(), log);
+    }
+
+    /// Takes back what [`Board::keep_log`] kept for job `id`, if the job wasn't posted since.
+    pub fn take_kept(&self, id: &str) -> Option<Vec<u8>> {
+        lock(&self.kept).remove(id)
+    }
+
+    /// Job `id`'s log so far, whether the job is posted here or only its log is kept.
+    pub fn log_so_far(&self, id: &str) -> Option<Vec<u8>> {
+        let posted = self.log(id).map(|(log, _)| log);
+        posted.or_else(|| lock(&self.kept).get(id).cloned())
     }
 
     /// Whether `presented` is job `id`'s token and the job is here. The token is checked first, in constant

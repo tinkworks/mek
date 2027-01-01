@@ -445,7 +445,7 @@ Measure first, then decide: whether mek's own server should sleep when nothing h
 
 Besides the language's own objects, these names are all a program can reach: no network, files,
 environment or imports. No function takes a version, a URL, a secret or a shell command.
-Of the table's functions, `checkUnsafe`, `verify`, `dependencyPolicy`, `unusedDependencies` and
+Of the table's functions, `checkUnsafe`, `dependencyPolicy`, `unusedDependencies` and
 `publicApi` are not built yet: a pipeline can't call them.
 
 | Function | Does | With |
@@ -475,7 +475,7 @@ Of the table's functions, `checkUnsafe`, `verify`, `dependencyPolicy`, `unusedDe
 | `shellTest({ paths, exclude, excludeFile, firstFile })` | the shell scripts' own tests, each run with `bash` from the root (`scripts/*.test.sh`, or the globs `paths` names, `**` across directories), less those `exclude`'s globs match or the file `excludeFile` lists; none matching fails. Those the file `firstFile` lists start first. A script that says `# needs:` a tool the machine lacks fails ([both](machines.md#shell-script-tests)); the lint is `shellLint`. Its machine, any machine, has the `.git` such tests read (`git ls-files`, `git archive`): the commit fetched with `git fetch --depth=1`, so it takes no slot ([machines.md](machines.md#git-on-every-machine)) | pinned in mek's image |
 | `together({ checks })` | runs 1 to 16 quick checks on one machine, each a job of its own ([below](#several-checks-on-one-machine-together)) | what the checks need |
 | `checkUnsafe()` | `unsafe` only in the crates the repository lists as boundaries | no machine |
-| `verify({ check })` | `check` is `"tla"` (tlala on the specs) or `"loom"` (the `cfg(loom)` tests); nothing else, and no default | the pinned `tlala`; the toolchain |
+| `verify({ check })` | `check` is `"tla"` or `"loom"`; nothing else, and no default. `"tla"`: tlala on each `<Spec>.cfg` in `docs/verification/` (a config with a second name, such as `<Spec>.liveness.cfg`, runs by hand); a violation is red, with tlala's trace in the log. `"loom"`: the `loom_tests` of every package that depends on loom, under `--cfg loom`, on a clean machine. Nothing to check is no pass | the pinned `tlala`; the toolchain |
 | `dependencyPolicy()`, `unusedDependencies()`, `publicApi()` | cargo-deny, cargo-shear, cargo-semver-checks | pinned in mek's image |
 
 All but `plan` and `together` also take `when`, `report` and `advisory`; each of `together`'s checks takes its own. `change` is data: the pull request's number, commits and labels.

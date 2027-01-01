@@ -34,6 +34,32 @@ mek box run --size 16x-64gb --limit 45m -- cargo build --release
 5. The command line follows the log with `GET /api/v1/box/runs/{id}/log?from=N`, which waits up to
    8 s for more, and exits with the command's code (125 when the end is unknown).
 
+## Over a deploy
+
+A run goes on while mek is replaced ([#387](https://github.com/tinkworks/mek/issues/387)): its machine works on, `mek job`
+keeps the log and the report until a mek takes them (3 minutes), and `mek box run` asks again for up to 5 minutes.
+Postgres has a row for each run (`mek_box_run`): what was asked for, the log as the stopping mek hands it over, the
+machine's report, kept before the machine is told it was taken, and how the run ended. The next mek reads the rows once
+[it may act](hosting.md#handover), takes the machine over under the same booking and answers the follower from the byte it
+was at; until then it answers 503, not `no_run`.
+
+- **A command never runs twice.** A run whose machine ended with no report taken ends as `none` (exit 125). One that had
+  no machine yet starts after the deploy, if it was asked for less than 10 minutes before.
+- **A mek that crashes** hands no log over: the output so far is lost, which the command line says, and the run goes on
+  when the same machine starts mek again. Another machine waits 3 minutes before it takes over, as long as `mek job`
+  waits, so the run may then end with no result.
+- **What is stored** is masked first, by what masks a job's log ([machines.md](machines.md)). The output is masked in
+  place, a `*` for each byte of a secret, so the follower goes on at the same byte. Until a deploy a developer sees their own
+  output as it is; what they read from the mek after it has stars for what came before, also for the word and the rest
+  of the line that the deploy cut, as either may be part of a secret. Output that erk can't scan, or that mek has no
+  time for (1.5 s when a report comes or mek stops), is stored as stars.
+- **A command that may hold a secret isn't stored at all.** Its run goes on over a deploy, but one that had no machine yet
+  doesn't start after it.
+- **For how long**: the command until the run ends, and its output until an hour after, dropped
+  when the next run starts or the next mek does, never on a timer. A mek that takes over reads at most 64 MiB of ended
+  runs' output, the latest first; it doesn't know the ended runs beyond that.
+- Without a database nothing is kept, and a restart still loses the runs.
+
 ## Network tiers
 
 `mek box run --net <tier>` (#288), `full` by default (the owner's decision on #279):
@@ -110,7 +136,7 @@ through the daemon's blob routes, scanned with erk as the daemon's are; a box to
 each tenant's monthly box limit is in mek's database ([hosting.md](hosting.md#monthly-limits)). A
 volume is booked every month whether or not it is used: 100 GB is $15.
 
-Not yet: a box per developer (today a repository's developers share its box, one run at a time), remote execution for Bazel (#264), stopping a run with Ctrl-C, and a run that outlives a mek restart (#387): runs are followed in mek's memory, so a deploy while one runs loses its log (the command line says so; run it again).
+Not yet: a box per developer (today a repository's developers share its box, one run at a time), remote execution for Bazel (#264), and stopping a run with Ctrl-C.
 
 ## Measured
 
@@ -129,6 +155,6 @@ command alone on the machine.
 
 Around the command: the machine's start took 1.1 to 4.5 s when one was free and 9.6 to 14.4 s when mek waited for
 one; the source 14.5 s the first time on a volume and about 0.5 s after; the diff, upload and booking 1 to 2.5 s
-together. A deploy while a run went on cut three runs (2¢ lost), which is the restart gap above. That the job user
+together. A deploy while a run went on cut three runs (2¢ lost), which is the gap that [#387](#over-a-deploy) closed since. That the job user
 can't reach Fly's private network was not settled: a route check from inside the job only answered "Permission
 denied".

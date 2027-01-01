@@ -64,6 +64,7 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
         ],
     ),
     ("textLint", &["tools"]),
+    ("verify", &["check"]),
 ];
 
 /// The options one entry of `coverage({ runs })` takes: a nextest run's own.
@@ -479,6 +480,12 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
             argv.extend(o.paths("paths")?);
             (Vec::new(), argv, LIMIT_SECS)
         }
+        "verify" => match o.fields.get("check").and_then(Value::as_str) {
+            // tlala is in the machine's image, and the specs need no toolchain.
+            Some("tla") => (Vec::new(), words(&["mek", "tool", "tla"]), LIMIT_SECS),
+            Some("loom") => (cargo(), words(&["mek", "tool", "loom"]), LIMIT_SECS),
+            _ => return Err(o.refuse("`check` is one of `loom` and `tla`")),
+        },
         "bazel" => {
             let steps = mek_machines::fetch::steps(&bazel_ask(options)?).map_err(|refused| o.refuse(&refused.to_string()))?;
             env.extend(steps.env);
@@ -1151,6 +1158,7 @@ mod tests {
                 "bazel" => assert!(got.expect_err("targets").contains("targets")),
                 "features" => assert!(got.expect_err("runs").contains("runs")),
                 "clippy" => assert!(got.expect_err("sets").contains("sets")),
+                "verify" => assert!(got.expect_err("check").contains("check")),
                 _ => assert!(got.is_ok(), "{function}: {got:?}"),
             }
         }
@@ -1456,6 +1464,18 @@ mod tests {
     }
 
     #[test]
+    fn verify_runs_the_check_it_names() {
+        let tla = run("verify", json!({"check": "tla"})).expect("tla");
+        assert_eq!((tla.argv.join(" ").as_str(), tla.prepare.len()), ("mek tool tla", 0), "no toolchain to fetch");
+        let loom = run("verify", json!({"check": "loom"})).expect("loom");
+        assert_eq!(loom.argv.join(" "), "mek tool loom");
+        assert_eq!(loom.prepare, [rustup_show(), fetch_locked()]);
+        for refused in [json!({}), json!({"check": "kani"}), json!({"check": ["tla"]})] {
+            assert!(run("verify", refused.clone()).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
     fn shell_and_python_functions_run_mek_tools() {
         assert_eq!(argv("shellLint", json!({"tools": ["shfmt", "yamllint"]})), "mek tool shell-lint --tool shfmt --tool yamllint");
         assert_eq!(argv("shellTest", json!({"paths": ["scripts/**/test-*.sh"]})), "mek tool shell-test scripts/**/test-*.sh");
@@ -1647,6 +1667,7 @@ mod tests {
         // Each option in MACHINE changes the command for some value, so none is listed and then ignored.
         let samples: &[(&str, Value)] = &[
             ("cfg", json!(["x"])),
+            ("check", json!("loom")),
             ("command", json!("test")),
             ("configs", json!(["ci"])),
             ("env", json!({"X": "1"})),
@@ -1689,6 +1710,8 @@ mod tests {
                     json!({"paths": ["u"]})
                 } else if *function == "bazel" {
                     json!({"targets": ["//a"]})
+                } else if *function == "verify" {
+                    json!({"check": "tla"})
                 } else {
                     json!({})
                 };
