@@ -2412,12 +2412,12 @@ mod tests {
             let quad = || gens::tuple((small(), small(), small(), small()));
             let op = gens::frequency([
                 (2, quad().map(|(tenant, tenant_id, who, who_id)| Op::Found { tenant, tenant_id, who, who_id })),
-                (2, gens::tuple((small(), small())).map(|(tenant, who)| Op::Promote { tenant, who })),
+                (6, gens::tuple((small(), small())).map(|(tenant, who)| Op::Promote { tenant, who })),
                 (4, quad().map(|(tenant, tenant_id, who, who_id)| Op::Grant { tenant, tenant_id, who, who_id })),
                 (1, gens::tuple((small(), small())).map(|(tenant, who)| Op::Lower { tenant, who })),
-                (5, quad().map(|(tenant, tenant_id, who, who_id)| Op::Read { tenant, tenant_id, who, who_id })),
+                (8, quad().map(|(tenant, tenant_id, who, who_id)| Op::Read { tenant, tenant_id, who, who_id })),
             ]);
-            gens::vec(op, 0..=40)
+            gens::vec(op, 0..=120)
         }
 
         fn acct(login: u8, id: u8, base: u64) -> Account {
