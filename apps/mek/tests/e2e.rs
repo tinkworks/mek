@@ -2732,6 +2732,40 @@ async fn settings_on_test_backend() {
     }
 }
 
+/// A `grotz` name stored without an owner, by hand or through a migration down and up, is not free for another tenant
+/// (#489): on memory always, on Postgres when a test database is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grotz_name_without_an_owner_on_test_backend() {
+    use mek_settings::Key;
+    use mek_settings::store::{Actor, MemStore, Scope, Store, StoreError, Write};
+
+    async fn run(store: &dyn Store) {
+        let owner = Actor::new("user:alice").expect("an actor");
+        let scope = |tenant: &str| Scope::tenant(tenant).expect("tenant");
+        let set = |tenant: &str, app: &str| Write::set(scope(tenant), Key::Grotz, app, owner.clone(), 1).expect("write");
+        let unset = Write::unset(scope("acme"), Key::Grotz, owner.clone(), 2);
+        assert_eq!(store.write(&set("other", "grotz-by-hand")).await, Err(StoreError::Taken), "acme has it, with no owner's row");
+        store.write(&unset).await.expect("unset");
+        assert_eq!(store.write(&set("other", "grotz-by-hand")).await, Err(StoreError::Taken), "once held");
+        store.write(&set("acme", "grotz-by-hand")).await.expect("its own back");
+    }
+
+    let memory = MemStore::new();
+    memory.insert_raw(&Scope::tenant("acme").expect("tenant"), "grotz", "grotz-by-hand");
+    run(&memory).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = &test_database().await {
+        test_migrator(Some(db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+        let conn = pool.get().await.expect("conn");
+        conn.execute("TRUNCATE mek_setting, mek_setting_audit, mek_setting_owner", &[]).await.expect("truncate");
+        let by_hand = "INSERT INTO mek_setting (tenant, repository, key, value) VALUES ('acme', '', 'grotz', 'grotz-by-hand')";
+        conn.execute(by_hand, &[]).await.expect("insert");
+        drop(conn);
+        run(&mek_settings::store::PgStore::new(pool)).await;
+    }
+}
+
 /// Two repositories of different tenants get two grotz apps and two different keys from their tenants' `grotz`
 /// settings, and one with no tenant grotz the fallback: on memory always, on Postgres when a test database is set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
