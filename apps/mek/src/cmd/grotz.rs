@@ -2,8 +2,9 @@
 //!
 //! `login` lets this checkout's Bazel use the tenant's grotz (docs/bazel.md, #272).
 //!
-//! It copies the address and the key grotz's `tenant.sh` keeps on this computer (`~/.config/grotz/tenants/TENANT`, or
-//! in `$GROTZ_TENANT_DIR`) into `user.bazelrc` at the top of the checkout, between two marks, and leaves every other
+//! It asks the `grotz` command on this computer for the address and the key of a tenant that is a repository
+//! (`grotz tenant show OWNER/NAME`), and reads those of one with an app of its own where grotz's `tenant.sh` keeps them
+//! (`~/.config/grotz/tenants/TENANT`, or in `$GROTZ_TENANT_DIR`). It puts them into `user.bazelrc` at the top of the checkout, between two marks, and leaves every other
 //! line of that file alone; or into the file `--output` names, for a repository whose scripts give Bazel one file for
 //! every checkout on the computer. It asks no server, and says neither the address nor the key: whoever knows the address
 //! can wake the machine, and the key runs programs on it. So in a checkout it writes only what git
@@ -25,7 +26,7 @@ const MAX_FILE: u64 = 1 << 20;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Write the grotz address and key this computer keeps for a tenant to this checkout's `user.bazelrc`.
+    /// Write a tenant's grotz address and key to this checkout's `user.bazelrc`.
     Login(LoginArgs),
     /// For mek's operator, where the server runs: make a grotz app a tenant's own, and its `grotz` setting.
     Assign(AssignArgs),
@@ -49,9 +50,10 @@ pub(crate) struct AssignArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct LoginArgs {
-    /// The tenant, as grotz's `tenant.sh` names it.
+    /// The tenant: a repository, OWNER/NAME, or the name `tenant.sh` gave one with an app of its own. Default: the
+    /// repository.
     #[arg(long)]
-    tenant: String,
+    tenant: Option<String>,
     /// Who builds here. A lane (an agent's checkout) reads the cache and doesn't upload what it built itself.
     #[arg(long, value_enum, default_value_t = Client::Laptop)]
     client: Client,
@@ -97,13 +99,14 @@ pub(crate) fn login(a: LoginArgs) -> anyhow::Result<()> {
         None => mek_cli::daemon::remote_repo(&start)?,
     };
     let repository = mek_cli::Repository::parse(&repository).context("the repository isn't OWNER/NAME: name it with --repo")?;
-    let access = Access::read(&tenants_dir()?, &a.tenant)?;
+    let tenant = a.tenant.unwrap_or_else(|| repository.to_string());
+    let access = if tenant.contains('/') { Access::ask(&tenant)? } else { Access::read(&tenants_dir()?, &tenant)? };
     let path = match a.output {
         Some(path) => path,
         None => user_bazelrc(&start)?,
     };
     write(&path, &access.block(&repository, a.client))?;
-    eprintln!("{} has grotz's address and key for tenant {}, for Bazel's configs `cache` and `rbe`.", path.display(), a.tenant);
+    eprintln!("{} has grotz's address and key for tenant {}, for Bazel's configs `cache` and `rbe`.", path.display(), tenant);
     Ok(())
 }
 
@@ -119,9 +122,47 @@ fn tenants_dir() -> anyhow::Result<PathBuf> {
 struct Access {
     app: String,
     key: String,
+    /// The tenant to name beside the key, for one that shares its app with others.
+    tenant: Option<String>,
 }
 
 impl Access {
+    /// Asks the `grotz` command, which works out a tenant's key from the root that this computer keeps.
+    #[expect(clippy::disallowed_methods, reason = "one call in a command a person runs")]
+    fn ask(tenant: &str) -> anyhow::Result<Access> {
+        let tenant = mek_cli::Repository::parse(tenant).context("the tenant isn't OWNER/NAME")?.to_string();
+        // What goes wrong it says itself, without the address or the key.
+        let out = std::process::Command::new("grotz")
+            .args(["tenant", "show", &tenant])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .output();
+        let out = match out {
+            Ok(out) => out,
+            Err(e) if e.kind() == ErrorKind::NotFound => bail!(
+                "there is no `grotz` command on this computer, which has the keys of its tenants: install it \
+                 (https://github.com/tinkworks/grotz, \"One for each tenant\"), or use the key you were given (docs/bazel.md)"
+            ),
+            Err(e) => return Err(e).context("starting grotz"),
+        };
+        ensure!(out.status.success(), "`grotz tenant show {tenant}` failed. A tenant that isn't there yet: `grotz tenant add {tenant}`");
+        Access::shown(&String::from_utf8_lossy(&out.stdout), &tenant)
+    }
+
+    /// Reads what `grotz tenant show` prints. No error quotes it.
+    fn shown(text: &str, tenant: &str) -> anyhow::Result<Access> {
+        ensure!(
+            text.trim_end() != format!("{tenant}: revoked"),
+            "the key of {tenant} is revoked: `grotz tenant add {tenant}` gives a new one"
+        );
+        let value = |before: &str| text.lines().find_map(|l| l.strip_prefix(before)).unwrap_or_default();
+        let app = value("build:fly --remote_executor=grpcs://").strip_suffix(".fly.dev").unwrap_or_default();
+        let key = value("key: ");
+        let ok = host_label(app) && !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric());
+        ensure!(ok, "`grotz tenant show {tenant}` printed no address and key that mek can read");
+        Ok(Access { app: app.to_owned(), key: key.to_owned(), tenant: Some(tenant.to_owned()) })
+    }
+
     /// Reads `tenant`'s file in `dir`. No error quotes the file.
     fn read(dir: &Path, tenant: &str) -> anyhow::Result<Access> {
         // tenant.sh's own rule. It also keeps the name inside `dir`.
@@ -138,12 +179,13 @@ impl Access {
         // Both go into a file Bazel splits as a shell does, so nothing in them may mean anything there.
         let ok = mek_core::grotz::valid_app(app) && !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric());
         ensure!(ok, "{} has no grotz app and key that mek can read", path.display());
-        Ok(Access { app: app.to_owned(), key: key.to_owned() })
+        Ok(Access { app: app.to_owned(), key: key.to_owned(), tenant: None })
     }
 
     /// The lines between the marks, and the marks. `rbe` includes `cache` in each repository's `.bazelrc`.
     fn block(&self, repository: &mek_cli::Repository, client: Client) -> String {
-        let Access { app, key } = self;
+        let Access { app, key, tenant } = self;
+        let named = tenant.as_ref().map(|t| format!("build:cache --remote_header=x-grotz-tenant={t}\n")).unwrap_or_default();
         let (kind, reads_only) = match client {
             Client::Laptop => ("laptop", ""),
             Client::Lane => ("lane", "build:cache --noremote_upload_local_results\n"),
@@ -151,6 +193,7 @@ impl Access {
         format!(
             "{BEGIN}\n\
              build:cache --remote_cache=grpcs://{app}.fly.dev\n\
+             {named}\
              build:cache --remote_header=x-grotz-key={key}\n\
              build:cache --remote_header=x-grotz-client={repository}/{kind}\n\
              {reads_only}\
@@ -158,6 +201,14 @@ impl Access {
              {END}\n"
         )
     }
+}
+
+/// Whether `name` is one part of a hostname. The shared app's name has no rule but Fly's.
+fn host_label(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// The `user.bazelrc` of the checkout `start` is in.
@@ -280,7 +331,7 @@ mod tests {
     }
 
     fn access(key: &str) -> Access {
-        Access { app: APP.to_owned(), key: key.to_owned() }
+        Access { app: APP.to_owned(), key: key.to_owned(), tenant: None }
     }
 
     /// `mek grotz login` in `start`.
@@ -326,6 +377,38 @@ mod tests {
             write(&text);
             let error = refused("acme");
             assert!(error.contains("no grotz app and key") && !error.contains(APP) && !error.contains(KEY), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_repositorys_key_is_read_as_grotz_shows_it() {
+        // As grotz's `report` in crates/grotz/src/tenant.rs writes it.
+        let shown = |address: &str, key: &str| {
+            format!(
+                "tenant: acme/widgets\nkey: {key}\nbuild:fly --remote_executor=grpcs://{address}\n\
+                 build:fly --remote_header=x-grotz-tenant=acme/widgets\nbuild:fly --remote_header=x-grotz-key={key}\n"
+            )
+        };
+        let Ok(read) = Access::shown(&shown(&format!("{APP}.fly.dev"), KEY), "acme/widgets") else { panic!("not read") };
+        assert_eq!(
+            read.block(&repository(), Client::Laptop),
+            format!(
+                "{BEGIN}\nbuild:cache --remote_cache=grpcs://{APP}.fly.dev\n\
+                 build:cache --remote_header=x-grotz-tenant=acme/widgets\nbuild:cache --remote_header=x-grotz-key={KEY}\n\
+                 build:cache --remote_header=x-grotz-client=acme/widgets/laptop\nbuild:rbe --remote_executor=grpcs://{APP}.fly.dev\n{END}\n"
+            )
+        );
+        let refused = |text: &str| Access::shown(text, "acme/widgets").err().expect("refused").to_string();
+        assert!(refused("acme/widgets: revoked\n").contains("`grotz tenant add acme/widgets` gives a new one"));
+        for text in [
+            String::new(),
+            shown("elsewhere.example", KEY),
+            shown(&format!("{APP}.fly.dev --config=evil"), KEY),
+            shown(&format!("a b{APP}.fly.dev"), KEY),
+            shown(&format!("{APP}.fly.dev"), &format!("{KEY} --config=evil")),
+        ] {
+            let error = refused(&text);
+            assert!(error.contains("no address and key") && !error.contains(APP) && !error.contains(KEY), "{error}");
         }
     }
 
