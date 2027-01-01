@@ -577,6 +577,7 @@ fn up_and_down_move_the_palettes_highlight_from_its_text_field() {
     };
     in_sight(&rt, palette_rows("")[29]);
     rt.key(KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Mods::default() } });
+    settle(&mut rt);
     assert_eq!(sel(&rt), Some(29), "with Shift the key is the text's");
 
     press(&mut rt, Key::Text("g".into()));
