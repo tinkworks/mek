@@ -191,6 +191,9 @@ fn wrong(trace: &Trace) -> Option<String> {
     }
     let chained = stages.windows(2).all(|pair| pair[0].end == Some(pair[1].start));
     let known = stages.iter().all(|span| ["queue", "plan", "jobs", "checks", "retry"].contains(&span.name.as_str()));
+    if stages.iter().any(|span| span.name == "retry" && span.millis() == Some(0)) {
+        return Some(format!("a wait that took no time:\n{trace}"));
+    }
     (!chained || !known || whole.start != stages[0].start).then(|| format!("the stages aren't one chain:\n{trace}"))
 }
 
@@ -290,6 +293,159 @@ async fn a_stopped_look_keeps_its_trace() {
         kept += traces.iter().filter(|(run, of)| run.outcome.is_none() && !of.is_empty()).count();
     }
     assert!(kept > 0, "some look was stopped in the middle of its run");
+}
+
+/// A store that never answers when it is given a trace.
+struct HangsOnTraces(MemStore);
+
+impl Store for HangsOnTraces {
+    fn boot(&self) -> mek_core::cache::BoxFut<'_, Result<mek_runs::Boot, mek_runs::Error>> {
+        self.0.boot()
+    }
+
+    fn open<'a>(
+        &'a self,
+        boot: mek_runs::Boot,
+        run: &'a mek_runs::NewRun,
+    ) -> mek_core::cache::BoxFut<'a, Result<mek_runs::Opened, mek_runs::Error>> {
+        self.0.open(boot, run)
+    }
+
+    fn take_over(&self, boot: mek_runs::Boot) -> mek_core::cache::BoxFut<'_, Result<mek_runs::Found, mek_runs::Error>> {
+        self.0.take_over(boot)
+    }
+
+    fn call<'a>(
+        &'a self,
+        held: mek_runs::Held,
+        call: &'a mek_runs::Call,
+    ) -> mek_core::cache::BoxFut<'a, Result<mek_runs::Job, mek_runs::Error>> {
+        self.0.call(held, call)
+    }
+
+    fn report_local<'a>(
+        &'a self,
+        answer: &'a mek_runs::LocalAnswer,
+    ) -> mek_core::cache::BoxFut<'a, Result<mek_runs::LocalId, mek_runs::Error>> {
+        self.0.report_local(answer)
+    }
+
+    fn finish<'a>(
+        &'a self,
+        held: mek_runs::Held,
+        job: mek_runs::JobId,
+        attempt: i16,
+        answer: &'a mek_runs::Answer,
+    ) -> mek_core::cache::BoxFut<'a, Result<mek_runs::Job, mek_runs::Error>> {
+        self.0.finish(held, job, attempt, answer)
+    }
+
+    fn note_started<'a>(
+        &'a self,
+        held: mek_runs::Held,
+        job: mek_runs::JobId,
+        attempt: i16,
+        note: &'a str,
+    ) -> mek_core::cache::BoxFut<'a, Result<String, mek_runs::Error>> {
+        self.0.note_started(held, job, attempt, note)
+    }
+
+    fn started(&self, job: mek_runs::JobId, attempt: i16) -> mek_core::cache::BoxFut<'_, Result<Option<String>, mek_runs::Error>> {
+        self.0.started(job, attempt)
+    }
+
+    fn end<'a>(
+        &'a self,
+        held: mek_runs::Held,
+        ending: mek_runs::Ending,
+        summary: &'a str,
+    ) -> mek_core::cache::BoxFut<'a, Result<mek_runs::Run, mek_runs::Error>> {
+        self.0.end(held, ending, summary)
+    }
+
+    fn take_back(&self, job: mek_runs::JobId) -> mek_core::cache::BoxFut<'_, Result<Vec<mek_runs::RunId>, mek_runs::Error>> {
+        self.0.take_back(job)
+    }
+
+    fn look(&self, run: mek_runs::RunId) -> mek_core::cache::BoxFut<'_, Result<Option<mek_runs::Seen>, mek_runs::Error>> {
+        self.0.look(run)
+    }
+
+    fn runs_of<'a>(
+        &'a self,
+        jobs: &'a [mek_runs::JobId],
+    ) -> mek_core::cache::BoxFut<'a, Result<std::collections::BTreeMap<mek_runs::JobId, mek_runs::RunOf>, mek_runs::Error>> {
+        self.0.runs_of(jobs)
+    }
+
+    fn record_timing(&self, run: mek_runs::RunId, timing: mek_runs::Timing) -> mek_core::cache::BoxFut<'_, Result<bool, mek_runs::Error>> {
+        self.0.record_timing(run, timing)
+    }
+
+    fn record_trace<'a>(&'a self, _: mek_runs::RunId, _: &'a mek_runs::Trace) -> mek_core::cache::BoxFut<'a, Result<i32, mek_runs::Error>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn traces(&self, run: mek_runs::RunId) -> mek_core::cache::BoxFut<'_, Result<Vec<mek_runs::Trace>, mek_runs::Error>> {
+        self.0.traces(run)
+    }
+
+    fn at_head<'a>(
+        &'a self,
+        name: &'a str,
+        head: &'a mek_runs::Commit,
+    ) -> mek_core::cache::BoxFut<'a, Result<Vec<mek_runs::Listed>, mek_runs::Error>> {
+        self.0.at_head(name, head)
+    }
+
+    fn recent<'a>(&'a self, name: Option<&'a str>) -> mek_core::cache::BoxFut<'a, Result<Vec<mek_runs::Listed>, mek_runs::Error>> {
+        self.0.recent(name)
+    }
+
+    fn repositories(&self) -> mek_core::cache::BoxFut<'_, Result<Vec<mek_runs::Dated>, mek_runs::Error>> {
+        self.0.repositories()
+    }
+
+    fn history<'a>(
+        &'a self,
+        name: Option<&'a str>,
+        before: Option<mek_runs::RunId>,
+        limit: usize,
+    ) -> mek_core::cache::BoxFut<'a, Result<Vec<mek_runs::Dated>, mek_runs::Error>> {
+        self.0.history(name, before, limit)
+    }
+
+    fn one(&self, run: mek_runs::RunId) -> mek_core::cache::BoxFut<'_, Result<Option<mek_runs::Listed>, mek_runs::Error>> {
+        self.0.one(run)
+    }
+}
+
+/// A look's place is free soon even if the store never takes its trace, so a newer push of the pull request gets its verdict:
+/// after the older look was stopped in the middle of its run, and after a verdict.
+#[tokio::test]
+async fn a_store_that_hangs_on_a_trace_holds_no_newer_push_back() {
+    /// A look stopped after so many requests, and how long the push after it took.
+    async fn second(world: &mut World, after: usize) -> i64 {
+        world.push(Meets::Stopped(after)).await;
+        let verdicts = world.http.github.checks().len();
+        let before = time::unix_ms(&world.http.clock);
+        world.push(Meets::Nothing).await;
+        assert_eq!(world.http.github.checks().len(), verdicts.saturating_add(1), "after {after} requests");
+        time::unix_ms(&world.http.clock).saturating_sub(before)
+    }
+
+    let pem = mek_testkit::rsa_key();
+    let (mut usual, mut world) = (World::new(&pem), World::new(&pem));
+    world.store = Arc::new(HangsOnTraces(MemStore::default()));
+    let limit = i64::try_from(super::super::post::KEEP_LIMIT.as_millis()).expect("small");
+    let pushes = async {
+        for after in 0..30 {
+            let (usual, hangs) = (second(&mut usual, after).await, second(&mut world, after).await);
+            assert_eq!(hangs, usual.saturating_add(limit), "one wait: what was given up on isn't tried again");
+        }
+    };
+    // A cap on the wall clock only for a look that never ends.
+    tokio::time::timeout(Duration::from_secs(20), pushes).await.expect("every look ends");
 }
 
 /// Main's own run posts no verdict, and has a trace all the same.

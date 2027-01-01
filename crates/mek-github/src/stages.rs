@@ -22,8 +22,10 @@ pub(crate) struct Stages(Mutex<State>);
 struct State {
     root: &'static str,
     trace: Trace,
-    /// The stage that goes on.
+    /// The stage that goes on, or the last one after a failure.
     stage: SpanId,
+    /// When the last try failed, until something follows it: the wait since then is a stage only if it took time.
+    failed: Option<i64>,
     /// The run the look is about, once it is known.
     run: Option<RunId>,
     tries: u32,
@@ -35,11 +37,24 @@ struct State {
 
 impl State {
     fn enter(&mut self, name: &str, now: i64) {
-        if self.finished.is_some() || self.trace.span(self.stage).is_some_and(|stage| stage.name == name) {
+        if self.finished.is_some() {
             return;
         }
-        self.trace.close(self.stage, now);
+        if self.failed.is_some() {
+            self.waited(now);
+        } else if self.trace.span(self.stage).is_some_and(|stage| stage.name == name) {
+            return;
+        } else {
+            self.trace.close(self.stage, now);
+        }
         self.stage = self.trace.open(self.trace.root(), name, now);
+    }
+
+    /// Ends the wait after a failed try, if there is one.
+    fn waited(&mut self, now: i64) {
+        if let Some(failed) = self.failed.take().filter(|failed| *failed < now) {
+            self.trace.record(self.trace.root(), RETRY, failed, now);
+        }
     }
 }
 
@@ -53,21 +68,27 @@ impl Stages {
             trace.record(trace.root(), Part::Queue.as_str(), receipt, now);
         }
         let stage = trace.open(trace.root(), Part::Plan.as_str(), now);
-        Stages(Mutex::new(State { root, trace, stage, run: None, tries: 0, finished: None, unkept: Vec::new() }))
+        Stages(Mutex::new(State { root, trace, stage, failed: None, run: None, tries: 0, finished: None, unkept: Vec::new() }))
     }
 
     /// Another try begins: it reads the pull request and its files from the start.
     pub(crate) fn tries(&self, clock: &dyn Clock) {
         let mut state = lock(&self.0);
         state.tries = state.tries.saturating_add(1);
-        if state.trace.span(state.stage).is_some_and(|stage| stage.name == RETRY) {
+        if state.failed.is_some() {
             state.enter(Part::Plan.as_str(), time::unix_ms(clock));
         }
     }
 
     /// The try failed: what follows is the wait for the next, if there is one.
     pub(crate) fn failed(&self, clock: &dyn Clock) {
-        lock(&self.0).enter(RETRY, time::unix_ms(clock));
+        let now = time::unix_ms(clock);
+        let mut state = lock(&self.0);
+        if state.finished.is_none() && state.failed.is_none() {
+            let stage = state.stage;
+            state.trace.close(stage, now);
+            state.failed = Some(now);
+        }
     }
 
     /// The look is about `run`. After a verdict the same look can find newer files, and open their run: that one's trace
@@ -109,6 +130,7 @@ impl Stages {
         if state.finished.is_some() {
             return None;
         }
+        state.waited(now);
         state.finished = Some(now);
         let (root, tries) = (state.trace.root(), state.tries);
         state.trace.note(root, "tries", tries);
@@ -234,6 +256,20 @@ mod tests {
             assert!(text.contains(line), "{line}: {text}");
         }
         assert!(!text.contains(r#"part="queue""#), "no receipt, no queue: {text}");
+    }
+
+    #[test]
+    fn a_failure_that_nothing_waits_for_has_no_retry() {
+        let fake = Fake::at_unix(1_700_000_000);
+        let stages = Stages::picked("push to verdict", None, &fake);
+        stages.tries(&fake);
+        stages.opened(7);
+        wait(&fake, 100);
+        stages.failed(&fake);
+        stages.answered(&fake);
+        wait(&fake, 20);
+        let trace = stages.finish(&fake).expect("a run's trace");
+        assert_eq!(trace.to_string(), "push to verdict  120 ms\n  plan  100 ms\n  checks  20 ms\n");
     }
 
     #[test]

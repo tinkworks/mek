@@ -10,6 +10,11 @@ use crate::stages::{self, Stages};
 use crate::time;
 use mek_core::retry::Sleeper;
 use mek_runs::{RunId, Timing, Trace};
+use std::time::Duration;
+
+/// How long a look waits for the store to take its traces: some round trips to the database, and no more, as nobody needs
+/// them for a verdict.
+pub(super) const KEEP_LIMIT: Duration = Duration::from_millis(500);
 
 /// Posts the check unless the newest of its name has this id and nobody asked for it `again`. `None` if it is there.
 pub(super) async fn post_once(
@@ -134,15 +139,33 @@ impl<S: Sleeper> Worker<S> {
         }
     }
 
-    /// Keeps where the time of each finished attempt at a run went, and observes its spans. Best effort, as the timing.
+    /// Keeps where the time of each finished attempt at a run went, and observes its spans. Best effort, as the timing,
+    /// and only for [`KEEP_LIMIT`]: the job keeps its place meanwhile, and a newer push of its pull request waits for it.
+    /// What the store hasn't taken by then is dropped, not tried again.
     pub(super) async fn keep_traces(&self, stages: &Stages) {
-        while let Some((run, trace)) = stages.unkept() {
-            if let Err(error) = self.runs.record_trace(run, &trace).await {
-                tracing::warn!(run, %error, "could not keep a run's trace");
-            }
+        let kept = |trace: &Trace| {
             stages.kept();
             if let Some(metrics) = &self.metrics {
-                stages::observe(metrics, &trace);
+                stages::observe(metrics, trace);
+            }
+        };
+        let writes = async {
+            while let Some((run, trace)) = stages.unkept() {
+                if let Err(error) = self.runs.record_trace(run, &trace).await {
+                    tracing::warn!(run, %error, "could not keep a run's trace");
+                }
+                kept(&trace);
+            }
+        };
+        tokio::select! {
+            // The store first: one that answers at once starts no timer.
+            biased;
+            () = writes => {}
+            () = async { self.retry.sleeper().sleep(KEEP_LIMIT).await } => {
+                while let Some((run, trace)) = stages.unkept() {
+                    tracing::warn!(run, "the store took too long: a run's trace is dropped");
+                    kept(&trace);
+                }
             }
         }
     }
