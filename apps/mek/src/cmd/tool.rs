@@ -13,7 +13,6 @@ use anyhow::{Context as _, bail};
 
 mod cfgflags;
 mod clippy;
-mod fetch_guard;
 mod go;
 mod python_lint;
 mod rustdoc;
@@ -126,12 +125,6 @@ pub(crate) enum Command {
     /// Clone the git dependencies `Cargo.lock` names without their history, for the `cargo fetch` that comes next. Never
     /// fails: what it didn't get, that fetch does.
     ShallowFetch,
-    /// Run a download, and run it again when it gets under 1 MB/s for 10 s; the third try may be slow. Gives up after 25
-    /// minutes in all. For a command that can be stopped at any point, and whose tool has no such limit.
-    FetchGuard {
-        #[arg(last = true, required = true)]
-        argv: Vec<String>,
-    },
     /// `cargo fmt --check`, one `rustfmt --check` per workspace package at once, the largest first: cargo fmt
     /// runs them one after another, which on a large workspace is most of the time.
     Fmt,
@@ -194,7 +187,6 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             once(Path::new("."), dir.as_deref(), &keys, &argv)?
         }
         Command::ShallowFetch => shallow_fetch::run(),
-        Command::FetchGuard { argv } => fetch_guard::run(&argv)?,
         Command::Fmt => fmt(Path::new("."))?,
         Command::Bridge { socket, port, ready } => bridge(&socket, port, &ready)?,
         Command::Locked => {

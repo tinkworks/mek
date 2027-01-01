@@ -82,9 +82,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
 - **A download that crawls** is dropped after 10 s under 1 MB/s and tried on a new connection: the tarball, git's
   fetches and `cargo fetch`; the last try has no limit. In 15 of simee's runs (2026-12-25 12:00 to 2026-12-26 16:00
   UTC, mek's own job times) one machine took 155 to 308 s for the 63 MB the run's others had in 2 to 6 s, and one
-  311 MB git dependency took 1,000 s, not 40. cargo-xwin has no such limit, so `mek tool fetch-guard` watches what the
-  machine receives while it downloads Microsoft's SDK: two tries with the limit, one without, 25 minutes in all. What a
-  stopped try got whole is kept for the next one, and a download that isn't done is never saved in the cache.
+  311 MB git dependency took 1,000 s, not 40.
 - **Between jobs** the machine is stopped, not removed, and its config names no job: only mek's address and the
   machine's own token (`MEK_MACHINE_TOKEN`, an HMAC of its id). The next job is noted on mek's board for that
   machine, its label goes on with Fly's metadata call, and the machine is started as it is; `mek job` asks
