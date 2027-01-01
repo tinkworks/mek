@@ -3,7 +3,9 @@
 //! When the bisect (`bisect.rs`) names the merge that broke main, or a red run has no green run before
 //! it to bisect from, mek opens one issue: the red run and its failed job with links, the merge named and its
 //! pull request, the bisect's steps and results, whether the answer rests on flaky results or on the red run
-//! alone, and an excerpt of the failed job's log. **One issue while main stays red:** each later red run after
+//! alone, and an excerpt of the failed job's log. Where several failed jobs have that name, as the halves of a
+//! job split in two do, each is linked and quoted, [`MAX_JOBS`] at most, in equal shares of the log's room;
+//! jobs with the same failing lines are quoted once. **One issue while main stays red:** each later red run after
 //! the same green one is a comment there, also when another merge broke another job, and the same run reported
 //! twice adds nothing. That holds when the issue was closed meanwhile: the merge of a fix closes it while runs of
 //! earlier merges still end red. Once main passed after a red run, nothing is reported for it.
@@ -48,6 +50,9 @@ pub(crate) const MAX_BODY: usize = 65_536;
 
 /// The most of the log an issue or a comment quotes, in bytes.
 const MAX_LOG: usize = 16 * 1024;
+
+/// The most failed jobs of one name linked and quoted.
+const MAX_JOBS: usize = 4;
 
 /// The most results of the bisect listed.
 const MAX_ROWS: usize = 50;
@@ -143,8 +148,12 @@ pub(crate) async fn report(
         return Ok(Reported::GreenAgain);
     }
     let jobs = api.failed_job_list(red.run).await?;
-    let about = |job: &FailedJob| red.job.as_ref().map_or(job.name != AGGREGATE_JOB, |name| job.name == *name);
-    let Some(job) = jobs.into_iter().find(about) else { return Ok(Reported::NoFailedJob) };
+    let first = || jobs.iter().find(|job| job.name != AGGREGATE_JOB).map(|job| job.name.clone());
+    let Some(bisected) = red.job.clone().or_else(first) else { return Ok(Reported::NoFailedJob) };
+    let jobs: Vec<FailedJob> = jobs.into_iter().filter(|job| job.name == bisected).take(MAX_JOBS).collect();
+    if jobs.is_empty() {
+        return Ok(Reported::NoFailedJob);
+    }
     let login = github.bot_login().await?;
     let issues = api.own_issues(LABEL, &login).await?;
     let since = since(red.base.as_ref());
@@ -164,8 +173,11 @@ pub(crate) async fn report(
         Cause::Merge { merge, .. } if !same => api.merged_pulls(&Sha::of(merge)).await?.into_iter().next(),
         _ => None,
     };
-    let log = job_log::read(github, &api, job.id).await.unwrap_or_default();
-    let failed = failed(red.run, &job, run_url.as_deref());
+    let mut logs = Vec::with_capacity(jobs.len());
+    for job in &jobs {
+        logs.push(job_log::read(github, &api, job.id).await.unwrap_or_default());
+    }
+    let failed = failed(red.run, &bisected, &jobs, run_url.as_deref());
     if let Some(issue) = issue {
         let why = match &red.cause {
             Cause::Earlier => "Main is red again, in a job that mek bisects or bisected for an earlier run.",
@@ -180,7 +192,7 @@ pub(crate) async fn report(
                 api.edit_issue_body(issue.number, &body).await?;
             }
         }
-        let said = api.comment(issue.number, &with_log(&format!("{why} {failed}\n{found}"), &log, "", MAX_BODY)).await;
+        let said = api.comment(issue.number, &with_log(&format!("{why} {failed}\n{found}"), &logs, "", MAX_BODY)).await;
         unsaid.store(matches!(said, Err(Error::RateLimited { .. })), Ordering::Relaxed);
         said?;
         return Ok(Reported::Commented(issue.number));
@@ -189,8 +201,8 @@ pub(crate) async fn report(
     let head = format!("{marker}\n{}\n## Main is red\n\n{failed}\n{}", runs_line(&[red.run]), found(red, pull));
     let tail = "\nmek opened this issue. Each later red run is added here as a comment until main passes.\n";
     // Room for the runs a later comment adds to the second line.
-    let body = with_log(&head, &log, tail, MAX_BODY.saturating_sub(RUNS_ROOM));
-    let number = api.open_issue(&title(&red.cause, &job.name), &body, &[LABEL]).await?;
+    let body = with_log(&head, &logs, tail, MAX_BODY.saturating_sub(RUNS_ROOM));
+    let number = api.open_issue(&title(&red.cause, &bisected), &body, &[LABEL]).await?;
     Ok(Reported::Opened(number))
 }
 
@@ -286,31 +298,106 @@ fn found(red: &RedMain, pull: Option<(u64, Option<String>)>) -> String {
     text
 }
 
-/// "Run N on main failed in job X", with links.
-fn failed(run: u64, job: &FailedJob, run_url: Option<&str>) -> String {
-    let page = job.url.as_deref().and_then(url).map_or_else(String::new, |url| format!(" ([its page]({url}))"));
-    format!("Run {} on main failed in the job {}{page}.", linked(&run.to_string(), run_url), code(&name(&job.name)))
+/// "Run N on main failed in job X", with links: to each of `jobs`, all named `job`.
+fn failed(run: u64, job: &str, jobs: &[FailedJob], run_url: Option<&str>) -> String {
+    let run = linked(&run.to_string(), run_url);
+    let job = code(&name(job));
+    if let [only] = jobs {
+        let page = only.url.as_deref().and_then(url).map_or_else(String::new, |url| format!(" ([its page]({url}))"));
+        return format!("Run {run} on main failed in the job {job}{page}.");
+    }
+    let pages: Vec<String> = (1..).zip(jobs).map(|(n, one): (usize, _)| linked(&format!("job {n}"), one.url.as_deref())).collect();
+    format!("Run {run} on main failed in {} jobs named {job}: {}.", jobs.len(), pages.join(", "))
 }
 
-/// `head`, the log's excerpt, then `tail`: within `max` bytes, the log left out when it can't fit.
-fn with_log(head: &str, log: &str, tail: &str, max: usize) -> String {
-    let room = max.checked_sub(head.len()).and_then(|room| room.checked_sub(tail.len())).unwrap_or(0);
-    let section = match scrub(log) {
-        Ok(log) => {
-            let (text, cut) = excerpt(&log, room.saturating_sub(4096).min(MAX_LOG));
-            let fence = "`".repeat(longest_run(&text, '`').max(2).saturating_add(1));
-            let how = if cut {
-                "An excerpt of the failed job's log, around its first error, or its end without one"
-            } else {
-                "The failed job's log"
-            };
-            if text.is_empty() { String::new() } else { format!("\n### Log\n\n{how}:\n\n{fence}\n{text}{fence}\n") }
+/// What one or more jobs, numbered from 1, are quoted with.
+struct Quote {
+    jobs: Vec<usize>,
+    /// The first one's log with its secrets masked; `Err` when it couldn't be judged.
+    log: Result<String, ()>,
+    failing: Option<Vec<String>>,
+}
+
+/// One quote for each log of `logs`, or for all of those with the same failing lines.
+fn quotes(logs: &[String]) -> Vec<Quote> {
+    let mut quotes: Vec<Quote> = Vec::new();
+    for (n, log) in (1..).zip(logs) {
+        let log = scrub(log).map_err(|error| tracing::warn!(%error, "the log of a red main isn't shown"));
+        let failing = log.as_deref().ok().and_then(failing_lines);
+        match quotes.iter_mut().find(|quote| failing.is_some() && quote.failing == failing) {
+            Some(quote) => quote.jobs.push(n),
+            None => quotes.push(Quote { jobs: vec![n], log, failing }),
         }
-        Err(error) => {
-            tracing::warn!(%error, "the log of a red main isn't shown");
-            format!("\n### Log\n\n{UNJUDGED}\n")
+    }
+    quotes
+}
+
+/// The lines of `log` that tell what failed, sorted, each once; `None` when none of them names an error in the
+/// code or a test, as two jobs may then fail alike for different reasons.
+fn failing_lines(log: &str) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    let (mut named, mut after_error) = (false, false);
+    for line in log.lines() {
+        let line = uncolored(line);
+        let line = line.trim();
+        let points = after_error && line.starts_with("-->");
+        let names = points || line.starts_with("error[") || line.starts_with("FAIL [") || line.contains("panicked at");
+        // Which crate cargo gave up on first differs from one run to the next.
+        if names || (line.starts_with("error:") && !line.starts_with("error: could not compile")) {
+            named |= names;
+            lines.push(line.to_owned());
         }
+        after_error = line.starts_with("error");
+    }
+    lines.sort_unstable();
+    lines.dedup();
+    named.then_some(lines)
+}
+
+/// `line` without the terminal's colors.
+fn uncolored(line: &str) -> String {
+    let mut parts = line.split('\u{1b}');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str(part.strip_prefix('[').and_then(|part| part.split_once('m')).map_or(part, |(_, rest)| rest));
+    }
+    out
+}
+
+/// The section quoting `quote`, its excerpt at most `room` bytes; `several` when the run has more than one job.
+fn section(quote: &Quote, several: bool, room: usize) -> String {
+    let numbers: Vec<String> = quote.jobs.iter().map(usize::to_string).collect();
+    let (title, same) = match numbers.split_last() {
+        _ if !several => ("Log".to_owned(), String::new()),
+        Some((last, rest)) if !rest.is_empty() => (
+            format!("Log of jobs {} and {last}", rest.join(", ")),
+            format!("They have the same failing lines: this is job {}'s.\n\n", rest.first().unwrap_or(last)),
+        ),
+        _ => (format!("Log of job {}", numbers.concat()), String::new()),
     };
+    let Ok(log) = &quote.log else { return format!("\n### {title}\n\n{UNJUDGED}\n") };
+    let (text, cut) = excerpt(log, room);
+    let fence = "`".repeat(longest_run(&text, '`').max(2).saturating_add(1));
+    let how =
+        if cut { "An excerpt of the failed job's log, around its first error, or its end without one" } else { "The failed job's log" };
+    if !text.is_empty() {
+        format!("\n### {title}\n\n{same}{how}:\n\n{fence}\n{text}{fence}\n")
+    } else if several && log.is_empty() {
+        format!("\n### {title}\n\nmek couldn't read it.\n")
+    } else {
+        String::new()
+    }
+}
+
+/// `head`, the logs' excerpts, then `tail`: within `max` bytes. Each quote has an equal share of the room, and is
+/// left out when it can't fit in it.
+fn with_log(head: &str, logs: &[String], tail: &str, max: usize) -> String {
+    let room = max.checked_sub(head.len()).and_then(|room| room.checked_sub(tail.len())).unwrap_or(0);
+    let quotes = quotes(logs);
+    let share = |of: usize| of.checked_div(quotes.len()).unwrap_or(0);
+    let excerpt_room = share(room.saturating_sub(4096).min(MAX_LOG));
+    let section: String =
+        quotes.iter().map(|quote| section(quote, logs.len() > 1, excerpt_room)).filter(|section| section.len() <= share(room)).collect();
     let fits = |section: &str| head.len().checked_add(section.len()).and_then(|n| n.checked_add(tail.len())).is_some_and(|n| n <= max);
     if fits(&section) {
         format!("{head}{section}{tail}")
@@ -764,7 +851,7 @@ mod tests {
         for head in [0, 1_000, 60_000, 70_000] {
             let head = "h".repeat(head);
             let log = "error: ".repeat(20_000);
-            assert!(with_log(&head, &log, "tail", MAX_BODY).len() <= MAX_BODY);
+            assert!(with_log(&head, std::slice::from_ref(&log), "tail", MAX_BODY).len() <= MAX_BODY);
         }
     }
 
@@ -796,7 +883,7 @@ mod tests {
 
     #[test]
     fn a_log_that_erk_cannot_scan_is_not_shown() {
-        let said = with_log("head", &"error: password: a\n".repeat(100_001), "tail", MAX_BODY);
+        let said = with_log("head", &["error: password: a\n".repeat(100_001)], "tail", MAX_BODY);
         assert!(said.contains(UNJUDGED) && !said.contains("password") && said.ends_with("tail"), "{said:.300}");
     }
 
@@ -817,5 +904,104 @@ mod tests {
         let (text, cut) = excerpt(&log, 400);
         assert!(text.contains("assertion failed: left == right\n##[error]Process completed with exit code 1.\nPost job"), "{text}");
         assert!(cut && text.len() <= 400, "{text}");
+    }
+
+    /// Run `run`, whose two halves of `rust` failed after `ci`, each with its log; an empty one can't be had.
+    fn halves(github: &FakeGithub, run: u64, logs: [&str; 2]) {
+        let jobs = |one, two| github.jobs(run, &[("ci", "failure"), ("rust", one), ("rust", two)]);
+        for (log, (one, two)) in logs.into_iter().zip([("failure", "success"), ("success", "failure")]) {
+            jobs(one, two);
+            if !log.is_empty() {
+                // `ci` fails too, and gets the log: nothing reads it.
+                github.failed_logs(run, log);
+            }
+        }
+        jobs("failure", "failure");
+    }
+
+    async fn report_halves(github: &FakeGithub, worker: &Worker<Instant>, logs: [&str; 2]) -> String {
+        halves(github, 7, logs);
+        let (red, _) = red(7, found(3, false, false), "");
+        let said = worker.report_red_main(INSTALLATION, &repository(), &red, &AtomicBool::new(false)).await;
+        assert_eq!(said.expect("a report"), Reported::Opened(1000));
+        body_of(&github.issues()[0]).to_owned()
+    }
+
+    fn job_page(run: u64, at: u64) -> String {
+        format!("https://github.com/{REPOSITORY}/actions/runs/{run}/job/{at}")
+    }
+
+    #[tokio::test]
+    async fn two_failed_halves_are_both_linked_and_quoted() {
+        let (github, worker) = app();
+        let (one, two) = (
+            "thread 'a' panicked at src/a.rs:1:1\nerror: test run failed\n",
+            "thread 'b' panicked at src/b.rs:1:1\nerror: test run failed\n",
+        );
+        let body = report_halves(&github, &worker, [one, two]).await;
+        let linked = format!("failed in 2 jobs named ` rust `: [job 1]({}), [job 2]({}).", job_page(7, 1), job_page(7, 2));
+        assert!(body.contains(&linked), "{body}");
+        let first = body.find(&format!("### Log of job 1\n\nThe failed job's log:\n\n```\n{one}```")).expect("the first");
+        let second = body.find(&format!("### Log of job 2\n\nThe failed job's log:\n\n```\n{two}```")).expect("the second");
+        assert!(first < second, "{body}");
+    }
+
+    #[tokio::test]
+    async fn halves_with_the_same_failing_lines_are_quoted_once() {
+        let (github, worker) = app();
+        let log = |noise: &str, gave_up: &str| {
+            format!("Compiling {noise}\nerror[E0308]: mismatched types\n  --> src/lib.rs:1:1\nerror: could not compile `{gave_up}`\n")
+        };
+        let (one, two) = (log("a", "mek (lib)"), log("b", "mek (lib test)"));
+        let body = report_halves(&github, &worker, [&one, &two]).await;
+        assert!(body.contains(&job_page(7, 1)) && body.contains(&job_page(7, 2)), "{body}");
+        assert!(body.contains("### Log of jobs 1 and 2\n\nThey have the same failing lines: this is job 1's."), "{body}");
+        assert_eq!(body.matches("error[E0308]").count(), 1, "{body}");
+    }
+
+    #[test]
+    fn logs_that_name_no_error_or_another_place_are_not_the_same() {
+        let exit = "##[error]Process completed with exit code 1.\nerror: test run failed\n";
+        assert_eq!(quotes(&[format!("a\n{exit}"), format!("b\n{exit}")]).len(), 2);
+        let at = |line: u8| format!("\x1b[31merror\x1b[0m: unused variable\n  --> src/lib.rs:{line}:1\n");
+        assert_eq!(quotes(&[at(1), at(2)]).len(), 2);
+        assert_eq!(quotes(&[at(1), at(1)]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_failed_half_reads_as_one_job_did() {
+        let (github, worker) = app();
+        red_run(&github, 7, "rust");
+        report(&github, &worker, &red(7, found(3, false, false), LOG)).await;
+        let body = body_of(&github.issues()[0]).to_owned();
+        let said = format!(
+            "## Main is red\n\nRun [7](https://github.com/{REPOSITORY}/actions/runs/7) on main failed in the job ` rust ` ([its page]({})).\n",
+            job_page(7, 2)
+        );
+        assert!(body.contains(&said), "{body}");
+        assert!(body.contains("\n### Log\n\nAn excerpt of the failed job's log, around its first error"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn two_long_logs_share_the_room() {
+        let (github, worker) = app();
+        let log = |test: &str| format!("thread '{test}' panicked at src/lib.rs:1:1\n{}", format!("error: {test}\n").repeat(20_000));
+        let body = report_halves(&github, &worker, [&log("one"), &log("two")]).await;
+        let (one, two) = (body.matches("error: one\n").count(), body.matches("error: two\n").count());
+        assert!(one > 100 && one == two, "{one} {two}");
+        assert!(body.len() <= MAX_BODY, "{}", body.len());
+        // The room left after a long head is shared too.
+        let head = "h".repeat(MAX_BODY - 10_000);
+        let said = with_log(&head, &[log("one"), log("two")], "tail", MAX_BODY);
+        assert!(said.len() <= MAX_BODY && said.contains("Log of job 1") && said.contains("Log of job 2"), "{}", said.len());
+    }
+
+    #[tokio::test]
+    async fn a_half_whose_log_cannot_be_read_is_linked_and_says_so() {
+        let (github, worker) = app();
+        let body = report_halves(&github, &worker, ["", LOG]).await;
+        assert!(body.contains(&job_page(7, 1)), "{body}");
+        assert!(body.contains("### Log of job 1\n\nmek couldn't read it."), "{body}");
+        assert!(body.contains("### Log of job 2") && body.contains("error[E0308]"), "{body}");
     }
 }
