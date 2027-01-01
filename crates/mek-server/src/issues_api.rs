@@ -32,11 +32,18 @@ const IMPORT_PAGES: usize = 5;
 /// How long a read imports for, before it answers with what is kept.
 const LIMIT: Duration = Duration::from_secs(5);
 
+/// What the last import of a repository found, and until when the next read goes by it.
+#[derive(Clone, Copy)]
+struct Checked {
+    until: Instant,
+    problem: Option<&'static str>,
+}
+
 /// The issue store, and when each repository was last brought up to date.
 pub struct IssuesApi {
     store: Arc<dyn Store>,
-    /// By repository: until when it counts as up to date, and what was wrong then.
-    checked: Mutex<HashMap<String, (Instant, Option<&'static str>)>>,
+    /// By repository.
+    checked: Mutex<HashMap<String, Checked>>,
     /// One import at a time, so that two readers don't read GitHub twice.
     importing: tokio::sync::Mutex<()>,
 }
@@ -46,8 +53,8 @@ impl IssuesApi {
         IssuesApi { store, checked: Mutex::default(), importing: tokio::sync::Mutex::default() }
     }
 
-    fn fresh(&self, repository: &str, now: Instant) -> Option<Option<&'static str>> {
-        lock(&self.checked).get(repository).filter(|(until, _)| now < *until).map(|(_, problem)| *problem)
+    fn fresh(&self, repository: &str, now: Instant) -> Option<Checked> {
+        lock(&self.checked).get(repository).filter(|checked| now < checked.until).copied()
     }
 
     /// Imports what GitHub changed in `repository` since the last import; what was in the way.
@@ -60,8 +67,8 @@ impl IssuesApi {
     ) -> Result<Option<&'static str>, StoreError> {
         let _turn = self.importing.lock().await;
         let now = state.0.clock.now();
-        if let Some(problem) = self.fresh(repository, now) {
-            return Ok(problem);
+        if let Some(checked) = self.fresh(repository, now) {
+            return Ok(checked.problem);
         }
         let mut problem = None;
         let mut ended = false;
@@ -78,7 +85,7 @@ impl IssuesApi {
         }
         if ended || problem.is_some() {
             let until = now.checked_add(FRESH_FOR).unwrap_or(now);
-            lock(&self.checked).insert(repository.to_owned(), (until, problem));
+            lock(&self.checked).insert(repository.to_owned(), Checked { until, problem });
         }
         Ok(problem)
     }
