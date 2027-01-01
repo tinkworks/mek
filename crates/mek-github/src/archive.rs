@@ -279,7 +279,7 @@ pub(crate) fn dispatch(
         // The token is from now, not from the call: a build can take 30 minutes and a token lasts an hour.
         let own = |spec: Spec, pool: Option<Pool>| {
             let (machines, mint, tenant, job) = (machines.clone(), mint.clone(), tenant.clone(), job.clone());
-            async move { machines.run(tenant, pool, job, size, minted(spec, &mint).await?).await }
+            async move { crate::machines::answer(&*machines, tenant, pool, job, size, minted(spec, &mint).await?).await }
         };
         // A build that failed, or ran out of time, is the share's answer too; it starts no machine.
         let built = match built {
