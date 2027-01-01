@@ -502,8 +502,8 @@ target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
 - **What is kept:** `registry/index`, `registry/cache` (the crates as they came) and `git/db` (the bare clones) of the job's
   `CARGO_HOME`. Not `registry/src` and `git/checkouts`, which cargo unpacks again, and not its configuration or credentials.
 - **One copy** for each workspace, main's newest, as `fetch/<owner>/<repo>/main/crates-<hash of the workspace>`. Its manifest
-  names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles don't
-  write one part. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
+  names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles
+  write one part only when that digit agrees (1 in 16); the checks below then apply. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
   main writes finds a part of another length than the manifest says and fetches everything.
 - **Who writes it:** main's own run alone ([design.md](design.md#mains-own-run)), from its first call that fetches the workspace's crates, and only when
   main's `Cargo.lock` isn't the copy's. That job takes no slot, restores nothing and saves before its command runs. Its command then runs too, so

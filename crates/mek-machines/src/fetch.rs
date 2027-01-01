@@ -338,7 +338,7 @@ pub fn crates(bucket: &Bucket, repository: &str, workspace: &str, main: bool, no
 }
 
 /// The first digits a [`lock_digest`] can have. Crates are one part, named by its lock's: the parts of two lockfiles whose
-/// saves interleave have names of their own, a reader has a URL for each without knowing the lock, and no more than these are kept.
+/// saves interleave have names of their own in 15 of 16 cases, a reader has a URL for each without knowing the lock, and no more than these are kept.
 const SLOTS: &str = "0123456789abcdef";
 
 fn crates_part(name: &str, slot: char) -> String {
