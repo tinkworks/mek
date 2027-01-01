@@ -3,14 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use mek_runs::{Answer, Job};
+use mek_runs::{Answer, Job, Outcome};
 use serde_json::{Map, Value};
 
-use crate::lock::Conclusion;
-use crate::{pipeline, summary};
+use crate::summary;
 
 /// Options that tell two calls of a function apart best, so they come first.
-const FIRST: [&str; 4] = ["workspace", "target", "packages", "features"];
+const FIRST: &[&str] = &["workspace", "target", "partition", "packages", "features"];
 /// Options left out: `when` only says whether to run, and `advisory` is said beside the name.
 const UNSAID: [&str; 2] = ["when", "advisory"];
 /// The most entries of a list, and the longest name, in bytes.
@@ -56,7 +55,7 @@ pub fn job_name(job: &Job) -> String {
             other => said.extend(word(other)),
         }
     }
-    summary::small(&said.join(" ").replace(['\r', '\n', '`'], " "), NAME)
+    summary::small(&said.join(" ").replace(|c: char| c.is_control() || c == '`', " "), NAME)
 }
 
 /// The [`job_name`] of each of a run's jobs, in order; the second of a name ends in `(2)`.
@@ -72,13 +71,14 @@ pub fn job_names<'a>(jobs: impl IntoIterator<Item = &'a Job>) -> Vec<String> {
         .collect()
 }
 
-/// A failed run's title: which jobs turned it red, and why when it was one alone. `None` when no job did: then the
-/// pipeline itself ended badly, and the summary says how.
+/// A red run's title: which jobs turned it red, and why when it was one alone. `None` when no job did: then the
+/// pipeline itself ended badly, and the summary says how. A job that was cancelled because the run ended isn't one:
+/// what ended the run is.
 ///
 /// It names functions, which are mek's words, and never their arguments, which a pull request can write: a
 /// [`Verdict`](crate::lock::Verdict)'s title has none of those. The table under it has the whole [`job_name`]s.
 pub(crate) fn failed_title(jobs: &[Job]) -> Option<String> {
-    let failed: Vec<&Job> = jobs.iter().filter(|job| pipeline::job_title(job).0 == Conclusion::Failure).collect();
+    let failed: Vec<&Job> = jobs.iter().filter(|job| !job.advisory() && outcome(job).is_some()).collect();
     match failed.as_slice() {
         [] => None,
         [job] => Some(match reason(job.answer.as_ref()) {
@@ -99,16 +99,22 @@ pub(crate) fn failed_title(jobs: &[Job]) -> Option<String> {
     }
 }
 
+/// The outcome of a job that failed, or that no machine answered.
+fn outcome(job: &Job) -> Option<Outcome> {
+    job.answer.as_ref().map(|answer| answer.outcome).filter(|outcome| matches!(outcome, Outcome::Failed | Outcome::NoAnswer))
+}
+
 /// Why a job failed, in a few words: its answer's title without "Failed with", or nothing if it says no more than that.
 fn reason(answer: Option<&Answer>) -> Option<String> {
-    let title = answer.map_or("no answer", |a| a.value["title"].as_str().unwrap_or_default());
+    let answer = answer?;
+    let silent = if answer.outcome == Outcome::NoAnswer { "no answer" } else { "" };
+    let title = answer.value["title"].as_str().unwrap_or(silent);
     let why = title.strip_prefix("Failed with ").unwrap_or(title);
     (!why.is_empty() && !why.eq_ignore_ascii_case("failed")).then(|| summary::small(why, REASON))
 }
 
 #[cfg(test)]
 mod tests {
-    use mek_runs::Outcome;
     use serde_json::json;
 
     use super::*;
@@ -139,6 +145,8 @@ mod tests {
         let docs = json!([{ "cfg": ["no_sdk"], "env": { "A": "1" }, "noDefaultFeatures": true, "profile": "ci", "target": "wasm32" }]);
         assert_eq!(named("docs", docs), "docs target=wasm32 cfg=no_sdk noDefaultFeatures profile=ci");
         assert_eq!(named("test", json!([{ "packages": ["a", "b", "c", "d"], "xwin": false }])), "test packages=a,b,+2 xwin=false");
+        let share = json!([{ "filter": "x".repeat(500), "partition": "1/2" }]);
+        assert!(named("test", share).starts_with("test partition=1/2 filter=x"), "what tells two shares apart isn't cut");
         assert_eq!(named("plan", json!([{ "check": { "rust": {} }, "full": [] }])), "plan", "a config has no short form");
         assert_eq!(named("f", json!(["x", null, 3])), "f x 3");
         assert_eq!(named("f", json!(["a`b\nc"])), "f a b c", "it stays in its code span and its line");
@@ -161,7 +169,11 @@ mod tests {
         assert_eq!(title(&[passed.clone(), test(), advisory.clone()]).as_deref(), Some("Failed: test (exit code 100)"));
         assert_eq!(title(&[failed("repoRules", "6 problems")]).as_deref(), Some("Failed: repoRules (6 problems)"));
         assert_eq!(title(&[failed("lint", "failed")]).as_deref(), Some("Failed: lint"), "no reason that says nothing");
-        assert_eq!(title(&[Job { answer: None, ..test() }]).as_deref(), Some("Failed: test (no answer)"));
+        let without = |outcome| Job { answer: Some(Answer::new(outcome, Value::Null, "").expect("an answer")), ..test() };
+        assert_eq!(title(&[without(Outcome::NoAnswer)]).as_deref(), Some("Failed: test (no answer)"));
+        // The run ended while they ran: what ended it turned it red.
+        assert_eq!(title(&[without(Outcome::Cancelled), Job { answer: None, ..test() }]), None);
+        assert_eq!(title(&[failed("docs", ""), without(Outcome::Cancelled)]).as_deref(), Some("Failed: docs"));
         assert_eq!(title(&[test(), failed("docs", "")]).as_deref(), Some("2 jobs failed: test, docs"));
         let docs = || job("docs", json!([{ "target": "a) Passed" }]), Outcome::Failed, "");
         assert_eq!(title(&[docs()]).as_deref(), Some("Failed: docs"), "no word that a pull request wrote");

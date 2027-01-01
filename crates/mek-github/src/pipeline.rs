@@ -331,7 +331,7 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>)
         verdict.title = format!("Passed with warnings: {warning}");
     }
     // Which jobs failed is in the title: GitHub shows it in the pull request's list of checks, without a click.
-    if run.outcome == Some(Outcome::Failed)
+    if matches!(run.outcome, Some(Outcome::Failed | Outcome::NoAnswer))
         && let Some(title) = shown::failed_title(jobs)
     {
         verdict.title = title;
