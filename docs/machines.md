@@ -530,7 +530,8 @@ report's `restore_ms`, `download_ms` and `save_ms` carry them.
 ### Crates and git dependencies
 
 A trial, off unless `MEK_CRATE_CACHE` names the repository ([hosting.md](hosting.md)). It is removed if it saves less than about 3 s on
-the longest job of a check on a real machine. With it a job on a clean machine restores what cargo downloaded
+the longest job of a check on a real machine. Before naming a repository, check that its copy fits the 6 s limit (spectra's `desktop`, 268 MB,
+needs about 45 MB/s) and that it uses no registry with a git index, as `tidy` checks only `git/db`. With it a job on a clean machine restores what cargo downloaded
 for main before its `cargo fetch`, and downloads the difference only (`crates/mek-github/src/crate_cache.rs`,
 `apps/mek/src/cmd/job/crates.rs`). A warm slot has a cargo home of its own and restores nothing. Nor do a Windows
 target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
