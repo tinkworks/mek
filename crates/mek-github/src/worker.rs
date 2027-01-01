@@ -885,7 +885,10 @@ impl<S: Sleeper> Worker<S> {
         let id = crate::pipeline::external_id(&files.merge.to_string());
         // Main's own run posts nothing, so it has no verdict to find: a run that has ended is found in the store.
         let on = On { repository: subject.repository_id, at: subject.head, name: VERDICT };
-        let newest = if subject.push { None } else { self.newest_check(github, on).await? };
+        let newest = async { if subject.push { Ok(None) } else { self.newest_check(github, on).await } };
+        // Side by side: the fetch of the run's commits doesn't need the answer, and is seldom for nothing.
+        let (newest, mirror) = tokio::join!(newest, self.run_mirror(github, job, files));
+        let newest = newest?;
         let shown = newest.as_deref();
         if let Some(shown) = shown.filter(|shown| crate::rerun::without_round(shown) == id)
             && !self.wanted(job, subject.head)
@@ -895,13 +898,13 @@ impl<S: Sleeper> Worker<S> {
             return Ok(None);
         }
         let gone = |id| Error::Runs(mek_runs::Error::Store(format!("run {id} is gone")));
-        let (mut run_id, mut timing, mut fell_back) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+        let (mut run_id, mut timing, mut fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
         let (mut run, mut jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         // A run that a deploy interrupted can end with the old judge's answer. Its verdict isn't posted, not even for a
         // moment, as a green one could merge the pull request: the round that judges again comes first.
         let stale = jobs.iter().any(crate::rerun::judged_by_another);
         if stale && run.outcome.is_some() && matches!(subject.scope, Scope::Pull(_)) {
-            (run_id, timing, fell_back) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+            (run_id, timing, fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
             (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         }
         if run.outcome.is_none() {
@@ -965,7 +968,7 @@ impl<S: Sleeper> Worker<S> {
         github: &InstallationApi<'_>,
         job: &Job,
         subject: &Subject<'_>,
-        files: &Pipeline,
+        (files, mirror): (&Pipeline, &mirror::RunMirror),
         shown: Option<&str>,
         stages: &Stages,
     ) -> Result<(RunId, Option<Timing>, Option<&'static str>), Error> {
@@ -995,7 +998,6 @@ impl<S: Sleeper> Worker<S> {
             Kind::Group(group) => (group.candidate.made, group.receipt),
             Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => (None, 0),
         };
-        let mirror = self.run_mirror(github, job, files).await;
         let nap = |wait| -> futures_util::future::BoxFuture<'_, ()> { Box::pin(self.retry.sleeper().sleep(wait)) };
         let workflows = crate::actions::Workflows {
             github: &self.github,
@@ -1060,7 +1062,7 @@ impl<S: Sleeper> Worker<S> {
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
-        let fell_back = mirror::note_fallback(mirror, stages);
+        let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
         ran.map(|(run, timing)| (run.id, Some(timing), fell_back))

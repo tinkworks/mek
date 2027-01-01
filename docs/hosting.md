@@ -978,7 +978,7 @@ verdict` prints the stages of that tree for each verdict. Whatever time in a spa
 attributed (#189), so anything above the first bucket there is a gap to name. `jobs` still has the wait for
 machines and the jobs' own work in it, which have no spans yet. Its labels are mek's own span names. Under the stages are their calls (#191): each request to GitHub's API, by its method and its path without the
 names in it, each query of the run stores, with the wait for a pooled connection (`postgres.connection`) apart, tokens
-(`github.token`, with `kept` if GitHub wasn't asked) and waits. They have numbers as attributes, never a token, a name or a
+(`github.token`, with `kept` if GitHub wasn't asked), the run's commits brought into the mirror (`git.run_mirror`) and waits. They have numbers as attributes, never a token, a name or a
 text. What is about no run (main's Actions runs, the mirrors, the sweep, re-runs, the start) has traces of its own: in the
 metrics, and as a tree in the debug log. `mek_jobs_claim_wait_seconds{kind=...}` is how long a background job was due before
 a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz()` and `a11yLint()`, and
@@ -986,6 +986,19 @@ a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz(
 `stopped` or `busy` (its turn didn't come). A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
 `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
 attempt at a run, main's own runs included; an attempt that a stopping mek left in the middle has none.
+
+Where the time went on 2027-01-01, 23:05 to 23:22 UTC, in the 15 verdicts whose jobs needed no machine (the `push to
+verdict` lines of `fly logs --app mek`; medians, the slowest in parentheses):
+
+| Verdicts | whole | `queue` | `plan` | `jobs` | `checks` |
+| --- | --- | --- | --- | --- | --- |
+| 4 in which `nagz()` ran on mek's own files | 4.6 s (5.0) | 0 | 1.5 s (1.8) | 2.7 s (2.8) | 0.5 s (0.5) |
+| 11 others | 2.3 s (3.0) | 0 | 1.6 s (2.3) | 0.1 s (0.5) | 0.4 s (0.5) |
+
+`plan` was then one round trip after the other: the pull request, its target's tip, the merge's parents, the pipeline, the
+commit's checks, and the fetch of the merge into the mirror. The three reads about the merge are now asked side by side,
+and so are the checks and the fetch (#408). The table starts at the delivery: from the push to it took 2.5 s more on
+average (`mek_webhook_delivery_seconds`, 16 verdicts from 23:00), up to 1 s of it from GitHub's push time in whole seconds.
 
 Per-repository numbers are not yet measured: the labels carry no repository, so a per-repository
 table needs another way to read them.

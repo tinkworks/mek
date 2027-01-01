@@ -209,7 +209,8 @@ impl<S: Sleeper> Worker<S> {
             push: false,
             part: Some(part),
         };
-        let (run, _, _) = self.open_and_run(group.github, job, &subject, &files, None, stages).await?;
+        let mirror = self.run_mirror(group.github, job, &files).await;
+        let (run, _, _) = self.open_and_run(group.github, job, &subject, (&files, &mirror), None, stages).await?;
         Ok(run)
     }
 
