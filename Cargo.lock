@@ -1603,6 +1603,7 @@ dependencies = [
  "base64",
  "bytes",
  "ci-verdict",
+ "erk-scan",
  "futures-util",
  "http",
  "lock-rules",

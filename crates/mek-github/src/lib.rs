@@ -17,6 +17,7 @@
 //! error quotes what GitHub answered.
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod accounts;
 mod actions;
 mod amounts;
 mod api;

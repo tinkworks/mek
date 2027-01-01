@@ -4,6 +4,7 @@ use crate::bodies::Unread;
 use crate::checks;
 use crate::daemon;
 use crate::error::ApiError;
+use crate::grants;
 use crate::limits;
 use crate::people;
 use crate::provenance;
@@ -53,6 +54,23 @@ fn people_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/repos/{owner}/{repo}/statements/{id}/hide", post(hide))
         .route("/api/repos/{owner}/{repo}/statements/{id}/unhide", post(show))
         .route("/api/repos/{owner}/{repo}/statements/{id}/log", get(statement_log))
+}
+
+/// The stored settings (`settings`), only with `MEK_API_TOKENS`.
+fn settings_routes(app: Router<AppState>) -> Router<AppState> {
+    use settings::{owner_delete, owner_get, owner_list, owner_log, owner_put, repo_delete, repo_get, repo_list, repo_log, repo_put};
+    app.route("/api/owners/{owner}/settings", get(owner_list))
+        .route("/api/owners/{owner}/settings/log", get(owner_log))
+        .route("/api/owners/{owner}/settings/{key}", get(owner_get).put(owner_put).delete(owner_delete))
+        .route("/api/repos/{owner}/{repo}/settings", get(repo_list))
+        .route("/api/repos/{owner}/{repo}/settings/log", get(repo_log))
+        .route("/api/repos/{owner}/{repo}/settings/{key}", get(repo_get).put(repo_put).delete(repo_delete))
+}
+
+/// The roles accounts have in a tenant (`grants`), only with `MEK_API_TOKENS` and `MEK_ACCOUNTS=open`.
+fn access_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/api/owners/{owner}/access", get(grants::list))
+        .route("/api/owners/{owner}/access/{account}", put(grants::give).delete(grants::take))
 }
 
 /// The monthly spending limits (`limits`), only with `MEK_API_TOKENS`.
@@ -312,14 +330,10 @@ pub fn router(state: AppState) -> Router {
             .route("/repos/{owner}/{repo}/commits/{ref}/status", get(checks::status));
     }
     if state.0.settings.is_some() {
-        use settings::{owner_delete, owner_get, owner_list, owner_log, owner_put, repo_delete, repo_get, repo_list, repo_log, repo_put};
-        app = app
-            .route("/api/owners/{owner}/settings", get(owner_list))
-            .route("/api/owners/{owner}/settings/log", get(owner_log))
-            .route("/api/owners/{owner}/settings/{key}", get(owner_get).put(owner_put).delete(owner_delete))
-            .route("/api/repos/{owner}/{repo}/settings", get(repo_list))
-            .route("/api/repos/{owner}/{repo}/settings/log", get(repo_log))
-            .route("/api/repos/{owner}/{repo}/settings/{key}", get(repo_get).put(repo_put).delete(repo_delete));
+        app = settings_routes(app);
+        if state.0.accounts.as_ref().is_some_and(accounts::AccountsApi::is_open) {
+            app = access_routes(app);
+        }
     }
     if state.0.limits.is_some() {
         app = limit_routes(app);

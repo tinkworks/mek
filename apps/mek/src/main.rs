@@ -45,6 +45,9 @@ enum Command {
     Cert(cmd::cert::Args),
     /// Schema migrations (golang-migrate compatible; `--fake` needs no database).
     Migrate(cmd::migrate::Args),
+    /// For mek's operator: GitHub's ids of the owners recorded before the trust ladder kept them.
+    #[command(subcommand)]
+    TrustIds(cmd::trust_ids::Command),
     /// Background jobs: enqueue, counts, run workers.
     #[command(subcommand)]
     Jobs(cmd::jobs::Command),
@@ -110,6 +113,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             Command::Get(a) => cmd::get::run(a).await?,
             Command::Loadgen(a) => cmd::loadgen::run(a).await?,
             Command::Migrate(a) => cmd::migrate::run(a).await?,
+            Command::TrustIds(c) => cmd::trust_ids::run(c).await?,
             Command::Jobs(c) => cmd::jobs::run(c).await?,
             Command::Box(c) => return cmd::boxes::run(c).await,
             Command::Daemon(a) => cmd::daemon::run(a).await?,

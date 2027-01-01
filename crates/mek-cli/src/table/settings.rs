@@ -2,13 +2,14 @@
 //! (docs/settings.md). Shaped like `gh config` and `gh variable`: `list`, `get`, `set`, `delete` and
 //! `log`, for a repository (`-R OWNER/NAME`) or a tenant (`--owner OWNER`). They ask mek's own server,
 //! never GitHub: `--server`, else `MEK_URL`, else <https://mek.fly.dev> ([`Context::mek`]). The token is
-//! `MEK_TOKEN`, never an argument, and never a GitHub token.
+//! `MEK_TOKEN`, else what `mek auth login` kept for the server; never an argument, and never a GitHub token.
 #![deny(clippy::arithmetic_side_effects)]
 
 use super::{Context, Kind, Need, Operation, Param, Params, Safety};
 use crate::answer::Answer;
 use crate::backend::BoxFut;
 use crate::error::Error;
+use crate::token::MekToken;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method};
 use mek_client::{ClientOptions, HttpClient};
@@ -179,7 +180,7 @@ fn server(ctx: &Context, given: Option<String>) -> Result<String, Error> {
 
 async fn ask(ctx: &Context, p: &Params, method: Method, rest: String, body: Option<String>, shape: Shape) -> Result<Answer, Error> {
     let path = format!("{}{rest}", base(ctx, p)?);
-    let answer = call(ctx, p.text(SERVER.name), method, &path, body, "settings").await?;
+    let answer = call_signed_in(ctx, p.text(SERVER.name), method, &path, body, "settings").await?;
     Ok(Answer::Settings(SettingsView { answer, shape }))
 }
 
@@ -198,8 +199,34 @@ pub(super) async fn call(
     what: &'static str,
 ) -> Result<Map<String, Value>, Error> {
     let server = server(ctx, given)?;
-    let token = &ctx.mek.token()?.0;
-    let mut auth = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Usage("MEK_TOKEN isn't a header value".into()))?;
+    send(ctx, &server, ctx.mek.token()?, method, path, body, what).await
+}
+
+/// [`call`] for the routes that take an account's session too: without `MEK_TOKEN`, with the token `mek auth login` got.
+pub(super) async fn call_signed_in(
+    ctx: &Context,
+    given: Option<String>,
+    method: Method,
+    path: &str,
+    body: Option<String>,
+    what: &'static str,
+) -> Result<Map<String, Value>, Error> {
+    let server = server(ctx, given)?;
+    let token = ctx.mek.token_or_login(&server)?;
+    send(ctx, &server, &token, method, path, body, what).await
+}
+
+async fn send(
+    ctx: &Context,
+    server: &str,
+    token: &MekToken,
+    method: Method,
+    path: &str,
+    body: Option<String>,
+    what: &'static str,
+) -> Result<Map<String, Value>, Error> {
+    let token = token.reveal();
+    let mut auth = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Usage("mek's token isn't a header value".into()))?;
     auth.set_sensitive(true);
     let mut headers: Vec<(HeaderName, HeaderValue)> = vec![(AUTHORIZATION, auth)];
     // An agent, or a program without a terminal, says so: the server then reads the token as its person's
@@ -210,7 +237,7 @@ pub(super) async fn call(
     if body.is_some() {
         headers.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
     }
-    let unreachable = |why: String| Error::Unreachable { what, host: server.clone(), why };
+    let unreachable = |why: String| Error::Unreachable { what, host: server.to_owned(), why };
     let http = HttpClient::new(ClientOptions::default()).map_err(|e| unreachable(e.to_string()))?;
     let answer =
         http.send(method, &format!("{server}{path}"), &headers, body.map(Into::into)).await.map_err(|e| unreachable(e.to_string()))?;

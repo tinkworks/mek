@@ -1,10 +1,10 @@
 //! `mek session`: the app's windows mek's server keeps for you, so you pick up where you left off on
 //! the web, the desktop or here (owner, 2026-12-18). Shaped like `gh`'s `list` and `view`. They ask
-//! mek's own server as `mek settings` does: `--server`, else `MEK_URL`, with `MEK_TOKEN`. A session is
-//! the person's own: no agent's token reads one.
+//! mek's own server as `mek settings` does: `--server`, else `MEK_URL`, with `MEK_TOKEN` or
+//! what `mek auth login` kept. A session is the person's own: no agent's token reads one.
 #![deny(clippy::arithmetic_side_effects)]
 
-use super::settings::{SERVER, call, server_of, utc};
+use super::settings::{SERVER, call_signed_in, server_of, utc};
 use super::{Context, Kind, Need, Operation, Param, Params, Safety};
 use crate::answer::Answer;
 use crate::backend::BoxFut;
@@ -51,7 +51,7 @@ impl SessionView {
 fn list(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let server = server_of(ctx, p.text(SERVER.name))?;
-        let mut answer = call(ctx, Some(server.clone()), Method::GET, "/api/sessions", None, "sessions").await?;
+        let mut answer = call_signed_in(ctx, Some(server.clone()), Method::GET, "/api/sessions", None, "sessions").await?;
         if let Some(Value::Array(all)) = answer.get_mut("sessions") {
             for one in all.iter_mut().filter_map(Value::as_object_mut) {
                 linked(one, &server);
@@ -68,7 +68,7 @@ fn view(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
             return Err(Error::Usage(format!("`{id}` isn't a session's id: see `mek session list`")));
         }
         let server = server_of(ctx, p.text(SERVER.name))?;
-        let mut answer = call(ctx, Some(server.clone()), Method::GET, &format!("/api/sessions/{id}"), None, "sessions").await?;
+        let mut answer = call_signed_in(ctx, Some(server.clone()), Method::GET, &format!("/api/sessions/{id}"), None, "sessions").await?;
         linked(&mut answer, &server);
         Ok(Answer::Session(SessionView { answer, one: true }))
     })

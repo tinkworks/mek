@@ -15,6 +15,7 @@ pub(crate) mod runner;
 pub(crate) mod scaffold;
 pub(crate) mod serve;
 pub(crate) mod tool;
+pub(crate) mod trust_ids;
 
 use std::path::Path;
 
