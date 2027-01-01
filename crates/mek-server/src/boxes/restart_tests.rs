@@ -7,6 +7,7 @@ use axum::Router;
 use axum::http::{Request as HttpRequest, header};
 use mek_core::cache::BoxFut;
 use mek_core::clock::Fake;
+use mek_git::fake::{FakeS3, Fault};
 use mek_github::fake::{FakeGithub, REPOSITORY};
 use mek_machines::board::Board;
 use mek_machines::dispatch::Dispatcher;
@@ -28,6 +29,7 @@ struct World {
     provider: Arc<FakeProvider>,
     bookings: Arc<MemBookings>,
     kept: Arc<MemBoxRuns>,
+    s3: Arc<FakeS3>,
 }
 
 /// One mek.
@@ -50,6 +52,7 @@ impl World {
             github: Arc::new(FakeGithub::new(&pem, clock.clone())),
             provider: Arc::new(FakeProvider::new(clock.clone())),
             kept: Arc::default(),
+            s3: Arc::new(FakeS3::new(clock.clone())),
             clock,
             pem,
             bookings,
@@ -72,6 +75,7 @@ impl World {
         let (_, worker) = mek_github::start(settings, self.github.clone(), self.clock.clone(), mek_client::TokioSleeper);
         let boxes = worker.with_machines(machines).boxes(BTreeMap::from([(REPOSITORY.to_owned(), 100)])).expect("machines");
         let api = BoxApi::new(boxes, board.clone()).held_until(Arc::new(|| true)).with_runs(kept, self.clock.clone());
+        let api = api.with_logs(Arc::new(Logs::new(self.s3.bucket(), self.s3.clone(), self.clock.clone())));
         let api = Arc::new(api);
         let store = Arc::new(crate::unpushed::MemUnpushed::new());
         let app = crate::router(crate::AppState::new(Config {
@@ -290,27 +294,35 @@ struct FirstTakeFails {
 }
 
 impl BoxRuns for FirstTakeFails {
-    fn add<'a>(&'a self, run: &'a NewRun, forget_ms: u64) -> BoxFut<'a, Result<(), runs::StoreError>> {
-        self.store.add(run, forget_ms)
+    fn add<'a>(&'a self, run: &'a NewRun, now_ms: u64) -> BoxFut<'a, Result<(), runs::StoreError>> {
+        self.store.add(run, now_ms)
     }
 
-    fn reported<'a>(&'a self, job: &'a str, report: &'a str, log: &'a [u8]) -> BoxFut<'a, Result<(), runs::StoreError>> {
+    fn reported<'a>(&'a self, job: &'a str, report: &'a str, log: &'a Kept) -> BoxFut<'a, Result<(), runs::StoreError>> {
         self.store.reported(job, report, log)
     }
 
-    fn ended<'a>(&'a self, run: &'a str, ended: &'a str, log: &'a [u8], at_ms: u64) -> BoxFut<'a, Result<(), runs::StoreError>> {
+    fn ended<'a>(&'a self, run: &'a str, ended: &'a str, log: &'a Kept, at_ms: u64) -> BoxFut<'a, Result<(), runs::StoreError>> {
         self.store.ended(run, ended, log, at_ms)
     }
 
-    fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8], masking: &'a str) -> BoxFut<'a, Result<(), runs::StoreError>> {
+    fn hand_over<'a>(&'a self, run: &'a str, log: &'a Kept, masking: &'a str) -> BoxFut<'a, Result<(), runs::StoreError>> {
         self.store.hand_over(run, log, masking)
     }
 
-    fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, runs::StoreError>> {
+    fn lose<'a>(&'a self, run: &'a str) -> BoxFut<'a, Result<(), runs::StoreError>> {
+        self.store.lose(run)
+    }
+
+    fn take(&self, now_ms: u64) -> BoxFut<'_, Result<Vec<Left>, runs::StoreError>> {
         if self.failed.swap(true, Ordering::AcqRel) {
-            return self.store.take(forget_ms, ended_bytes);
+            return self.store.take(now_ms);
         }
         Box::pin(std::future::ready(Err(runs::StoreError("the database wakes".to_owned()))))
+    }
+
+    fn find<'a>(&'a self, run: &'a str, now_ms: u64) -> BoxFut<'a, Result<Option<Left>, runs::StoreError>> {
+        self.store.find(run, now_ms)
     }
 }
 
@@ -358,10 +370,18 @@ async fn a_mek_never_takes_its_own_run_over() {
     assert_eq!((said.as_str(), end["exit"].as_i64()), ("one\ntwo\n", Some(7)));
 }
 
-/// Everything the store holds, as a mek that takes over reads it, without taking a log that is handed over.
 impl World {
-    async fn stored(&self) -> Vec<Left> {
-        self.kept.clone_rows().take(0, usize::MAX).await.expect("take")
+    /// What the store holds of the one run, and its log, which is in the bucket and not in the store.
+    fn stored(&self) -> (Left, Vec<u8>) {
+        let left = self.kept.all().remove(0);
+        let log = match &left.log {
+            Kept::At(key) => self.s3.get(key).expect("the log").to_vec(),
+            Kept::Here(log) => {
+                assert!(log.is_empty(), "a log in the store: {left:?}");
+                Vec::new()
+            }
+        };
+        (left, log)
     }
 }
 
@@ -384,9 +404,9 @@ async fn no_secret_in_the_output_is_stored_and_the_follower_misses_no_byte() {
     let (_, piece) = old.log(&run, 0, 0).await;
     assert_eq!(text(&piece), first, "its developer sees their own output");
     old.stops().await;
-    let handed = world.stored().await.remove(0);
+    let handed = world.stored().1;
     let masked = format!("with {} in\nand {}", "*".repeat(44), "*".repeat(9));
-    assert_eq!(String::from_utf8(handed.log).expect("text"), masked);
+    assert_eq!(String::from_utf8(handed).expect("text"), masked);
 
     let new = world.mek();
     new.api.resume().await;
@@ -395,12 +415,12 @@ async fn no_secret_in_the_output_is_stored_and_the_follower_misses_no_byte() {
     assert_eq!(new.machine_reports_that(&job, &format!("failed with {secret}")).await, StatusCode::NO_CONTENT);
     let (said, end) = to_the_end(&new, &run, u64::try_from(first.len()).expect("small"), 0).await;
     assert_eq!((said, end["exit"].as_i64()), (second, Some(7)), "from the byte it was at");
-    while world.stored().await.remove(0).ended.is_none() {
+    while world.stored().0.ended.is_none() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let ended = world.stored().await.remove(0);
+    let (ended, log) = world.stored();
     let rest = format!("{}\nthe end\n", "*".repeat(39));
-    assert_eq!(String::from_utf8(ended.log.clone()).expect("text"), format!("{masked}{rest}"));
+    assert_eq!(String::from_utf8(log).expect("text"), format!("{masked}{rest}"));
     let all = format!("{ended:?}");
     assert!(!all.contains(&secret[9..]) && !all.contains("a1B2"), "{all}");
     assert!(all.contains("failed with [masked]"), "{all}");
@@ -416,9 +436,9 @@ async fn a_report_is_stored_masked_too() {
     old.stop.send_replace(true);
     assert_eq!(old.machine_says(&job, &format!("with {}\n", secret())).await, StatusCode::NO_CONTENT);
     assert_eq!(old.machine_reports_that(&job, &format!("failed with {}", secret())).await, StatusCode::NO_CONTENT);
-    let kept = world.stored().await.remove(0);
+    let (kept, log) = world.stored();
     assert!(kept.report.as_ref().is_some_and(|report| report.contains("failed with [masked]")), "{kept:?}");
-    assert_eq!(kept.log, format!("with {}\n", "*".repeat(44)).into_bytes());
+    assert_eq!(log, format!("with {}\n", "*".repeat(44)).into_bytes());
 }
 
 #[tokio::test(start_paused = true)]
@@ -436,7 +456,7 @@ async fn after_a_crash_the_rest_of_a_line_is_not_stored_as_it_may_end_a_secret()
     assert_eq!(new.machine_says(&job, "ter2\nplain words\n").await, StatusCode::NO_CONTENT);
     assert_eq!(text(&new.log(&run, 0, 1).await.1), "ter2\nplain words\n");
     new.stops().await;
-    assert_eq!(world.stored().await.remove(0).log, b"****\nplain words\n");
+    assert_eq!(world.stored().1, b"****\nplain words\n");
 }
 
 #[tokio::test(start_paused = true)]
@@ -449,7 +469,7 @@ async fn a_command_that_may_hold_a_secret_is_not_stored_and_its_run_goes_on() {
     let (run, job) = (answer["run"].as_str().expect("run"), answer["job"].as_str().expect("job"));
     world.started(job).await;
     assert_eq!(old.board.spec(job).expect("posted").argv, ["deploy", "--token", "hunter2"]);
-    let kept = world.stored().await.remove(0);
+    let kept = world.stored().0;
     assert!(!kept.new.request.contains("hunter2") && kept.new.request.contains(REPOSITORY), "{kept:?}");
     old.stops().await;
 
@@ -460,4 +480,127 @@ async fn a_command_that_may_hold_a_secret_is_not_stored_and_its_run_goes_on() {
     assert_eq!(new.board.spec(job).expect("posted").argv, ["sh", "-c", NOT_KEPT]);
     assert_eq!(new.machine_reports(job).await, StatusCode::NO_CONTENT);
     assert_eq!(to_the_end(&new, run, 0, 0).await.1["exit"].as_i64(), Some(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_run_is_read_again_by_its_developer_for_7_days_and_by_nobody_else() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    assert_eq!(old.machine_says(&job, "all of it\n").await, StatusCode::NO_CONTENT);
+    assert_eq!(old.machine_reports(&job).await, StatusCode::NO_CONTENT);
+    while world.stored().0.ended.is_none() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let olive = |login: &str| Who::Developer(login.to_owned());
+    world.clock.advance(Duration::from_hours(24));
+    let new = world.mek();
+    new.api.resume().await;
+    // The run is the operator's: a developer learns nothing of it, and its log isn't even fetched for them.
+    let fetched = world.s3.requests().len();
+    assert!(new.api.ended_before(&run, &olive("olive")).await.expect("read").is_none());
+    assert_eq!(world.s3.requests().len(), fetched);
+    let (said, end) = to_the_end(&new, &run, 0, 0).await;
+    assert_eq!((said.as_str(), end["exit"].as_i64()), ("all of it\n", Some(7)));
+    assert!(new.api.ended_before(&run, &olive("olive")).await.expect("read").is_none(), "nor once it is in memory");
+
+    // The bucket fails: that isn't "no such run".
+    let next = world.mek();
+    next.api.resume().await;
+    world.s3.fail("GET", Fault::Status(500), 12);
+    assert_eq!(next.log(&run, 0, 0).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(next.log(&run, 0, 0).await.0, StatusCode::OK);
+
+    world.clock.advance(Duration::from_hours(6 * 24));
+    assert_eq!(next.log(&run, 0, 0).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(world.s3.get(&world.s3.keys()[0]).as_deref(), Some(&b"all of it\n"[..]), "the bucket's rule deletes it, not mek");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_handed_over_that_cannot_be_read_is_lost_as_after_a_crash() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    assert_eq!(old.machine_says(&job, "API_KEY=hun").await, StatusCode::NO_CONTENT);
+    old.stops().await;
+    world.s3.set(&world.s3.keys()[0], None);
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(&job).await;
+    assert_eq!(new.machine_says(&job, "ter2\nplain words\n").await, StatusCode::NO_CONTENT);
+    let (_, piece) = new.log(&run, 11, 0).await;
+    assert_eq!((text(&piece).as_str(), piece["lost"].as_u64()), ("ter2\nplain words\n", Some(1)));
+    new.stops().await;
+    let (left, log) = world.stored();
+    assert_eq!((left.lost, log.as_slice()), (1, &b"****\nplain words\n"[..]), "counted, and masked as what may end a secret");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bucket_that_does_not_answer_costs_the_handover_no_log() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    assert_eq!(old.machine_says(&job, "one\n").await, StatusCode::NO_CONTENT);
+    world.s3.fail("PUT", Fault::Cut, 100);
+    let began = tokio::time::Instant::now();
+    old.stops().await;
+    assert!(began.elapsed() <= UPLOAD_FOR, "{:?}", began.elapsed());
+    assert_eq!(world.kept.all()[0].log, Kept::Here(b"one\n".to_vec()));
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(&job).await;
+    assert_eq!(text(&new.log(&run, 0, 0).await.1), "one\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bucket_that_fails_for_a_moment_during_a_deploy_costs_no_log() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    assert_eq!(old.machine_says(&job, "one\n").await, StatusCode::NO_CONTENT);
+    old.stops().await;
+    world.s3.fail("GET", Fault::Status(503), 6);
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(&job).await;
+    let (_, piece) = new.log(&run, 0, 0).await;
+    assert_eq!((text(&piece).as_str(), piece["lost"].as_u64()), ("one\n", Some(0)));
+}
+
+/// The report came with the whole log, so a bucket that can't be read delays that log and never replaces it.
+#[tokio::test(start_paused = true)]
+async fn a_reported_runs_log_outlives_a_bucket_that_cannot_be_read() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    assert_eq!(old.machine_says(&job, "all of it\n").await, StatusCode::NO_CONTENT);
+    // It stops before it can keep the end: the next has the report.
+    old.api.stopping.store(true, Ordering::Release);
+    assert_eq!(old.machine_reports(&job).await, StatusCode::NO_CONTENT);
+    old.stops().await;
+    let reported = world.stored().0;
+    assert!(reported.report.is_some() && reported.ended.is_none(), "{reported:?}");
+
+    // For longer than it is tried for.
+    world.s3.fail("GET", Fault::Status(503), 90);
+    let new = world.mek();
+    new.api.resume().await;
+    while world.stored().0.ended.is_none() {
+        let (status, piece) = new.log(&run, 0, 0).await;
+        assert!(status == StatusCode::OK && piece["done"] == false, "it isn't said to have ended without its output: {piece}");
+    }
+    assert_eq!((world.stored().0.log, world.stored().0.lost), (reported.log, 0), "the same log");
+    while new.log(&run, 0, 0).await.0 == StatusCode::SERVICE_UNAVAILABLE {}
+    let (said, end) = to_the_end(&new, &run, 0, 0).await;
+    assert_eq!((said.as_str(), end["exit"].as_i64()), ("all of it\n", Some(7)));
 }

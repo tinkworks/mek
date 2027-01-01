@@ -24,7 +24,8 @@ provider's calls), `boot and report` (what the machine's own phases leave: its b
 the same numbers as `phases` and `timing`.
 
 What looks like a secret in a job's log or in its report's summary shows as `[masked]`: mek masks both before it
-stores the answer, and cuts the log to its last 48 KiB after that. [erk](https://github.com/tinkworks/erk) (`erk-scan`)
+stores the answer, and cuts the log to its last 48 KiB after that. What is left of the log is in
+[object storage](hosting.md#logs) for 7 days. [erk](https://github.com/tinkworks/erk) (`erk-scan`)
 and mek's own rules both read the whole log, and what either finds is masked (`crates/mek-github/src/scrub.rs` lists
 what the rules look for, and what stays though it looks alike). If erk can't scan a log, the check says so and shows
 nothing the machine wrote. When mek cuts, the check also has the first lines before the cut that

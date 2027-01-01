@@ -1,14 +1,17 @@
-//! What is kept of a box run so that the next mek goes on with it (#387): the request, the log as the mek before
-//! left it, the machine's report, and its end.
+//! What is kept of a box run so that the next mek goes on with it (#387), and its developer can read it again: the
+//! request, the log as the mek before left it, the machine's report, and its end.
 //!
 //! A run's log lives in memory while its machine sends it. A mek that stops hands it over here ([`BoxRuns::hand_over`]);
 //! one that crashes can't, and then the run goes on with its log lost so far, which [`Left::lost`] counts. A report is
 //! kept before the machine is told it was taken, so no result is lost either way.
 //!
+//! The log itself is in object storage (`mek_github::logs`), and a store has only its key. Without object storage, or
+//! when that doesn't take it, the store has the bytes ([`Kept`]).
+//!
 //! What looks like a secret is masked before any of it gets here ([`super::BoxApi`]): a store keeps what it is given.
 //!
-//! Nothing is dropped on a timer (docs/hosting.md): an ended run goes [`super::KEEP`] after its end, when the next run is
-//! added or the next mek takes over.
+//! Nothing is dropped on a timer (docs/hosting.md): an ended run goes once its time is over, when the next run is added
+//! or the next mek takes over. Until then [`BoxRuns::find`] doesn't give it.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -33,6 +36,15 @@ pub struct NewRun {
     pub started_ms: u64,
 }
 
+/// Where a run's log is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// With the run.
+    Here(Vec<u8>),
+    /// In object storage, under this key.
+    At(String),
+}
+
 /// A run an earlier mek left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Left {
@@ -40,7 +52,7 @@ pub struct Left {
     /// How many times its log was lost: the developer's command line then reads the log from its start again.
     pub lost: u32,
     /// Its log so far; empty after a loss.
-    pub log: Vec<u8>,
+    pub log: Kept,
     /// How masking goes on after a log that was handed over, as text only `boxes` reads.
     pub masking: Option<String>,
     /// The machine's report, when one was taken.
@@ -49,31 +61,47 @@ pub struct Left {
     pub ended: Option<String>,
 }
 
+/// How long an ended run is kept whose output is in the store itself, in milliseconds.
+pub const HERE_MS: u64 = 60 * 60 * 1000;
+
+/// How long any ended run is kept, in milliseconds: as long as object storage has its log.
+pub const KEPT_MS: u64 = 7 * 24 * HERE_MS;
+
+/// Whether the time of a run that ended at `ended_ms`, with `here` bytes of output in the store, is over at `now_ms`.
+fn over(ended_ms: u64, here: usize, now_ms: u64) -> bool {
+    now_ms.saturating_sub(ended_ms) > if here > 0 { HERE_MS } else { KEPT_MS }
+}
+
 /// Where box runs are kept.
 pub trait BoxRuns: Send + Sync {
-    /// Keeps `run`, and drops the runs that ended before `forget_ms`.
-    fn add<'a>(&'a self, run: &'a NewRun, forget_ms: u64) -> BoxFut<'a, Result<(), StoreError>>;
+    /// Keeps `run`, and drops the ended runs whose time is over at `now_ms`.
+    fn add<'a>(&'a self, run: &'a NewRun, now_ms: u64) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Keeps the report of job `job` with its whole log. The first counts.
-    fn reported<'a>(&'a self, job: &'a str, report: &'a str, log: &'a [u8]) -> BoxFut<'a, Result<(), StoreError>>;
+    fn reported<'a>(&'a self, job: &'a str, report: &'a str, log: &'a Kept) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Keeps how `run` ended; what was asked for is dropped.
-    fn ended<'a>(&'a self, run: &'a str, ended: &'a str, log: &'a [u8], at_ms: u64) -> BoxFut<'a, Result<(), StoreError>>;
+    fn ended<'a>(&'a self, run: &'a str, ended: &'a str, log: &'a Kept, at_ms: u64) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Keeps the log of `run` so far, and how `masking` goes on after it, for the next mek, unless its report or its end is kept already.
-    fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8], masking: &'a str) -> BoxFut<'a, Result<(), StoreError>>;
+    fn hand_over<'a>(&'a self, run: &'a str, log: &'a Kept, masking: &'a str) -> BoxFut<'a, Result<(), StoreError>>;
 
-    /// Every run kept, for the mek that takes over, by start; drops those that ended before `forget_ms`. A log handed
-    /// over is given once: a mek that crashes after this leaves none. Of the runs that ended it gives the latest whose
-    /// logs fit in `ended_bytes` together, and reads no other log: a mek that boots has little memory.
-    fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, StoreError>>;
+    /// Counts a loss of `run`'s log: what [`BoxRuns::take`] gave couldn't be read.
+    fn lose<'a>(&'a self, run: &'a str) -> BoxFut<'a, Result<(), StoreError>>;
+
+    /// Every run that hasn't ended, for the mek that takes over, by start; drops the ended ones whose time is over at
+    /// `now_ms`. A log handed over is given once: a mek that crashes after this leaves none.
+    fn take(&self, now_ms: u64) -> BoxFut<'_, Result<Vec<Left>, StoreError>>;
+
+    /// `run`, if it has ended and its time isn't over at `now_ms`.
+    fn find<'a>(&'a self, run: &'a str, now_ms: u64) -> BoxFut<'a, Result<Option<Left>, StoreError>>;
 }
 
 #[derive(Clone)]
 struct Row {
     new: NewRun,
     lost: u32,
-    log: Option<Vec<u8>>,
+    log: Option<Kept>,
     masking: Option<String>,
     report: Option<String>,
     ended: Option<(String, u64)>,
@@ -82,6 +110,22 @@ struct Row {
 impl Row {
     fn open(&self) -> bool {
         self.report.is_none() && self.ended.is_none()
+    }
+
+    fn over(&self, now_ms: u64) -> bool {
+        let here = if let Some(Kept::Here(log)) = &self.log { log.len() } else { 0 };
+        self.ended.as_ref().is_some_and(|(_, at)| over(*at, here, now_ms))
+    }
+
+    fn left(&self) -> Left {
+        Left {
+            new: self.new.clone(),
+            lost: self.lost,
+            log: self.log.clone().unwrap_or(Kept::Here(Vec::new())),
+            masking: self.masking.clone(),
+            report: self.report.clone(),
+            ended: self.ended.as_ref().map(|(ended, _)| ended.clone()),
+        }
     }
 }
 
@@ -92,10 +136,10 @@ pub struct MemBoxRuns {
 }
 
 impl MemBoxRuns {
-    /// A store of its own with the same runs, to look at without taking them.
+    /// Every run as it is kept, without taking it.
     #[cfg(test)]
-    pub(super) fn clone_rows(&self) -> MemBoxRuns {
-        MemBoxRuns { rows: Mutex::new(lock(&self.rows).clone()) }
+    pub(super) fn all(&self) -> Vec<Left> {
+        lock(&self.rows).values().map(Row::left).collect()
     }
 
     /// Changes `run`'s row, if it is kept.
@@ -107,139 +151,128 @@ impl MemBoxRuns {
     }
 }
 
-/// Which of `rows` (run, when it ended, its log's bytes) [`BoxRuns::take`] gives: every run that goes on, and the
-/// latest that ended, until one's log doesn't fit in `ended_bytes` any more.
-pub(super) fn fitting(mut rows: Vec<(String, Option<u64>, usize)>, ended_bytes: usize) -> Vec<String> {
-    rows.sort_by_key(|(_, ended, _)| std::cmp::Reverse(ended.unwrap_or(u64::MAX)));
-    let mut room = Some(ended_bytes);
-    rows.retain(|(_, ended, bytes)| {
-        if ended.is_some() {
-            room = room.and_then(|room| room.checked_sub(*bytes));
-        }
-        ended.is_none() || room.is_some()
-    });
-    rows.into_iter().map(|(run, ..)| run).collect()
-}
-
-fn kept(row: &Row, forget_ms: u64) -> bool {
-    row.ended.as_ref().is_none_or(|(_, at)| *at >= forget_ms)
-}
-
 impl BoxRuns for MemBoxRuns {
-    fn add<'a>(&'a self, run: &'a NewRun, forget_ms: u64) -> BoxFut<'a, Result<(), StoreError>> {
+    fn add<'a>(&'a self, run: &'a NewRun, now_ms: u64) -> BoxFut<'a, Result<(), StoreError>> {
         let mut rows = lock(&self.rows);
-        rows.retain(|_, row| kept(row, forget_ms));
+        rows.retain(|_, row| !row.over(now_ms));
         rows.insert(run.run.clone(), Row { new: run.clone(), lost: 0, log: None, masking: None, report: None, ended: None });
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn reported<'a>(&'a self, job: &'a str, report: &'a str, log: &'a [u8]) -> BoxFut<'a, Result<(), StoreError>> {
+    fn reported<'a>(&'a self, job: &'a str, report: &'a str, log: &'a Kept) -> BoxFut<'a, Result<(), StoreError>> {
         for row in lock(&self.rows).values_mut().filter(|row| row.new.job == job && row.open()) {
-            (row.report, row.log) = (Some(report.to_owned()), Some(log.to_vec()));
+            (row.report, row.log) = (Some(report.to_owned()), Some(log.clone()));
         }
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn ended<'a>(&'a self, run: &'a str, ended: &'a str, log: &'a [u8], at_ms: u64) -> BoxFut<'a, Result<(), StoreError>> {
+    fn ended<'a>(&'a self, run: &'a str, ended: &'a str, log: &'a Kept, at_ms: u64) -> BoxFut<'a, Result<(), StoreError>> {
         self.change(run, |row| {
-            (row.ended, row.log) = (Some((ended.to_owned(), at_ms)), Some(log.to_vec()));
+            (row.ended, row.log) = (Some((ended.to_owned(), at_ms)), Some(log.clone()));
             row.new.request.clear();
         })
     }
 
-    fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8], masking: &'a str) -> BoxFut<'a, Result<(), StoreError>> {
+    fn hand_over<'a>(&'a self, run: &'a str, log: &'a Kept, masking: &'a str) -> BoxFut<'a, Result<(), StoreError>> {
         self.change(run, |row| {
             if row.open() {
-                (row.log, row.masking) = (Some(log.to_vec()), Some(masking.to_owned()));
+                (row.log, row.masking) = (Some(log.clone()), Some(masking.to_owned()));
             }
         })
     }
 
-    fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, StoreError>> {
+    fn lose<'a>(&'a self, run: &'a str) -> BoxFut<'a, Result<(), StoreError>> {
+        self.change(run, |row| row.lost = row.lost.saturating_add(1))
+    }
+
+    fn take(&self, now_ms: u64) -> BoxFut<'_, Result<Vec<Left>, StoreError>> {
         let mut rows = lock(&self.rows);
-        rows.retain(|_, row| kept(row, forget_ms));
-        let size = |row: &Row| row.log.as_ref().map_or(0, Vec::len);
-        let fit =
-            fitting(rows.iter().map(|(run, row)| (run.clone(), row.ended.as_ref().map(|(_, at)| *at), size(row))).collect(), ended_bytes);
+        rows.retain(|_, row| !row.over(now_ms));
         let mut left: Vec<Left> = rows
-            .iter_mut()
-            .filter(|(run, _)| fit.contains(run))
-            .map(|(_, row)| {
-                let log = if row.open() { row.log.take() } else { row.log.clone() };
-                if row.open() && log.is_none() {
+            .values_mut()
+            .filter(|row| row.ended.is_none())
+            .map(|row| {
+                if row.open() && row.log.is_none() {
                     row.lost = row.lost.saturating_add(1);
                 }
-                let masking = if row.open() { row.masking.take() } else { row.masking.clone() };
-                let ended = row.ended.as_ref().map(|(ended, _)| ended.clone());
-                Left { new: row.new.clone(), lost: row.lost, log: log.unwrap_or_default(), masking, report: row.report.clone(), ended }
+                let left = row.left();
+                if row.open() {
+                    (row.log, row.masking) = (None, None);
+                }
+                left
             })
             .collect();
         drop(rows);
         left.sort_by_key(|left| left.new.started_ms);
         Box::pin(std::future::ready(Ok(left)))
     }
+
+    fn find<'a>(&'a self, run: &'a str, now_ms: u64) -> BoxFut<'a, Result<Option<Left>, StoreError>> {
+        let found = lock(&self.rows).get(run).filter(|row| row.ended.is_some() && !row.over(now_ms)).map(Row::left);
+        Box::pin(std::future::ready(Ok(found)))
+    }
 }
 
 /// The [`BoxRuns`] contract, for the e2e suite to run on memory and on Postgres. It expects an empty store.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{BoxRuns, Left, NewRun};
-
-    const ALL: usize = usize::MAX;
+    use super::{BoxRuns, HERE_MS, KEPT_MS, Kept, Left, NewRun};
 
     fn new(run: &str, started_ms: u64) -> NewRun {
         NewRun { run: run.into(), job: format!("job{run}"), who: (run != "a").then(|| "olive".into()), request: "{}".into(), started_ms }
     }
 
+    fn here(log: &[u8]) -> Kept {
+        Kept::Here(log.to_vec())
+    }
+
     pub async fn run(store: &dyn BoxRuns) {
-        assert_eq!(store.take(0, ALL).await, Ok(Vec::new()));
-        for (run, at) in [("a", 1), ("b", 2), ("c", 3)] {
+        assert_eq!(store.take(0).await, Ok(Vec::new()));
+        for (run, at) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
             store.add(&new(run, at), 0).await.expect("add");
         }
-        // `a` handed its log over, `b` was lost in a crash, `c` has a report, which the handover leaves alone.
-        store.hand_over("a", b"so far \0\xff", "how").await.expect("hand over");
-        store.reported("jobc", "first", b"all").await.expect("report");
-        store.reported("jobc", "second", b"none").await.expect("report again");
-        store.hand_over("c", b"", "").await.expect("hand over");
-        store.reported("no such job", "x", b"").await.expect("nobody's");
-        let left = |run: &str, at, lost, log: &[u8], report: Option<&str>| Left {
-            new: new(run, at),
-            lost,
-            log: log.to_vec(),
-            masking: None,
-            report: report.map(Into::into),
-            ended: None,
-        };
-        let a = Left { masking: Some("how".into()), ..left("a", 1, 0, b"so far \0\xff", None) };
-        let c = left("c", 3, 0, b"all", Some("first"));
-        assert_eq!(store.take(0, ALL).await, Ok(vec![a, left("b", 2, 1, b"", None), c.clone()]));
+        // `a` and `d` handed their logs over, `b` was lost in a crash, `c` has a report, which the handover leaves alone.
+        let at = |key: &str| Kept::At(key.to_owned());
+        store.hand_over("a", &here(b"so far \0\xff"), "how").await.expect("hand over");
+        store.hand_over("d", &at("logs/1/d"), "how else").await.expect("hand over");
+        store.reported("jobc", "first", &at("logs/1/c")).await.expect("report");
+        store.reported("jobc", "second", &here(b"none")).await.expect("report again");
+        store.hand_over("c", &here(b""), "").await.expect("hand over");
+        store.reported("no such job", "x", &here(b"")).await.expect("nobody's");
+        let left = |run: &str, at, lost, log: Kept| Left { new: new(run, at), lost, log, masking: None, report: None, ended: None };
+        let a = Left { masking: Some("how".into()), ..left("a", 1, 0, here(b"so far \0\xff")) };
+        let c = Left { report: Some("first".into()), ..left("c", 3, 0, at("logs/1/c")) };
+        let d = Left { masking: Some("how else".into()), ..left("d", 4, 0, at("logs/1/d")) };
+        assert_eq!(store.take(0).await, Ok(vec![a, left("b", 2, 1, here(b"")), c.clone(), d]));
+        // `d`'s couldn't be read.
+        store.lose("d").await.expect("lose");
         // This mek crashed: what it had been handed is gone, and the report isn't.
-        assert_eq!(store.take(0, ALL).await, Ok(vec![left("a", 1, 1, b"", None), left("b", 2, 2, b"", None), c]));
+        let (a, b, d) = (left("a", 1, 1, here(b"")), left("b", 2, 2, here(b"")), left("d", 4, 2, here(b"")));
+        assert_eq!(store.take(0).await, Ok(vec![a, b, c, d]));
 
-        store.ended("a", "passed", b"log of a", 50).await.expect("end");
-        store.hand_over("a", b"late", "").await.expect("hand over");
-        let mut ended = left("a", 1, 1, b"log of a", None);
-        ended.new.request = String::new();
-        ended.ended = Some("passed".into());
-        assert_eq!(store.take(50, ALL).await.expect("take").first(), Some(&ended), "kept until it is older");
-        // The next run drops what ended long ago, and nothing that is open.
-        store.add(&new("d", 4), 51).await.expect("add");
-        let runs: Vec<String> = store.take(0, ALL).await.expect("take").into_iter().map(|left| left.new.run).collect();
-        assert_eq!(runs, ["b", "c", "d"]);
-        store.ended("b", "failed", b"", 60).await.expect("end");
-        let runs: Vec<String> = store.take(61, ALL).await.expect("take").into_iter().map(|left| left.new.run).collect();
-        assert_eq!(runs, ["c", "d"], "so does a take");
+        // An ended run isn't taken over but found, and only until its time is over: an hour with its output in the store.
+        assert_eq!(store.find("a", 50).await, Ok(None), "it goes on");
+        store.ended("a", "passed", &here(b"log of a"), 50).await.expect("end");
+        store.ended("c", "failed", &at("logs/2/c"), 50).await.expect("end");
+        store.hand_over("a", &here(b"late"), "").await.expect("hand over");
+        let ended = |mut left: Left, how: &str| {
+            left.new.request.clear();
+            Some(Left { ended: Some(how.into()), ..left })
+        };
+        let a = ended(left("a", 1, 1, here(b"log of a")), "passed");
+        let c = ended(Left { report: Some("first".into()), ..left("c", 3, 0, at("logs/2/c")) }, "failed");
+        assert_eq!(store.find("a", 50 + HERE_MS).await, Ok(a));
+        assert_eq!(store.find("a", 51 + HERE_MS).await, Ok(None));
+        assert_eq!(store.find("c", 50 + KEPT_MS).await, Ok(c.clone()));
+        assert_eq!(store.find("c", 51 + KEPT_MS).await, Ok(None));
+        assert_eq!(store.find("nobody's", 50).await, Ok(None));
 
-        // The logs of ended runs are bounded, the latest first; those of runs that go on are not.
-        for (run, log, at) in [("e", "12345", 70), ("f", "123", 80)] {
-            store.add(&new(run, at), 0).await.expect("add");
-            store.ended(run, "passed", log.as_bytes(), at).await.expect("end");
-        }
-        store.hand_over("d", b"much longer", "").await.expect("hand over");
-        let taken = store.take(0, 7).await.expect("take");
-        let logs: Vec<(&str, &[u8])> = taken.iter().map(|left| (left.new.run.as_str(), left.log.as_slice())).collect();
-        assert_eq!(logs, [("c", b"all".as_slice()), ("d", b"much longer"), ("f", b"123")]);
-        assert_eq!(store.take(0, 8).await.expect("take").len(), 4, "the other was only left where it is");
+        // The next run drops what is over, and so does a take; neither drops what goes on.
+        store.add(&new("e", 5), 51 + HERE_MS).await.expect("add");
+        assert_eq!((store.find("a", 50).await, store.find("c", 50).await), (Ok(None), Ok(c)));
+        let runs: Vec<String> = store.take(51 + KEPT_MS).await.expect("take").into_iter().map(|left| left.new.run).collect();
+        assert_eq!(runs, ["b", "d", "e"]);
+        assert_eq!(store.find("c", 50).await, Ok(None));
     }
 }
 

@@ -8,9 +8,15 @@
 mod as_github;
 mod conversation;
 mod files;
+mod issues;
+mod stack;
 
 pub use as_github::{Answered, Ask};
 pub use files::{FILE_PAGES, FILES_PAGE, MAX_PATCH, MAX_PATCH_LINES};
+#[cfg(any(test, feature = "fake"))]
+pub(crate) use issues::ISSUE_PERMISSIONS;
+pub use issues::{issue_detail, issue_row};
+pub use stack::Stack;
 
 use crate::READ_PERMISSIONS;
 use crate::api::{Answers, Error, Github, InstallationApi, MAX_ANSWER};
@@ -67,6 +73,8 @@ pub enum Refused {
 pub struct Posted {
     pub check: wire::Check,
     pub own: bool,
+    /// The App that posted it.
+    pub app: Option<u64>,
 }
 
 /// The check runs on a pull request's head.
@@ -85,6 +93,7 @@ enum Key {
     MergeBase(String, String, String),
     Files(String, u64, String, u32),
     Conversation(String, u64),
+    Stack(String, u64),
 }
 
 impl Key {
@@ -95,7 +104,8 @@ impl Key {
             | Key::Checks(of, _)
             | Key::MergeBase(of, ..)
             | Key::Files(of, ..)
-            | Key::Conversation(of, _) => of,
+            | Key::Conversation(of, _)
+            | Key::Stack(of, _) => of,
         }
     }
 }
@@ -108,6 +118,7 @@ enum Value {
     MergeBase(Arc<str>),
     Files(Arc<wire::PullFiles>),
     Conversation(Arc<wire::Conversation>),
+    Stack(Arc<Stack>),
 }
 
 #[derive(Default)]
@@ -306,6 +317,11 @@ impl PullReads {
 
     /// GitHub for `repository`, with a token that only reads.
     async fn api<'a>(&'a self, repository: &'a Repository) -> Result<InstallationApi<'a>, Refused> {
+        self.api_for(repository, READ_PERMISSIONS).await
+    }
+
+    /// GitHub for `repository`, with a token that may do exactly `permissions`.
+    async fn api_for<'a>(&'a self, repository: &'a Repository, permissions: &[(&str, &str)]) -> Result<InstallationApi<'a>, Refused> {
         self.spare(repository)?;
         let name = repository.to_string();
         let known = lock(&self.installations).get(&name).copied();
@@ -316,7 +332,7 @@ impl PullReads {
             lock(&self.installations).insert(name.clone(), id);
             id
         };
-        self.github.installation_with(id, repository, READ_PERMISSIONS).await.map_err(|error| {
+        self.github.installation_with(id, repository, permissions).await.map_err(|error| {
             // The App may have been installed again, under another number.
             lock(&self.installations).remove(&name);
             Refused::Github(error)
@@ -359,6 +375,12 @@ impl PullReads {
 
     /// The newest check of each name on pull request `number`'s head, every App's.
     pub async fn checks(&self, repository: &str, number: u64) -> Result<Arc<Checks>, Refused> {
+        let pull = self.one(repository, number).await?;
+        self.checks_at(self.repository(repository)?, pull.pull.head.commit.clone()).await
+    }
+
+    /// The same on the commit `head`.
+    async fn checks_at(&self, repository: &Repository, head: String) -> Result<Arc<Checks>, Refused> {
         #[derive(Deserialize)]
         struct App {
             id: u64,
@@ -386,13 +408,10 @@ impl PullReads {
             total_count: usize,
             check_runs: Vec<Run>,
         }
-        let pull = self.one(repository, number).await?;
-        let head = pull.pull.head.commit.clone();
         // From GitHub, and it goes in a URL.
         if !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Refused::Github(Error::Answer { what: "reading the pull request" }));
         }
-        let repository = self.repository(repository)?;
         let key = Key::Checks(repository.to_string(), head.clone());
         if let Some(Value::Checks(checks)) = self.kept(&key) {
             return Ok(checks);
@@ -408,6 +427,7 @@ impl PullReads {
             total = answer.total_count;
             let count = answer.check_runs.len();
             checks.extend(answer.check_runs.into_iter().map(|run| {
+                let app = run.app.as_ref().map(|app| app.id);
                 let own = run.app.as_ref().is_some_and(|app| app.id == self.github.app_id);
                 let conclusion = match (run.status.as_deref(), run.conclusion) {
                     (Some("completed"), Some(conclusion)) => cut(&conclusion, MAX_LINE),
@@ -417,6 +437,7 @@ impl PullReads {
                 let url = run.html_url.or(run.details_url).filter(|url| url.starts_with("https://") && url.len() <= MAX_LINE);
                 Posted {
                     own,
+                    app,
                     check: wire::Check {
                         name: cut(&run.name, MAX_LINE),
                         app: cut(&run.app.map_or_default(|app| app.name), MAX_LINE),

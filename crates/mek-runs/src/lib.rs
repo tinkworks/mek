@@ -63,6 +63,9 @@ const MAX_NAME: usize = 200;
 /// The longest summary, in characters. GitHub takes 65,535 in a check.
 const MAX_SUMMARY: usize = 60_000;
 
+/// How long a job's log can be read after it was written. What a check on GitHub shows of it stays there.
+pub const LOG_LIFE: std::time::Duration = std::time::Duration::from_hours(7 * 24);
+
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum Error {
     /// A later start of mek has the run now. Whoever gets this stops, and cancels nothing.
@@ -536,18 +539,52 @@ pub struct Answer {
     pub value: Value,
     /// What people get, in the job's check.
     pub summary: String,
+    /// The part of a machine's log that the check shows after the summary. `None`: it has none, or it is in the summary,
+    /// where the mek before migration 42 kept it.
+    pub log: Option<Log>,
+}
+
+/// The part of a job's log that its check shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Log {
+    /// The text, masked. A store that is given one keeps it itself, for [`LOG_LIFE`] after its job ended.
+    Text(String),
+    /// Where object storage has the text: [`with_log`] reads it.
+    Key(String),
+    /// It was written longer than [`LOG_LIFE`] ago.
+    Expired,
+    /// Object storage has it and didn't give it.
+    Unread,
+}
+
+/// `job` with its log's text, where its store reads it from elsewhere. A listing leaves logs where they are.
+pub async fn with_log(store: &dyn Store, mut job: Job) -> Job {
+    if let Some(answer) = &mut job.answer
+        && let Some(Log::Key(key)) = &answer.log
+    {
+        answer.log = Some(store.read_log(key).await);
+    }
+    job
 }
 
 impl Answer {
     /// Cuts a long summary. Refuses a value that is too long, too deep, or has a NUL.
     pub fn new(outcome: Outcome, value: Value, summary: &str) -> Result<Answer, Error> {
         storable(&value).map_err(|why| Error::Refused(format!("a job's values {why}")))?;
-        Ok(Answer { outcome, value, summary: shown(summary) })
+        Ok(Answer { outcome, value, summary: shown(summary), log: None })
+    }
+
+    /// The answer with `log`, cut so that it fits in a check with the summary.
+    #[must_use]
+    pub fn with_log(mut self, log: &str) -> Answer {
+        let room = MAX_SUMMARY.saturating_sub(self.summary.chars().count()).saturating_sub(2);
+        self.log = Some(Log::Text(shown(log).chars().take(room).collect()));
+        self
     }
 
     /// Of a job that was open when its run ended.
     fn cancelled() -> Answer {
-        Answer { outcome: Outcome::Cancelled, value: Value::Null, summary: "The run ended before this job did.".to_owned() }
+        Answer { outcome: Outcome::Cancelled, value: Value::Null, summary: "The run ended before this job did.".to_owned(), log: None }
     }
 }
 
@@ -798,6 +835,12 @@ pub trait Store: Send + Sync {
 
     /// One run with its jobs and times, as [`Store::recent`] gives them.
     fn one(&self, run: RunId) -> BoxFut<'_, Result<Option<Listed>, Error>>;
+
+    /// The log that an answer names with [`Log::Key`], as text or why there is none. A store alone has no object
+    /// storage to read it from.
+    fn read_log<'a>(&'a self, _key: &'a str) -> BoxFut<'a, Log> {
+        Box::pin(std::future::ready(Log::Unread))
+    }
 }
 
 fn same_receipt_other_answer() -> Error {

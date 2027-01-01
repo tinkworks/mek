@@ -54,6 +54,7 @@ fn every() -> Vec<(String, Value)> {
         (wire::thread_replies(REPOSITORY, 1, 5), json!({"body": "yes"})),
         (wire::pull_line_comments(REPOSITORY, 1), json!({"head": head(), "path": "a.rs", "line": 2, "side": "right", "body": "why"})),
         (wire::pull_merge(REPOSITORY, 1), json!({"head": head(), "base": "trunk"})),
+        (wire::pull_land(REPOSITORY, 1), json!({"into": "trunk", "layers": [{"number": 1, "head": head()}]})),
         (wire::pull_state(REPOSITORY, 1), json!({"open": false})),
     ]
 }
@@ -63,7 +64,8 @@ async fn each_write_is_done_once_with_the_persons_own_token() {
     let w = writes().await;
     w.served.github.commented_on_diff(1, json!({"id": 5, "path": "a.rs", "line": 2, "body": "?"}));
     let token = w.served.github.user_tokens()[0].clone();
-    for (path, body) in every() {
+    // A landing has tests of its own, below.
+    for (path, body) in every().into_iter().filter(|(path, _)| !path.ends_with("/land")) {
         let answer = w.post(&path, &body).await;
         assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
     }
@@ -336,4 +338,195 @@ async fn a_slow_write_answers_outcome_unknown_within_the_requests_deadline() {
         // Still open for the next: the fake takes each merge and only the answer is missing.
         served.github.pull(1, &sha(1), &sha(100), &sha(99));
     }
+}
+
+/// #1, #2 on it and #3 on that one, each with a passed check.
+async fn stacked() -> Writes {
+    let w = writes().await;
+    let github = &w.served.github;
+    github.pull_into("pr-1", 2, &sha(2), &sha(90), &sha(90));
+    github.pull_into("pr-2", 3, &sha(3), &sha(91), &sha(91));
+    github.parents_of(&sha(2), &[sha(1)]);
+    github.parents_of(&sha(3), &[sha(2)]);
+    github.about(1, json!({"body": "Why it changes.\n"}));
+    for n in 1..=3 {
+        github.other_check(json!({"head_sha": sha(n), "name": "ci", "status": "completed", "conclusion": "success"}));
+    }
+    w
+}
+
+/// The stack up to `top`, as the app shows it and sends it back.
+async fn seen(w: &Writes, top: u64) -> Value {
+    let stack = send(&w.served.app, "GET", &wire::pull_stack(REPOSITORY, top), Some(&w.admin), &[], "").await.body;
+    let stack: wire::PullStack = serde_json::from_value(stack).expect("a stack");
+    let end = stack.layers.iter().position(|l| l.number == top).expect("in it");
+    let layers = stack.layers[..=end].iter().map(|l| wire::SeenLayer { number: l.number, head: l.head.clone() });
+    json!(wire::LandStack { into: stack.into.clone(), layers: layers.collect() })
+}
+
+fn landed(answer: &Answer) -> (Vec<u64>, Option<String>, bool) {
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let landed: wire::Landed = serde_json::from_value(answer.body.clone()).expect("landed");
+    (landed.layers.iter().map(|l| l.number).collect(), landed.stopped, landed.going)
+}
+
+fn done(w: &Writes) -> Vec<(String, Value)> {
+    w.served.github.writes().into_iter().map(|(to, _, body)| (to, body)).collect()
+}
+
+#[tokio::test]
+async fn a_stack_lands_bottom_first_and_only_up_to_the_one_asked_for() {
+    let w = stacked().await;
+    let asked = seen(&w, 2).await;
+    let answer = w.post(&wire::pull_land(REPOSITORY, 2), &asked).await;
+    assert_eq!(landed(&answer), (vec![1, 2], None, false));
+    let message = "Why it changes.\n\nMek-Lands-Next: #2\nskip-checks: true";
+    let merge = "merge_method";
+    assert_eq!(
+        done(&w),
+        [
+            ("PUT /pulls/1/merge".to_owned(), json!({"sha": sha(1), merge: "squash", "commit_message": message})),
+            ("PATCH /pulls/2".to_owned(), json!({"base": "trunk"})),
+            ("PUT /pulls/2/merge".to_owned(), json!({"sha": sha(2), merge: "squash"})),
+        ]
+    );
+    let token = w.served.github.user_tokens()[0].clone();
+    assert!(w.served.github.writes().iter().all(|(_, by, _)| *by == token), "each as the person");
+    let log = w.actions.log(&format!("{REPOSITORY}#2"), 10).await.expect("the log");
+    assert_eq!(log.iter().map(|e| e.action.what.as_str()).collect::<Vec<_>>(), ["pull.merge", "pull.retarget"]);
+    // Asked again, nothing is left to land.
+    let again = w.post(&wire::pull_land(REPOSITORY, 2), &asked).await;
+    assert_eq!((again.status, &again.body["error"]["code"]), (StatusCode::CONFLICT, &json!(wire::STACK_HELD)));
+    assert_eq!(done(&w).len(), 3);
+}
+
+#[tokio::test]
+async fn a_stack_that_moved_or_is_held_lands_nothing() {
+    let w = stacked().await;
+    let land = wire::pull_land(REPOSITORY, 3);
+    let asked = seen(&w, 3).await;
+    let code = async |body: &Value| w.post(&land, body).await.body["error"]["code"].clone();
+    let mut short = asked.clone();
+    short["layers"].as_array_mut().expect("layers").remove(0);
+    let mut elsewhere = asked.clone();
+    elsewhere["into"] = json!("release");
+    for other in [&short, &elsewhere, &seen(&w, 2).await] {
+        assert_eq!(code(other).await, wire::STACK_MOVED);
+    }
+    // A push to the middle layer that the top one has.
+    w.served.github.pull_into("pr-1", 2, &sha(4), &sha(90), &sha(90));
+    assert_eq!(code(&asked).await, wire::STACK_MOVED);
+    w.served.github.pull_into("pr-1", 2, &sha(2), &sha(90), &sha(90));
+
+    w.served.github.allowed_merges(true, false, true);
+    assert_eq!(code(&asked).await, wire::MERGE_METHOD_REFUSED);
+    w.served.github.allowed_merges(true, true, true);
+    w.served.github.other_check(json!({"head_sha": sha(2), "name": "lint", "status": "completed", "conclusion": "failure"}));
+    let answer = w.post(&land, &asked).await;
+    assert_eq!((answer.status, &answer.body["error"]["code"]), (StatusCode::CONFLICT, &json!(wire::STACK_HELD)));
+    assert_eq!(answer.body["error"]["message"], "#2: a check is red");
+    assert_eq!(done(&w).len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_layer_just_moved_is_asked_again_until_github_has_looked_at_it() {
+    let w = stacked().await;
+    w.served.github.settles_after(2);
+    let asked = seen(&w, 2).await;
+    let answer = w.post(&wire::pull_land(REPOSITORY, 2), &asked).await;
+    assert_eq!(landed(&answer), (vec![1, 2], None, false));
+    assert_eq!(done(&w).iter().filter(|(to, _)| to == "PUT /pulls/2/merge").count(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_past_the_deadline_goes_on_and_keeps_others_out() {
+    let w = stacked().await;
+    // Four pauses of three seconds: the caller is answered after eight.
+    w.served.github.settles_after(4);
+    let asked = seen(&w, 2).await;
+    let land = wire::pull_land(REPOSITORY, 2);
+    assert_eq!(landed(&w.post(&land, &asked).await), (vec![], None, true));
+    assert_eq!(w.post(&land, &asked).await.body["error"]["code"], wire::STACK_LANDING);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(done(&w).last().map(|(to, _)| to.as_str()), Some("PUT /pulls/2/merge"));
+    assert_eq!(w.post(&land, &asked).await.body["error"]["code"], wire::STACK_HELD, "over: #2 is merged");
+    let log = w.actions.log(&format!("{REPOSITORY}#2"), 10).await.expect("the log");
+    assert_eq!(log.iter().map(|e| e.action.what.as_str()).collect::<Vec<_>>(), ["pull.merge", "pull.retarget"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_that_stops_says_what_landed() {
+    let w = stacked().await;
+    w.served.github.settles_after(9);
+    let asked = seen(&w, 3).await;
+    // The deadline comes first; the log has how it ended.
+    assert!(landed(&w.post(&wire::pull_land(REPOSITORY, 3), &asked).await).2);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(done(&w).iter().filter(|(to, _)| to == "PUT /pulls/2/merge").count(), 5);
+    assert!(!done(&w).iter().any(|(to, _)| to.contains("/pulls/3")), "the layer above is as it was");
+
+    // Refused at once: the answer says it.
+    let w = stacked().await;
+    w.served.github.refuse_moves(422, "Base can't be changed.");
+    let asked = seen(&w, 3).await;
+    let (layers, stopped, going) = landed(&w.post(&wire::pull_land(REPOSITORY, 3), &asked).await);
+    assert_eq!((layers, going), (vec![1], false));
+    let stopped = stopped.expect("it stopped");
+    assert!(stopped.starts_with("#2 didn't land: GitHub refused: Base can't be changed."), "{stopped}");
+
+    // Nothing landed: a refusal, or nobody knows.
+    let w = stacked().await;
+    w.served.github.refuse_merge(405, "Required review missing.");
+    let asked = seen(&w, 3).await;
+    let answer = w.post(&wire::pull_land(REPOSITORY, 3), &asked).await;
+    assert_eq!((answer.status, &answer.body["error"]["code"]), (StatusCode::CONFLICT, &json!(wire::GITHUB_REFUSED)));
+    assert_eq!(done(&w).len(), 1, "asked once: it wasn't moved");
+    let w = stacked().await;
+    let asked = seen(&w, 3).await;
+    w.served.github.trouble(Trouble::LostAfter("PUT /repos/octo/repo/pulls/1/merge"));
+    let answer = w.post(&wire::pull_land(REPOSITORY, 3), &asked).await;
+    assert_eq!(answer.body["error"]["code"], wire::OUTCOME_UNKNOWN);
+    let log = w.actions.log(&format!("{REPOSITORY}#1"), 10).await.expect("the log");
+    assert_eq!(log[0].action.what, "pull.merge.unknown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_layer_main_blocks_or_github_is_unsure_of_is_never_merged() {
+    // A review main requires is seen before anything lands.
+    let w = stacked().await;
+    w.served.github.require_approvals(1);
+    let land = wire::pull_land(REPOSITORY, 2);
+    let answer = w.post(&land, &seen(&w, 2).await).await;
+    assert_eq!(answer.body["error"]["code"], wire::STACK_HELD, "{}", answer.body);
+    assert_eq!(done(&w).len(), 0);
+
+    // Another rule is seen only once the layer is there. The fake, as GitHub for who may bypass it, would merge.
+    let w = stacked().await;
+    w.served.github.blocked(2);
+    let (layers, stopped, _) = landed(&w.post(&land, &seen(&w, 2).await).await);
+    assert!(layers == [1] && stopped.is_some_and(|why| why.contains("a rule of the branch it lands on blocks it")));
+    assert!(!done(&w).iter().any(|(to, _)| to == "PUT /pulls/2/merge"));
+
+    let w = stacked().await;
+    w.served.github.about(1, json!({"mergeable_state": "unknown"}));
+    assert!(landed(&w.post(&land, &seen(&w, 2).await).await).2);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(done(&w).len(), 0);
+}
+
+#[tokio::test]
+async fn unreadable_statuses_land_nothing_and_a_lost_move_is_logged() {
+    let w = stacked().await;
+    let asked = seen(&w, 2).await;
+    let land = wire::pull_land(REPOSITORY, 2);
+    let path = format!("/repos/{REPOSITORY}/commits/{}/status", sha(2));
+    w.served.github.trouble(Trouble::Forbidden(Box::leak(path.into_boxed_str())));
+    assert_eq!(w.post(&land, &asked).await.body["error"]["code"], wire::STACK_HELD);
+    assert_eq!(done(&w).len(), 0);
+    w.served.github.unbreak();
+    w.served.github.trouble(Trouble::LostAfter("PATCH /repos/octo/repo/pulls/2"));
+    let (layers, stopped, _) = landed(&w.post(&land, &asked).await);
+    assert!(layers == [1] && stopped.is_some_and(|why| why.contains("which wasn't asked for")));
+    let log = w.actions.log(&format!("{REPOSITORY}#2"), 10).await.expect("the log");
+    assert_eq!(log[0].action.what, "pull.retarget.unknown");
 }

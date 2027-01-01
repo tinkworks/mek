@@ -326,6 +326,11 @@ struct State {
     merged: BTreeMap<String, u64>,
     /// Every issue, oldest first; numbered from 1000 up.
     issues: Vec<Issue>,
+    /// Issues as GitHub lists them by change, whole, by number; kept apart from `issues`, which the App writes.
+    listed_issues: BTreeMap<u64, Value>,
+    /// The tokens that may read issues, and whether the installation hasn't accepted that permission.
+    issue_readers: Vec<String>,
+    issues_refused: bool,
     /// The repository's labels.
     labels: Vec<String>,
     /// The files a compare of two commits on a line lists, by `base...head`: a merge group's change.
@@ -334,6 +339,17 @@ struct State {
     about: BTreeMap<u64, Value>,
     /// Check runs that other Apps posted, as GitHub lists them.
     others: Vec<Value>,
+    /// The checks the default branch's ruleset requires: each one's name, and its App when the rule names one.
+    required: Vec<(String, Option<u64>)>,
+    /// How many approvals that ruleset requires, and the pull requests another rule of that branch blocks there.
+    approvals: u64,
+    blocked: Vec<u64>,
+    /// Check suites and commit statuses as GitHub lists them, each with its `head_sha`.
+    suites: Vec<Value>,
+    statuses: Vec<Value>,
+    /// How many merges of a pull request that was just moved GitHub answers 405, and how many are left for each.
+    settles_after: u32,
+    unsettled: BTreeMap<u64, u32>,
     /// Each pull request's lists, by its number and the list's path: its files and what was said on it.
     listed: BTreeMap<(u64, &'static str), Vec<Value>>,
     /// What every answer says is left of the hour's budget, and when the hour ends (Unix seconds).
@@ -494,6 +510,36 @@ impl FakeGithub {
         lock(&self.state).says.insert(path.to_owned(), answer);
     }
 
+    /// The default branch's ruleset requires the check `name`, of the App `app` when it names one.
+    pub fn require(&self, name: &str, app: Option<u64>) {
+        lock(&self.state).required.push((name.to_owned(), app));
+    }
+
+    /// The default branch's ruleset requires this many approvals.
+    pub fn require_approvals(&self, approvals: u64) {
+        lock(&self.state).approvals = approvals;
+    }
+
+    /// A rule of the default branch blocks pull request `number`, which GitHub says only once it is on that branch.
+    pub fn blocked(&self, number: u64) {
+        lock(&self.state).blocked.push(number);
+    }
+
+    /// A check suite as GitHub lists them, with its `head_sha`.
+    pub fn suite(&self, suite: Value) {
+        lock(&self.state).suites.push(suite);
+    }
+
+    /// A commit status as GitHub lists them, with its `head_sha`.
+    pub fn status(&self, status: Value) {
+        lock(&self.state).statuses.push(status);
+    }
+
+    /// After a pull request is moved onto another branch, GitHub answers this many merges of it with 405.
+    pub fn settles_after(&self, merges: u32) {
+        lock(&self.state).settles_after = merges;
+    }
+
     /// Pull request `number`'s files, as GitHub lists them.
     pub fn pull_files(&self, number: u64, files: Vec<Value>) {
         lock(&self.state).listed.insert((number, "files"), files);
@@ -645,6 +691,20 @@ impl FakeGithub {
     /// and every other token goes on.
     pub fn refuse_members_token(&self) {
         lock(&self.state).members_refused = true;
+    }
+
+    /// The installation hasn't accepted "Issues: read".
+    pub fn refuse_issues_token(&self) {
+        lock(&self.state).issues_refused = true;
+    }
+
+    /// An issue as GitHub lists it, in place of the one with its number.
+    ///
+    /// # Panics
+    /// Without a `number`.
+    pub fn listed_issue(&self, issue: Value) {
+        let number = issue["number"].as_u64().expect("an issue has a number");
+        lock(&self.state).listed_issues.insert(number, issue);
     }
 
     /// The membership answers go wrong like this.
@@ -987,6 +1047,10 @@ impl State {
         let issues = asked(crate::red_main::PERMISSIONS);
         // The members token: that permission alone, no repository. An installation that hasn't accepted it
         // refuses it, as it refuses every token that asks for more than it has.
+        let reads_issues = asked(crate::pulls::ISSUE_PERMISSIONS);
+        if reads_issues && self.issues_refused {
+            return refused(StatusCode::UNPROCESSABLE_ENTITY);
+        }
         let members = asked(crate::api::Github::MEMBERS) && body.get("repositories").is_none();
         if members && self.members_refused {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
@@ -995,7 +1059,8 @@ impl State {
         let metadata = asked(crate::api::METADATA) && body.get("repositories").is_none();
         if !members
             && !metadata
-            && (body["repositories"] != json!([name]) || !(asked(PERMISSIONS) || asked(READ_PERMISSIONS) || actions || issues))
+            && (body["repositories"] != json!([name])
+                || !(asked(PERMISSIONS) || asked(READ_PERMISSIONS) || actions || issues || reads_issues))
         {
             return refused(StatusCode::UNPROCESSABLE_ENTITY);
         }
@@ -1009,6 +1074,9 @@ impl State {
         }
         if issues {
             self.issues_tokens.push(token.clone());
+        }
+        if reads_issues {
+            self.issue_readers.push(token.clone());
         }
         if matches!(self.trouble.front(), Some(Trouble::TokenAsText)) {
             self.trouble.pop_front();
@@ -1025,7 +1093,8 @@ impl State {
         let repo = json!({"default_branch": DEFAULT_BRANCH, "full_name": REPOSITORY, "id": REPOSITORY_ID});
         let base = json!({"ref": pull.target, "sha": pull.base, "repo": repo});
         let from = if pull.fork { "someone/repo" } else { REPOSITORY };
-        let head = json!({"sha": pull.head, "repo": {"full_name": from}});
+        let branch = pull.branch.clone().unwrap_or_else(|| format!("pr-{number}"));
+        let head = json!({"ref": branch, "sha": pull.head, "repo": {"full_name": from}});
         let labels: Vec<Value> = pull.labels.iter().map(|name| json!({"name": name})).collect();
         let (merge, mergeable) = match &pull.merge {
             Merge::Pending => (Value::Null, Value::Null),
@@ -1038,6 +1107,11 @@ impl State {
             "base": base,
             "merge_commit_sha": merge,
             "mergeable": mergeable,
+            "mergeable_state": match &pull.merge {
+                Merge::Conflict => "dirty",
+                _ if pull.target == DEFAULT_BRANCH && number.parse().is_ok_and(|n| self.blocked.contains(&n)) => "blocked",
+                _ => "clean",
+            },
             "labels": labels,
         });
         self.describe(number.parse().unwrap_or_default(), &mut answer);
@@ -1139,27 +1213,50 @@ impl State {
         {
             return self.list(state == "open", per_page, page);
         }
+        if let Some(base) = rest.strip_prefix("?state=open&base=").and_then(|q| q.strip_suffix("&per_page=100")) {
+            let base = decoded(base);
+            return self.open_pulls(|_, p| p.target == base);
+        }
         let Some(head) = rest.strip_prefix("?state=open&head=").and_then(|q| q.strip_suffix("&per_page=10")) else {
             return refused(StatusCode::NOT_FOUND);
         };
         let owner = REPOSITORY.split('/').next().unwrap_or_default();
         let branch = decoded(head).split_once(':').filter(|(of, _)| *of == owner).map_or_else(String::new, |(_, b)| b.to_owned());
-        let listed: Vec<Value> = self
-            .pulls
-            .iter()
-            .filter(|(n, p)| p.open && p.branch.clone().unwrap_or_else(|| format!("pr-{n}")) == branch)
-            .map(|(n, p)| {
-                let from = if p.fork { "someone/repo" } else { REPOSITORY };
-                json!({"number": n, "head": {"sha": p.head, "repo": {"full_name": from}}, "base": {"ref": p.target}})
-            })
-            .collect();
-        ok(&json!(listed))
+        self.open_pulls(|n, p| p.branch.clone().unwrap_or_else(|| format!("pr-{n}")) == branch)
+    }
+
+    fn open_pulls(&self, which: impl Fn(u64, &Pull) -> bool) -> Answered {
+        let listed = self.pulls.iter().filter(|(n, p)| p.open && which(**n, p)).map(|(n, p)| {
+            let from = if p.fork { "someone/repo" } else { REPOSITORY };
+            let branch = p.branch.clone().unwrap_or_else(|| format!("pr-{n}"));
+            json!({"number": n, "head": {"ref": branch, "sha": p.head, "repo": {"full_name": from}}, "base": {"ref": p.target}})
+        });
+        ok(&listed.collect())
+    }
+
+    /// What a stack's layers are judged by: the default branch's rules, and a commit's suites and statuses.
+    fn judging(&self, path: &str) -> Option<Answered> {
+        if let Some(branch) = path.strip_prefix("/rules/branches/").and_then(|p| p.strip_suffix("?per_page=100")) {
+            let checks: Vec<Value> = self.required.iter().map(|(name, app)| json!({"context": name, "integration_id": app})).collect();
+            let rule = json!({"type": "required_status_checks", "parameters": {"required_status_checks": checks}});
+            let reviews = json!({"type": "pull_request", "parameters": {"required_approving_review_count": self.approvals}});
+            let rules = if decoded(branch) == DEFAULT_BRANCH { vec![rule, reviews] } else { Vec::new() };
+            return Some(ok(&json!(rules)));
+        }
+        let (at, list) = path.strip_prefix("/commits/")?.strip_suffix("?per_page=100")?.split_once('/')?;
+        let (name, all) = match list {
+            "check-suites" => ("check_suites", &self.suites),
+            "status" => ("statuses", &self.statuses),
+            _ => return None,
+        };
+        let listed: Vec<&Value> = all.iter().filter(|one| one["head_sha"] == at).collect();
+        Some(ok(&json!({"total_count": listed.len(), name: listed})))
     }
 
     fn repository(&mut self, method: &Method, path: &str, headers: &HeaderMap, body: Value) -> Answered {
         let missing = || refused(StatusCode::NOT_FOUND);
         if *method == Method::GET
-            && let Some(listed) = self.pull_list(path)
+            && let Some(listed) = self.pull_list(path).or_else(|| self.judging(path))
         {
             return listed;
         }
@@ -1418,6 +1515,24 @@ impl State {
         (StatusCode::CREATED, HeaderMap::new(), b"{}".to_vec())
     }
 
+    /// `/issues?state=all&sort=updated&direction=asc`: what changed at `since` or later, oldest change first.
+    fn changed_issues(&self, query: &BTreeMap<&str, String>, headers: &HeaderMap, per_page: usize, page: usize) -> Answered {
+        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        if !bearer.is_some_and(|token| self.issue_readers.iter().any(|t| t == token)) {
+            return refused(StatusCode::FORBIDDEN);
+        }
+        let is = |name: &str, value: &str| query.get(name).map(String::as_str) == Some(value);
+        if !is("state", "all") || !is("direction", "asc") {
+            return refused(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let at = |issue: &Value| issue["updated_at"].as_str().and_then(crate::time::rfc3339_ms);
+        let since = query.get("since").and_then(|text| crate::time::rfc3339_ms(text));
+        let mut changed: Vec<&Value> = self.listed_issues.values().filter(|issue| since.is_none() || at(issue) >= since).collect();
+        changed.sort_by_key(|issue| at(issue));
+        let listed: Vec<&Value> = changed.into_iter().skip(page.saturating_sub(1).saturating_mul(per_page)).take(per_page).collect();
+        ok(&json!(listed))
+    }
+
     /// `/issues…`: the open issues, newest first, `per_page` to a page, filtered by `labels` and `creator`
     /// as on GitHub; opening one (only with labels the repository has), editing its body and commenting,
     /// which only a token that may write to Issues can. What the App wrote says so in
@@ -1431,6 +1546,9 @@ impl State {
             let (Some(per_page), Some(page)) = (number("per_page").filter(|n| (1..=100).contains(n)), number("page")) else {
                 return refused(StatusCode::UNPROCESSABLE_ENTITY);
             };
+            if query.get("sort").map(String::as_str) == Some("updated") {
+                return self.changed_issues(&query, headers, per_page, page);
+            }
             if query.get("state").map(String::as_str) != Some("open") {
                 return refused(StatusCode::UNPROCESSABLE_ENTITY);
             }

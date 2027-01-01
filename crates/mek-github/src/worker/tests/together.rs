@@ -134,8 +134,9 @@ async fn a_secret_one_of_the_checks_prints_is_in_no_answer_and_no_check() {
     for function in ["textLint", "shellLint", "pythonTest"] {
         let stored = job_of(&jobs, function).answer.as_ref().expect("an answer");
         let said = [format!("{function} said Failed with {MASK}"), format!("the log of {function} with {MASK}")];
-        assert!(said.iter().all(|line| stored.summary.contains(line)), "{}", stored.summary);
-        assert!(!stored.summary.contains(&token) && !stored.value.to_string().contains(&token), "{function}");
+        let kept = format!("{}\n{:?}", stored.summary, stored.log);
+        assert!(said.iter().all(|line| kept.contains(line)), "{kept}");
+        assert!(!kept.contains(&token) && !stored.value.to_string().contains(&token), "{function}");
     }
     let checks = app.github.checks();
     assert!(checks.iter().all(|check| !check.to_string().contains(&token)), "{checks:?}");

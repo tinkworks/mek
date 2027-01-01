@@ -86,6 +86,7 @@ sent to GitHub once with the person's token (wire types in `crates/mek-ux/src/wi
 | `threads/{comment}/replies` | a reply in a review thread |
 | `line-comments` | a comment on a line of the diff at that head |
 | `merge` | merges that head (`sha`) into the branch the person saw, squashed unless asked otherwise, by a way the repository allows |
+| `land` | lands the stack the person saw, up to this pull request, as `mek pr land` does ([stacks.md](stacks.md#the-app-built)) |
 | `state` | closes or reopens |
 
 - A head that moved is refused (`head_moved`). For a merge GitHub checks it as it merges; for a review and a line
@@ -96,7 +97,7 @@ sent to GitHub once with the person's token (wire types in `crates/mek-ux/src/wi
 - GitHub applies the person's own rights, **a bypass of branch protection included** if they have one.
 - A write mek gets no answer to is not sent again: the answer is `outcome_unknown`, within the request's deadline.
 - Merges, closes and reopens are written in the action log, under the person's login, as `pull.merge`,
-  `pull.close` and `pull.reopen`, and with `.unknown` after it when GitHub didn't say. mek can't undo them itself.
+  `pull.close` and `pull.reopen` (a stack's layer that is moved first, as `pull.retarget`), and with `.unknown` after it when GitHub didn't say. mek can't undo them itself.
 
 | Variable | What | If unset |
 | --- | --- | --- |

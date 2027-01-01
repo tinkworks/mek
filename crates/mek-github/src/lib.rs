@@ -34,6 +34,7 @@ mod group;
 #[cfg(test)]
 mod installer_tests;
 mod lock;
+pub mod logs;
 mod machines;
 mod mirrored;
 mod missed;

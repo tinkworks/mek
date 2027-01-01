@@ -19,7 +19,8 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/` | a static page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
 | `/admin/`, `/app/`, `/limits/`, `/runs/` | who is signed in; the app; each tenant's monthly limit and spending; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/`, `/limits/` and `/runs/` are a 404 without it ([access.md](access.md)) |
 | `/auth/github/*`, `/api/app/github*` | signing an admin in to GitHub to act as themselves ([access.md](access.md#acting-as-yourself-on-github)); a 404 before Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET` are set | only an admin signed in through Cloudflare Access |
-| `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
+| `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, stack landings, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
+| `/api/app/repositories/*/issues*` | mek's copy of a configured repository's [issues](#the-apps-issues) | only an admin signed in through Cloudflare Access; a 404 before Access and the GitHub App are set up |
 | `/account`, `/api/account` | people's [accounts](accounts.md): the pages and their API; a 404 before `MEK_ACCOUNTS` is set | only an admin signed in through Cloudflare Access, a 403 otherwise; anyone with `MEK_ACCOUNTS=open` |
 | `https://mek.fly.dev/healthz` | `{"status":"ok"}` | anyone |
 | `https://mek.fly.dev/github/webhook` | takes a delivery, once [the GitHub App](#the-first-check) is set up; a 404 before | whoever has the webhook secret: GitHub. Others get a 401 |
@@ -54,7 +55,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_APP_KEY` | mek reads nothing from it: deploy.yml sets it to a hash of the web app's inputs (scripts/ci/web-key.sh: every file the `first` and `web` stages copy, less `scripts/ci/web-key.ignore`, and those stages' recipe), and the next deploy with the same key reuses the live image's `/app` instead of building it (`--build-arg APP_FROM`) | the next deploy builds the web app |
 | `MEK_GROTZ_ROOT` | the one secret every tenant's grotz key comes from (32 printable characters or more; no default). A tenant's grotz is its `grotz` setting, the name of a `grotz-*` app in mek's own Fly organization, and its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex, derived when needed and never stored, logged or returned ([machines.md](machines.md#the-remote-cache), [settings.md](settings.md)). Changing it changes every tenant's key: set the new value on each tenant's app too (`GROTZ_KEY` there), so rotate by bumping `v1` or by a planned reset, never by accident | tenants' grotz is off (a tenant that has one gets no remote cache, never the shared one); `mek serve` starts and the boot log names `MEK_GROTZ_ROOT` |
 | `GROTZ_APP`, `GROTZ_KEY` | the fallback grotz, for repositories whose tenant has none: `bazel()`'s remote cache at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | those repositories' `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
-| `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)); the key's secret is a secret, no default | every `bazel()` job downloads everything; the boot log names the first missing variable |
+| `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)) and [the logs](#logs); the key's secret is a secret, no default | every `bazel()` job downloads everything, and Postgres keeps the logs; the boot log names the first missing variable |
 | `MEK_GIT_BUCKET`, and optionally `MEK_GIT_ENDPOINT`, `MEK_GIT_KEY_ID`, `MEK_GIT_SECRET`, `MEK_GIT_REGION` | a bucket of the [git mirrors'](#the-mirrors-in-object-storage) own; each of the last four defaults to its `MEK_CACHE_*` value (the region, then, to `auto`); the secret is a secret, no default. Needs `MEK_GIT_DIR` and `DATABASE_URL` | the mirrors are on the machine's own disk only, and each deploy fetches them from GitHub again; the boot log names the first missing or malformed variable |
 | `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN` | the Fly app machines start in, and a token that may create machines there (a secret, no default) | no machines start; the boot log names the missing variable |
 | `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked against the owner's box limit every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
@@ -106,7 +107,9 @@ and no wait.
 - A `mek job` asks for its seat and spec for up to 3 minutes, as it does for its report.
 
 A box run goes on over a handover: once nothing reaches the old one's routes it stores the runs' logs, for at most 3 s and
-before it releases, and the new one goes on with them when it holds ([boxes.md](boxes.md#over-a-deploy)).
+before it releases, and the new one goes on with them when it holds ([boxes.md](boxes.md#over-a-deploy)). In those 3 s each
+run has 1.5 s for masking, then 0.75 s to reach [the logs' bucket](#logs), side by side; a log that isn't there by then goes
+to Postgres in the rest.
 
 Before it asks to hold, a new machine fills its git mirrors from object storage, for at most 3 minutes, when
 [they are kept there](#the-mirrors-in-object-storage): that writes only its own disk.
@@ -542,7 +545,48 @@ With Cloudflare Access and the GitHub App, `/api/app/repositories/{owner}/{repo}
 come out of the same hourly budget as the checks', so: an answer is kept in memory for 20 s, GitHub is asked again
 with its `ETag`, four requests read at once, and with fewer than 1,500 calls left in the hour, or while GitHub asks
 to be left alone, only what is kept is answered and the rest is a 503 `github_budget_low` with `Retry-After`.
-Commit statuses (the older API) aren't listed: the App has no permission to read them.
+Commit statuses (the older API) aren't listed: the App has no permission to read them. `pulls/{number}/stack` asks
+for them all the same, since GitHub may answer for a public repository, and holds the stack when it doesn't. It makes two
+calls for the default branch's rules, one to find each layer, and five to nine on each.
+
+## The app's issues
+
+`/api/app/repositories/{owner}/{repo}/issues` and `issues/{number}` answer an admin from mek's own copy
+([mek-issues](../crates/mek-issues/README.md)), in Postgres. Each read first imports what GitHub changed, at most once a
+minute for a repository, by a token that may read issues and nothing else, under the same floor of 1,500 calls. While
+the installation hasn't accepted the App's "Issues" permission, or GitHub can't be read, they answer what is kept, and
+`sync.problem` says why: `issues_refused`, `github_budget_low` or `github_unread`. Issues of a private repository are
+kept too, with everything a stranger wrote in them, unmasked.
+
+## Logs
+
+The part of a machine job's log that its check shows, and the output of a box run, are in the fetch cache's bucket
+(`MEK_CACHE_*`), masked before they get there ([machines.md](machines.md), [boxes.md](boxes.md#over-a-deploy)). Postgres
+has what is looked up: the job or run, its outcome, and its log's key (`mek_run_job.log_key`, `mek_box_run.log_key`).
+
+- **Keys**: `logs/<seconds>/job/<job id>/<random>` and `logs/<seconds>/box/<run id>/<random>`, where the seconds are the time
+  the log was written. mek reads one only through the row of a job or run that the asker may see; no answer has a key
+  or a signed URL, and the URLs a machine gets are of other objects.
+- **For 7 days** (`LOG_LIFE`). mek reads no log older than that, whether or not its object is still there: a check then
+  says that the log is gone, and a box run is a 404. mek deletes no object and asks nothing on a timer: the
+  bucket's lifecycle rule deletes them.
+- **A bucket that takes no log** loses none: after 2 s for a job (5 s for the end of a box run) the text goes to Postgres
+  instead, with a warning in mek's log.
+- **A bucket that gives no log** is asked again for 2 s for a job and 5 s for a box run. Then a check says that the log can't
+  be read now, and the log of an ended box run is a 503 until it can be. One log can be lost: that of a box run that goes on
+  over a deploy, when the next mek can't read for those 5 s what the one before handed over. The command line says so, and
+  the run goes on.
+- **Without `MEK_CACHE_*`** every log is in Postgres: a job's for 7 days, dropped when a later job with a log finishes, and
+  a box run's for an hour, dropped when the next run or the next mek starts.
+- **A log written by a mek before this** is part of its job's summary in Postgres, and stays there.
+
+**Setting it up** (the owner): one rule on the bucket in `MEK_CACHE_BUCKET`, which deletes what starts with `logs/` 7 days
+after it was uploaded and touches nothing else. Until it exists the objects stay, unread.
+
+```bash
+npx wrangler r2 bucket lifecycle add <MEK_CACHE_BUCKET> mek-logs logs/ --expire-days 7
+npx wrangler r2 bucket lifecycle list <MEK_CACHE_BUCKET>
+```
 
 ## Git mirrors
 
@@ -818,6 +862,7 @@ Neon suspends a database that nobody queries, and bills the hours it is awake.
   a malformed body, a limited client or another repository never does. At most 2 a second, so a
   stranger can keep Neon awake by sending one every few minutes, at the cost of the compute hours.
   Expired requests are deleted in the same transaction, never on a timer.
+- **An admin's read of issues** asks three times or so, and a few more while it imports. Nothing imports on a timer.
 
 - **An agent** (`/api/repos/*/agents/*`, with a token) asks once per write, per read of the claims and per read of
   events that may have something new. One that asks for events again from where they end is answered from memory, by a

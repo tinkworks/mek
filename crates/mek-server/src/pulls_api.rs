@@ -33,7 +33,7 @@ const TURN: Duration = Duration::from_secs(2);
 /// How long a request's reads may take, all together.
 const LIMIT: Duration = Duration::from_secs(8);
 
-fn refuse(status: StatusCode, code: &'static str, message: &str) -> Response {
+pub(crate) fn refuse(status: StatusCode, code: &'static str, message: &str) -> Response {
     no_store(ApiError::new(status, code, message))
 }
 
@@ -45,7 +45,7 @@ fn unavailable(what: &str) -> Response {
     refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", what)
 }
 
-fn why(refused: &Refused) -> Response {
+pub(crate) fn why(refused: &Refused) -> Response {
     match refused {
         Refused::Repository => refuse(StatusCode::NOT_FOUND, "not_found", "mek doesn't serve this repository"),
         Refused::Missing => refuse(StatusCode::NOT_FOUND, "not_found", "no such pull request"),
@@ -68,7 +68,7 @@ fn why(refused: &Refused) -> Response {
 }
 
 /// Runs `work` when its turn comes, and no longer than [`LIMIT`].
-async fn read<T: Serialize>(state: &AppState, work: impl Future<Output = Result<T, Response>>) -> Response {
+pub(crate) async fn read<T: Serialize>(state: &AppState, work: impl Future<Output = Result<T, Response>>) -> Response {
     let Ok(Ok(_turn)) = tokio::time::timeout(TURN, state.0.pull_turns.acquire()).await else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many reads at once: ask again");
     };
@@ -79,7 +79,7 @@ async fn read<T: Serialize>(state: &AppState, work: impl Future<Output = Result<
     }
 }
 
-fn reads(state: &AppState) -> Result<Arc<PullReads>, Response> {
+pub(crate) fn reads(state: &AppState) -> Result<Arc<PullReads>, Response> {
     state.0.github.as_ref().map(mek_github::Receiver::pulls).ok_or_else(|| why(&Refused::Repository))
 }
 
@@ -102,7 +102,7 @@ fn asked(query: Option<&str>) -> Result<(bool, u32), &'static str> {
 }
 
 /// A number from 1, in digits alone.
-fn number(text: &str) -> Option<u64> {
+pub(crate) fn number(text: &str) -> Option<u64> {
     Some(text).filter(|t| t.bytes().all(|b| b.is_ascii_digit()))?.parse().ok().filter(|n| *n > 0)
 }
 
@@ -169,6 +169,34 @@ pub(crate) async fn checks(
         let shown = |p: &&Posted| !p.own || newest.is_none_or(|newest| p.check.name == mek_github::VERDICT && p.check.conclusion != newest);
         let checks = posted.checks.iter().filter(shown).map(|p| p.check.clone()).collect();
         Ok(wire::PullChecks { head: posted.head.clone(), runs, checks, truncated: posted.truncated })
+    })
+    .await
+}
+
+/// The stack the pull request is in, each layer with what mek's newest run on its head reused.
+pub(crate) async fn stack(
+    _: SignedIn,
+    State(state): State<AppState>,
+    Path((owner, repo, pull)): Path<(String, String, String)>,
+) -> Response {
+    read(&state, async {
+        let pull = pull_number(&pull)?;
+        let repository = format!("{owner}/{repo}");
+        let mut stack = reads(&state)?.stack(&repository, pull).await.map_err(|refused| why(&refused))?.shown.clone();
+        let Some(store) = &state.0.runs else { return Ok(stack) };
+        for layer in &mut stack.layers {
+            let Some(head) = Commit::new(&layer.head) else { continue };
+            let listed = store.at_head(&repository, &head).await.map_err(|error| {
+                tracing::warn!(%error, "could not read the runs for the app");
+                unavailable("the runs can't be read now")
+            })?;
+            let Some(newest) = listed.iter().find(|listed| listed.run.about.scope == Scope::Pull(layer.number)) else { continue };
+            let jobs = run_detail(newest).jobs;
+            let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+            layer.jobs = count(jobs.len());
+            layer.reused = count(jobs.iter().filter(|job| job.source == "reused").count());
+        }
+        Ok(stack)
     })
     .await
 }
@@ -255,8 +283,8 @@ mod tests {
         (status, retry, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
-    fn paths() -> [String; 3] {
-        [BASE.to_owned(), format!("{BASE}/1"), format!("{BASE}/1/checks")]
+    fn paths() -> [String; 4] {
+        [BASE.to_owned(), format!("{BASE}/1"), format!("{BASE}/1/checks"), format!("{BASE}/1/stack")]
     }
 
     #[tokio::test]
@@ -293,13 +321,13 @@ mod tests {
         let served = served(true, true).await;
         let admin = token("owner@example.com");
         for repository in ["octo/other", "OCTO/repo", "octo/repo%2F..%2F..", "..%2F../repo", "octo%3Fx/repo", "o/r"] {
-            for tail in ["pulls", "pulls/1", "pulls/1/checks"] {
+            for tail in ["pulls", "pulls/1", "pulls/1/checks", "pulls/1/stack"] {
                 let path = format!("/api/app/repositories/{repository}/{tail}");
                 assert_eq!(get(&served.app, &path, Some(&admin)).await.0, StatusCode::NOT_FOUND, "{path}");
             }
         }
         for number in ["0", "-1", "+1", "1.5", "x", "1%3Fstate=all", "99999999999999999999"] {
-            for tail in ["", "/checks"] {
+            for tail in ["", "/checks", "/stack"] {
                 let path = format!("{BASE}/{number}{tail}");
                 assert_eq!(get(&served.app, &path, Some(&admin)).await.0, StatusCode::NOT_FOUND, "{path}");
             }
@@ -352,6 +380,24 @@ mod tests {
         assert_eq!(checks.runs.iter().map(|r| (r.run.what.as_str(), r.jobs.len())).collect::<Vec<_>>(), [("#1", 1)]);
         let other: Vec<_> = checks.checks.iter().map(|c| (c.name.as_str(), c.conclusion.as_str(), c.url.is_some())).collect();
         assert_eq!(other, [("lint", "timed_out", false), ("build", "running", true)]);
+    }
+
+    #[tokio::test]
+    async fn a_stacks_layers_say_what_their_run_did() {
+        let served = served(true, true).await;
+        let admin = token("owner@example.com");
+        // #31 is on #2's branch.
+        served.github.pull_into("pr-2", 31, &sha(31), &sha(90), &sha(90));
+        served.github.parents_of(&sha(31), &[sha(2)]);
+        let (status, _, body) = get(&served.app, &wire::pull_stack("octo/repo", 31), Some(&admin)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stack: wire::PullStack = serde_json::from_value(body).expect("a stack");
+        let layers: Vec<_> = stack.layers.iter().map(|l| (l.number, l.base.as_str(), l.verdict.as_str(), l.jobs, l.reused)).collect();
+        // The run of #2 in `served` is on #1's head, and isn't of this one.
+        assert_eq!(layers, [(2, "trunk", "none", 0, 0), (31, "pr-2", "none", 0, 0)]);
+        let (_, _, body) = get(&served.app, &wire::pull_stack("octo/repo", 1), Some(&admin)).await;
+        let stack: wire::PullStack = serde_json::from_value(body).expect("a stack");
+        assert_eq!((stack.layers.len(), stack.layers[0].jobs, stack.layers[0].verdict.as_str()), (1, 1, "red"));
     }
 
     /// The `mek` check of a merge conflict has no run: the earlier run on the head passed, and must not hide it.

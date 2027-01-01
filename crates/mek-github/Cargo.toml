@@ -33,6 +33,7 @@ mek-core.workspace = true
 mek-git.workspace = true
 # Webhook signatures, the App's key and its tokens, shared with waaagh (crates/mek-github-app).
 mek-github-app.workspace = true
+mek-issues.workspace = true
 mek-machines.workspace = true
 mek-provenance.workspace = true
 mek-runs.workspace = true
@@ -62,6 +63,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+mek-git = { workspace = true, features = ["fake"] }
 mek-settings = { workspace = true, features = ["conformance"] }
 mek-testkit.workspace = true
 tear-pbt.workspace = true
