@@ -1,6 +1,6 @@
 //! Postgres [`BoxRuns`], over `mek-db`'s pool (migration `000036_box_runs`).
 
-use super::runs::{BoxRuns, Left, NewRun, StoreError};
+use super::runs::{BoxRuns, Left, NewRun, StoreError, fitting};
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -54,7 +54,7 @@ impl BoxRuns for PgBoxRuns {
         Box::pin(async move { self.write(update, &[&run, &log]).await })
     }
 
-    fn take(&self, forget_ms: u64) -> BoxFut<'_, Result<Vec<Left>, StoreError>> {
+    fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, StoreError>> {
         Box::pin(async move {
             let forget = i64::try_from(forget_ms).map_err(store)?;
             let mut client = self.pool.get().await.map_err(store)?;
@@ -62,8 +62,19 @@ impl BoxRuns for PgBoxRuns {
             tx.execute(FORGET, &[&forget]).await.map_err(store)?;
             let lost = "UPDATE mek_box_run SET lost = lost + 1 WHERE report IS NULL AND ended IS NULL AND log IS NULL";
             tx.execute(lost, &[]).await.map_err(store)?;
-            let read = "SELECT run, job, who, request, started_ms, lost, log, report, ended FROM mek_box_run ORDER BY started_ms, run";
-            let rows = tx.query(read, &[]).await.map_err(store)?;
+            let sizes = "SELECT run, ended_ms, COALESCE(octet_length(log), 0) AS bytes FROM mek_box_run";
+            let sizes = tx.query(sizes, &[]).await.map_err(store)?;
+            let sizes: Result<Vec<_>, StoreError> = sizes
+                .iter()
+                .map(|row| {
+                    let ended = row.get::<_, Option<i64>>("ended_ms").map(u64::try_from).transpose().map_err(store)?;
+                    Ok((row.get("run"), ended, usize::try_from(row.get::<_, i32>("bytes")).map_err(store)?))
+                })
+                .collect();
+            let runs = fitting(sizes?, ended_bytes);
+            let read = "SELECT run, job, who, request, started_ms, lost, log, report, ended FROM mek_box_run \
+                        WHERE run = ANY($1) ORDER BY started_ms, run";
+            let rows = tx.query(read, &[&runs]).await.map_err(store)?;
             let taken = "UPDATE mek_box_run SET log = NULL WHERE report IS NULL AND ended IS NULL AND log IS NOT NULL";
             tx.execute(taken, &[]).await.map_err(store)?;
             tx.commit().await.map_err(store)?;

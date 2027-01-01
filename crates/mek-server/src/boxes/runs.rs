@@ -60,8 +60,9 @@ pub trait BoxRuns: Send + Sync {
     fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8]) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Every run kept, for the mek that takes over, by start; drops those that ended before `forget_ms`. A log handed
-    /// over is given once: a mek that crashes after this leaves none.
-    fn take(&self, forget_ms: u64) -> BoxFut<'_, Result<Vec<Left>, StoreError>>;
+    /// over is given once: a mek that crashes after this leaves none. Of the runs that ended it gives the latest whose
+    /// logs fit in `ended_bytes` together, and reads no other log: a mek that boots has little memory.
+    fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, StoreError>>;
 }
 
 #[derive(Clone)]
@@ -93,6 +94,20 @@ impl MemBoxRuns {
         }
         Box::pin(std::future::ready(Ok(())))
     }
+}
+
+/// Which of `rows` (run, when it ended, its log's bytes) [`BoxRuns::take`] gives: every run that goes on, and the
+/// latest that ended, until one's log doesn't fit in `ended_bytes` any more.
+pub(super) fn fitting(mut rows: Vec<(String, Option<u64>, usize)>, ended_bytes: usize) -> Vec<String> {
+    rows.sort_by_key(|(_, ended, _)| std::cmp::Reverse(ended.unwrap_or(u64::MAX)));
+    let mut room = Some(ended_bytes);
+    rows.retain(|(_, ended, bytes)| {
+        if ended.is_some() {
+            room = room.and_then(|room| room.checked_sub(*bytes));
+        }
+        ended.is_none() || room.is_some()
+    });
+    rows.into_iter().map(|(run, ..)| run).collect()
 }
 
 fn kept(row: &Row, forget_ms: u64) -> bool {
@@ -129,12 +144,16 @@ impl BoxRuns for MemBoxRuns {
         })
     }
 
-    fn take(&self, forget_ms: u64) -> BoxFut<'_, Result<Vec<Left>, StoreError>> {
+    fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, StoreError>> {
         let mut rows = lock(&self.rows);
         rows.retain(|_, row| kept(row, forget_ms));
+        let size = |row: &Row| row.log.as_ref().map_or(0, Vec::len);
+        let fit =
+            fitting(rows.iter().map(|(run, row)| (run.clone(), row.ended.as_ref().map(|(_, at)| *at), size(row))).collect(), ended_bytes);
         let mut left: Vec<Left> = rows
-            .values_mut()
-            .map(|row| {
+            .iter_mut()
+            .filter(|(run, _)| fit.contains(run))
+            .map(|(_, row)| {
                 let log = if row.open() { row.log.take() } else { row.log.clone() };
                 if row.open() && log.is_none() {
                     row.lost = row.lost.saturating_add(1);
@@ -154,12 +173,14 @@ impl BoxRuns for MemBoxRuns {
 pub mod conformance {
     use super::{BoxRuns, Left, NewRun};
 
+    const ALL: usize = usize::MAX;
+
     fn new(run: &str, started_ms: u64) -> NewRun {
         NewRun { run: run.into(), job: format!("job{run}"), who: (run != "a").then(|| "olive".into()), request: "{}".into(), started_ms }
     }
 
     pub async fn run(store: &dyn BoxRuns) {
-        assert_eq!(store.take(0).await, Ok(Vec::new()));
+        assert_eq!(store.take(0, ALL).await, Ok(Vec::new()));
         for (run, at) in [("a", 1), ("b", 2), ("c", 3)] {
             store.add(&new(run, at), 0).await.expect("add");
         }
@@ -178,23 +199,34 @@ pub mod conformance {
         };
         let a = left("a", 1, 0, b"so far \0\xff", None);
         let c = left("c", 3, 0, b"all", Some("first"));
-        assert_eq!(store.take(0).await, Ok(vec![a, left("b", 2, 1, b"", None), c.clone()]));
+        assert_eq!(store.take(0, ALL).await, Ok(vec![a, left("b", 2, 1, b"", None), c.clone()]));
         // This mek crashed: what it had been handed is gone, and the report isn't.
-        assert_eq!(store.take(0).await, Ok(vec![left("a", 1, 1, b"", None), left("b", 2, 2, b"", None), c]));
+        assert_eq!(store.take(0, ALL).await, Ok(vec![left("a", 1, 1, b"", None), left("b", 2, 2, b"", None), c]));
 
         store.ended("a", "passed", b"log of a", 50).await.expect("end");
         store.hand_over("a", b"late").await.expect("hand over");
         let mut ended = left("a", 1, 1, b"log of a", None);
         ended.new.request = String::new();
         ended.ended = Some("passed".into());
-        assert_eq!(store.take(50).await.expect("take").first(), Some(&ended), "kept until it is older");
+        assert_eq!(store.take(50, ALL).await.expect("take").first(), Some(&ended), "kept until it is older");
         // The next run drops what ended long ago, and nothing that is open.
         store.add(&new("d", 4), 51).await.expect("add");
-        let runs: Vec<String> = store.take(0).await.expect("take").into_iter().map(|left| left.new.run).collect();
+        let runs: Vec<String> = store.take(0, ALL).await.expect("take").into_iter().map(|left| left.new.run).collect();
         assert_eq!(runs, ["b", "c", "d"]);
         store.ended("b", "failed", b"", 60).await.expect("end");
-        let runs: Vec<String> = store.take(61).await.expect("take").into_iter().map(|left| left.new.run).collect();
+        let runs: Vec<String> = store.take(61, ALL).await.expect("take").into_iter().map(|left| left.new.run).collect();
         assert_eq!(runs, ["c", "d"], "so does a take");
+
+        // The logs of ended runs are bounded, the latest first; those of runs that go on are not.
+        for (run, log, at) in [("e", "12345", 70), ("f", "123", 80)] {
+            store.add(&new(run, at), 0).await.expect("add");
+            store.ended(run, "passed", log.as_bytes(), at).await.expect("end");
+        }
+        store.hand_over("d", b"much longer").await.expect("hand over");
+        let taken = store.take(0, 7).await.expect("take");
+        let logs: Vec<(&str, &[u8])> = taken.iter().map(|left| (left.new.run.as_str(), left.log.as_slice())).collect();
+        assert_eq!(logs, [("c", b"all".as_slice()), ("d", b"much longer"), ("f", b"123")]);
+        assert_eq!(store.take(0, 8).await.expect("take").len(), 4, "the other was only left where it is");
     }
 }
 

@@ -5,6 +5,7 @@ use crate::state::Config;
 use crate::{Daemon as Intake, DaemonToken};
 use axum::Router;
 use axum::http::{Request as HttpRequest, header};
+use mek_core::cache::BoxFut;
 use mek_core::clock::Fake;
 use mek_github::fake::{FakeGithub, REPOSITORY};
 use mek_machines::board::Board;
@@ -56,6 +57,11 @@ impl World {
     }
 
     fn mek(&self) -> Mek {
+        self.mek_on(self.kept.clone())
+    }
+
+    /// A mek that keeps its runs in `kept`.
+    fn mek_on(&self, kept: Arc<dyn BoxRuns>) -> Mek {
         let board = Arc::new(Board::new(SECRET.to_vec()));
         let ids: Arc<dyn mek_core::idgen::IdGen> = Arc::new(mek_core::idgen::Random::default());
         let (provider, bookings) = (self.provider.clone(), self.bookings.clone());
@@ -65,7 +71,7 @@ impl World {
         let settings = FakeGithub::settings(&self.pem, "https://api.github.com");
         let (_, worker) = mek_github::start(settings, self.github.clone(), self.clock.clone(), mek_client::TokioSleeper);
         let boxes = worker.with_machines(machines).boxes(BTreeMap::from([(REPOSITORY.to_owned(), 100)])).expect("machines");
-        let api = BoxApi::new(boxes, board.clone()).held_until(Arc::new(|| true)).with_runs(self.kept.clone(), self.clock.clone());
+        let api = BoxApi::new(boxes, board.clone()).held_until(Arc::new(|| true)).with_runs(kept, self.clock.clone());
         let api = Arc::new(api);
         let store = Arc::new(crate::unpushed::MemUnpushed::new());
         let app = crate::router(crate::AppState::new(Config {
@@ -97,15 +103,19 @@ impl Mek {
 
     /// Starts a run: its id and its job's.
     async fn run(&self) -> (String, String) {
+        let (status, answer) = self.ask_to_run().await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        let text = |k: &str| answer[k].as_str().expect("text").to_owned();
+        (text("run"), text("job"))
+    }
+
+    async fn ask_to_run(&self) -> (StatusCode, Value) {
         let manifest = json!({
             "version": 1, "repository": REPOSITORY, "base": "a".repeat(40), "ref": "work", "worktree": "b".repeat(64),
             "files": [], "skipped": [],
         });
         let body = json!({"manifest": manifest, "argv": ["cargo", "test"], "size": "8x"}).to_string();
-        let (status, answer) = self.ask("POST", "/api/v1/box/runs", OPERATOR, body).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-        let text = |k: &str| answer[k].as_str().expect("text").to_owned();
-        (text("run"), text("job"))
+        self.ask("POST", "/api/v1/box/runs", OPERATOR, body).await
     }
 
     async fn machine_says(&self, job: &str, text: &'static str) -> StatusCode {
@@ -263,4 +273,79 @@ async fn a_run_whose_machine_ended_meanwhile_ends_and_is_not_run_again() {
     let (said, end) = to_the_end(&new, &run, 0, 0).await;
     assert_eq!((said.as_str(), end["ending"].as_str(), end["exit"].as_i64()), ("so far\n", Some("none"), None));
     assert_eq!(world.provider.list().await.expect("list").len(), 1, "no second machine");
+}
+
+/// A store whose first `take` fails, as a database that wakes does.
+struct FirstTakeFails {
+    store: Arc<MemBoxRuns>,
+    failed: AtomicBool,
+}
+
+impl BoxRuns for FirstTakeFails {
+    fn add<'a>(&'a self, run: &'a NewRun, forget_ms: u64) -> BoxFut<'a, Result<(), runs::StoreError>> {
+        self.store.add(run, forget_ms)
+    }
+
+    fn reported<'a>(&'a self, job: &'a str, report: &'a str, log: &'a [u8]) -> BoxFut<'a, Result<(), runs::StoreError>> {
+        self.store.reported(job, report, log)
+    }
+
+    fn ended<'a>(&'a self, run: &'a str, ended: &'a str, log: &'a [u8], at_ms: u64) -> BoxFut<'a, Result<(), runs::StoreError>> {
+        self.store.ended(run, ended, log, at_ms)
+    }
+
+    fn hand_over<'a>(&'a self, run: &'a str, log: &'a [u8]) -> BoxFut<'a, Result<(), runs::StoreError>> {
+        self.store.hand_over(run, log)
+    }
+
+    fn take(&self, forget_ms: u64, ended_bytes: usize) -> BoxFut<'_, Result<Vec<Left>, runs::StoreError>> {
+        if self.failed.swap(true, Ordering::AcqRel) {
+            return self.store.take(forget_ms, ended_bytes);
+        }
+        Box::pin(std::future::ready(Err(runs::StoreError("the database wakes".to_owned()))))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_run_starts_while_the_earlier_ones_are_still_being_read() {
+    let world = World::new().await;
+    let store = Arc::new(FirstTakeFails { store: world.kept.clone(), failed: AtomicBool::new(false) });
+    let mek = world.mek_on(store.clone());
+    // The gate is open. The first read fails, and the next comes only after a pause.
+    let resuming = tokio::spawn({
+        let api = mek.api.clone();
+        async move { api.resume().await }
+    });
+    while !store.failed.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    assert!(!resuming.is_finished());
+    let (status, answer) = mek.ask_to_run().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    resuming.await.expect("resumed");
+
+    let (run, job) = mek.run().await;
+    world.started(&job).await;
+    assert_eq!(mek.machine_says(&job, "mine\n").await, StatusCode::NO_CONTENT);
+    assert_eq!(mek.machine_reports(&job).await, StatusCode::NO_CONTENT);
+    let (said, end) = to_the_end(&mek, &run, 0, 0).await;
+    assert_eq!((said.as_str(), end["exit"].as_i64()), ("mine\n", Some(7)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mek_never_takes_its_own_run_over() {
+    let world = World::new().await;
+    let mek = world.mek();
+    mek.api.resume().await;
+    let (run, job) = mek.run().await;
+    world.started(&job).await;
+    assert_eq!(mek.machine_says(&job, "one\n").await, StatusCode::NO_CONTENT);
+    mek.api.resume().await;
+    // What a second follow of the same job would do by now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.provider.running().len(), 1, "its machine still works");
+    assert_eq!(mek.machine_says(&job, "two\n").await, StatusCode::NO_CONTENT);
+    assert_eq!(mek.machine_reports(&job).await, StatusCode::NO_CONTENT);
+    let (said, end) = to_the_end(&mek, &run, 0, 0).await;
+    assert_eq!((said.as_str(), end["exit"].as_i64()), ("one\ntwo\n", Some(7)));
 }

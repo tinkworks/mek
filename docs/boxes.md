@@ -49,7 +49,8 @@ was at; until then it answers 503, not `no_run`.
   when the same machine starts mek again. Another machine waits 3 minutes before it takes over, as long as `mek job`
   waits, so the run may then end with no result.
 - **What is stored**: the command with its arguments until the run ends, and its output until an hour after, dropped
-  when the next run starts or the next mek does, never on a timer.
+  when the next run starts or the next mek does, never on a timer. A mek that takes over reads at most 64 MiB of ended
+  runs' output, the latest first; it doesn't know the ended runs beyond that.
 - Without a database nothing is kept, and a restart still loses the runs.
 
 ## Network tiers

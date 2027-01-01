@@ -73,6 +73,9 @@ const MAX_RUNS: usize = 64;
 /// the slot and a handover. Past it its developer has most likely gone.
 const FRESH: Duration = Duration::from_mins(10);
 
+/// The most bytes of ended runs' logs a mek that takes over reads into memory; older ended runs are then unknown to it.
+const MAX_TAKEN: usize = 64 << 20;
+
 /// How long keeping a report may hold up the machine that sends it: under `mek job`'s and the server's own timeouts.
 const KEEP_REPORT: Duration = Duration::from_secs(3);
 
@@ -137,7 +140,8 @@ impl BoxApi {
     }
 
     /// Starts no run while `may_start` says no: a mek that takes over from another starts no machine before the other
-    /// has stopped. A run then gets a 503, and so does a follower of a run not known here until [`BoxApi::resume`].
+    /// has stopped. A run then gets a 503. Until [`BoxApi::resume`] has read the earlier runs so does any start, and
+    /// a follower of a run not known here.
     #[must_use]
     pub fn held_until(mut self, may_start: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.may_start = Some(may_start);
@@ -157,7 +161,8 @@ impl BoxApi {
     pub async fn resume(self: &Arc<Self>) {
         if let Some((store, clock)) = &self.kept {
             let now = clock.unix();
-            let taken = patiently().run(|_| store.take(ms(now.saturating_sub(KEEP))), |_: &runs::StoreError| Verdict::Retry).await;
+            let taken =
+                patiently().run(|_| store.take(ms(now.saturating_sub(KEEP)), MAX_TAKEN), |_: &runs::StoreError| Verdict::Retry).await;
             match taken {
                 Ok(left) => left.into_iter().for_each(|left| self.take_over(left, now)),
                 Err(error) => tracing::error!(%error, "the box runs of the mek before can't be read: they are lost"),
@@ -168,6 +173,9 @@ impl BoxApi {
 
     fn take_over(self: &Arc<Self>, left: Left, now: Duration) {
         let Left { new: NewRun { run: id, job, who, request, started_ms }, lost, log, report, ended } = left;
+        if lock(&self.runs).contains_key(&id) {
+            return tracing::warn!(run = id, "a box run is this mek's own already: not taken over");
+        }
         let started = Duration::from_millis(started_ms);
         let (tell, _) = watch::channel(None);
         let run = Arc::new(Run { id: id.clone(), job: job.clone(), who, ended: tell, started, lost });
@@ -539,7 +547,8 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
     if !daemon.limiter.allow() {
         return rate_limited();
     }
-    if api.may_start.as_ref().is_some_and(|may| !may()) {
+    // Until the runs of the mek before are read, one started here would be among them, and be taken over from itself.
+    if api.taking_over.load(Ordering::Acquire) || api.may_start.as_ref().is_some_and(|may| !may()) {
         let why = "mek is taking over from the instance before; try again in a moment";
         return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "handover", why).into_response();
     }
