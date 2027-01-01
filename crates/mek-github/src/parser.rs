@@ -1,0 +1,407 @@
+//! The size limit of a parse. A syntax tree is many times larger than its text, by a factor that depends on the text,
+//! so a limit on bytes doesn't bound what a parse takes. `nagz()` and `a11yLint()` therefore parse in a process of their
+//! own, this same binary started as `mek __parse`, which ends itself once it holds more than [`MOST_MIB`]. What was being
+//! judged then has no answer, and its job says so and doesn't pass.
+//!
+//! The server sends the files and the process sends back the answer, with one question in between when nagz asks for a
+//! file that mek holds back. Each message is a frame: eight bytes of length, then the bytes. The process gets none of the
+//! server's environment, so none of its secrets.
+
+use crate::nagz::{Load, Merge};
+use mek_runs::{Answer, Outcome};
+use serde_json::{Value, json};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// The first argument that makes `mek` the process that parses. It is no command of `mek`'s: only the server starts it.
+const ARGUMENT: &str = "__parse";
+
+/// The most memory one parse may hold, in MiB: half of the server's machine (fly.toml). mek's own 8.2 MiB of Rust takes
+/// 70 MB on one thread (peak resident size of an example that calls `nagz::lint` on this repository's files, release build
+/// on a Mac, 2027-01-01).
+const MOST_MIB: u64 = 512;
+
+/// How often the process looks at what it holds. It may pass the limit by what it takes between two looks.
+const EVERY: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 5 } else { 50 });
+
+/// The codes the process exits with when it held too much, and when it couldn't tell.
+const OVER: u8 = 86;
+const UNWATCHED: u8 = 87;
+
+/// The stack of the thread that judges: a11yLint's reader lets through code nested 2,000 levels deep. Only what is used
+/// takes memory.
+const STACK: usize = 1 << 26;
+
+/// The longest frame either side takes: more than all the text that mek reads for one call.
+const MAX_FRAME: u64 = 256 << 20;
+
+/// The program to start; without one the parse runs in this process, as in the tests.
+static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+
+/// Parses in a process of `program`, which is this binary, from now on. The server calls it as it starts.
+pub fn use_program(program: PathBuf) {
+    // A second call changes nothing: the binary is the same.
+    let _ = PROGRAM.set(program);
+}
+
+/// The exit code of the process that parses, once it is done; `None` at once when this process was started as anything
+/// else. To be called before the command line is read.
+pub fn child() -> Option<u8> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != ARGUMENT {
+        return None;
+    }
+    let most = args.next().and_then(|mib| mib.to_str()?.parse::<u64>().ok()).and_then(|mib| mib.checked_mul(1 << 20));
+    let Some(most) = most else { return Some(UNWATCHED) };
+    // Should the machine itself run out first, the system ends this process and not the server.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    if let Err(code) = look(most) {
+        return Some(code);
+    }
+    let watching = std::thread::Builder::new().name("parse-size".to_owned()).spawn(move || watch(most));
+    if watching.is_err() {
+        return Some(UNWATCHED);
+    }
+    let judge = || serve(&mut BufReader::new(io::stdin()), &mut BufWriter::new(io::stdout()));
+    let judged = std::thread::Builder::new().stack_size(STACK).spawn(judge).map(std::thread::JoinHandle::join);
+    Some(u8::from(!matches!(judged, Ok(Ok(Ok(()))))))
+}
+
+/// Ends the process once it holds more than `most` bytes, or when the server that started it is gone.
+fn watch(most: u64) -> ! {
+    let parent = std::os::unix::process::parent_id();
+    loop {
+        if let Err(code) = look(most) {
+            std::process::exit(i32::from(code));
+        }
+        if std::os::unix::process::parent_id() != parent {
+            std::process::exit(i32::from(UNWATCHED));
+        }
+        #[expect(clippy::disallowed_methods, reason = "nothing signals that a process grew, and this one lives for one parse")]
+        std::thread::sleep(EVERY);
+    }
+}
+
+/// The code to exit with when the process holds more than `most` bytes, or can't tell.
+fn look(most: u64) -> Result<(), u8> {
+    match held() {
+        Some(bytes) if bytes <= most => Ok(()),
+        Some(_) => Err(OVER),
+        None => Err(UNWATCHED),
+    }
+}
+
+/// The most bytes of memory this process has held.
+#[cfg(target_os = "linux")]
+fn held() -> Option<u64> {
+    peak_of(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// The bytes of memory this process holds. For a server on a developer's Mac.
+#[cfg(not(target_os = "linux"))]
+fn held() -> Option<u64> {
+    #[expect(clippy::disallowed_methods, reason = "no safe call says it here, and only a developer's server runs this")]
+    let out = Command::new("/bin/ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().ok()?;
+    String::from_utf8(out.stdout).ok()?.trim().parse::<u64>().ok()?.checked_mul(1 << 10)
+}
+
+/// The peak in the text of `/proc/self/status`, in bytes.
+#[cfg(any(test, target_os = "linux"))]
+fn peak_of(status: &str) -> Option<u64> {
+    let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?;
+    line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?.checked_mul(1 << 10)
+}
+
+/// Why a parse gave no answer.
+enum Stopped {
+    /// It said why itself.
+    Said(String),
+    /// It is gone, or what it sent makes no sense.
+    Broke(io::Error),
+}
+
+impl From<io::Error> for Stopped {
+    fn from(error: io::Error) -> Self {
+        Stopped::Broke(error)
+    }
+}
+
+fn wrong(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
+}
+
+fn send(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    out.write_all(&u64::try_from(bytes.len()).map_err(io::Error::other)?.to_le_bytes())?;
+    out.write_all(bytes)
+}
+
+fn receive(from: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut length = [0; 8];
+    from.read_exact(&mut length)?;
+    let length = u64::from_le_bytes(length);
+    if length > MAX_FRAME {
+        return Err(wrong("a frame is too long"));
+    }
+    let mut bytes = Vec::new();
+    from.take(length).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).ok() == Some(length) { Ok(bytes) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
+}
+
+fn send_json(out: &mut impl Write, value: &Value) -> io::Result<()> {
+    send(out, value.to_string().as_bytes())
+}
+
+fn receive_json(from: &mut impl Read) -> io::Result<Value> {
+    Ok(serde_json::from_slice(&receive(from)?)?)
+}
+
+/// The list of `T` in `value`'s field `name`.
+fn list<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> io::Result<Vec<T>> {
+    Ok(serde_json::from_value(value[name].clone())?)
+}
+
+/// The process's side: reads one question, answers it, and is done.
+fn serve(from: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
+    let question = receive_json(from)?;
+    let paths: Vec<String> = list(&question, "files")?;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        files.push((path, receive(from)?));
+    }
+    let judged = if let Some(root) = question["root"].as_str() {
+        rune(root, files)
+    } else {
+        let merge =
+            Merge { files, held: list(&question, "held")?, links: list(&question, "links")?, submodules: list(&question, "submodules")? };
+        let mut load = |paths: &[String]| ask_for(paths, from, out).map_err(|error| format!("mek's parse lost the server: {error}"));
+        nagz_here(merge, &mut load, question["allowWarnings"] == true)
+    };
+    let said = match judged {
+        Ok(answer) => json!({"outcome": answer.outcome.as_str(), "value": answer.value, "summary": answer.summary}),
+        Err(why) => json!({"refused": why}),
+    };
+    send_json(out, &said)?;
+    out.flush()
+}
+
+/// Asks the server for the bytes of the held files at `paths`.
+fn ask_for(paths: &[String], from: &mut impl Read, out: &mut impl Write) -> io::Result<Vec<Vec<u8>>> {
+    send_json(out, &json!({"load": paths}))?;
+    out.flush()?;
+    paths.iter().map(|_| receive(from)).collect()
+}
+
+/// The server's side: sends `question` with its `files`, and gives `load` what is asked for until the answer comes.
+fn ask(
+    from: &mut impl Read,
+    out: &mut impl Write,
+    question: &Value,
+    files: impl Iterator<Item = Vec<u8>>,
+    load: &mut Load<'_>,
+) -> Result<Answer, Stopped> {
+    send_json(out, question)?;
+    // Each file is dropped here once the process has it.
+    files.into_iter().try_for_each(|bytes| send(out, &bytes))?;
+    out.flush()?;
+    loop {
+        let said = receive_json(from)?;
+        if said.get("load").is_some() {
+            let wanted: Vec<String> = list(&said, "load")?;
+            let loaded = load(&wanted).map_err(Stopped::Said)?;
+            if loaded.len() != wanted.len() {
+                return Err(wrong("a file that was asked for is missing").into());
+            }
+            loaded.into_iter().try_for_each(|bytes| send(out, &bytes))?;
+            out.flush()?;
+            continue;
+        }
+        if let Some(why) = said["refused"].as_str() {
+            return Err(Stopped::Said(why.to_owned()));
+        }
+        let outcome = Outcome::ALL.iter().find(|outcome| said["outcome"] == outcome.as_str());
+        let (Some(outcome), Some(summary)) = (outcome, said["summary"].as_str()) else { return Err(wrong("no answer").into()) };
+        return Answer::new(*outcome, said["value"].clone(), summary).map_err(|error| Stopped::Said(error.to_string()));
+    }
+}
+
+/// A started process, ended and waited for when it is dropped.
+struct Started(Child);
+
+impl Started {
+    /// Ends it if it still runs, and gives the code it exited with by itself.
+    fn end(&mut self) -> Option<i32> {
+        let _ = self.0.kill();
+        self.0.wait().ok()?.code()
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// [`ask`]s a process of `program`, which may hold `most` MiB. An error says why nothing was judged.
+fn ask_process(
+    program: &Path,
+    most: u64,
+    question: &Value,
+    files: impl Iterator<Item = Vec<u8>>,
+    load: &mut Load<'_>,
+) -> Result<Answer, String> {
+    #[expect(clippy::disallowed_methods, reason = "only a process's memory can be bounded and given back, whatever it parses")]
+    let mut command = Command::new(program);
+    command.arg(ARGUMENT).arg(most.to_string()).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut started = command.spawn().map(Started).map_err(|error| format!("mek couldn't start the process that parses: {error}"))?;
+    let (Some(input), Some(output)) = (started.0.stdin.take(), started.0.stdout.take()) else {
+        return Err("mek couldn't reach the process that parses".to_owned());
+    };
+    let asked = ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files, load);
+    asked.map_err(|stopped| match stopped {
+        Stopped::Said(why) => why,
+        Stopped::Broke(error) => match started.end() {
+            Some(code) if code == i32::from(OVER) => {
+                format!("nothing was judged: parsing these files takes more than {most} MiB of memory, the most mek gives one run")
+            }
+            code => {
+                tracing::warn!(?code, %error, "the process that parses stopped");
+                "nothing was judged: the process that parses stopped before its answer".to_owned()
+            }
+        },
+    })
+}
+
+fn nagz_here(merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, String> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let linted = crate::nagz::lint(merge, load, allow_warnings, threads)?;
+    crate::nagz::answer(&linted).map_err(|error| error.to_string())
+}
+
+fn rune(root: &str, files: Vec<(String, Vec<u8>)>) -> Result<Answer, String> {
+    let text =
+        |(path, bytes)| String::from_utf8(bytes).map(|text| (PathBuf::from(&path), text)).map_err(|_| format!("`{path}` isn't UTF-8 text"));
+    let files = files.into_iter().map(text).collect::<Result<_, _>>()?;
+    crate::rune_lint::lint(root, files).map_err(|error| error.to_string())
+}
+
+/// nagz's question about `merge`, and the bytes of its files.
+fn nagz_question(merge: Merge, allow_warnings: bool) -> (Value, impl Iterator<Item = Vec<u8>>) {
+    let Merge { files, held, links, submodules } = merge;
+    let (paths, bytes): (Vec<String>, Vec<Vec<u8>>) = files.into_iter().unzip();
+    let question = json!({"files": paths, "held": held, "links": links, "submodules": submodules, "allowWarnings": allow_warnings});
+    (question, bytes.into_iter())
+}
+
+/// `nagz()`'s answer for `merge`, within the limit. Blocks. An error says why nothing was judged.
+pub(crate) fn nagz(merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, String> {
+    let Some(program) = PROGRAM.get() else { return nagz_here(merge, load, allow_warnings) };
+    let (question, files) = nagz_question(merge, allow_warnings);
+    ask_process(program, MOST_MIB, &question, files, load)
+}
+
+/// `a11yLint()`'s answer for `files`, each with its path from `root`, within the limit. Blocks. An error says why nothing
+/// was judged.
+pub(crate) fn a11y(root: &str, files: Vec<(String, Vec<u8>)>) -> Result<Answer, String> {
+    let Some(program) = PROGRAM.get() else { return rune(root, files) };
+    let (paths, bytes): (Vec<String>, Vec<Vec<u8>>) = files.into_iter().unzip();
+    let none = &mut |_: &[String]| Err("a11yLint asks for no file".to_owned());
+    ask_process(program, MOST_MIB, &json!({"root": root, "files": paths}), bytes.into_iter(), none)
+}
+
+/// `nagz()`'s answer for `files` from a process of `program` that may hold `most` MiB, for the e2e suite, which has the
+/// binary.
+#[cfg(any(test, feature = "fake"))]
+pub fn nagz_by(program: &Path, most: u64, files: Vec<(String, Vec<u8>)>) -> Result<Answer, String> {
+    let (question, files) = nagz_question(Merge { files, ..Merge::default() }, false);
+    ask_process(program, most, &question, files, &mut |_: &[String]| Err("nothing is held".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MANIFEST: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+    fn merge() -> Merge {
+        let files = [("Cargo.toml", MANIFEST), ("src/lib.rs", "mod target;\npub fn f() -> u8 {\n    return 1;\n}\n")];
+        Merge {
+            files: files.map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).to_vec(),
+            held: vec!["src/target/mod.rs".to_owned()],
+            links: vec![("docs/a".to_owned(), "b".to_owned())],
+            submodules: vec!["third".to_owned()],
+        }
+    }
+
+    fn held(paths: &[String]) -> Vec<Vec<u8>> {
+        assert_eq!(paths, ["src/target/mod.rs"]);
+        vec![b"pub fn g() {\n    return;\n}\n".to_vec()]
+    }
+
+    /// What [`ask`] gives when [`serve`] is at the other end, on a thread.
+    fn asked(question: &Value, files: Vec<Vec<u8>>, load: &mut Load<'_>) -> Result<Answer, Stopped> {
+        let ((mut theirs, mut out), (mut from, mut back)) = (io::pipe().expect("a pipe"), io::pipe().expect("a pipe"));
+        std::thread::scope(|scope| {
+            scope.spawn(move || serve(&mut theirs, &mut back));
+            let answer = ask(&mut from, &mut out, question, files.into_iter(), load);
+            drop(out);
+            answer
+        })
+    }
+
+    #[test]
+    fn the_answer_through_the_frames_is_the_one_without_them() {
+        let (question, files) = nagz_question(merge(), false);
+        let Ok(there) = asked(&question, files.collect(), &mut |paths: &[String]| Ok(held(paths))) else { panic!("no answer") };
+        let here = nagz_here(merge(), &mut |paths: &[String]| Ok(held(paths)), false).expect("an answer");
+        assert_eq!((there.outcome, &there.value, &there.summary), (here.outcome, &here.value, &here.summary));
+        assert_eq!((there.outcome, &there.value["findings"]), (Outcome::Failed, &json!(2)), "{}", there.summary);
+    }
+
+    #[test]
+    fn a_rune_lint_goes_through_the_frames_too() {
+        let question = json!({"root": "app", "files": ["a.rs"]});
+        let Ok(there) = asked(&question, vec![b"fn a() {}".to_vec()], &mut |paths: &[String]| Ok(held(paths))) else { panic!("no answer") };
+        assert_eq!((there.outcome, &there.value["title"]), (Outcome::Skipped, &json!("No view")));
+    }
+
+    #[test]
+    fn a_held_file_that_cannot_be_read_says_why() {
+        let (question, files) = nagz_question(merge(), false);
+        let answer = asked(&question, files.collect(), &mut |_: &[String]| Err("the mirror is gone".to_owned()));
+        assert!(matches!(answer, Err(Stopped::Said(why)) if why == "the mirror is gone"));
+    }
+
+    #[test]
+    fn a_process_that_ends_early_or_sends_nonsense_has_no_answer() {
+        let nonsense = |bytes: &[u8]| {
+            let said = ask(&mut &bytes[..], &mut io::sink(), &json!({}), std::iter::empty(), &mut |paths: &[String]| Ok(held(paths)));
+            assert!(matches!(said, Err(Stopped::Broke(_))), "{bytes:?}");
+        };
+        let frame = |text: &str| {
+            let mut out = Vec::new();
+            send(&mut out, text.as_bytes()).expect("sent");
+            out
+        };
+        nonsense(b"");
+        nonsense(&[9, 0, 0, 0, 0, 0, 0, 0, b'{']);
+        nonsense(&[255; 9]);
+        nonsense(&frame("{"));
+        nonsense(&frame(r#"{"outcome": "passed"}"#));
+        nonsense(&frame(r#"{"outcome": "fine", "value": {}, "summary": ""}"#));
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_judges_nothing() {
+        let why = nagz_by(Path::new("/nonexistent/mek"), 1, Vec::new()).expect_err("no program");
+        assert!(why.contains("couldn't start"), "{why}");
+    }
+
+    #[test]
+    fn the_peak_is_read_from_the_status_file() {
+        assert_eq!(peak_of("Name:\tmek\nVmPeak:\t  99 kB\nVmHWM:\t    2048 kB\nVmRSS:\t 10 kB\n"), Some(2 << 20));
+        assert_eq!(peak_of("Name:\tmek\n"), None);
+    }
+}

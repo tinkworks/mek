@@ -2769,7 +2769,7 @@ impl Context<'_> {
         }
         // One parse at a time with `a11yLint()`'s, held until this one ends.
         let turn = crate::rune_lint::turn().await;
-        let work = tokio::task::spawn_blocking(move || -> Result<crate::nagz::Linted, String> {
+        let work = tokio::task::spawn_blocking(move || -> Result<Answer, String> {
             let _turn = turn;
             // Every byte read for this call, held files read later too, counts towards one limit.
             let mut total = 0usize;
@@ -2805,11 +2805,10 @@ impl Context<'_> {
                     paths.iter().filter_map(|path| ids.get(path).map(|id| (path.clone(), id.clone()))).collect();
                 read(&wanted)
             };
-            let threads = std::thread::available_parallelism().map_or(1, usize::from);
-            crate::nagz::lint(merge, &mut load, allow, threads)
+            crate::parser::nagz(merge, &mut load, allow)
         });
         match work.await {
-            Ok(Ok(linted)) => crate::nagz::answer(&linted).map_err(Error::Runs),
+            Ok(Ok(answer)) => Ok(answer),
             Ok(Err(why)) => failed(why),
             Err(_) => failed("mek's nagz run stopped".to_owned()),
         }

@@ -1420,6 +1420,21 @@ fn mek_bin() -> std::path::PathBuf {
     if bin.is_absolute() { bin.to_path_buf() } else { std::env::current_dir().expect("cwd").join(bin) }
 }
 
+/// The process that parses gives the answer within its limit, and over it says that nothing was judged.
+#[test]
+fn a_parse_has_a_size_limit() {
+    let files = || {
+        let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        [("Cargo.toml", manifest), ("src/lib.rs", "pub fn f() -> u8 {\n    1\n}\n")]
+            .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
+            .to_vec()
+    };
+    let within = mek_github::parser::nagz_by(&mek_bin(), 512, files()).expect("an answer");
+    assert_eq!((within.outcome, &within.value["title"]), (mek_runs::Outcome::Passed, &serde_json::json!("No findings")));
+    let over = mek_github::parser::nagz_by(&mek_bin(), 1, files()).expect_err("over the limit");
+    assert!(over.contains("nothing was judged") && over.contains("more than 1 MiB"), "{over}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // `mek job` against a live server: the spec, the source, the log and the report.
 // ---------------------------------------------------------------------------------------------
