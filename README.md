@@ -88,6 +88,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek mcp` | the same as tools for an agent, over stdin and stdout |
 | `mek serve` | the server (`--database-url`, `--migrate`, `--jobs`, `--internal-addr`, `--app-dir`) |
 | `mek migrate status\|up\|up-one\|down\|force\|list` | schema migrations (`--fake` needs no database) |
+| `mek trust-ids backfill` | for mek's operator, where the server runs: store GitHub's ids of the tenants and owners recorded before the trust ladder kept them, where GitHub confirms them, and list the levels left without one (`--dry-run` stores nothing; [docs/platform.md](docs/platform.md)) |
 | `mek jobs ping\|counts\|work` | enqueue a ping on a `mek serve --jobs` through its internal address (`--server`, `MEK_INTERNAL_ADDR`); count and run background jobs |
 | `mek get`, `mek loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
 | `mek cert` | self-signed certificates for development |
