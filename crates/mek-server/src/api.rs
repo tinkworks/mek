@@ -920,7 +920,7 @@ mod tests {
             }
             app.clone().oneshot(req.body(Body::empty()).expect("request"))
         };
-        let resp = get("/app/app_bg.wasm?v=0123456789abcdef", Some("gzip, deflate, br")).await.expect("response");
+        let resp = get("/app/app_bg.wasm?v=63d2ea0c51ff98fd", Some("gzip, deflate, br")).await.expect("response");
         assert_eq!(
             (resp.headers()[header::CONTENT_ENCODING].to_str().ok(), resp.headers()[header::CONTENT_TYPE].to_str().ok()),
             (Some("br"), Some("application/wasm"))
@@ -928,6 +928,12 @@ mod tests {
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable", "its address names its hash");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
         assert_eq!(&body[..], b"brotli bytes");
+        let resp = get("/app/app_bg.wasm?v=0123456789abcdef", Some("br")).await.expect("response");
+        assert_eq!(
+            (resp.status(), &resp.headers()[header::CACHE_CONTROL]),
+            (StatusCode::OK, &HeaderValue::from_static("no-cache")),
+            "another build's"
+        );
         let resp = get("/app/app_bg.wasm", Some("gzip")).await.expect("response");
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "a bare address may change");
