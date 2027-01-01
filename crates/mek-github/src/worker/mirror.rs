@@ -4,6 +4,7 @@ use super::{Pipeline, Worker};
 use crate::api::{Error, InstallationApi};
 use crate::queue::{Job, Kind};
 use mek_core::retry::{Sleeper, Verdict as Retry};
+use mek_core::span;
 use std::sync::Arc;
 
 /// Where git reads a repository, from the API's address: `api.github.com` is `github.com`, and a GitHub
@@ -26,12 +27,12 @@ async fn mirrored(store: &Arc<mek_git::Store>, name: &mek_git::Name) -> bool {
 pub(super) const NO_MIRROR: &str = "mek has no git mirror of this repository yet, so this run read its files from GitHub's API.";
 const NOT_FETCHED: &str = "mek's git mirror couldn't fetch this run's commits, so this run read its files from GitHub's API.";
 
+/// What [`Worker::run_mirror`] gives a run.
+pub(super) type RunMirror = Result<Option<crate::mirrored::Mirror>, &'static str>;
+
 /// Why a run read from GitHub's API although mek keeps mirrors, if it did: it had none to read, or a read of the one
 /// it had failed. Noted on the run's trace, where the app reads it.
-pub(super) fn note_fallback(
-    mirror: Result<Option<crate::mirrored::Mirror>, &'static str>,
-    stages: &crate::stages::Stages,
-) -> Option<&'static str> {
+pub(super) fn note_fallback(mirror: RunMirror, stages: &crate::stages::Stages) -> Option<&'static str> {
     let why = match mirror {
         Ok(mirror) => mirror.and_then(|mirror| mirror.fell_back()),
         Err(why) => Some(why),
@@ -153,12 +154,11 @@ impl<S: Sleeper> Worker<S> {
     /// branch, so it is fetched by id, a small pack on top of what the push already brought. `None` when mek
     /// keeps no mirrors. An error when it does and this run can't read from this one: it then reads through the API,
     /// and says so.
-    pub(super) async fn run_mirror(
-        &self,
-        github: &InstallationApi<'_>,
-        job: &Job,
-        files: &Pipeline,
-    ) -> Result<Option<crate::mirrored::Mirror>, &'static str> {
+    pub(super) async fn run_mirror(&self, github: &InstallationApi<'_>, job: &Job, files: &Pipeline) -> RunMirror {
+        span::traced("git.run_mirror", self.ready_mirror(github, job, files)).await
+    }
+
+    async fn ready_mirror(&self, github: &InstallationApi<'_>, job: &Job, files: &Pipeline) -> RunMirror {
         let Some(store) = self.mirror.clone() else { return Ok(None) };
         let Some(name) = mek_git::Name::parse(&job.repository.to_string()) else { return Ok(None) };
         if !mirrored(&store, &name).await {
