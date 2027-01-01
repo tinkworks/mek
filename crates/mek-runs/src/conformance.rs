@@ -386,6 +386,7 @@ pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
     const MINE: &str = "conformance/share";
     let (main, five, six) = (Scope::Main, Scope::Pull(5), Scope::Pull(6));
     let (group5, group6) = (Scope::Group(5), Scope::Group(6));
+    let (unpushed5, unpushed6) = (Scope::Unpushed(5), Scope::Unpushed(6));
     let mut files = 0;
     let mut version = 0;
     for (machine, from, to, user, shared) in [
@@ -402,6 +403,15 @@ pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
         (true, group5, main, MINE, false),
         (true, five, group5, MINE, false),
         (true, main, group5, MINE, true),
+        // Nor may work that isn't pushed: only what needs no machine waits for its push.
+        (true, unpushed5, unpushed5, MINE, true),
+        (true, unpushed5, unpushed6, MINE, false),
+        (true, unpushed5, five, MINE, false),
+        (true, unpushed5, main, MINE, false),
+        (true, five, unpushed5, MINE, false),
+        (true, main, unpushed5, MINE, true),
+        (false, unpushed5, five, MINE, true),
+        (false, unpushed5, main, MINE, true),
         (false, group5, six, MINE, true),
         (false, group5, main, MINE, true),
         (false, five, six, MINE, true),

@@ -1326,6 +1326,9 @@ pub(crate) struct Context<'a> {
     /// and is never main's). It runs only what writes something a pull request reads ([`writes_for_pulls`]), may
     /// write main's level of the fetch cache, and posts no check (docs/design.md, "Who may write the cache").
     pub(crate) push: bool,
+    /// Whether the files aren't pushed (#45): only the functions whose answer the push can take run
+    /// ([`crate::unpushed::waits_for_push`]), and no check is posted.
+    pub(crate) unpushed: bool,
     /// The layer below in a stack: a machine's answer from a run of its newest commit counts too (docs/stacks.md).
     pub(crate) below: Option<mek_runs::Below>,
     /// A merge group's proof: the passed run of its pull request, with the group's tree, whose machine answers it takes
@@ -1484,6 +1487,9 @@ impl Context<'_> {
     /// reader never takes the old answer for this one. One write, and only then: no check is posted for a job that
     /// has nothing earlier on the commit.
     async fn supersede(&self, name: &str, ran: &mut Ran) {
+        if self.unpushed {
+            return;
+        }
         let (check, id) = (Self::report_check(name), self.report_id(name));
         let done = async {
             match self.github.newest_check(self.head, &check).await? {
@@ -1528,7 +1534,7 @@ impl Context<'_> {
     /// the same job (another run of the same files) replaces it.
     async fn report(&self, name: &str, job: &Job, ran: &mut Ran) -> Result<(), Error> {
         // Main's run posts no check, a job's own included.
-        if ran.reported.contains(name) || self.push {
+        if ran.reported.contains(name) || self.push || self.unpushed {
             return Ok(());
         }
         let check = Self::report_check(name);
@@ -1551,7 +1557,8 @@ impl Context<'_> {
     /// Whether main's own run leaves this call out: it writes nothing a pull request reads. `plan` runs, with every
     /// file as changed, so that what it gates (a `when` on a job that writes) opens.
     fn left_out(&self, function: &str, arguments: &Value) -> bool {
-        self.push && function != "plan" && !writes_for_pulls(function, arguments)
+        (self.push && function != "plan" && !writes_for_pulls(function, arguments))
+            || (self.unpushed && crate::unpushed::waits_for_push(function))
     }
 
     /// Whether main's own run has nothing to do for `job`: all it would write is a fetch cache that main's level holds
@@ -2057,6 +2064,8 @@ impl Context<'_> {
                 "`when` is false, so mek did no work for this call."
             } else if kept {
                 "Main's cache already holds what this call would write for pull requests, so mek did no work for it."
+            } else if self.unpushed {
+                "These files aren't pushed, and this call's work starts at the push."
             } else {
                 "Main's run only does what writes something a pull request reads, so mek did no work for this call."
             };

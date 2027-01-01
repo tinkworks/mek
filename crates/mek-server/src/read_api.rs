@@ -227,6 +227,7 @@ fn run_row(run: &Run, times: Times) -> wire::Run {
         Scope::Main => "main".to_owned(),
         Scope::Pull(n) => format!("#{n}"),
         Scope::Group(0) => "merge group".to_owned(),
+        Scope::Unpushed(_) => "work not pushed".to_owned(),
         Scope::Group(n) => format!("merge group of #{n}"),
     };
     let verdict = run.outcome.map(|_| mek_github::run_verdict(run));

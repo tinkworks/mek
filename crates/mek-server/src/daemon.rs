@@ -358,8 +358,37 @@ pub(crate) async fn change(State(state): State<AppState>, headers: HeaderMap, bo
         return too_large("the manifest");
     };
     match record(&state, daemon, &bytes).await {
-        Ok((_, id)) => Json(json!({"accepted": true, "id": id})).into_response(),
+        Ok((manifest, id)) => {
+            let checking = state.0.github.as_ref().is_some_and(|github| check(github, daemon, &manifest));
+            Json(json!({"accepted": true, "id": id, "checking": checking})).into_response()
+        }
         Err(response) => response,
+    }
+}
+
+/// Asks mek's worker to run the pipeline on a recorded change (#45), so that its push finds the answers; whether it
+/// will. A change that left a file out isn't what the push will have, and one with no files is pushed already.
+fn check(github: &mek_github::Receiver, daemon: &Daemon, manifest: &Manifest) -> bool {
+    if manifest.files.is_empty() || !manifest.skipped.is_empty() {
+        return false;
+    }
+    let files = manifest.files.iter().map(|file| (file.path.clone(), file.mode.zip(file.sha256.clone()))).collect();
+    github.check_unpushed(mek_github::unpushed::Unpushed {
+        repository: manifest.repository.clone(),
+        base: manifest.base.clone(),
+        branch: manifest.reference.clone(),
+        worktree: manifest.worktree.clone(),
+        files,
+        blobs: Arc::new(Stored(daemon.store.clone())),
+    })
+}
+
+/// The daemon's stored blobs, for the worker.
+struct Stored(Arc<dyn Unpushed>);
+
+impl mek_github::unpushed::Blobs for Stored {
+    fn blob<'a>(&'a self, sha256: &'a str) -> mek_core::cache::BoxFut<'a, Result<Option<Vec<u8>>, String>> {
+        Box::pin(async move { self.0.blob(sha256).await.map_err(|error| error.to_string()) })
     }
 }
 
@@ -503,6 +532,33 @@ mod tests {
             "skipped": [],
         })
         .to_string()
+    }
+
+    /// A recorded change is checked when it is all there is to push, in a repository mek acts on.
+    #[tokio::test]
+    async fn a_whole_change_is_queued_for_a_check() {
+        use mek_github::fake::{FakeGithub, REPOSITORY};
+        let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+        let pem = mek_testkit::rsa_key();
+        let settings = FakeGithub::settings(&pem, "https://api.github.com");
+        let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
+        let (receiver, _worker) = mek_github::start(settings, github, clock.clone(), mek_core::retry::Instant::default());
+        let daemon = Daemon::new(DaemonToken::new("secret".into()), Arc::new(MemUnpushed::new()), clock);
+        let app = crate::router(AppState::new(Config { daemon: Some(daemon), github: Some(receiver), ..Config::default() }));
+        let files = json!([{"path": "a", "action": "delete", "mode": null, "sha256": null}]);
+        let skipped =
+            manifest_body(REPOSITORY, files.clone()).replace(r#""skipped":[]"#, r#""skipped":[{"path":"b","reason":"over 4 MiB"}]"#);
+        for (body, checking) in [
+            (manifest_body(REPOSITORY, files.clone()), true),
+            (manifest_body(REPOSITORY, json!([])), false),
+            (skipped, false),
+            (manifest_body("o/other", files), false),
+        ] {
+            let answer = app.clone().oneshot(request("POST", "/daemon/changes", &body, Some("secret"))).await.expect("answer");
+            let bytes = axum::body::to_bytes(answer.into_body(), 1 << 10).await.expect("body");
+            let answer: Value = serde_json::from_slice(&bytes).expect("JSON");
+            assert_eq!((&answer["accepted"], &answer["checking"]), (&json!(true), &json!(checking)), "{body}");
+        }
     }
 
     fn request(method: &str, path: &str, body: &str, token: Option<&str>) -> axum::http::Request<Body> {

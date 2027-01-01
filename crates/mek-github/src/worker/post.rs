@@ -127,7 +127,7 @@ impl<S: Sleeper> Worker<S> {
         self.recorded(on, id, async {
             match &job.kind {
                 Kind::Group(group) => group.queue.report(github, at, &Report { name, id, verdict, began }).await,
-                Kind::Pull(_) | Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => {
+                Kind::Pull(_) | Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => {
                     github.post_check(at, name, id, verdict, began).await
                 }
             }
@@ -231,7 +231,7 @@ impl<S: Sleeper> Worker<S> {
         let (kind, start) = match &job.kind {
             Kind::Pull(pull) => ("pull", pull.push_time),
             Kind::Group(group) => ("group", group.candidate.made),
-            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => ("pull", None),
+            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => ("pull", None),
         };
         if let Some(start) = start {
             // A timestamp from GitHub ahead of mek's clock is no time, never a negative one.

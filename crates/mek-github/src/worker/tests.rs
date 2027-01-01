@@ -22,6 +22,7 @@ mod shell_inputs;
 mod sweep;
 mod together;
 mod traces;
+mod unpushed;
 
 #[test]
 fn git_reads_from_the_host_the_api_belongs_to() {
