@@ -1045,6 +1045,8 @@ fn repos_view(s: &State, p: &Pal) -> El {
         .w_full()
         .h(ui::hit(36.0))
         .px(ui::sp::X3)
+        .center_y()
+        .single_line()
         .radius(ui::RADIUS)
         .border(1.0, p.line)
         .placeholder("Find a repository", p.faint)
@@ -1435,6 +1437,15 @@ fn choose(s: &mut State, r: PaletteRow, tx: &mut Tx) {
             }
             s.queued = Some((id, false));
         }
+    }
+}
+
+/// Chooses the palette's highlighted row, if a command matches.
+fn choose_selected(s: &mut State, phone: bool, tx: &mut Tx) {
+    let Some(pal) = &s.palette else { return };
+    let rows = palette_rows_at(&pal.query.text, phone);
+    if let Some(r) = rows.get(pal.sel.min(rows.len().saturating_sub(1))).copied() {
+        choose(s, r, tx);
     }
 }
 
@@ -2203,7 +2214,7 @@ fn breadcrumb(s: &State, p: &Pal) -> El {
     )
 }
 
-fn top(s: &State, p: &Pal) -> El {
+fn top(s: &State, cx: &Cx<State>, p: &Pal) -> El {
     let f = ui::form();
     let phone = f == Form::Phone;
     let icon = |key: &str, glyph: &str, name: &str| {
@@ -2255,13 +2266,8 @@ fn top(s: &State, p: &Pal) -> El {
             .help("Search, go anywhere or run a command")
             .child(t(if phone { "" } else { "Search or run a command" }, ui::small(), p.faint).grow(1.0).shrink())
             .child(t(
-                if phone {
-                    "⌕"
-                } else if cfg!(target_os = "macos") {
-                    "⌘K"
-                } else {
-                    "Ctrl+K"
-                },
+                // As the keyboard in front of the reader has it, which a build for the web can't know.
+                if phone { "⌕".to_owned() } else { cx.shortcut_label(PALETTE).unwrap_or_default() },
                 ui::mono(),
                 p.faint,
             )),
@@ -2495,11 +2501,8 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
                 Key::Down => pal.sel = (pal.sel + 1).min(n.saturating_sub(1)),
                 Key::Up => pal.sel = pal.sel.saturating_sub(1),
                 Key::Escape => s.palette = None,
-                Key::Enter => {
-                    if let Some(r) = palette_rows_at(&pal.query.text, phone).get(pal.sel.min(n.saturating_sub(1))).copied() {
-                        choose(s, r, tx);
-                    }
-                }
+                // With the focus on a row. In the text field Enter submits it, below.
+                Key::Enter => choose_selected(s, phone, tx),
                 _ => return false,
             }
             true
@@ -2511,9 +2514,12 @@ fn palette_view(s: &State, cx: &Cx<State>, p: &Pal) -> Option<El> {
                 .w_full()
                 .h(if phone { 52.0 } else { 36.0 })
                 .px(12.0)
+                .center_y()
+                .single_line()
                 .placeholder("Type a command, an action id or `mek …`", p.faint)
                 .autofocus()
                 .on_edit(|s: &mut State| &mut s.palette.get_or_insert_with(|| Palette { query: TextEdit::new(""), sel: 0 }).query)
+                .on_submit(move |s: &mut State, tx: &mut Tx| choose_selected(s, phone, tx))
                 .on_input_selection(move |s: &mut State, _tx: &mut Tx| {
                     if let Some(pal) = s.palette.as_mut() {
                         pal.sel = pal.sel.min(palette_rows_at(&pal.query.text, phone).len().saturating_sub(1));
@@ -2811,7 +2817,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         return welcome::view(&p);
     }
     let on_top = ui::tabs_on_top(ui::window_form());
-    let mut main = col().key("main").role("main").grow(1.0).shrink().min_w(0.0).h_full().child(top(s, &p));
+    let mut main = col().key("main").role("main").grow(1.0).shrink().min_w(0.0).h_full().child(top(s, cx, &p));
     if on_top {
         main = main.child(tab_list(s, &p));
     }

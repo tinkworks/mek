@@ -540,6 +540,20 @@ fn a_folded_line_opens_its_rows() {
     assert!(rt.state.is_open("fold-0"));
 }
 
+/// The text field has the focus, so Enter goes to it and not to the panel around it.
+#[test]
+fn enter_in_the_palette_opens_the_highlighted_row() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.click("open-palette");
+    settle(&mut rt);
+    rt.update(|s, _| s.palette.as_mut().map(|p| p.query = TextEdit::new("go to insights")).unwrap_or(()));
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    settle(&mut rt);
+    assert!(rt.state.palette.is_none(), "choosing closes the palette");
+    assert_eq!(rt.state.chunk(), "insights");
+}
+
 #[test]
 fn the_palette_fills_a_phone() {
     let mut rt = runtime_at((360.0, 740.0));
