@@ -22,6 +22,10 @@ build:rbe --extra_toolchains=@toolchains_buildbuddy//toolchains/cc:ubuntu_gcc_x8
 build:rbe --jobs=8
 build:rbe --platforms=@toolchains_buildbuddy//platforms:linux_x86_64
 build:rbe --remote_download_minimal
+# A deploy takes grotz away for about 25 s. Bazel gives up after about 3 s by default; this waits up to 2 minutes.
+# Not for `cache`: that build can do without grotz.
+build:rbe --remote_retries=12
+build:rbe --remote_retry_max_delay=20s
 
 # grotz's own name for it: bazel test --config=fly //...
 build:fly --config=rbe

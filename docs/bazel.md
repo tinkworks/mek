@@ -58,7 +58,8 @@ build:rbe --remote_executor=grpcs://<app>.fly.dev
 | `--config=fly` | The same as `rbe`, under the name grotz's README uses |
 
 grotz sleeps after 10 minutes without a build, and the first call wakes it, which takes a few seconds.
-It has one worker with 8 slots, so `--config=rbe` uses `--jobs=8`.
+It has one worker with 8 slots, so `--config=rbe` uses `--jobs=8`. A build waits through a deploy of
+grotz (`--remote_retries`); when grotz is really gone, it takes about 2 minutes to say so.
 
 CI is `.github/workflows/bazel.yml`: one `bazel` check on every pull request and every commit on main,
 with the address and key in the repository secrets `GROTZ_APP` and `GROTZ_KEY`. It isn't part of the
