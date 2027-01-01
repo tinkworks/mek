@@ -1696,7 +1696,7 @@ mod tests {
     async fn a_report_that_cannot_limit_anyone_needs_no_setting() {
         use mek_settings::{
             Stored,
-            store::{Entry, StoreError, Write},
+            store::{Claim, Entry, Holder, StoreError, Write},
         };
         struct Broken;
         impl settings_store::Store for Broken {
@@ -1707,6 +1707,21 @@ mod tests {
                 Box::pin(async { Err(StoreError::Store("down".into())) })
             }
             fn log<'a>(&'a self, _: &'a Scope, _: usize) -> mek_core::cache::BoxFut<'a, Result<Vec<Entry>, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+            fn holder<'a>(&'a self, _: &'a Claim) -> mek_core::cache::BoxFut<'a, Result<Holder, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+            fn claim<'a>(&'a self, _: &'a Claim, _: u64) -> mek_core::cache::BoxFut<'a, Result<u64, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+            fn release<'a>(
+                &'a self,
+                _: &'a Claim,
+                _: u64,
+                _: &'a settings_store::Actor,
+                _: u64,
+            ) -> mek_core::cache::BoxFut<'a, Result<Option<Entry>, StoreError>> {
                 Box::pin(async { Err(StoreError::Store("down".into())) })
             }
         }
