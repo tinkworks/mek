@@ -216,6 +216,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/account/2fa/recovery", post(accounts::recovery_codes))
         .route("/api/account/2fa/totp", post(accounts::totp_start))
         .route("/api/account/2fa/totp/confirm", post(accounts::totp_confirm))
+        .route("/api/account/app-sessions", get(accounts::app_sessions))
+        .route("/api/account/app-sessions/{id}", post(accounts::keep_app_session))
         .route("/api/account/delete", post(accounts::delete))
         .route("/api/account/device/code", post(accounts::device_code))
         .route("/api/account/device/decide", post(accounts::device_decide))
@@ -279,6 +281,7 @@ fn compression() -> CompressionLayer<impl Predicate> {
 /// - `POST /api/account/signup`, `/signin`, `/signin/code`, `/signout` and `/sudo`, the two-factor
 ///   routes under `/api/account/2fa/`, the mailed links' `/verify`, `/verify/resend`, `/reset/start`
 ///   and `/reset`, `/term`, `/delete`, `/events`, the sessions under `/api/account/sessions`, the
+///   app's windows under `/api/account/app-sessions`, the
 ///   passkey routes under `/api/account/passkey/` and `/api/account/passkeys`, and `GET /api/account`:
 ///   people's accounts and their session cookie, only with `MEK_ACCOUNTS` set (`accounts`)
 /// - `GET /account/` and the pages under it: sign-up, sign-in and the security settings, over those

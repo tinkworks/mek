@@ -24,6 +24,8 @@ Until the backend is served, an action only says which `mek` command would run.
 - `src/welcome.rs`: the question after sign-up at `/app/welcome`, change request or pull request
   (`mek_ux::term`), and its switch in the You menu and the palette (`app.term.switch`). Every label of
   mek-ux's tables that names a change is drawn through `ui::say`, which says the person's word.
+- `src/account.rs`: the signed-in account, which keeps that word and the windows left open, and opens them on
+  another device. Signed out, nothing is sent.
 - `src/panes.rs`: split panes, as a tree of splits. Split right or down, close (the sibling takes
   the parent's place), maximize, move the focus, set a split's share. Each pane has its own view:
   its route and its view state (`ViewState`: the rows selected, the lens, the overlays, the folds
