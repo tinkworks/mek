@@ -3164,6 +3164,7 @@ mod server {
             Page::Pulls { repo: "octo/repo".into(), closed: true },
             Page::Pull { repo: "octo/repo".into(), number: 7 },
             Page::Checks { repo: "octo/repo".into(), number: 7 },
+            Page::Stack { repo: "octo/repo".into(), number: 7 },
         ] {
             assert_eq!(Page::parse(&page.url()), page);
             // The server draws the app for it: no dot in the last segment.
@@ -3659,10 +3660,20 @@ mod server {
         let mut wide = check(&long, Some("https://ci.example/1"));
         wide.title = long.repeat(2);
         wide.app = long.clone();
+        let layer = wire::StackLayer {
+            number: 1_234_567,
+            title: long.repeat(2),
+            head: long.clone(),
+            base: long.clone(),
+            hold: Some("a check goes on or a required one isn't there".into()),
+            ..Default::default()
+        };
+        let tall = wire::PullStack { into: long.clone(), layers: vec![layer], forks_above: true, ..Default::default() };
         let screens = [
             (Page::Pulls { repo: repo.clone(), closed: true }, body(&wire::Pulls { pulls: vec![heavy], next: Some("2".into()) })),
             (Page::Pull { repo: repo.clone(), number: 1_234_567 }, body(&full)),
-            (Page::Checks { repo, number: 1_234_567 }, body(&checks(vec![wide]))),
+            (Page::Checks { repo: repo.clone(), number: 1_234_567 }, body(&checks(vec![wide]))),
+            (Page::Stack { repo, number: 1_234_567 }, body(&tall)),
         ];
         for &size in SIZES {
             for (page, reply) in &screens {
@@ -4062,6 +4073,9 @@ mod server {
             (503, "unavailable"),
             (503, "timeout"),
             (503, wire::GITHUB_RATE_LIMITED),
+            (503, wire::GITHUB_BUDGET_LOW),
+            (409, wire::STACK_HELD),
+            (409, wire::STACK_LANDING),
             (403, "cross_site"),
         ] {
             assert!(matches!(came(status, &refusal(code, "why"), Some(9)), Came::Refused(_)), "{code}");
@@ -4214,6 +4228,113 @@ mod server {
         merged.pull.state = "merged".into();
         answer(&mut rt, body(&merged));
         assert!(texts(&rt).contains("Merged as abcdef0.") && rt.find("real-merge").is_none() && rt.find("real-reopen").is_none());
+    }
+
+    fn stack_page() -> Page {
+        Page::Stack { repo: "octo/repo".into(), number: 7 }
+    }
+
+    /// #5, #7 on it and #9 on that one, all green.
+    fn green_stack() -> wire::PullStack {
+        let layer = |number: u64, base: &str| wire::StackLayer {
+            number,
+            title: format!("layer {number}"),
+            head: format!("{number}{HEAD}"),
+            base: base.into(),
+            verdict: "green".into(),
+            hold: None,
+            jobs: 4,
+            reused: number - 5,
+        };
+        wire::PullStack { into: "main".into(), layers: vec![layer(5, "main"), layer(7, "five"), layer(9, "seven")], ..Default::default() }
+    }
+
+    fn signed_in_stack(stack: &wire::PullStack) -> Runtime<State> {
+        let mut rt = open_at((1440.0, 900.0), stack_page());
+        answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
+        answer(&mut rt, body(stack));
+        rt
+    }
+
+    #[test]
+    fn a_stack_is_asked_twice_and_lands_up_to_the_pull_request_shown() {
+        let mut rt = signed_in_pull((1440.0, 900.0));
+        press(&mut rt, "real-stack-of");
+        assert_eq!(real(&rt).page, stack_page());
+        assert_eq!(real(&rt).requests.last(), Some(&wire::pull_stack("octo/repo", 7)));
+        answer(&mut rt, body(&green_stack()));
+        let said = texts(&rt);
+        for line in ["#9 layer 9", "green · 2 of 4 jobs reused · head 7012345 · on five", "They land on main", "mek pr land 7"] {
+            assert!(said.contains(line), "{line}: {said}");
+        }
+        let top = |rt: &Runtime<State>, key: &str| rect(rt, key).expect("drawn")[1];
+        assert!(top(&rt, "stack-9") < top(&rt, "stack-7") && top(&rt, "stack-7") < top(&rt, "stack-5"), "the top one first");
+
+        hit(&mut rt, "real-land");
+        assert!(posts(&rt).is_empty());
+        let asked = texts(&rt);
+        assert!(asked.contains("Land #5 at 5012345, #7 at 7012345 of octo/repo on main, squashed"), "{asked}");
+        space(&mut rt);
+        assert!(posts(&rt).is_empty() && real(&rt).act.confirm.is_none(), "Space on Cancel takes it back");
+        assert_eq!(focused(&rt), "real-land");
+
+        hit(&mut rt, "real-land");
+        hit(&mut rt, "real-confirm");
+        let layers = [5, 7].map(|n| wire::SeenLayer { number: n, head: format!("{n}{HEAD}") });
+        let land = wire::LandStack { into: "main".into(), layers: layers.to_vec() };
+        assert_eq!(posts(&rt), [sent(wire::pull_land("octo/repo", 7), &land)]);
+        let reads = real(&rt).requests.len();
+        let came = wire::Landed {
+            layers: vec![wire::LandedLayer { number: 5, commit: HEAD.into() }],
+            stopped: Some("#7 didn't land: GitHub refused.".into()),
+            going: false,
+        };
+        answer_post(&mut rt, 200, &serde_json::to_string(&came).expect("json"));
+        assert_eq!(real(&rt).requests[reads..], [wire::pull_stack("octo/repo", 7)], "the stack is read, nothing is sent");
+        answer(&mut rt, body(&green_stack()));
+        assert!(texts(&rt).contains("Landed #5. #7 didn't land: GitHub refused."));
+    }
+
+    #[test]
+    fn a_held_stack_has_no_button_and_says_why() {
+        let mut held = green_stack();
+        held.layers[0].verdict = "red".into();
+        held.layers[0].hold = Some("a check is red".into());
+        held.unknown = vec!["the commit statuses".into()];
+        let rt = signed_in_stack(&held);
+        assert!(rt.find("real-land").is_none());
+        for line in ["Held: a check is red.", "Held: #5.", "mek can't read the commit statuses"] {
+            assert!(texts(&rt).contains(line), "{line}: {}", texts(&rt));
+        }
+        // What is above the pull request shown doesn't hold it.
+        let mut above = green_stack();
+        above.layers[2].hold = Some("it is a draft".into());
+        assert!(signed_in_stack(&above).find("real-land").is_some());
+        let none = wire::PullStack { into: "main".into(), hold: Some("#7 isn't an open pull request".into()), ..Default::default() };
+        let rt = signed_in_stack(&none);
+        assert!(rt.find("real-land").is_none() && texts(&rt).contains("Nothing to land: #7 isn't an open pull request."));
+        // Signed out of GitHub, it is only read.
+        let mut rt = open_at((1440.0, 900.0), stack_page());
+        answer_session(&mut rt, Reply::Body(SIGNED_OUT.into()));
+        answer(&mut rt, body(&green_stack()));
+        assert!(rt.find("real-land").is_none() && rt.find("real-github-sign-in").is_some());
+    }
+
+    #[test]
+    fn an_unknown_landing_is_settled_by_the_stack_alone() {
+        let mut rt = signed_in_stack(&green_stack());
+        hit(&mut rt, "real-land");
+        hit(&mut rt, "real-confirm");
+        answer_write(&mut rt, Reply::Failed("mek didn't answer.".into()));
+        assert!(texts(&rt).contains("Look at the stack again"));
+        rt.update(|s, _| s.real.as_mut().expect("the server's screens").ask_land());
+        assert!(real(&rt).act.confirm.is_none(), "nothing more is asked");
+        press(&mut rt, "crumb-#7");
+        answer(&mut rt, body(&open_detail()));
+        assert!(texts(&rt).contains("may or may not"), "no landing shows here");
+        press(&mut rt, "real-stack-of");
+        answer(&mut rt, body(&green_stack()));
+        assert!(!texts(&rt).contains("may or may not") && rt.find("real-land").is_some() && posts(&rt).len() == 1);
     }
 
     fn focused(rt: &Runtime<State>) -> String {

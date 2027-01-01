@@ -14,6 +14,7 @@ use http::uri::{Authority, Scheme};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use mek_client::{ClientOptions, HttpClient, Response};
 use mek_core::clock::{SharedClock, lock};
+use mek_ux::landing::{self, Ready};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::sync::{Arc, Mutex};
@@ -376,6 +377,7 @@ impl GitHub {
                 _ => break,
             }
         }
+        let approvals = if pulls.len() > 1 { self.approvals(repo, &into).await? } else { 0 };
         let mut layers: Vec<Layer> = Vec::new();
         for pull in pulls {
             if !is_commit(&pull.head.sha) {
@@ -396,12 +398,31 @@ impl GitHub {
                 _ if one.draft => Some("it is a draft"),
                 Some("dirty") => Some("it conflicts with the branch it is on"),
                 Some("blocked") => Some("a rule of the branch it is on blocks it"),
+                // GitHub asks for reviews only once it is on the branch it lands on.
+                _ if approvals > 0 && pull.base.name != into => {
+                    let path = format!("/repos/{repo}/pulls/{}/reviews", pull.number);
+                    let reviews = self.whole("listing the reviews", &path, |page: Vec<ReviewAnswer>| page).await?;
+                    let who = |r: &'_ ReviewAnswer| r.user.as_ref().map_or_else(String::new, |user| user.login.clone());
+                    let named: Vec<(String, ReviewAnswer)> = reviews.into_iter().map(|r| (who(&r), r)).collect();
+                    let said = named.iter().map(|(who, r)| (who.as_str(), r.author_association.as_str(), r.state.as_str()));
+                    landing::unreviewed(approvals, said)
+                }
                 _ => None,
             };
             let (title, head, base) = (Text::line(&pull.title), Text::line(&pull.head.sha), Text::line(&pull.base.name));
             layers.push(Layer { number: pull.number, title, head, base, on_below, stuck });
         }
         Ok(Stack { into: Text::line(&into), layers, forks_above })
+    }
+
+    /// How many approvals `branch`'s rulesets require. What an older server or this token can't say, GitHub does once a
+    /// layer is on the branch ([`Backend::ready`]).
+    async fn approvals(&self, repo: &Repository, branch: &str) -> Result<u64, Error> {
+        let path = format!("/repos/{repo}/rules/branches/{}", encode(branch));
+        let rules = self.whole("reading the branch's rulesets", &path, |rules: Vec<RuleAnswer>| rules).await;
+        let rules = or_unknown("which reviews the branch requires", rules, &mut Vec::new())?;
+        let asked = rules.into_iter().filter(|rule| rule.kind == "pull_request").filter_map(|rule| rule.parameters);
+        Ok(asked.map(|parameters| parameters.required_approving_review_count).max().unwrap_or(0))
     }
 
     /// The checks that `branch` requires by its rulesets, and those by the older branch protection. A token
@@ -539,6 +560,17 @@ impl Backend for GitHub {
         })
     }
 
+    fn ready<'a>(&'a self, repo: &'a Repository, pull: u64, head: &'a str, into: &'a str) -> BoxFut<'a, Result<Ready, Error>> {
+        Box::pin(async move {
+            let what = "reading the pull request";
+            let now: StackPull = self.read(what, &self.get(what, &format!("/repos/{repo}/pulls/{pull}"), None).await?)?;
+            if now.state != "open" || now.head.sha != head || now.base.name != into {
+                return Ok(Ready::No("it isn't the one that was judged: it has new commits, or is closed or on another branch"));
+            }
+            Ok(landing::ready(now.mergeable_state.as_deref(), now.draft))
+        })
+    }
+
     fn land<'a>(&'a self, repo: &'a Repository, pull: u64, head: &'a str, next: Option<u64>) -> BoxFut<'a, Result<Text, Error>> {
         Box::pin(async move {
             let what = "merging the pull request";
@@ -551,10 +583,7 @@ impl Backend for GitHub {
                 let what = "reading the pull request";
                 let answer = self.get(what, &format!("/repos/{repo}/pulls/{pull}"), None).await?;
                 let text: PullText = self.read(what, &answer)?;
-                let text = text.body.unwrap_or_default();
-                let text = text.trim_end();
-                let sep = if text.is_empty() { "" } else { "\n\n" };
-                body["commit_message"] = serde_json::Value::String(format!("{text}{sep}{LANDS_NEXT}: #{next}\nskip-checks: true"));
+                body["commit_message"] = serde_json::Value::String(landing::message(&text.body.unwrap_or_default(), next));
             }
             let answer = self.send(what, Method::PUT, &format!("/repos/{repo}/pulls/{pull}/merge"), &body).await?;
             let merged: MergeAnswer = self.read(what, &answer)?;
@@ -800,9 +829,6 @@ struct CompareAnswer {
     status: String,
 }
 
-/// The trailer on a stack's lower layer's commit: another layer lands right after it.
-pub(crate) const LANDS_NEXT: &str = "Mek-Lands-Next";
-
 #[derive(Deserialize)]
 struct PullText {
     #[serde(default)]
@@ -834,6 +860,21 @@ struct RuleAnswer {
 struct RuleParameters {
     #[serde(default)]
     required_status_checks: Vec<Required>,
+    #[serde(default)]
+    required_approving_review_count: u64,
+}
+
+#[derive(Deserialize)]
+struct ReviewAnswer {
+    user: Option<ReviewerAnswer>,
+    #[serde(default)]
+    author_association: String,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct ReviewerAnswer {
+    login: String,
 }
 
 /// A check that has to pass before a merge, and the app that has to post it, if that matters.

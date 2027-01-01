@@ -108,6 +108,7 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/conversation", get(crate::pulls_api::conversation))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/files", get(crate::pulls_api::files))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/stack", get(crate::pulls_api::stack))
 }
 
 /// The configured repositories' issues for the app, from mek's store (`issues_api`): only with the GitHub App, and
@@ -173,12 +174,13 @@ fn act_routes(app: Router<AppState>) -> Router<AppState> {
 /// What a signed-in person does to a pull request (`act::write`): only with the second GitHub App and the first, which
 /// names the repositories, and behind the pages' gate.
 fn write_routes(app: Router<AppState>) -> Router<AppState> {
-    use crate::act::write::{comment, line_comment, merge, reply, review, set_state};
+    use crate::act::write::{comment, land, line_comment, merge, reply, review, set_state};
     app.route("/api/app/repositories/{owner}/{repo}/pulls/{number}/comments", post(comment))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/reviews", post(review))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/threads/{comment}/replies", post(reply))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/line-comments", post(line_comment))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/merge", post(merge))
+        .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/land", post(land))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/state", post(set_state))
 }
 
@@ -287,7 +289,7 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   configured repository's pull requests from GitHub for the app, only with Access and the GitHub App
 ///   (`pulls_api`)
 /// - `GET .../pulls/{number}/files`, `.../patch` and `.../conversation` answer its diff (from the git mirror where
-///   it has the commits, else from GitHub) and what was said on it, behind the same
+///   it has the commits, else from GitHub) and what was said on it, and `.../stack` the stack it is in, behind the same
 /// - `GET /api/app/repositories/{owner}/{repo}/issues` and `.../issues/{number}` answer mek's copy of its issues, brought
 ///   up to date with GitHub as they are read, behind the same (`issues_api`)
 ///
@@ -295,7 +297,7 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   is, and `POST /api/app/github/signout` ends it, only with Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and
 ///   `..._SECRET` (`act`)
 /// - `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/comments`, `/reviews`, `/threads/{comment}/replies`,
-///   `/line-comments`, `/merge` and `/state` do that on GitHub with the person's own token, only for a configured
+///   `/line-comments`, `/merge`, `/land` and `/state` do that on GitHub with the person's own token, only for a configured
 ///   repository and only from mek's own page (`act::write`)
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request

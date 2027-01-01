@@ -1,11 +1,15 @@
 //! The writes of a signed-in admin, under `/api/app/repositories/{owner}/{repo}/pulls/{number}/...`: a comment, a
-//! review, a reply, a comment on a line, a merge, closing and reopening. Each is a `POST` that passed [`SameOrigin`],
+//! review, a reply, a comment on a line, a merge, a stack's landing (`land`), closing and reopening. Each is a `POST` that passed [`SameOrigin`],
 //! for a repository mek is configured for, done with the person's own token and sent to GitHub once.
 //!
 //! A write goes on in its own task, so that a caller who gives up, or mek's own deadline, doesn't cut it off half
 //! way: the caller is told the outcome is unknown, and the caches and the action log are still looked after. That
 //! deadline is counted from the request's arrival ([`Arrived`]) and ends before the server's own, which would answer
 //! a bare 408 that says nothing of what was sent.
+
+mod land;
+
+pub(crate) use land::land;
 
 use super::{ActApi, AdminEmail, SameOrigin, Signed, api, forget, refuse};
 use crate::read_api::no_store;
@@ -144,6 +148,14 @@ impl Act {
     where
         F: Future<Output = Result<Response, Response>> + Send + 'static,
     {
+        self.run_or(unknown, work).await
+    }
+
+    /// The same, with `late` the answer when the deadline comes first.
+    async fn run_or<F>(self, late: impl FnOnce() -> Response, work: impl FnOnce(Arc<Act>) -> F) -> Response
+    where
+        F: Future<Output = Result<Response, Response>> + Send + 'static,
+    {
         let deadline = self.deadline;
         let act = Arc::new(self);
         let work = work(act.clone());
@@ -154,7 +166,8 @@ impl Act {
         });
         match tokio::time::timeout_at(deadline, task).await {
             Ok(Ok(answer)) => answer,
-            _ => unknown(),
+            Ok(Err(_)) => unknown(),
+            Err(_) => late(),
         }
     }
 
@@ -191,7 +204,12 @@ impl Act {
     /// Writes a merge, a close or a reopen in the action log. The thing is done either way, so a log that can't be
     /// written is only warned of.
     async fn record(&self, what: &str, undo: &str) {
-        let target = format!("{}#{}", self.repository, self.number);
+        self.record_of(self.number, what, undo).await;
+    }
+
+    /// The same, of pull request `number`.
+    async fn record_of(&self, number: u64, what: &str, undo: &str) {
+        let target = format!("{}#{number}", self.repository);
         tracing::info!(login = %self.signed.login, what, target = %target, "done on GitHub as the person asked");
         let Some(actions) = &self.api.actions else { return };
         let action = Name::new(&self.signed.login).and_then(|user| Action::done(Principal::person(user), what, &target, undo));
@@ -368,7 +386,7 @@ pub(crate) async fn merge(
             let message = "the pull request is now into another branch: look at it again";
             return Err(refuse(StatusCode::CONFLICT, wire::BASE_MOVED, message));
         }
-        let commit = match act.api.person.merge(&act.repository, act.number, &asked.head, method, &act.signed.token).await {
+        let commit = match act.api.person.merge(&act.repository, act.number, &asked.head, method, None, &act.signed.token).await {
             Ok(commit) => commit,
             Err(error) => return Err(act.failed("pull.merge", error).await),
         };

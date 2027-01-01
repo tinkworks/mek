@@ -6,7 +6,8 @@
 //! head has the layer below's head in it, so that its checks saw what lands under it, and when GitHub has nothing
 //! against it (a draft, a conflict, a rule). The checks ran on each layer's own branch: if main moved since, what
 //! lands is main's newest files with the stack's, as with any pull request whose branch needn't be up to date. Then each layer is squash-merged with the
-//! head that was judged, and the next is moved onto the branch: nothing is pushed, so no check runs again.
+//! head that was judged, and the next is moved onto the branch: nothing is pushed, so no check runs again. The
+//! branch's rules count for a layer only once it is there, so GitHub is asked again just before each merge.
 
 use super::{Context, Kind, Need, Operation, Param, Params, Safety, judge};
 use crate::answer::Answer;
@@ -14,6 +15,7 @@ use crate::backend::BoxFut;
 use crate::error::Error;
 use crate::model::{Stack, Verdict};
 use crate::text::Text;
+use mek_ux::landing::Ready;
 use serde::Serialize;
 use std::time::Duration;
 
@@ -190,14 +192,24 @@ fn pr_land(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
             let moved = if step.retarget { ctx.backend.retarget(&repo, step.number, stack.into.as_str()).await } else { Ok(()) };
             let mut tries = 0;
             let merged = if let Err(e) = moved {
-                Err(e)
+                Err(e.to_string())
             } else {
                 loop {
                     tries += 1;
+                    match ctx.backend.ready(&repo, step.number, step.head.as_str(), stack.into.as_str()).await {
+                        Ok(Ready::Yes) => {}
+                        Ok(Ready::Wait) if tries < TRIES => {
+                            ctx.sleeper.sleep_for(PAUSE).await;
+                            continue;
+                        }
+                        Ok(Ready::Wait) => break Err("GitHub hasn't said whether it may be merged".to_owned()),
+                        Ok(Ready::No(why)) => break Err(why.to_owned()),
+                        Err(e) => break Err(e.to_string()),
+                    }
                     match ctx.backend.land(&repo, step.number, step.head.as_str(), step.next).await {
                         // GitHub answers 405 while it hasn't looked at a pull request that was just moved.
                         Err(Error::Status { status: 405, .. }) if tries < TRIES => ctx.sleeper.sleep_for(PAUSE).await,
-                        other => break other,
+                        other => break other.map_err(|e| e.to_string()),
                     }
                 }
             };
@@ -222,7 +234,7 @@ fn pr_land(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
 }
 
 /// What a failure at `step` means, after `done` landed.
-fn stopped(done: &[Step], step: &Step, error: &Error) -> String {
+fn stopped(done: &[Step], step: &Step, error: &str) -> String {
     let landed: Vec<String> = done.iter().map(|s| format!("#{}", s.number)).collect();
     let landed = if landed.is_empty() { "nothing landed".to_owned() } else { format!("{} landed", landed.join(", ")) };
     format!("{landed}; #{} didn't: {error}", step.number)

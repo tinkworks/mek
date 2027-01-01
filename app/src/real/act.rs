@@ -1,11 +1,12 @@
 //! Acting on GitHub as the person looking (docs/access.md, "Acting as yourself"): the sign-in to GitHub and, on a
-//! pull request, a comment, a review, a reply, a comment on a line, a merge, closing and reopening (`mek_ux::wire`).
+//! pull request, a comment, a review, a reply, a comment on a line, a merge, the landing of its stack, closing and
+//! reopening (`mek_ux::wire`).
 //!
 //! The rules, which `src/tests.rs` holds to:
 //! - A write is sent once, never again by the app. One is out at a time, and no button sends another meanwhile.
 //! - A review, a comment on a line and a merge name the head on screen when the button is pressed, never one read
-//!   for them, and a merge the base too. Closing and reopening name neither.
-//! - A merge and a close are asked a second time, naming the pull request, the base branch and the method.
+//!   for them, and a merge the base too. A landing names each layer's head and the branch. Closing and reopening name neither.
+//! - A merge, a landing and a close are asked a second time, naming the pull request, the base branch and the method.
 //! - When mek or GitHub didn't say whether it happened, the pull request takes no write until the screen that would
 //!   show it has been read again ([`Settles`]). What was typed is kept unless GitHub took it.
 //! - No button that sends ever has the focus unless a person put it there: one that goes away or stops taking
@@ -18,7 +19,7 @@ use mek_ux::wire;
 use rune::{El, TextEdit, Tx, auto_grow, col, row, text_input};
 
 use super::diff::What;
-use super::{Data, Load, Page, Real, Reply, Talk, short};
+use super::{Data, Load, Page, Real, Reply, Talk, short, stack};
 use crate::State;
 use crate::ui::{self, Btn, Pal};
 
@@ -60,14 +61,23 @@ pub enum Writing {
     },
 }
 
-/// A merge or a close that has been asked for once and waits for the second yes.
+/// What waits for the second yes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Close,
+    /// Merges this head that way.
+    Merge(String, wire::MergeMethod),
+    /// Lands these layers of the stack, bottom first.
+    Land(Vec<wire::SeenLayer>),
+}
+
+/// A merge, a landing or a close that has been asked for once and waits for the second yes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirm {
     pub repo: String,
     pub number: u64,
     pub base: String,
-    /// `None` closes; else merges this head that way.
-    pub merge: Option<(String, wire::MergeMethod)>,
+    pub what: Asked,
 }
 
 /// What a write does.
@@ -78,6 +88,7 @@ pub enum Kind {
     Reply,
     Line,
     Merge,
+    Land,
     SetOpen(bool),
 }
 
@@ -86,6 +97,8 @@ pub enum Kind {
 pub enum Settles {
     /// Merged, closed or reopened: the pull request's own.
     Pull,
+    /// Landed: the stack's.
+    Stack,
     /// A comment or a review.
     Conversation,
     /// A reply or a line comment: that file's diff, with its threads.
@@ -172,7 +185,9 @@ pub fn came(status: u16, body: &str, wait: Option<u64>) -> Came {
             let when = wait.map_or_else(|| "later".to_owned(), |s| format!("in {s} seconds"));
             Came::Refused(format!("GitHub asks you to wait: nothing was done. Try again {when}."))
         }
-        Some(code) if status < 500 || code == "unavailable" || code == "timeout" => Came::Refused(format!("Nothing was done: {message}.")),
+        Some(code) if status < 500 || ["unavailable", "timeout", wire::GITHUB_BUDGET_LOW].contains(&code) => {
+            Came::Refused(format!("Nothing was done: {message}."))
+        }
         None if status != 408 && status < 500 => Came::Refused(format!("Nothing was done: mek refused it (status {status}).")),
         _ => Came::Unknown,
     }
@@ -181,7 +196,10 @@ pub fn came(status: u16, body: &str, wait: Option<u64>) -> Came {
 /// The pull request the screen is of.
 pub(super) fn pull_of(page: &Page) -> Option<(&str, u64)> {
     match page {
-        Page::Pull { repo, number } | Page::Diff { repo, number, .. } | Page::Conversation { repo, number } => Some((repo, *number)),
+        Page::Pull { repo, number }
+        | Page::Stack { repo, number }
+        | Page::Diff { repo, number, .. }
+        | Page::Conversation { repo, number } => Some((repo, *number)),
         _ => None,
     }
 }
@@ -282,7 +300,7 @@ impl Real {
             Came::Refused(why) => Notice::Refused(why),
             Came::Unknown => Notice::Unknown { after: self.sent, settles: out.settles },
         };
-        let changed = matches!(out.kind, Kind::Merge | Kind::SetOpen(_)) && matches!(notice, Notice::Done(_));
+        let changed = matches!(out.kind, Kind::Merge | Kind::Land | Kind::SetOpen(_)) && matches!(notice, Notice::Done(_));
         let shown = pull_of(&self.page) == Some((out.repo.as_str(), out.number));
         self.act.notices.insert((out.repo, out.number), notice);
         // What is on screen is no longer so: read it, which sends nothing again.
@@ -297,6 +315,7 @@ impl Real {
         let shows = match &self.page {
             Page::Conversation { .. } => Settles::Conversation,
             Page::Diff { path, .. } => Settles::Diff(path.clone()),
+            Page::Stack { .. } => Settles::Stack,
             _ => Settles::Pull,
         };
         let key = (repo.to_owned(), pull);
@@ -331,6 +350,7 @@ impl Real {
         let settles = match (kind, &self.page) {
             (Kind::Reply | Kind::Line, Page::Diff { path, .. }) => Settles::Diff(path.clone()),
             (Kind::Merge | Kind::SetOpen(_), _) => Settles::Pull,
+            (Kind::Land, _) => Settles::Stack,
             _ => Settles::Conversation,
         };
         let asked = self.send_post(path, body);
@@ -436,15 +456,32 @@ impl Real {
             repo: repo.clone(),
             number: *number,
             base: detail.pull.base.branch.clone(),
-            merge: merge.then(|| (detail.pull.head.commit.clone(), self.act.method)),
+            what: if merge { Asked::Merge(detail.pull.head.commit.clone(), self.act.method) } else { Asked::Close },
         });
+        self.act.focus = Some("real-cancel");
+    }
+
+    /// The first yes to landing the stack on screen, up to the pull request the screen is of.
+    pub fn ask_land(&mut self) {
+        let Page::Stack { repo, number } = &self.page else { return };
+        let Load::Ready(Data::Stack(shown)) = &self.load else { return };
+        if !self.free(repo, *number) || !stack::may_land(shown, *number) {
+            return;
+        }
+        let layers = stack::up_to(shown, *number).iter().map(|l| wire::SeenLayer { number: l.number, head: l.head.clone() });
+        self.act.confirm =
+            Some(Confirm { repo: repo.clone(), number: *number, base: shown.into.clone(), what: Asked::Land(layers.collect()) });
         self.act.focus = Some("real-cancel");
     }
 
     /// Takes the question back, and the focus to what asked it.
     fn cancel(&mut self) {
         if let Some(confirm) = self.act.confirm.take() {
-            self.act.focus = Some(if confirm.merge.is_some() { "real-merge" } else { "real-close" });
+            self.act.focus = Some(match confirm.what {
+                Asked::Merge(..) => "real-merge",
+                Asked::Land(_) => "real-land",
+                Asked::Close => "real-close",
+            });
         }
     }
 
@@ -457,13 +494,17 @@ impl Real {
     /// The second yes.
     pub fn confirmed(&mut self) {
         let Some(confirm) = self.act.confirm.clone() else { return };
-        let Confirm { repo, number, base, merge } = confirm;
-        match merge {
-            Some((head, method)) => {
+        let Confirm { repo, number, base, what } = confirm;
+        match what {
+            Asked::Merge(head, method) => {
                 let path = wire::pull_merge(&repo, number);
                 self.post(repo, number, Kind::Merge, None, path, serde_json::to_string(&wire::MergePull { head, base, method }));
             }
-            None => self.set_open(repo, number, false),
+            Asked::Land(layers) => {
+                let path = wire::pull_land(&repo, number);
+                self.post(repo, number, Kind::Land, None, path, serde_json::to_string(&wire::LandStack { into: base, layers }));
+            }
+            Asked::Close => self.set_open(repo, number, false),
         }
     }
 
@@ -531,6 +572,15 @@ fn done(kind: Kind, body: &str) -> String {
         Kind::Merge => match serde_json::from_str::<wire::Merged>(body) {
             Ok(merged) => format!("Merged as {}.", short(&merged.commit)),
             Err(_) => "Merged.".to_owned(),
+        },
+        Kind::Land => match serde_json::from_str::<wire::Landed>(body) {
+            Ok(wire::Landed { going: true, .. }) => "mek is still landing the stack. Refresh to see how far it is.".to_owned(),
+            Ok(landed) => {
+                let all = stack::named(landed.layers.iter().map(|l| l.number));
+                let all = if all.is_empty() { "Nothing landed.".to_owned() } else { format!("Landed {all}.") };
+                landed.stopped.map_or(all.clone(), |why| format!("{all} {why}"))
+            }
+            Err(_) => "mek took the landing, and its answer couldn't be read.".to_owned(),
         },
         Kind::SetOpen(true) => "Reopened.".to_owned(),
         Kind::SetOpen(false) => "Closed.".to_owned(),
@@ -627,6 +677,7 @@ fn outcome(real: &Real, repo: &str, number: u64, p: &Pal) -> Option<El> {
         Notice::Unknown { settles, .. } => {
             let look = match settles {
                 Settles::Pull => "Look at the pull request again".to_owned(),
+                Settles::Stack => "Look at the stack again".to_owned(),
                 Settles::Conversation => "Read the conversation".to_owned(),
                 Settles::Diff(path) => format!("Read the diff of {path} again"),
             };
@@ -733,11 +784,48 @@ fn settle(real: &Real, repo: &str, detail: &wire::PullDetail, off: bool, p: &Pal
         .pt(ui::sp::X3)
         .child(buttons("real-methods", methods))
         .child(buttons("real-settle", vec![merge, close]));
-    let Some(confirm) = confirm else { return c };
-    let base = &confirm.base;
+    if let Some(confirm) = confirm {
+        c = c.child(question(confirm, off, p));
+    }
+    c
+}
+
+/// Under a stack: what came of landing it, and the button that lands it up to the pull request the screen is of.
+pub(super) fn land(real: &Real, repo: &str, number: u64, shown: &wire::PullStack, p: &Pal) -> Option<El> {
+    let outcome = outcome(real, repo, number, p);
+    let button_shown = real.can_write() && stack::may_land(shown, number);
+    if !button_shown && outcome.is_none() {
+        return None;
+    }
+    let mut c = col().key("real-act").w_full().gap(ui::sp::X2).pt(ui::sp::X3).children(outcome);
+    if button_shown {
+        let off = off(real, repo, number);
+        let confirm = real.act.confirm.as_ref().filter(|c| c.repo == repo && c.number == number);
+        let land = button("real-land", "Land…", Btn::Secondary, off || confirm.is_some(), p, on_real(Real::ask_land));
+        c = c.child(buttons("real-settle", vec![land]));
+        if let Some(confirm) = confirm {
+            c = c.child(question(confirm, off, p));
+        }
+    }
+    Some(c)
+}
+
+/// The second question, and its two answers.
+fn question(confirm: &Confirm, off: bool, p: &Pal) -> El {
+    let Confirm { repo, number, base, what } = confirm;
     let main = if base == "main" { " The base is main." } else { "" };
-    let (question, yes) = match &confirm.merge {
-        Some((head, method)) => (
+    let (question, yes) = match what {
+        Asked::Land(layers) => {
+            let heads: Vec<String> = layers.iter().map(|l| format!("#{} at {}", l.number, short(&l.head))).collect();
+            (
+                format!(
+                    "Land {} of {repo} on {base}, squashed, in that order? If one doesn't land, those before it stay landed.{main}",
+                    heads.join(", ")
+                ),
+                format!("Yes, land {}{}", layers.len(), if base == "main" { " on main" } else { "" }),
+            )
+        }
+        Asked::Merge(head, method) => (
             format!(
                 "Merge pull request #{number} of {repo} into {base}, by {}? GitHub merges head {} or nothing.{main}",
                 method_name(*method),
@@ -746,24 +834,21 @@ fn settle(real: &Real, repo: &str, detail: &wire::PullDetail, off: bool, p: &Pal
             // The question names the branch; a button can't wrap a long one, so it says only `main`.
             format!("Yes, merge #{number}{}", if base == "main" { " into main" } else { "" }),
         ),
-        None => (
+        Asked::Close => (
             format!("Close pull request #{number} of {repo}, which is into {base}, without merging it?{main}"),
             format!("Yes, close #{number}"),
         ),
     };
     let cancel = button("real-cancel", "Cancel", Btn::Secondary, false, p, on_real(Real::cancel));
     let yes = button("real-confirm", &yes, Btn::Danger, off, p, on_real(Real::confirmed));
-    c = c.child(
-        col()
-            .key("real-confirming")
-            .role("group")
-            .label(question.clone())
-            .w_full()
-            .gap(ui::sp::X2)
-            .child(say("real-question", question, p))
-            .child(buttons("real-answers", vec![yes, cancel])),
-    );
-    c
+    col()
+        .key("real-confirming")
+        .role("group")
+        .label(question.clone())
+        .w_full()
+        .gap(ui::sp::X2)
+        .child(say("real-question", question, p))
+        .child(buttons("real-answers", vec![yes, cancel]))
 }
 
 /// The start of the first line of `body` that says something, quoted.

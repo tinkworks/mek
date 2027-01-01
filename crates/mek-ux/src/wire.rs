@@ -100,6 +100,11 @@ pub fn pull_conversation(repository: &str, number: u64) -> String {
     format!("{REPOSITORIES}/{repository}/pulls/{number}/conversation")
 }
 
+/// `GET`: the stack a pull request is in, each layer judged for the branch it lands on; [`PullStack`].
+pub fn pull_stack(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/stack")
+}
+
 /// `GET`: the issues mek keeps of a repository, the highest number first; `?state=open` (the default), `closed` or
 /// `all`, and `?before=<next>`.
 pub fn issues(repository: &str, state: Option<&str>, before: Option<u64>) -> String {
@@ -158,6 +163,12 @@ pub const HEAD_MOVED: &str = "head_moved";
 pub const BASE_MOVED: &str = "base_moved";
 /// The repository doesn't allow that way of merging.
 pub const MERGE_METHOD_REFUSED: &str = "merge_method_refused";
+/// The stack isn't the one the request named: another head, another layer or another branch.
+pub const STACK_MOVED: &str = "stack_moved";
+/// A layer of the stack may not land.
+pub const STACK_HELD: &str = "stack_held";
+/// mek is still landing a stack of the repository.
+pub const STACK_LANDING: &str = "stack_landing";
 /// The write was sent and no answer came: it may or may not have happened. Don't send it again before looking.
 pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
@@ -184,6 +195,11 @@ pub fn pull_line_comments(repository: &str, number: u64) -> String {
 /// `POST` [`MergePull`]; [`Merged`].
 pub fn pull_merge(repository: &str, number: u64) -> String {
     format!("{REPOSITORIES}/{repository}/pulls/{number}/merge")
+}
+
+/// `POST` [`LandStack`]: lands the stack up to this pull request, bottom first; [`Landed`].
+pub fn pull_land(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/pulls/{number}/land")
 }
 
 /// `POST` [`SetPullState`]: closes or reopens; [`PullState`].
@@ -642,6 +658,72 @@ pub struct PullChecks {
     pub checks: Vec<Check>,
     /// Whether GitHub has more than are here.
     pub truncated: bool,
+}
+
+/// The stack a pull request is in (docs/stacks.md).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullStack {
+    /// The branch it lands on: the repository's default branch.
+    pub into: String,
+    /// Bottom first.
+    pub layers: Vec<StackLayer>,
+    /// More than one pull request is on the top layer's branch, so mek stopped there.
+    pub forks_above: bool,
+    /// Why none of it may land, whatever its layers say.
+    pub hold: Option<String>,
+    /// What mek couldn't read, so that the layers' verdicts don't cover it.
+    pub unknown: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackLayer {
+    pub number: u64,
+    pub title: String,
+    /// Its newest commit.
+    pub head: String,
+    /// The branch it is on now: the layer below's, or the one the stack lands on.
+    pub base: String,
+    /// Of its checks, with those the branch the stack lands on requires: `green`, `red`, `pending` or `none`.
+    pub verdict: String,
+    /// Why it may not land, if it may not.
+    pub hold: Option<String>,
+    /// The jobs of mek's newest run on its head, and how many took an earlier answer.
+    pub jobs: u64,
+    pub reused: u64,
+}
+
+/// Lands a stack's layers as the person saw them, every one up to the pull request asked for, or none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandStack {
+    /// The branch they land on.
+    pub into: String,
+    /// Bottom first.
+    pub layers: Vec<SeenLayer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeenLayer {
+    pub number: u64,
+    pub head: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landed {
+    /// The layers that landed, bottom first.
+    pub layers: Vec<LandedLayer>,
+    /// Why the rest didn't, if any didn't.
+    pub stopped: Option<String>,
+    /// mek still lands them: reading the stack again says how far it is.
+    pub going: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedLayer {
+    pub number: u64,
+    /// The commit its landing made.
+    pub commit: String,
 }
 
 /// A check run that GitHub has.

@@ -17,6 +17,7 @@ pub mod graph;
 pub mod inbox;
 pub mod insight;
 pub mod issue;
+pub mod landing;
 pub mod nav;
 pub mod queue;
 pub mod repo;
