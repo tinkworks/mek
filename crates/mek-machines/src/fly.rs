@@ -126,8 +126,9 @@ pub const SPARE_POOL: &str = "mek/spare";
 /// gets no machine, and its check says so.
 pub const SLOT_LIMIT: Duration = Duration::from_mins(5);
 
-/// How long a job that must have a slot waits for its machine to stop, where another waits [`BUSY_WAIT_SECS`].
-const MUST_WAIT_SECS: u32 = 60;
+/// How long a job that must have a slot waits for its machine to stop, where another waits [`BUSY_WAIT_SECS`], before it
+/// looks for a free slot again: under the 30 s `mek serve` gives a call to Fly, or the answer is lost.
+const MUST_WAIT_SECS: u32 = 25;
 
 /// How long a job that may take another machine waits for its slot's machine to stop.
 const BUSY_WAIT_SECS: u32 = 15;
@@ -145,6 +146,13 @@ pub const LIMIT_WAIT: Duration = Duration::from_mins(2);
 const LIMIT_RETRY: Duration = Duration::from_secs(30);
 
 const UPDATE_WAIT_SECS: u32 = 30;
+
+/// How often a seated start that Fly answers 412 is made again, with a pause of [`SETTLE_PAUSE`] before each but the first.
+/// Fly can call a machine stopped and still refuse its start for a moment; two jobs of tot took a clean machine and its
+/// 30 s boot after one more try (checks of 2026-12-29).
+const SETTLE_TRIES: u32 = 5;
+/// Fly takes about one call a second of a kind for a machine.
+const SETTLE_PAUSE: Duration = Duration::from_secs(1);
 /// How long the sweep waits for a machine it stopped: well under the 30 s `mek serve` gives a call to Fly.
 const END_WAIT_SECS: u32 = 20;
 /// How long a prewarm waits for the same; nothing waits on a prewarm.
@@ -557,8 +565,10 @@ impl<H: Http> FlyProvider<H> {
     }
 
     /// Runs `job` on `taken`'s machine: the one mek knows, else the one named for it, else a new one on the
-    /// slot's volume. Refused, and nothing started, when it can't: the job then gets a clean machine.
-    async fn start_slot(&self, job: &Job, taken: &Taken) -> Result<MachineId, ProviderError> {
+    /// slot's volume. Refused, and nothing started, when it can't: the job then gets a clean machine. A machine that
+    /// still runs is waited for `busy_secs`, not at all when 0, and is then [`ProviderError::NotStopped`]: nothing was
+    /// started either.
+    async fn start_slot(&self, job: &Job, taken: &Taken, busy_secs: u32) -> Result<MachineId, ProviderError> {
         let name = taken.name();
         let known = match &taken.machine {
             Some(id) => match self.get(&MachineId(id.clone())).await {
@@ -595,13 +605,19 @@ impl<H: Http> FlyProvider<H> {
         }
         if m.state() != State::Stopped {
             // The last job's machine stops once `mek job` has sent its report: wait for it, a little.
-            let secs = if matches!(job.pool.as_ref().map(|p| p.wait), Some(Wait::Always)) { MUST_WAIT_SECS } else { BUSY_WAIT_SECS };
-            let wait = format!("/{id}/wait?state=stopped&timeout={secs}&instance_id={}", m.instance_id);
-            let a = self.call(Method::GET, &wait, None).await.map_err(refused)?;
-            if a.status != 200 {
-                tracing::warn!(job = %job.id, machine = %id, state = ?m.state, waited_secs = secs, status = a.status, "the slot's machine was still running");
-                return Err(ProviderError::Refused(format!("slot machine {id} is busy")));
+            if busy_secs == 0 {
+                return Err(ProviderError::NotStopped(id));
             }
+            let began = self.clock.now();
+            let wait = format!("/{id}/wait?state=stopped&timeout={busy_secs}&instance_id={}", m.instance_id);
+            let waited = self.call(Method::GET, &wait, None).await;
+            let waited_ms = u64::try_from(self.clock.now().saturating_duration_since(began).as_millis()).unwrap_or(u64::MAX);
+            let status = waited.as_ref().map_or(0, |a| a.status);
+            if status != 200 {
+                tracing::warn!(job = %job.id, slot = %name, machine = %id, state = ?m.state, waited_ms, status, "the slot's machine was still running");
+                return Err(ProviderError::NotStopped(id));
+            }
+            tracing::info!(job = %job.id, slot = %name, machine = %id, state = ?m.state, waited_ms, "waited for the slot's machine to stop");
         }
         // To the end of the start: the sweep doesn't stop this machine for its last job while this one begins.
         // A sweep's stop can hold it for minutes when Fly hangs: the slot is busy, then.
@@ -644,21 +660,60 @@ impl<H: Http> FlyProvider<H> {
     /// Starts `job` on `taken`, a slot or a spare of `pool`. `None`, and it is free again, when that was refused: nothing
     /// was started.
     async fn start_reused(&self, job: &Job, pool: &Slots, taken: &Taken) -> Result<Option<MachineId>, ProviderError> {
-        match self.start_slot(job, taken).await {
+        match self.start_slot(job, taken, BUSY_WAIT_SECS).await {
             Ok(id) => {
                 pool.placed(taken, &id.0);
                 tracing::info!(job = %job.id, pool = %taken.repo, slot = %taken.name(), machine = %id, "placed on a reused machine");
                 Ok(Some(id))
             }
-            Err(e @ (ProviderError::Refused(_) | ProviderError::Unknown(_))) => {
+            Err(e @ (ProviderError::Refused(_) | ProviderError::Unknown(_) | ProviderError::NotStopped(_))) => {
                 tracing::warn!(job = %job.id, pool = %taken.repo, slot = %taken.name(), error = %e, "the reused machine didn't start");
-                pool.release(taken, true);
+                pool.release(taken, !matches!(e, ProviderError::NotStopped(_)));
                 Ok(None)
             }
             Err(e) => {
                 pool.release(taken, true);
                 Err(e)
             }
+        }
+    }
+
+    /// Starts `job` on a spare that has stopped, else on one whose last job here has just ended, once it stops. Spares are
+    /// all alike, so none is waited for while another is ready. One that runs and had no job of this mek's works for a job
+    /// of the mek before, or is being made ready by it, for who knows how long: it is left. `None` when no spare started
+    /// it; `tried` then has those that can't for now.
+    async fn start_spare(&self, job: &Job, tried: &mut BTreeSet<u8>) -> Result<Option<MachineId>, ProviderError> {
+        let Some(spares) = &self.spares else { return Ok(None) };
+        let mut stopping = None;
+        while let Some(taken) = spares.take_for_except(SPARE_POOL, "", tried) {
+            tried.insert(taken.n);
+            match self.start_slot(job, &taken, 0).await {
+                Ok(id) => {
+                    spares.placed(&taken, &id.0);
+                    tracing::info!(job = %job.id, slot = %taken.name(), machine = %id, "placed on a spare");
+                    return Ok(Some(id));
+                }
+                Err(ProviderError::NotStopped(_)) => {
+                    spares.release(&taken, false);
+                    if taken.machine.is_some() {
+                        stopping.get_or_insert(taken.n);
+                    }
+                }
+                Err(e @ (ProviderError::Refused(_) | ProviderError::Unknown(_))) => {
+                    tracing::warn!(job = %job.id, slot = %taken.name(), error = %e, "the spare didn't start");
+                    spares.release(&taken, true);
+                    return Ok(None);
+                }
+                Err(e) => {
+                    spares.release(&taken, true);
+                    return Err(e);
+                }
+            }
+        }
+        // Another job may have it by now.
+        match stopping.and_then(|n| spares.hold(SPARE_POOL, n)) {
+            Some(taken) => self.start_reused(job, spares, &taken).await,
+            None => Ok(None),
         }
     }
 
@@ -741,7 +796,7 @@ impl<H: Http> FlyProvider<H> {
     ///
     /// Fly can answer 412 to a start just after the last job's stop, while that stop is still settling (seen on a
     /// spare at 12:45 UTC on 2026-12-19): then it waits up to [`UPDATE_WAIT_SECS`] for `instance` to be stopped and
-    /// starts it once more.
+    /// starts it again, at most [`SETTLE_TRIES`] times.
     async fn start_seated(&self, id: &MachineId, instance: &str, job: &Job) -> Result<MachineId, ProviderError> {
         let (label_path, start_path) = (format!("/{id}/metadata/{JOB_KEY}"), format!("/{id}/start"));
         let label = self.call(Method::POST, &label_path, Some(json!({ "value": job.id })));
@@ -754,12 +809,20 @@ impl<H: Http> FlyProvider<H> {
         }
         // No answer is no refusal: the job may be running here.
         let mut a = started?;
-        if a.status == 412 && !instance.is_empty() && instance.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            let wait = format!("/{id}/wait?state=stopped&timeout={UPDATE_WAIT_SECS}&instance_id={instance}");
-            if matches!(self.call(Method::GET, &wait, None).await, Ok(w) if w.status == 200) {
-                tracing::info!(machine = %id, job = %job.id, "a start answered 412; started again once stopped");
-                a = self.call(Method::POST, &start_path, None).await?;
+        let waitable = !instance.is_empty() && instance.bytes().all(|b| b.is_ascii_alphanumeric());
+        for again in 0..SETTLE_TRIES {
+            if a.status != 412 || !waitable {
+                break;
             }
+            if again > 0 {
+                tokio::time::sleep(SETTLE_PAUSE).await;
+            }
+            let wait = format!("/{id}/wait?state=stopped&timeout={UPDATE_WAIT_SECS}&instance_id={instance}");
+            if !matches!(self.call(Method::GET, &wait, None).await, Ok(w) if w.status == 200) {
+                break;
+            }
+            tracing::info!(machine = %id, job = %job.id, again, "a start answered 412; started again once stopped");
+            a = self.call(Method::POST, &start_path, None).await?;
         }
         match a.status {
             200 => Ok(id.clone()),
@@ -884,16 +947,16 @@ impl<H: Http> Provider for FlyProvider<H> {
         while let Some(taken) = next
             && let Some(slots) = self.slots.as_ref()
         {
-            match self.start_slot(job, &taken).await {
+            match self.start_slot(job, &taken, if must { MUST_WAIT_SECS } else { BUSY_WAIT_SECS }).await {
                 Ok(id) => {
                     slots.placed(&taken, &id.0);
                     tracing::info!(job = %job.id, slot = %taken.name(), machine = %id, "placed on a slot");
                     return Ok(id);
                 }
                 // Nothing started: a spare, else a clean machine; for a job that must have a slot, another try.
-                Err(e @ (ProviderError::Refused(_) | ProviderError::Unknown(_))) => {
+                Err(e @ (ProviderError::Refused(_) | ProviderError::Unknown(_) | ProviderError::NotStopped(_))) => {
                     tracing::warn!(job = %job.id, slot = %taken.name(), error = %e, "the slot's machine didn't start");
-                    slots.release(&taken, true);
+                    slots.release(&taken, !matches!(e, ProviderError::NotStopped(_)));
                     if mek_core::clock::lock(&self.wrong_size).contains(&taken.name()) {
                         wrong.insert(taken.n);
                     }
@@ -917,11 +980,8 @@ impl<H: Http> Provider for FlyProvider<H> {
                 }
             }
         }
-        if let Some((spares, taken)) = self.spares.as_ref().and_then(|s| Some((s, s.take(SPARE_POOL)?))) {
-            if let Some(id) = self.start_reused(job, spares, &taken).await? {
-                return Ok(id);
-            }
-            spares_tried.insert(taken.n);
+        if let Some(id) = self.start_spare(job, &mut spares_tried).await? {
+            return Ok(id);
         }
         match self.start_clean(job).await {
             Err(e) if none_for_now(&e) => {
@@ -1020,9 +1080,20 @@ impl<H: Http> List for FlyProvider<H> {
     /// this mek starts on it between the look and the stop, nor before its cost is read.
     async fn leave(&self, id: &MachineId, job: &str) -> Result<Option<Cents>, ProviderError> {
         check_id(id)?;
+        let reused = [self.slots.as_deref(), self.spares.as_ref()].into_iter().flatten().any(|pool| pool.of_machine(&id.0).is_some());
         self.free(id);
         let _gate = self.gate(id).lock_owned().await;
-        let m = self.get(id).await?;
+        let path = format!("/{id}/stop");
+        let m = match self.get(id).await {
+            Ok(m) => m,
+            Err(e) => {
+                // One made for this job alone can work for no other. A reused one can: the sweep tells whose it is.
+                if !reused && !matches!(e, ProviderError::Unknown(_)) {
+                    let _ = self.call(Method::POST, &path, None).await;
+                }
+                return Err(e);
+            }
+        };
         // The seat is the last job mek started there; a label can fail to go on, and then names the job before.
         let seat = self.seats.as_ref().and_then(|(board, _)| board.seat_of(&m.id));
         if seat.as_deref().or(m.metadata(JOB_KEY)) != Some(job) {
@@ -1037,10 +1108,13 @@ impl<H: Http> List for FlyProvider<H> {
             record.await;
             return Ok(Some(self.cost_so_far(&m)?));
         }
-        // Whatever it answers, the get below says what came of it.
-        let path = format!("/{id}/stop");
-        let (_, ()) = tokio::join!(self.call(Method::POST, &path, None), record);
-        Ok(Some(self.cost_so_far(&self.get(id).await?)?))
+        let (stop, ()) = tokio::join!(self.call(Method::POST, &path, None), record);
+        let m = self.get(id).await?;
+        // A refused stop is fine if the machine is on its way to stopped by itself; else the sweep has to stop it.
+        if !matches!(&stop, Ok(a) if a.status == 200) && matches!(m.state(), State::Starting | State::Running) {
+            return Err(ProviderError::NotStopped(id.clone()));
+        }
+        Ok(Some(self.cost_so_far(&m)?))
     }
 }
 
@@ -1687,6 +1761,105 @@ mod tests {
         }
     }
 
+    /// A look that fails doesn't leave a job's own machine running; a reused one may be another job's by now.
+    #[tokio::test]
+    async fn leaving_a_machine_fly_says_nothing_of_stops_it_unless_it_is_reused() {
+        let (fly, _, p) = provider();
+        fly.no_answer();
+        fly.answer(200, json!({}));
+        let id = MachineId("148e21ea7e5089".to_owned());
+        assert!(matches!(p.leave(&id, "run1-linux").await, Err(ProviderError::Failed(_))));
+        assert_eq!(paths(&fly), ["GET /148e21ea7e5089", "POST /148e21ea7e5089/stop"]);
+
+        let Seated { fly, p, slots, board: _board, id } = seated_slot();
+        fly.no_answer();
+        assert!(matches!(p.leave(&id, "run1-linux").await, Err(ProviderError::Failed(_))));
+        assert_eq!(paths(&fly), ["GET /5683d920b1e08e"]);
+        assert!(slots.of_machine(&id.0).is_none(), "the slot is free all the same");
+    }
+
+    /// A stop that failed on a machine that still runs is the sweep's to do again.
+    #[tokio::test]
+    async fn leaving_a_machine_that_did_not_take_its_stop_says_so() {
+        let (fly, _, p) = provider();
+        fly.answer(200, machine("started", json!([])));
+        fly.answer(500, json!({}));
+        fly.answer(200, machine("started", json!([])));
+        let id = MachineId("148e21ea7e5089".to_owned());
+        assert_eq!(p.leave(&id, "run1-linux").await, Err(ProviderError::NotStopped(id)));
+    }
+
+    /// #461: a spare that still stops is passed over for one that is ready, with no wait.
+    #[tokio::test]
+    async fn a_job_takes_a_spare_that_has_stopped_before_one_that_still_runs() {
+        let (fly, _, p) = provider();
+        let p = p.with_spares(2);
+        fly.answer(200, json!([spare(0, "started", "old")]));
+        fly.answer(200, json!([spare(1, "stopped", "old")]));
+        fly.answer(200, json!({}));
+        fly.answer(200, json!({}));
+        assert_eq!(p.start(&job()).await, Ok(MachineId("4d891de2f66581".to_owned())));
+        assert!(!paths(&fly).iter().any(|p| p.contains("/wait")), "{:?}", paths(&fly));
+        let spares = p.spares.as_ref().expect("spares");
+        assert_eq!(spares.take(SPARE_POOL).map(|t| t.n), Some(0), "the other is free");
+    }
+
+    /// #461: after a deploy a spare can run a job of the mek before. Nobody waits 15 s for that.
+    #[tokio::test]
+    async fn a_running_spare_of_an_earlier_mek_is_not_waited_for() {
+        let (fly, _, p) = provider();
+        let p = p.with_spares(1);
+        fly.answer(200, json!([spare(0, "started", "old")]));
+        fly.answer(200, json!({ "id": "148e21ea7e5089", "state": "created" }));
+        assert_eq!(p.start(&job()).await, Ok(MachineId("148e21ea7e5089".to_owned())));
+        assert_eq!(paths(&fly).len(), 2, "{:?}", paths(&fly));
+    }
+
+    /// When every spare still stops, the job waits for one that had a job of this mek's rather than boot a new machine.
+    #[tokio::test]
+    async fn a_job_waits_for_a_spare_whose_last_job_has_just_ended() {
+        let (fly, _, p) = provider();
+        let p = p.with_spares(1);
+        let spares = p.spares.as_ref().expect("spares");
+        let taken = spares.take(SPARE_POOL).expect("free");
+        spares.placed(&taken, "4d891de2f66580");
+        spares.release(&taken, false);
+        fly.answer(200, spare(0, "stopping", "old"));
+        fly.answer(200, spare(0, "stopping", "old"));
+        fly.answer(200, json!({ "ok": true }));
+        fly.answer(200, json!({}));
+        fly.answer(200, json!({}));
+        assert_eq!(p.start(&job()).await, Ok(MachineId("4d891de2f66580".to_owned())));
+        assert_eq!(creates(&fly), 0);
+        assert!(paths(&fly)[2].contains("/wait?state=stopped&timeout=15"), "{:?}", paths(&fly));
+    }
+
+    /// #461: Fly calls the machine stopped and refuses its start a few times more.
+    #[tokio::test(start_paused = true)]
+    async fn a_seated_start_is_made_again_while_fly_settles_the_stop() {
+        let Seated { fly, p, slots: _slots, board: _board, id } = seated_slot();
+        fly.answer(200, json!({}));
+        fly.answer(412, json!({}));
+        for _ in 0..2 {
+            fly.answer(200, json!({ "ok": true }));
+            fly.answer(412, json!({}));
+        }
+        fly.answer(200, json!({ "ok": true }));
+        fly.answer(200, json!({}));
+        let began = tokio::time::Instant::now();
+        assert_eq!(p.start_seated(&id, "01HMVX", &job()).await, Ok(id.clone()));
+        assert_eq!(began.elapsed(), SETTLE_PAUSE * 2, "the first try again is at once");
+
+        // It ends: the job goes elsewhere.
+        fly.answer(200, json!({}));
+        fly.answer(412, json!({}));
+        for _ in 0..SETTLE_TRIES {
+            fly.answer(200, json!({ "ok": true }));
+            fly.answer(412, json!({}));
+        }
+        assert!(matches!(p.start_seated(&id, "01HMVX", &job()).await, Err(ProviderError::Refused(_))));
+    }
+
     /// What `f` gives if it needn't wait.
     fn futures_now<F: Future>(f: std::pin::Pin<&mut F>) -> Option<F::Output> {
         match f.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
@@ -2301,7 +2474,7 @@ mod tests {
         assert_eq!(p.start(&needing("job7")).await, Ok(MachineId("5683d920b1e08e".to_owned())));
         assert_eq!(creates(&fly), 0, "no spare and no clean machine: {:?}", lock(&fly.sent));
         let waits: Vec<String> = lock(&fly.sent).iter().filter(|s| s.1.contains("/wait?")).map(|s| s.1.clone()).collect();
-        assert!(waits[0].contains("timeout=60"), "{waits:?}");
+        assert!(waits[0].contains("timeout=25"), "{waits:?}");
         assert!(slots.take("o/r").is_none(), "the job holds the slot");
     }
 

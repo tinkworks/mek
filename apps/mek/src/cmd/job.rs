@@ -144,9 +144,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            let report =
-                Report { ending: Ending::Broken, exit: None, summary: format!("{e:#}"), phases, parts: None, output_base: output_base() };
-            return mek.report(&report).await;
+            return mek.report(&broken(format!("{e:#}"), phases, &host)).await;
         }
     };
 
@@ -170,9 +168,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             Ok(proxy) => Some(proxy),
             Err(e) => {
                 let summary = format!("the remote cache's proxy didn't start: {e:#}");
-                return mek
-                    .report(&Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base() })
-                    .await;
+                return mek.report(&broken(summary, phases, &host)).await;
             }
         },
         None => None,
@@ -188,7 +184,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     phases.run_ms = ms(running.elapsed());
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
-    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base() }).await
+    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&host) }).await
 }
 
 /// Hands the source in `src`, the home and, on a slot, its cache to the job's user; `root` is where a job with a handoff has
@@ -200,6 +196,7 @@ fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&P
     host.hand_over(dir, home)?;
     if let Some(root) = root {
         host.give(root)?;
+        handoff::toolchains(root)?;
     }
     let Some(cache) = slot else { return Ok(String::new()) };
     let note = host.ready_cache(&cache, spec)?;
@@ -207,9 +204,18 @@ fn hand_to_job(spec: &Spec, src: &Path, dir: &Path, home: &Path, root: Option<&P
     Ok(note)
 }
 
-/// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume.
-fn output_base() -> Option<bool> {
-    job_cache().map(|cache| room::has_output_base(&cache))
+/// The report of a job that couldn't run its command, and why.
+fn broken(summary: String, phases: Phases, host: &Host) -> Report {
+    Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(host) }
+}
+
+/// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume. What the job's commands
+/// left running there, such as Bazel's server, is ended first: the slot's next job waits until the machine has stopped, and
+/// a process with files open on the volume can hold up its unmount (#461).
+fn output_base(host: &Host) -> Option<bool> {
+    let cache = job_cache()?;
+    host.end_job_processes();
+    Some(room::has_output_base(&cache))
 }
 
 /// Runs what the job asks for, its command or its [`parts`]: how it ended, and how each part did.
@@ -1213,7 +1219,7 @@ impl Host {
         };
         let made = room::make_room(cache, &room::ladder(reads), need, build, &mut || room::space(cache))?;
         let note = made.map_or_default(|m| m.line());
-        let rustup = cache.join("rustup");
+        let rustup = cache.join(TOOLCHAINS);
         let seeded = match std::env::var_os("RUSTUP_HOME").map(PathBuf::from) {
             Some(image) if image.is_dir() && !rustup.exists() => {
                 copy_tree(&image, &rustup)?;
@@ -1243,6 +1249,9 @@ impl Host {
         Ok(())
     }
 }
+
+/// The directory on a slot's volume that is the job's `RUSTUP_HOME`.
+const TOOLCHAINS: &str = "rustup";
 
 /// The directory on a slot's volume that is the job's `~/.cache` ([`Host::keep_home_cache`]).
 const HOME_CACHE: &str = "home-cache";
@@ -1323,7 +1332,7 @@ fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&
         let bin = cache.join("cargo/bin").display().to_string();
         env.push(("CARGO_HOME".to_owned(), cache.join("cargo").display().to_string()));
         env.push(("CARGO_TARGET_DIR".to_owned(), cache.join("target").display().to_string()));
-        env.push(("RUSTUP_HOME".to_owned(), cache.join("rustup").display().to_string()));
+        env.push(("RUSTUP_HOME".to_owned(), cache.join(TOOLCHAINS).display().to_string()));
         env.push(("PATH".to_owned(), path.map_or_else(|| bin.clone(), |p| format!("{bin}:{p}"))));
     } else {
         env.push(("CARGO_HOME".to_owned(), home.join(".cargo").display().to_string()));

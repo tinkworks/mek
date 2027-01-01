@@ -41,16 +41,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
-/// A wait on a machine job: its id, when the wait began, where its answer goes, and what the machine did.
-type Waiting = std::pin::Pin<
-    Box<dyn std::future::Future<Output = (JobId, Instant, oneshot::Sender<Result<Value, String>>, Result<Done, String>)> + Send>,
->;
+/// Where the answer to a wait goes.
+type Reply = oneshot::Sender<Result<Value, String>>;
 
-/// A wait on an `actions()` job: its id, when the wait began, where its answer goes, and the run's answer. It borrows
-/// the run's context, so it lives in the run's loop.
-type Polling<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = (JobId, Instant, oneshot::Sender<Result<Value, String>>, Result<Answer, Error>)> + Send + 'a>,
->;
+/// A wait on a machine job: its id, when the wait began, where its answer goes, and what the machine did.
+type Waiting = std::pin::Pin<Box<dyn Future<Output = (JobId, Instant, Reply, Result<Done, String>)> + Send>>;
+
+/// A wait on a job of a [`SLOW`] function: its id, when the wait began, and its answer. It borrows the run's context, so it
+/// lives in the run's loop.
+type Polling<'a> = std::pin::Pin<Box<dyn Future<Output = (JobId, Instant, Result<Answer, Error>)> + Send + 'a>>;
+
+/// The functions without a machine that wait for something else: a GitHub run, or their turn to parse.
+const SLOW: &[&str] = &["a11yLint", "actions", "nagz"];
 
 /// mek's version, one of a job's inputs: its tools, and the words of its answers, are fixed by it.
 const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1398,6 +1400,8 @@ struct Ran {
     failure: Option<Error>,
     /// Machine jobs on their way, by job: started when the call is made, so a program's calls run at once.
     machines: BTreeMap<JobId, tokio::task::JoinHandle<Result<Done, String>>>,
+    /// Who waits for each job of a `SLOW` function that is being done.
+    replies: BTreeMap<JobId, Vec<Reply>>,
     /// The machines `together()`'s checks share.
     groups: Vec<together::Group>,
     /// The builds a partitioned `test()`'s shares wait for, by [`archive::key`] (#407).
@@ -1438,7 +1442,7 @@ impl Context<'_> {
         // Machine jobs being waited on: their waits answer as each machine reports, while the loop goes on
         // with other calls, so a quick job's answer (and its check) never queues behind a machine.
         let mut waiting: FuturesUnordered<Waiting> = FuturesUnordered::new();
-        // `actions()` runs being waited on, the same way: a GitHub run takes minutes.
+        // The jobs of `SLOW` functions being waited on, the same way.
         let mut polling: FuturesUnordered<Polling<'_>> = FuturesUnordered::new();
         // One call at a time otherwise: none of the others needs a machine.
         let outcome = loop {
@@ -1448,10 +1452,17 @@ impl Context<'_> {
                 Some((id, started, reply, done)) = waiting.next(), if !waiting.is_empty() => {
                     let _ = reply.send(self.machine_done(id, started, done, &mut ran).await);
                 }
-                Some((id, started, reply, answer)) = polling.next(), if !polling.is_empty() => {
+                Some((id, started, answer)) = polling.next(), if !polling.is_empty() => {
                     let Some(job) = ran.jobs.get(&id).cloned() else { continue };
                     self.count(started, &mut ran);
-                    let _ = reply.send(self.conclude(Some(id), &job, answer, &mut ran).await);
+                    match self.conclude(&job, answer, &mut ran).await {
+                        Some(value) => {
+                            for reply in ran.replies.remove(&id).unwrap_or_default() {
+                                let _ = reply.send(value.clone());
+                            }
+                        }
+                        None => self.poll(id, &ran, &mut polling),
+                    }
                 }
                 outcome = &mut running => break outcome,
             }
@@ -1816,14 +1827,17 @@ impl Context<'_> {
                 let _ = reply.send(self.together(arguments.as_ref(), ran).await);
             }
             Request::Wait { job: Some(id), reply }
-                if ran.jobs.get(&id).is_some_and(|job| job.function == "actions" && job.answer.is_none() && !self.idle(job)) =>
+                if ran
+                    .jobs
+                    .get(&id)
+                    .is_some_and(|job| SLOW.contains(&job.function.as_str()) && job.answer.is_none() && !self.idle(job)) =>
             {
-                let Some(job) = ran.jobs.get(&id).cloned() else { return };
-                let started = self.clock.now();
-                polling.push(Box::pin(async move {
-                    let answer = self.actions(&job).await;
-                    (id, started, reply, answer)
-                }));
+                // The program may wait for the same job twice: one answer does for both.
+                let replies = ran.replies.entry(id).or_default();
+                replies.push(reply);
+                if replies.len() == 1 {
+                    self.poll(id, ran, polling);
+                }
             }
             Request::Wait { job: Some(id), reply }
                 if ran.jobs.get(&id).is_some_and(|job| job.answer.is_none() && !self.idle(job)) && ran.machines.contains_key(&id) =>
@@ -1846,7 +1860,31 @@ impl Context<'_> {
         let Some(job) = ran.jobs.get(&id).cloned() else { return Err(MEK_FAILED.to_owned()) };
         let answer = masked_answer(&job.function, done).await.map_err(Error::Runs);
         self.count(started, ran);
-        self.conclude(Some(id), &job, answer, ran).await
+        match self.conclude(&job, answer, ran).await {
+            Some(value) => value,
+            None => self.wait(Some(id), ran).await,
+        }
+    }
+
+    /// Does the job of a [`SLOW`] function beside the run's loop.
+    fn poll<'s>(&'s self, id: JobId, ran: &Ran, polling: &mut FuturesUnordered<Polling<'s>>) {
+        let Some(job) = ran.jobs.get(&id).cloned() else { return };
+        let started = self.clock.now();
+        polling.push(Box::pin(async move { (id, started, self.slow(&job).await) }));
+    }
+
+    /// The answer of a job of a [`SLOW`] function.
+    async fn slow(&self, job: &Job) -> Result<Answer, Error> {
+        match job.function.as_str() {
+            "a11yLint" => self.a11y_lint(job).await,
+            "actions" => self.actions(job).await,
+            _ => self.nagz(job).await,
+        }
+    }
+
+    /// Whether the run's files go before the repository's other ones: a change of its own, or its merge queue's.
+    pub(crate) fn goes_first(&self) -> bool {
+        self.own || self.change["mergeGroup"] == true
     }
 
     /// Counts one computed job that took from `started` until now.
@@ -2093,14 +2131,12 @@ impl Context<'_> {
         } else {
             let started = self.clock.now();
             let answer = match job.function.as_str() {
-                "a11yLint" => self.a11y_lint(&job).await,
+                f if SLOW.contains(&f) => self.slow(&job).await,
                 "lockRules" => self.lock_rules(&job).await,
                 "plan" => self.plan(&job).await,
                 "repoRules" => self.repo_rules().await,
-                "nagz" => self.nagz(&job).await,
                 "provenance" => self.provenance().await,
                 "release" => self.release(&job).await,
-                "actions" => self.actions(&job).await,
                 f if commands::is_machine(f) => match ran.machines.remove(&job.id) {
                     Some(running) => {
                         let done = running.await.unwrap_or_else(|e| Err(format!("the machine's task ended: {e}")));
@@ -2113,11 +2149,15 @@ impl Context<'_> {
             self.count(started, ran);
             answer
         };
-        self.conclude(id, &job, answer, ran).await
+        match self.conclude(&job, answer, ran).await {
+            Some(value) => value,
+            None => Box::pin(self.wait(id, ran)).await,
+        }
     }
 
-    /// Stores `job`'s answer and gives the program its value; "no answer" on a first attempt starts a second.
-    async fn conclude(&self, id: Option<JobId>, job: &Job, answer: Result<Answer, Error>, ran: &mut Ran) -> Result<Value, String> {
+    /// Stores `job`'s answer and gives the program its value; "no answer" on a first attempt starts a second, which is to be
+    /// waited for: `None`.
+    async fn conclude(&self, job: &Job, answer: Result<Answer, Error>, ran: &mut Ran) -> Option<Result<Value, String>> {
         let done = match answer {
             Ok(answer) => self.store.finish(self.held, job.id, job.attempt, &answer).await.map_err(Error::Runs),
             Err(error) => Err(error),
@@ -2131,17 +2171,17 @@ impl Context<'_> {
                     ran.machines.insert(again.id, running);
                 }
                 ran.jobs.insert(again.id, again);
-                Box::pin(self.wait(id, ran)).await
+                None
             }
             Ok(job) => {
                 let value = job.answer.as_ref().map_or(Value::Null, |answer| amounts::for_program(&answer.value));
                 self.report_ended(&job, ran).await;
                 ran.jobs.insert(job.id, job);
-                Ok(value)
+                Some(Ok(value))
             }
             Err(error) => {
                 ran.failure.get_or_insert(error);
-                Err(MEK_FAILED.to_owned())
+                Some(Err(MEK_FAILED.to_owned()))
             }
         }
     }
@@ -2790,20 +2830,19 @@ impl Context<'_> {
         if links.len() > crate::nagz::MAX_LINKS {
             return failed(format!("The merge has over {} symbolic links, more than mek follows.", crate::nagz::MAX_LINKS));
         }
-        // One parse at a time with `a11yLint()`'s, held until this one ends.
-        let turn = crate::rune_lint::turn().await;
         // Whether the mirror failed, which says nothing of the code.
         let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let broke = Arc::clone(&unread);
-        let running = crate::parser::Running::default();
-        let _ends = running.ends_with_run();
-        let work = tokio::task::spawn_blocking(move || -> Result<Answer, crate::parser::Unjudged> {
-            let _turn = turn;
+        let lint = move |running: &crate::parser::Running| -> Result<Answer, crate::parser::Unjudged> {
+            let mut reading = mirror.reading().map_err(|error| {
+                broke.store(true, std::sync::atomic::Ordering::Relaxed);
+                format!("the mirror couldn't read the files: {error}")
+            })?;
             // Every byte read for this call, held files read later too, counts towards one limit.
             let mut total = 0usize;
             let mut read = |wanted: &[(String, String)]| -> Result<Vec<Vec<u8>>, String> {
                 let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
-                let blobs = mirror.blobs(&ids, MAX_TEXT).map_err(|error| {
+                let blobs = reading.blobs(&ids, MAX_TEXT).map_err(|error| {
                     broke.store(true, std::sync::atomic::Ordering::Relaxed);
                     format!("the mirror couldn't read the files: {error}")
                 })?;
@@ -2839,16 +2878,15 @@ impl Context<'_> {
                     paths.iter().filter_map(|path| ids.get(path).map(|id| (path.clone(), id.clone()))).collect();
                 read(&wanted)
             };
-            crate::parser::nagz(&running, merge, &mut load, allow)
-        });
-        let done = work.await;
+            crate::parser::nagz(running, merge, &mut load, allow)
+        };
+        let done = crate::parser::in_turn(self.github.repository_name(), self.goes_first(), lint).await;
         let unread = unread.load(std::sync::atomic::Ordering::Relaxed);
         match done {
-            Ok(Err(crate::parser::Unjudged::Files(why))) if !unread => failed(why),
-            Ok(Ok(answer)) if !unread => Ok(answer),
-            Ok(Err(crate::parser::Unjudged::Files(why) | crate::parser::Unjudged::Stopped(why))) => unanswered("Not linted", &why),
-            Ok(Ok(_)) => unanswered("Not linted", "the mirror couldn't read every file"),
-            Err(_) => unanswered("Not linted", "mek's nagz run stopped"),
+            Err(crate::parser::Unjudged::Files(why)) if !unread => failed(why),
+            Ok(answer) if !unread => Ok(answer),
+            Err(crate::parser::Unjudged::Files(why) | crate::parser::Unjudged::Stopped(why)) => unanswered("Not linted", &why),
+            Ok(_) => unanswered("Not linted", "the mirror couldn't read every file"),
         }
     }
 

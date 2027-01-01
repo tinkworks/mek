@@ -132,6 +132,11 @@ impl Mek {
         self.server.as_deref().map_err(|why| Error::Usage(why.clone()))
     }
 
+    /// Whether `MEK_TOKEN` is set, which wins over `mek auth login`'s.
+    pub(crate) fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
     /// Its token, or what to do without one.
     pub(crate) fn token(&self) -> Result<&MekToken, Error> {
         self.token.as_ref().ok_or_else(|| Error::SignIn {

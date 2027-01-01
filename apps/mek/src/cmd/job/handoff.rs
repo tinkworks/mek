@@ -38,6 +38,27 @@ pub(super) fn placed(spec: &Spec, src: &Path, slot: Option<&Path>) -> anyhow::Re
     Ok(())
 }
 
+/// Gives a machine with no slot the image's toolchains at the path a slot has them, `<root>/rustup`, by a link to
+/// `RUSTUP_HOME`: a test of an archive built on a slot has `env!("CARGO")` compiled in as the slot's. What the job's
+/// `prepare` installs is there too. A machine without the link runs no share: that test would fail as the repository's.
+pub(super) fn toolchains(root: &Path) -> anyhow::Result<()> {
+    std::env::var_os("RUSTUP_HOME").map(PathBuf::from).filter(|image| image.is_dir()).map_or(Ok(()), |image| link(&image, root))
+}
+
+#[cfg(unix)]
+fn link(image: &Path, root: &Path) -> anyhow::Result<()> {
+    let at = root.join(super::TOOLCHAINS);
+    match std::os::unix::fs::symlink(image, &at) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::read_link(&at).is_ok_and(|to| to == image) => Ok(()),
+        linked => linked.with_context(|| format!("{HANDOFF_FAILED}: linking {} to the image's toolchains", at.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn link(_: &Path, _: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// Where the handoff's file is in the job's home, or why its path is no good.
 fn file(h: &Handoff, home: &Path) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(inside(&h.path), "`{}` isn't a path inside the job's home", h.path);
@@ -199,6 +220,23 @@ mod tests {
         assert!(fits(&old, "/cache/src", slot).is_err());
         let none = Spec { handoff: None, ..old };
         assert_eq!((root(&none, None), fits(&none, "/work/src", slot)), (None, Ok(())), "any other job is as it was");
+    }
+
+    /// The toolchains are where a slot has them, also those installed after the link, and a second job finds the link made.
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_with_no_slot_has_the_toolchains_at_the_slots_path() {
+        let scratch = mek_testkit::Scratch::new("job-handoff-toolchains");
+        let (image, root) = (scratch.join("opt"), scratch.join("cache"));
+        for dir in [&image, &root] {
+            std::fs::create_dir_all(dir).expect("a directory");
+        }
+        link(&image, &root).expect("linked");
+        link(&image, &root).expect("linked already");
+        std::fs::write(image.join("cargo"), "installed later").expect("a toolchain");
+        assert_eq!(std::fs::read_to_string(root.join("rustup/cargo")).expect("through the link"), "installed later");
+        let elsewhere = link(&scratch.join("other"), &root).expect_err("another image's");
+        assert!(elsewhere.to_string().starts_with(HANDOFF_FAILED), "mek runs the call without a handoff then: {elsewhere}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

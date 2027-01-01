@@ -5,7 +5,7 @@
 
 use crate::backend::{Backend, BoxFut};
 use crate::budget::Budget;
-use crate::error::Error;
+use crate::error::{Error, why_unreachable};
 use crate::host::{Host, Repository};
 use crate::model::{Check, Checks, Filter, Job, Layer, Quota, Run, Runs, Stack, State, Verdict};
 use crate::text::Text;
@@ -178,15 +178,10 @@ impl GitHub {
     }
 
     fn unreachable(&self, what: &'static str, error: &mek_client::Error) -> Error {
-        let why = match error {
-            mek_client::Error::TooLarge(bytes) => return Error::TooMuch { what, limit: format!("{} MB", bytes >> 20) },
-            mek_client::Error::Timeout(after) => format!("nothing within {} s", after.as_secs()),
-            // Its own text can hold the URL, and a log's URL is a password for that log.
-            mek_client::Error::Url(..) => "not a URL".to_owned(),
-            mek_client::Error::Request(e) => std::error::Error::source(e).map_or_else(|| "no connection".to_owned(), ToString::to_string),
-            other => other.to_string(),
-        };
-        Error::Unreachable { what, host: self.host.clone(), why }
+        if let mek_client::Error::TooLarge(bytes) = error {
+            return Error::TooMuch { what, limit: format!("{} MB", bytes >> 20) };
+        }
+        Error::Unreachable { what, host: self.host.clone(), why: why_unreachable(error) }
     }
 
     fn judge(&self, what: &'static str, ours: bool, answer: Response) -> Result<Response, Error> {

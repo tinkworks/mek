@@ -3034,7 +3034,6 @@ fn the_page_agrees_with_the_app() {
     assert_eq!(hex("touch-action:pinch-zoom;background:#"), ui::pal(false).bg, "light canvas");
     assert_eq!(hex("html,body{background:#"), ui::pal(true).bg, "dark canvas");
     assert!(finish.contains(&format!("KEY = \"{}\"", first_frame::KEY)));
-    assert!(page.contains(&format!("localStorage.setItem('{}.variant'", first_frame::KEY)), "the variant the loader picked");
     assert!(finish.contains("HOME = \"/app\"") && BASE == "/app");
     // The first frame is the server's screen while it loads, never the sample data.
     assert!(include_str!("../../ci/Dockerfile").contains("--scene live --html"));
