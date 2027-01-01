@@ -116,10 +116,11 @@ pub(crate) struct Plan {
     pub build: Spec,
     /// This share's tests, from the archive.
     pub run: Spec,
-    /// This share's call as one command that builds and runs, with the warm slot it may take: what runs when the
-    /// archive could not be handed over (the store refused it, or it is over the limit).
+    /// This share's call as one command that builds and runs: what runs when the archive could not be handed over (the
+    /// store refused it, it is over the limit, or a machine's disk filled).
     pub fallback: Spec,
-    pub fallback_pool: Option<Pool>,
+    /// The warm slot that the build and the fallback may take: one kind, as they compile the same. A share takes none.
+    pub pool: Option<Pool>,
     /// A signed `HEAD` of the archive's object (a secret).
     pub head: String,
     /// Makes the build's and the share's source tokens as each starts.
@@ -205,9 +206,8 @@ pub(crate) fn dispatch(
             let settled = Arc::new(tokio::sync::Mutex::new(false));
             builds.settled.insert(plan.key.clone(), settled.clone());
             let settle = (machines.clone(), tenant.clone(), size, plan.build.clone(), settled);
-            // On a clean machine, as the shares: both must see the source and `target/` where the build did.
             let (machines, presence, head, tenant, job) = (machines.clone(), presence.clone(), plan.head, tenant.clone(), job.clone());
-            let (build_spec, mint) = (plan.build, plan.mint.clone());
+            let (build_spec, pool, mint) = (plan.build, plan.pool.clone(), plan.mint.clone());
             let running = tokio::spawn(async move {
                 // A restart in the middle of a run finds the archive its earlier start put. A store that can't say is
                 // no store that has it: the build runs.
@@ -217,7 +217,7 @@ pub(crate) fn dispatch(
                     settle_earlier(&settle.0, &settle.1, settle.2, &settle.3, &settle.4);
                     return Ok(None);
                 }
-                machines.run(tenant, None, job, size, minted(build_spec, &mint).await?).await.map(Some)
+                machines.run(tenant, pool, job, size, minted(build_spec, &mint).await?).await.map(Some)
             });
             let build: Build =
                 async move { running.await.unwrap_or_else(|e| Err(format!("the build's task ended: {e}"))) }.boxed().shared();
@@ -226,7 +226,7 @@ pub(crate) fn dispatch(
         }
     };
     let machines = machines.clone();
-    let (run, fallback, fallback_pool, mint) = (plan.run, plan.fallback, plan.fallback_pool, plan.mint);
+    let (run, fallback, pool, mint) = (plan.run, plan.fallback, plan.pool, plan.mint);
     let mut alive = builds.alive.subscribe();
     tokio::spawn(async move {
         let built = tokio::select! {
@@ -244,13 +244,14 @@ pub(crate) fn dispatch(
             other => other,
         };
         let mut done = if built.as_ref().is_some_and(no_handoff) {
-            own(fallback, fallback_pool).await?
+            own(fallback, pool).await?
         } else {
             if alive.has_changed().is_err() {
                 return Err("the run ended before this share started".to_owned());
             }
+            // No slot: nothing of a kept `target/` is any use to it, and the archive's would go over it.
             let done = own(run, None).await?;
-            if no_handoff(&done) { own(fallback, fallback_pool).await? } else { done }
+            if no_handoff(&done) { own(fallback, pool).await? } else { done }
         };
         if owner {
             fold(&mut done, built.as_ref());
@@ -384,7 +385,7 @@ mod tests {
             build: spec(true),
             run: spec(false),
             fallback: Spec { handoff: None, ..spec(false) },
-            fallback_pool: None,
+            pool: None,
             head: "https://x/h".to_owned(),
             mint,
         }
@@ -451,6 +452,7 @@ mod tests {
             handoff: Some(Handoff {
                 key: "k".to_owned(),
                 path: "a".to_owned(),
+                root: None,
                 get: (!put).then(|| "https://x/g".to_owned()),
                 put: put.then(|| "https://x/p".to_owned()),
             }),
