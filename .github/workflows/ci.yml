@@ -3,7 +3,7 @@ name: CI
 # every other run, which keeps GitHub's own name.
 run-name: "${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}"
 
-# Four jobs: `rust` (the tests), `lint` (format, clippy, docs), `policy` (what needs no compiling) and `ci`, the one
+# Four jobs: `rust` (the tests, in two halves), `lint` (format, clippy, docs), `policy` (what needs no compiling) and `ci`, the one
 # to require. What was cut from the template, and what to run by hand instead: docs/ci.md.
 #
 # This runs a stranger's code on every pull request from a fork, so it uses no secret, no
@@ -49,8 +49,17 @@ env:
 
 jobs:
   # Job ids are the names of checks in ci-verdict.toml: `ci` compares what they did with the plan.
+  #
+  # Two runners, each with half of the tests. Each compiles mek's crates, and nobody waits for the second time
+  # (docs/ci.md). Both are called `rust`: mek's bisect starts the job that failed by its name. GitHub would add the
+  # half to a name without an expression.
   rust:
+    name: ${{ matrix.half && 'rust' }}
     if: ${{ inputs.job != 'policy' && inputs.job != 'lint' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -86,30 +95,37 @@ jobs:
         if: steps.plan.outputs.rust == 'true'
         # A test may be newer than the commit: then none runs, and that passes.
         run: |
-          only=()
-          if [[ -n "$TEST" ]]; then only=(-E "$TEST" --no-tests=pass); fi
+          only=(--partition "hash:$HALF/2")
+          if [[ -n "$TEST" ]]; then only+=(-E "$TEST" --no-tests=pass); fi
           scripts/leak-check.sh scripts/ci/ci-setup.sh recover -- cargo nextest run --locked --workspace \
             --features mek/full --cargo-profile ci --profile ci "${only[@]}"
         env:
           TEST: ${{ inputs.test }}
+          HALF: ${{ matrix.half }}
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
       - name: Data layer on real Postgres and Valkey
         if: steps.plan.outputs.rust == 'true'
         run: |
           scripts/ci/services.sh wait
-          only=(-E 'binary(e2e) & test(/postgres|valkey|on_test_backend/)')
-          if [[ -n "$TEST" ]]; then only=(-E "binary(e2e) & ($TEST)" --no-tests=pass); fi
+          only=(--partition "hash:$HALF/2")
+          if [[ -n "$TEST" ]]; then
+            only+=(-E "binary(e2e) & ($TEST)" --no-tests=pass)
+          else
+            only+=(-E 'binary(e2e) & test(/postgres|valkey|on_test_backend/)')
+          fi
           cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci "${only[@]}"
         env:
           TEST: ${{ inputs.test }}
+          HALF: ${{ matrix.half }}
           MEK_TEST_DATABASE_URL: postgres://mek:mek@localhost:5417/mek?sslmode=disable
           MEK_TEST_VALKEY_URL: redis://localhost:6379/0
           # The crash model of the runs: one seed on a pull request, all of them on main and by hand.
           MEK_TEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '' }}
-      # The test that needs tlala, already built with the others (docs/verification/provenance.md).
+      # The test that needs tlala, already built with the others (docs/verification/provenance.md). In the second half: the
+      # first has loom.
       - name: The provenance log's runs against its spec
-        if: steps.plan.outputs.rust == 'true' && !inputs.test
+        if: matrix.half == 2 && steps.plan.outputs.rust == 'true' && !inputs.test
         run: |
           tlala=$(scripts/ci/pinned-binary.sh tinkworks/tlala)
           TLALA="$tlala" cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci \
@@ -120,22 +136,23 @@ jobs:
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
       - name: loom
-        if: steps.plan.outputs.rust == 'true' && steps.plan.outputs.loom == 'true' && !inputs.test
+        if: matrix.half == 1 && steps.plan.outputs.rust == 'true' && steps.plan.outputs.loom == 'true' && !inputs.test
         run: scripts/verify.sh --require loom
-      # Only main saves, so a stranger's pull request never fills a cache that main reads.
-      - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
+      # Only main saves, so a stranger's pull request never fills a cache that main reads. The first half, which also built
+      # loom's dependencies.
+      - if: matrix.half == 1 && github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
       # Leaves the dependencies' artifacts only: mek's own crates and what docs and tests wrote go.
-      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+      - if: matrix.half == 1 && github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         run: |
           cargo clean --workspace --profile ci
           cargo clean --workspace --target-dir target/loom
           rm -rf target/doc target/tmp target/nextest target/loom/tmp
           du -sh target
-      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+      - if: matrix.half == 1 && github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.setup.outputs.deps-path }}
