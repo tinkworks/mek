@@ -4,7 +4,7 @@
 use crate::{
     Answer, Below, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, MAX_AT_HEAD,
     MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen, Store,
-    Times, Timing, check_note, is_advisory, no_such_job, nothing_to_take_back, shown, verdict,
+    Times, Timing, Trace, check_note, is_advisory, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -447,6 +447,30 @@ impl PgStore {
         let set = c.execute("UPDATE mek_run SET timing = $2 WHERE id = $1 AND timing IS NULL", &[&run, &value]).await.map_err(err)?;
         Ok(set > 0)
     }
+
+    async fn record_run_trace(&self, run: RunId, trace: &Trace) -> Result<i32, Error> {
+        let trace = stored_trace(trace)?;
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(err)?;
+        // Two meks that say theirs at once get a number each.
+        let known = tx.query_opt("SELECT 1 FROM mek_run WHERE id = $1 FOR UPDATE", &[&run]).await.map_err(err)?;
+        known.ok_or_else(|| no_such_run(run))?;
+        let same = "SELECT attempt FROM mek_run_trace WHERE run_id = $1 AND trace = $2";
+        if let Some(row) = tx.query_opt(same, &[&run, &trace]).await.map_err(err)? {
+            return Ok(row.get(0));
+        }
+        let add = "INSERT INTO mek_run_trace (run_id, attempt, trace)
+                   SELECT $1, coalesce(max(attempt), 0) + 1, $2 FROM mek_run_trace WHERE run_id = $1 RETURNING attempt";
+        let attempt = tx.query_one(add, &[&run, &trace]).await.map_err(err)?.get(0);
+        tx.commit().await.map_err(err)?;
+        Ok(attempt)
+    }
+
+    async fn run_traces(&self, run: RunId) -> Result<Vec<Trace>, Error> {
+        let all = "SELECT trace FROM mek_run_trace WHERE run_id = $1 ORDER BY attempt";
+        let rows = self.client().await?.query(all, &[&run]).await.map_err(err)?;
+        Ok(rows.iter().filter_map(|row| Trace::from_json(&row.get(0))).collect())
+    }
 }
 
 impl Store for PgStore {
@@ -529,6 +553,14 @@ impl Store for PgStore {
 
     fn record_timing(&self, run: RunId, timing: Timing) -> BoxFut<'_, Result<bool, Error>> {
         Box::pin(self.record_timing_run(run, timing))
+    }
+
+    fn record_trace<'a>(&'a self, run: RunId, trace: &'a Trace) -> BoxFut<'a, Result<i32, Error>> {
+        Box::pin(self.record_run_trace(run, trace))
+    }
+
+    fn traces(&self, run: RunId) -> BoxFut<'_, Result<Vec<Trace>, Error>> {
+        Box::pin(self.run_traces(run))
     }
 
     fn note_started<'a>(&'a self, held: Held, job: JobId, attempt: i16, note: &'a str) -> BoxFut<'a, Result<String, Error>> {

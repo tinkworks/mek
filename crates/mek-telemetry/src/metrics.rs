@@ -44,6 +44,8 @@ pub enum Part {
 }
 
 impl Part {
+    pub const ALL: &[Part] = &[Part::Queue, Part::Plan, Part::Jobs, Part::Checks];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Part::Queue => "queue",
@@ -52,17 +54,18 @@ impl Part {
             Part::Checks => "checks",
         }
     }
-
-    /// The part named `name`, as [`Part::as_str`] writes it.
-    pub fn from_name(name: &str) -> Option<Part> {
-        [Part::Queue, Part::Plan, Part::Jobs, Part::Checks].into_iter().find(|p| p.as_str() == name)
-    }
 }
 
 /// A span of a run's trace that has children. Bounded: span names are mek's own, never a path or an id.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct SpanLabels {
     pub span: String,
+}
+
+/// A span of a run's trace, by its name: bounded as [`SpanLabels`].
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct NameLabels {
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -92,6 +95,11 @@ fn verdict_histogram() -> Histogram {
     Histogram::new([0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0])
 }
 
+/// Buckets for a span of a run's trace, from one request to jobs that wait for a machine: 1 ms … ~9 min.
+fn span_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(0.001, 2.0, 20))
+}
+
 /// A non-negative duration in seconds.
 fn seconds(millis: i64) -> f64 {
     millis.max(0) as f64 / 1000.0
@@ -107,6 +115,7 @@ pub struct Metrics {
     pub run: Histogram,
     pub job_compute: Histogram,
     pub verdict_part: Family<PartLabels, Histogram>,
+    pub span: Family<NameLabels, Histogram>,
     pub unattributed: Family<SpanLabels, Histogram>,
     pub queue_verdict: Histogram,
     pub queue_run: Histogram,
@@ -142,6 +151,8 @@ impl Metrics {
             "A part of push to verdict, by part: queue, plan, jobs, checks",
             verdict_part.clone(),
         );
+        let span = Family::<NameLabels, Histogram>::new_with_constructor(span_histogram as fn() -> Histogram);
+        root.register("span_seconds", "A span of a run's trace, by name (#190)", span.clone());
         let unattributed = Family::<SpanLabels, Histogram>::new_with_constructor(latency_histogram as fn() -> Histogram);
         root.register(
             "unattributed_seconds",
@@ -172,6 +183,7 @@ impl Metrics {
             run,
             job_compute,
             verdict_part,
+            span,
             unattributed,
             queue_verdict,
             queue_run,
@@ -213,6 +225,11 @@ impl Metrics {
     /// Records the GitHub API requests of the look that posted a verdict. `kind` is `pull` or `group`.
     pub fn observe_api_calls(&self, kind: &str, calls: i64) {
         self.api_calls.get_or_create(&LookLabels { kind: kind.to_owned() }).observe(calls.max(0) as f64);
+    }
+
+    /// Records one span of a run's trace.
+    pub fn observe_span(&self, name: &str, millis: i64) {
+        self.span.get_or_create(&NameLabels { name: name.to_owned() }).observe(seconds(millis));
     }
 
     /// Records the time in one span of a run's trace that none of its children covers.
