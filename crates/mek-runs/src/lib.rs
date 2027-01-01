@@ -175,6 +175,11 @@ pub enum Scope {
     /// ([`Store::recent`], [`Store::at_head`]) fail while the run is among those they read, and the run is never
     /// written by it. That is the cost of a scope the group's answers can't leak from (docs/hosting.md).
     Group(u64),
+    /// Work that isn't pushed (#45), on the branch that this number stands for: the worker makes it from the branch's
+    /// name. What a machine answered for it would be for that branch alone; what needs none is for everyone with the
+    /// same inputs, as any run's is, and that is how the push finds its answers. The mek before reads `unpushed/<n>` as
+    /// it reads a group's scope.
+    Unpushed(u64),
 }
 
 impl std::fmt::Display for Scope {
@@ -183,6 +188,7 @@ impl std::fmt::Display for Scope {
             Scope::Main => f.write_str("main"),
             Scope::Pull(number) => write!(f, "pull/{number}"),
             Scope::Group(number) => write!(f, "group/{number}"),
+            Scope::Unpushed(branch) => write!(f, "unpushed/{branch}"),
         }
     }
 }
@@ -190,9 +196,10 @@ impl std::fmt::Display for Scope {
 impl Scope {
     #[cfg_attr(not(any(test, feature = "postgres")), expect(dead_code, reason = "only a database has text"))]
     fn parse(text: &str) -> Option<Scope> {
-        let scope = match (text.strip_prefix("pull/"), text.strip_prefix("group/")) {
-            (Some(number), _) => Scope::Pull(number.parse().ok()?),
-            (_, Some(number)) => Scope::Group(number.parse().ok()?),
+        let scope = match text.split_once('/') {
+            Some(("pull", number)) => Scope::Pull(number.parse().ok()?),
+            Some(("group", number)) => Scope::Group(number.parse().ok()?),
+            Some(("unpushed", branch)) => Scope::Unpushed(branch.parse().ok()?),
             _ => Scope::Main,
         };
         (scope.to_string() == text).then_some(scope)
@@ -882,7 +889,15 @@ mod tests {
 
     #[test]
     fn names_have_one_spelling() {
-        for scope in [Scope::Main, Scope::Pull(0), Scope::Pull(u64::MAX), Scope::Group(0), Scope::Group(u64::MAX)] {
+        for scope in [
+            Scope::Main,
+            Scope::Pull(0),
+            Scope::Pull(u64::MAX),
+            Scope::Group(0),
+            Scope::Group(u64::MAX),
+            Scope::Unpushed(0),
+            Scope::Unpushed(u64::MAX),
+        ] {
             assert_eq!(Scope::parse(&scope.to_string()), Some(scope));
         }
         for bad in [
@@ -898,6 +913,8 @@ mod tests {
             "group/",
             "group/05",
             "group/+5",
+            "unpushed",
+            "unpushed/05",
             "branch/main",
         ] {
             assert_eq!(Scope::parse(bad), None, "{bad}");

@@ -260,7 +260,8 @@ pub(crate) struct Github {
     pub(crate) http: Arc<dyn Http>,
     pub(crate) api: String,
     pub(crate) app_id: u64,
-    pub(crate) key: AppKey,
+    /// Shared with the client for work that isn't pushed ([`crate::unpushed`]).
+    pub(crate) key: Arc<AppKey>,
     pub(crate) clock: SharedClock,
     /// Installation tokens still good, so a look doesn't wait ~190 ms for a new one (#211).
     pub(crate) tokens: Tokens,
@@ -423,9 +424,9 @@ fn in_url(name: &Name) -> bool {
 }
 
 impl Github {
-    pub(crate) fn new(http: Arc<dyn Http>, api: String, app_id: u64, key: AppKey, clock: SharedClock) -> Github {
+    pub(crate) fn new(http: Arc<dyn Http>, api: String, app_id: u64, key: impl Into<Arc<AppKey>>, clock: SharedClock) -> Github {
         let (tokens, answers, budget) = (Tokens::default(), Answers::default(), Budget::default());
-        Github { http, api, app_id, key, clock, tokens, answers, budget }
+        Github { http, api, app_id, key: key.into(), clock, tokens, answers, budget }
     }
 
     /// Everywhere the App is installed, as users' and organizations' accounts.
@@ -1736,7 +1737,7 @@ mod tests {
             http: http.clone(),
             api: "https://api.github.test".to_owned(),
             app_id: 1,
-            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key"),
+            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key").into(),
             clock: clock.clone(),
             tokens: Tokens::default(),
             answers: Answers::default(),
@@ -1834,7 +1835,7 @@ mod tests {
             http: http.clone(),
             api: "https://api.github.test".to_owned(),
             app_id: 1,
-            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key"),
+            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key").into(),
             clock: Arc::new(mek_core::clock::Fake::default()),
             tokens: Tokens::default(),
             answers: Answers::default(),
@@ -1866,7 +1867,7 @@ mod tests {
             http: Arc::new(Tagged::default()),
             api: "https://api.github.test".to_owned(),
             app_id: 1,
-            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key"),
+            key: AppKey::parse(&mek_testkit::rsa_key()).expect("a key").into(),
             clock: clock.clone(),
             tokens: Tokens::default(),
             answers: Answers::default(),

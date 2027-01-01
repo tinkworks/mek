@@ -2,7 +2,7 @@
 //! hashes, then only the files the server lacks, then the change manifest (slice 1 of #44/#45;
 //! docs/cli.md, "Before the push").
 //!
-//! The scan is pure git + filesystem: only tracked files that differ from `HEAD` are read, and
+//! The scan is pure git + filesystem: only tracked files that differ from the newest pushed commit are read, and
 //! untracked and ignored files are never read, sent or named — only their counts. The manifest is the
 //! same canonical JSON the server records ([`canonical_manifest`]); its SHA-256 is what makes a replay
 //! (the same manifest sent again) free. The transport and the sleeper are injected, so tests drive time
@@ -65,7 +65,7 @@ pub struct Skipped {
     pub reason: String,
 }
 
-/// What the scan found: every tracked change against `HEAD`, and only the counts of what it left out.
+/// What the scan found: every tracked change against its base, and only the counts of what it left out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scan {
     pub base: String,
@@ -326,9 +326,10 @@ fn repo_from_url(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
-/// Scans `worktree`: the tracked changes against `HEAD`, and only the counts of what is left out.
+/// Scans `worktree`: the tracked changes against the newest commit its remote has, committed or not, and only the
+/// counts of what is left out. mek judges them on a commit GitHub has (#45). Without such a commit, against `HEAD`.
 pub fn scan(worktree: &Path) -> Result<Scan, Error> {
-    scan_against(worktree, "HEAD")
+    scan_against(worktree, pushed_base(worktree).as_deref().unwrap_or("HEAD"))
 }
 
 /// Scans `worktree` against commit `base`: every tracked file that differs from it, committed or not, and only the
@@ -741,6 +742,21 @@ mod tests {
         let mut got = actions(&scan.files);
         got.sort_unstable();
         assert_eq!(got, [("a", "upsert"), ("b", "delete"), ("c", "upsert"), ("d", "delete"), ("e", "upsert")]);
+    }
+
+    /// mek judges the change on a commit GitHub has, so a commit that isn't pushed is part of the change (#45).
+    #[test]
+    fn scan_is_against_the_newest_pushed_commit() {
+        let s = repo("scan-pushed", &[("a", "a1"), ("b", "b1")]);
+        let pushed = git(&s, &["rev-parse", "HEAD"]);
+        git(&s, &["update-ref", "refs/remotes/origin/main", &pushed]);
+        std::fs::write(s.join("a"), "a2").expect("modify a");
+        git(&s, &["commit", "-q", "-am", "not pushed"]);
+        std::fs::write(s.join("b"), "b2").expect("modify b");
+
+        let scan = scan(&s).expect("scan");
+        assert_eq!(scan.base, pushed);
+        assert_eq!(actions(&scan.files), [("a", "upsert"), ("b", "upsert")]);
     }
 
     #[cfg(unix)]

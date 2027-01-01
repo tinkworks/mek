@@ -32,6 +32,7 @@ mod push;
 mod rerun;
 #[cfg(test)]
 pub(crate) mod tests;
+mod unpushed;
 
 /// The two halves of the App: what takes deliveries, and what acts on them. Runs are kept in memory until
 /// [`Worker::with_runs`] gives them a database.
@@ -48,6 +49,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let queue = Arc::new(Queue::default());
     let suites = Arc::new(crate::rerun::Remembered::default());
     let github = Arc::new(Github::new(http, settings.api, settings.app_id, settings.key, clock.clone()));
+    let unpushed = crate::unpushed::ReadOnly::new(&github);
     let pulls = Arc::new(crate::pulls::PullReads::new(github.clone(), settings.repositories.clone()));
     let receiver = Receiver {
         secret: settings.webhook_secret,
@@ -90,6 +92,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         reruns: crate::rerun::Reruns::default(),
         suites,
         sweeping: crate::sweep::Sweeping::default(),
+        unpushed,
     };
     (receiver, worker)
 }
@@ -153,6 +156,8 @@ pub struct Worker<S> {
     suites: Arc<crate::rerun::Remembered>,
     /// The sweep of machines nobody waits for (#505).
     sweeping: crate::sweep::Sweeping,
+    /// GitHub as a run of work that isn't pushed has it (#45).
+    unpushed: crate::unpushed::ReadOnly,
 }
 
 /// What a look at a pull request came to.
@@ -407,6 +412,11 @@ impl<S: Sleeper> Worker<S> {
                 // it is for an older commit. A merge group's run isn't resumed: the queue asks again.
                 mek_runs::Scope::Main if run.about.is_push() => PUSH,
                 mek_runs::Scope::Main | mek_runs::Scope::Group(_) => continue,
+                // Its files went with the start that had them, and its push is judged anyway.
+                mek_runs::Scope::Unpushed(_) => {
+                    self.end_unpushed(held).await;
+                    continue;
+                }
             };
             let Some(repository) = self.repositories.iter().find(|r| r.is(&run.about.repository.name)) else { continue };
             let installation = match self.github.installation_of(repository).await {
@@ -464,6 +474,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Mirror => self.look_mirror(job).await,
             Kind::Push => self.look_push(job, stages).await,
             Kind::Rerun(rerun) => self.look_rerun(job, rerun).await,
+            Kind::Unpushed(unpushed) => self.look_unpushed(job, unpushed).await,
         }
     }
 
@@ -717,7 +728,7 @@ impl<S: Sleeper> Worker<S> {
         let supersede = async |current: RunId| match subject.scope {
             mek_runs::Scope::Pull(number) => self.end_superseded(&job.repository, number, current).await,
             mek_runs::Scope::Main if subject.push => self.end_superseded(&job.repository, PUSH, current).await,
-            mek_runs::Scope::Main | mek_runs::Scope::Group(_) => {}
+            mek_runs::Scope::Main | mek_runs::Scope::Group(_) | mek_runs::Scope::Unpushed(_) => {}
         };
         let (opened, again) = self.open_round(boot, &job.repository.to_string(), subject, &mut about).await?;
         let held = match opened {
@@ -740,7 +751,7 @@ impl<S: Sleeper> Worker<S> {
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),
             Kind::Group(group) => (group.candidate.made, group.receipt),
-            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => (None, 0),
+            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => (None, 0),
         };
         let mirror = self.run_mirror(github, job, files).await;
         let nap = |wait| -> futures_util::future::BoxFuture<'_, ()> { Box::pin(self.retry.sleeper().sleep(wait)) };
@@ -773,6 +784,7 @@ impl<S: Sleeper> Worker<S> {
             packages,
             own: subject.own,
             push: subject.push,
+            unpushed: false,
             below: subject.below.clone(),
             proof: subject.proof,
             workflows: Some(&workflows),
@@ -825,6 +837,6 @@ fn receipt(job: &Job) -> Option<i64> {
     match &job.kind {
         Kind::Pull(pull) => Some(pull.receipt),
         Kind::Group(group) => Some(group.receipt),
-        Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => None,
+        Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => None,
     }
 }

@@ -133,8 +133,11 @@ makes this the tool's most valuable command. So from the start:
 **Built (slice 1): `mek daemon`.** It watches a worktree and sends each tracked change to mek, so the
 server has the files before the push: content hashes first, then only the files the server lacks, then a
 change manifest keyed by the base commit and the blobs. Untracked and ignored files are left out, and
-their names never leave the machine — the local output says only their counts. What is still slice 2
-(#45): running the pipeline on the unpushed files and reusing those answers at the push.
+their names never leave the machine — the local output says only their counts. The base is the newest
+commit the remote has, so commits that aren't pushed are part of the change.
+
+**Built (slice 2): the server runs the pipeline on them.** What mek answers itself is ready at the push; what
+needs a machine starts at the push, as before ([design.md](design.md#work-that-isnt-pushed)).
 
 - **A run is for a set of files.** A commit or a pull request is one way to name them. In the trait and
   the JSON a run may have neither.

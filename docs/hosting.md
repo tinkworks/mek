@@ -458,12 +458,17 @@ from `MEK_DAEMON_TOKEN` only, never a flag.
   authenticated write, changes older than 24 hours are pruned with the blobs they leave unreferenced.
   Nothing asks the database on a timer while idle, so these numbers are enforced on the daemon's own
   writes.
-- **What a manifest records.** The base commit (`HEAD`), the branch or detached `ref`, a worktree id
+- **What a manifest records.** The base commit (the newest one the remote has, else `HEAD`), the branch or detached `ref`, a worktree id
   that is a SHA-256 of the canonical path (never the path itself), `redacted` (a change the user
   reviewed and redacted, sent with `--send-redacted`), each changed tracked path with its action, git
   mode and blob hash, and tracked files left out with a reason. The daemon verifies the base is a
-  commit in the repository (`git cat-file -e`); the server validates the manifest's shape. Matching
-  the base against GitHub and running the pipeline on the files is slice 2 (#45).
+  commit in the repository (`git cat-file -e`); the server validates the manifest's shape.
+- **What it starts (#45).** When the App acts on the repository, mek keeps a git mirror of it and the change left no
+  file out, the answer says `"checking": true` and the pipeline runs on the files
+  ([design.md](design.md#work-that-isnt-pushed)). The commits it makes are in `.unpushed/` under the mirrors' root,
+  apart from the mirror, and are deleted when the run ends. A deploy that rolls back leaves `unpushed/<number>` runs in
+  the database, with the same cost as `group/<number>`: the mek before can't list the newest runs while one is among
+  them.
 - **Scanning and quarantine (#68).** After the token and the limits, before storing, the server scans
   every blob's bytes and the raw manifest JSON (so a secret in a path string or the ref counts too)
   with `erk-scan`. Clean content is stored exactly as above. A finding stores nothing of it: the blob

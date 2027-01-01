@@ -18,6 +18,8 @@
 //! **Reading for a person** ([`browse`]): refs, one directory, one file and a page of commits, each with a
 //! deadline and a cap on what git may print.
 //!
+//! **Work that isn't pushed** ([`overlay`]): its commits are made beside a mirror, never in it.
+//!
 //! **Whether a mirror is current** ([`status`]): every [`Store::fetch`] records how it ended, beside the pushes mek
 //! was told of.
 //!
@@ -27,6 +29,7 @@
 
 pub mod browse;
 pub mod manifest;
+pub mod overlay;
 pub mod remote;
 pub mod status;
 mod transfer;
@@ -604,7 +607,7 @@ fn refs_at(path: &Path) -> Result<Vec<Ref>, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mek_core::clock::System;
     use mek_testkit::Scratch;
