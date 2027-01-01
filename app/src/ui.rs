@@ -578,8 +578,9 @@ pub fn head(s: &State, title_text: &str, context: &str, surface: &str, p: &Pal) 
             .center_y()
             .child(title_el)
             .child(t(context, small(), p.muted).shrink())
-            .child(spacer())
-            .children(has_actions.then(|| toolbar(s, surface, p))),
+            // The toolbar takes what is left and wraps: a surface's actions, opened, can be wider than the window.
+            // From no width of its own, so it never squeezes the name beside it.
+            .child(if has_actions { toolbar(s, surface, p).flex_wrap().justify_end().grow(1.0).flex_basis(0.0) } else { spacer() }),
         Form::Small | Form::Tablet => {
             let mut c = col()
                 .key("surface-head")

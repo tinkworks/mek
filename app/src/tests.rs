@@ -150,6 +150,30 @@ fn every_action_has_a_button_on_its_surface() {
     }
 }
 
+/// Every action of a surface, opened, is wider than a window: they wrap, and the name beside them keeps its width.
+#[test]
+fn an_opened_toolbar_wraps_and_leaves_the_name_its_width() {
+    for &size in SIZES {
+        let mut rt = runtime_at(size);
+        open(&mut rt, "people");
+        if rt.find("actions-more").is_none() {
+            continue;
+        }
+        let name = |rt: &Runtime<State>| {
+            let e = rt.elements().into_iter().find(|e| e.path.contains("surface-head") && e.text.as_deref() == Some("People"));
+            e.expect("the head names the surface").rect[2]
+        };
+        let closed = name(&rt);
+        rt.click("actions-more");
+        settle(&mut rt);
+        assert!((name(&rt) - closed).abs() < 0.5, "{size:?}: {} wide, {closed} before", name(&rt));
+        let window = size.0;
+        for e in rt.elements().into_iter().filter(|e| e.path.contains("toolbar-people") && e.role == "button") {
+            assert!(e.rect[0] >= 0.0 && e.rect[0] + e.rect[2] <= window, "{size:?}: {:?} at {:?}", e.label, e.rect);
+        }
+    }
+}
+
 /// An action that only takes you somewhere has no button: the palette and its key reach it.
 #[test]
 fn going_somewhere_is_a_row_key_or_palette_never_a_button() {
