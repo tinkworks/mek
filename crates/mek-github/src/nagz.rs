@@ -425,13 +425,12 @@ struct Resolver<'a> {
 impl Resolver<'_> {
     fn of(&mut self, path: &Path) -> Option<PathBuf> {
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return resolve(path, self.links) };
-        let dir = match self.dirs.get(dir) {
-            Some(real) => real.clone(),
-            None => {
-                let real = resolve(dir, self.links);
-                self.dirs.insert(dir.to_path_buf(), real.clone());
-                real
-            }
+        let dir = if let Some(real) = self.dirs.get(dir) {
+            real.clone()
+        } else {
+            let real = resolve(dir, self.links);
+            self.dirs.insert(dir.to_path_buf(), real.clone());
+            real
         };
         // Below a directory without links, only the file itself may be one.
         let at = dir?.join(name);
