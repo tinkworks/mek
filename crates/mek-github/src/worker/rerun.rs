@@ -230,12 +230,14 @@ impl<S: Sleeper> Worker<S> {
         if shown == Some(id.as_str()) || (about.round == 1 && shown.map(without_round) != Some(&verdict)) {
             return Ok(());
         }
-        let shown = crate::lock::Verdict::new(
+        let mut shown = crate::lock::Verdict::new(
             crate::lock::Conclusion::Neutral,
             "Running again",
             "Someone asked for this again, or mek has a new judge for `Cargo.lock`. mek runs the jobs this is about and keeps \
              the other answers.",
         );
+        // The round has no run yet.
+        shown.details = self.run_page(&about.repository.name, None);
         let on = On { repository: about.repository.id, at: head, name: VERDICT };
         self.recorded(on, &id, github.post_running(head, VERDICT, &id, &shown, began)).await
     }

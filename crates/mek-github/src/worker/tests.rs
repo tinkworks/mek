@@ -657,6 +657,31 @@ async fn a_pipeline_gives_each_job_a_check_and_mek_the_verdict() {
     assert!(app.summary("mek").starts_with("Passed: "), "{}", app.summary("mek"));
 }
 
+/// The check's link opens its run in the app, where the whole log is; without the app, or with an address that GitHub
+/// would refuse the check for, there is none.
+#[tokio::test]
+async fn a_verdict_links_to_its_run_in_the_app() {
+    for (address, base) in [
+        (Some("https://mek.example/"), Some("https://mek.example/app")),
+        (Some("mek.example"), None),
+        (Some("ftp://mek.example"), None),
+        (None, None),
+    ] {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut app = pipeline_app("await lockRules();", &lockfile("three"));
+        app.worker = app.worker.with_runs(store);
+        if let Some(address) = address {
+            app.worker = app.worker.with_app(address);
+        }
+        app.deliver("opened");
+        app.work().await;
+        let run = run_of(&app, &sha(9), &sha(2)).await.id;
+        let check = app.github.checks().last().cloned().expect("the verdict");
+        let page = base.map(|base| format!("{base}/{}/runs/{run}", crate::fake::REPOSITORY));
+        assert_eq!(check["details_url"].as_str(), page.as_deref(), "{address:?}");
+    }
+}
+
 /// `actions()` starts the repository's workflow at the merge from the default branch, waits for the run, and
 /// the run's conclusion is the job's.
 #[tokio::test]

@@ -1684,6 +1684,9 @@ impl InstallationApi<'_> {
             "status": "in_progress",
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
+        if let Some(details) = &verdict.details {
+            body["details_url"] = json!(details);
+        }
         if let Some(started) = started_ms.filter(|ms| *ms > 0).map(|ms| ms.min(now)).and_then(crate::time::rfc3339) {
             body["started_at"] = json!(started);
         }
@@ -1697,7 +1700,7 @@ impl InstallationApi<'_> {
     /// `filter=latest` by it, and the newest check must be the last posted by GitHub's clock, not mek's.
     pub(crate) async fn post_check(&self, at: &Sha, name: &str, id: &str, verdict: &Verdict, started_ms: Option<i64>) -> Result<(), Error> {
         let what = "posting the check";
-        let body = json!({
+        let mut body = json!({
             "name": name,
             "head_sha": at.to_string(),
             "external_id": id,
@@ -1705,6 +1708,9 @@ impl InstallationApi<'_> {
             "conclusion": verdict.conclusion.as_str(),
             "output": {"title": verdict.title, "summary": verdict.summary},
         });
+        if let Some(details) = &verdict.details {
+            body["details_url"] = json!(details);
+        }
         let path = format!("/repos/{}/check-runs", self.repository);
         let now = crate::time::unix_ms(&*self.github.clock);
         // 0 is a delivery restored without its time; a start after now is mek's clock running ahead.

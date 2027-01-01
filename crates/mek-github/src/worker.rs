@@ -95,6 +95,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         suites,
         sweeping: crate::sweep::Sweeping::default(),
         unpushed,
+        app: None,
     };
     (receiver, worker)
 }
@@ -115,6 +116,8 @@ const MAX_ROUNDS: usize = 3;
 /// head doesn't have the newest head below it. Giving each target a check of its own was the other way, but then
 /// no one name could be required.
 pub struct Worker<S> {
+    /// Where the app is served, for the link in a check: `https://<host>/app`.
+    app: Option<String>,
     queue: Arc<Queue>,
     /// The repositories mek acts on: a run left open by an earlier start is resumed only for these.
     repositories: Vec<crate::settings::Repository>,
@@ -220,6 +223,23 @@ struct Subject<'a> {
 }
 
 impl<S: Sleeper> Worker<S> {
+    /// Links each verdict to its run in the app, which is served under `/app/` of `address`. One that isn't the http(s)
+    /// address of a host gives no link: GitHub refuses a check with a link it can't read.
+    #[must_use]
+    pub fn with_app(mut self, address: &str) -> Self {
+        let uri = address.parse::<http::Uri>().ok();
+        let good =
+            uri.is_some_and(|uri| matches!(uri.scheme_str(), Some("https" | "http")) && uri.host().is_some() && uri.query().is_none());
+        self.app = good.then(|| format!("{}/app", address.trim_end_matches('/')));
+        self
+    }
+
+    /// The app's page of a run of `repository`, or of all its runs.
+    fn run_page(&self, repository: &str, run: Option<RunId>) -> Option<String> {
+        let runs = format!("{}/{repository}/runs", self.app.as_ref()?);
+        Some(run.map_or(runs.clone(), |run| format!("{runs}/{run}")))
+    }
+
     /// Keeps the runs in `store`, the database's when mek has one.
     #[must_use]
     pub fn with_runs(mut self, store: Arc<dyn Store>) -> Self {
@@ -720,7 +740,8 @@ impl<S: Sleeper> Worker<S> {
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
         let note: Vec<&str> = subject.note.as_deref().into_iter().chain(fell_back).collect();
         let note = (!note.is_empty()).then(|| note.join("\n\n"));
-        let verdict = pipeline::run_verdict_with_jobs(&run, &jobs, note.as_deref());
+        let mut verdict = pipeline::run_verdict_with_jobs(&run, &jobs, note.as_deref());
+        verdict.details = self.run_page(&job.repository.to_string(), Some(run_id));
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
