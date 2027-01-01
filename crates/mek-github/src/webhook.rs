@@ -123,6 +123,9 @@ struct PushEvent {
     /// The ref that moved, `refs/heads/<branch>` for a branch.
     #[serde(rename = "ref", default)]
     pushed: Option<String>,
+    /// The commit it moved to.
+    #[serde(default)]
+    after: Option<String>,
     repository: EventRepository,
     installation: Installation,
 }
@@ -184,6 +187,8 @@ pub struct Receiver {
     pub(crate) app_id: u64,
     /// The worker forgets one that it could do nothing with.
     pub(crate) suites: Arc<Remembered>,
+    /// Where the pushes are recorded, to tell which mirrors are behind.
+    pub(crate) mirrors: mek_git::status::Watch,
     /// Where an installation's first owner is recorded. Without one, installations are ignored.
     pub(crate) founding: Option<Founding>,
     /// For asking who owns an organization before its first owner is recorded.
@@ -207,6 +212,13 @@ impl Receiver {
     #[must_use]
     pub fn pulls(&self) -> Arc<crate::pulls::PullReads> {
         self.pulls.clone()
+    }
+
+    /// Records each push in `mirrors`, the worker's store's ([`mek_git::Store::watch`]).
+    #[must_use]
+    pub fn with_mirrors(mut self, mirrors: mek_git::status::Watch) -> Self {
+        self.mirrors = mirrors;
+        self
     }
 
     /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder"). `sleeper` times
@@ -411,8 +423,15 @@ impl Receiver {
         let Ok(event) = serde_json::from_slice::<PushEvent>(body) else { return Answer::Malformed };
         let Some(repository) = self.repositories.iter().find(|r| r.is(&event.repository.full_name)) else { return Answer::Ignored };
         let job = |kind| Job { repository: repository.clone(), kind, installation: event.installation.id };
-        let mut queued = self.queue.push(job(Kind::Mirror));
         let default = event.repository.default_branch.as_deref().map(|branch| format!("refs/heads/{branch}"));
+        if let (Some(name), Some(reference), Some(after)) =
+            (mek_git::Name::parse(&repository.to_string()), event.pushed.clone(), event.after)
+        {
+            let to_default = default.as_ref() == Some(&reference);
+            let delivery = mek_git::status::Delivery { at_ms: time::unix_ms(&*self.clock), reference, after };
+            self.mirrors.delivered(&name, delivery, to_default);
+        }
+        let mut queued = self.queue.push(job(Kind::Mirror));
         if default.is_some() && default == event.pushed {
             queued &= self.queue.push(job(Kind::Push));
         }
@@ -832,6 +851,22 @@ mod tests {
     }
 
     /// A push to the default branch, as the event names it, also asks for main's run: once, however many pushes wait.
+    /// The mirror is behind from the moment a push is taken, and says which push it was.
+    #[test]
+    fn a_push_is_recorded_for_the_mirrors_status() {
+        let mirrors = mek_git::status::Watch::default();
+        let receiver = receiver().with_mirrors(mirrors.clone());
+        let name = mek_git::Name::parse(REPOSITORY).expect("a name");
+        let body = json!({"ref": "refs/heads/trunk", "after": sha(1), "installation": {"id": 1},
+                          "repository": {"full_name": REPOSITORY.to_uppercase(), "default_branch": "trunk"}});
+        assert_eq!(mirrors.status(&name).current, None);
+        assert_eq!(send(&receiver, "push", body.to_string().as_bytes()), Answer::Queued);
+        let status = mirrors.status(&name);
+        let delivered = status.delivered.expect("recorded");
+        assert_eq!((delivered.reference.as_str(), delivered.after), ("refs/heads/trunk", sha(1)));
+        assert_eq!(status.current, Some(false));
+    }
+
     /// Another branch only brings the mirror up to date.
     #[test]
     fn a_push_to_the_default_branch_asks_for_main_s_run_once() {

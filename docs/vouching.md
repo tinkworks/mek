@@ -179,6 +179,12 @@ memory and Postgres):
 lowered author's report as having run, and the cool-down after a lift. A new owner after a transfer, or the old
 owner who stays a maintainer, is never limited: the limit is read against the level at that time.
 
+**Servers whose clocks differ.** Each time is stamped by the clock of the server that wrote it and read
+against the clock of the server that asks, and nothing corrects for a difference between them (more than one
+server runs during a rolling deploy). The 24 hours in 48 holds on one clock. Across two, a limit can start or
+end early or late by their difference, and each stretch counted as used can be that much shorter or longer than
+the time actually limited. Keeping the clocks together is the host's job.
+
 **Lifting.** A maintainer or the owner (a person, never an agent, never about themselves) lifts the limit that
 runs on someone: `DELETE /api/owners/{owner}/people/{who}/limit`, `mek vouch lift WHO`, the app's "Lift a
 limit". That the one lifting is a maintainer is decided by the store, in the same transaction, on the level it
@@ -220,8 +226,10 @@ migration's own comment says the same.
 
 `000031_report_limit` adds four nullable columns (`limit_kind`, `lifted_by`, `lifted_at_ms`, `first_hidden_at_ms`) and an index to
 `mek_vouch`. The version before reads rows by name and ignores them, so a rollback leaves reports that limit
-nobody (a limit running at the time just stops), and a lift is still in the action log. Its down drops the
-columns and the index, not the reports.
+nobody (a limit running at the time just stops), and a lift is still in the action log. That version hides and
+shows a report without stamping `first_hidden_at_ms`, so the Postgres store also reads the first hide from the
+action log, and a limit a hide ended stays ended after rolling forward. Its down drops the columns and the
+index, not the reports.
 
 ## Scoring (design, not built)
 
