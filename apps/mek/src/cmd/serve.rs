@@ -86,6 +86,9 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             let repositories: Vec<String> = settings.repositories().iter().map(ToString::to_string).collect();
             tracing::info!(?repositories, "GitHub App: taking deliveries at /github/webhook");
             let (mut receiver, mut worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
+            if let Some(address) = a.app_dir.as_ref().and_then(|_| public_url()) {
+                worker = worker.with_app(&address);
+            }
             // The git mirrors (#51): on the machine's disk in production (fly.toml), off without the variable.
             if let (Some(store), Some(dir)) = (&git, &git_dir) {
                 tracing::info!(dir = %dir.display(), "git mirrors: fetched on each push");
@@ -248,10 +251,9 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         None => None,
     };
-    let sessions = match &tokens {
-        Some(tokens) => Some(mek_server::sessions::SessionsApi::new(tokens.clone(), crate::backend::sessions_store(&a.db)?)),
-        None => None,
-    };
+    // One store: what the app keeps for an account, `mek session` reads.
+    let windows = crate::backend::sessions_store(&a.db)?;
+    let sessions = tokens.as_ref().map(|tokens| mek_server::sessions::SessionsApi::new(tokens.clone(), windows.clone()));
     let agents = match &tokens {
         Some(tokens) => Some(
             mek_server::agent_api::AgentsApi::new(tokens.clone(), crate::backend::agents_store(&a.db)?, clock.clone())
@@ -260,7 +262,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         None => None,
     };
     let access = access(&clock);
-    let accounts = accounts(&a.db, &clock, access.is_some())?;
+    let accounts = accounts(&a.db, &clock, access.is_some())?.map(|api| api.with_sessions(windows));
     let act = act(access.is_some(), &clock, actions)?;
     let signers = local_signers();
     let local = signers.as_ref().and_then(|signers| local_intake(signers.clone(), daemon.is_some(), runs.as_ref()));
@@ -809,7 +811,7 @@ fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-/// Where people reach mek, for mailed links and passkeys: `MEK_PUBLIC_URL`, else the Fly app's own address.
+/// Where people reach mek, for a check's link, mailed links and passkeys: `MEK_PUBLIC_URL`, else the Fly app's own address.
 fn public_url() -> Option<String> {
     public_url_from(env_var)
 }

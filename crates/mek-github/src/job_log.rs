@@ -7,6 +7,7 @@
 use crate::api::{Github, InstallationApi};
 use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::Response;
+use mek_core::span;
 
 /// The most of a log read: its end, where the step that failed is.
 const MAX: usize = 512 << 10;
@@ -53,7 +54,17 @@ async fn get(github: &Github, url: &str, from: usize, to: Option<usize>) -> Opti
     let to = to.map_or_else(String::new, |to| to.to_string());
     let range = HeaderValue::from_str(&format!("bytes={from}-{to}")).ok()?;
     let headers: [(HeaderName, HeaderValue); 2] = [(header::USER_AGENT, HeaderValue::from_static("mek")), (header::RANGE, range)];
-    github.http.send(Method::GET, url, &headers, None).await.ok()
+    // The span names nothing of the URL, which opens the log.
+    let span = span::open("github.storage GET log");
+    let answer = span.around(github.http.send(Method::GET, url, &headers, None)).await.ok();
+    match &answer {
+        Some(answer) => {
+            span.note("status", answer.status.as_u16());
+            span.note("received", answer.body.len());
+        }
+        None => span.note("failed", true),
+    }
+    answer
 }
 
 /// The log as text, without the timestamp GitHub puts before each line (`2027-01-01T14:05:09.1234567Z `). Unless it

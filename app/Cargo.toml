@@ -24,6 +24,7 @@ mek-fake = { path = "../crates/mek-fake" }
 mek-ux = { path = "../crates/mek-ux" }
 # The server's answers (`mek_ux::wire`).
 serde_json = "1"
+serde = "1"
 
 # One URL and one rev for every Rune dependency (crates/rune/README.md, "Depending on Rune").
 # The desktop takes Rune's default features, which leave out `tooling`: a release build carries no
@@ -60,12 +61,9 @@ web-sys = { version = "0.3.106", features = [
     "RequestRedirect",
     "Response",
     "ResponseType",
+    "Storage",
     "Window",
 ] }
-
-[dev-dependencies]
-# The tests write the server's answers.
-serde = "1"
 
 # An unsafe boundary (AGENTS.md, docs/unsafe-boundaries.md): `#[rune::split]` emits
 # `#[allow(unsafe_code)]` on the shim it generates, which is the only unsafe here. So `deny`, not

@@ -217,8 +217,8 @@ settings and sessions routes then take the account's command-line session as the
 - **The logs** name the account by its id, `account:ID`, and an agent that used its session
   `agent:mek for account:ID`, which may change settings only if the account may. Entries outlive the account, and deleting
   it logs each role it gave up.
-- **App sessions** ([sessions.md](sessions.md)) are the account's own, the same in every tenant; it needs a role in
-  one. They go with the account.
+- **App sessions** ([sessions.md](sessions.md)) are the account's own, the same in every tenant; a command line
+  needs a role in one to read them, the app with the browser's sign-in doesn't. They go with the account.
 - Kept in `mek_account_grant` and `mek_account_grant_log` (migration `000036_account_grants`).
 - **Not yet:** `mek access grant`, `revoke` and `list`, and a page for them.
 
@@ -234,10 +234,10 @@ tabs, titles, actions and the palette. They change it in their settings (the "Yo
   `POST /api/account/term` changes it.
 - Like the verification link's write, keeping the answer is work only a new account's sign-up does, so the
   two answers can differ in time by one write. The Argon2id hash both do dwarfs it.
-- **Not wired yet:** the app doesn't sign in (#63, step 6), so today the welcome opens only at its
-  address, `/app/welcome`, and the word it picks lasts for the window. With sign-in, the app sends the
-  sign-up's answer, opens the welcome when `term` is `null`, reads the word from `GET /api/account` and
-  posts a switch to `/api/account/term`.
+- The app's sample surfaces read the word from `GET /api/account` as they open, with the browser's cookie, open the
+  welcome when `term` is `null`, and post an answer or a switch to `/api/account/term`. Signed out, with accounts
+  off, or on the desktop, the word lasts for the window and the welcome opens only at its address,
+  `/app/welcome?sample`. The screens over real repositories always say "pull request".
 - It is a preference, not a security change: it needs no sudo mode and mails no one. It is kept in
   `mek_account_term` (migration `000018_account_term`), one row per account that picked.
 - The words are `mek_ux::term`: a new label of the app that names a change fails its test until it says

@@ -13,6 +13,7 @@
 //! Those surfaces show sample data. On the web the app opens on [`real`] instead, which shows the
 //! server's repositories, runs, jobs and logs; the sample surfaces are at `/app/?sample`.
 
+pub mod account;
 pub mod activity;
 pub mod choices;
 pub mod delight;
@@ -178,6 +179,8 @@ pub enum Sheet {
     Create,
     /// Customize navigation: start from a persona's preset, then pin, unpin and reorder.
     Nav,
+    /// Your sessions: the windows kept on your account ([`account`]).
+    Sessions,
 }
 
 /// How a person moves between repositories, set per person: by the org's directories, or by
@@ -279,6 +282,8 @@ pub struct State {
     pub term: Option<mek_ux::term::Term>,
     /// The question after sign-up is showing ([`welcome::view`]).
     pub welcome: bool,
+    /// The signed-in account, which keeps the word and the windows.
+    pub account: account::Account,
     /// The server's runs, when the app shows those ([`real`]) and none of the sample surfaces.
     pub real: Option<real::Real>,
     /// Whether the sample surfaces say that their data is sample data: always, except in the unit
@@ -403,6 +408,7 @@ impl State {
             tab_place: TabPlace::Side,
             term: None,
             welcome: false,
+            account: account::Account::default(),
             real: None,
             sample_banner: !cfg!(test),
             sample_url: false,
@@ -966,6 +972,15 @@ fn perform(s: &mut State, id: &str, tx: &mut Tx) -> bool {
     let Some(a) = ACTIONS.iter().find(|a| a.id == id) else { return false };
     s.ran.push(a.id);
     let reduced = s.reduced;
+    let want = match a.id {
+        "inbox.resume" => Some(account::Want::Resume),
+        "inbox.sessions" => Some(account::Want::List),
+        _ => None,
+    };
+    // Signed in, these read the account's windows; otherwise they only say their command.
+    if want.is_some_and(|want| s.read_windows(want)) {
+        return true;
+    }
     match a.id {
         "inbox.done" => {
             s.cleared += 1;
@@ -1441,6 +1456,7 @@ fn setup(s: &mut State, waker: Waker) {
     for slot in &mut s.slots {
         slot.set_waker(waker.clone());
     }
+    s.open_account(Some(waker));
     rune::split::prefetch_idle();
 }
 
@@ -1452,7 +1468,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(real) = &mut s.real {
         return real.take();
     }
-    let mut changed = false;
+    let mut changed = s.take_account(tx);
     s.now = now;
     changed |= delight::expire(s);
     if s.live && s.visible {
@@ -1884,6 +1900,10 @@ fn sheet_view(s: &State, p: &Pal) -> Option<El> {
         Sheet::Nav => {
             list = list.child(nav_sheet(s, p));
             return Some(sheet_frame(list, "Customize navigation", p));
+        }
+        Sheet::Sessions => {
+            list = list.child(account::sheet(s, p));
+            return Some(sheet_frame(list, "Your sessions", p));
         }
         Sheet::Repos => {
             list = list.child(repos_view(s, p));
@@ -2783,6 +2803,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     ui::set_tabs_on_top(s.tab_place == TabPlace::Top);
     ui::set_term(s.term());
     if let Some(real) = &s.real {
+        // Enter opens the focused link or presses the focused button, as on any web page.
+        cx.press_on_return();
         return real::view(s, real, cx);
     }
     if s.welcome {
@@ -2926,9 +2948,12 @@ pub fn app() -> App<State> {
             // Coming back reads nothing: the screen stays until a person asks again.
         } else if visible {
             tx.wake_after(LIVE_EVERY);
-        } else if cfg!(target_arch = "wasm32") {
+        } else {
             // A phone's browser may never send `pagehide`: a hidden page is the last sure moment.
-            first_frame::keep(s, tx);
+            s.keep_window();
+            if cfg!(target_arch = "wasm32") {
+                first_frame::keep(s, tx);
+            }
         }
     })
     .on_url_change(on_url);

@@ -15,6 +15,8 @@
 //! - `GET /api/account/passkeys`, `POST /api/account/passkeys/options`, `/add` and `/remove`, and
 //!   `POST /api/account/passkey/challenge` and `/signin`: passkeys; `/signin/code` and `/sudo` take one's
 //!   answer too.
+//! - `GET /api/account/app-sessions` and `POST /api/account/app-sessions/{id}`: the app's windows, kept for the
+//!   account (`sessions`, docs/sessions.md).
 //!
 //! The session is the cookie [`COOKIE`]: `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, so no script
 //! reads it and no other site sends it with a change. Every `POST` needs `Content-Type:
@@ -26,9 +28,10 @@
 
 use crate::error::ApiError;
 use crate::requests::client_ip;
+use crate::sessions::{self, Owner, Sessions};
 use crate::state::AppState;
 use axum::Json;
-use axum::extract::{Request as HttpRequest, State};
+use axum::extract::{Path, Request as HttpRequest, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use mek_accounts::passkeys::{Asker, CreationOptions, RequestOptions};
@@ -50,6 +53,8 @@ const MAX_JSON: usize = 16 * 1024;
 /// The routes' state.
 pub struct AccountsApi {
     accounts: Arc<Accounts>,
+    /// Where the app's windows are kept. `None`: their routes answer 404.
+    windows: Option<Arc<dyn Sessions>>,
     behind_proxy: bool,
     open: bool,
 }
@@ -57,13 +62,20 @@ pub struct AccountsApi {
 impl AccountsApi {
     /// Accounts only for admins signed in through Cloudflare Access; without Access they are not served.
     pub fn new(accounts: Arc<Accounts>) -> Self {
-        AccountsApi { accounts, behind_proxy: false, open: false }
+        AccountsApi { accounts, windows: None, behind_proxy: false, open: false }
     }
 
     /// Serves accounts to anyone, whether Access is configured or not (`MEK_ACCOUNTS=open`).
     #[must_use]
     pub fn open(mut self) -> Self {
         self.open = true;
+        self
+    }
+
+    /// Keeps the app's windows for the signed-in account in `store`, the one `/api/sessions` reads.
+    #[must_use]
+    pub fn with_sessions(mut self, store: Arc<dyn Sessions>) -> Self {
+        self.windows = Some(store);
         self
     }
 
@@ -915,6 +927,44 @@ pub(crate) async fn set_term(State(s): State<AppState>, request: HttpRequest) ->
     }
 }
 
+/// The account of the browser's cookie. A command line's token is for `/api/sessions`.
+async fn browser_account(api: &AccountsApi, headers: &HeaderMap) -> Result<Account, Response> {
+    let token = presented(headers, COOKIE).unwrap_or_default();
+    match api.accounts.current(&token).await {
+        Ok(Some((account, _))) => Ok(account),
+        Ok(None) => Err(refuse(StatusCode::UNAUTHORIZED, "signed_out", "sign in first")),
+        Err(r) => Err(refused(&r)),
+    }
+}
+
+/// `GET /api/account/app-sessions`: the account's kept windows, newest first.
+pub(crate) async fn app_sessions(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let Some((api, windows)) = s.0.accounts.as_ref().and_then(|api| Some((api, api.windows.as_deref()?))) else {
+        return ApiError::not_found().into_response();
+    };
+    match browser_account(api, &headers).await {
+        Ok(account) => private(sessions::listed(windows, &Owner::account(&account.id)).await),
+        Err(r) => r,
+    }
+}
+
+/// `POST /api/account/app-sessions/{id}` with `{"client": "web", "session": "..."}`: keeps a window as it is now.
+/// It needs no role in a tenant: a window says only where its person was, and an account keeps at most
+/// [`sessions::MAX_KEPT`].
+pub(crate) async fn keep_app_session(State(s): State<AppState>, Path(id): Path<String>, request: HttpRequest) -> Response {
+    let Some((api, windows)) = s.0.accounts.as_ref().and_then(|api| Some((api, api.windows.as_deref()?))) else {
+        return ApiError::not_found().into_response();
+    };
+    let (parts, sent) = match form::<sessions::Sent>(request).await {
+        Ok(got) => got,
+        Err(r) => return r,
+    };
+    match browser_account(api, &parts.headers).await {
+        Ok(account) => private(sessions::keep(&s, windows, &Owner::account(&account.id), id, &sent).await),
+        Err(r) => r,
+    }
+}
+
 /// `GET /api/account`: the account, and its security as its person sees it.
 pub(crate) async fn current(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let Some(api) = &s.0.accounts else { return ApiError::not_found().into_response() };
@@ -1059,6 +1109,52 @@ mod tests {
         assert_eq!(send(&app, "/api/account/signup", Some(grace), browser).await.status, StatusCode::ACCEPTED);
         let cookie = cookie_of(&send(&app, "/api/account/signin", Some(grace), browser).await);
         assert_eq!(me(app.clone(), cookie).await, serde_json::Value::Null, "not asked yet: the app asks");
+    }
+
+    /// The app's windows are the account's: kept and listed with its cookie alone, and nobody else's.
+    #[tokio::test]
+    async fn the_apps_windows_are_kept_for_the_account() {
+        const WINDOWS: &str = "/api/account/app-sessions";
+        const WINDOW: &str = "/api/account/app-sessions/w-1";
+        let policy = Policy { cost: Cost { memory_kib: 64, passes: 1, lanes: 1 }, ..Policy::default() };
+        let accounts = Accounts::new(Arc::new(MemStore::new()), Arc::new(Fake::default()), policy).expect("accounts");
+        let api = AccountsApi::new(Arc::new(accounts)).open().with_sessions(Arc::new(sessions::MemSessions::new()));
+        let app = crate::router(AppState::new(Config { accounts: Some(api), ..Config::default() }));
+        let grace = ADA.replace("ada@", "grace@");
+        let mut cookies = Vec::new();
+        for who in [ADA, grace.as_str()] {
+            send(&app, "/api/account/signup", Some(who), browser).await;
+            cookies.push(cookie_of(&send(&app, "/api/account/signin", Some(who), browser).await));
+        }
+        let text = mek_ux::session::Session::single("/acme/widgets").encode();
+        let window = json!({ "client": "web", "session": text }).to_string();
+        let with = |who: usize| {
+            let cookie = cookies[who].clone();
+            move |b| browser(b).header(header::COOKIE, cookie)
+        };
+
+        let kept = send(&app, WINDOW, Some(&window), with(0)).await;
+        assert_eq!((kept.status, kept.body["session"].as_str()), (StatusCode::OK, Some(text.as_str())), "{}", kept.body);
+        let mine = send(&app, WINDOWS, None, with(0)).await;
+        assert_eq!((mine.status, mine.body["sessions"][0]["id"].as_str()), (StatusCode::OK, Some("w-1")), "{}", mine.body);
+        assert_eq!(mine.headers.get(header::CACHE_CONTROL).map(HeaderValue::as_bytes), Some(&b"no-store"[..]));
+        assert_eq!(send(&app, WINDOWS, None, with(1)).await.body, json!({ "sessions": [] }), "another account's stay its own");
+
+        assert_eq!(send(&app, WINDOWS, None, |b| b).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&app, WINDOW, Some(&window), browser).await.status, StatusCode::UNAUTHORIZED);
+        let cookie = cookies[0].clone();
+        let elsewhere = send(&app, WINDOW, Some(&window), |b| {
+            b.header(header::ORIGIN, "https://evil.example").header(header::CONTENT_TYPE, "application/json").header(header::COOKIE, cookie)
+        })
+        .await;
+        assert_eq!(elsewhere.status, StatusCode::FORBIDDEN, "another site's page");
+        let token = cookies[0].split_once('=').expect("name=value").1.to_owned();
+        let bearer = send(&app, WINDOWS, None, |b| b.header(header::AUTHORIZATION, format!("Bearer {token}"))).await;
+        assert_eq!(bearer.status, StatusCode::UNAUTHORIZED, "the cookie alone");
+        for bad in ["{}", r#"{"client": "web", "session": "nonsense"}"#, r#"{"client": "phone", "session": ""}"#] {
+            assert_eq!(send(&app, WINDOW, Some(bad), with(0)).await.status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(send(&app, "/api/account/app-sessions/W_1", Some(&window), with(0)).await.status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1375,5 +1471,6 @@ mod tests {
         let app = crate::router(AppState::new(Config::default()));
         assert_eq!(send(&app, "/api/account", None, |b| b).await.status, StatusCode::NOT_FOUND);
         assert_eq!(send(&app, "/api/account/signin", Some(ADA), browser).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(send(&app, "/api/account/app-sessions", None, |b| b).await.status, StatusCode::NOT_FOUND);
     }
 }

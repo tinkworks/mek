@@ -293,6 +293,8 @@ struct State {
     tokens: Vec<String>,
     credentials: Vec<String>,
     trouble: VecDeque<Trouble>,
+    /// Refuses a check with a link.
+    no_links: bool,
     /// Only checks that are posted, how many requests still work, and how many after those fail.
     refuse: Option<(bool, usize, usize)>,
     broken: Vec<&'static str>,
@@ -743,6 +745,11 @@ impl FakeGithub {
         lock(&self.state).refuse = Some((only_posted_checks, after, times));
     }
 
+    /// Refuses every check that has a link, as GitHub does one whose link it can't read.
+    pub fn refuse_links(&self) {
+        lock(&self.state).no_links = true;
+    }
+
     /// Every path works again.
     pub fn unbreak(&self) {
         let mut state = lock(&self.state);
@@ -1023,7 +1030,10 @@ impl FakeGithub {
             if self.is_app(&bearer) { ok(&json!({"id": APP_ID, "slug": APP_SLUG})) } else { refused(StatusCode::UNAUTHORIZED) }
         } else if !state.tokens.contains(&bearer) {
             refused(StatusCode::UNAUTHORIZED)
-        } else if *method == Method::POST && path == format!("/repos/{REPOSITORY}/check-runs") && self.starts_after_now(&body) {
+        } else if *method == Method::POST
+            && path == format!("/repos/{REPOSITORY}/check-runs")
+            && (self.starts_after_now(&body) || (state.no_links && body["details_url"].is_string()))
+        {
             refused(StatusCode::UNPROCESSABLE_ENTITY)
         } else if let Some(rest) = path.strip_prefix(&format!("/repos/{REPOSITORY}")) {
             state.repository(method, rest, headers, body)

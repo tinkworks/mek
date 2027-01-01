@@ -149,6 +149,8 @@ pub struct RawJob {
     pub attempt: i32,
     pub max_attempts: i32,
     pub keep_unique: bool,
+    /// From when this attempt was due (the enqueue, for a job that isn't scheduled) to this claim, by the store's clock.
+    pub waited: Duration,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
