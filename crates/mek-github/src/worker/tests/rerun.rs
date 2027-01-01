@@ -16,14 +16,14 @@ use tokio::sync::Semaphore;
 const PROGRAM: &str = r#"await Promise.all([test({ report: "tests" }), docs({ report: "docs" }), lockRules({ report: "locks" })]);"#;
 
 /// Machines that end each job as `plan` says for its function, passed when it says nothing more, and wait for a permit.
-struct Planned {
+pub(super) struct Planned {
     plan: Mutex<Vec<(&'static str, VecDeque<Ending>)>>,
     ran: Mutex<Vec<String>>,
-    permits: Arc<Semaphore>,
+    pub(super) permits: Arc<Semaphore>,
 }
 
 impl Planned {
-    fn new(plan: &[(&'static str, &[Ending])], permits: usize) -> Arc<Planned> {
+    pub(super) fn new(plan: &[(&'static str, &[Ending])], permits: usize) -> Arc<Planned> {
         let plan = plan.iter().map(|(function, endings)| (*function, endings.iter().copied().collect())).collect();
         Arc::new(Planned { plan: Mutex::new(plan), ran: Mutex::default(), permits: Arc::new(Semaphore::new(permits)) })
     }
