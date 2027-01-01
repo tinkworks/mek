@@ -839,10 +839,14 @@ other as the Dockerfile has them, Cargo's registry and git caches and every targ
 | the same, `web/finish.py` | 129 | 61 |
 | No change at all (a rebuild without the key): `web-build.sh` | 248 | not measured |
 
+Since the app moved to Rune 4152d10 it is built once: `--dual-gpu` and the WebGL variant are gone, as Rune has no WebGL2
+renderer any more (its `webgl` feature is empty) and falls back to the CPU canvas by itself. What the table and the notes
+below say of two variants is from before that.
+
 What each number says:
 
-- **Rune compiles for the wasm twice because the app has two variants** (`--dual-gpu`: WebGPU in
-  `app_bg.wasm`, the fallback in `app-webgl_bg.wasm`), and it needs both: the loader picks one in the
+- **Rune compiled for the wasm twice because the app had two variants** (`--dual-gpu`: WebGPU in
+  `app_bg.wasm`, the fallback in `app-webgl_bg.wasm`), and the loader picked one in the
   browser. The variants differ by the `rune/webgl` feature, which only `rune` and the app compile again. But
   Rune's script gives the fallback thin LTO and the first one fat, a different profile, so Cargo built all 101
   units twice (about 620 CPU seconds each, in `cargo --timings`). `--webgl-lto fat` makes the profiles equal:
