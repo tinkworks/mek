@@ -851,6 +851,7 @@ impl<S: Sleeper> Worker<S> {
             push: subject.push,
             unpushed: false,
             silent: subject.part.is_some(),
+            fresh: subject.part.is_some_and(|part| part.fresh),
             below: subject.below.clone(),
             proof: subject.proof,
             workflows: Some(&workflows),

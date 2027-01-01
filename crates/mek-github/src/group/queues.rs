@@ -119,6 +119,12 @@ pub(crate) trait MergeQueue: std::fmt::Debug + Send + Sync {
     /// about. The other half of confirming, apart because it costs more: asked only when a pipeline is about to run.
     fn members<'a>(&'a self, asked: &'a Asked<'a>, candidate: &'a Candidate, line: &'a Line) -> BoxFuture<'a, Result<Members, Error>>;
 
+    /// The pull request whose commit the candidate itself is, where the delivery says so and nobody but the forge can have
+    /// written that. Unlike a branch's name, this may name the pull request that broke a group ([`crate::split`]).
+    fn newest(&self, _: &Candidate) -> Option<u64> {
+        None
+    }
+
     /// Posts an answer where the queue reads it. mek finds its own answers by the check on the candidate's commit and
     /// then says nothing again, so that check ([`Report::check`]) is always posted, and last: a queue that is told
     /// another way is told first. Repeated from the start after a failure, and a red answer for a group of several comes

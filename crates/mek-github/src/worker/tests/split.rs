@@ -1,5 +1,5 @@
 //! A red group of the merge queue: pull requests 6, 7, 8 and 9 as `sha(0x31)` to `sha(0x34)` on main at `sha(3)`, each
-//! squashed to one commit. `repoRules` passes on a commit where `a.toml` and `b.toml` have one version.
+//! squashed to one commit; or merged, where a test says ([`merged`]). `repoRules` passes on a commit where `a.toml` and `b.toml` have one version.
 
 use super::*;
 use mek_runs::Listed;
@@ -24,19 +24,34 @@ fn red_group(program: &str, passes: [bool; 5]) -> App {
         app.github.file_at(at, "b.toml", if passes { "v = \"1\"\n" } else { "v = \"2\"\n" });
     }
     app.github.changed_between(&line[0], &line[4], &["6.rs", "7.rs", "8.rs", "9.rs"]);
-    for ((n, own), pair) in [(6u8, 0x46), (7, 0x47), (8, 0x48), (9, 0x49)].into_iter().zip(line.windows(2)) {
-        let file = format!("{n}.rs");
-        app.github.pull(n.into(), &sha(own), &sha(3), &sha(1));
-        app.github.changed_between(&sha(3), &sha(own), &[&file, "docs/also.md"]);
-        app.github.changed_between(&pair[0], &pair[1], &[&file]);
-        app.github.message(&pair[1], &format!("Change {n} (#{n})\n\nThe body (#99)"));
+    for (n, own) in [(6, 0x46), (7, 0x47), (8, 0x48), (9, 0x49)] {
+        app.github.pull(n, &sha(own), &sha(3), &sha(1));
     }
     app
 }
 
+/// The queue merges: the second parent of each of the group's commits is its pull request's newest commit.
+fn merged(app: App) -> App {
+    for (before, at, own) in [(3, 0x31, 0x46), (0x31, 0x32, 0x47), (0x32, 0x33, 0x48), (0x33, 0x34, 0x49)] {
+        app.github.parents_of(&sha(at), &[sha(before), sha(own)]);
+    }
+    app
+}
+
+/// Every read of `path` at commit `at` fails from now on.
+fn unreadable(app: &App, path: &str, at: u8) {
+    app.github.trouble(Trouble::Broken(format!("/repos/octo/repo/contents/{path}?ref={}", sha(at)).leak()));
+}
+
 impl App {
+    fn deliver_four(&self) {
+        let body = group_delivery_of(&sha(0x34), &sha(3), 9);
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(self.receiver.receive(&signature, Some(b"merge_group"), &body), Answer::Queued);
+    }
+
     async fn judge_group(&self) {
-        self.deliver_group(&sha(0x34), &sha(3), "refs/heads/trunk");
+        self.deliver_four();
         self.work().await;
     }
 
@@ -75,10 +90,11 @@ impl App {
 /// Whoever broke it, the group's verdict and the pull request say so, and nothing is posted on the group's parts.
 #[tokio::test]
 async fn a_red_group_names_the_pull_request_that_broke_it() {
-    for (broke, judged) in [(1usize, vec![0, 1, 2]), (2, vec![1, 2]), (3, vec![2, 3]), (4, vec![2, 3])] {
-        let app = red_group(PROGRAM, std::array::from_fn(|point| point < broke));
+    for (broke, number, own, judged) in
+        [(1usize, 6, 0x46, vec![0, 1, 2]), (2, 7, 0x47, vec![1, 2]), (3, 8, 0x48, vec![2, 3]), (4, 9, 0x49, vec![2, 3])]
+    {
+        let app = merged(red_group(PROGRAM, std::array::from_fn(|point| point < broke)));
         app.judge_group().await;
-        let number = broke + 5;
         let group = (sha(0x34), "failure".to_owned());
         let (verdicts, summary) = app.checks_named("mek");
         assert_eq!(verdicts, [group.clone(), group.clone()], "red at once, then with the name");
@@ -87,7 +103,7 @@ async fn a_red_group_names_the_pull_request_that_broke_it() {
         assert_eq!(app.checks_named("mek / rules").0, [group], "{number}: no part's job has a check");
 
         let (named, text) = app.checks_named(NAMED);
-        assert_eq!(named, [(sha(0x46 + u8::try_from(broke).expect("small") - 1), "neutral".to_owned())]);
+        assert_eq!(named, [(sha(own), "neutral".to_owned())]);
         assert!(text.contains(&sha(0x34)) && text.contains("`repoRules`"), "{text}");
         assert_eq!(app.points_judged().await, judged, "{number}");
 
@@ -97,6 +113,74 @@ async fn a_red_group_names_the_pull_request_that_broke_it() {
     }
 }
 
+/// Of a squash GitHub says whose it is only for the group's own commit, in the delivery: another is named alone.
+#[tokio::test]
+async fn a_squash_has_a_name_only_as_the_groups_own_commit() {
+    let app = red_group(PROGRAM, [true, true, true, true, false]);
+    app.judge_group().await;
+    assert!(app.checks_named("mek").1.starts_with("**#9 broke this group:**"), "{}", app.checks_named("mek").1);
+    assert_eq!(app.checks_named(NAMED).0, [(sha(0x49), "neutral".to_owned())]);
+
+    let app = red_group(PROGRAM, [true, true, false, false, false]);
+    app.judge_group().await;
+    assert!(app.checks_named("mek").1.starts_with(&format!("**{} broke this group:**", sha(0x32))), "{}", app.checks_named("mek").1);
+    assert_eq!(app.checks_named(NAMED).0, []);
+}
+
+/// Regression (review of mek#673): GitHub failing on a file that the rules read counted as the code's failure, in the
+/// group's own run and in a part's, and named whoever was next to it.
+#[tokio::test]
+async fn a_file_that_cant_be_read_names_nobody() {
+    let app = merged(red_group(PROGRAM, [true; 5]));
+    unreadable(&app, "b.toml", 0x34);
+    app.judge_group().await;
+    assert_eq!(app.checks_named("mek").0, [(sha(0x34), "failure".to_owned())], "no answer: red, and nothing to split");
+    assert_eq!(app.points_judged().await, [0usize; 0]);
+
+    // Pull request 9 broke it; the part before pull request 8 can't be read.
+    let app = merged(red_group(PROGRAM, [true, true, true, true, false]));
+    unreadable(&app, "b.toml", 0x32);
+    app.judge_group().await;
+    let (_, summary) = app.checks_named("mek");
+    assert!(summary.starts_with("Nothing in this group is named: `repoRules` had no answer"), "{summary}");
+    assert_eq!(app.checks_named(NAMED).0, []);
+}
+
+/// A failure that isn't there when the same files are judged again names nobody, whatever made it.
+#[tokio::test]
+async fn a_failure_that_doesnt_come_again_names_nobody() {
+    let app = merged(red_group(PROGRAM, [true, true, true, true, false]));
+    app.deliver_four();
+    let job = app.worker.queue.take(false).expect("the group");
+    // The group is judged, and its split stops at the first part.
+    unreadable(&app, "repo-rules.toml", 0x32);
+    app.worker.look_all(&job).await;
+    assert_eq!(app.checks_named("mek").0.len(), 1);
+    app.github.unbreak();
+    app.github.file_at(&sha(0x34), "b.toml", "v = \"1\"\n");
+    let Kind::Group(group) = &job.kind else { panic!("a group") };
+    app.worker.split_group(&job, group).await;
+    let (_, summary) = app.checks_named("mek");
+    assert!(summary.starts_with("Nothing in this group is named: `repoRules` failed, and didn't when"), "{summary}");
+    assert_eq!(app.checks_named(NAMED).0, []);
+}
+
+/// Past its time a split judges no further part, and says so.
+#[tokio::test]
+async fn a_split_stops_when_its_time_is_over() {
+    let app = merged(red_group(PROGRAM, [true, true, false, false, false]));
+    app.deliver_four();
+    let job = app.worker.queue.take(false).expect("the group");
+    unreadable(&app, "repo-rules.toml", 0x32);
+    app.worker.look_all(&job).await;
+    app.github.unbreak();
+    let Kind::Group(group) = &job.kind else { panic!("a group") };
+    let stages = Stages::picked("split", None, &*app.clock);
+    let now = crate::time::unix_ms(&*app.clock);
+    let said = app.worker.try_split(&job, group, now, &stages).await.expect("an answer");
+    assert_eq!(said.as_deref(), Some("Nothing in this group is named: looking for what broke `repoRules` took too long."));
+}
+
 /// Main red by itself is no pull request's doing.
 #[tokio::test]
 async fn nobody_is_named_when_the_base_is_red_too() {
@@ -104,7 +188,7 @@ async fn nobody_is_named_when_the_base_is_red_too() {
     app.judge_group().await;
     let (verdicts, summary) = app.checks_named("mek");
     assert_eq!(verdicts.len(), 2);
-    assert!(summary.starts_with("No pull request of this group is named: `repoRules` fails without them too"), "{summary}");
+    assert!(summary.starts_with("Nothing in this group is named: `repoRules` fails without it too"), "{summary}");
     assert_eq!(app.checks_named(NAMED).0, []);
 }
 
@@ -117,7 +201,7 @@ async fn a_job_without_an_answer_names_nobody() {
     assert_eq!(app.checks_named("mek").0.len(), 1, "red, and nothing to split");
     assert_eq!(app.points_judged().await, [0usize; 0]);
 
-    let app = red_group("await Promise.all([shellTest(), repoRules()]);", [true, true, false, false, false]);
+    let app = merged(red_group("await Promise.all([shellTest(), repoRules()]);", [true, true, false, false, false]));
     app.judge_group().await;
     assert!(app.checks_named("mek").1.starts_with("**#7 broke this group:** `repoRules`"), "{}", app.checks_named("mek").1);
 }
@@ -125,7 +209,7 @@ async fn a_job_without_an_answer_names_nobody() {
 /// A part whose job had no answer ends that job's split, and the next job that failed is asked.
 #[tokio::test]
 async fn the_next_failed_job_is_asked_when_the_first_names_nobody() {
-    let app = red_group("await Promise.all([repoRules(), lockRules()]);", [false; 5]);
+    let app = merged(red_group("await Promise.all([repoRules(), lockRules()]);", [false; 5]));
     for at in [0x33, 0x34] {
         app.github.lock_at(&sha(at), &lockfile("two"));
     }
@@ -134,43 +218,30 @@ async fn the_next_failed_job_is_asked_when_the_first_names_nobody() {
     assert!(summary.starts_with("**#8 broke this group:** `lockRules`"), "{summary}");
 }
 
-/// The commit's message is a hint: a pull request that it can't be names the commit alone, and gets no check.
+/// A merge that isn't of an open pull request's newest commit, or of one pull request's, names the commit alone.
 #[tokio::test]
-async fn a_pull_request_the_commit_cant_be_is_not_named() {
+async fn a_merge_that_is_no_one_pull_requests_is_named_alone() {
     type Change = fn(&App);
-    let cases: [(&str, Change); 6] = [
-        ("no number", |app| app.github.message(&sha(0x32), "Change 7")),
-        ("no such pull request", |app| app.github.message(&sha(0x32), "Change 7 (#77)")),
-        ("another's number", |app| app.github.message(&sha(0x32), "Change 7 (#6)")),
+    let cases: [(&str, Change); 4] = [
         ("closed", |app| app.github.close(7)),
-        ("a merge of an older commit", |app| app.github.parents_of(&sha(0x32), &[sha(0x31), sha(0x50)])),
+        ("an older commit", |app| app.github.parents_of(&sha(0x32), &[sha(0x31), sha(0x50)])),
+        ("two pull requests'", |app| app.github.pull(17, &sha(0x47), &sha(3), &sha(1))),
         ("no permission to read it", |app| app.github.trouble(Trouble::Forbidden("/repos/octo/repo/pulls/7"))),
     ];
     for (name, change) in cases {
-        let app = red_group(PROGRAM, [true, true, false, false, false]);
+        let app = merged(red_group(PROGRAM, [true, true, false, false, false]));
         change(&app);
         app.judge_group().await;
         let (_, summary) = app.checks_named("mek");
         assert!(summary.starts_with(&format!("**{} broke this group:**", sha(0x32))), "{name}: {summary}");
-        assert!(app.checks_named(NAMED).0.is_empty(), "{name}");
+        assert_eq!(app.checks_named(NAMED).0, [], "{name}");
     }
-}
-
-/// A queue that merges rather than squashes: the commit's second parent is the pull request's newest commit.
-#[tokio::test]
-async fn a_merge_of_the_pull_requests_newest_commit_names_it() {
-    let app = red_group(PROGRAM, [true, true, false, false, false]);
-    app.github.message(&sha(0x32), "Merge pull request #7 from octo/seven");
-    app.github.parents_of(&sha(0x32), &[sha(0x31), sha(0x47)]);
-    app.judge_group().await;
-    assert!(app.checks_named("mek").1.starts_with("**#7 broke this group:**"), "{}", app.checks_named("mek").1);
-    assert_eq!(app.checks_named(NAMED).0, [(sha(0x47), "neutral".to_owned())]);
 }
 
 /// GitHub failing in the middle leaves the group red, as it was, with nobody named; failing once is tried again.
 #[tokio::test]
 async fn a_split_that_fails_leaves_the_verdict() {
-    let app = red_group(PROGRAM, [true, true, false, false, false]);
+    let app = merged(red_group(PROGRAM, [true, true, false, false, false]));
     app.github.trouble(Trouble::Broken("/repos/octo/repo/pulls/7"));
     app.judge_group().await;
     assert_eq!(app.checks_named("mek").0, [(sha(0x34), "failure".to_owned())]);

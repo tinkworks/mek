@@ -1,22 +1,28 @@
-//! Which pull request broke a red group of several (#423): mek judges parts of the group until one is named.
+//! Which commit, and so which pull request, broke a red group of several (#423): mek judges parts of the group until one
+//! is left.
 //!
-//! The queue made the group as a line of commits on its base, one for each pull request, so a *part* is a commit that
-//! exists already: the base with the first pull requests of the group. Point 0 is the base, point `n` the whole group.
-//! Each test halves what is in doubt, and the one named is the pull request whose step turns the job red: the job passed
-//! on the part before it, and failed with it. The rules, checked in `docs/verification/GroupSplit.tla`:
+//! The queue made the group as a line of commits on its base. A pull request is one commit of that line where the queue
+//! squashes or merges, and several where it rebases, and nothing in the line itself says whose a commit is. A *part* is a
+//! commit that exists already: the base with the first commits of the group. Point 0 is the base, point `n` the whole
+//! group. Each test halves what is in doubt, and the commit that is left is the step that turns the job red: the job
+//! passed on the part before it, and failed with it. The rules, checked in `docs/verification/GroupSplit.tla`:
 //!
-//! - **Nobody is named on a guess.** Both sides of the step were judged in this split, the group itself by its own run.
-//!   The base counts as untested: main can be red by itself, so when the first pull request is the one left, the base is
-//!   judged too, and if the job fails there nobody is named.
+//! - **Nothing is named on a guess.** Both sides of the step were judged in this split, the group itself by its own run.
+//!   The base counts as untested: main can be red by itself, so when the first commit is the one left, the base is judged
+//!   too, and if the job fails there nothing is named.
+//! - **A failure is judged twice.** A passed answer needs everything to have worked; a failed one could be an outage that
+//!   looked like one. So the part where the job failed is judged again with no earlier answer reused, and only a second
+//!   failure names it.
 //! - **Only a job that failed counts**, the same call with the same arguments. One with no answer (a part gets no
-//!   machine, GitHub was down) says nothing of the code: the split of that job ends with nobody named.
-//! - **It ends**: each test leaves less in doubt, so a group of `n` takes at most `ceil(log2 n) + 1`.
+//!   machine, a file couldn't be read) says nothing of the code: the split of that job ends with nothing named.
+//! - **It ends**: each test leaves less in doubt, so a job takes at most `ceil(log2 n) + 2` runs in a group of `n`.
 //!
-//! A pull request that passes alone and fails only with an earlier one of the group is named: its step broke the group,
-//! and the earlier one lands without it. What a pull request did in its own check is not asked.
+//! A commit's pull request is named only by GitHub's own data, never by the commit's message, which its author can have
+//! written: `worker/split.rs`. One that passes alone and fails only with an earlier one of the group is named: its step
+//! broke the group, and the earlier one lands without it.
 //!
 //! Every part is judged as if it changed what the whole group changes, so that `plan` asks for the same jobs in each:
-//! a job that a part didn't need would say nothing of it. Answers are reused by their inputs as in any run.
+//! a job that a part didn't need would say nothing of it.
 
 use mek_runs::{Job, Outcome};
 
@@ -29,12 +35,18 @@ pub(crate) struct Split {
     failed: usize,
     /// How it went at the base, once that was tested.
     base: Option<bool>,
+    /// Whether it failed again at `failed`, once that was judged a second time.
+    again: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
     /// Judge this point.
     Test(usize),
+    /// Judge this point a second time, where the job failed, with no earlier answer reused.
+    Again(usize),
+    /// The job didn't fail a second time.
+    Unsure,
     /// The job passes before this point and fails at it.
     Named(usize),
     /// The job fails on the base too.
@@ -42,9 +54,9 @@ pub(crate) enum Next {
 }
 
 impl Split {
-    /// A group of `several` pull requests, in which the job failed. `None` for fewer than two: there is nothing to split.
+    /// A group of `several` commits, in which the job failed. `None` for fewer than two: there is nothing to split.
     pub(crate) fn new(several: usize) -> Option<Split> {
-        (several >= 2).then_some(Split { passed: 0, failed: several, base: None })
+        (several >= 2).then_some(Split { passed: 0, failed: several, base: None, again: None })
     }
 
     pub(crate) fn next(&self) -> Next {
@@ -53,7 +65,11 @@ impl Split {
             Some(false) => Next::BaseFails,
             _ if doubt > 1 => Next::Test(self.passed.saturating_add(doubt / 2)),
             None if self.passed == 0 => Next::Test(0),
-            _ => Next::Named(self.failed),
+            _ => match self.again {
+                None => Next::Again(self.failed),
+                Some(true) => Next::Named(self.failed),
+                Some(false) => Next::Unsure,
+            },
         }
     }
 
@@ -66,6 +82,11 @@ impl Split {
         } else {
             self.failed = self.failed.min(point);
         }
+    }
+
+    /// The job passed, or failed, when it was judged a second time.
+    pub(crate) fn record_again(&mut self, passed: bool) {
+        self.again = Some(!passed);
     }
 }
 
@@ -87,31 +108,10 @@ fn passed(job: &Job) -> Option<bool> {
     }
 }
 
-/// The pull request that the first line of a queue's commit says it is: GitHub ends a squash's with `(#12)` and starts a
-/// merge's with `Merge pull request #12 from `. A hint, never a fact: a title is its author's to write.
-pub(crate) fn hint(line: &str) -> Option<u64> {
-    let digits = match line.strip_prefix("Merge pull request #") {
-        Some(rest) => rest.split_once(" from ")?.0,
-        None => line.trim_end().strip_suffix(')')?.rsplit_once("(#")?.1,
-    };
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse().ok())?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn a_hint_is_the_number_github_wrote_into_the_commits_first_line() {
-        assert_eq!(hint("Add a thing (#12)"), Some(12));
-        assert_eq!(hint("Revert \"Add a thing (#12)\" (#13)"), Some(13), "the last is GitHub's");
-        assert_eq!(hint("Merge pull request #14 from octo/fix-(#12)"), Some(14));
-        for none in ["", "Add a thing", "(#)", "(#1x)", "(#+1)", "(#12) more", "#12", "Merge pull request #1", "(#99999999999999999999999)"]
-        {
-            assert_eq!(hint(none), None, "{none}");
-        }
-    }
 
     fn job(function: &str, arguments: serde_json::Value, outcome: Option<Outcome>) -> Job {
         Job {
@@ -162,10 +162,11 @@ mod tests {
         /// point where the job fails right after one where it passes, or nobody when it fails on the base.
         #[test]
         fn a_split_ends_and_names_only_a_step_that_broke_the_job() {
-            let case = gens::tuple((gens::u64_range(2..=80), gens::vec(gens::bool(), 81..=81)));
-            property(case, |_cx, (n, mut passes): (u64, Vec<bool>)| {
+            let case = gens::tuple((gens::u64_range(2..=80), gens::vec(gens::bool(), 81..=81), gens::u64_range(0..=80)));
+            property(case, |_cx, (n, passes, outage): (u64, Vec<bool>, u64)| {
                 let n = usize::try_from(n).expect("small");
-                passes[n] = false;
+                // One judgment says "failed" of code that passes: at `outage`, the group's own run or a part's.
+                let outage = if passes[n] { n } else { usize::try_from(outage).expect("small") };
                 let mut split = Split::new(n).expect("several");
                 let mut asked = Vec::new();
                 let end = loop {
@@ -173,8 +174,9 @@ mod tests {
                         Next::Test(point) => {
                             prop_assert!(point < n && !asked.contains(&point), "{point} of {n}, after {asked:?}");
                             asked.push(point);
-                            split.record(point, passes[point]);
+                            split.record(point, passes[point] && point != outage);
                         }
+                        Next::Again(point) => split.record_again(passes[point]),
                         end => break end,
                     }
                 };
@@ -182,7 +184,8 @@ mod tests {
                 prop_assert!(asked.len() <= most, "{n} took {asked:?}");
                 match end {
                     Next::Named(point) => prop_assert!(!passes[point] && passes[point - 1], "{point} after {asked:?}"),
-                    _ => prop_assert!(!passes[0]),
+                    Next::Unsure => prop_assert!(asked.contains(&outage) || outage == n),
+                    _ => prop_assert!(!passes[0] || outage == 0),
                 }
             })
             .check();

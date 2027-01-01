@@ -1240,24 +1240,6 @@ impl InstallationApi<'_> {
         answer.parents.into_iter().map(|parent| Sha::parse(parent.sha, what)).collect()
     }
 
-    /// The first line of a commit's message, which anyone may have written, and its parents, in order.
-    pub(crate) async fn commit_line(&self, at: &Sha) -> Result<(String, Vec<Sha>), Error> {
-        #[derive(Deserialize)]
-        struct Parent {
-            sha: String,
-        }
-        #[derive(Deserialize)]
-        struct Answer {
-            #[serde(default)]
-            message: String,
-            parents: Vec<Parent>,
-        }
-        let what = "reading a commit's message";
-        let answer: Answer = self.get(what, &format!("/git/commits/{at}")).await?;
-        let parents = answer.parents.into_iter().map(|parent| Sha::parse(parent.sha, what)).collect::<Result<_, _>>()?;
-        Ok((answer.message.lines().next().unwrap_or_default().to_owned(), parents))
-    }
-
     /// The id of a commit's tree: two commits with one tree hold the same files, whatever their parents.
     pub(crate) async fn tree_of(&self, at: &Sha) -> Result<String, Error> {
         #[derive(Deserialize)]

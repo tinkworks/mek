@@ -9,6 +9,7 @@ use crate::pipeline::{self, VERDICT};
 use crate::queue::{GroupJob, Job};
 use crate::split::{Next, Split, failed, went};
 use crate::stages::Stages;
+use crate::time;
 use mek_core::retry::{Sleeper, Verdict as Retry};
 use mek_runs::{RunId, Scope};
 use serde_json::json;
@@ -22,9 +23,15 @@ const CHECK: &str = "mek: merge queue";
 pub(super) struct Part {
     /// The round of these runs, which no other has: two groups can share a part and change different files.
     pub(super) round: i32,
+    /// Whether they reuse no earlier answer.
+    pub(super) fresh: bool,
     /// What the whole group changes.
     pub(super) changed: Vec<String>,
 }
+
+/// How long a split may take in all, its retries included, before no further part is judged: it keeps a place that other
+/// checks of the repository wait for, and whoever wants to know has the red verdict.
+const LIMIT_MS: i64 = 5 * 60 * 1000;
 
 /// The split of one group, and what it has learned.
 struct Group<'a> {
@@ -32,9 +39,15 @@ struct Group<'a> {
     repository_id: u64,
     line: &'a Line,
     source: String,
+    /// The runs of the parts, and those of a part judged a second time.
     part: Part,
+    again: Part,
     /// The jobs at each point judged so far; the last is the group's own run.
     jobs: BTreeMap<usize, Vec<mek_runs::Job>>,
+    /// The same, of the second time.
+    jobs_again: BTreeMap<usize, Vec<mek_runs::Job>>,
+    /// When to stop, in milliseconds since the Unix epoch.
+    until: i64,
 }
 
 /// What the split of one job came to.
@@ -43,6 +56,8 @@ enum Found {
     Step(usize),
     BaseFails,
     NoAnswer,
+    Unsure,
+    OutOfTime,
 }
 
 impl<S: Sleeper> Worker<S> {
@@ -51,12 +66,13 @@ impl<S: Sleeper> Worker<S> {
     /// leaves it at that.
     pub(super) async fn split_group(&self, job: &Job, group: &GroupJob) {
         let (repository, head) = (&job.repository, group.candidate.head.as_str());
+        let until = time::unix_ms(&*self.clock).saturating_add(LIMIT_MS);
         let tried = self
             .retry
             .run(
                 |_| async {
                     let stages = Stages::picked("split", None, &*self.clock);
-                    self.timed(self.try_split(job, group, &stages), &stages).await
+                    self.timed(self.try_split(job, group, until, &stages), &stages).await
                 },
                 |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop },
             )
@@ -70,7 +86,7 @@ impl<S: Sleeper> Worker<S> {
 
     /// What the group's verdict now says of it; `None` when there is nothing to split. Safe to repeat: the runs of the
     /// parts that were judged are found again.
-    async fn try_split(&self, job: &Job, group: &GroupJob, stages: &Stages) -> Result<Option<String>, Error> {
+    pub(super) async fn try_split(&self, job: &Job, group: &GroupJob, until: i64, stages: &Stages) -> Result<Option<String>, Error> {
         let github = self.github.installation(job.installation, &job.repository).await?;
         let repository = github.repository().await?;
         let (queue, candidate) = (&group.queue, &group.candidate);
@@ -89,16 +105,20 @@ impl<S: Sleeper> Worker<S> {
         let Some(red) = red else { return Ok(None) };
         let Some((_, jobs)) = self.runs.look(red.id).await.map_err(Error::Runs)? else { return Ok(None) };
         let suspects: Vec<mek_runs::Job> = failed(&jobs).cloned().collect();
-        let Some(round) = round(red.id).filter(|_| !suspects.is_empty()) else { return Ok(None) };
+        let Some((round, second)) = rounds(red.id).filter(|_| !suspects.is_empty()) else { return Ok(None) };
         let file = github.file("reading the pipeline", &line.base, pipeline::FILE, pipeline::MAX_SOURCE).await?;
         let Some(Ok(source)) = pipeline::source(file) else { return Ok(None) };
+        let changed = github.changed_files(&line.base, &head).await?;
         let mut split = Group {
             github: &github,
             repository_id: repository.id,
             line: &line,
             source,
-            part: Part { round, changed: github.changed_files(&line.base, &head).await? },
+            part: Part { round, fresh: false, changed: changed.clone() },
+            again: Part { round: second, fresh: true, changed },
             jobs: BTreeMap::from([(several, jobs.clone())]),
+            jobs_again: BTreeMap::new(),
+            until,
         };
 
         // One job is enough to name one: the next is asked only where the one before named nobody.
@@ -107,15 +127,24 @@ impl<S: Sleeper> Worker<S> {
             let function = &like.function;
             let text = match self.find(job, &mut split, like, stages).await? {
                 Found::Step(point) => {
-                    said = Some(self.name_it(&split, &head, function, point).await?);
+                    said = Some(self.name_it(&split, &head, queue.newest(candidate), function, point).await?);
                     break;
                 }
                 Found::BaseFails => format!(
-                    "No pull request of this group is named: `{function}` fails without them too, on {}, which the group was made on.",
+                    "Nothing in this group is named: `{function}` fails without it too, on {}, which the group was made on.",
                     line.base
                 ),
                 Found::NoAnswer => {
-                    format!("No pull request of this group is named: `{function}` had no answer on a part of the group.")
+                    format!("Nothing in this group is named: `{function}` had no answer on a part of the group.")
+                }
+                Found::Unsure => {
+                    format!("Nothing in this group is named: `{function}` failed, and didn't when mek judged the same files again.")
+                }
+                Found::OutOfTime => {
+                    said.get_or_insert_with(|| {
+                        format!("Nothing in this group is named: looking for what broke `{function}` took too long.")
+                    });
+                    break;
                 }
             };
             said.get_or_insert(text);
@@ -133,17 +162,26 @@ impl<S: Sleeper> Worker<S> {
     async fn find(&self, job: &Job, group: &mut Group<'_>, like: &mek_runs::Job, stages: &Stages) -> Result<Found, Error> {
         let Some(mut split) = Split::new(group.line.merges.len()) else { return Ok(Found::NoAnswer) };
         loop {
-            let point = match split.next() {
-                Next::Test(point) => point,
+            let (point, again) = match split.next() {
+                Next::Test(point) => (point, false),
+                Next::Again(point) => (point, true),
                 Next::Named(point) => return Ok(Found::Step(point)),
                 Next::BaseFails => return Ok(Found::BaseFails),
+                Next::Unsure => return Ok(Found::Unsure),
             };
-            if !group.jobs.contains_key(&point) {
-                let run = self.judge_part(job, group, point, stages).await?;
+            let known = if again { &group.jobs_again } else { &group.jobs };
+            if !known.contains_key(&point) {
+                if time::unix_ms(&*self.clock) >= group.until {
+                    return Ok(Found::OutOfTime);
+                }
+                let part = if again { &group.again } else { &group.part };
+                let run = self.judge_part(job, group, part, point, stages).await?;
                 let jobs = self.runs.look(run).await.map_err(Error::Runs)?.map_or_else(Vec::new, |(_, jobs)| jobs);
-                group.jobs.insert(point, jobs);
+                if again { &mut group.jobs_again } else { &mut group.jobs }.insert(point, jobs);
             }
-            match group.jobs.get(&point).and_then(|jobs| went(jobs, like)) {
+            let known = if again { &group.jobs_again } else { &group.jobs };
+            match known.get(&point).and_then(|jobs| went(jobs, like)) {
+                Some(passed) if again => split.record_again(passed),
                 Some(passed) => split.record(point, passed),
                 None => return Ok(Found::NoAnswer),
             }
@@ -151,7 +189,7 @@ impl<S: Sleeper> Worker<S> {
     }
 
     /// Runs the pipeline on a part of the group: with no machine, as for any group of several, and no check.
-    async fn judge_part(&self, job: &Job, group: &Group<'_>, point: usize, stages: &Stages) -> Result<RunId, Error> {
+    async fn judge_part(&self, job: &Job, group: &Group<'_>, part: &Part, point: usize, stages: &Stages) -> Result<RunId, Error> {
         let at = group.line.at(point);
         let files = Pipeline { source: group.source.clone(), base: group.line.base.clone(), merge: at.clone() };
         let subject = Subject {
@@ -164,24 +202,26 @@ impl<S: Sleeper> Worker<S> {
             proof: None,
             note: None,
             push: false,
-            part: Some(&group.part),
+            part: Some(part),
         };
         let (run, _, _) = self.open_and_run(group.github, job, &subject, &files, None, stages).await?;
         Ok(run)
     }
 
-    /// What to say of the step at `point`, which broke `function`; its pull request gets a check that says so.
-    async fn name_it(&self, group: &Group<'_>, head: &Sha, function: &str, point: usize) -> Result<String, Error> {
+    /// What to say of the step at `point`, which broke `function`; its pull request gets a check that says so. `newest` is
+    /// the pull request that the queue says the group's own commit is.
+    async fn name_it(&self, group: &Group<'_>, head: &Sha, newest: Option<u64>, function: &str, point: usize) -> Result<String, Error> {
         let (at, before) = (group.line.at(point), group.line.at(point.saturating_sub(1)));
-        let Some((number, pull)) = pull_of(group.github, at, before).await? else {
+        let newest = newest.filter(|_| at == head);
+        let Some((number, pull)) = pull_of(group.github, at, newest).await? else {
             return Ok(format!(
-                "**{at} broke this group:** `{function}` passes on the commit before it and fails with it. mek can't tell for certain which pull request that is."
+                "**{at} broke this group:** `{function}` passes on the commit before it and fails with it. GitHub doesn't say which pull request that commit is."
             ));
         };
         let text = format!(
             "The merge queue tested this pull request in a group with others, as {head}, and `{function}` failed there. mek judged parts of \
-             the group to see why: `{function}` passes on {before}, the part before this pull request, and fails on {at}, with it.\n\nThe \
-             check `{VERDICT}` on {head} has what the job said."
+             the group to see why: `{function}` passes on {before}, and fails on the commit after it, {at}, which is this pull request's.\n\n\
+             The check `{VERDICT}` on {head} has what the job said."
         );
         let verdict = Verdict::new(Conclusion::Neutral, format!("Broke a merge group: {function}"), text);
         let (on, id) = (On { repository: group.repository_id, at: &pull.head, name: CHECK }, format!("{JUDGE} split {head}"));
@@ -193,9 +233,11 @@ impl<S: Sleeper> Worker<S> {
     }
 }
 
-/// The round of the runs of the parts of the group whose red run is `red`: after the first, and no other group's.
-fn round(red: RunId) -> Option<i32> {
-    i32::try_from(red).ok()?.checked_add(1)
+/// The rounds of the two kinds of runs of the parts of the group whose red run is `red`: after the first, and no other
+/// group's.
+fn rounds(red: RunId) -> Option<(i32, i32)> {
+    let first = i32::try_from(red).ok()?.checked_mul(2)?;
+    Some((first, first.checked_add(1)?))
 }
 
 impl Line {
@@ -205,23 +247,25 @@ impl Line {
     }
 }
 
-/// The pull request that the queue's commit `at`, after `before`, lands. Its message is only the pull request to ask
-/// about, as its author may have written it: a merge must be of that pull request's newest commit, and a squash must
-/// change no file that the pull request doesn't. `None` too where GitHub won't say, unless trying again may help.
-async fn pull_of(github: &InstallationApi<'_>, at: &Sha, before: &Sha) -> Result<Option<(u64, Pull)>, Error> {
-    let Some((line, parents)) = said(github.commit_line(at).await)? else { return Ok(None) };
-    let Some(number) = crate::split::hint(&line) else { return Ok(None) };
-    let Some(pull) = said(github.pull(number).await)?.filter(|pull| pull.open && pull.into_default) else { return Ok(None) };
-    let same = match parents.as_slice() {
-        [_, of] => *of == pull.head,
-        [_] => {
-            let own = said(github.changed_files(&pull.base, &pull.head).await)?.unwrap_or_default();
-            let step = said(github.changed_files(before, at).await)?.unwrap_or_default();
-            !step.is_empty() && step.iter().all(|file| own.contains(file))
-        }
-        _ => false,
+/// The pull request that the queue's commit `at` lands, by GitHub's own data: the one open pull request whose newest
+/// commit `at` merges, as its second parent, or `newest`. The commit's message isn't asked: where the queue rebases, its
+/// author wrote it. So a squash in the middle of a group, and a rebase's, has no name.
+async fn pull_of(github: &InstallationApi<'_>, at: &Sha, newest: Option<u64>) -> Result<Option<(u64, Pull)>, Error> {
+    let merged = match said(github.parents(at).await)?.as_deref() {
+        Some([_, of]) => Some(of.clone()),
+        _ => None,
     };
-    Ok(same.then_some((number, pull)))
+    let number = match &merged {
+        Some(of) => match said(github.pulls_at(of).await)?.as_deref() {
+            Some([one]) => Some(*one),
+            _ => None,
+        },
+        None => newest,
+    };
+    let Some(number) = number else { return Ok(None) };
+    let pull = said(github.pull(number).await)?;
+    let pull = pull.filter(|pull| pull.open && pull.into_default && merged.is_none_or(|of| of == pull.head));
+    Ok(pull.map(|pull| (number, pull)))
 }
 
 /// An answer, or `None` for an error that stays.

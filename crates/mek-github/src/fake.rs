@@ -336,8 +336,6 @@ struct State {
     labels: Vec<String>,
     /// The files a compare of two commits on a line lists, by `base...head`: a merge group's change.
     compared: BTreeMap<String, Vec<String>>,
-    /// Commits' messages, where a test says.
-    messages: BTreeMap<String, String>,
     /// What a test says of a pull request beyond its commits, field by field as GitHub names them.
     about: BTreeMap<u64, Value>,
     /// Check runs that other Apps posted, as GitHub lists them.
@@ -620,11 +618,6 @@ impl FakeGithub {
         lock(&self.state).parents.insert(commit.to_owned(), parents.to_vec());
     }
 
-    /// Commit `commit` has this message.
-    pub fn message(&self, commit: &str, text: &str) {
-        lock(&self.state).messages.insert(commit.to_owned(), text.to_owned());
-    }
-
     /// Commit `other` holds the same files as `of`: they have one tree, as a group and the merge it was tested as do.
     pub fn same_tree(&self, of: &str, other: &str) {
         let mut state = lock(&self.state);
@@ -772,8 +765,7 @@ impl FakeGithub {
         lock(&self.state).truncated = true;
     }
 
-    /// What a compare of `base...head` lists as changed: two commits on one line, for a merge group, or a pull request's
-    /// own commits and its target.
+    /// What a compare of `base...head`, two commits on one line, lists as changed: for a merge group.
     pub fn changed_between(&self, base: &str, head: &str, files: &[&str]) {
         lock(&self.state).compared.insert(format!("{base}...{head}"), files.iter().map(|f| (*f).to_owned()).collect());
     }
@@ -1326,7 +1318,7 @@ impl State {
             // A compare of the target's newest commit with GitHub's merge of the pull request into it, or
             // of two commits on main's line.
             let pull = self.pulls.values().find(|p| matches!(&p.merge, Merge::Made(merge) if range == format!("{}...{merge}", p.base)));
-            let Some(pull) = pull else { return self.line_or_own(range, page).map_or_else(missing, |answer| ok(&answer)) };
+            let Some(pull) = pull else { return self.line(range, page).map_or_else(missing, |answer| ok(&answer)) };
             // As GitHub: the files are on the first page only, and at most 300 of them.
             let files: Vec<Value> = pull
                 .changed
@@ -1386,8 +1378,7 @@ impl State {
         Some(self.parents.get(at).map_or_else(missing, |parents| {
             let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
             let tree = self.trees.get(at).map_or(at, String::as_str);
-            let message = self.messages.get(at).map_or("", String::as_str);
-            ok(&json!({"sha": at, "message": message, "parents": parents, "tree": {"sha": tree}}))
+            ok(&json!({"sha": at, "parents": parents, "tree": {"sha": tree}}))
         }))
     }
 
@@ -1640,14 +1631,6 @@ impl State {
             "ahead"
         } else {
             "diverged"
-        })
-    }
-
-    /// [`Self::line`], or the files of a pull request's own commits and its target, where a test lists them.
-    fn line_or_own(&self, range: &str, page: usize) -> Option<Value> {
-        self.line(range, page).or_else(|| {
-            let files: Vec<Value> = self.compared.get(range)?.iter().map(|name| json!({"filename": name})).collect();
-            Some(json!({"files": files}))
         })
     }
 

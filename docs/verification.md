@@ -127,20 +127,22 @@ matching `label.rs` ships.
 
 ### Splitting a red merge-queue group
 
-[`GroupSplit.tla`](verification/GroupSplit.tla) models how mek finds the pull request that broke a group
-(`crates/mek-github/src/split.rs`), for a group of 6 and every way a job can go at each part of it: pass, fail or no
-answer, in any order, main red by itself included, and mek stopping at any moment. `GroupSplit.cfg` runs on PRs and has
-its liveness too, as it is small: 4,077 distinct states in 0.01 s (`scripts/verify.sh tla`, tlala 0.1.7 on an Apple
-silicon Mac, 2027-01-01).
+[`GroupSplit.tla`](verification/GroupSplit.tla) models how mek finds the commit, and so the pull request, that broke a
+group (`crates/mek-github/src/split.rs`), for a group of 6 and every way a job can go at each part of it: pass, fail or
+no answer, in any order, main red by itself included, and mek stopping at any moment. One judgment may say "failed" of
+code that passes: an outage that the job took for the code's. `GroupSplit.cfg` runs on PRs and has its liveness too, as
+it is small: 17,523 distinct states in under 0.1 s (`scripts/verify.sh tla`, tlala 0.1.7 on an Apple silicon Mac,
+2027-01-01).
 
-- `NamedBrokeIt`: a pull request whose own changes pass is never named. Its own changes are its step in the group: the
-  job passes on the part before it and fails with it. One that passes alone but fails after an earlier one of the group
-  did break the group, and is named.
-- `Ends` and `FewTests`: a split always ends, within `ceil(log2 n) + 1` tests.
+- `NamedBrokeIt`: a commit whose own changes pass is never named. Its own changes are its step in the group: the job
+  passes on the part before it and fails with it. One that passes alone but fails after an earlier one of the group did
+  break the group, and is named.
+- `Ends` and `FewTests`: a split always ends, within `ceil(log2 n) + 1` tests and one second judgment.
 
-Both have teeth: with `TestBase = FALSE` (main taken as green on trust) tlala finds a pull request named for main's own
-failure, and without `WF_vars(Work)` a split that never ends. `split.rs` has the same properties as a tear test, for
-groups up to 80.
+Each has teeth: with `TestBase = FALSE` (main taken as green on trust) or `Twice = FALSE` (a failure believed at once)
+tlala finds a commit named that broke nothing, and without `WF_vars(Work)` a split that never ends. Two outages in one
+split could still name a wrong one, if both hit the same part; the code gives no answer for those it knows of. How a
+commit's pull request is found is not in the spec. `split.rs` has the same properties as a tear test, for groups up to 80.
 
 ## loom: lock-free protocols
 

@@ -166,6 +166,7 @@ impl<S: Sleeper> Worker<S> {
             push: false,
             unpushed: true,
             silent: true,
+            fresh: false,
             below: None,
             proof: None,
             trees: Mutex::default(),
