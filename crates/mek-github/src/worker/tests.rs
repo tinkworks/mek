@@ -666,10 +666,7 @@ async fn actions_starts_a_workflow_at_the_merge_and_takes_its_conclusion() {
     let app = pipeline_app(program, &lockfile("three"));
     app.deliver("opened");
     app.work().await;
-    assert_eq!(
-        app.named(),
-        [r#"mek / actions [{"inputs":{"jobs":"windows","workflow":"ci"},"workflow":"ci-dispatch.yml"}] success"#, "mek success"]
-    );
+    assert_eq!(app.named(), ["mek / actions workflow=ci-dispatch.yml success", "mek success"]);
     let dispatched = app.github.dispatches();
     assert_eq!(dispatched.len(), 1);
     assert_eq!(dispatched[0]["workflow"], "ci-dispatch.yml");
@@ -741,11 +738,7 @@ async fn actions_starts_nothing_for_a_fork() {
     app.deliver("opened");
     app.work().await;
     assert_eq!(app.github.dispatches(), Vec::<serde_json::Value>::new());
-    assert!(
-        app.summary(r#"mek / actions [{"workflow":"ci.yml"}]"#).contains("not a fork's"),
-        "{}",
-        app.summary(r#"mek / actions [{"workflow":"ci.yml"}]"#)
-    );
+    assert!(app.summary("mek / actions workflow=ci.yml").contains("not a fork's"), "{}", app.summary("mek / actions workflow=ci.yml"));
 }
 
 /// A repository whose tree lists longer than any other answer mek reads (auto-mobile-oss/simee's is 4.3 MB) is
@@ -835,9 +828,9 @@ impl crate::Machines for Machined {
 async fn test_runs_on_a_machine_and_its_report_is_the_check() {
     use mek_machines::job::Ending;
     for (ending, check, verdict) in [
-        (Some(Ending::Passed), "mek / test [{\"workspace\":\"crates/a\"}] success", "mek success"),
-        (Some(Ending::Failed), "mek / test [{\"workspace\":\"crates/a\"}] failure", "mek failure"),
-        (None, "mek / test [{\"workspace\":\"crates/a\"}] failure", "mek failure"),
+        (Some(Ending::Passed), "mek / test workspace=crates/a success", "mek success"),
+        (Some(Ending::Failed), "mek / test workspace=crates/a failure", "mek failure"),
+        (None, "mek / test workspace=crates/a failure", "mek failure"),
     ] {
         let mut app = pipeline_app("await test({ workspace: \"crates/a\" });", &lockfile("three"));
         let machines = Arc::new(Machined { ending, specs: std::sync::Mutex::default() });
@@ -2695,7 +2688,7 @@ async fn an_advisory_failure_leaves_the_verdict_green() {
     assert_eq!((verdict["name"].clone(), verdict["conclusion"].clone()), (json!(VERDICT), json!("success")), "{:?}", app.named());
     assert_eq!(verdict["output"]["title"], "Passed, 1 advisory job failed");
     let summary = verdict["output"]["summary"].as_str().unwrap_or_default();
-    assert!(summary.contains("| `lockRules [{\"advisory\":true}]` | advisory: failed | Advisory: 1 problem |"), "{summary}");
+    assert!(summary.contains("| `lockRules` | advisory: failed | Advisory: 1 problem |"), "{summary}");
     let jobs = jobs_of(&app, 5, &sha(9), &sha(2)).await;
     let job = job_of(&jobs, "lockRules");
     assert!(job.advisory());
@@ -2869,7 +2862,7 @@ async fn nagz_lints_the_merge_from_the_mirror() {
     app.work().await;
     let named = app.named();
     assert!(
-        named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz [{\"allowWarnings\":true}] success".to_owned()),
+        named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz allowWarnings success".to_owned()),
         "{named:?}"
     );
     let found = app.started("mek / nagz").2;
