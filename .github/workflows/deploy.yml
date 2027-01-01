@@ -28,7 +28,7 @@ jobs:
       group: deploy-production
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    # The first build of the app (ci/Dockerfile's `web` stage) on a cold builder compiles Rune for wasm twice.
+    # The first build of the app (ci/Dockerfile's `web` stage) on a cold builder compiles Rune for wasm.
     timeout-minutes: 150
     environment: production
     steps:

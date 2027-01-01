@@ -58,9 +58,13 @@ style{display:none!important}
 })();
 </script>
 <script type="module">
-import init from '<!-- mek:js -->';
-import { createSplitLoader } from '<!-- mek:chunk-loader -->';
 try {
+    // Imported here, not above: a script that doesn't arrive is then said below, and doesn't leave
+    // the still frame up as if it were the app.
+    const [{ default: init }, { createSplitLoader }] = await Promise.all([
+        import('<!-- mek:js -->'),
+        import('<!-- mek:chunk-loader -->'),
+    ]);
     // As the page that Rune's web-build.sh writes for a split build.
     const { wasm, manifest } = globalThis.mekBuild;
     const loader = createSplitLoader({ manifestUrl: manifest });
