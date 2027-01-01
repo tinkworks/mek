@@ -22,6 +22,21 @@ use std::time::Duration;
 /// them for a verdict.
 pub(super) const KEEP_LIMIT: Duration = Duration::from_millis(500);
 
+/// How long each call to the record of posted checks may take: a stalled database must not hold back a finished verdict.
+/// One that is given up may still be applied later. That does no harm: a late begin only makes the record forget, and a
+/// late end counts only if no other post began since.
+pub(super) const RECORD_LIMIT: Duration = Duration::from_millis(500);
+
+/// The answer of the record's store, or an error if it takes longer than [`RECORD_LIMIT`].
+async fn soon<T>(sleeper: &impl Sleeper, call: impl Future<Output = Result<T, mek_runs::Error>>) -> Result<T, mek_runs::Error> {
+    tokio::select! {
+        // The store first: one that answers at once starts no timer.
+        biased;
+        answer = call => answer,
+        () = async { sleeper.sleep(RECORD_LIMIT).await } => Err(mek_runs::Error::Store("it took too long".to_owned())),
+    }
+}
+
 /// Where a check is: mek's checks of one name on a commit.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct On<'a> {
@@ -49,21 +64,21 @@ impl Records {
     }
 
     /// The id of the newest check, if the store knows.
-    async fn newest(&self, on: On<'_>) -> Option<String> {
+    async fn newest(&self, sleeper: &impl Sleeper, on: On<'_>) -> Option<String> {
         let place = Records::place(on)?;
         if lock(&self.unsure).contains(&place) {
             return None;
         }
-        self.store.newest(&place).await.unwrap_or_else(|error| {
+        soon(sleeper, self.store.newest(&place)).await.unwrap_or_else(|error| {
             tracing::warn!(%error, "could not read which check mek posted: asking GitHub");
             None
         })
     }
 
-    /// Best effort: a store that fails keeps no check from being posted.
-    async fn begin(&self, on: On<'_>) -> Option<(Place, Turn)> {
+    /// Best effort: a store that fails or stalls keeps no check from being posted.
+    async fn begin(&self, sleeper: &impl Sleeper, on: On<'_>) -> Option<(Place, Turn)> {
         let place = Records::place(on)?;
-        match self.store.begin(&place).await {
+        match soon(sleeper, self.store.begin(&place)).await {
             Ok(turn) => Some((place, turn)),
             Err(error) => {
                 tracing::warn!(%error, "could not record that a check is about to be posted");
@@ -73,8 +88,8 @@ impl Records {
         }
     }
 
-    async fn end(&self, (place, turn): (Place, Turn), id: &str) {
-        match self.store.end(&place, turn, id).await {
+    async fn end(&self, sleeper: &impl Sleeper, (place, turn): (Place, Turn), id: &str) {
+        match soon(sleeper, self.store.end(&place, turn, id)).await {
             Ok(true) => {}
             Ok(false) => tracing::info!("another post of this check overlapped: GitHub says which is the newest"),
             Err(error) => tracing::warn!(%error, "could not record a posted check"),
@@ -86,7 +101,7 @@ impl<S: Sleeper> Worker<S> {
     /// The id of the newest check mek posted there: from its own record, else from GitHub.
     pub(super) async fn newest_check(&self, github: &InstallationApi<'_>, on: On<'_>) -> Result<Option<String>, Error> {
         if let Some(records) = &self.posted
-            && let Some(id) = records.newest(on).await
+            && let Some(id) = records.newest(self.retry.sleeper(), on).await
         {
             return Ok(Some(id));
         }
@@ -98,10 +113,10 @@ impl<S: Sleeper> Worker<S> {
     /// recorded, nor looked for here.
     pub(super) async fn recorded(&self, on: On<'_>, id: &str, post: impl Future<Output = Result<(), Error>>) -> Result<(), Error> {
         let Some(records) = &self.posted else { return post.await };
-        let began = records.begin(on).await;
+        let began = records.begin(self.retry.sleeper(), on).await;
         post.await?;
         if let Some(began) = began {
-            records.end(began, id).await;
+            records.end(self.retry.sleeper(), began, id).await;
         }
         Ok(())
     }

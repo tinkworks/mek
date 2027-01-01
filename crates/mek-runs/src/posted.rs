@@ -5,6 +5,10 @@
 //! or was cut off, the store knows nothing, and the caller asks GitHub. When two posts of one name overlap, as two meks'
 //! can, GitHub may have taken them in either order: then the store never knows again for that commit.
 //!
+//! **Versions before this record** post without it, during the deploy that brings it and after a rollback. If such a mek
+//! covers a recorded verdict with its "gave up" and doesn't put the verdict back, the record still has the verdict, and
+//! the commit stays red until someone presses "Re-run" or pushes.
+//!
 //! [`MemPosted`] is the store for tests, and [`PgPosted`] (feature `postgres`) the real one. All meks that post to the
 //! same repositories must share one.
 
