@@ -95,6 +95,7 @@ pub async fn a_huge_delay_schedules_the_job_far_out(h: &impl Harness) {
 
 pub async fn run_all(h: &impl Harness) {
     retries_with_backoff_then_discards(h).await;
+    a_claim_says_how_long_the_job_was_due(h).await;
     priority_scheduling_and_snooze(h).await;
     rescue_makes_stuck_jobs_runnable(h).await;
     rescue_discards_a_job_on_its_last_attempt(h).await;
@@ -133,6 +134,20 @@ pub async fn retries_with_backoff_then_discards(h: &impl Harness) {
     // Outcomes only apply to running jobs.
     s.complete(&job).await.expect("complete is a no-op");
     assert_eq!(s.counts().await.expect("counts").discarded, 1);
+}
+
+/// The wait is counted from the enqueue, and after a failure from when the retry is due.
+pub async fn a_claim_says_how_long_the_job_was_due(h: &impl Harness) {
+    let s = h.fresh().await;
+    plain(h, &s, 1, InsertOpts::default()).await;
+    h.advance(Duration::from_secs(100)).await;
+    let job = fetch(&s, 1).await.remove(0);
+    let about = |waited: Duration, secs: u64| waited >= Duration::from_secs(secs) && waited < Duration::from_secs(secs + 90);
+    assert!(about(job.waited, 100), "{:?}", job.waited);
+    s.fail(&job, "boom", Duration::from_secs(1_000)).await.expect("fail");
+    h.advance(Duration::from_secs(1_200)).await;
+    let job = fetch(&s, 1).await.remove(0);
+    assert!(about(job.waited, 200), "{:?}", job.waited);
 }
 
 pub async fn priority_scheduling_and_snooze(h: &impl Harness) {

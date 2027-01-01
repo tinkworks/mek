@@ -8,6 +8,9 @@ use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// The [span](crate::span) of the wait between two attempts.
+pub const WAIT: &str = "retry.wait";
+
 /// Waits for a duration.
 pub trait Sleeper: Send + Sync {
     fn sleep(&self, d: Duration) -> impl Future<Output = ()> + Send;
@@ -124,7 +127,8 @@ impl<S: Sleeper> Executor<S> {
                     if attempt >= self.policy.max_attempts.max(1) || matches!(classify(&e), Verdict::Stop) {
                         return Err(e);
                     }
-                    self.sleeper.sleep(self.jittered(self.policy.base_delay(attempt - 1))).await;
+                    let wait = self.jittered(self.policy.base_delay(attempt - 1));
+                    crate::span::traced(WAIT, async { self.sleeper.sleep(wait).await }).await;
                 }
             }
         }
