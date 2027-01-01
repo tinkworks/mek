@@ -9,43 +9,149 @@ use crate::pipeline::{self, VERDICT};
 use crate::queue::{Job, Kind};
 use crate::stages::{self, Stages};
 use crate::time;
+use mek_core::clock::lock;
 use mek_core::retry::Sleeper;
-use mek_runs::{RunId, Timing, Trace};
+use mek_runs::posted::Turn;
+use mek_runs::{Place, Posted, RunId, Timing, Trace};
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long a look waits for the store to take its traces: some round trips to the database, and no more, as nobody needs
 /// them for a verdict.
 pub(super) const KEEP_LIMIT: Duration = Duration::from_millis(500);
 
-/// Posts a check; a merge queue's candidate's goes where its queue reads it.
-pub(super) async fn post(github: &InstallationApi<'_>, job: &Job, at: &Sha, name: &str, id: &str, verdict: &Verdict) -> Result<(), Error> {
-    let began = receipt(job);
-    match &job.kind {
-        Kind::Group(group) => group.queue.report(github, at, &Report { name, id, verdict, began }).await,
-        Kind::Pull(_) | Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => {
-            github.post_check(at, name, id, verdict, began).await
+/// How long each call to the record of posted checks may take: a stalled database must not hold back a finished verdict.
+/// One that is given up may still be applied later. That does no harm: a late begin only makes the record forget, and a
+/// late end counts only if no other post began since.
+pub(super) const RECORD_LIMIT: Duration = Duration::from_millis(500);
+
+/// The answer of the record's store, or an error if it takes longer than [`RECORD_LIMIT`].
+async fn soon<T>(sleeper: &impl Sleeper, call: impl Future<Output = Result<T, mek_runs::Error>>) -> Result<T, mek_runs::Error> {
+    tokio::select! {
+        // The store first: one that answers at once starts no timer.
+        biased;
+        answer = call => answer,
+        () = async { sleeper.sleep(RECORD_LIMIT).await } => Err(mek_runs::Error::Store("it took too long".to_owned())),
+    }
+}
+
+/// Where a check is: mek's checks of one name on a commit.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct On<'a> {
+    /// GitHub's number for the repository.
+    pub(super) repository: u64,
+    pub(super) at: &'a Sha,
+    pub(super) name: &'a str,
+}
+
+/// mek's own record of the checks it posted (`mek_runs::posted`).
+pub(super) struct Records {
+    store: Arc<dyn Posted>,
+    /// Where a post couldn't be recorded before it was made: the store may still have the check before it, so until mek
+    /// restarts GitHub is asked.
+    unsure: Mutex<BTreeSet<Place>>,
+}
+
+impl Records {
+    pub(super) fn new(store: Arc<dyn Posted>) -> Records {
+        Records { store, unsure: Mutex::default() }
+    }
+
+    fn place(on: On<'_>) -> Option<Place> {
+        Some(Place { repository: on.repository, commit: on.at.commit()?, name: on.name.to_owned() })
+    }
+
+    /// The id of the newest check, if the store knows.
+    async fn newest(&self, sleeper: &impl Sleeper, on: On<'_>) -> Option<String> {
+        let place = Records::place(on)?;
+        if lock(&self.unsure).contains(&place) {
+            return None;
+        }
+        soon(sleeper, self.store.newest(&place)).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read which check mek posted: asking GitHub");
+            None
+        })
+    }
+
+    /// Best effort: a store that fails or stalls keeps no check from being posted.
+    async fn begin(&self, sleeper: &impl Sleeper, on: On<'_>) -> Option<(Place, Turn)> {
+        let place = Records::place(on)?;
+        match soon(sleeper, self.store.begin(&place)).await {
+            Ok(turn) => Some((place, turn)),
+            Err(error) => {
+                tracing::warn!(%error, "could not record that a check is about to be posted");
+                lock(&self.unsure).insert(place);
+                None
+            }
+        }
+    }
+
+    async fn end(&self, sleeper: &impl Sleeper, (place, turn): (Place, Turn), id: &str) {
+        match soon(sleeper, self.store.end(&place, turn, id)).await {
+            Ok(true) => {}
+            Ok(false) => tracing::info!("another post of this check overlapped: GitHub says which is the newest"),
+            Err(error) => tracing::warn!(%error, "could not record a posted check"),
         }
     }
 }
 
-/// Posts the check unless the newest of its name has this id and nobody asked for it `again`. `None` if it is there.
-pub(super) async fn post_once(
-    github: &InstallationApi<'_>,
-    job: &Job,
-    at: &Sha,
-    name: &str,
-    id: &str,
-    verdict: &Verdict,
-    again: bool,
-) -> Result<Option<Conclusion>, Error> {
-    if !again && github.newest_check(at, name).await?.as_deref() == Some(id) {
-        return Ok(None);
-    }
-    post(github, job, at, name, id, verdict).await?;
-    Ok(Some(verdict.conclusion))
-}
-
 impl<S: Sleeper> Worker<S> {
+    /// The id of the newest check mek posted there: from its own record, else from GitHub.
+    pub(super) async fn newest_check(&self, github: &InstallationApi<'_>, on: On<'_>) -> Result<Option<String>, Error> {
+        if let Some(records) = &self.posted
+            && let Some(id) = records.newest(self.retry.sleeper(), on).await
+        {
+            return Ok(Some(id));
+        }
+        github.newest_check(on.at, on.name).await
+    }
+
+    /// Makes `post`, which posts the check with this `id`, and records it. Every check the worker posts goes through here:
+    /// one that didn't would be missed by [`Self::newest_check`]. A job's own check (`report`, `pipeline.rs`) isn't
+    /// recorded, nor looked for here.
+    pub(super) async fn recorded(&self, on: On<'_>, id: &str, post: impl Future<Output = Result<(), Error>>) -> Result<(), Error> {
+        let Some(records) = &self.posted else { return post.await };
+        let began = records.begin(self.retry.sleeper(), on).await;
+        post.await?;
+        if let Some(began) = began {
+            records.end(self.retry.sleeper(), began, id).await;
+        }
+        Ok(())
+    }
+
+    /// Posts a check; a merge queue's candidate's goes where its queue reads it.
+    pub(super) async fn post(&self, github: &InstallationApi<'_>, job: &Job, on: On<'_>, id: &str, verdict: &Verdict) -> Result<(), Error> {
+        let (began, On { at, name, .. }) = (receipt(job), on);
+        self.recorded(on, id, async {
+            match &job.kind {
+                Kind::Group(group) => group.queue.report(github, at, &Report { name, id, verdict, began }).await,
+                Kind::Pull(_) | Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => {
+                    github.post_check(at, name, id, verdict, began).await
+                }
+            }
+        })
+        .await
+    }
+
+    /// Posts the check unless the newest of its name has this id and nobody asked for it `again`. `None` if it is there.
+    pub(super) async fn post_once(
+        &self,
+        github: &InstallationApi<'_>,
+        job: &Job,
+        on: On<'_>,
+        id: &str,
+        verdict: &Verdict,
+        again: bool,
+    ) -> Result<Option<Conclusion>, Error> {
+        if !again && self.newest_check(github, on).await?.as_deref() == Some(id) {
+            return Ok(None);
+        }
+        self.post(github, job, on, id, verdict).await?;
+        Ok(Some(verdict.conclusion))
+    }
+
     /// Posts a red "not judged", once, so that a pull request doesn't wait for a check that never comes: mek's
     /// verdict if the repository has a pipeline, else the check on `Cargo.lock`. False if there is nothing to say:
     /// no check is due, or an earlier one is there and stays. If GitHub doesn't say whether one is there, it posts
@@ -66,14 +172,16 @@ impl<S: Sleeper> Worker<S> {
         };
         let (name, verdict) = if pipeline { (VERDICT, pipeline::gave_up()) } else { (CHECK, Verdict::gave_up()) };
         // One that only says the run goes on again isn't an answer, nor is an earlier round's.
-        if let Some(id) = github.newest_check(&pull.head, name).await?
+        let on = On { repository: pull.repository_id, at: &pull.head, name };
+        if let Some(id) = self.newest_check(&github, on).await?
             && self.answers_now(job, &pull.head, std::slice::from_ref(&id)).await?
         {
             return Ok(false);
         }
         // No commit in the id: the next event for this pull request is judged as if this weren't here.
         let id = format!("{JUDGE} gave up");
-        github.post_check(&pull.head, name, &id, &verdict, receipt(job)).await?;
+        self.post(&github, job, on, &id, &verdict).await?;
+        // GitHub's own list: what another mek posted meanwhile may be covered by now, and the record has only the newest.
         let others: Vec<String> = github.all_checks(&pull.head, name).await?.into_iter().filter(|other| *other != id).collect();
         if !others.is_empty() && self.answers_now(job, &pull.head, &others).await? {
             self.attempts(job, number, stages).await?;
@@ -91,25 +199,25 @@ impl<S: Sleeper> Worker<S> {
         again: bool,
     ) -> Result<Option<Conclusion>, Error> {
         let base = github.merge_base(&pull.base, &pull.head).await?;
-        self.legacy_at(github, job, &base, &pull.head, again).await
+        self.legacy_at(github, job, &base, On { repository: pull.repository_id, at: &pull.head, name: CHECK }, again).await
     }
 
-    /// The check on `Cargo.lock` at `head`, against `base`. `None` if it is there.
+    /// The check on `Cargo.lock` at `on`'s commit, against `base`. `None` if it is there.
     pub(super) async fn legacy_at(
         &self,
         github: &InstallationApi<'_>,
         job: &Job,
         base: &Sha,
-        head: &Sha,
+        on: On<'_>,
         again: bool,
     ) -> Result<Option<Conclusion>, Error> {
         // Everything the verdict depends on, besides the commit the check is on.
         let id = format!("{JUDGE} {base}");
-        if !again && github.newest_check(head, CHECK).await?.as_deref() == Some(&id) {
+        if !again && self.newest_check(github, on).await?.as_deref() == Some(&id) {
             return Ok(None);
         }
-        let verdict = self.judge.judge(github.lockfile(base).await?, github.lockfile(head).await?).await?;
-        post(github, job, head, CHECK, &id, &verdict).await?;
+        let verdict = self.judge.judge(github.lockfile(base).await?, github.lockfile(on.at).await?).await?;
+        self.post(github, job, on, &id, &verdict).await?;
         Ok(Some(verdict.conclusion))
     }
 

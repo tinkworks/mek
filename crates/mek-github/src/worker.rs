@@ -5,7 +5,7 @@
 //! pipelines.
 
 use self::files::{files, layer_below};
-use self::post::{post, post_once};
+use self::post::{On, Records};
 use crate::api::{Error, Github, Http, InstallationApi, MAX_WAIT, Sha};
 use crate::lock::{Conclusion, Judge, Verdict};
 use crate::pipeline::{self, VERDICT};
@@ -16,7 +16,7 @@ use crate::time;
 use crate::webhook::Receiver;
 use mek_core::clock::SharedClock;
 use mek_core::retry::{Executor, Policy, Sleeper, Verdict as Retry};
-use mek_runs::{Boot, MainRuns, MemMainRuns, MemStore, NewRun, Opened, RunId, Scope, Store, Timing};
+use mek_runs::{Boot, MainRuns, MemMainRuns, MemStore, NewRun, Opened, Posted, RunId, Scope, Store, Timing};
 use mek_telemetry::metrics::Metrics;
 use serde_json::json;
 use std::future::Future;
@@ -75,6 +75,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         judge: Judge::new(),
         runs,
         main_runs,
+        posted: None,
         boot: tokio::sync::OnceCell::new(),
         clock,
         metrics: None,
@@ -121,6 +122,8 @@ pub struct Worker<S> {
     judge: Judge,
     runs: Arc<dyn Store>,
     main_runs: Arc<dyn MainRuns>,
+    /// Which checks mek posted; `None`: GitHub is asked each time.
+    posted: Option<Records>,
     /// This start of mek, asked of the store at its first run: an idle mek asks it nothing.
     boot: tokio::sync::OnceCell<Boot>,
     /// The process clock, for stamping a verdict's moment.
@@ -227,6 +230,14 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_main_runs(mut self, store: Arc<dyn MainRuns>) -> Self {
         self.main_runs = store;
+        self
+    }
+
+    /// Finds the checks mek posted in `store`, and asks GitHub only when it doesn't know (#447). Every mek that posts to
+    /// these repositories must share it: one of a mek's own doesn't see what another posts during a deploy.
+    #[must_use]
+    pub fn with_posted(mut self, store: Arc<dyn Posted>) -> Self {
+        self.posted = Some(Records::new(store));
         self
     }
 
@@ -607,7 +618,10 @@ impl<S: Sleeper> Worker<S> {
             let again = self.wanted(job, &pull.head);
             let conclusion = match found {
                 Files::Legacy => self.legacy(&github, job, &pull, again).await?,
-                Files::Verdict(verdict, id) => post_once(&github, job, &pull.head, VERDICT, &id, &verdict, again).await?,
+                Files::Verdict(verdict, id) => {
+                    let on = On { repository: pull.repository_id, at: &pull.head, name: VERDICT };
+                    self.post_once(&github, job, on, &id, &verdict, again).await?
+                }
                 Files::Pipeline(files) => {
                     // Only if GitHub's merge is onto the layer below's newest commit: that is the one whose runs count.
                     let below = below.filter(|below| below.head.as_str() == files.base.as_str());
@@ -650,8 +664,9 @@ impl<S: Sleeper> Worker<S> {
         // The files decide the answer, with mek's version, which fixes the judge's.
         let id = crate::pipeline::external_id(&files.merge.to_string());
         // Main's own run posts nothing, so it has no verdict to find: a run that has ended is found in the store.
-        let newest = if subject.push { Vec::new() } else { github.newest_checks(subject.head).await? };
-        let shown = newest.iter().find(|(name, _)| name == VERDICT).map(|(_, id)| id.as_str());
+        let on = On { repository: subject.repository_id, at: subject.head, name: VERDICT };
+        let newest = if subject.push { None } else { self.newest_check(github, on).await? };
+        let shown = newest.as_deref();
         if let Some(shown) = shown.filter(|shown| crate::rerun::without_round(shown) == id)
             && !self.wanted(job, subject.head)
             // Only a pull request's files have rounds, and the newest one speaks, also when GitHub has only an earlier one's.
@@ -684,7 +699,7 @@ impl<S: Sleeper> Worker<S> {
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
-        post(github, job, subject.head, VERDICT, &id, &verdict).await?;
+        self.post(github, job, on, &id, &verdict).await?;
         let traced = stages.finish(&*self.clock);
         if let Some(mut timing) = timing {
             timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
