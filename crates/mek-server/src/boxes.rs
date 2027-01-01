@@ -262,7 +262,7 @@ impl BoxApi {
     }
 
     /// Keeps the logs of the runs that go on for the next mek, masked. Once nothing more reaches this one's routes, and
-    /// before it lets the next one act. What can't be masked within [`MASK_FOR`] is handed over hidden.
+    /// before it lets the next one act. What can't be masked within 1.5 s is handed over hidden.
     pub async fn hand_over(&self) {
         self.stopping.store(true, Ordering::Release);
         let Some((store, clock)) = &self.kept else { return };
