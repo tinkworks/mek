@@ -1235,6 +1235,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn pull_routes(", "public"),
         routes("fn issue_routes(", "public"),
         routes("fn act_routes(", "public"),
+        routes("fn github_routes(", "public"),
         routes("fn settings_routes(", "public"),
         routes("fn write_routes(", "public"),
         routes("fn agent_routes(", "public"),
