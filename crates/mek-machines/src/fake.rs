@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mek_core::clock::{SharedClock, lock};
+use tokio::sync::Semaphore;
 
 use crate::money::{Cents, Size};
 use crate::provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status, Work};
@@ -47,6 +48,8 @@ pub struct FakeProvider {
     inner: Mutex<Inner>,
     /// Told the job of each start before the start is answered.
     starting: Mutex<Option<OnStart>>,
+    /// What stops wait for ([`FakeProvider::hold_stops`]).
+    held: Mutex<Option<Arc<Semaphore>>>,
 }
 
 impl std::fmt::Debug for FakeProvider {
@@ -58,7 +61,7 @@ impl std::fmt::Debug for FakeProvider {
 impl FakeProvider {
     /// No machines, on `clock`.
     pub fn new(clock: SharedClock) -> Self {
-        FakeProvider { clock, inner: Mutex::default(), starting: Mutex::default() }
+        FakeProvider { clock, inner: Mutex::default(), starting: Mutex::default(), held: Mutex::default() }
     }
 
     /// Calls `f` with the job of each start, before the start is answered: what a machine does meanwhile.
@@ -80,6 +83,18 @@ impl FakeProvider {
     /// The next `n` starts get no answer, and no machine is made: what a caller can't tell from a lost one.
     pub fn drop_starts(&self, n: u32) {
         lock(&self.inner).drop_starts = n;
+    }
+
+    /// Every [`Provider::stop`] from now on waits until [`FakeProvider::let_stops`].
+    pub fn hold_stops(&self) {
+        *lock(&self.held) = Some(Arc::new(Semaphore::new(0)));
+    }
+
+    /// The stops that wait go on, and later ones don't wait.
+    pub fn let_stops(&self) {
+        if let Some(held) = lock(&self.held).take() {
+            held.close();
+        }
     }
 
     /// The next `n` stops fail.
@@ -158,8 +173,13 @@ impl Provider for FakeProvider {
         std::future::ready(self.start_now(job))
     }
 
-    fn stop(&self, id: &MachineId) -> impl Future<Output = Result<(), ProviderError>> + Send {
-        std::future::ready(self.stop_now(id))
+    async fn stop(&self, id: &MachineId) -> Result<(), ProviderError> {
+        let held = lock(&self.held).clone();
+        if let Some(held) = held {
+            // Closed, never given: that is the sign to go on.
+            let _ = held.acquire().await;
+        }
+        self.stop_now(id)
     }
 
     fn status(&self, id: &MachineId) -> impl Future<Output = Result<Status, ProviderError>> + Send {
