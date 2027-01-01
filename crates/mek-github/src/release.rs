@@ -8,9 +8,12 @@
 use crate::api::{Error, File, Sha};
 use crate::pipeline::{Context, digest};
 use crate::summary::fenced;
+use mek_core::clock::lock;
 use mek_runs::{Answer, Inputs, Job, Kind, Outcome};
 use release_plan::{Changelog, Event, Mode, Policy, TagFormat, Version, manifest};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 /// The release-plan mek links, one of a job's inputs: a test compares it with `Cargo.lock`'s.
 const RELEASE_PLAN: &str = "release-plan 0.5.1";
@@ -40,8 +43,11 @@ pub(crate) fn changelog_option(fields: Option<&Map<String, Value>>) -> Result<Op
 /// A file as the tree lists it: its kind and blob id.
 type Slot = (String, Kind, String);
 
+/// The facts of each declared changelog, gathered once in a run: the inputs and the answer see the same files and tag.
+pub(crate) type Gathered = Mutex<BTreeMap<Option<String>, Arc<Result<Facts, String>>>>;
+
 /// What release-plan decides on.
-struct Facts {
+pub(crate) struct Facts {
     version: Version,
     /// The target's version; `None` when it has no manifest or no version.
     before: Option<Version>,
@@ -62,10 +68,17 @@ impl Facts {
     }
 }
 
-/// A job that couldn't be decided, and why. The reason can quote the repository's files, so it is fenced.
+/// Parses off the async threads: a manifest or changelog of a stranger's is up to [`MAX_TEXT`].
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("reading the repository's files stopped".to_owned()))
+}
+
+/// A job that couldn't be decided, and why. The reason can quote the repository's files, so it is fenced, and a NUL
+/// they hold, which no store keeps, is replaced.
 fn undecided(why: &str) -> Result<Answer, Error> {
+    let why = why.replace('\0', "\u{fffd}");
     let value = json!({"ok": false, "conclusion": "failure", "title": "Can't decide", "why": why});
-    Answer::new(Outcome::Failed, value, &fenced(why)).map_err(Error::Runs)
+    Answer::new(Outcome::Failed, value, &fenced(&why)).map_err(Error::Runs)
 }
 
 fn answer(facts: &Facts) -> Result<Answer, Error> {
@@ -111,25 +124,27 @@ impl Context<'_> {
         })
     }
 
-    async fn release_facts(&self, changelog: Option<&str>) -> Result<Result<Facts, String>, Error> {
+    /// The facts of a call that declares `changelog`, as this run first gathered them.
+    async fn release_facts(&self, changelog: Option<String>) -> Result<Arc<Result<Facts, String>>, Error> {
+        if let Some(facts) = lock(&self.released).get(&changelog) {
+            return Ok(facts.clone());
+        }
+        let facts = Arc::new(self.gather_release(changelog.as_deref()).await?);
+        lock(&self.released).insert(changelog, facts.clone());
+        Ok(facts)
+    }
+
+    async fn gather_release(&self, changelog: Option<&str>) -> Result<Result<Facts, String>, Error> {
         let (merged, slot) = match self.release_text("merge", self.merge, MANIFEST).await? {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(Err(format!("the merge has no `{MANIFEST}`"))),
             Err(why) => return Ok(Err(why)),
         };
         let mut slots = vec![slot];
-        let version = match manifest::version(&merged) {
-            Ok(version) => version,
-            Err(error) => return Ok(Err(format!("`{MANIFEST}` at the merge: {error}"))),
-        };
-        let package = manifest::name(&merged).unwrap_or_default();
-        let before = match self.release_text("base", self.base, MANIFEST).await? {
+        let target = match self.release_text("base", self.base, MANIFEST).await? {
             Ok(Some((text, slot))) => {
                 slots.push(slot);
-                match manifest::find_version(&text) {
-                    Ok(before) => before,
-                    Err(error) => return Ok(Err(format!("`{MANIFEST}` at the target: {error}"))),
-                }
+                Some(text)
             }
             Ok(None) => None,
             Err(why) => return Ok(Err(format!("at the target, {why}"))),
@@ -145,6 +160,20 @@ impl Context<'_> {
                 Err(why) => return Ok(Err(why)),
             },
         };
+        let parsed = off_thread(move || {
+            let version = manifest::version(&merged).map_err(|error| format!("`{MANIFEST}` at the merge: {error}"))?;
+            let package = manifest::name(&merged).unwrap_or_default();
+            let before = match target {
+                Some(text) => manifest::find_version(&text).map_err(|error| format!("`{MANIFEST}` at the target: {error}"))?,
+                None => None,
+            };
+            Ok((version, package, before))
+        })
+        .await;
+        let (version, package, before) = match parsed {
+            Ok(parsed) => parsed,
+            Err(why) => return Ok(Err(why)),
+        };
         let tagged =
             if before.as_ref() == Some(&version) { None } else { Some(self.github.has_tag(&TagFormat::default().name(&version)).await?) };
         Ok(Ok(Facts { version, before, tagged, package, changelog, slots }))
@@ -154,7 +183,8 @@ impl Context<'_> {
     /// that changed has its tag. None when a file can't be read: that answer fails, and is never reused.
     pub(crate) async fn release_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
         let Ok(changelog) = changelog_option(crate::pipeline::options_of(arguments)) else { return Ok(None) };
-        let Ok(facts) = self.release_facts(changelog.as_deref()).await? else { return Ok(None) };
+        let facts = self.release_facts(changelog).await?;
+        let Ok(facts) = facts.as_ref() else { return Ok(None) };
         let named = [
             ("mek".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
             ("release-plan".to_owned(), RELEASE_PLAN.to_owned()),
@@ -166,10 +196,15 @@ impl Context<'_> {
     pub(crate) async fn release(&self, job: &Job) -> Result<Answer, Error> {
         let changelog =
             changelog_option(crate::pipeline::options_of(&job.arguments)).map_err(|why| Error::Runs(mek_runs::Error::Refused(why)))?;
-        match self.release_facts(changelog.as_deref()).await? {
-            Ok(facts) => answer(&facts),
-            Err(why) => undecided(&why),
-        }
+        let facts = self.release_facts(changelog).await?;
+        let decided = off_thread(move || {
+            Ok(match facts.as_ref() {
+                Ok(facts) => answer(facts),
+                Err(why) => undecided(why),
+            })
+        })
+        .await;
+        decided.unwrap_or_else(|why| undecided(&why))
     }
 }
 

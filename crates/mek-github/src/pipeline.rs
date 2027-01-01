@@ -1311,6 +1311,8 @@ pub(crate) struct Context<'a> {
     pub(crate) trees: Mutex<BTreeMap<String, Vec<TreeEntry>>>,
     /// `repo-rules.toml` as first read in this run, so naming `repoRules` inputs and checking them read it once.
     pub(crate) rules_file: Mutex<Option<RulesFile>>,
+    /// What `release()` read, so naming its inputs and deciding read it once.
+    pub(crate) released: crate::release::Gathered,
     /// The changed files, as first listed in this run: `plan` is named by them, and then answered from them.
     pub(crate) changed: Mutex<Option<Vec<String>>>,
     /// `pull_request.updated_at`, as milliseconds since the Unix epoch, when the event had one.

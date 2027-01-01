@@ -1229,6 +1229,7 @@ impl<S: Sleeper> Worker<S> {
             change,
             trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_file: std::sync::Mutex::new(None),
+            released: crate::release::Gathered::default(),
             changed: std::sync::Mutex::new(None),
             push_time,
             receipt,

@@ -44,6 +44,9 @@ async fn a_raised_version_without_a_tag_is_a_release() {
     let (conclusion, said) = judged(&app).await;
     assert_eq!(conclusion, "success", "{said}");
     assert!(said.contains("release 1.1.0"), "{said}");
+    let reads = app.github.reads();
+    let merged = format!("Cargo.toml@{}", sha(9));
+    assert_eq!(reads.iter().filter(|read| **read == merged).count(), 1, "read once for the inputs and the answer: {reads:?}");
     assert!(said.contains("Merging this: **release**, version `1.1.0` (tag `v1.1.0`). the version went from 1.0.0 to 1.1.0."), "{said}");
 }
 
@@ -94,4 +97,14 @@ async fn an_answer_is_reused_until_the_tag_or_a_file_changes() {
     app.work().await;
     let said = said(&app);
     assert!(said.contains("already exists") && !said.contains("reused from"), "{said}");
+}
+
+#[tokio::test]
+async fn a_nul_in_what_a_manifest_says_fails_the_job_not_the_run() {
+    let app = app("1.1.0", Some(NOTES));
+    // TOML's escape, so the version holds a real NUL, and release-plan's error quotes it.
+    app.github.file_at(&sha(9), "Cargo.toml", &manifest("1.0\\u0000"));
+    let (conclusion, said) = judged(&app).await;
+    assert_eq!(conclusion, "failure", "{said}");
+    assert!(said.contains("Can't decide") && said.contains("1.0\u{fffd}"), "{said}");
 }
