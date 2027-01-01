@@ -20,8 +20,14 @@ When the kernel killed processes for want of memory while the command ran, the l
 Every machine check says where its time went, from dispatch to answer, in one line: `start` (booking and the
 provider's calls), `boot and report` (what the machine's own phases leave: its boot and the report's way back),
 `spec`, `source` (a slot's checkout or the tarball), `ready` (handing the files to `job`, a slot's cache), the
-`fetch phase`, the `command`, and `settle` (stopping the machine and settling its booking). The check's value has
-the same numbers as `phases` and `timing`.
+`fetch phase` and the `command`. The check's value has the same numbers as `phases` and `timing`.
+
+The answer doesn't wait for the machine to be stopped and its booking settled
+([#408](https://github.com/tinkworks/mek/issues/408)): both go on after it, and mek's log says how long they took
+(`settle_ms`). The booking holds its maximum until then, which counts against the month's limit for a job that starts in
+that moment. If mek stops in between, the next start's [sweep](design.md#the-sweep) does both. The line has a `settle`
+part only for what did wait: a job whose machine never reported, and the build that a partitioned `test()`'s shares
+wait for.
 
 What looks like a secret in a job's log or in its report's summary shows as `[masked]`: mek masks both before it
 stores the answer, and cuts the log to its last 48 KiB after that. What is left of the log is in
