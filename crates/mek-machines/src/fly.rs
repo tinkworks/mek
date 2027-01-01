@@ -1949,7 +1949,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_job_at_flys_machine_limit_takes_the_spare_that_was_still_stopping() {
         let (fly, p) = Stops::provider(&[17], None);
-        let id = (0..100).map(|n| format!("run{n}")).find(|id| first_ask(id) > Duration::from_secs(10)).expect("one that asks late");
+        let id = (0..100).map(|n| format!("run{n}")).find(|id| first_ask(id) > Duration::from_secs(3)).expect("one that asks late");
         let began = tokio::time::Instant::now();
         assert_eq!(p.start(&Job { id, ..job() }).await, Ok(MachineId("4d891de2f66580".to_owned())));
         assert_eq!(began.elapsed().as_secs(), 17);
