@@ -1202,7 +1202,7 @@ fn ci_takes_the_bisects_inputs_and_names_its_runs() {
         // ci-verdict's commands send a whole nextest filter.
         "          if [[ -n \"$TEST\" ]]; then only+=(-E \"$TEST\" --no-tests=pass); fi",
         // Both halves of the tests run, and the bisect can start the one that failed by its job's name.
-        "    name: rust",
+        "    name: ${{ matrix.half && 'rust' }}",
         "        half: [1, 2]",
         "          only=(--partition \"hash:$HALF/2\")",
     ] {

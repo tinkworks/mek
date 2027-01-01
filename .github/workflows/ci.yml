@@ -51,9 +51,10 @@ jobs:
   # Job ids are the names of checks in ci-verdict.toml: `ci` compares what they did with the plan.
   #
   # Two runners, each with half of the tests. Each compiles mek's crates, and nobody waits for the second time
-  # (docs/ci.md). Both are called `rust`: mek's bisect starts the job that failed by its name.
+  # (docs/ci.md). Both are called `rust`: mek's bisect starts the job that failed by its name. GitHub would add the
+  # half to a name without an expression.
   rust:
-    name: rust
+    name: ${{ matrix.half && 'rust' }}
     if: ${{ inputs.job != 'policy' && inputs.job != 'lint' }}
     strategy:
       fail-fast: false
