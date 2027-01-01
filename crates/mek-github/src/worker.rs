@@ -274,6 +274,13 @@ impl<S: Sleeper> Worker<S> {
         self
     }
 
+    /// Takes no local answer, whatever the `trust` setting says.
+    #[must_use]
+    pub fn without_trust(mut self) -> Self {
+        self.trust = None;
+        self
+    }
+
     /// Lets a pipeline's machine functions (`test()`) run on `machines`.
     #[must_use]
     pub fn with_machines(mut self, machines: Arc<dyn crate::Machines>) -> Self {

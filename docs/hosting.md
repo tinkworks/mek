@@ -502,12 +502,25 @@ share its rate limit.
 a reseetz check receipt ([its format](https://github.com/tinkworks/reseetz/blob/main/docs/check-receipt.md)). The route
 is off unless `MEK_DAEMON_TOKEN`, `MEK_LOCAL_SIGNERS` and `DATABASE_URL` are set, and asks for the daemon token and
 shares its rate limit. Before anything is stored: the receipt's size (1 KiB at most), its strict format and
-signature, a key `MEK_LOCAL_SIGNERS` lists (403 otherwise), the repository in the path being the receipt's, and mek
-having seen a run of that repository. A receipt is kept in `mek_run_local` for the pull request in the path, which
-the receipt doesn't sign: the first pull request a receipt is sent for keeps it, so another holder of the daemon token
-could replay it to another pull request first and make the owner's own send fail, but never make it answer a job whose
-inputs differ. Removing a key from `MEK_LOCAL_SIGNERS` stops new receipts, but answers it already sent still count
-until main contradicts them. Only a job of a
+signature, a key `MEK_LOCAL_SIGNERS` lists (403 otherwise), the same key's signature over the pull request, the
+repository in the path being the receipt's, and mek having seen a run of that repository. The receipt names the
+repository and the inputs, not the pull request, so the sender signs that too: the header `Mek-Pull-Signature` is an
+Ed25519 signature, as 128 hex digits, over `mek-local-pull/1`, a zero byte, the pull request's number as 8 bytes
+(highest first) and the SHA-256 of the receipt's bytes (`mek_server::local::pull_message`). Without it, or with another
+pull request's, the answer is a 422 and nothing is kept. Receipts and signatures are kept in `mek_run_local`.
+
+An answer that a mek before the signature kept answers no new job; its signer can send the same receipt again with the
+header. After a rollback to such a mek, it ignores the header and takes receipts as it did, and what it keeps then
+doesn't count once mek is deployed forward again.
+
+Removing a key from `MEK_LOCAL_SIGNERS`, or the variable, revokes that key's answers when mek starts with the new list,
+once the mek before has stopped: no job takes one any more, a job of an open run that had one runs on a machine, and a
+job of an ended run is marked as taken back. That run's outcome and its check on GitHub stay as they were; the log names
+the runs, to run again by hand. Listing the key again brings nothing back: a new receipt is needed. With a list that
+doesn't read, or a value that names no key (an empty one too), nothing is revoked and no local answer counts until it is
+corrected or the variable removed.
+
+Only a job of a
 repository whose `trust` is `local`, and only a platform-neutral one, takes it. To turn it on for a repository: set
 `MEK_LOCAL_SIGNERS` to the keys `mek check` signs with, yours and one per agent (`owner=<hex>,agent-1=<hex>`), then `trust` to `local` for that repository
 ([settings.md](settings.md)).

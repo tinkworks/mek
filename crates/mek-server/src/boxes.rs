@@ -520,13 +520,15 @@ struct Kept {
 }
 
 impl Kept {
-    /// `request` as [`Kept::read`] reads it, with its size's and its tier's names.
-    fn text(request: &Request, size: &str, network: &str) -> String {
-        let Request { repository, base, overlay, argv, limit_secs, .. } = request;
-        let (size, network, limit_secs) = (size.to_owned(), network.to_owned(), *limit_secs);
-        let argv = (!may_hold_secret(&argv.join(" "))).then(|| argv.clone());
-        let (repository, base, overlay) = (repository.clone(), base.clone(), overlay.clone());
-        serde_json::to_string(&Kept { repository, base, overlay, argv, size, network, limit_secs }).unwrap_or_default()
+    /// `request` as [`Kept::read`] reads it, with its size's and its tier's names. Empty when looking through it failed:
+    /// the next mek then ends the run.
+    async fn text(request: Request, size: String, network: String) -> String {
+        let look = move || {
+            let Request { repository, base, overlay, argv, limit_secs, .. } = request;
+            let argv = (!may_hold_secret(&argv.join(" "))).then_some(argv);
+            serde_json::to_string(&Kept { repository, base, overlay, argv, size, network, limit_secs }).unwrap_or_default()
+        };
+        tokio::task::spawn_blocking(look).await.unwrap_or_default()
     }
 
     /// What `text` asked for run `run`, and whether its command is in it: without, the request has one that only says so,
@@ -606,6 +608,23 @@ fn api(state: &AppState) -> Option<&Arc<BoxApi>> {
     state.0.boxes.as_ref()
 }
 
+/// The answer for a run that [`Boxes::start`] refused.
+fn refused(why: Refused) -> Response {
+    match why {
+        Refused::NoBox(repository) => {
+            ApiError::new(StatusCode::NOT_FOUND, "no_box", format!("{repository} has no box on this mek")).into_response()
+        }
+        Refused::Invalid(why) => malformed(why),
+        e @ Refused::Settings(_) => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("{e}; try again")).into_response()
+        }
+        e @ Refused::Github(..) => {
+            tracing::warn!(error = %e, "a box run got no token from GitHub");
+            ApiError::new(StatusCode::BAD_GATEWAY, "github", e.to_string()).into_response()
+        }
+    }
+}
+
 /// `POST /api/v1/box/runs`: starts a run and answers its id, `202`.
 pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     let Some(api) = api(&state) else { return ApiError::not_found().into_response() };
@@ -675,25 +694,10 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
         run: run.clone(),
         tier,
     };
-    let kept = tokio::task::spawn_blocking({
-        let (request, size, network) = (request.clone(), size_name.to_owned(), name.to_owned());
-        move || Kept::text(&request, &size, &network)
-    });
-    // One that failed reads as none: the next mek ends such a run.
-    let kept = kept.await.unwrap_or_default();
+    let kept = Kept::text(request.clone(), size_name.to_owned(), name.to_owned()).await;
     let started = match api.boxes.start(request).await {
         Ok(started) => started,
-        Err(Refused::NoBox(repository)) => {
-            return ApiError::new(StatusCode::NOT_FOUND, "no_box", format!("{repository} has no box on this mek")).into_response();
-        }
-        Err(Refused::Invalid(why)) => return malformed(why),
-        Err(e @ Refused::Settings(_)) => {
-            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("{e}; try again")).into_response();
-        }
-        Err(e @ Refused::Github(..)) => {
-            tracing::warn!(error = %e, "a box run got no token from GitHub");
-            return ApiError::new(StatusCode::BAD_GATEWAY, "github", e.to_string()).into_response();
-        }
+        Err(why) => return refused(why),
     };
     let (ended, _) = watch::channel(None);
     let developer = match who {

@@ -236,7 +236,7 @@ pub struct Masking {
     wrapped: Option<Wrapped>,
     /// The line there began before it: a secret may be cut in two, so the rest of the line is hidden.
     cut: bool,
-    /// How that line ended, when that may be the start of a PEM header.
+    /// How that line ended, when that may be the start of a PEM header or is a [`BELOW`].
     header: String,
 }
 
@@ -289,13 +289,13 @@ impl Masking {
         let mut len = end.map_or(rest.len(), |end| end.saturating_add(1));
         let text = cleaned(rest.get(..len).unwrap_or_default()).text;
         // A YAML value on the lines below, whose name was in this one: they are the indented ones.
-        if text.trim_end().ends_with(['|', '>']) || text.trim_end().ends_with("|-") || text.trim_end().ends_with(">-") {
+        let joined = format!("{}{text}", self.header);
+        if BELOW.iter().any(|sign| joined.trim_end().ends_with(sign)) {
             let below = rest.get(len..).unwrap_or_default().split_inclusive(|b| *b == b'\n');
             let below = below.take_while(|line| matches!(line.first(), Some(b' ' | b'\t' | b'\r' | b'\n')));
             len = len.saturating_add(below.map(<[u8]>::len).sum());
         }
         let (line, _) = rest.split_at_mut(len);
-        let joined = format!("{}{text}", self.header);
         self.in_key = open_after(&joined, self.in_key);
         let word = text.trim();
         if !word.is_empty() {
@@ -319,7 +319,9 @@ impl Masking {
         let mut masker = Masker { in_key: self.in_key, hidden: false, wrapped: self.wrapped };
         let Ok(marks) = marks(&clean.text, from, &mut masker) else { return false };
         (self.in_key, self.wrapped) = (masker.in_key, masker.wrapped);
-        let mut hidden: Vec<Range<usize>> = marks.iter().map(|mark| clean.raw(&mark.range)).collect();
+        // erk takes the sign itself for a value, and needs it to know the lines below for one.
+        let sign = |mark: &&Mark| clean.text.get(mark.range.clone()).is_some_and(|text| BELOW.contains(&text.trim()));
+        let mut hidden: Vec<Range<usize>> = marks.iter().filter(|mark| !sign(mark)).map(|mark| clean.raw(&mark.range)).collect();
         self.header.clear();
         if more {
             let line = clean.text.rfind('\n').map_or(0, |end| end.saturating_add(1));
@@ -366,9 +368,16 @@ fn open_after(text: &str, open: bool) -> bool {
     }
 }
 
-/// The end of `text` that may be the start of a PEM header, and nothing else: capitals, spaces and dashes.
+/// What ends a line in YAML whose value is on the lines below.
+const BELOW: &[&str] = &["|", ">", "|-", ">-", "|+", ">+"];
+
+/// The end of `text` that may be the start of a PEM header, and nothing else: capitals, spaces and dashes; or that is a
+/// [`BELOW`].
 fn header(text: &str) -> &str {
     const LONGEST: usize = 64;
+    if let Some(sign) = BELOW.iter().find(|sign| text.trim_end().ends_with(**sign)) {
+        return sign;
+    }
     for tag in ["-----BEGIN ", "-----END "] {
         let whole = text.rfind(tag).and_then(|at| text.get(at..));
         if let Some(found) = whole.filter(|t| t.len() <= LONGEST && t.bytes().all(|b| b.is_ascii_uppercase() || matches!(b, b' ' | b'-'))) {
@@ -1493,6 +1502,13 @@ mod tests {
                 start.elapsed()
             };
             println!("{size} bytes: best of 5 {:?}", (0..5).map(|_| once()).min().expect("five"));
+            let in_place = || {
+                let mut log = log.clone().into_bytes();
+                let start = std::time::Instant::now();
+                assert!(Masking::default().mask(&mut log, true, &|| false));
+                start.elapsed()
+            };
+            println!("{size} bytes in place: best of 5 {:?}", (0..5).map(|_| in_place()).min().expect("five"));
         }
     }
 
@@ -1592,7 +1608,7 @@ mod tests {
         assert!(masking.mask(&mut out, false, &|| false));
         assert!(out.ends_with(b"\non TOKEN=***\n"));
         // More hits than erk takes, in a line of their own piece.
-        let many = format!("{}\nplain\n", "password: abc ".repeat(erk_scan::Limits::DEFAULT_MAX_HITS + 1));
+        let many = format!("{}\nplain\n", format!("ghp_{} ", "a1B2".repeat(9)).repeat(erk_scan::Limits::DEFAULT_MAX_HITS + 1));
         let mut out = many.clone().into_bytes();
         let judged = Masking::default().mask(&mut out, false, &|| false);
         assert!(!judged, "erk takes more than that now");

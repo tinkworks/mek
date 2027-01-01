@@ -1,4 +1,4 @@
-//! Postgres [`BoxRuns`], over `mek-db`'s pool (migration `000038_box_runs`).
+//! Postgres [`BoxRuns`], over `mek-db`'s pool (migration `000039_box_runs`).
 
 use super::runs::{BoxRuns, Left, NewRun, StoreError, fitting};
 use mek_core::cache::BoxFut;
