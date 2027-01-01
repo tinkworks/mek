@@ -1,6 +1,8 @@
 //! Whose pull requests a merge-queue group holds, from GitHub's data and mek's own runs, and what that lets the
 //! group take (docs/design.md, "Who may write the cache"; docs/hosting.md, the merge queue).
 //!
+//! Who broke a red group of several is another question, which gives no rights: [`crate::split`].
+//!
 //! # The rule
 //!
 //! **Naming.** The queue's branch name says which pull request a group is for, and a name is anyone's to write: it is

@@ -60,6 +60,7 @@ impl<S: Sleeper> Worker<S> {
             proof: None,
             note: None,
             push: true,
+            part: None,
         };
         self.pipeline(&github, job, &subject, &files, stages).await?;
         Ok(Outcome::Ran)

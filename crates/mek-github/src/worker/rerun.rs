@@ -170,8 +170,9 @@ impl<S: Sleeper> Worker<S> {
                     opened = self.runs.open(boot, about).await.map_err(Error::Runs)?;
                 }
             }
-        } else if let Scope::Group(_) = subject.scope {
-            // A group is judged once, but a run that was stopped before its end is no verdict.
+        } else if matches!(subject.scope, Scope::Group(_)) && subject.part.is_none() {
+            // A group is judged once, but a run that was stopped before its end is no verdict. The rounds of a
+            // group's parts are its split's.
             while let mek_runs::Opened::Known(run) = opened
                 && let Some((seen, _)) = self.runs.look(run).await.map_err(Error::Runs)?
                 && seen.outcome == Some(mek_runs::Outcome::Cancelled)

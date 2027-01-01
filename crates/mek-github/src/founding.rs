@@ -11,7 +11,7 @@
 //! itself (the sender is the account, for a personal one).
 
 use mek_settings::action::Name;
-use mek_settings::trust::{Account, ChangeError, GithubId, Refused, Store};
+use mek_settings::trust::{Account, AccountStore, ChangeError, GithubId, Refused};
 use serde::Deserialize;
 
 /// The action of an `installation` delivery that makes an owner: the others (`deleted`, `suspend`,
@@ -141,7 +141,7 @@ pub(crate) enum Recorded {
     Failed,
 }
 
-pub(crate) async fn record(store: &dyn Store, tenant: &Account, owner: &Account) -> Recorded {
+pub(crate) async fn record(store: &dyn AccountStore, tenant: &Account, owner: &Account) -> Recorded {
     match store.found(tenant, owner).await {
         Ok(_) => Recorded::New,
         Err(ChangeError::Refused(Refused::OtherTenant(_))) => Recorded::OtherAccount,

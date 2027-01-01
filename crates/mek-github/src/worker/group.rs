@@ -4,7 +4,7 @@ use super::post::On;
 use super::{Outcome, Pipeline, Subject, Worker};
 use crate::api::{CHECK, Error, File, InstallationApi, Sha};
 use crate::group::queues::Asked;
-use crate::lock::{JUDGE, Verdict};
+use crate::lock::{Conclusion, JUDGE, Verdict};
 use crate::pipeline::{self, VERDICT};
 use crate::queue::{GroupJob, Job};
 use crate::stages::Stages;
@@ -22,7 +22,13 @@ impl<S: Sleeper> Worker<S> {
             .run(|_| self.try_group(job, group, stages), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
             .await;
         match tried {
-            Ok(outcome) => tracing::info!(%repository, head, ?outcome, "looked at a merge group"),
+            Ok(outcome) => {
+                tracing::info!(%repository, head, ?outcome, "looked at a merge group");
+                // The queue has its answer; who broke the group is said once it is found.
+                if outcome == Outcome::Posted(Conclusion::Failure) {
+                    self.split_group(job, group).await;
+                }
+            }
             Err(error) => {
                 tracing::error!(%repository, head, %error, "could not check a merge group");
                 stages.answered(&*self.clock);
@@ -87,6 +93,7 @@ impl<S: Sleeper> Worker<S> {
                     proof: members.alone().map(|member| member.proof),
                     note: Some(members.summary()),
                     push: false,
+                    part: None,
                 };
                 self.pipeline(&github, job, &subject, &files, stages).await?
             }

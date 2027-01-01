@@ -31,6 +31,7 @@ mod mirror;
 mod post;
 mod push;
 mod rerun;
+mod split;
 #[cfg(test)]
 pub(crate) mod tests;
 mod unpushed;
@@ -213,6 +214,19 @@ struct Subject<'a> {
     /// Whether this is a push to the default branch, main's own run, not a merge group's (a group has `Scope::Group`):
     /// only then may a job write main's level of the fetch cache, and nothing is posted on the commit.
     push: bool,
+    /// Whether this is a part of a red group, run to find who broke it ([`split`]): nothing is posted on the commit.
+    part: Option<&'a split::Part>,
+}
+
+impl Subject<'_> {
+    /// The round its run begins with.
+    fn round(&self) -> i32 {
+        match self.part {
+            Some(part) => part.round,
+            None if self.push => mek_runs::PUSH_ROUND,
+            None => 1,
+        }
+    }
 }
 
 impl<S: Sleeper> Worker<S> {
@@ -591,23 +605,37 @@ impl<S: Sleeper> Worker<S> {
         self.run_ended(held.run());
     }
 
-    /// Ends the open run of the merge group `head`, which mek gives up on.
+    /// Ends the open runs of the merge group `head`, which mek gives up on: its own, and those of its parts ([`split`]).
     async fn end_group(&self, repository: &crate::settings::Repository, head: &mek_runs::Commit) {
+        let name = repository.to_string();
         let ended = async {
             let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await?;
-            for listed in self.runs.at_head(&repository.to_string(), head).await? {
-                let run = listed.run;
-                if run.outcome.is_none()
-                    && matches!(run.about.scope, Scope::Group(_))
-                    && let Opened::Mine(held) = self.runs.open(boot, &run.about).await?
-                {
+            let mut left: Vec<NewRun> = Vec::new();
+            let mut parts: Vec<i32> = Vec::new();
+            for run in self.runs.at_head(&name, head).await?.into_iter().map(|listed| listed.run) {
+                match (run.about.scope, run.outcome) {
+                    (Scope::Group(_), None) => left.push(run.about),
+                    (Scope::Group(_), Some(_)) => parts.extend(split::rounds(run.id).into_iter().flat_map(|(one, two)| [one, two])),
+                    _ => {}
+                }
+            }
+            if !parts.is_empty() {
+                let recent = self.runs.recent(Some(&name)).await?.into_iter().map(|listed| listed.run);
+                let part = |run: &mek_runs::Run| {
+                    let about = &run.about;
+                    run.outcome.is_none() && about.scope == Scope::Group(0) && about.head.is_none() && parts.contains(&about.round)
+                };
+                left.extend(recent.filter(part).map(|run| run.about));
+            }
+            for about in &left {
+                if let Opened::Mine(held) = self.runs.open(boot, about).await? {
                     self.end_left(held, GAVE_UP).await;
                 }
             }
             Ok::<_, mek_runs::Error>(())
         };
         if let Err(error) = ended.await {
-            tracing::warn!(%repository, head = head.as_str(), %error, "couldn't end the run of a merge group");
+            tracing::warn!(%repository, head = head.as_str(), %error, "couldn't end the runs of a merge group");
         }
     }
 
@@ -651,7 +679,7 @@ impl<S: Sleeper> Worker<S> {
     }
 
     /// One try, and after a rate limit that ends soon, the wait for its end. A try that fails ends its stage.
-    async fn timed(&self, tried: impl Future<Output = Result<Outcome, Error>>, stages: &Stages) -> Result<Outcome, Error> {
+    async fn timed<T>(&self, tried: impl Future<Output = Result<T, Error>>, stages: &Stages) -> Result<T, Error> {
         stages.tries(&*self.clock);
         let outcome = tried.await;
         if outcome.is_err() {
@@ -737,6 +765,7 @@ impl<S: Sleeper> Worker<S> {
                             proof: None,
                             note: None,
                             push: false,
+                            part: None,
                         };
                         self.pipeline(&github, job, &subject, &files, stages).await?
                     }
@@ -858,8 +887,10 @@ impl<S: Sleeper> Worker<S> {
         let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await.map_err(Error::Runs)?;
         let commit = |sha: &Sha| mek_runs::Commit::new(sha.as_str()).ok_or(Error::Answer { what: "reading the pull request" });
         let repository = mek_runs::Repository { id: subject.repository_id, name: job.repository.to_string() };
-        let round = if subject.push { mek_runs::PUSH_ROUND } else { 1 };
-        let mut about = NewRun { repository, scope: subject.scope, files: commit(&files.merge)?, head: Some(commit(subject.head)?), round };
+        let round = subject.round();
+        // A part of a group gets no checks.
+        let head = if subject.part.is_some() { None } else { Some(commit(subject.head)?) };
+        let mut about = NewRun { repository, scope: subject.scope, files: commit(&files.merge)?, head, round };
         let (opened, again) = self.open_round(boot, &job.repository.to_string(), subject, &mut about).await?;
         let held = match opened {
             Opened::New(held) | Opened::Mine(held) => held,
@@ -904,6 +935,8 @@ impl<S: Sleeper> Worker<S> {
             own: subject.own,
             push: subject.push,
             unpushed: false,
+            silent: subject.part.is_some(),
+            fresh: subject.part.is_some_and(|part| part.fresh),
             below: subject.below.clone(),
             proof: subject.proof,
             workflows: Some(&workflows),
@@ -920,7 +953,7 @@ impl<S: Sleeper> Worker<S> {
             trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_file: std::sync::Mutex::new(None),
             released: crate::release::Gathered::default(),
-            changed: std::sync::Mutex::new(None),
+            changed: std::sync::Mutex::new(subject.part.map(|part| part.changed.clone())),
             push_time,
             receipt,
             clock: &*self.clock,

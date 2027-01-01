@@ -1,4 +1,6 @@
-//! `mek grotz login`: lets this checkout's Bazel use the tenant's grotz (docs/bazel.md, #272).
+//! `mek grotz login` and, for mek's operator, `mek grotz assign` (docs/settings.md).
+//!
+//! `login` lets this checkout's Bazel use the tenant's grotz (docs/bazel.md, #272).
 //!
 //! It copies the address and the key grotz's `tenant.sh` keeps on this computer (`~/.config/grotz/tenants/TENANT`, or
 //! in `$GROTZ_TENANT_DIR`) into `user.bazelrc` at the top of the checkout, between two marks, and leaves every other
@@ -25,6 +27,24 @@ const MAX_FILE: u64 = 1 << 20;
 pub(crate) enum Command {
     /// Write the grotz address and key this computer keeps for a tenant to this checkout's `user.bazelrc`.
     Login(LoginArgs),
+    /// For mek's operator, where the server runs: make a grotz app a tenant's own, and its `grotz` setting.
+    Assign(AssignArgs),
+}
+
+#[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("which").required(true))]
+pub(crate) struct AssignArgs {
+    /// The tenant, a GitHub owner.
+    #[arg(long)]
+    tenant: String,
+    /// The app, `grotz-*`, in mek's own Fly organization.
+    #[arg(long, group = "which")]
+    app: Option<String>,
+    /// The shared app, which `GROTZ_APP` names: its name is a secret, so don't write it here.
+    #[arg(long, group = "which")]
+    shared: bool,
+    #[command(flatten)]
+    db: crate::backend::DbArgs,
 }
 
 #[derive(clap::Args)]
@@ -53,8 +73,24 @@ enum Client {
     Lane,
 }
 
-pub(crate) fn run(command: Command) -> anyhow::Result<()> {
-    let Command::Login(a) = command;
+/// Claims the app for the tenant and stores the tenant's setting. What it prints never has the app's name.
+pub(crate) async fn assign(a: AssignArgs) -> anyhow::Result<()> {
+    use mek_settings::store::{Actor, Scope};
+    ensure!(a.db.database_url.is_some(), "set --database-url / DATABASE_URL: the settings are in the server's database");
+    let (app, from) = match a.app {
+        Some(app) => (app, "--app"),
+        None => (std::env::var("GROTZ_APP").ok().filter(|v| !v.is_empty()).context("GROTZ_APP isn't set here")?, "GROTZ_APP"),
+    };
+    ensure!(mek_core::grotz::valid_app(&app), "{from} isn't a tenant's app name: `grotz-`, then lowercase letters, digits and hyphens");
+    let tenant = Scope::tenant(&a.tenant)?;
+    let store = crate::backend::settings_store(&a.db)?;
+    let at_ms = u64::try_from(mek_core::clock::Clock::unix(&mek_core::clock::System).as_millis())?;
+    mek_github::grotz::claims::assign(store.as_ref(), &tenant, &app, &Actor::new("operator")?, at_ms).await?;
+    println!("the app is {tenant}'s, and its `grotz` setting");
+    Ok(())
+}
+
+pub(crate) fn login(a: LoginArgs) -> anyhow::Result<()> {
     let start = a.worktree.unwrap_or_else(|| PathBuf::from("."));
     let repository = match a.repo {
         Some(repo) => repo,

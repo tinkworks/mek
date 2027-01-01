@@ -3246,6 +3246,17 @@ mod server {
         );
     }
 
+    #[test]
+    fn enter_opens_the_focused_row() {
+        let mut rt = open_at((1440.0, 900.0), Page::Repositories);
+        answer(&mut rt, body(&repositories()));
+        rt.update(|_, tx| tx.focus("repo-octo/repo", true));
+        settle(&mut rt);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        settle(&mut rt);
+        assert_eq!(real(&rt).page, Page::Runs { repo: "octo/repo".into() });
+    }
+
     /// Nothing is asked for until a person asks: not with time passing, nor on coming back.
     #[test]
     fn nothing_is_read_unattended() {
