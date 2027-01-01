@@ -1,4 +1,4 @@
-//! Postgres [`Store`], over `mek-db`'s pool (migration `000037_agents`). Every write takes an advisory lock for
+//! Postgres [`Store`], over `mek-db`'s pool (migration `000038_agents`). Every write takes an advisory lock for
 //! its repository and holds it until it commits, so one claimant wins, and events commit in the order of their
 //! ids: the next id is the last one's and one more, which no other writer can see before.
 

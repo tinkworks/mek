@@ -14,7 +14,7 @@ publish.workspace = true
 doctest = false
 
 [features]
-# `PgStore`, claims and events on Postgres (migration 000037_agents).
+# `PgStore`, claims and events on Postgres (migration 000038_agents).
 postgres = ["dep:mek-db", "mek-db/postgres"]
 # `conformance`: the Store contract suite, for running against other stores (e2e).
 conformance = []
