@@ -100,6 +100,22 @@ pub fn pull_conversation(repository: &str, number: u64) -> String {
     format!("{REPOSITORIES}/{repository}/pulls/{number}/conversation")
 }
 
+/// `GET`: the issues mek keeps of a repository, the highest number first; `?state=open` (the default), `closed` or
+/// `all`, and `?before=<next>`.
+pub fn issues(repository: &str, state: Option<&str>, before: Option<u64>) -> String {
+    code(repository, "issues", &[("state", state), ("before", before.map(|n| n.to_string()).as_deref())])
+}
+
+/// `GET`: one issue, with its text and mek's own fields.
+pub fn issue(repository: &str, number: u64) -> String {
+    format!("{REPOSITORIES}/{repository}/issues/{number}")
+}
+
+/// [`IssueSync::problem`] while the GitHub App may not read the repository's issues.
+pub const ISSUES_REFUSED: &str = "issues_refused";
+/// [`IssueSync::problem`] when GitHub couldn't be read; mek's log says why.
+pub const GITHUB_UNREAD: &str = "github_unread";
+
 /// `GET`, as a page to go to: signs the admin in to GitHub and comes back to the app.
 pub const GITHUB_SIGN_IN: &str = "/auth/github/start";
 /// `GET`: [`GithubSession`]. A 404 while signing in is off.
@@ -496,6 +512,73 @@ pub struct Pulls {
     pub pulls: Vec<Pull>,
     /// What to pass as `after` for the next page; `None` when this one is the last.
     pub next: Option<String>,
+}
+
+/// How far mek's issues of a repository are in step with GitHub's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueSync {
+    /// Whether every issue has been imported once. `false`: some are missing, and asking again reads more of them.
+    pub complete: bool,
+    /// Why what is here may be behind GitHub: [`GITHUB_BUDGET_LOW`], [`ISSUES_REFUSED`] or [`GITHUB_UNREAD`].
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issues {
+    pub issues: Vec<Issue>,
+    /// What to pass as `before` for the next page; `None` when this one is the last.
+    pub next: Option<u64>,
+    pub sync: IssueSync,
+}
+
+/// An issue as a list has it: GitHub's fields, then mek's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub author: Author,
+    /// `open` or `closed`.
+    pub state: String,
+    /// `completed`, `not_planned`, `duplicate` or `reopened`.
+    pub state_reason: Option<String>,
+    pub labels: Vec<String>,
+    /// Logins.
+    pub assignees: Vec<String>,
+    /// Its title.
+    pub milestone: Option<String>,
+    /// The organization's type for it, such as `Bug`.
+    pub kind: Option<String>,
+    pub comments: u64,
+    pub created_ms: Option<i64>,
+    pub updated_ms: Option<i64>,
+    pub closed_ms: Option<i64>,
+    /// What it waits on: `#12`, or `owner/name#12`.
+    pub blocked_by: Vec<String>,
+    /// Who or what should take it next.
+    pub route: Option<String>,
+    /// How many of its decisions have no answer.
+    pub undecided: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueDetail {
+    pub issue: Issue,
+    /// The text as its author wrote it (Markdown), to be shown as text, never as HTML.
+    pub body: String,
+    /// Whether only its beginning is here.
+    pub body_truncated: bool,
+    /// What the author is to the repository, as GitHub says it: `OWNER`, `MEMBER`, `NONE` and so on.
+    pub author_association: Option<String>,
+    pub locked: bool,
+    pub decisions: Vec<Decision>,
+    pub sync: IssueSync,
+}
+
+/// A question someone has to decide.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub question: String,
+    pub answer: Option<String>,
 }
 
 /// A pull request as a list has it.
