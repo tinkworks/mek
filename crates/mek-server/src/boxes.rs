@@ -94,6 +94,9 @@ const UPLOAD_FOR: Duration = Duration::from_millis(750);
 /// How long a log takes to or from object storage when nothing waits for it but its reader.
 const LOG_FOR: Duration = Duration::from_secs(5);
 
+/// How long the log of a run that has its report is read for its follower, before they are left to ask for it again.
+const REPORTED_LOG_FOR: Duration = Duration::from_mins(1);
+
 /// What a run is given to do in place of a command that isn't kept, as it may hold a secret.
 const NOT_KEPT: &str =
     "echo 'mek restarted before this run began, and does not keep a command that may hold a secret: run it again' >&2; exit 125";
@@ -205,11 +208,11 @@ impl BoxApi {
         }
     }
 
-    /// The bytes of `log`; `None` when they are gone.
-    async fn read(&self, log: Kept) -> Result<Option<Vec<u8>>, String> {
+    /// The bytes of `log`; `None` when they are gone. It tries `within` this time.
+    async fn read(&self, log: Kept, within: Duration) -> Result<Option<Vec<u8>>, String> {
         match (log, &self.logs) {
             (Kept::Here(log), _) => Ok(Some(log)),
-            (Kept::At(key), Some(logs)) => Ok(logs.get(&key, LOG_FOR).await?.map(Vec::from)),
+            (Kept::At(key), Some(logs)) => Ok(logs.get(&key, within).await?.map(Vec::from)),
             (Kept::At(_), None) => Err("no object storage is configured".to_owned()),
         }
     }
@@ -233,7 +236,7 @@ impl BoxApi {
         if !who.may_follow(&run) {
             return Ok(None);
         }
-        let Some(log) = self.read(log).await? else { return Ok(None) };
+        let Some(log) = self.read(log, LOG_FOR).await? else { return Ok(None) };
         let ended: Ended = serde_json::from_str(&ended.unwrap_or_default()).map_err(|error| format!("its end doesn't read: {error}"))?;
         run.ended.send_replace(Some(Arc::new(Ended { log, ..ended })));
         let run = Arc::new(run);
@@ -262,9 +265,13 @@ impl BoxApi {
         self.taking_over.store(false, Ordering::Release);
     }
 
-    /// `left` and its log's bytes. A log that can't be read is lost, as after a crash.
+    /// `left` and its log's bytes, when it goes on: what its machine sends next comes after them. A log that can't be read
+    /// is lost then, as after a crash. That of a run with a report is whole, and stays where it is.
     async fn with_its_log(&self, store: &dyn BoxRuns, mut left: Left) -> (Left, Vec<u8>) {
-        let why = match self.read(std::mem::replace(&mut left.log, Kept::Here(Vec::new()))).await {
+        if left.report.is_some() {
+            return (left, Vec::new());
+        }
+        let why = match self.read(std::mem::replace(&mut left.log, Kept::Here(Vec::new())), LOG_FOR).await {
             Ok(Some(log)) => return (left, log),
             Ok(None) => "it is gone".to_owned(),
             Err(error) => error,
@@ -278,14 +285,14 @@ impl BoxApi {
     }
 
     fn take_over(self: &Arc<Self>, left: Left, log: Vec<u8>, now: Duration) {
-        let Left { new: NewRun { run: id, job, who, request, started_ms }, lost, masking, report, .. } = left;
+        let Left { new: NewRun { run: id, job, who, request, started_ms }, lost, log: whole, masking, report, .. } = left;
         if lock(&self.runs).contains_key(&id) {
             return tracing::warn!(run = id, "a box run is this mek's own already: not taken over");
         }
         let started = Duration::from_millis(started_ms);
         let (tell, _) = watch::channel(None);
         let masking = if report.is_some() {
-            Masking::after(log.len())
+            Masking::after(if let Kept::Here(log) = &whole { log.len() } else { 0 })
         } else {
             // Without it the log was lost, or can't be gone on with for sure: what comes next may begin within a secret.
             masking.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_else(|| Masking::amid(log.len()))
@@ -295,14 +302,7 @@ impl BoxApi {
         let api = self.clone();
         if let Some(report) = report {
             keep(self, &id, run.clone(), now);
-            tokio::spawn(async move {
-                let cents = api.settled(&run).await;
-                let ended = match serde_json::from_str::<Report>(&report) {
-                    Ok(report) => Ended::of(Some(&report), log, cents, Value::Null),
-                    Err(_) => Ended::broken(log, "its report doesn't read".to_owned(), cents),
-                };
-                api.end(&run, ended).await;
-            });
+            tokio::spawn(async move { api.end_reported(&run, &report, whole).await });
             return;
         }
         // Before the run is known here, and so before this mek can stop and hand its log over.
@@ -334,6 +334,35 @@ impl BoxApi {
                 }
             }
         });
+    }
+
+    /// Ends `run`, which a mek before took `report` of, and its whole `log`. The store goes on with the same log, whatever
+    /// reading it here comes to.
+    async fn end_reported(&self, run: &Run, report: &str, log: Kept) {
+        let cents = self.settled(run).await;
+        let mut ended = match serde_json::from_str::<Report>(report) {
+            Ok(report) => Ended::of(Some(&report), Vec::new(), cents, Value::Null),
+            Err(_) => Ended::broken(Vec::new(), "its report doesn't read".to_owned(), cents),
+        };
+        match self.read(log.clone(), REPORTED_LOG_FOR).await {
+            Ok(Some(bytes)) => ended.log = bytes,
+            Ok(None) => ended.summary.push_str("\nmek no longer has its output"),
+            Err(error) => {
+                tracing::warn!(run = run.id, error, "an ended box run's log can't be read now");
+                // Its follower asks again, and then gets the end from the store, with the log once that can be read.
+                if self.keep_end(run, &ended, Some(log)).await {
+                    lock(&self.runs).remove(&run.id);
+                    return;
+                }
+                ended.summary.push_str("\nmek can't read its output now");
+                run.ended.send_replace(Some(Arc::new(ended)));
+                return;
+            }
+        }
+        let ended = Arc::new(ended);
+        run.ended.send_replace(Some(ended.clone()));
+        let kept = matches!(log, Kept::At(_)).then_some(log);
+        self.keep_end(run, &ended, kept).await;
     }
 
     /// Ends what is left of `run`'s job, and gives what it cost: 0 when that isn't known, as the sweep then ends it.
@@ -434,28 +463,43 @@ impl BoxApi {
         self.end(&run, ended).await;
     }
 
-    /// Tells `run`'s follower how it ended, and keeps that, masked, for the next mek. Unless this one stops meanwhile:
-    /// the next has the report then.
+    /// Tells `run`'s follower how it ended, and keeps that.
     async fn end(&self, run: &Run, ended: Ended) {
         let ended = Arc::new(ended);
         run.ended.send_replace(Some(ended.clone()));
-        let Some((store, clock)) = &self.kept else { return };
+        self.keep_end(run, &ended, None).await;
+    }
+
+    /// Keeps how `run` ended, masked, for the next mek, and its log: where it is already (`log`), or else `ended`'s. Unless
+    /// this mek stops meanwhile: the next has the report then. Whether it is kept.
+    async fn keep_end(&self, run: &Run, ended: &Ended, log: Option<Kept>) -> bool {
+        let Some((store, clock)) = &self.kept else { return false };
         let (mut masking, stopping) = (run.masking.clone(), self.stopping.clone());
+        let mut kept = ended.clone();
+        if log.is_some() {
+            kept.log.clear();
+        }
         let masked = tokio::task::spawn_blocking(move || {
-            let mut kept = Ended { summary: masked_text(&ended.summary), ..(*ended).clone() };
+            kept.summary = masked_text(&kept.summary);
             masking.mask(&mut kept.log, false, &|| stopping.load(Ordering::Acquire));
             (serde_json::to_string(&kept).unwrap_or_default(), kept.log)
         });
-        let Ok((text, log)) = masked.await else {
-            return tracing::error!(run = run.id, "masking a box run's end failed: it isn't kept");
+        let Ok((text, masked)) = masked.await else {
+            tracing::error!(run = run.id, "masking a box run's end failed: it isn't kept");
+            return false;
         };
-        let log = self.stored(&run.id, log, LOG_FOR).await;
+        let log = match log {
+            Some(log) => log,
+            None => self.stored(&run.id, masked, LOG_FOR).await,
+        };
         if self.stopping.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         if let Err(error) = store.ended(&run.id, &text, &log, ms(clock.unix())).await {
             tracing::warn!(run = run.id, %error, "a box run's end isn't kept: after a restart nobody can read it");
+            return false;
         }
+        true
     }
 
     /// The `boxes` setting of `repository` (`owner/name`): `off` when it can't be read.

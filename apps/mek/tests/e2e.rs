@@ -4801,49 +4801,34 @@ async fn a_box_runs_key_from_before_a_rollback_is_not_used_on_test_backend() {
     assert_eq!((left.lost, left.log, left.masking.as_deref()), (3, Kept::Here(b"its".to_vec()), Some("its own")));
 }
 
-/// A job's log in the run store: a key or the text, copied with a reused answer, and the text for 7 days.
+/// A job's log in the run store, and that the next job with one drops the texts whose time is over.
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_jobs_log_is_kept_for_7_days_on_test_backend() {
-    use mek_runs::{Answer, Call, Commit, Inputs, Log, NewRun, Opened, Outcome, PgStore, Repository, Scope, Store};
+    use mek_runs::{Answer, Call, Commit, NewRun, Opened, Outcome, PgStore, Repository, Scope, Store};
     let Some(db) = test_database().await else { return };
     test_migrator(Some(&db)).up_all().await.expect("migrations");
     let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
     let store = PgStore::new(pool.clone());
-    let boot = store.boot().await.expect("boot");
-    let call = async |n: u8, function: &str| {
-        let files = Commit::new(&format!("{n:02x}").repeat(20)).expect("a commit");
-        let repository = Repository { id: 41, name: "a/b".to_owned() };
-        let run = NewRun { repository, scope: Scope::Pull(1), files, head: None, round: 1 };
-        let Opened::New(held) = store.open(boot, &run).await.expect("open") else { panic!("a new run") };
-        let inputs = Inputs::new(function, &serde_json::Value::Null, [], []);
-        let call = Call::new(function, serde_json::Value::Null, true, Some(inputs)).expect("a call");
-        (held, store.call(held, &call).await.expect("call"))
-    };
-    let passed = Answer::new(Outcome::Passed, serde_json::Value::Null, "ok").expect("an answer");
-    for (n, log) in [(1, Log::Key("logs/1/job/1/a".to_owned())), (3, Log::Text("text".to_owned()))] {
-        let function = format!("test{n}");
-        let (held, job) = call(n, &function).await;
-        let answer = Answer { log: Some(log), ..passed.clone() };
-        assert_eq!(store.finish(held, job.id, 1, &answer).await.expect("finish").answer.as_ref(), Some(&answer));
-        let (_, copy) = call(n + 1, &function).await;
-        assert_eq!((copy.answer_from, copy.answer), (Some(job.id), Some(answer)));
-    }
     let c = pool.get().await.expect("a connection");
-    c.execute("UPDATE mek_run_job SET ended_at = now() - interval '169 hours'", &[]).await.expect("a week later");
-    let logs = async || {
-        let jobs = store.recent(None).await.expect("runs").into_iter().flat_map(|listed| listed.jobs);
-        jobs.map(|(job, _)| job.answer.and_then(|answer| answer.log)).collect::<Vec<_>>()
+    let later = async |hours: u32| {
+        let ago = format!("interval '{hours} hours'");
+        let sql = format!("UPDATE mek_run_job SET ended_at = ended_at - {ago}, log_at = log_at - {ago}");
+        c.execute(&sql, &[]).await.expect("time passes");
     };
-    let key = Some(Log::Key("logs/1/job/1/a".to_owned()));
-    let gone = [Some(Log::Expired), Some(Log::Expired), key.clone(), key];
-    assert_eq!(logs().await, gone, "a key says itself how old it is");
+    mek_runs::conformance::a_log_is_kept_for_7_days_from_when_its_job_ran(&store, later).await;
     let texts = async || c.query_one("SELECT count(*) FROM mek_run_job WHERE log <> ''", &[]).await.expect("count").get::<_, i64>(0);
-    assert_eq!(texts().await, 2, "read as gone before they are dropped");
-    let (held, job) = call(5, "test5").await;
-    store.finish(held, job.id, 1, &passed.with_log("new")).await.expect("finish");
-    assert_eq!(texts().await, 1, "the next job with a log drops them");
-    assert_eq!(logs().await[1..], gone);
+    assert_eq!(texts().await, 3, "read as gone before they are dropped, and not copied since");
+    let boot = store.boot().await.expect("boot");
+    let repository = Repository { id: 41, name: "a/b".to_owned() };
+    let files = Commit::new(&"09".repeat(20)).expect("a commit");
+    let run = NewRun { repository, scope: Scope::Pull(1), files, head: None, round: 1 };
+    let Opened::New(held) = store.open(boot, &run).await.expect("open") else { panic!("a new run") };
+    let call = Call::new("test", serde_json::Value::Null, true, None).expect("a call");
+    let job = store.call(held, &call).await.expect("call");
+    let passed = Answer::new(Outcome::Passed, serde_json::Value::Null, "ok").expect("an answer").with_log("new");
+    store.finish(held, job.id, 1, &passed).await.expect("finish");
+    assert_eq!(texts().await, 1);
 }
 
 /// What a stranger wrote, to look for in every answer.

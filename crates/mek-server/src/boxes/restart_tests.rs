@@ -509,7 +509,7 @@ async fn an_ended_run_is_read_again_by_its_developer_for_7_days_and_by_nobody_el
     // The bucket fails: that isn't "no such run".
     let next = world.mek();
     next.api.resume().await;
-    world.s3.fail("GET", Fault::Status(500), 3);
+    world.s3.fail("GET", Fault::Status(500), 12);
     assert_eq!(next.log(&run, 0, 0).await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(next.log(&run, 0, 0).await.0, StatusCode::OK);
 
@@ -547,7 +547,7 @@ async fn a_bucket_that_does_not_answer_costs_the_handover_no_log() {
     let (run, job) = old.run().await;
     world.started(&job).await;
     assert_eq!(old.machine_says(&job, "one\n").await, StatusCode::NO_CONTENT);
-    world.s3.fail("PUT", Fault::Cut, 3);
+    world.s3.fail("PUT", Fault::Cut, 100);
     let began = tokio::time::Instant::now();
     old.stops().await;
     assert!(began.elapsed() <= UPLOAD_FOR, "{:?}", began.elapsed());
@@ -556,4 +556,51 @@ async fn a_bucket_that_does_not_answer_costs_the_handover_no_log() {
     new.api.resume().await;
     new.goes_on_with(&job).await;
     assert_eq!(text(&new.log(&run, 0, 0).await.1), "one\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bucket_that_fails_for_a_moment_during_a_deploy_costs_no_log() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    assert_eq!(old.machine_says(&job, "one\n").await, StatusCode::NO_CONTENT);
+    old.stops().await;
+    world.s3.fail("GET", Fault::Status(503), 6);
+    let new = world.mek();
+    new.api.resume().await;
+    new.goes_on_with(&job).await;
+    let (_, piece) = new.log(&run, 0, 0).await;
+    assert_eq!((text(&piece).as_str(), piece["lost"].as_u64()), ("one\n", Some(0)));
+}
+
+/// The report came with the whole log, so a bucket that can't be read delays that log and never replaces it.
+#[tokio::test(start_paused = true)]
+async fn a_reported_runs_log_outlives_a_bucket_that_cannot_be_read() {
+    let world = World::new().await;
+    let old = world.mek();
+    old.api.resume().await;
+    let (run, job) = old.run().await;
+    world.started(&job).await;
+    assert_eq!(old.machine_says(&job, "all of it\n").await, StatusCode::NO_CONTENT);
+    // It stops before it can keep the end: the next has the report.
+    old.api.stopping.store(true, Ordering::Release);
+    assert_eq!(old.machine_reports(&job).await, StatusCode::NO_CONTENT);
+    old.stops().await;
+    let reported = world.stored().0;
+    assert!(reported.report.is_some() && reported.ended.is_none(), "{reported:?}");
+
+    // For longer than it is tried for.
+    world.s3.fail("GET", Fault::Status(503), 90);
+    let new = world.mek();
+    new.api.resume().await;
+    while world.stored().0.ended.is_none() {
+        let (status, piece) = new.log(&run, 0, 0).await;
+        assert!(status == StatusCode::OK && piece["done"] == false, "it isn't said to have ended without its output: {piece}");
+    }
+    assert_eq!((world.stored().0.log, world.stored().0.lost), (reported.log, 0), "the same log");
+    while new.log(&run, 0, 0).await.0 == StatusCode::SERVICE_UNAVAILABLE {}
+    let (said, end) = to_the_end(&new, &run, 0, 0).await;
+    assert_eq!((said.as_str(), end["exit"].as_i64()), ("all of it\n", Some(7)));
 }

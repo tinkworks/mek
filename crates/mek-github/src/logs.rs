@@ -73,7 +73,7 @@ impl Logs {
         }
     }
 
-    /// The log at `key`; `None` when its time is over.
+    /// The log at `key`; `None` when its time is over, or it is gone. It tries again until `within` is over.
     ///
     /// # Errors
     /// Why it can't be read now, for mek's own log.
@@ -96,8 +96,9 @@ impl Logs {
     }
 
     async fn send(&self, method: &'static str, key: &str, body: Option<Bytes>, within: Duration) -> Result<(u16, Bytes), String> {
-        let policy = Policy { max_attempts: 3, ..Policy::default() };
+        let policy = Policy { max_attempts: u32::MAX, max_delay: Duration::from_secs(1), ..Policy::default() };
         let again = Executor::new(policy, mek_client::TokioSleeper);
+        let last = Mutex::new("no answer".to_owned());
         let sent = again.run(
             |_| async {
                 let url = self.bucket.presign(method, key, self.clock.unix(), EXPIRY);
@@ -106,9 +107,12 @@ impl Logs {
                     answer => answer,
                 }
             },
-            |_: &String| Verdict::Retry,
+            |why: &String| {
+                lock(&last).clone_from(why);
+                Verdict::Retry
+            },
         );
-        tokio::time::timeout(within, sent).await.unwrap_or_else(|_| Err(format!("no answer within {within:?}")))
+        tokio::time::timeout(within, sent).await.unwrap_or_else(|_| Err(format!("{} for {within:?}", lock(&last))))
     }
 }
 
@@ -375,8 +379,12 @@ mod tests {
     async fn a_log_the_bucket_has_dropped_is_gone_and_one_it_cannot_give_is_unread() {
         let world = World::new();
         let run = ran(&world.runs(), "the log").await;
-        world.s3.fail("GET", Fault::Status(503), 3);
+        world.s3.fail("GET", Fault::Status(503), 4);
+        assert_eq!(log_of(&world.runs(), run).await, Some(Log::Text("the log".to_owned())), "it tries for as long as it may");
+        world.s3.fail("GET", Fault::Status(503), 100);
         assert_eq!(log_of(&world.runs(), run).await, Some(Log::Unread));
+        let world = World::new();
+        let run = ran(&world.runs(), "the log").await;
         world.s3.set(&world.s3.keys()[0], None);
         assert_eq!(log_of(&world.runs(), run).await, Some(Log::Expired));
     }
@@ -384,7 +392,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_store_keeps_a_log_that_the_bucket_does_not_take() {
         let world = World::new();
-        world.s3.fail("PUT", Fault::Cut, 3);
+        world.s3.fail("PUT", Fault::Cut, 100);
         let run = ran(&world.runs(), "the log").await;
         assert_eq!(world.s3.keys(), Vec::<String>::new());
         assert_eq!(log_of(&world.runs(), run).await, Some(Log::Text("the log".to_owned())));

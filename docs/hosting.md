@@ -560,8 +560,12 @@ has what is looked up: the job or run, its outcome, and its log's key (`mek_run_
 - **For 7 days** (`LOG_LIFE`). mek reads no log older than that, whether or not its object is still there: a check then
   says that the log is gone, and a box run is a 404. mek deletes no object and asks nothing on a timer: the
   bucket's lifecycle rule deletes them.
-- **A bucket that fails** loses no log: after 2 s for a job (5 s for the end of a box run) the text goes to Postgres instead,
-  with a warning in mek's log.
+- **A bucket that takes no log** loses none: after 2 s for a job (5 s for the end of a box run) the text goes to Postgres
+  instead, with a warning in mek's log.
+- **A bucket that gives no log** is asked again for 2 s for a job and 5 s for a box run. Then a check says that the log can't
+  be read now, and the log of an ended box run is a 503 until it can be. One log can be lost: that of a box run that goes on
+  over a deploy, when the next mek can't read for those 5 s what the one before handed over. The command line says so, and
+  the run goes on.
 - **Without `MEK_CACHE_*`** every log is in Postgres: a job's for 7 days, dropped when a later job with a log finishes, and
   a box run's for an hour, dropped when the next run or the next mek starts.
 - **A log written by a mek before this** is part of its job's summary in Postgres, and stays there.

@@ -30,12 +30,12 @@ impl MemStore {
 }
 
 impl MemStore {
-    /// The store, without the logs whose jobs ended more than [`LOG_LIFE`] ago.
+    /// The store, without the logs that were written [`LOG_LIFE`] ago or earlier.
     fn inner(&self) -> MutexGuard<'_, Inner> {
         let mut inner = lock(&self.inner);
         let life = i64::try_from(LOG_LIFE.as_millis()).unwrap_or(i64::MAX);
         if let Some(oldest) = self.now().map(|now| now.saturating_sub(life)) {
-            for entry in inner.runs.values_mut().flat_map(|row| &mut row.jobs).filter(|e| e.times.ended_ms.is_some_and(|at| at <= oldest)) {
+            for entry in inner.runs.values_mut().flat_map(|row| &mut row.jobs).filter(|e| e.log_ms.is_some_and(|at| at <= oldest)) {
                 if let Some(log @ Log::Text(_)) = entry.job.answer.as_mut().and_then(|answer| answer.log.as_mut()) {
                     *log = Log::Expired;
                 }
@@ -70,6 +70,8 @@ struct Entry {
     called: i32,
     job: Job,
     times: Times,
+    /// When the log of its answer was written, by the job that ran.
+    log_ms: Option<i64>,
     /// What each attempt started outside mek.
     started: BTreeMap<i16, String>,
 }
@@ -182,6 +184,7 @@ impl Inner {
             Some(answer) => (None, Some(answer)),
             None => self.local(call, repository, scope).unzip(),
         };
+        let log_ms = answer_from.and_then(|from| self.runs.values().flat_map(|row| &row.jobs).find(|e| e.job.id == from)?.log_ms);
         let next = self.jobs + 1;
         let row = self.held(held)?;
         let n = known.unwrap_or(row.jobs.len());
@@ -203,10 +206,12 @@ impl Inner {
                 called: held.epoch,
                 job,
                 times: Times { started_ms: now, ended_ms: None },
+                log_ms: None,
                 started: BTreeMap::new(),
             });
         }
         let entry = &mut row.jobs[n];
+        entry.log_ms = log_ms;
         let job = &mut entry.job;
         (job.machine, job.inputs, job.answer, job.answer_from, job.local_from) =
             (call.machine, call.inputs, answer, answer_from, local_from);
@@ -225,6 +230,7 @@ impl Inner {
                 job.attempt += 1;
             } else {
                 job.answer = Some(answer.clone());
+                entry.log_ms = now;
             }
         }
         entry.answered(now);

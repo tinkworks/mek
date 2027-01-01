@@ -17,12 +17,12 @@ pub struct PgStore {
 
 const RUN: &str = "r.id, r.epoch, r.repository, r.name, r.scope, r.files, r.head, r.round, r.outcome, r.summary, r.timing";
 const JOB: &str = "j.id, j.function, j.arguments, j.machine, j.inputs, j.attempt, j.outcome, j.value, j.summary, j.answer_from, j.local_from, j.taken_back_at IS NOT NULL AS taken_back, \
-     CASE WHEN j.ended_at <= now() - interval '7 days' AND j.log IS NOT NULL THEN '' ELSE j.log END AS log, j.log_key";
+     CASE WHEN j.log_at <= now() - interval '7 days' AND j.log IS NOT NULL THEN '' ELSE j.log END AS log, j.log_key";
 
 /// Empties the logs that [`LOG_LIFE`] is over for, a few at a time and none that another mek is at. An empty one says that
 /// there was a log.
 const FORGET_LOGS: &str = "UPDATE mek_run_job SET log = '' WHERE id IN (SELECT id FROM mek_run_job
-     WHERE log <> '' AND ended_at <= now() - interval '7 days' ORDER BY ended_at LIMIT 100 FOR UPDATE SKIP LOCKED)";
+     WHERE log <> '' AND log_at <= now() - interval '7 days' ORDER BY log_at LIMIT 100 FOR UPDATE SKIP LOCKED)";
 
 /// When a run or a job began and ended, as `started_ms` and `ended_ms`, for the table `t`.
 fn times_of(t: &str) -> String {
@@ -245,7 +245,8 @@ impl PgStore {
                 &format!(
                     "UPDATE mek_run_job j SET machine = $2, inputs = $3, answer_from = e.id, local_from = l.id,
                          outcome = coalesce(e.outcome, l.outcome), value = coalesce(e.value, l.value),
-                         summary = coalesce(e.summary, l.summary), log = e.log, log_key = e.log_key,
+                         summary = coalesce(e.summary, l.summary), log_key = e.log_key, log_at = e.log_at,
+                         log = CASE WHEN e.log_at <= now() - interval '7 days' AND e.log IS NOT NULL THEN '' ELSE e.log END,
                          ended_at = CASE WHEN e.id IS NOT NULL OR l.id IS NOT NULL THEN now() END
                      FROM (SELECT) one LEFT JOIN mek_run_job e ON e.id = $4 LEFT JOIN mek_run_local l ON l.id = $5
                      WHERE j.id = $1 RETURNING {JOB}"
@@ -274,7 +275,7 @@ impl PgStore {
             tx.execute(&format!("UPDATE mek_run_job SET attempt = attempt + 1 {open}"), &[&id, &held.run, &attempt]).await
         } else {
             tx.execute(
-                &format!("UPDATE mek_run_job SET outcome = $4, value = $5, summary = $6, log = $7, log_key = $8, ended_at = now() {open}"),
+                &format!("UPDATE mek_run_job SET outcome = $4, value = $5, summary = $6, log = $7, log_key = $8, log_at = now(), ended_at = now() {open}"),
                 &[&id, &held.run, &attempt, &answer.outcome.as_str(), &answer.value, &answer.summary, &log, &log_key],
             )
             .await
