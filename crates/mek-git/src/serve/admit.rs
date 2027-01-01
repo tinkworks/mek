@@ -22,6 +22,11 @@ const MAX_UNREACHED: usize = 8 << 20;
 /// The id of no object: git knows it nowhere.
 const NOTHING: &str = "0000000000000000000000000000000000000000";
 
+/// The longest line read, without its newline: git's packets have at most 65,516 bytes after their length, and [`write`]
+/// ends each line with a newline. A longer one could be written with a length of five digits, of which git reads four
+/// and takes the rest of the line for packets that nobody checked.
+const MAX_LINE: usize = 65_515;
+
 /// Why a command isn't given to git.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Refused {
@@ -69,12 +74,13 @@ fn packet(body: &[u8]) -> Option<(Packet<'_>, &[u8])> {
         // An empty line (4) is none of git's.
         length => {
             let (line, rest) = rest.split_at_checked(length.checked_sub(4).filter(|length| *length > 0)?)?;
-            Some((Packet::Line(line.strip_suffix(b"\n").unwrap_or(line)), rest))
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            (line.len() <= MAX_LINE).then_some((Packet::Line(line), rest))
         }
     }
 }
 
-/// Adds `line` to `out` as a packet. Every line here was read from one, or is shorter than the longest.
+/// Adds `line` to `out` as a packet. Every line here was read from one, so it has at most [`MAX_LINE`] bytes, or is short.
 fn write(out: &mut Vec<u8>, line: &[u8]) {
     out.extend_from_slice(format!("{:04x}", line.len().saturating_add(5)).as_bytes());
     out.extend_from_slice(line);
@@ -320,6 +326,45 @@ mod tests {
         assert_eq!(read(b"0002"), None);
         assert_eq!(read(b"+014command=ls-refs\n0000"), None);
         assert_eq!(read(b"0014command=ls-refs\n0000"), Some(Command::LsRefs));
+    }
+
+    /// A packet of `line` as a client may send it, up to what four digits can say.
+    fn sent(line: &[u8]) -> Vec<u8> {
+        [format!("{:04x}", line.len().saturating_add(4)).as_bytes(), line].concat()
+    }
+
+    /// A line too long for git is refused, wherever it is: written anew its length would have five digits, and git would
+    /// read what follows the first 4,096 bytes as packets of their own.
+    #[test]
+    fn a_line_longer_than_gits_cant_hide_packets() {
+        let hidden = [&b"0001"[..], &sent(format!("want {B}\n").as_bytes()), &sent(b"done\n"), b"0000"].concat();
+        // With the length 10000 before it, git's first packet would be `1000`: a zero, then 4,091 bytes of the line.
+        let mut long = b"agent=".to_vec();
+        long.resize(4091, b'x');
+        long.extend_from_slice(&hidden);
+        long.resize(65_531, b'x');
+        let fetch = |capability: &[u8], argument: &[u8]| {
+            [&sent(b"command=fetch\n")[..], &sent(capability), b"0001", &sent(argument), b"0000"].concat()
+        };
+        assert_eq!(read(&fetch(&long, b"done\n")), None);
+        let mut filter = b"filter ".to_vec();
+        filter.resize(65_531, b'x');
+        assert_eq!(read(&fetch(b"agent=git/2\n", &filter)), None);
+
+        // The longest line git takes is read, and written as git reads it; one byte more isn't.
+        for (length, newline, taken) in [(65_515, true, true), (65_515, false, true), (65_516, false, false), (65_516, true, false)] {
+            filter.resize(length, b'x');
+            let line = if newline { [&filter[..], b"\n"].concat() } else { filter.clone() };
+            let body = fetch(b"agent=git/2\n", &line);
+            let Some(Command::Fetch { capabilities, lines }) = read(&body) else {
+                assert!(!taken, "{length} {newline}");
+                continue;
+            };
+            assert!(taken, "{length} {newline}");
+            let out = rewritten(&capabilities, &lines, &HashSet::new()).expect("no want");
+            assert_eq!(read(&out), Some(Command::Fetch { capabilities, lines }), "{length} {newline}");
+            assert!(out.windows(8).any(|w| w == b"fff0filt"), "65,520 with its own length, git's longest");
+        }
     }
 
     #[test]
