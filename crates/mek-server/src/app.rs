@@ -187,7 +187,7 @@ pub(crate) async fn file(
     let html = kind.starts_with("text/html");
     // The page is rewritten below, so it is read as it is; the rest may come from a compressed copy.
     let wanted = if html { HeaderMap::new() } else { headers };
-    let version = versioned(query.as_deref()).filter(|_| !route).map(str::to_owned);
+    let version = versioned(query.as_deref()).filter(|_| !html).map(str::to_owned);
     let found = tokio::task::spawn_blocking(move || {
         let (bytes, encoding) = read(&full, &wanted)?;
         Some((bytes, encoding, version.is_some_and(|v| is_stamp_of(&v, &full))))
@@ -272,13 +272,13 @@ mod tests {
     fn only_the_files_own_stamp_is_kept_for_good() {
         let build = mek_testkit::Scratch::new("app-stamp");
         let file = build.path().join("app.js");
-        std::fs::write(&file, "go()").expect("a file");
-        // printf 'go()' | shasum -a 256 | cut -c1-16
-        assert!(is_stamp_of("e4a62ff8f51ba28e", &file) && is_stamp_of("E4A62FF8F51BA28E", &file));
+        std::fs::write(&file, "run()").expect("a file");
+        // printf 'run()' | shasum -a 256 | cut -c1-16
+        assert!(is_stamp_of("02fcae88bd120f59", &file) && is_stamp_of("02FCAE88BD120F59", &file));
         assert!(!is_stamp_of("0123456789abcdef", &file), "another build's");
         std::fs::write(&file, "go(1)").expect("a file");
-        assert!(!is_stamp_of("e4a62ff8f51ba28e", &file), "written anew");
-        assert!(!is_stamp_of("e4a62ff8f51ba28e", &build.path().join("none.js")));
+        assert!(!is_stamp_of("02fcae88bd120f59", &file), "written anew");
+        assert!(!is_stamp_of("02fcae88bd120f59", &build.path().join("none.js")));
     }
 
     #[test]
