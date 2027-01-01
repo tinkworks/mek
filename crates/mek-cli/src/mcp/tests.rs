@@ -139,6 +139,7 @@ async fn an_operation_only_a_person_may_do_is_a_tool_that_refuses_an_agent() {
         safety: Safety::Person { instead: Some(("run", "view")) },
         params: &[Param { name: "run", kind: Kind::Number, need: Need::Always, help: "The run." }],
         fields: &[],
+        built: true,
         handler: never,
     }];
     let connect = || Ok(context(Script::default(), Limits::TOOL).0);

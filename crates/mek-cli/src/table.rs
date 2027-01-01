@@ -133,7 +133,18 @@ pub struct Operation {
     pub params: &'static [Param],
     /// The names `--json` takes.
     pub fields: &'static [&'static str],
+    /// Whether mek answers it. One that it doesn't is listed as designed, and says so before it asks for a token.
+    pub(crate) built: bool,
     pub(crate) handler: for<'a> fn(&'a Context, Params) -> BoxFut<'a, Result<Answer, Error>>,
+}
+
+/// Marks what mek doesn't answer yet in `--help` and in the tools of `mek mcp`.
+pub(crate) const NOT_BUILT: &str = "Not built yet.";
+
+/// What a group of commands is for; one without a command that mek answers says so.
+pub(crate) fn group_about(name: &str, about: &str) -> String {
+    let built = OPERATIONS.iter().any(|o| o.command.0 == name && o.built);
+    if built { about.to_owned() } else { format!("{about} (not built yet)") }
 }
 
 /// The first words of the commands.
@@ -203,6 +214,7 @@ pub static OPERATIONS: &[Operation] = &[
             Param { name: "limit", kind: Kind::Number, need: Need::Never, help: "How many, at most 200 (a tool: 50). Default: 20." },
         ],
         fields: &["attempt", "branch", "commit", "createdAt", "detail", "event", "id", "state", "title", "updatedAt", "url", "workflow"],
+        built: true,
         handler: run_list,
     },
     Operation {
@@ -211,6 +223,7 @@ pub static OPERATIONS: &[Operation] = &[
         safety: Safety::ReadOnly,
         params: &[RUN],
         fields: RUN_FIELDS,
+        built: true,
         handler: run_view,
     },
     Operation {
@@ -219,6 +232,7 @@ pub static OPERATIONS: &[Operation] = &[
         safety: Safety::ReadOnly,
         params: &[RUN],
         fields: &["failedJobs", "firstError", "note", "run", "state", "url"],
+        built: true,
         handler: run_why,
     },
     Operation {
@@ -235,6 +249,7 @@ pub static OPERATIONS: &[Operation] = &[
             },
         ],
         fields: RUN_FIELDS,
+        built: true,
         handler: run_wait,
     },
     Operation {
@@ -251,6 +266,7 @@ pub static OPERATIONS: &[Operation] = &[
             },
         ],
         fields: &["cut", "job", "log"],
+        built: true,
         handler: run_log,
     },
     Operation {
@@ -263,6 +279,7 @@ pub static OPERATIONS: &[Operation] = &[
             Param { name: "failed", kind: Kind::Switch, need: Need::Never, help: "Only the jobs that failed, and those that need them." },
         ],
         fields: CHANGE_FIELDS,
+        built: true,
         handler: run_rerun,
     },
     Operation {
@@ -272,6 +289,7 @@ pub static OPERATIONS: &[Operation] = &[
         safety: Safety::Limited { idempotent: true },
         params: &[RUN, ATTEMPT],
         fields: CHANGE_FIELDS,
+        built: true,
         handler: run_cancel,
     },
     Operation {
@@ -294,6 +312,7 @@ pub static OPERATIONS: &[Operation] = &[
             "verdict",
             "waiting",
         ],
+        built: true,
         handler: pr_checks,
     },
     land::PR_STACK,
@@ -399,6 +418,17 @@ impl Operation {
         json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
     }
 
+    /// Its help, which says first when mek doesn't answer it yet.
+    pub(crate) fn about(&self) -> String {
+        if self.built { self.help.to_owned() } else { format!("{NOT_BUILT} {}", self.help) }
+    }
+
+    /// What is said of an operation that mek doesn't answer yet, with what does the same on GitHub.
+    pub(crate) fn not_built(&self) -> Error {
+        let (group, verb) = self.command;
+        Error::NotBuilt { command: format!("mek {group} {verb}"), instead: forge::on_github(self.command) }
+    }
+
     fn all_params(&self) -> impl Iterator<Item = &Param> {
         self.params.iter().chain(std::iter::once(&REPO))
     }
@@ -433,6 +463,9 @@ impl Operation {
         // A change has limits of its own, see `change`.
         if !matches!(self.safety, Safety::Limited { .. }) {
             ctx.admit()?;
+        }
+        if !self.built {
+            return Err(self.not_built());
         }
         (self.handler)(ctx, Params(params)).await
     }

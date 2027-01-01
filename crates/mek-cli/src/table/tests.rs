@@ -73,6 +73,27 @@ async fn what_isnt_served_says_so_and_a_person_only_operation_refuses_an_agent()
     }
 }
 
+/// Nobody signs in only to read that a command isn't built: that is said first, with what does the same on GitHub.
+#[tokio::test]
+async fn what_isnt_built_says_so_before_it_asks_for_a_token() {
+    let asked = |tool: &str| crate::Question {
+        operation: find(tool),
+        params: Map::new(),
+        fields: None,
+        asked: crate::Asked { host: None, repo: None },
+    };
+    let around = crate::fake::Around::default();
+    let error = crate::ask(asked("issue_list"), &around).await.expect_err("not built");
+    assert_eq!(error.to_string(), "`mek issue list` isn't built yet. On GitHub, use `gh issue list`");
+    assert_eq!((error.code(), error.exit()), ("unsupported", 7));
+    let error = crate::ask(asked("billing_view"), &around).await.expect_err("not built");
+    assert_eq!(error.to_string(), "`mek billing view` isn't built yet");
+
+    assert!(find("issue_list").about().starts_with("Not built yet. ") && !find("run_list").about().contains("Not built yet"));
+    assert_eq!(super::group_about("issue", "Issues"), "Issues (not built yet)");
+    assert_eq!(super::group_about("pr", "Changes"), "Changes", "`mek pr checks` is built");
+}
+
 /// `--json` offers exactly the fields that the answer has.
 #[tokio::test]
 async fn the_fields_are_those_of_the_answer() {

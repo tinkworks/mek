@@ -39,8 +39,8 @@ The live service at <https://mek.fly.dev> does this for this repository's pull r
 
 **Planned, not built.** GitHub's runners taking over a fork's machine jobs, and those past the
 limit, and running machine jobs on unpushed changes. A pull request from a fork never gets a
-machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) is
-built, but shows sample data.
+machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) shows
+runs, their logs and pull requests; its other screens show sample data.
 
 How it will work, what a pipeline looks like, and what comes first: [docs/design.md](docs/design.md).
 Settings (server, tenant, repository, CR trailers): [docs/settings.md](docs/settings.md).

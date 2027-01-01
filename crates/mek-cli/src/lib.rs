@@ -110,7 +110,7 @@ fn subcommand(operation: &'static Operation) -> clap::Command {
         .value_parser(clap::builder::PossibleValuesParser::new(operation.fields.iter().copied()))
         .action(ArgAction::Append)
         .help("Print these fields as JSON, separated by commas");
-    where_to_ask(clap::Command::new(operation.command.1).about(operation.help).args(operation.params.iter().map(arg)).arg(json))
+    where_to_ask(clap::Command::new(operation.command.1).about(operation.about()).args(operation.params.iter().map(arg)).arg(json))
 }
 
 impl clap::Subcommand for Command {
@@ -118,7 +118,7 @@ impl clap::Subcommand for Command {
         let groups = table::GROUPS.iter().map(|(name, about)| {
             let operations = OPERATIONS.iter().filter(|operation| operation.command.0 == *name);
             clap::Command::new(*name)
-                .about(*about)
+                .about(table::group_about(name, about))
                 .subcommand_required(true)
                 .arg_required_else_help(true)
                 .subcommands(operations.map(subcommand))
@@ -228,6 +228,10 @@ fn writes(around: &dyn Surroundings) -> Option<Arc<Writes>> {
 }
 
 async fn ask(question: Question, around: &dyn Surroundings) -> Result<u8, Error> {
+    // Before a token is asked for: signing in wouldn't help.
+    if !question.operation.built {
+        return Err(question.operation.not_built());
+    }
     // Settings, sessions, trust and vouches live on mek's own server, so asking for them needs no GitHub token.
     let mut asked = question.asked.clone();
     if matches!(question.operation.command.0, "settings" | "session" | "transfer" | "trust" | "vouch") && asked.host.is_none() {
