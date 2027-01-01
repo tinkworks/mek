@@ -204,8 +204,7 @@ pub(super) async fn call(
     what: &'static str,
 ) -> Result<Map<String, Value>, Error> {
     let server = server(ctx, given)?;
-    let asked = send(ctx, &server, ctx.mek.token()?, method, path, body, what).await;
-    asked.map_err(|e| unknown_token(e, &server, "set MEK_TOKEN to your mek API token there"))
+    send(ctx, &server, (ctx.mek.token()?, "set MEK_TOKEN to your mek API token there"), method, path, body, what).await
 }
 
 /// [`call`] for the routes that take an account's session too: without `MEK_TOKEN`, with the token `mek auth login` got.
@@ -219,28 +218,21 @@ pub(super) async fn call_signed_in(
 ) -> Result<Map<String, Value>, Error> {
     let server = server(ctx, given)?;
     let token = ctx.mek.token_or_login(&server)?;
-    let next_step = if ctx.mek.has_token() {
-        "set MEK_TOKEN to your mek API token there, or unset it and run `mek auth login`"
+    let login = if ctx.mek.server().is_ok_and(|usual| usual == server) {
+        "run `mek auth login` again".to_owned()
     } else {
-        "run `mek auth login` again"
+        format!("run `mek auth login` with MEK_URL={server}")
     };
-    send(ctx, &server, &token, method, path, body, what).await.map_err(|e| unknown_token(e, &server, next_step))
+    let next_step = if ctx.mek.has_token() { "set MEK_TOKEN to your mek API token there" } else { &login };
+    send(ctx, &server, (&token, next_step), method, path, body, what).await
 }
 
-/// A server's 401 with what to do about it, which depends on where the token came from. The server can't tell.
-fn unknown_token(error: Error, server: &str, next_step: &str) -> Error {
-    match error {
-        Error::Refused { host, status: 401, .. } => {
-            Error::Refused { host, status: 401, why: format!("{server} doesn't know this token: {next_step}") }
-        }
-        other => other,
-    }
-}
-
+/// Asks `server` with a token. When mek says that it doesn't know the token, the answer is what to do about it, which depends
+/// on where the token came from: the server can't tell.
 async fn send(
     ctx: &Context,
     server: &str,
-    token: &MekToken,
+    (token, next_step): (&MekToken, &str),
     method: Method,
     path: &str,
     body: Option<String>,
@@ -263,7 +255,13 @@ async fn send(
     let answer = http.send(method, &format!("{server}{path}"), &headers, body.map(Into::into)).await.map_err(unreachable)?;
     let value: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !answer.status.is_success() {
-        let why = value["error"]["message"].as_str().unwrap_or("no reason given").to_owned();
+        // A proxy before mek can answer 401 too, and then the token isn't what is wrong.
+        let unknown = answer.status == http::StatusCode::UNAUTHORIZED && value["error"]["code"] == "unauthorized";
+        let why = if unknown {
+            format!("{server} doesn't know this token: {next_step}")
+        } else {
+            value["error"]["message"].as_str().unwrap_or("no reason given").to_owned()
+        };
         return Err(Error::Refused { host: HOST.into(), status: answer.status.as_u16(), why });
     }
     let Value::Object(answer) = value else { return Err(Error::Answer { what, host: HOST.into() }) };

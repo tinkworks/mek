@@ -91,9 +91,12 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// Whether `url` is a server mek may send a token to: `https://` anywhere, or plain `http://` only to a
-/// loopback host. Returns the URL without a trailing slash.
+/// loopback host. Returns the URL without a trailing slash. Errors name that URL, so it can't hold a password.
 pub fn server_url(url: &str) -> Result<String, Error> {
-    let uri: http::Uri = url.parse().map_err(|_| Error::Usage(format!("--server isn't a URL: {url}")))?;
+    let uri: http::Uri = url.parse().map_err(|_| Error::Usage("the server isn't a URL: write https://HOST".into()))?;
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) || uri.query().is_some() {
+        return Err(Error::Usage("the server's URL has a user, a password or a query, which mek doesn't use: write https://HOST".into()));
+    }
     let host = uri.host().unwrap_or_default();
     let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
     let ok = uri.scheme_str() == Some("https") || (uri.scheme_str() == Some("http") && loopback);

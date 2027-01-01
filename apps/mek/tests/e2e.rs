@@ -4186,7 +4186,6 @@ async fn grotz_assign_says_what_it_needs_and_not_the_shared_name() {
 /// Errors of the command line name the cause and the next step, and no answer is made up.
 #[tokio::test]
 async fn command_line_errors_say_what_to_do() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port").local_addr().expect("its address");
     // One that answers 401 to whatever it is asked.
     let strict = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let strict_at = strict.local_addr().expect("its address");
@@ -4208,11 +4207,14 @@ async fn command_line_errors_say_what_to_do() {
         said
     };
     let settings = ["settings", "list", "-R", "acme/widgets"];
-    let said = run(&settings, format!("http://{closed}")).await;
+    let said = run(&settings, "http://127.0.0.1:1".to_owned()).await;
     assert!(said.contains("didn't answer") && said.to_lowercase().contains("refused"), "{said}");
     let said = run(&settings, format!("http://{strict_at}")).await;
-    assert!(said.contains("(401)") && said.contains("MEK_TOKEN") && said.contains("mek auth login"), "{said}");
+    assert!(said.contains("(401)") && said.contains("doesn't know this token") && said.contains("MEK_TOKEN"), "{said}");
     answers.abort();
+    for url in ["http://user:sekrit@127.0.0.1:1", "http://127.0.0.1:1/?key=sekrit", "http://sekrit sekrit"] {
+        run(&settings, url.to_owned()).await;
+    }
     for args in [&["jobs", "counts"][..], &["jobs", "work"]] {
         let said = run(args, String::new()).await;
         assert!(said.contains("DATABASE_URL"), "{said}");
