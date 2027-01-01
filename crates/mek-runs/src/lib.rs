@@ -33,7 +33,7 @@ mod traced;
 
 #[cfg(feature = "postgres")]
 pub use first::PgFirsts;
-pub use first::{Firsts, MemFirsts};
+pub use first::{FIRST_LIFE, Firsts, MemFirsts};
 #[cfg(feature = "postgres")]
 pub use handover::PgHolder;
 #[cfg(feature = "postgres")]

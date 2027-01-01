@@ -720,7 +720,18 @@ async fn first_values_on_test_backend() {
     #[cfg(feature = "postgres")]
     if let Some(db) = test_database().await {
         test_migrator(Some(&db)).up_all().await.expect("migrate");
-        run_all(&mek_runs::PgFirsts::new(mek_db::pg::pool(db.url(), 4).expect("pool"))).await;
+        let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+        run_all(&mek_runs::PgFirsts::new(pool.clone())).await;
+        let c = pool.get().await.expect("a connection");
+        c.execute("DELETE FROM mek_first_value", &[]).await.expect("empty");
+        let later = async |days: u32| {
+            for (table, column) in [("mek_first_value", "created_at"), ("mek_run", "created_at"), ("mek_run", "ended_at")] {
+                let sql = format!("UPDATE {table} SET {column} = {column} - interval '{days} days'");
+                c.execute(&sql, &[]).await.expect("time passes");
+            }
+        };
+        let (firsts, runs) = (mek_runs::PgFirsts::new(pool.clone()), mek_runs::PgStore::new(pool.clone()));
+        mek_runs::first::conformance::old_ones_go(&firsts, &runs, later).await;
     }
 }
 

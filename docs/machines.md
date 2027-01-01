@@ -282,6 +282,10 @@ its three `test` jobs at 266, 255 and 258 s, two of them partitions 1/2 and 2/2 
 heads 3ce8f7a, 730fbf2 and 92e5aa7), the partitions took 244 to 257 s; the table gives each passed job's total only, so how
 much of that is the build is **not measured** (a warm slot's clippy command over the same crates was 85 s).
 
+**When to turn it on:** only once every mek that may serve the repository has the table of
+[splits](#split-by-recorded-time) (`mek_first_value`) and is steady. A rollback or a deploy to a mek without it, between two
+shares of one commit, could mix splits: one share runs by time and the other by count, and a test is in neither.
+
 **Building once is something a repository asks for:** `test({ partition: "m/n", archive: true })`. Without `archive: true`
 nothing changes, whatever mek's settings, so a deploy changes no repository that didn't ask. With it, on a mek with a store
 ([the fetch phase's](#the-fetch-phase): `MEK_CACHE_*`):
@@ -351,7 +355,9 @@ each test takes, the shares are split by that instead (`crates/mek-machines/src/
 4. **One split for a commit.** mek keeps the first split under the commit in its database (`mek_runs::Firsts`) before a share
    starts. Every share runs by what is kept: one that builds for itself (point 6 above), a second attempt, one after a
    restart, and one of a later round, where another share may keep its answer of this one. "By count" is kept the same way. A
-   split is at most 128 KiB, mostly far less, one for each commit, and nothing deletes them yet. A
+   split is at most 128 KiB, mostly far less, one for each commit. A new one takes at most 20 old ones with it, never on a timer:
+   those over 30 days old whose commit has no open run and none that ended in the last 30 days. So that a share's answer
+   never outlives its split, a Re-run keeps none from a run that ended 29 days ago or earlier. A
    database that doesn't answer leaves the share with no answer, as a guess could lose a test.
 5. **By count, as before:** nothing recorded, fewer than half of the tests known (a list that doesn't match), a share that would
    get no test, a list that fails or takes over 60 s, times that give no better split, no archive, or a call with `filter` or

@@ -69,6 +69,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let runs: Arc<dyn Store> = Arc::new(Traced(Arc::new(MemStore::default()) as Arc<dyn Store>));
     let main_runs: Arc<dyn MainRuns> = Arc::new(Traced(Arc::new(MemMainRuns::default()) as Arc<dyn MainRuns>));
+    let firsts = Arc::new(mek_runs::MemFirsts::new(clock.clone(), runs.clone()));
     let worker = Worker {
         queue,
         repositories: settings.repositories,
@@ -78,7 +79,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         runs,
         main_runs,
         posted: None,
-        firsts: Arc::new(mek_runs::MemFirsts::default()),
+        firsts,
         boot: tokio::sync::OnceCell::new(),
         clock,
         metrics: None,
@@ -262,10 +263,12 @@ impl<S: Sleeper> Worker<S> {
         Some(format!("{}/{repository}/runs/{run}", self.app.as_ref()?))
     }
 
-    /// Keeps the runs in `store`, the database's when mek has one.
+    /// Keeps the runs in `store`, the database's when mek has one. What is decided once for a commit is then in memory, until
+    /// [`Worker::with_firsts`] is called after this.
     #[must_use]
     pub fn with_runs(mut self, store: Arc<dyn Store>) -> Self {
         self.runs = Arc::new(Traced(store));
+        self.firsts = Arc::new(mek_runs::MemFirsts::new(self.clock.clone(), self.runs.clone()));
         self
     }
 

@@ -1217,13 +1217,16 @@ fn writes_for_pulls(function: &str, arguments: &Value) -> bool {
     matches!(place(arguments), Ok(None)) && (matches!(function, "bazel" | "shellLint") || keeps() || timed(function, arguments).is_some())
 }
 
-/// The build options that recorded test times belong to, as a name: another profile's tests take another time.
+/// The options that recorded test times belong to, as a name: another profile's tests take another time, and another
+/// `packages` list has other tests, which would take the place of these. A warm slot's kind has no `packages`.
 fn times_kind(arguments: &Value) -> String {
-    archive::key(&commands::kind("test", options_of(arguments)), "", "", 0)
+    let options = options_of(arguments);
+    let packages = options.and_then(|o| o.get("packages")).map_or_default(Value::to_string);
+    archive::key(&commands::kind("test", options), &packages, "", 0)
 }
 
 /// A call whose tests can be split by the times main's own run records (#407): a share of an archive that runs all tests.
-fn timed(function: &str, arguments: &Value) -> Option<commands::Archived> {
+pub(crate) fn timed(function: &str, arguments: &Value) -> Option<commands::Archived> {
     let archived = commands::archived(function, options_of(arguments)).ok().flatten();
     archived.filter(|archived| archived.whole && archived.share.1 > 1)
 }
@@ -1629,7 +1632,8 @@ impl Context<'_> {
         }
         let kind = times_kind(&job.arguments);
         let name = self.recording(&kind, archived.share.1, 0).object(archived.share.0);
-        match self.firsts.settle(self.repository_id, &name, self.merge.as_str()).await {
+        let Some(files) = self.merge.commit() else { return false };
+        match self.firsts.settle(self.repository_id, &files, &name, self.merge.as_str()).await {
             Ok(first) => first == self.merge.as_str(),
             Err(error) => {
                 tracing::warn!(%error, "asking whether this week's test times are recorded");
@@ -1717,10 +1721,12 @@ impl Context<'_> {
         let record = (self.push && archived.whole).then(|| self.recording(&kind, n, 0).url(bucket, "PUT", m, now, life));
         // By the call alone, not the round or a setting: a later round may keep a share's answer of this one.
         let name = format!("split/{}", archive::key(&format!("{}{whose}", archived.group), self.merge.as_str(), &workspace, 0));
-        let (firsts, id) = (self.firsts.clone(), self.repository_id);
+        let (firsts, id, files) = (self.firsts.clone(), self.repository_id, self.merge.commit()?);
         let settle: archive::Settle = Arc::new(move |split| {
-            let (firsts, name) = (firsts.clone(), name.clone());
-            Box::pin(async move { firsts.settle(id, &name, &split).await.map_err(|e| format!("keeping how the tests are split: {e}")) })
+            let (firsts, files, name) = (firsts.clone(), files.clone(), name.clone());
+            Box::pin(
+                async move { firsts.settle(id, &files, &name, &split).await.map_err(|e| format!("keeping how the tests are split: {e}")) },
+            )
         });
         let split = (archived.whole && n > 1).then_some(archive::Split { share: (m, n), made, settle });
         let put = Handoff { split: (n > 1).then_some(splitting), ..put };

@@ -104,6 +104,31 @@ async fn a_call_with_a_filter_or_ignored_tests_counts() {
     }
 }
 
+/// Where the machines of `specs` put their tests' times, without the signatures.
+fn recorded(specs: &[Spec]) -> Vec<String> {
+    let urls = specs.iter().filter_map(|s| s.handoff.as_ref()?.record.clone());
+    let mut names: Vec<String> = urls.map(|u| u.split('?').next().unwrap_or_default().to_owned()).collect();
+    names.sort();
+    names
+}
+
+/// Two calls that differ only in `packages` have other tests: each has times of its own, and one doesn't write over the
+/// other's.
+#[tokio::test]
+async fn calls_of_other_packages_record_their_own_times() {
+    let calls = ["", ", packages: [\"a\"]", ", packages: [\"b\"]"]
+        .map(|packages| TWO_SHARES.replace("archive: true", &format!("archive: true{packages}")))
+        .join("\n");
+    let (app, machines) = splitting("", &Arc::default(), |_| Some(Ending::Passed), &calls);
+    app.github.file_at(&sha(3), crate::pipeline::FILE, &calls);
+    app.deliver_push("refs/heads/trunk");
+    app.work().await;
+    let mut names = recorded(&mek_core::clock::lock(&machines.specs));
+    assert_eq!(names.len(), 6, "{names:?}");
+    names.dedup();
+    assert_eq!(names.len(), 6, "{names:?}");
+}
+
 /// Main's own run records the times, once a week, on machines that no pull request's job left anything on. A pull request
 /// reads main's and is given nothing to write them with.
 #[tokio::test]
@@ -115,12 +140,6 @@ async fn only_mains_run_records_times_and_once_a_week() {
     let specs = std::mem::take(&mut *mek_core::clock::lock(&machines.specs));
     assert_eq!(specs.len(), 3, "a build and two shares");
     assert!(mek_core::clock::lock(&machines.pools).iter().all(Option::is_none), "no warm slot");
-    let recorded = |specs: &[Spec]| -> Vec<String> {
-        let urls = specs.iter().filter_map(|s| s.handoff.as_ref()?.record.clone());
-        let mut names: Vec<String> = urls.map(|u| u.split('?').next().unwrap_or_default().to_owned()).collect();
-        names.sort();
-        names
-    };
     let names = recorded(&specs);
     assert!(names.len() == 2 && names[0].contains("/times/octo/repo/main/"), "{names:?}");
     assert!(names[0].ends_with("/1") && names[1].ends_with("/2"), "{names:?}");
