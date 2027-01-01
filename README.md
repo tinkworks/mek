@@ -123,6 +123,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/app/runs` | public | a page of runs, newest first (`?repo=owner/name`, `?before=ID`, `?limit=N` up to 50); as above |
 | `GET /api/app/runs/{id}` | public | one run with its jobs; as above |
 | `GET /api/app/runs/{id}/jobs/{job}/log` | public | a job's check summary with the end of its log, masked as on the check; as above |
+| `GET /api/app/mirrors` | public | whether mek's git mirror of each repository of `MEK_GITHUB_REPOSITORIES` is there and current, its last push and fetch, its size, and the disk's; only for an admin signed in through Cloudflare Access; a 404 without Access or `MEK_GIT_DIR` |
 | `GET /api/app/repositories/{owner}/{repo}/refs` | public | a repository's branches and tags from mek's git mirror (`?after=REF`, `?limit=N` up to 500); only for an admin signed in through Cloudflare Access, only for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 without Access or `MEK_GIT_DIR`, a 503 `mirror_unready` until the mirror has a ref, as the three below |
 | `GET /api/app/repositories/{owner}/{repo}/tree` | public | one directory at a ref (`?ref=`, `?path=`, `?after=NAME`, `?limit=N` up to 1000); as above |
 | `GET /api/app/repositories/{owner}/{repo}/file` | public | a file's text at a ref (`?ref=`, `?path=`); a binary file, or one over 1 MiB, is named and not sent; as above |
@@ -238,6 +239,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 
 A blob or manifest erk finds a secret in is quarantined by reference and answered 422 `quarantined`; one it can't scan is answered 503 `scan_failed`. Nothing of either is stored ([docs/hosting.md](docs/hosting.md#the-daemon-intake)).
 | `GET /readyz` | internal | asks the database; 503 once shutdown starts |
+| `GET /mirrors` | internal | the same as `GET /api/app/mirrors`; a 404 without `MEK_GIT_DIR` |
 | `GET /metrics` | internal | Prometheus text: request counts and latency per route (and job counters with `--jobs`) |
 | `POST /jobs/ping` | internal | `{"message": "..."}`: adds a `ping` job and wakes the runner in memory (`mek jobs ping`); only with `--jobs` |
 

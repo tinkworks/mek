@@ -73,12 +73,21 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         if github.is_some() || tokens.is_some() { Some(crate::backend::people_stores(&a.db, clock.clone())?) } else { None };
     // The writes of a signed-in admin go in it too.
     let actions = people_stores.as_ref().map(|stores| stores.2.clone());
-    let mirrors = mirror_remote(&a.db, &clock)?;
+    // One store for the worker that fetches the mirrors and the routes that read them: it knows which are current.
+    let git_dir = std::env::var_os("MEK_GIT_DIR").filter(|dir| !dir.is_empty()).map(std::path::PathBuf::from);
+    let git = git_dir.clone().map(mek_git::Store::new);
+    let mirrors = mirror_remote(git.as_ref(), &a.db, &clock)?;
     let (github, github_worker) = match github {
         Some(settings) => {
             let repositories: Vec<String> = settings.repositories().iter().map(ToString::to_string).collect();
             tracing::info!(?repositories, "GitHub App: taking deliveries at /github/webhook");
-            let (receiver, mut worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
+            let (mut receiver, mut worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
+            // The git mirrors (#51): on the machine's disk in production (fly.toml), off without the variable.
+            if let (Some(store), Some(dir)) = (&git, &git_dir) {
+                tracing::info!(dir = %dir.display(), "git mirrors: fetched on each push");
+                receiver = receiver.with_mirrors(store.watch().clone());
+                worker = worker.with_mirror(store.clone());
+            }
             if let Some(remote) = &mirrors {
                 worker = worker.with_mirror_remote(remote.clone());
             }
@@ -253,9 +262,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         (None, _) => None,
     };
     // The app reads the mirrors of the repositories mek acts on, and no other's.
-    let code = std::env::var_os("MEK_GIT_DIR")
-        .filter(|dir| !dir.is_empty() && !served.is_empty())
-        .map(|dir| Arc::new(mek_server::code_api::CodeApi::new(mek_git::Store::new(dir.into()), &served, clock.clone())));
+    let code = git.filter(|_| !served.is_empty()).map(|store| Arc::new(mek_server::code_api::CodeApi::new(store, &served, clock.clone())));
     let state = mek_server::AppState::new(mek_server::Config {
         access,
         clock: clock.clone(),
@@ -419,8 +426,12 @@ const WARM_LIMIT: Duration = Duration::from_mins(3);
 
 /// The mirrors in object storage, when `MEK_GIT_DIR`, `DATABASE_URL` and the bucket's variables are there
 /// (docs/hosting.md). Otherwise `None`, and the log names what is missing.
-fn mirror_remote(db: &DbArgs, clock: &mek_core::clock::SharedClock) -> anyhow::Result<Option<Arc<mek_git::remote::Remote>>> {
-    let Some(dir) = std::env::var_os("MEK_GIT_DIR").filter(|dir| !dir.is_empty()) else { return Ok(None) };
+fn mirror_remote(
+    store: Option<&mek_git::Store>,
+    db: &DbArgs,
+    clock: &mek_core::clock::SharedClock,
+) -> anyhow::Result<Option<Arc<mek_git::remote::Remote>>> {
+    let Some(store) = store else { return Ok(None) };
     let bucket = match mek_git::remote::bucket_from_env(|name| std::env::var(name).ok()) {
         Ok(bucket) => bucket,
         Err(variable) => {
@@ -434,7 +445,7 @@ fn mirror_remote(db: &DbArgs, clock: &mek_core::clock::SharedClock) -> anyhow::R
     };
     tracing::info!(?bucket, "the git mirrors are kept in this bucket too");
     let http = Arc::new(mek_git::remote::http_client()?);
-    Ok(Some(Arc::new(mek_git::remote::Remote::new(mek_git::Store::new(dir.into()), bucket, http, manifest, clock.clone()))))
+    Ok(Some(Arc::new(mek_git::remote::Remote::new(store.clone(), bucket, http, manifest, clock.clone()))))
 }
 
 /// Fills each repository's mirror from object storage, for at most [`WARM_LIMIT`]. What is still going on then
@@ -478,11 +489,6 @@ fn github_worker(
     worker = worker.with_trust(Arc::new(mek_github::trust::SettingsTrust::new(settings_store.clone())));
     // The `packages` setting says which of mek's system packages a repository's jobs see (#164).
     worker = worker.with_packages(mek_github::packages::SettingsPackages::new(settings_store));
-    // The git mirrors (#51): on the machine's disk in production (fly.toml), off without the variable.
-    if let Some(dir) = std::env::var_os("MEK_GIT_DIR").filter(|dir| !dir.is_empty()) {
-        tracing::info!(dir = %std::path::Path::new(&dir).display(), "git mirrors: fetched on each push");
-        worker = worker.with_mirror(mek_git::Store::new(dir.into()));
-    }
     Ok((receiver, worker))
 }
 

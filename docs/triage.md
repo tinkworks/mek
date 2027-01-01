@@ -2,8 +2,15 @@
 
 A tracker stays useful when each open issue says what it's waiting for. Four state labels say it,
 GitHub's own relationships replace "Blocked by #N" text, and a periodic pass closes what's done.
-The labels live in [`.github/labels.tsv`](../.github/labels.tsv); `scripts/repo/labels.sh`
-creates or updates them on a repository (never deleting one), and is safe to rerun.
+The labels live in [`.github/labels.tsv`](../.github/labels.tsv), and
+[repo-upkeep](https://github.com/tinkworks/repo-upkeep) applies them. Change the file in a pull
+request, then apply it once merged: a label edited only on GitHub is changed back by the next apply.
+
+```bash
+cargo install --locked --git https://github.com/tinkworks/repo-upkeep
+repo-upkeep labels           # prints the differences, changes nothing
+repo-upkeep labels --apply   # creates or updates labels, never deletes one
+```
 
 ## State labels
 
@@ -19,6 +26,17 @@ form asks for all three).
 | `blocked` | It waits on another issue (link it, below) or on an outside event, named in the issue. | The blocker closes or happens. |
 
 `tracking` marks an epic. No workflow reads a label.
+
+## Area, priority and size
+
+Give a new issue one of each, beside its state label.
+
+- **`area:*`:** the part of mek the work is in; each label's description names its part. An issue that
+  spans two takes both only if neither is the main one.
+- **`priority:*`:** `p1` is the hot path, something else in tinkworks needs it first; `p2` comes next
+  after the hot path; `p3` is later.
+- **`size:*`:** `S` is under a day, `M` a few days. `L` should probably be an epic: split it into
+  sub-issues and label the parent `tracking`.
 
 ## Relationships, not text
 
