@@ -222,7 +222,7 @@ async fn a_runs_trace_has_every_call_in_order() {
     assert_eq!(traced, asked[..traced.len()], "{trace}");
     assert_eq!(traced.last(), Some(&"github POST /repos/{owner}/{repo}/check-runs"), "the verdict is the last: {trace}");
     assert_eq!(calls(trace, "runs."), ["runs.boot", "runs.open", "runs.call", "runs.finish", "runs.end", "runs.look"], "{trace}");
-    assert!(calls(trace, "github.merge_wait").len() > 1, "{trace}");
+    assert_eq!(calls(trace, "github.merge_wait"), ["github.merge_wait"], "{trace}");
     for (id, span) in trace.spans() {
         assert_eq!(trace.unattributed(id), Some(0), "{}: {trace}", span.name);
         if span.name.starts_with("github ") {
