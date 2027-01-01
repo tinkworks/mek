@@ -42,7 +42,7 @@ impl<S: Sleeper> Worker<S> {
     }
 
     /// [`Worker::check_group`], and after a rate limit that ends soon, the wait for its end.
-    async fn try_group(&self, job: &Job, group: &GroupJob, stages: &Stages) -> Result<Outcome, Error> {
+    pub(super) async fn try_group(&self, job: &Job, group: &GroupJob, stages: &Stages) -> Result<Outcome, Error> {
         self.timed(self.check_group(job, group, stages), stages).await
     }
 

@@ -152,13 +152,12 @@ async fn a_failure_that_doesnt_come_again_names_nobody() {
     let app = merged(red_group(PROGRAM, [true, true, true, true, false]));
     app.deliver_four();
     let job = app.worker.queue.take(false).expect("the group");
-    // The group is judged, and its split stops at the first part.
-    unreadable(&app, "repo-rules.toml", 0x32);
-    app.worker.look_all(&job).await;
-    assert_eq!(app.checks_named("mek").0.len(), 1);
-    app.github.unbreak();
-    app.github.file_at(&sha(0x34), "b.toml", "v = \"1\"\n");
     let Kind::Group(group) = &job.kind else { panic!("a group") };
+    // The group is judged, and not split yet.
+    let stages = Stages::picked("group", None, &*app.clock);
+    app.worker.try_group(&job, group, &stages).await.expect("judged");
+    assert_eq!(app.checks_named("mek").0.len(), 1);
+    app.github.file_at(&sha(0x34), "b.toml", "v = \"1\"\n");
     app.worker.split_group(&job, group).await;
     let (_, summary) = app.checks_named("mek");
     assert!(summary.starts_with("Nothing in this group is named: `repoRules` failed, and didn't when"), "{summary}");
