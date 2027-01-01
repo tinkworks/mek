@@ -33,6 +33,8 @@ const ACTION: Param = Param { name: "action", kind: Kind::Number, need: Need::Al
 const ID: Param = Param { name: "id", kind: Kind::Number, need: Need::Always, help: "The statement's id, from `vouch list`." };
 const OWNER: Param =
     Param { name: "owner", kind: Kind::Text, need: Need::Never, help: "The tenant: a GitHub owner. Default: the repository's." };
+/// [`OWNER`] where it isn't filled in: [`named_tenant`].
+const ORG: Param = Param { help: "The org to hand over, a GitHub owner. Required: the repository's owner isn't assumed.", ..OWNER };
 const CURSOR: Param = Param {
     name: "cursor",
     kind: Kind::Text,
@@ -108,7 +110,7 @@ pub(super) const TRANSFER_START: Operation = Operation {
     command: ("transfer", "start"),
     help: "Start handing the org to another person: only the owner does, and only to a maintainer. It takes effect when they accept, and then you become a maintainer. A second start replaces the first. Shows the login as the trust ladder keys it, which is who may accept. An agent never starts one, not even the owner's.",
     safety: Safety::Person { instead: None },
-    params: &[TO, OWNER, SERVER],
+    params: &[TO, ORG, SERVER],
     fields: &["entry", "transfer"],
     handler: transfer_start,
 };
@@ -124,13 +126,13 @@ pub(super) const TRANSFER_ACCEPT: Operation = Operation {
     command: ("transfer", "accept"),
     help: "Accept the transfer of an org to you, as the person named: you become the owner and the old owner a maintainer, at once. An agent never accepts one.",
     safety: Safety::Person { instead: None },
-    params: &[OWNER, SERVER],
+    params: &[ORG, SERVER],
     fields: &["entry", "levels", "owner", "previous"],
     handler: transfer_accept,
 };
 pub(super) const VOUCH_ADD: Operation = Operation {
     command: ("vouch", "add"),
-    help: "Vouch for a person in this repository, if you are vetted or above. One standing statement per person you speak about, a vouch or a report. An agent never vouches.",
+    help: "Vouch for a person in this repository, if you are vetted or above. One standing statement per person you speak about, a vouch or a report; at most 100 standing vouches by you in a repository and 1,000 ever in a tenant. An agent never vouches.",
     safety: Safety::Person { instead: None },
     params: &[ABOUT, REASON, SERVER],
     fields: &["received", "statement"],
@@ -275,6 +277,15 @@ fn tenant(ctx: &Context, p: &Params) -> Result<String, Error> {
     name(Some(owner), "a GitHub owner, such as tinkworks")
 }
 
+/// The tenant of a step that hands an org over: `--owner`, typed. The repository the command happens to run in
+/// doesn't choose which org changes hands.
+fn named_tenant(p: &Params) -> Result<String, Error> {
+    match p.text(OWNER.name) {
+        Some(owner) => name(Some(owner), "a GitHub owner, such as tinkworks"),
+        None => Err(Error::Usage("say which org changes hands: --owner OWNER".into())),
+    }
+}
+
 /// `&cursor=...` for the page asked for, which is what the server gave as `next`: base64url, nothing else.
 fn cursor(p: &Params) -> Result<String, Error> {
     let Some(cursor) = p.text(CURSOR.name) else { return Ok(String::new()) };
@@ -369,7 +380,7 @@ fn transfer_show(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> 
 fn transfer_start(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
         let to = name(p.text(TO.name), "a person's login")?;
-        let path = format!("/api/owners/{}/transfer", tenant(ctx, &p)?);
+        let path = format!("/api/owners/{}/transfer", named_tenant(&p)?);
         ask(ctx, &p, Method::PUT, path, Some(json!({ "to": to })), Shape::Transfer).await
     })
 }
@@ -383,7 +394,7 @@ fn transfer_withdraw(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Erro
 
 fn transfer_accept(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
     Box::pin(async move {
-        let path = format!("/api/owners/{}/transfer/accept", tenant(ctx, &p)?);
+        let path = format!("/api/owners/{}/transfer/accept", named_tenant(&p)?);
         ask(ctx, &p, Method::POST, path, None, Shape::Transfer).await
     })
 }
@@ -498,7 +509,7 @@ fn transfer(answer: &Value) -> String {
     let open = &answer["transfer"];
     if open.is_object() {
         out.push_str(&format!(
-            "{} hands the org to {} ({}, keyed as `{}`), who accepts it with `mek transfer accept`; action {}\n",
+            "{} hands the org to {} ({}, keyed as `{}`), who accepts it with `mek transfer accept --owner ORG`; action {}\n",
             text(&open["from"]),
             text(&open["to"]["name"]),
             text(&open["to"]["level"]),
@@ -630,7 +641,7 @@ mod tests {
         assert_eq!(
             transfer(&open),
             "action 9: user:olive trust.transfer.start transfer/acme\n\
-             olive hands the org to max (maintainer, keyed as `max`), who accepts it with `mek transfer accept`; action 9\n"
+             olive hands the org to max (maintainer, keyed as `max`), who accepts it with `mek transfer accept --owner ORG`; action 9\n"
         );
         assert_eq!(
             transfer(&json!({"entry": entry, "transfer": null})),
@@ -651,6 +662,15 @@ mod tests {
         assert_eq!(limit_line(&seen), "nick is limited until 2026-12-17T14:05:09Z (quiet)\nreport 3 in acme/widgets by max\n");
         assert_eq!(limit_line(&json!({"person": "nick", "limited": false})), "nick is not limited\n");
         assert_eq!(lifted_line(&json!({"lifted": {"person": "nick", "report": 3}})), "lifted the limit on nick (report 3)\n");
+    }
+
+    /// mek#518: which org changes hands is typed, never taken from the repository.
+    #[test]
+    fn a_step_that_hands_an_org_over_names_the_org() {
+        let with = |args: Value| named_tenant(&Params(args.as_object().cloned().expect("an object")));
+        assert_eq!(with(json!({"owner": "acme"})).expect("ok"), "acme");
+        assert!(matches!(with(json!({"to": "max"})), Err(Error::Usage(why)) if why.contains("--owner")));
+        assert!(with(json!({"owner": "a/b"})).is_err());
     }
 
     #[test]

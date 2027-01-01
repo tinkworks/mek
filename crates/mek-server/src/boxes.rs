@@ -15,10 +15,11 @@
 //! `GET /machine/jobs/{id}/blobs/{hash}` with its job's token (`machine_jobs`).
 //!
 //! What is followed is in memory: a run's log on the [`Board`] while its machine runs, then its end, kept for
-//! [`KEEP`] after it. A mek that restarts loses its runs' logs; the machine's booking and the sweep are as for any
-//! job.
+//! [`KEEP`] after it. With a database ([`runs`]) a run outlives its mek (#387): the mek that stops hands the log over
+//! ([`BoxApi::hand_over`]), and the next one goes on with the machine, the log and the follower ([`BoxApi::resume`]).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,12 +29,14 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use mek_core::clock::lock;
+use mek_core::clock::{SharedClock, lock};
+use mek_core::retry::{Executor, Policy, Verdict};
 use mek_github::boxes::{Boxes, Refused, Request};
+use mek_github::{Masking, masked_text, may_hold_secret};
 use mek_machines::Size;
 use mek_machines::board::Board;
-use mek_machines::job::OverlayFile;
-use serde::Deserialize;
+use mek_machines::job::{OverlayFile, Report};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -44,6 +47,13 @@ use crate::unpushed::{Action, MAX_FILES};
 use mek_core::ratelimit::Bucket;
 use mek_settings::store::{Scope, Store};
 use mek_settings::{Change, Key, Settings};
+
+#[cfg(feature = "postgres")]
+mod pg;
+pub mod runs;
+#[cfg(feature = "postgres")]
+pub use pg::PgBoxRuns;
+use runs::{BoxRuns, Left, NewRun};
 
 /// The largest run request: the manifest's 1 MiB and the command's 64 KiB.
 const MAX_REQUEST: usize = 1 << 21;
@@ -59,6 +69,24 @@ pub const KEEP: Duration = Duration::from_hours(1);
 
 /// The most runs kept at once; past it, the oldest that has ended is forgotten.
 const MAX_RUNS: usize = 64;
+
+/// How long after a run was asked for the next mek may still start its machine, when the mek before hadn't: a wait for
+/// the slot and a handover. Past it its developer has most likely gone.
+const FRESH: Duration = Duration::from_mins(10);
+
+/// The most bytes of ended runs' logs a mek that takes over reads into memory; older ended runs are then unknown to it.
+const MAX_TAKEN: usize = 64 << 20;
+
+/// How long keeping a report may hold up the machine that sends it: under `mek job`'s and the server's own timeouts.
+const KEEP_REPORT: Duration = Duration::from_secs(3);
+
+/// How long the logs are masked that hold something up, a machine with its report or mek's own stop: what isn't looked
+/// through by then is hidden whole. It leaves the store its part of [`KEEP_REPORT`] and of `mek serve`'s limit.
+const MASK_FOR: Duration = Duration::from_millis(1_500);
+
+/// What a run is given to do in place of a command that isn't kept, as it may hold a secret.
+const NOT_KEPT: &str =
+    "echo 'mek restarted before this run began, and does not keep a command that may hold a secret: run it again' >&2; exit 125";
 
 /// How long a developer's box token lasts: then `mek box login` again.
 pub const TOKEN_LIFETIME: Duration = Duration::from_hours(30 * 24);
@@ -77,6 +105,12 @@ pub struct BoxApi {
     settings: Option<Arc<dyn Store>>,
     /// Whether this mek may start machines yet; `None`: always (`mek_runs::handover`).
     may_start: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Where runs are kept for the next mek, and the clock their ends are dated by.
+    kept: Option<(Arc<dyn BoxRuns>, SharedClock)>,
+    /// The runs of the mek before may still come ([`BoxApi::resume`]): a run not known here isn't unknown yet.
+    taking_over: AtomicBool,
+    /// This mek stops ([`BoxApi::hand_over`]): nothing starts to mask a log any more.
+    stopping: Arc<AtomicBool>,
 }
 
 struct SignIn {
@@ -89,7 +123,17 @@ struct SignIn {
 impl BoxApi {
     #[must_use]
     pub fn new(boxes: Boxes, board: Arc<Board>) -> Self {
-        BoxApi { boxes: Arc::new(boxes), board, runs: Mutex::default(), sign_in: None, settings: None, may_start: None }
+        BoxApi {
+            boxes: Arc::new(boxes),
+            board,
+            runs: Mutex::default(),
+            sign_in: None,
+            settings: None,
+            may_start: None,
+            kept: None,
+            taking_over: AtomicBool::new(false),
+            stopping: Arc::default(),
+        }
     }
 
     /// Developers sign in with GitHub's device flow for the App whose client id is `client_id` (public), and their
@@ -108,11 +152,223 @@ impl BoxApi {
     }
 
     /// Starts no run while `may_start` says no: a mek that takes over from another starts no machine before the other
-    /// has stopped. A run then gets a 503.
+    /// has stopped. A run then gets a 503. Until [`BoxApi::resume`] has read the earlier runs so does any start, and
+    /// a follower of a run not known here.
     #[must_use]
     pub fn held_until(mut self, may_start: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.may_start = Some(may_start);
+        self.taking_over = AtomicBool::new(true);
         self
+    }
+
+    /// Keeps runs in `store`, so that the next mek goes on with them.
+    #[must_use]
+    pub fn with_runs(mut self, store: Arc<dyn BoxRuns>, clock: SharedClock) -> Self {
+        self.kept = Some((store, clock));
+        self
+    }
+
+    /// Takes over the runs the mek before left, once this one may act: each goes on where it was, and its follower with
+    /// it. Returns once they are known here; their ends come later.
+    pub async fn resume(self: &Arc<Self>) {
+        if let Some((store, clock)) = &self.kept {
+            let now = clock.unix();
+            let taken =
+                patiently().run(|_| store.take(ms(now.saturating_sub(KEEP)), MAX_TAKEN), |_: &runs::StoreError| Verdict::Retry).await;
+            match taken {
+                Ok(left) => left.into_iter().for_each(|left| self.take_over(left, now)),
+                Err(error) => tracing::error!(%error, "the box runs of the mek before can't be read: they are lost"),
+            }
+        }
+        self.taking_over.store(false, Ordering::Release);
+    }
+
+    fn take_over(self: &Arc<Self>, left: Left, now: Duration) {
+        let Left { new: NewRun { run: id, job, who, request, started_ms }, lost, log, masking, report, ended } = left;
+        if lock(&self.runs).contains_key(&id) {
+            return tracing::warn!(run = id, "a box run is this mek's own already: not taken over");
+        }
+        let started = Duration::from_millis(started_ms);
+        let (tell, _) = watch::channel(None);
+        let masking = if report.is_some() || ended.is_some() {
+            Masking::after(log.len())
+        } else {
+            // Without it the log was lost, or can't be gone on with for sure: what comes next may begin within a secret.
+            masking.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_else(|| Masking::amid(log.len()))
+        };
+        let run = Arc::new(Run { id: id.clone(), job: job.clone(), who, ended: tell, started, lost, masking });
+        if let Some(ended) = ended {
+            match serde_json::from_str::<Ended>(&ended) {
+                Ok(ended) => drop(run.ended.send_replace(Some(Arc::new(Ended { log, ..ended })))),
+                Err(error) => return tracing::warn!(run = id, %error, "a box run's end doesn't read"),
+            }
+            keep(self, &id, run, now);
+            return;
+        }
+        tracing::info!(run = id, job, reported = report.is_some(), lost, "going on with a box run of the mek before");
+        let api = self.clone();
+        if let Some(report) = report {
+            keep(self, &id, run.clone(), now);
+            tokio::spawn(async move {
+                let cents = api.settled(&run).await;
+                let ended = match serde_json::from_str::<Report>(&report) {
+                    Ok(report) => Ended::of(Some(&report), log, cents, Value::Null),
+                    Err(_) => Ended::broken(log, "its report doesn't read".to_owned(), cents),
+                };
+                api.end(&run, ended).await;
+            });
+            return;
+        }
+        // Before the run is known here, and so before this mek can stop and hand its log over.
+        self.board.keep_log(&job, log);
+        keep(self, &id, run.clone(), now);
+        let fresh = now.saturating_sub(started) < FRESH;
+        tokio::spawn(async move {
+            let Some((request, whole)) = Kept::read(&request, &run.id) else {
+                let log = api.board.take_kept(&run.job).unwrap_or_default();
+                let cents = api.settled(&run).await;
+                return api.end(&run, Ended::broken(log, "what it was asked to run doesn't read".to_owned(), cents)).await;
+            };
+            let resumed = patiently()
+                .run(
+                    |_| api.boxes.resume(&request, run.job.clone(), fresh && whole),
+                    |why| match why {
+                        Refused::Github(..) | Refused::Settings(_) => Verdict::Retry,
+                        Refused::NoBox(_) | Refused::Invalid(_) => Verdict::Stop,
+                    },
+                )
+                .await;
+            match resumed {
+                Ok(running) => api.follow(run, running).await,
+                Err(why) => {
+                    tracing::warn!(run = run.id, error = %why, "couldn't go on with a box run");
+                    let log = api.board.take_kept(&run.job).unwrap_or_default();
+                    let cents = api.settled(&run).await;
+                    api.end(&run, Ended::broken(log, format!("mek restarted and couldn't go on with it: {why}"), cents)).await;
+                }
+            }
+        });
+    }
+
+    /// Ends what is left of `run`'s job, and gives what it cost: 0 when that isn't known, as the sweep then ends it.
+    async fn settled(&self, run: &Run) -> u64 {
+        match self.boxes.settle(run.job.clone()).await {
+            Ok(cents) => cents,
+            Err(error) => {
+                tracing::warn!(run = run.id, error, "couldn't end a box run's machine; the sweep does");
+                0
+            }
+        }
+    }
+
+    /// Keeps the logs of the runs that go on for the next mek, masked. Once nothing more reaches this one's routes, and
+    /// before it lets the next one act. What can't be masked within 1.5 s is handed over hidden.
+    pub async fn hand_over(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let Some((store, clock)) = &self.kept else { return };
+        let open: Vec<Arc<Run>> = lock(&self.runs).values().filter(|run| run.ended.borrow().is_none()).cloned().collect();
+        let late = late(clock);
+        let masked: Vec<_> = open
+            .into_iter()
+            .map(|run| {
+                let (mut log, mut masking) = (self.board.log_so_far(&run.job).unwrap_or_default(), run.masking.clone());
+                let late = late.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    let judged = masking.mask(&mut log, true, &late);
+                    (log, masking, judged)
+                });
+                (run, task)
+            })
+            .collect();
+        for (run, task) in masked {
+            let Ok((log, masking, judged)) = task.await else {
+                tracing::error!(run = run.id, "masking a box run's log failed: it isn't handed over");
+                continue;
+            };
+            let Ok(masking) = serde_json::to_string(&masking) else { continue };
+            match store.hand_over(&run.id, &log, &masking).await {
+                Ok(()) => tracing::info!(run = run.id, bytes = log.len(), judged, "handed a box run over"),
+                Err(error) => tracing::warn!(run = run.id, %error, "couldn't hand a box run's log over"),
+            }
+        }
+    }
+
+    /// Keeps `run`, which starts `now`, for the next mek. A store that fails costs that, not the run.
+    async fn add(&self, run: &NewRun, now: Duration) {
+        let Some((store, _)) = &self.kept else { return };
+        if let Err(error) = store.add(run, ms(now.saturating_sub(KEEP))).await {
+            tracing::warn!(run = run.run, %error, "a box run isn't kept: a restart while it goes on would lose it");
+        }
+    }
+
+    /// Keeps the report of job `job` and its log, masked, when it is a box run's, before its machine is told that mek has
+    /// it: a mek that stops right after loses nothing.
+    pub(crate) async fn reported(&self, job: &str, report: &Report) {
+        let Some((store, clock)) = &self.kept else { return };
+        let Some(run) = lock(&self.runs).values().find(|run| run.job == job).cloned() else { return };
+        let (mut log, mut masking) = (self.board.log_so_far(job).unwrap_or_default(), run.masking.clone());
+        // Of the rest nothing is read again.
+        let mut report = Report { parts: None, output_base: None, ..report.clone() };
+        let late = late(clock);
+        let keep = async {
+            let masked = tokio::task::spawn_blocking(move || {
+                masking.mask(&mut log, false, &late);
+                report.summary = masked_text(&report.summary);
+                (serde_json::to_string(&report).unwrap_or_default(), log)
+            });
+            let (text, log) = masked.await.map_err(|error| runs::StoreError(error.to_string()))?;
+            store.reported(job, &text, &log).await
+        };
+        match tokio::time::timeout(KEEP_REPORT, keep).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(job, %error, "a box run's report isn't kept: a restart now would lose it"),
+            Err(_) => tracing::warn!(job, "keeping a box run's report took too long: a restart now would lose it"),
+        }
+    }
+
+    /// Waits for `running` to end and tells `run`'s follower.
+    async fn follow(&self, run: Arc<Run>, running: mek_github::Running) {
+        let ended = match running.await {
+            Ok(done) => {
+                let phases = done.report.as_ref().map_or(Value::Null, |r| serde_json::to_value(r.phases).unwrap_or_default());
+                let timing = json!({
+                    "start_ms": done.timing.start_ms,
+                    "start_steps": done.timing.start_steps,
+                    "report_ms": done.timing.report_ms,
+                    "settle_ms": done.timing.settle_ms,
+                    "phases": phases,
+                });
+                Ended::of(done.report.as_ref(), done.log, done.cost.0, timing)
+            }
+            Err(why) => {
+                let log = self.board.take_kept(&run.job).unwrap_or_default();
+                Ended::broken(log, format!("no machine: {why}"), 0)
+            }
+        };
+        self.end(&run, ended).await;
+    }
+
+    /// Tells `run`'s follower how it ended, and keeps that, masked, for the next mek. Unless this one stops meanwhile:
+    /// the next has the report then.
+    async fn end(&self, run: &Run, ended: Ended) {
+        let ended = Arc::new(ended);
+        run.ended.send_replace(Some(ended.clone()));
+        let Some((store, clock)) = &self.kept else { return };
+        let (mut masking, stopping) = (run.masking.clone(), self.stopping.clone());
+        let masked = tokio::task::spawn_blocking(move || {
+            let mut kept = Ended { summary: masked_text(&ended.summary), ..(*ended).clone() };
+            masking.mask(&mut kept.log, false, &|| stopping.load(Ordering::Acquire));
+            (serde_json::to_string(&kept).unwrap_or_default(), kept.log)
+        });
+        let Ok((text, log)) = masked.await else {
+            return tracing::error!(run = run.id, "masking a box run's end failed: it isn't kept");
+        };
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = store.ended(&run.id, &text, &log, ms(clock.unix())).await {
+            tracing::warn!(run = run.id, %error, "a box run's end isn't kept: after a restart nobody can read it");
+        }
     }
 
     /// The `boxes` setting of `repository` (`owner/name`): `off` when it can't be read.
@@ -233,18 +489,78 @@ pub(crate) async fn token(State(state): State<AppState>, headers: HeaderMap, bod
     Json(json!({"token": token, "login": login, "expires": expires})).into_response()
 }
 
+/// Tries again for about half a minute what a takeover needs: the database waking, GitHub. The machines wait 3 minutes.
+fn patiently() -> Executor<mek_client::TokioSleeper> {
+    let policy = Policy { max_attempts: 8, initial: Duration::from_millis(500), ..Policy::default() };
+    Executor::new(policy, mek_client::TokioSleeper)
+}
+
+/// Says so once [`MASK_FOR`] has passed from now.
+fn late(clock: &SharedClock) -> impl Fn() -> bool + Clone + Send + 'static {
+    let (clock, began) = (clock.clone(), clock.now());
+    move || clock.now().saturating_duration_since(began) >= MASK_FOR
+}
+
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What a run was asked for, as [`NewRun::request`] keeps it. argv can hold anything a developer typed, so it is never
+/// logged, and not kept if it may hold a secret: a masked command could only run as another one.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    repository: String,
+    base: String,
+    overlay: Vec<OverlayFile>,
+    argv: Option<Vec<String>>,
+    /// The size's and the tier's names, as the request had them.
+    size: String,
+    network: String,
+    limit_secs: u64,
+}
+
+impl Kept {
+    /// `request` as [`Kept::read`] reads it, with its size's and its tier's names. Empty when looking through it failed:
+    /// the next mek then ends the run.
+    async fn text(request: Request, size: String, network: String) -> String {
+        let look = move || {
+            let Request { repository, base, overlay, argv, limit_secs, .. } = request;
+            let argv = (!may_hold_secret(&argv.join(" "))).then_some(argv);
+            serde_json::to_string(&Kept { repository, base, overlay, argv, size, network, limit_secs }).unwrap_or_default()
+        };
+        tokio::task::spawn_blocking(look).await.unwrap_or_default()
+    }
+
+    /// What `text` asked for run `run`, and whether its command is in it: without, the request has one that only says so,
+    /// for a machine that is up and hasn't asked for its job yet. `None` when it doesn't read.
+    fn read(text: &str, run: &str) -> Option<(Request, bool)> {
+        let Kept { repository, base, overlay, argv, size, network, limit_secs } = serde_json::from_str(text).ok()?;
+        let (size, tier) = (Size::of_box(&size)?, mek_machines::net::Tier::named(&network)?);
+        let whole = argv.is_some();
+        let argv = argv.unwrap_or_else(|| ["sh", "-c", NOT_KEPT].map(str::to_owned).to_vec());
+        Some((Request { repository, base, overlay, argv, size, limit_secs, run: run.to_owned(), tier }, whole))
+    }
+}
+
 /// One run: its job on the board, and its end once it has come.
 struct Run {
+    id: String,
     job: String,
     /// The developer who started it; `None` for the operator, who may follow every run.
     who: Option<String>,
     ended: watch::Sender<Option<Arc<Ended>>>,
     started: Duration,
+    /// How many times a restart lost its log so far: a follower that knows of fewer reads from the start again.
+    lost: u32,
+    /// How much of its log came masked from the mek before, and how masking goes on after that.
+    masking: Masking,
 }
 
 /// How a run ended, as its follower is told.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Ended {
+    /// Kept beside the rest ([`runs::Left::log`]).
+    #[serde(skip)]
     log: Vec<u8>,
     /// `passed`, `failed`, `timed_out`, `broken`, or `none` when the machine sent no report.
     ending: String,
@@ -253,6 +569,23 @@ struct Ended {
     cents: u64,
     /// Where the time went, in milliseconds: mek's start and settle, and the machine's phases.
     timing: Value,
+}
+
+impl Ended {
+    fn of(report: Option<&Report>, log: Vec<u8>, cents: u64, timing: Value) -> Ended {
+        let (ending, exit, summary) = if let Some(r) = report {
+            (snake(&format!("{:?}", r.ending)), r.exit, r.summary.clone())
+        } else {
+            let why = "the machine sent no report before its limit, or ended while mek restarted";
+            ("none".to_owned(), None, why.to_owned())
+        };
+        Ended { log, ending, exit, summary, cents, timing }
+    }
+
+    /// A run that came to nothing, and why.
+    fn broken(log: Vec<u8>, summary: String, cents: u64) -> Ended {
+        Ended { log, ending: "broken".to_owned(), exit: None, summary, cents, timing: Value::Null }
+    }
 }
 
 /// The body of `POST /api/v1/box/runs`.
@@ -275,6 +608,23 @@ fn api(state: &AppState) -> Option<&Arc<BoxApi>> {
     state.0.boxes.as_ref()
 }
 
+/// The answer for a run that [`Boxes::start`] refused.
+fn refused(why: Refused) -> Response {
+    match why {
+        Refused::NoBox(repository) => {
+            ApiError::new(StatusCode::NOT_FOUND, "no_box", format!("{repository} has no box on this mek")).into_response()
+        }
+        Refused::Invalid(why) => malformed(why),
+        e @ Refused::Settings(_) => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("{e}; try again")).into_response()
+        }
+        e @ Refused::Github(..) => {
+            tracing::warn!(error = %e, "a box run got no token from GitHub");
+            ApiError::new(StatusCode::BAD_GATEWAY, "github", e.to_string()).into_response()
+        }
+    }
+}
+
 /// `POST /api/v1/box/runs`: starts a run and answers its id, `202`.
 pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     let Some(api) = api(&state) else { return ApiError::not_found().into_response() };
@@ -285,7 +635,8 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
     if !daemon.limiter.allow() {
         return rate_limited();
     }
-    if api.may_start.as_ref().is_some_and(|may| !may()) {
+    // Until the runs of the mek before are read, one started here would be among them, and be taken over from itself.
+    if api.taking_over.load(Ordering::Acquire) || api.may_start.as_ref().is_some_and(|may| !may()) {
         let why = "mek is taking over from the instance before; try again in a moment";
         return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "handover", why).into_response();
     }
@@ -296,7 +647,8 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
     let Ok(start) = serde_json::from_slice::<Start>(&bytes) else {
         return malformed("the body isn't {\"manifest\": {...}, \"argv\": [...], \"size\"?, \"limit_secs\"?}");
     };
-    let size = match box_size(start.size.as_deref()) {
+    let size_name = start.size.as_deref().unwrap_or("16x");
+    let size = match box_size(size_name) {
         Ok(size) => size,
         Err(response) => return response,
     };
@@ -342,30 +694,33 @@ pub(crate) async fn start(State(state): State<AppState>, headers: HeaderMap, bod
         run: run.clone(),
         tier,
     };
+    let kept = Kept::text(request.clone(), size_name.to_owned(), name.to_owned()).await;
     let started = match api.boxes.start(request).await {
         Ok(started) => started,
-        Err(Refused::NoBox(repository)) => {
-            return ApiError::new(StatusCode::NOT_FOUND, "no_box", format!("{repository} has no box on this mek")).into_response();
-        }
-        Err(Refused::Invalid(why)) => return malformed(why),
-        Err(e @ Refused::Settings(_)) => {
-            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("{e}; try again")).into_response();
-        }
-        Err(e @ Refused::Github(..)) => {
-            tracing::warn!(error = %e, "a box run got no token from GitHub");
-            return ApiError::new(StatusCode::BAD_GATEWAY, "github", e.to_string()).into_response();
-        }
+        Err(why) => return refused(why),
     };
     let (ended, _) = watch::channel(None);
     let developer = match who {
         Who::Operator => None,
         Who::Developer(login) => Some(login),
     };
-    let entry = Arc::new(Run { job: started.job.clone(), who: developer.clone(), ended, started: state.0.clock.unix() });
-    keep(api, &run, entry.clone(), state.0.clock.unix());
-    let job = started.job;
+    let (job, now) = (started.job, state.0.clock.unix());
+    // Before its machine starts, so that no machine runs for a run the next mek doesn't know.
+    let new = NewRun { run: run.clone(), job: job.clone(), who: developer.clone(), request: kept, started_ms: ms(now) };
+    api.add(&new, now).await;
+    let entry = Arc::new(Run {
+        id: run.clone(),
+        job: job.clone(),
+        who: developer.clone(),
+        ended,
+        started: now,
+        lost: 0,
+        masking: Masking::default(),
+    });
+    keep(api, &run, entry.clone(), now);
     tracing::info!(run, job, repository = manifest.repository, developer, "box run started");
-    tokio::spawn(follow(entry, started.running));
+    let following = api.clone();
+    tokio::spawn(async move { following.follow(entry, started.running).await });
     (StatusCode::ACCEPTED, Json(json!({"run": run, "job": job}))).into_response()
 }
 
@@ -391,42 +746,12 @@ async fn may(api: &BoxApi, repository: &str, login: &str) -> Result<(), Response
     }
 }
 
-/// The box size `name` names, `16x` when there is none, or the answer for one there isn't.
-fn box_size(name: Option<&str>) -> Result<Size, Response> {
-    let name = name.unwrap_or("16x");
+/// The box size `name` names, or the answer for one there isn't.
+fn box_size(name: &str) -> Result<Size, Response> {
     Size::of_box(name).ok_or_else(|| {
         let names: Vec<&str> = Size::BOXES.iter().map(|(n, _)| *n).collect();
         malformed(format!("no box size {name:?}: one of {}", names.join(", ")))
     })
-}
-
-/// Waits for `running` to end and keeps its end on `run` for the follower.
-async fn follow(run: Arc<Run>, running: mek_github::Running) {
-    let ended = match running.await {
-        Ok(done) => {
-            let (ending, exit, summary, phases) = match &done.report {
-                Some(r) => (format!("{:?}", r.ending), r.exit, r.summary.clone(), serde_json::to_value(r.phases).unwrap_or_default()),
-                None => ("none".to_owned(), None, "the machine sent no report before its limit".to_owned(), Value::Null),
-            };
-            let timing = json!({
-                "start_ms": done.timing.start_ms,
-                "start_steps": done.timing.start_steps,
-                "report_ms": done.timing.report_ms,
-                "settle_ms": done.timing.settle_ms,
-                "phases": phases,
-            });
-            Ended { log: done.log, ending: snake(&ending), exit, summary, cents: done.cost.0, timing }
-        }
-        Err(why) => Ended {
-            log: Vec::new(),
-            ending: "broken".to_owned(),
-            exit: None,
-            summary: format!("no machine: {why}"),
-            cents: 0,
-            timing: Value::Null,
-        },
-    };
-    run.ended.send_replace(Some(Arc::new(ended)));
 }
 
 /// `Passed` as `passed`, `TimedOut` as `timed_out`: the report's own names.
@@ -453,63 +778,75 @@ fn keep(api: &BoxApi, id: &str, run: Arc<Run>, now: Duration) {
     runs.insert(id.to_owned(), run);
 }
 
-/// `from=N` of `GET /api/v1/box/runs/{id}/log`'s query: the byte the answer starts at, the last answer's `next`; 0
-/// without one. `None` for a `from` that isn't a number.
-fn from_query(query: Option<&str>) -> Option<usize> {
-    let found = query.unwrap_or_default().split('&').find_map(|pair| pair.strip_prefix("from="));
-    found.map_or(Some(0), |n| n.parse().ok())
+/// `from=N` and `lost=K` of `GET /api/v1/box/runs/{id}/log`'s query: the byte the answer starts at, the last answer's
+/// `next`; 0 without one; and the last answer's `lost`, if the client sends it. `None` for one that isn't a number.
+fn from_query(query: Option<&str>) -> Option<(usize, Option<u32>)> {
+    let find = |name| query.unwrap_or_default().split('&').find_map(|pair| pair.strip_prefix(name));
+    let from = find("from=").map_or(Some(0), |n| n.parse().ok())?;
+    let lost = find("lost=").map(str::parse).transpose().ok()?;
+    Some((from, lost))
 }
 
-/// `GET /api/v1/box/runs/{id}/log?from=N`: the log from byte `N`, as soon as there is any, or empty after
-/// [`MAX_WAIT`]. `done` with the run's end once every byte has been read.
+/// `GET /api/v1/box/runs/{id}/log?from=N&lost=K`: the log from byte `N`, as soon as there is any, or empty after
+/// [`MAX_WAIT`]. `done` with the run's end once every byte has been read. An answer's `lost` counts the restarts that
+/// lost the log so far; a client that has another count gets the log from its start, as its offset is of the lost one.
+/// A 503 while this mek takes over from another: the run may be one it is about to go on with.
 pub(crate) async fn log(State(state): State<AppState>, Path(id): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     let Some(api) = api(&state) else { return ApiError::not_found().into_response() };
     let who = match who(&state, &headers) {
         Ok((_, who)) => who,
         Err(response) => return response,
     };
-    let Some(from) = from_query(query.as_deref()) else { return malformed("from isn't a byte offset") };
+    let Some((from, lost)) = from_query(query.as_deref()) else { return malformed("from isn't a byte offset, or lost a count") };
+    // Read before the look: a run taken over in between is found.
+    let taking_over = api.taking_over.load(Ordering::Acquire);
     let found = lock(&api.runs).get(&id).cloned();
     // Another developer's run is answered as one that doesn't exist.
     let Some(run) = found.filter(|run| match &who {
         Who::Operator => true,
         Who::Developer(login) => run.who.as_deref() == Some(login.as_str()),
     }) else {
+        if taking_over {
+            let why = "mek is taking over from the instance before; ask again in a moment";
+            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "handover", why).into_response();
+        }
         return ApiError::new(StatusCode::NOT_FOUND, "no_run", "no such run, or it ended over an hour ago").into_response();
     };
+    let from = if lost.is_some_and(|lost| lost != run.lost) { 0 } else { from };
     let mut ended = run.ended.subscribe();
     let deadline = tokio::time::Instant::now() + MAX_WAIT;
     loop {
         // Made before the look: a piece or an end between the look and the wait still wakes it.
         let changed = api.board.changes().notified();
         if let Some(end) = ended.borrow_and_update().clone() {
-            return answer_ended(&end, from);
+            return answer_ended(&end, from, run.lost);
         }
         if let Some((piece, _)) = api.board.log_from(&run.job, from, MAX_ANSWER)
             && !piece.is_empty()
         {
-            return answer(&piece, from, None);
+            return answer(&piece, from, None, run.lost);
         }
         tokio::select! {
             () = changed => {}
             _ = ended.changed() => {}
-            () = tokio::time::sleep_until(deadline) => return answer(&[], from, None),
+            () = tokio::time::sleep_until(deadline) => return answer(&[], from, None, run.lost),
         }
     }
 }
 
-fn answer_ended(end: &Ended, from: usize) -> Response {
+fn answer_ended(end: &Ended, from: usize, lost: u32) -> Response {
     let to = end.log.len().min(from.saturating_add(MAX_ANSWER));
     let piece = end.log.get(from..to).unwrap_or_default();
     let done = to >= end.log.len();
-    answer(piece, from, done.then_some(end))
+    answer(piece, from, done.then_some(end), lost)
 }
 
-fn answer(piece: &[u8], from: usize, end: Option<&Ended>) -> Response {
+fn answer(piece: &[u8], from: usize, end: Option<&Ended>, lost: u32) -> Response {
     let mut body = json!({
         "data": base64::engine::general_purpose::STANDARD.encode(piece),
         "next": from.saturating_add(piece.len()),
         "done": end.is_some(),
+        "lost": lost,
     });
     if let Some(end) = end {
         body["ending"] = json!(end.ending);
@@ -520,6 +857,9 @@ fn answer(piece: &[u8], from: usize, end: Option<&Ended>) -> Response {
     }
     Json(body).into_response()
 }
+
+#[cfg(test)]
+mod restart_tests;
 
 #[cfg(test)]
 mod tests {
@@ -564,10 +904,11 @@ mod tests {
 
     #[test]
     fn the_offset_is_read_from_the_query() {
-        assert_eq!(from_query(None), Some(0));
-        assert_eq!(from_query(Some("from=42")), Some(42));
-        assert_eq!(from_query(Some("x=1&from=7")), Some(7));
+        assert_eq!(from_query(None), Some((0, None)));
+        assert_eq!(from_query(Some("from=42")), Some((42, None)));
+        assert_eq!(from_query(Some("x=1&lost=2&from=7")), Some((7, Some(2))));
         assert_eq!(from_query(Some("from=-1")), None);
+        assert_eq!(from_query(Some("from=1&lost=x")), None);
     }
 
     #[test]
@@ -586,7 +927,7 @@ mod tests {
             cents: 3,
             timing: Value::Null,
         };
-        let first = answer_ended(&end, 0);
+        let first = answer_ended(&end, 0, 0);
         assert_eq!(first.status(), StatusCode::OK);
         let read = |r: Response| async move {
             let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("body");
@@ -595,7 +936,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
         let first = rt.block_on(read(first));
         assert_eq!((first["next"].as_u64(), first["done"].as_bool()), (Some(MAX_ANSWER as u64), Some(false)));
-        let second = rt.block_on(read(answer_ended(&end, MAX_ANSWER)));
+        let second = rt.block_on(read(answer_ended(&end, MAX_ANSWER, 0)));
         assert_eq!(
             (second["next"].as_u64(), second["done"].as_bool(), second["exit"].as_i64()),
             (Some(MAX_ANSWER as u64 + 10), Some(true), Some(0))

@@ -191,9 +191,14 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             } else {
                 tracing::info!(repositories = ?boxes.keys().collect::<Vec<_>>(), "box runs on /api/v1/box/*, authorized by MEK_DAEMON_TOKEN");
             }
+            let kept = crate::backend::box_runs(&a.db)?;
             made.map(|made| {
                 let gate = gate.clone();
-                Arc::new(box_api(made, board.clone(), settings_store.clone(), &clock).held_until(Arc::new(move || gate.is_open())))
+                let api = box_api(made, board.clone(), settings_store.clone(), &clock).held_until(Arc::new(move || gate.is_open()));
+                Arc::new(match kept {
+                    Some(kept) => api.with_runs(kept, clock.clone()),
+                    None => api,
+                })
             })
         }
         (_, _, _, false) => {
@@ -297,7 +302,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         app: a.app_dir.clone(),
         machine_jobs,
         runners,
-        boxes,
+        boxes: boxes.clone(),
         ..Default::default()
     });
     // Once, at boot: the health check never asks the database, so a wrong URL has to fail here.
@@ -315,6 +320,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     // Whether it has been told to stop, for what asks rather than waits.
     let signaled = stop_rx.clone();
+    let signaled_boxes = stop_rx.clone();
     let stopped = move || {
         let mut rx = stop_rx.clone();
         async move {
@@ -365,6 +371,15 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             }
         })
     });
+    // The box runs the mek before left go on here as soon as this one may act: their machines and followers wait.
+    if let Some(boxes) = boxes.clone() {
+        let (gate, signaled) = (gate.clone(), signaled_boxes);
+        tokio::spawn(async move {
+            if gate.opened().await && !*signaled.borrow() {
+                boxes.resume().await;
+            }
+        });
+    }
     // The mirrors are filled from object storage before this mek takes over, while the one before still serves:
     // only the local disk is written.
     let warm_mirrors = mirrors.filter(|_| !served.is_empty()).map(|remote| (remote, served.clone()));
@@ -407,6 +422,12 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     };
     let opts = mek_server::ServeOptions { tls, shutdown_timeout: a.shutdown_timeout, ..Default::default() };
     mek_server::serve(listener, app, opts, shutdown).await?;
+    // Nothing reaches the routes any more, so the box runs' logs are whole: the next mek goes on with them.
+    if let Some(boxes) = &boxes
+        && tokio::time::timeout(HAND_OVER_LIMIT, boxes.hand_over()).await.is_err()
+    {
+        tracing::warn!("the box runs' logs aren't all handed over: the next mek goes on without them");
+    }
     let _ = github_stop.send(());
     if let Some(mut w) = github_worker
         && tokio::time::timeout(a.shutdown_timeout, &mut w).await.is_err()
@@ -429,6 +450,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// The longest mek takes, as it stops, to keep the box runs' logs for the next one: fly.toml's `kill_timeout` is what
+/// everything shares.
+const HAND_OVER_LIMIT: Duration = Duration::from_secs(3);
 
 /// The longest a boot waits for the mirrors to fill from object storage before it takes over anyway.
 const WARM_LIMIT: Duration = Duration::from_mins(3);

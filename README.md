@@ -95,7 +95,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek grotz login` | let this checkout's Bazel use a tenant's grotz: writes the address and key that grotz's `tenant.sh` keeps on this computer to `user.bazelrc`, which git must ignore, and prints neither (`--tenant`, `--client laptop\|lane`, `--output FILE`; [docs/bazel.md](docs/bazel.md#using-grotz)) |
 | `mek hook keygen\|pre\|post` | the agent harness's hooks: sign a record of each edit and send it to mek's provenance log (`--key`, `--server`) |
 | `mek settings list\|get\|set\|delete\|log` | the settings mek's server stores for a repository (`-R OWNER/NAME`) or a tenant (`--owner OWNER`), and who changed them; the token is `MEK_TOKEN` |
-| `mek transfer show\|start\|withdraw\|accept` | hand an org's ownership to a maintainer (`--owner OWNER`, else the repository's): only the owner starts, with the login as the ladder keys it shown; it takes effect when that person accepts, and the old owner becomes a maintainer; a person's, never an agent's ([docs/platform.md](docs/platform.md)) |
+| `mek transfer show\|start\|withdraw\|accept` | hand an org's ownership to a maintainer (`--owner OWNER`, required to start and to accept, else the repository's): only the owner starts, with the login as the ladder keys it shown; it takes effect when that person accepts, and the old owner becomes a maintainer; a person's, never an agent's ([docs/platform.md](docs/platform.md)) |
 | `mek trust list\|set\|agent\|undo\|log` | the trust ladder on mek's server for a tenant (`--owner OWNER`, else the repository's): who is at which level, change a person's level or an agent's, undo a change, who changed what; a person's, never an agent's; the token is `MEK_TOKEN` ([docs/platform.md](docs/platform.md)) |
 | `mek vouch add\|report\|retract\|list\|queue\|hide\|unhide\|log\|limit\|lift` | vouches and reports about people in a repository (`-R OWNER/NAME`): vouch if vetted, report if you can sign in (a stranger's or an agent's goes to a queue; a report by someone vetted or above limits the reported person for 24 hours), retract your own, read what was said and the queue as a maintainer, hide a report and who did, read a limit (your own, or a maintainer's) and lift it as a maintainer; an agent only reports, never reads ([docs/vouching.md](docs/vouching.md)) |
 | `mek session list\|view` | your app sessions on mek's server: where each window was, and the address that opens it, to pick up where you left off; the token is `MEK_TOKEN` |
@@ -162,7 +162,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/v1/box/login` | public | the GitHub App's client id, for `mek box login`'s device flow with GitHub; a 404 until `MEK_GITHUB_CLIENT_ID` and boxes are set |
 | `POST /api/v1/box/token` | public | `{"github_token": "..."}`, the App's user token from that flow: mek asks GitHub whose it is, keeps it nowhere, and answers a box token for that login, good for 30 days; rate-limited, a 404 as above |
 | `POST /api/v1/box/runs` | public | `{"manifest": ..., "argv": [...], "size": "16x", "limit_secs": 1800, "network": "full"}`: run a command on the repository's box over the manifest's files ([docs/boxes.md](docs/boxes.md)); the daemon token, or a developer's box token whose GitHub role the repository's `boxes` setting allows; a 404 until `MEK_DAEMON_TOKEN`, `MEK_BOXES` and machines are set |
-| `GET /api/v1/box/runs/{id}/log` | public | the run's log from `?from=N`, held up to 8 s for more, and its end when it has one; the daemon token, or the box token of the developer who started it |
+| `GET /api/v1/box/runs/{id}/log` | public | the run's log from `?from=N`, held up to 8 s for more, and its end when it has one; a 503 while a new mek takes over; the daemon token, or the box token of the developer who started it |
 | `POST /runner/claim` | public | a runner asks for work: `{"free": n, "running": [ids]}`, held up to 25 s (less than the request timeout), answered with a job's id and environment and the jobs to stop; the runner's token (`Bearer name:hmac`), and a 404 for any other, and until `MEK_RUNNER_SECRET` and `MEK_RUNNERS` are set |
 | `GET /api/owners/{owner}/settings` | public | every setting of a tenant, its value and the layer that decided it; a bearer token from `MEK_API_TOKENS`, or an account's from `mek auth login`, with a role in the tenant; a 404 until `MEK_API_TOKENS` is set |
 | `GET /api/owners/{owner}/access` | public | which accounts have a role in the tenant, and the latest changes ([docs/accounts.md](docs/accounts.md#roles-in-a-tenant)); for its admin, never an agent. A 404 without `MEK_API_TOKENS` and `MEK_ACCOUNTS=open` |
@@ -237,6 +237,18 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/account/reset` | public | `{"token": "...", "password": "..."}`: the new password, every device signed out and the owner mailed; it signs no one in, so two-factor still asks for its code |
 | `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` | public | a commit's checks from mek's runs, in GitHub's shape ([docs/github-api.md](docs/github-api.md)); a token from `MEK_API_TOKENS` with a role in the tenant. Answers 501 until it and `DATABASE_URL` are set |
 | `GET /repos/{owner}/{repo}/commits/{ref}/status` | public | the same checks as GitHub's combined status; the same token |
+| `GET /repos/{owner}/{repo}` | public | a configured repository in GitHub's shape, read from GitHub ([docs/github-api.md](docs/github-api.md#repository-reads)); a person's token from `MEK_API_TOKENS` with a role in the tenant, never an agent's. This and the rows below answer 501 until it, `DATABASE_URL` and the GitHub App are set |
+| `GET /repos/{owner}/{repo}/branches/{*branch}` | public | one branch and the checks it requires; the same token |
+| `GET /repos/{owner}/{repo}/commits/{ref}` | public | one commit with its files, without the `email` of its author and committer; the same token |
+| `GET /repos/{owner}/{repo}/commits/{ref}/pulls` | public | the pull requests a commit is in; the same token |
+| `GET /repos/{owner}/{repo}/compare/{*range}` | public | what `BASE...HEAD` changed; the same token |
+| `GET /repos/{owner}/{repo}/contents` | public | the top directory; the same token |
+| `GET /repos/{owner}/{repo}/contents/` | public | the same |
+| `GET /repos/{owner}/{repo}/contents/{*path}` | public | a file or a directory (`?ref=`), the file's bytes with `Accept: application/vnd.github.raw`; the same token |
+| `GET /repos/{owner}/{repo}/git/trees/{*ref}` | public | a tree (`?recursive=1`); the same token |
+| `GET /repos/{owner}/{repo}/pulls` | public | the pull requests (`?state=`, `?head=`, `?base=`, `?per_page=`, `?page=`); the same token |
+| `GET /repos/{owner}/{repo}/pulls/{number}` | public | one pull request; the same token |
+| `GET /repos/{owner}/{repo}/pulls/{number}/{list}` | public | its `files`, `commits`, `reviews` or `comments`, and 501 for any other list; the same token |
 | `GET /app/` | public | the app's web build (Rune, one WebAssembly chunk per surface), with sample data; a 404 unless `mek serve --app-dir` names it |
 | `GET /app/{*path}` | public | a file of that build, or a route of the app, which its page draws; the same. Both only for an admin with Cloudflare Access configured, as `/` |
 

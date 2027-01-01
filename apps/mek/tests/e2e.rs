@@ -1234,6 +1234,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn code_routes(", "public"),
         routes("fn pull_routes(", "public"),
         routes("fn act_routes(", "public"),
+        routes("fn github_routes(", "public"),
         routes("fn settings_routes(", "public"),
         routes("fn write_routes(", "public"),
         routes("fn agent_routes(", "public"),
@@ -3308,6 +3309,32 @@ async fn actions_from_a_newer_mek_are_skipped_on_test_backend() {
     store.append(&Action::confirm(alice, &other)).await.expect("a thread without them is judged as before");
 }
 
+/// Records `statements` at once: how many were recorded, the others being refused as `why`.
+#[cfg(feature = "postgres")]
+async fn recorded_at_once(
+    store: &Arc<mek_settings::vouch::PgStore>,
+    statements: Vec<mek_settings::vouch::Statement>,
+    why: &mek_settings::vouch::Refused,
+) -> usize {
+    use mek_settings::vouch::{RecordError, Store as _};
+    let tries: Vec<_> = statements
+        .into_iter()
+        .map(|statement| {
+            let store = Arc::clone(store);
+            tokio::spawn(async move { store.record(&statement).await })
+        })
+        .collect();
+    let mut passed = 0;
+    for t in tries {
+        match t.await.expect("task") {
+            Ok(_) => passed += 1,
+            Err(RecordError::Refused(refused)) if refused == *why => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    passed
+}
+
 /// Vouches and reports keep one contract on memory and on Postgres. On Postgres, too: the same vouch
 /// recorded eight times at once stands once, the others refused with the one that won; and a row of a
 /// kind a newer mek wrote is skipped by the maintainers' read and unknown to a retraction.
@@ -3323,7 +3350,7 @@ async fn vouches_on_test_backend() {
     {
         use mek_settings::action::{Name, Principal};
         use mek_settings::trust::Level;
-        use mek_settings::vouch::{MAX_LIST, MAX_REPORTS, PgStore, Project, RecordError, Refused, Statement, Store};
+        use mek_settings::vouch::{MAX_LIST, MAX_REPORTS, MAX_VOUCHES, PgStore, Project, RecordError, Refused, Statement, Store};
         let Some(db) = test_database().await else { return };
         test_migrator(Some(&db)).up_all().await.expect("migrations");
         let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
@@ -3390,22 +3417,18 @@ async fn vouches_on_test_backend() {
             for i in 0..MAX_REPORTS - 1 {
                 store.record(&report(i)).await.expect("recorded");
             }
-            let tries: Vec<_> = (100..106)
-                .map(|i| {
-                    let (store, report) = (Arc::clone(&store), report(i));
-                    tokio::spawn(async move { store.record(&report).await })
-                })
-                .collect();
-            let mut passed = 0;
-            for t in tries {
-                match t.await.expect("task") {
-                    Ok(_) => passed += 1,
-                    Err(RecordError::Refused(Refused::TooManyReports)) => {}
-                    Err(e) => panic!("{e}"),
-                }
-            }
+            let passed = recorded_at_once(&store, (100..106).map(report).collect(), &Refused::TooManyReports).await;
             assert_eq!(passed, 1, "{author}: exactly one more");
         }
+        // And at the limit of vouches that stand (mek#491).
+        let alice = Principal::person(Name::new("alice").expect("name"));
+        let crowd = Project::parse("acme/crowd").expect("project");
+        let vouch = |i: usize| Statement::vouch(crowd.clone(), &alice, &Name::new(&format!("v{i}")).expect("name"), None).expect("ok");
+        for i in 0..MAX_VOUCHES - 1 {
+            store.record(&vouch(i)).await.expect("recorded");
+        }
+        let passed = recorded_at_once(&store, (200..206).map(vouch).collect(), &Refused::TooManyVouches).await;
+        assert_eq!(passed, 1, "exactly one more vouch");
     }
 }
 
@@ -4095,17 +4118,17 @@ async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
 
     assert_eq!(mek(PEOPLE_OLIVE, ("transfer", "show"), json!({})).await.expect("show"), "no transfer is open\n");
     // A stranger can't be named: the owner is told why. Nobody else is told anything.
-    let stranger = mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "nick"})).await.expect_err("a stranger");
+    let stranger = mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "nick", "owner": "acme"})).await.expect_err("a stranger");
     assert!(stranger.contains("a maintainer already"), "{stranger}");
-    let by_max = mek(PEOPLE_MAX, ("transfer", "start"), json!({"to": "max"})).await.expect_err("not the owner");
-    let by_nick = mek(PEOPLE_NICK, ("transfer", "start"), json!({"to": "nobody-here"})).await.expect_err("not the owner");
+    let by_max = mek(PEOPLE_MAX, ("transfer", "start"), json!({"to": "max", "owner": "acme"})).await.expect_err("not the owner");
+    let by_nick = mek(PEOPLE_NICK, ("transfer", "start"), json!({"to": "nobody-here", "owner": "acme"})).await.expect_err("not the owner");
     assert!(by_max.contains("403") && by_max.contains("this token may not do that here"), "{by_max}");
     assert_eq!(by_max, by_nick);
     // The login is shown as the ladder keys it, which is who accepts.
-    let started = mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "Max"})).await.expect("started");
+    let started = mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "Max", "owner": "acme"})).await.expect("started");
     assert!(started.contains("user:olive trust.transfer.start") && started.contains("(maintainer, keyed as `max`)"), "{started}");
     assert!(mek(PEOPLE_MAX, ("transfer", "show"), json!({})).await.expect("show").contains("olive hands the org to max"));
-    let nobody = mek(PEOPLE_NICK, ("transfer", "accept"), json!({})).await.expect_err("not named");
+    let nobody = mek(PEOPLE_NICK, ("transfer", "accept"), json!({"owner": "acme"})).await.expect_err("not named");
     assert!(nobody.contains("403") && nobody.contains("this token may not do that here"), "a person who isn't named: {nobody}");
     // A program without a terminal is an agent's: refused before any request, start and accept alike.
     for (args, token) in [(vec!["transfer", "start", "max"], PEOPLE_OLIVE), (vec!["transfer", "accept"], PEOPLE_MAX)] {
@@ -4122,13 +4145,16 @@ async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
     assert_eq!(trust.level(&acme, &max).await.expect("level"), Level::Maintainer, "the agents changed nothing");
     // Withdrawn, started again, accepted.
     assert!(mek(PEOPLE_OLIVE, ("transfer", "withdraw"), json!({})).await.expect("withdrawn").contains("withdrawn"));
-    assert!(mek(PEOPLE_MAX, ("transfer", "accept"), json!({})).await.is_err());
-    mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "max"})).await.expect("started again");
-    let done = mek(PEOPLE_MAX, ("transfer", "accept"), json!({})).await.expect("accepted");
+    assert!(mek(PEOPLE_MAX, ("transfer", "accept"), json!({"owner": "acme"})).await.is_err());
+    mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "max", "owner": "acme"})).await.expect("started again");
+    let done = mek(PEOPLE_MAX, ("transfer", "accept"), json!({"owner": "acme"})).await.expect("accepted");
     assert!(done.contains("user:max trust.transfer.accept") && done.contains("max is the owner now, and olive a maintainer"), "{done}");
     let list = mek(PEOPLE_MAX, ("trust", "list"), json!({})).await.expect("listed");
     assert_eq!(list, "max  owner\nolive  maintainer\n");
-    assert!(mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "max"})).await.is_err(), "the old owner is a maintainer now");
+    assert!(
+        mek(PEOPLE_OLIVE, ("transfer", "start"), json!({"to": "max", "owner": "acme"})).await.is_err(),
+        "the old owner is a maintainer now"
+    );
     let log = actions.log(&trust::transfer_target(&acme), 10).await.expect("log");
     let steps: Vec<(&str, String)> = log.iter().map(|e| (e.action.what.as_str(), e.action.principal.to_string())).collect();
     let by = |who: &str| format!("user:{who}");
@@ -4136,6 +4162,38 @@ async fn the_owner_hands_the_org_to_a_maintainer_through_the_api_and_mek() {
         steps,
         [(trust::ACCEPT, by("max")), (trust::START, by("olive")), (trust::WITHDRAW, by("olive")), (trust::START, by("olive")),]
     );
+}
+
+/// Past the vouches one person may have standing in a repository, one more is a 429 that says what makes room
+/// (mek#491).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vouch_past_the_limit_is_refused_through_the_api() {
+    use mek_settings::action::{self, Name, Principal};
+    use mek_settings::trust::{self, Store as _};
+    use mek_settings::vouch::{self, MAX_VOUCHES, Project, Statement, Store as _};
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+    let actions = Arc::new(action::MemStore::new(clock.clone()));
+    let trust = Arc::new(trust::MemStore::new(actions.clone()));
+    let vouches = Arc::new(vouch::MemStore::new(clock, actions.clone(), trust.clone()));
+    let named = |n: &str| Name::new(n).expect("name");
+    trust.found(&trust_account(&named("acme")), &trust_account(&named("olive"))).await.expect("the first owner");
+    let (widgets, olive) = (Project::parse("acme/widgets").expect("project"), Principal::person(named("olive")));
+    for i in 0..MAX_VOUCHES {
+        let vouch = Statement::vouch(widgets.clone(), &olive, &named(&format!("v{i}")), None).expect("ok");
+        vouches.record(&vouch).await.expect("recorded");
+    }
+    let tokens = mek_server::settings::ApiTokens::parse(&format!("user:olive acme admin {PEOPLE_OLIVE}")).expect("tokens");
+    let api = mek_server::people::PeopleApi::new(tokens, trust, vouches, actions);
+    let state = AppState::new(Config { people: Some(api), ..Config::default() });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    let around = mek_cli::fake::Around::default().var("MEK_URL", &srv.url("http", "")).var("MEK_TOKEN", PEOPLE_OLIVE).at_a_terminal();
+    let asked = mek_cli::Asked { host: Some("mek".to_owned()), repo: Some("acme/widgets".to_owned()) };
+    let ctx = mek_cli::connect(&asked, &around, mek_cli::Limits::TERMINAL, None, |_| ()).expect("connected");
+    let add = mek_cli::OPERATIONS.iter().find(|o| o.command == ("vouch", "add")).expect("an operation");
+    let args = [("about".to_owned(), Value::from("one-more"))].into_iter().collect();
+    let many = add.call(&ctx, args).await.map(|a| a.text(0)).expect_err("too many").to_string();
+    assert!(many.contains("429") && many.contains("retract one to make room"), "{many}");
+    srv.shutdown().await;
 }
 
 /// A maintainer changes a level and hides a report, through the API and through `mek` as a person at a
@@ -4661,6 +4719,19 @@ async fn stranger_requests_on_test_backend() {
             let small = mek_server::requests::conformance::SMALL;
             mek_server::requests::conformance::run(&mek_server::requests::PgRequests::with_caps(pool, small)).await;
         }
+    }
+}
+
+/// Box runs kept for the next mek (mek#387): in memory and on Postgres.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_runs_on_test_backend() {
+    use mek_server::boxes::runs::{MemBoxRuns, conformance};
+    conformance::run(&MemBoxRuns::default()).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = &test_database().await {
+        test_migrator(Some(db)).up_all().await.expect("migrations");
+        let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+        conformance::run(&mek_server::boxes::PgBoxRuns::new(pool)).await;
     }
 }
 

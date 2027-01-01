@@ -96,7 +96,7 @@ set up ([Mail](#mail)): `on` for admins only, `open` for anyone ([Who can reach 
   sessions, a verified address, a changed password, two-factor on or off, new recovery codes and passkeys
   added or removed, with the network and the device's label; `GET /api/account/events` shows the latest
   100. Wrong passwords in a row are one entry, with their count and the first and last time, and the network if they
-  came from one (migration `000039_account_event_count`). A wrong password is written in the background after the
+  came from one (migration `000042_account_event_count`). A wrong password is written in the background after the
   answer, so the time it takes doesn't say whether the address has an account.
 - **A new browser**: a sign-in from a browser and system the account hasn't signed in from within 90 days
   mails the owner its label and network, but not the first sign-in within an hour of sign-up (decided by

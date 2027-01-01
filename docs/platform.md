@@ -360,10 +360,11 @@ other state.
   on the target `transfer/TENANT` with who did it, and the swap as the two changes of level it is
   (`trust.set` on each person, by the new owner). Neither is undone: the entries of the swap are refused an
   undo as the founding is, since the owner's level is changed by nobody.
-- **Rollback.** Migration `000030_trust_transfer` is a table only, which the version before ignores. That
-  version doesn't end a transfer when it lowers someone, so the offer is still listed as open when this
-  version returns. Accepting it is refused, by the levels (the owner is still `from`, `to` is still a
-  maintainer) and by the action log (no `trust.set` on `to` since the start), which that version writes too.
+- **Rollback.** Migration `000030_trust_transfer` is a table only, which the version before ignores. The
+  version before doesn't end a transfer when it lowers the person named, so after a rollback and a roll
+  forward that offer is still listed as open. It can't be accepted: accepting needs `from` to be the owner
+  and `to` a maintainer at that moment, and no `trust.set` on `to` in the action log since the start. The
+  version before writes that log too, so the lowering is in it, also when `to` is a maintainer again.
 - **Anyone else.** The routes answer a person who is neither the owner nor the named one with the same 403
   as every other refusal: nothing of the tenant, the transfer or the person.
 - Routes `GET|PUT|DELETE /api/owners/{owner}/transfer` and `POST .../transfer/accept`, the commands
