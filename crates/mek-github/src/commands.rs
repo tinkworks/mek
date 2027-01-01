@@ -100,8 +100,19 @@ const XWIN_CACHE: &str = ".cache/cargo-xwin";
 /// The fetch phase's cache a command's `prepare` gains from, beyond the crates: the directories it keeps, relative to
 /// the job's home, and the commands that fill them, which make its key. `None` when only cargo's own downloads.
 pub(crate) fn kept(prepare: &[Vec<String>]) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
-    let xwin = words(&["cargo", "xwin", "cache", "xwin"]);
-    prepare.contains(&xwin).then(|| (vec![XWIN_CACHE], vec![xwin]))
+    // The key is from the download alone, not from how it is guarded: another guard would miss every cache there is.
+    prepare.contains(&fetch_xwin()).then(|| (vec![XWIN_CACHE], vec![words(XWIN_FETCH)]))
+}
+
+/// What fills [`XWIN_CACHE`].
+const XWIN_FETCH: &[&str] = &["cargo", "xwin", "cache", "xwin"];
+
+/// [`XWIN_FETCH`], dropped and tried again when it crawls, as [`FETCH`] is: cargo-xwin 0.25.0 has no limit of its own.
+/// Without mek's copy it took 1,020 s and 1,000 s on tot (2026-12-30), and 1,064 s on simee.
+fn fetch_xwin() -> Vec<String> {
+    let mut argv = words(&["mek", "tool", "fetch-guard", "--"]);
+    argv.extend(words(XWIN_FETCH));
+    argv
 }
 
 /// Where a partitioned test's archive is in the job's home: the build writes it, each runner reads it
@@ -903,7 +914,7 @@ impl Options<'_> {
             prepare.insert(n.saturating_add(1), words(&["rustup", "target", "add", target]));
         }
         if xwin {
-            prepare.push(words(&["cargo", "xwin", "cache", "xwin"]));
+            prepare.push(fetch_xwin());
         }
         for workspace in &workspaces {
             prepare.extend(in_workspace(workspace));
@@ -929,7 +940,7 @@ impl Options<'_> {
         }
         if self.xwin()? {
             argv.insert(1, "xwin".to_owned());
-            let cache = words(&["cargo", "xwin", "cache", "xwin"]);
+            let cache = fetch_xwin();
             if !prepare.contains(&cache) {
                 prepare.push(cache);
             }
@@ -1243,8 +1254,10 @@ mod tests {
             cmd.argv.join(" "),
             "cargo xwin clippy --locked --offline --all-targets --workspace --no-default-features --target x86_64-pc-windows-msvc -- -D warnings"
         );
-        assert_eq!(cmd.prepare.last(), Some(&words(&["cargo", "xwin", "cache", "xwin"])));
-        assert_eq!(kept(&cmd.prepare).map(|(paths, _)| paths), Some(vec![XWIN_CACHE]), "the SDK is kept between machines");
+        assert_eq!(cmd.prepare.last().map(|argv| argv.join(" ")).as_deref(), Some("mek tool fetch-guard -- cargo xwin cache xwin"));
+        // The key comes from these words: another command here makes every repository download the SDK again.
+        let download = words(&["cargo", "xwin", "cache", "xwin"]);
+        assert_eq!(kept(&cmd.prepare), Some((vec![XWIN_CACHE], vec![download])), "the SDK is kept between machines");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
         let arm = run("lint", json!({"target": "aarch64-unknown-linux-gnu"})).expect("arm");
         assert!(arm.argv.starts_with(&words(&["cargo", "clippy"])));
@@ -1536,7 +1549,7 @@ mod tests {
         let prepare: Vec<String> = cmd.prepare.iter().map(|p| p.join(" ")).collect();
         assert_eq!(prepare.iter().filter(|p| p.starts_with("rustup target add")).count(), 2, "{prepare:?}");
         assert!(prepare.contains(&"rustup target add aarch64-apple-darwin".to_owned()));
-        assert!(prepare.contains(&"cargo xwin cache xwin".to_owned()));
+        assert!(prepare.contains(&"mek tool fetch-guard -- cargo xwin cache xwin".to_owned()));
         assert!(prepare.iter().any(|p| p.contains("--key desktop/Cargo.lock") && p.ends_with("desktop")), "{prepare:?}");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
         let text = cmd.argv.join(" ");
