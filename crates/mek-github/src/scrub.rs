@@ -1536,8 +1536,8 @@ mod tests {
 
     #[test]
     fn a_log_masked_in_place_keeps_every_other_byte_where_it_was() {
-        let log = b"\x1b[32mok\x1b[0m \xff caf\xc3\xa9\nenv API_KEY=hunter2 done\r\nlast";
-        let shown = b"\x1b[32mok\x1b[0m \xff caf\xc3\xa9\nenv API_KEY=******* done\r\nlast";
+        let log = b"\x1b[32mok\x1b[0m \xff a\xc3\xa9\nenv API_KEY=hunter2 done\r\nlast";
+        let shown = b"\x1b[32mok\x1b[0m \xff a\xc3\xa9\nenv API_KEY=******* done\r\nlast";
         assert_eq!(in_place(log).escape_ascii().to_string(), shown.escape_ascii().to_string());
         // What is invisible within a secret goes with it, and so does what no reader of the log would see.
         let log = "env API_KEY=hun\x1b[0mter\u{200b}2 ok\n\x1b]0;a title\x07seen\n";
