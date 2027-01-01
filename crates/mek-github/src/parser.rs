@@ -1,6 +1,6 @@
 //! The size limit of a parse. A syntax tree is many times larger than its text, by a factor that depends on the text,
 //! so a limit on bytes doesn't bound what a parse takes. `nagz()` and `a11yLint()` therefore parse in a process of their
-//! own, this same binary started as `mek __parse`, which ends itself once it holds more than [`MOST_MIB`]. What was being
+//! own, this same binary started as `mek __parse`, which ends itself once it holds more than `MOST_MIB`. What was being
 //! judged then has no answer, and its job says so and doesn't pass.
 //!
 //! The server sends the files and the process sends back the answer, with one question in between when nagz asks for a
