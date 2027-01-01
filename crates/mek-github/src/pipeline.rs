@@ -2748,7 +2748,10 @@ impl Context<'_> {
         if links.len() > crate::nagz::MAX_LINKS {
             return failed(format!("The merge has over {} symbolic links, more than mek follows.", crate::nagz::MAX_LINKS));
         }
+        // One parse at a time with `a11yLint()`'s, held until this one ends.
+        let turn = crate::rune_lint::turn().await;
         let work = tokio::task::spawn_blocking(move || -> Result<crate::nagz::Linted, String> {
+            let _turn = turn;
             // Every byte read for this call, held files read later too, counts towards one limit.
             let mut total = 0usize;
             let mut read = |wanted: &[(String, String)]| -> Result<Vec<Vec<u8>>, String> {

@@ -17,7 +17,7 @@ use rune_a11y_lint::{Names, read_files, rules};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 
 /// The linter mek links, one of a job's inputs: it has no release, so the commit says which. A test compares it with
 /// `Cargo.lock`'s.
@@ -27,9 +27,14 @@ const RUNE_A11Y: &str = "rune-a11y-lint 0.1.0 b530e694da4a7293e065baf666b47d4e0f
 const READS: &str = "1";
 
 /// The most files, the largest file and the most bytes mek reads for one call. mek's app is 44 files, 0.85 MB.
+///
+/// The total keeps the peak of densely written code near nagz's (`MAX_PARSED`), as the server has 1 GB: 622 MB at the
+/// worst of the shapes measured with 1.5 MiB (2 files of `a;a;a;`; 798 MB with 2 MiB). Release build of b530e694 on a
+/// Mac, 2027-01-01, `/usr/bin/time -l rune-a11y-lint`. It doesn't bound code whose cost grows faster than its length
+/// (above): only that a fork's isn't read does.
 const MAX_FILES: usize = 1_000;
 const MAX_FILE: usize = 1 << 20;
-const MAX_TOTAL: usize = 4 << 20;
+const MAX_TOTAL: usize = 3 << 19;
 
 /// How many files one pass of the mirror reads, so that the total is checked before much more than it is held.
 const AT_ONCE: usize = 16;
@@ -43,9 +48,23 @@ const TIME_LIMIT: Duration = Duration::from_mins(1);
 /// The rules' stack: the reader lets through code nested 2,000 levels deep. Only what is used takes memory.
 const STACK: usize = 1 << 26;
 
-/// The process's limit on parsing and judging: one at a time, whatever the number of runs. Held while the work runs,
-/// also after mek gave up on it.
-static CHECKING: Semaphore = Semaphore::const_new(1);
+/// The process's limit on parsing and judging, here and in `nagz()`, so that their memory peaks don't add: one at a
+/// time, whatever the number of runs. Held while the work runs, also after mek gave up on it.
+static PARSING: Semaphore = Semaphore::const_new(1);
+
+/// `nagz()`'s turn at [`PARSING`], to hold while it parses. A run of these rules can't be stopped, and nagz's check
+/// mustn't wait for one that doesn't end: after [`TIME_LIMIT`] it goes without.
+pub(crate) async fn turn() -> Option<SemaphorePermit<'static>> {
+    turn_of(&PARSING, TIME_LIMIT).await
+}
+
+async fn turn_of(limit: &'static Semaphore, wait: Duration) -> Option<SemaphorePermit<'static>> {
+    let permit = tokio::time::timeout(wait, limit.acquire()).await.ok().and_then(Result::ok);
+    if permit.is_none() {
+        tracing::warn!("nagz parses beside another parse that didn't end in time");
+    }
+    permit
+}
 
 /// The `root` option: a directory's path from the repository's root, or "" for all of it.
 pub(crate) fn root_option(fields: Option<&Map<String, Value>>) -> Result<String, String> {
@@ -147,7 +166,7 @@ fn read_and_lint(mirror: &Mirror, root: &str, wanted: &[(String, String)]) -> Re
             };
             total = total.saturating_add(bytes.len());
             if total > MAX_TOTAL {
-                return unchecked(format!("the `.rs` files are over {} MiB, the most mek reads for one call", MAX_TOTAL >> 20));
+                return unchecked(format!("the `.rs` files are over {} KiB, the most mek reads for one call", MAX_TOTAL >> 10));
             }
             let Ok(text) = String::from_utf8(bytes) else { return unchecked(format!("`{path}` isn't UTF-8 text")) };
             files.push((PathBuf::from(path), text));
@@ -178,7 +197,10 @@ async fn limited<T: Send + 'static>(
     match tokio::time::timeout(wait, answered).await {
         Ok(Ok(done)) => Ok(done),
         Ok(Err(_)) => Err("mek's lint run stopped"),
-        Err(_) => Err("the rules took too long on these files"),
+        Err(_) => {
+            tracing::warn!("a11yLint's rules passed the time limit: they keep the parsing slot until they end");
+            Err("the rules took too long on these files")
+        }
     }
 }
 
@@ -226,7 +248,7 @@ impl Context<'_> {
             } else if wanted.len() > MAX_FILES {
                 unchecked(format!("there are over {MAX_FILES} `.rs` files, the most mek reads for one call"))
             } else {
-                limited(&CHECKING, TIME_LIMIT, move || read_and_lint(&mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
+                limited(&PARSING, TIME_LIMIT, move || read_and_lint(&mirror, &root, &wanted)).await.unwrap_or_else(unchecked)
             }
         } else {
             neutral("No mirror", &["mek keeps no mirror of this repository, and doesn't read its files one by one.".to_owned()])
@@ -321,6 +343,7 @@ mod tests {
         let slow = limited(&ONE, TIME_LIMIT, move || ended.recv().is_ok()).await;
         assert_eq!(slow, Err("the rules took too long on these files"));
         assert_eq!(limited(&ONE, TIME_LIMIT, || true).await, Err("mek is still busy with another call's files"));
+        assert!(turn_of(&ONE, TIME_LIMIT).await.is_none(), "nagz goes without");
         end.send(()).expect("the work still waits");
         let permit = ONE.acquire().await.expect("the work ends and gives it back");
         drop(permit);
