@@ -32,6 +32,8 @@ pub(crate) const MAX_ANSWER: usize = 2 << 20;
 /// 4.3 MB on 2026-12-18 (`gh api repos/auto-mobile-oss/simee/git/trees/<tree>?recursive=1 | wc -c`). Only
 /// [`InstallationApi::tree_entries`] may read more than [`MAX_ANSWER`].
 pub(crate) const MAX_TREE: usize = 48 << 20;
+/// The most files mek takes from such a listing, as `mek_git` does from the mirror's.
+const MAX_LISTED: usize = 100_000;
 
 /// The longest mek waits for a rate limit to end before it gives up on a pull request ("not judged"). GitHub's
 /// limit is hourly, so a wait can be minutes: on 2026-12-19 12:25 UTC it was 218 s, and 60 s gave up on every
@@ -96,6 +98,9 @@ pub enum Error {
     NotMerged,
     #[error("runs: {0}")]
     Runs(mek_runs::Error),
+    /// The listing of a commit's files, or of a change's, is longer than mek reads. It is as long the next time.
+    #[error("couldn't check: {0}")]
+    TooManyFiles(String),
     /// The mirror's git failed, or couldn't run.
     #[error("mirror: {0}")]
     Mirror(mek_git::Error),
@@ -112,7 +117,7 @@ impl Error {
             Error::Runs(error) => matches!(error, mek_runs::Error::Store(_)),
             // A fetch that failed is most often the network; the others won't change by waiting.
             Error::Mirror(error) => matches!(error, mek_git::Error::Git { .. }),
-            Error::Answer { .. } | Error::Key => false,
+            Error::Answer { .. } | Error::Key | Error::TooManyFiles(_) => false,
         }
     }
 }
@@ -1623,8 +1628,8 @@ impl InstallationApi<'_> {
         let path = format!("/repos/{}/git/trees/{at}?recursive=1", self.repository);
         let token = self.fresh(Tokens::MARGIN_MS).await?;
         let answer: Answer = read(what, &self.counted().call_up_to(what, Method::GET, &path, &token, false, None, MAX_TREE).await?)?;
-        if answer.truncated || answer.tree.len() > 100_000 {
-            return Err(Error::Answer { what });
+        if answer.truncated || answer.tree.len() > MAX_LISTED {
+            return Err(Error::TooManyFiles(format!("the tree has more than {MAX_LISTED} files, or more than GitHub lists in one answer")));
         }
         let mut entries = Vec::new();
         for entry in answer.tree {

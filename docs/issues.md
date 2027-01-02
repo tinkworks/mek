@@ -116,6 +116,10 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
   GitHub set, and doesn't copy them to `own`.
 - **Claims aren't stored again.** `mek_agent_claim` will hold `gh-42` or `42` with its time limit. Today's name,
   `issue-42`, means GitHub's: the server reads it as `gh-42`, so that two agents can't hold one issue by two names.
+  For one release `gh-42` is still kept as `issue-42` and shown as `gh-42`, so that the version before, after a
+  rollback, sees who holds it. A claim or an event kept as `gh-42` from before is still found as that issue.
+  The limit: against a rolled-back server, a claim renewed or released as `gh-42` is refused and another can take
+  `gh-42`, until it lapses.
   `pull-42`, in the events of reviews, stays GitHub's too. "Ready" is open, with every blocker closed and no claim in force.
 - **History is the action log.** Each write adds its `mek_action` row in the same transaction: who, for whom,
   under which grant, and how to undo it. An undo holds 4,096 bytes and a body more, so a text edit's undo names
@@ -279,7 +283,7 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 
 - The issue store with GitHub's issues and mek's own fields (`crates/mek-issues`, migration `000041_issues`), its
   import and its two routes.
-- Requests: sending, limits, keeping them for good, and the maintainers' route for the newest 100
+- Requests: sending, limits, keeping them for good, the maintainers' route, and deleting and restoring
   ([requests.md](requests.md)).
 - Agents' claims and events (`crates/mek-agents`, migration `000038_agents`).
 
@@ -295,12 +299,17 @@ One pull request each, in this order. Each works without the ones after it.
      can answer `full` while it shows few.
    - The trigger stays: deleting a request never removes a row, so it also keeps a mistake in later code from doing it.
      The down migration drops it and its function.
-2. The maintainers' route, paged, so that every kept request can be read; deleting one, those picked, those older than a
-   date, or all, which hides them; restoring; and the limit of deleted ones. Until then a full repository stays full. A rollback to step 1 shows
+2. (Built, migration `000052_requests_deleted`, [requests.md](requests.md#deleting-them).) The maintainers' route, paged, so that every kept request can be read; deleting one, those picked, those older than a
+   date, or all, which hides them; restoring; and the limit of deleted ones. A rollback to step 1 shows
    maintainers the deleted ones again, and counts them, so it can answer `full`, until mek goes forward.
-   Removing a request for a secret or a legal demand is part of this step, as the sender is told to ask for it.
-3. `gh-12` for GitHub's issues and pull requests, and its milestones, in the CLI, the routes, the app's addresses,
-   agents' claims and the `/runs/` page. The app's screens have it already for issues and pull requests.
+
+   And (built, migration `000053_requests_removed`) mek's operators reading and restoring deleted ones, and removing a
+   request's text for a secret or a legal demand ([requests.md](requests.md#removing-a-requests-text)).
+3. (Built.) `gh-12` for GitHub's issues and pull requests, and its milestones, in the CLI, the routes, the app's
+   addresses, agents' claims and the `/runs/` page. A bare number is still read as GitHub's everywhere. Not changed:
+   the `/repos/…` routes, which are GitHub's own shape; the numbers in JSON (`--json`, the app's API, a review's
+   `pull`); what mek writes to GitHub, where `#12` is GitHub's; the action log's `owner/name#12`; and the commands
+   that aren't built.
 4. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 9.
 5. Writes to mek's own fields (blockers, route, decisions), with links in their table.
 6. Working out who is outside, and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.

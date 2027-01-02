@@ -384,27 +384,76 @@ impl Judge {
             }
         }
 
-        let running = tokio::time::timeout(self.limit, self.running.clone().acquire_owned()).await;
-        let Ok(Ok(running)) = running else { return Err(Error::Busy) };
-        let (answer, answered) = oneshot::channel();
         let compare = self.compare.clone();
         let (allow_duplicate, warn) = (options.allow_duplicate.clone(), options.warn.clone());
-        // Not tokio's blocking threads: at shutdown it waits for those, and this one may have long to go.
-        let started = std::thread::Builder::new().name("judge".to_owned()).spawn(move || {
-            let _running = running;
-            let _ = answer.send(compare(&old, &new, &allow_duplicate, &warn));
-        });
-        if started.is_err() {
-            return Err(Error::Busy);
+        match alone(&self.running, self.limit, move || compare(&old, &new, &allow_duplicate, &warn)).await {
+            Ok(report) => Ok(verdict(report)),
+            Err(Halted::Busy) => Err(Error::Busy),
+            Err(Halted::Crashed) => cannot("Could not be judged", &format!("mek's judge crashed on the {what}.")),
+            Err(Halted::Slow) => cannot("Too slow to judge", &format!("Judging the {what} took over {} s.", self.limit.as_secs())),
         }
-        match tokio::time::timeout(self.limit, answered).await {
-            Ok(Ok(report)) => Ok(verdict(report)),
-            Ok(Err(_)) => {
-                let why = format!("mek's judge crashed on the {what}.");
-                cannot("Could not be judged", &why)
+    }
+
+    /// lock-rules' `stale`: where `lock`, the lockfile at `path`, is out of step with `root`, the root `Cargo.lock`. Within
+    /// the limits of a comparison, and in its turn.
+    pub(crate) async fn stale(&self, path: &str, lock: String, root: String) -> Result<Verdict, Error> {
+        let cannot = |title: &str, why: String| Ok(Verdict::new(Conclusion::Failure, title, why));
+        for (text, name) in [(&lock, path), (&root, "Cargo.lock")] {
+            if let Some(line) = not_cargos(text) {
+                let why = format!("Line {line} of `{name}` isn't one that Cargo writes in version 3 or 4, so mek doesn't read the file.");
+                return cannot("Can't be compared", why);
             }
-            Err(_) => cannot("Too slow to judge", &format!("Judging the {what} took over {} s.", self.limit.as_secs())),
         }
+        let compared = move || {
+            let (lock, root) = (Lock::parse(&lock)?, Lock::parse(&root)?);
+            lock_rules::stale(&lock, &root, "Cargo.lock")
+        };
+        match alone(&self.running, self.limit, compared).await {
+            Ok(Ok(found)) if found.problems.is_empty() => Ok(Verdict::new(
+                Conclusion::Success,
+                format!("`{path}` in step"),
+                format!("The {} crates of ours that both lockfiles have are in step.", found.shared),
+            )),
+            Ok(Ok(found)) => cannot(&format!("`{path}` out of step"), findings(&[("Out of step with `Cargo.lock`", &found.problems)])),
+            Ok(Err(error)) => cannot("Can't be compared", format!("lock-rules: {error}")),
+            Err(Halted::Busy) => Err(Error::Busy),
+            Err(Halted::Crashed) => cannot("Can't be compared", format!("mek's judge crashed on `{path}`.")),
+            Err(Halted::Slow) => cannot("Too slow to compare", format!("Comparing `{path}` took over {} s.", self.limit.as_secs())),
+        }
+    }
+}
+
+/// Why [`alone`] has no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Halted {
+    /// Its turn didn't come within the limit.
+    Busy,
+    Crashed,
+    /// It took longer than the limit, and may go on.
+    Slow,
+}
+
+/// Does `work` on a thread of its own, in the turn that `running` gives, and waits for it no longer than `limit`. The turn
+/// is held until the work ends, also after nobody waits for it: one at a time may use the CPU.
+pub(crate) async fn alone<T: Send + 'static>(
+    running: &Arc<Semaphore>,
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Halted> {
+    let Ok(Ok(turn)) = tokio::time::timeout(limit, running.clone().acquire_owned()).await else { return Err(Halted::Busy) };
+    let (answer, answered) = oneshot::channel();
+    // Not tokio's blocking threads: at shutdown it waits for those, and this one may have long to go.
+    let started = std::thread::Builder::new().name("judge".to_owned()).spawn(move || {
+        let _turn = turn;
+        let _ = answer.send(work());
+    });
+    if started.is_err() {
+        return Err(Halted::Busy);
+    }
+    match tokio::time::timeout(limit, answered).await {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(_)) => Err(Halted::Crashed),
+        Err(_) => Err(Halted::Slow),
     }
 }
 
@@ -912,6 +961,31 @@ mod tests {
         assert_eq!(judged(&judge, text("# a"), text("# b")).await.conclusion, Conclusion::Failure);
         // It let go of the CPU, so the next one is judged.
         assert_eq!(judged(&judge, text("# a"), text("# b")).await.conclusion, Conclusion::Failure);
+    }
+
+    #[tokio::test]
+    async fn stale_reads_only_what_cargo_writes() {
+        let (judge, root) = (Judge::new(), lockfile(&[]));
+        let verdict = judge.stale("b/Cargo.lock", root.clone(), root.clone()).await.expect("not busy");
+        assert_eq!((verdict.conclusion, verdict.title.as_str()), (Conclusion::Success, "`b/Cargo.lock` in step"));
+        for (lock, root, name) in
+            [(format!("{root}x = [1]\n"), root.clone(), "`b/Cargo.lock`"), (root.clone(), format!("{root}x = [1]\n"), "`Cargo.lock`")]
+        {
+            let verdict = judge.stale("b/Cargo.lock", lock, root).await.expect("not busy");
+            assert_eq!((verdict.conclusion, verdict.title.as_str()), (Conclusion::Failure, "Can't be compared"));
+            assert!(verdict.summary.contains(name), "{}", verdict.summary);
+        }
+    }
+
+    #[tokio::test]
+    async fn work_past_its_limit_has_no_answer_and_keeps_its_turn() {
+        let (running, limit) = (Arc::new(Semaphore::new(1)), Duration::from_millis(20));
+        let (release, released) = mpsc::channel::<()>();
+        assert_eq!(alone(&running, limit, move || released.recv().is_ok()).await, Err(Halted::Slow));
+        assert_eq!(alone(&running, limit, || ()).await, Err(Halted::Busy));
+        release.send(()).expect("it still waits");
+        assert_eq!(alone(&running, LONG, || 1).await, Ok(1));
+        assert_eq!(alone(&running, LONG, || panic!("on purpose")).await, Err::<(), _>(Halted::Crashed));
     }
 
     /// A comparison that takes too long is red, and until it ends no second one starts beside it.

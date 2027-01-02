@@ -5,7 +5,7 @@
 //! Titles and descriptions are passed on as data, and nothing here acts on them.
 #![deny(clippy::arithmetic_side_effects)]
 
-use crate::pulls_api::{asked, bad, number, read, reads, refuse, why};
+use crate::pulls_api::{asked, bad, read, reads, refuse, why};
 use crate::read_api::SignedIn;
 use crate::state::AppState;
 use axum::extract::{Path, RawQuery, State};
@@ -59,7 +59,7 @@ pub(crate) async fn milestone(
         Err(why) => return bad(why),
     };
     read(&state, async {
-        let number = number(&milestone).ok_or_else(missing)?;
+        let number = wire::github_number(&milestone).ok_or_else(missing)?;
         let detail = reads(&state)?.milestone(&format!("{owner}/{repo}"), number, open, page).await;
         Ok(wire::MilestoneDetail::clone(&*detail.map_err(|refused| said(&refused))?))
     })

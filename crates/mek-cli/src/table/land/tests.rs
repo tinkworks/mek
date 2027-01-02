@@ -111,7 +111,7 @@ async fn pr_land_lands_nothing_if_one_layer_is_red() {
     let view = stack_of(&answer);
     assert!(!view.landed && view.layers.iter().all(|l| l.merged.is_none()));
     assert_eq!((view.verdict, answer.exit()), (Verdict::Red, 1));
-    assert!(view.note.as_deref().is_some_and(|n| n.contains("nothing landed: #3")), "{:?}", view.note);
+    assert!(view.note.as_deref().is_some_and(|n| n.contains("nothing landed: gh-3")), "{:?}", view.note);
     assert!(lock(&changes).iter().all(|c| c.starts_with("checks")), "nothing changed");
 }
 
@@ -133,7 +133,7 @@ async fn a_landing_that_fails_above_the_first_says_what_landed_and_where_the_lay
     let merged: Vec<bool> = view.layers.iter().map(|l| l.merged.is_some()).collect();
     assert_eq!((merged, view.verdict), (vec![true, false, false], Verdict::Red));
     let note = view.note.as_deref().unwrap_or_default();
-    assert!(note.starts_with("#1 landed; #2 didn't") && note.contains("It is on main now."), "{note}");
+    assert!(note.starts_with("gh-1 landed; gh-2 didn't") && note.contains("It is on main now."), "{note}");
     assert!(note.contains("its next push to main checks it"), "#1 named #2 as next, so main's CI skipped it: {note}");
     let asked = lock(&changes).clone();
     assert!(!asked.iter().any(|c| c.starts_with("retarget 3") || c.starts_with("land 3")), "#3 is left alone: {asked:?}");
@@ -147,7 +147,7 @@ async fn a_failed_landing_says_what_landed_and_is_red() {
     let (answer, sleeps) = call("pr_land", 3, script).await;
     let view = stack_of(&answer);
     assert_eq!((view.verdict, view.landed), (Verdict::Red, false));
-    assert!(view.note.as_deref().is_some_and(|n| n.starts_with("nothing landed; #1 didn't")), "{:?}", view.note);
+    assert!(view.note.as_deref().is_some_and(|n| n.starts_with("nothing landed; gh-1 didn't")), "{:?}", view.note);
     assert_eq!(sleeps.len(), 0, "only a 405 is asked again");
 }
 
@@ -157,7 +157,7 @@ async fn a_rule_of_the_branch_stops_a_layer_once_it_is_there() {
     let changes = script.changes.clone();
     let (answer, _) = call("pr_land", 3, script).await;
     let note = stack_of(&answer).note.clone().unwrap_or_default();
-    assert!(note.starts_with("#1 landed; #2 didn't: a rule of the branch it lands on blocks it"), "{note}");
+    assert!(note.starts_with("gh-1 landed; gh-2 didn't: a rule of the branch it lands on blocks it"), "{note}");
     assert!(!lock(&changes).iter().any(|c| c.starts_with("land 2") || c.ends_with("3 main")), "no merge is asked for");
 }
 

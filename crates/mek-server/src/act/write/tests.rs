@@ -149,8 +149,8 @@ async fn only_a_configured_repository_and_a_request_that_reads_reach_github() {
         }
     }
     for (path, body) in every() {
-        for number in ["0", "-1", "x", "1%3Fa=b"] {
-            let path = path.replace("/pulls/1/", &format!("/pulls/{number}/"));
+        for number in ["0", "gh-0", "-1", "x", "gh-x", "1%3Fa=b"] {
+            let path = path.replace("/pulls/gh-1/", &format!("/pulls/{number}/"));
             assert_eq!(w.post(&path, &body).await.status, StatusCode::NOT_FOUND, "{path}");
         }
         let mut more = body.clone();

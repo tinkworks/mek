@@ -127,8 +127,8 @@ impl Page {
             return Page::Repositories;
         }
         let repo = format!("{owner}/{repo}");
-        // As the server reads one: digits alone, from 1.
-        let pull = |text: &str| text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse::<u64>().ok()).flatten().filter(|n| *n > 0);
+        // As the server reads one: `gh-12`, or the bare number of an address made before (docs/issues.md, "Numbers").
+        let pull = wire::github_number;
         let closed = query.split('&').any(|p| p == "state=closed");
         match rest {
             ["issues"] => Page::Issues { repo, closed },
@@ -164,9 +164,9 @@ impl Page {
         let state = |closed: &bool| if *closed { "?state=closed" } else { "" };
         match self {
             Page::Issues { repo, closed } => format!("{BASE}/{repo}/issues{}", state(closed)),
-            Page::Issue { repo, number } => format!("{BASE}/{repo}/issues/{number}"),
+            Page::Issue { repo, number } => format!("{BASE}/{repo}/issues/gh-{number}"),
             Page::Milestones { repo, closed } => format!("{BASE}/{repo}/milestones{}", state(closed)),
-            Page::Milestone { repo, number, closed } => format!("{BASE}/{repo}/milestones/{number}{}", state(closed)),
+            Page::Milestone { repo, number, closed } => format!("{BASE}/{repo}/milestones/gh-{number}{}", state(closed)),
             Page::Repositories => format!("{BASE}/"),
             // Ends in a word of ours: the server takes a last segment with a dot for a file's name.
             Page::Runs { repo } => format!("{BASE}/{repo}/runs"),
@@ -174,14 +174,14 @@ impl Page {
             Page::Log { repo, run, job } => format!("{BASE}/{repo}/runs/{run}/jobs/{job}"),
             Page::Pulls { repo, closed: false } => format!("{BASE}/{repo}/pulls"),
             Page::Pulls { repo, closed: true } => format!("{BASE}/{repo}/pulls?state=closed"),
-            Page::Pull { repo, number } => format!("{BASE}/{repo}/pulls/{number}"),
-            Page::Checks { repo, number } => format!("{BASE}/{repo}/pulls/{number}/checks"),
-            Page::Stack { repo, number } => format!("{BASE}/{repo}/pulls/{number}/stack"),
-            Page::Files { repo, number } => format!("{BASE}/{repo}/pulls/{number}/files"),
+            Page::Pull { repo, number } => format!("{BASE}/{repo}/pulls/gh-{number}"),
+            Page::Checks { repo, number } => format!("{BASE}/{repo}/pulls/gh-{number}/checks"),
+            Page::Stack { repo, number } => format!("{BASE}/{repo}/pulls/gh-{number}/stack"),
+            Page::Files { repo, number } => format!("{BASE}/{repo}/pulls/gh-{number}/files"),
             Page::Diff { repo, number, path, page } => {
-                format!("{BASE}/{repo}/pulls/{number}/diff?path={}&page={page}", wire::encoded(path))
+                format!("{BASE}/{repo}/pulls/gh-{number}/diff?path={}&page={page}", wire::encoded(path))
             }
-            Page::Conversation { repo, number } => format!("{BASE}/{repo}/pulls/{number}/conversation"),
+            Page::Conversation { repo, number } => format!("{BASE}/{repo}/pulls/gh-{number}/conversation"),
             Page::Code { repo, at, view } => code::url(BASE, repo, at.as_deref(), view),
         }
     }

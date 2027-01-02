@@ -52,12 +52,16 @@ impl Sender {
     pub(super) async fn send(&self, number: u64, key: &LocalKey, receipt: &[u8]) -> Result<(), String> {
         let signature = HeaderValue::try_from(key.pull_signature(number, receipt)).map_err(|e| e.to_string())?;
         let headers = [(AUTHORIZATION, self.auth.clone()), (HeaderName::from_static(PULL_SIGNATURE), signature)];
-        let url = format!("{}{}/pulls/{number}", self.server, self.path);
-        let answer = self
-            .http
-            .send(Method::POST, &url, &headers, Some(receipt.to_vec().into()))
-            .await
-            .map_err(|_| format!("{} didn't answer", self.server))?;
+        let post = async |pull: String| {
+            let url = format!("{}{}/pulls/{pull}", self.server, self.path);
+            let answer = self.http.send(Method::POST, &url, &headers, Some(receipt.to_vec().into())).await;
+            answer.map_err(|_| format!("{} didn't answer", self.server))
+        };
+        let mut answer = post(format!("gh-{number}")).await?;
+        // A mek from before `gh-`, as after a deploy rolled back, reads the bare number alone and answers 400.
+        if answer.status == StatusCode::BAD_REQUEST {
+            answer = post(number.to_string()).await?;
+        }
         if answer.status.is_success() { Ok(()) } else { Err(self.refusal(key, answer.status, &answer.body)) }
     }
 
@@ -116,6 +120,21 @@ mod tests {
         ] {
             assert!(refused(&terms, &key).is_some_and(|said| said.contains(why)), "{why}");
         }
+    }
+
+    /// A server from before `gh-` answers 400 to it, and takes the bare number.
+    #[tokio::test]
+    async fn an_older_server_is_sent_the_bare_number() {
+        use mek_cli::fake::{FakeServer, Reply};
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a key");
+        let key = LocalKey::from_pkcs8(pkcs8.as_ref()).expect("a key");
+        let server = FakeServer::start(|request, _| Reply::status(if request.path.ends_with("/pulls/7") { 200 } else { 400 })).await;
+        let http = HttpClient::new(ClientOptions::default()).expect("a client");
+        let address = format!("http://{}", server.address);
+        let sender = Sender { http, server: address, path: "/daemon/local/o/r".to_owned(), auth: HeaderValue::from_static("Bearer t") };
+        assert_eq!(sender.send(7, &key, b"receipt").await, Ok(()));
+        let asked: Vec<String> = server.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(asked, ["/daemon/local/o/r/pulls/gh-7", "/daemon/local/o/r/pulls/7"]);
     }
 
     #[tokio::test]

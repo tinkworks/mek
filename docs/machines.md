@@ -682,7 +682,8 @@ name and the manifest have the rest, and much of that again:
 
 - **The repository's cargo configuration** can change what is compiled without cargo or the manifest seeing it: a changed file of a vendored
   source (`[source]`, `paths`) compiles nothing again, `include` reads files of any name, and a build script may read a file that `[env]` names. So only keys known to be harmless
-  may be in it, without a path in their values (`apps/mek/src/cmd/job/harmless.rs`). Any other key means no set, neither saved nor taken, and the log names it.
+  may be in it, without a path in their values (`apps/mek/src/cmd/job/harmless.rs`). Any other key means no set, neither saved nor taken, and the log names it. So does a link in place of `.cargo` or of a file that counts:
+  git's id of a link doesn't tell what is read through it.
 - **The image's digest isn't a line:** each deploy of mek builds the image anew under a tag of its own, so main would compile again after every deploy. What is in
   the image and matters here is in `image`, `system` and `compiler`.
 - **Another `Cargo.lock`:** `lock` is a line of its own, so taking main's newest set for another lockfile would change who takes a set and not what is stored. It is a
@@ -722,7 +723,7 @@ same `-E`, and `cargo clippy --workspace --all-targets --profile ci`, without an
 | erk, test | 34 MB | 25.5 to 25.7 s | 0.2 s | 11.6 to 11.7 s | 0 |
 | spectra's `desktop`, test | 441 MB | 146 to 149 s | 5.5 to 6.8 s | 40.5 to 41.3 s | 0 |
 
-Not measured: a machine of mek's.
+Not measured, and not proven: a machine of mek's. The jobs ran in tests alone, with the real cargo and a fake machine provider.
 
 ### The remote cache
 

@@ -55,7 +55,7 @@ async fn what_isnt_served_says_so_and_a_person_only_operation_refuses_an_agent()
         let mut arguments = Map::new();
         for p in o.params.iter().filter(|p| p.need == Need::Always) {
             let value = match p.kind {
-                Kind::Number | Kind::Seconds => json!(1),
+                Kind::Number | Kind::GitHub | Kind::Seconds => json!(1),
                 Kind::Switch => json!(true),
                 Kind::Commit => json!("a".repeat(40)),
                 Kind::Text | Kind::Repository => json!("a/b"),
@@ -70,6 +70,19 @@ async fn what_isnt_served_says_so_and_a_person_only_operation_refuses_an_agent()
             let refused = o.call(&agent, arguments).await.expect_err("an agent");
             assert!(refused.to_string().contains("a person's credential"), "{}: {refused}", o.tool());
         }
+    }
+}
+
+#[test]
+fn a_githubs_number_is_gh_12_or_the_12_of_before() {
+    for text in ["gh-12", "12"] {
+        assert_eq!(Kind::GitHub.read(text), Ok(json!(12)), "{text}");
+        assert_eq!(Kind::GitHub.check(&json!(text)), Ok(()), "{text}");
+        assert_eq!(Params(params(json!({"number": text}))).number("number"), Some(12), "{text}");
+    }
+    assert_eq!(Kind::GitHub.check(&json!(12)), Ok(()));
+    for bad in [json!(0), json!("gh-0"), json!("GH-12"), json!("#12"), json!(true)] {
+        assert_eq!(Kind::GitHub.check(&bad), Err("not a number of GitHub's, as gh-12".to_owned()), "{bad}");
     }
 }
 
@@ -307,14 +320,14 @@ async fn a_tool_gets_less_and_what_it_gets_is_what_matters() {
 #[tokio::test]
 async fn checks_have_one_verdict() {
     for (checks, exit, start) in [
-        (vec![State::Passed, State::Skipped], 0, "green: #3 A title, at bbbbbbb\n\nSTATE"),
-        (vec![State::Skipped], 8, "none: #3 A title, at bbbbbbb\n  Nothing is running, so waiting may not help.\n\nSTATE"),
+        (vec![State::Passed, State::Skipped], 0, "green: gh-3 A title, at bbbbbbb\n\nSTATE"),
+        (vec![State::Skipped], 8, "none: gh-3 A title, at bbbbbbb\n  Nothing is running, so waiting may not help.\n\nSTATE"),
         (vec![State::Passed, State::Failed, State::Running], 1, "red: "),
         (vec![State::Running], 8, "pending: "),
         (
             vec![],
             8,
-            "none: #3 A title, at bbbbbbb\n  Nothing is running, so waiting may not help.\n\nNo check has been posted on this commit.\n",
+            "none: gh-3 A title, at bbbbbbb\n  Nothing is running, so waiting may not help.\n\nNo check has been posted on this commit.\n",
         ),
     ] {
         let answer = call("pr_checks", json!({"number": 3}), Script { checks, ..Default::default() }).await.expect("checks");
@@ -332,7 +345,7 @@ async fn checks_that_are_still_to_come_are_named_and_whether_waiting_helps() {
     let green = || Script { checks: vec![State::Passed], ..Default::default() };
     let (useless, unclear) =
         ("  Waiting alone won't make it green: somebody has to act.\n", "  Nothing is running, so waiting may not help.\n");
-    let head = "pending: #3 A title, at bbbbbbb\n";
+    let head = "pending: gh-3 A title, at bbbbbbb\n";
     for (script, exit, waiting, start) in [
         (Script { unfinished: names(&["CI", "Docs"]), ..green() }, 8, json!("helps"), format!("{head}  Not finished: CI, Docs\n\nSTATE")),
         (Script { checks: vec![State::Passed, State::Running], ..Default::default() }, 8, json!("helps"), format!("{head}\nSTATE")),
@@ -370,13 +383,13 @@ async fn checks_that_are_still_to_come_are_named_and_whether_waiting_helps() {
         ),
         (Script { skipped: names(&["ci"]), ..green() }, 8, json!("useless"), format!("{head}  Required, but skipped: ci\n{useless}\nSTATE")),
         (Script { missing: names(&["ci"]), ..green() }, 8, json!("unclear"), format!("{head}  Required, and not there: ci\n{unclear}\nSTATE")),
-        (Script::default(), 8, json!("unclear"), format!("none: #3 A title, at bbbbbbb\n{unclear}\nNo check")),
+        (Script::default(), 8, json!("unclear"), format!("none: gh-3 A title, at bbbbbbb\n{unclear}\nNo check")),
         (Script { missing: names(&["ci"]), checks: vec![State::Failed], ..Default::default() }, 1, Value::Null, "red: ".into()),
         (
             Script { unknown: unseen(), ..green() },
             0,
             Value::Null,
-            "green, as far as mek can see: #3 A title, at bbbbbbb\n  mek can't tell which checks are required: git.example.com doesn't let this token do that\n"
+            "green, as far as mek can see: gh-3 A title, at bbbbbbb\n  mek can't tell which checks are required: git.example.com doesn't let this token do that\n"
                 .into(),
         ),
         (Script { unknown: unseen(), missing: names(&["ci"]), ..green() }, 8, json!("unclear"), "pending, as far as mek can see: ".into()),

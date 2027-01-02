@@ -8,6 +8,7 @@ const APP_KEY: &str = "MEK_GITHUB_APP_KEY";
 const WEBHOOK_SECRET: &str = "MEK_GITHUB_WEBHOOK_SECRET";
 const REPOSITORIES: &str = "MEK_GITHUB_REPOSITORIES";
 const API: &str = "MEK_GITHUB_API";
+const CHECKS: &str = "MEK_CHECKS";
 
 // The error for a short webhook secret says "at least 20 characters long".
 const _: () = assert!(MIN_SECRET == 20);
@@ -61,6 +62,7 @@ pub struct Settings {
     pub(crate) webhook_secret: WebhookSecret,
     pub(crate) repositories: Vec<Repository>,
     pub(crate) api: String,
+    pub(crate) checks: bool,
 }
 
 impl Settings {
@@ -91,7 +93,14 @@ impl Settings {
                 .collect::<Option<_>>()
                 .ok_or(SettingsError::Bad(REPOSITORIES, "a list of owner/name, separated by commas"))?,
             api: api_url(&api).ok_or(SettingsError::Bad(API, "an https URL"))?,
+            checks: get(CHECKS).is_none_or(|v| v != "off"),
         }))
+    }
+
+    /// Whether mek judges changes: not with `MEK_CHECKS=off`, when another CI does. The mirrors and the record of
+    /// main's Actions runs go on.
+    pub fn checks(&self) -> bool {
+        self.checks
     }
 
     /// The repositories mek looks at.
@@ -128,6 +137,11 @@ mod tests {
         assert_eq!(settings.api, "https://api.github.com");
         let enterprise: Vec<_> = all.into_iter().chain([(API, "https://github.example.com/api/v3/")]).collect();
         assert_eq!(read(&enterprise).expect("complete").expect("on").api, "https://github.example.com/api/v3");
+        assert!(settings.checks(), "checks are on unless turned off");
+        for (value, on) in [("off", false), (" off ", false), ("on", true), ("", true)] {
+            let with: Vec<_> = all.into_iter().chain([(CHECKS, value)]).collect();
+            assert_eq!(read(&with).expect("complete").expect("on").checks(), on, "{value:?}");
+        }
         for missing in all.iter().map(|(name, _)| *name) {
             let rest: Vec<_> = all.iter().copied().filter(|(name, _)| *name != missing).collect();
             assert_eq!(read(&rest).expect_err(missing).to_string().split(' ').next(), Some(missing));

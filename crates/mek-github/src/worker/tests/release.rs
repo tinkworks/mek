@@ -108,3 +108,13 @@ async fn a_nul_in_what_a_manifest_says_fails_the_job_not_the_run() {
     assert_eq!(conclusion, "failure", "{said}");
     assert!(said.contains("Can't decide") && said.contains("1.0\u{fffd}"), "{said}");
 }
+
+#[tokio::test]
+async fn a_release_is_not_decided_from_a_manifest_over_a_limit() {
+    let app = app("1.1.0", Some(NOTES));
+    let keys: String = (0..17_000).map(|n| format!("k{n}=1\n")).collect();
+    app.github.file_at(&sha(9), "Cargo.toml", &format!("{}[k]\n{keys}", manifest("1.1.0")));
+    let (conclusion, said) = judged(&app).await;
+    assert_eq!(conclusion, "failure", "{said}");
+    assert!(said.contains("Can't decide") && said.contains("`Cargo.toml` is over what mek reads of it"), "{said}");
+}

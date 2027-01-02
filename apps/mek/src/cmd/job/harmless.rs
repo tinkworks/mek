@@ -14,7 +14,9 @@ pub(super) fn check(config: &str) -> Result<(), String> {
             "profile" => true,
             "build" => each(value, |key, value| match key {
                 "incremental" | "jobs" => true,
-                "rustflags" | "target" => flags(value),
+                "rustflags" => flags(value),
+                // A triple, and no file that describes one.
+                "target" => flags(value) && !value.to_string().contains(".json"),
                 _ => false,
             }),
             "target" => each(value, |_, target| {
@@ -94,6 +96,7 @@ mod tests {
             "[build]\nrustflags = [\"@flags\"]\n",
             "[build]\nrustc-wrapper = \"wrapper\"\n",
             "[build]\ntarget = \"targets/mine.json\"\n",
+            "[build]\ntarget = [\"mine.json\"]\n",
             "[target.x86_64-unknown-linux-gnu]\nlinker = \"scripts/cc.sh\"\n",
             "[target.x86_64-unknown-linux-gnu.foo]\nrustc-link-lib = [\"foo\"]\n",
             "[unstable]\nx = true\n",

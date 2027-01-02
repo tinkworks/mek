@@ -180,12 +180,11 @@ fn files(src: &Path) -> anyhow::Result<Files> {
                 continue;
             }
             let Some(name) = path.strip_prefix(src).ok().and_then(Path::to_str) else { continue };
-            let Some(line) = counts(name) else { continue };
-            let content = if kind.is_symlink() {
-                std::fs::read_link(&path)?.to_str().context("a link that isn't text")?.as_bytes().to_vec()
-            } else {
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
-            };
+            let line = counts(name);
+            // Git names a link by where it goes, so what is read through it could change unseen.
+            anyhow::ensure!(!kind.is_symlink() || (line.is_none() && entry.file_name() != ".cargo"), "{name} is a link");
+            let Some(line) = line else { continue };
+            let content = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
             if line == Counts::Config {
                 let text = String::from_utf8_lossy(&content);
                 let checked = if name.contains("rust-toolchain") { toolchain(&text) } else { super::harmless::check(&text) };
@@ -629,6 +628,20 @@ mod tests {
         assert_eq!(of("[net]\nretry = 1\n"), "crates-io");
         let (one, two) = (of("[source.m]\nregistry = \"sparse+https://one/\"\n"), of("[source.m]\nregistry = \"sparse+https://two/\"\n"));
         assert!(one != two && one != "crates-io");
+    }
+
+    /// Cargo and rustup read through a link, and git's id of it says nothing of what is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_where_a_file_counts_allows_no_set() {
+        for name in [".cargo", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml"] {
+            let scratch = Scratch::new("built-links");
+            std::fs::create_dir(scratch.join("other")).expect("a directory");
+            std::os::unix::fs::symlink("other", scratch.join("docs")).expect("a link that doesn't count");
+            files(scratch.path()).expect("no link counts");
+            std::os::unix::fs::symlink("other", scratch.join(name)).expect("a link");
+            assert!(files(scratch.path()).expect_err(name).to_string().contains("is a link"), "{name}");
+        }
     }
 
     #[test]
