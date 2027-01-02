@@ -38,12 +38,16 @@ itself. The repository's owner does it, as an entry in the action log:
 3. GitHub's issues are left as they are. The owner can turn them off there, so that nobody writes where
    nobody reads.
 
-Following again is the undo. An imported issue or comment is kept as it was last imported (`imported`) when it is
-first edited in mek. In one transaction, following again saves mek's text in `mek_issue_text`, puts each imported row
-back with its author's association and its change time, empties `outside` and `accepted`, and resumes the import where
-it stopped, so GitHub's text and state win. Comments written in mek stay as they are. Nothing in mek is written to
-GitHub. Stopping once more doesn't bring mek's edits back: they are in the history. `mek issue export` gives every
-issue in GitHub's shape.
+Following again is the undo. An imported issue or comment is kept as it was last imported (`imported`) at the first
+change in mek of anything that came from GitHub: text, state, labels, milestone or a link GitHub set. In one
+transaction, following again saves mek's text in `mek_issue_text`, puts each imported row back with its labels, links,
+author's association and change time, empties `outside`, `accepted` and `imported`, and resumes the import where it
+stopped, so GitHub's text and state win. Comments written in mek stay as they are. Nothing in mek is written to GitHub.
+Stopping once more doesn't bring mek's edits back: they are in the history. `mek issue export` gives every issue in
+GitHub's shape.
+
+While a repository follows GitHub, mek refuses to change what came from there, and to undo such a change made earlier,
+and every import empties `outside`.
 
 **Rolling back mek.** A version that doesn't know `follows_github` would import over mek's edits of `gh-12`. So the
 check in the import ships in a deploy of its own, before any version that can stop following.
@@ -156,7 +160,7 @@ run of one, the issue stays open and says which it waits for.
 
 | Column | For |
 | --- | --- |
-| `sender_account`, `sender_github` | the mek account or the GitHub id that sent it, once strangers can sign in; both empty means anonymous |
+| `sender_account`, `sender_github` | the mek account (`ON DELETE CASCADE`, behind the ordinary deletion below, for a version that doesn't know the column) or the GitHub id that sent it, once strangers can sign in; both empty means anonymous |
 | `state` | `new`, `declined` or `became_issue` |
 | `decided_by`, `decided_ms` | the maintainer, and when |
 | `issue` | the number of the mek issue it became |
@@ -248,7 +252,8 @@ One pull request each, in this order. Each works without the ones after it.
    and deleting one, those picked, those older than a date, or all. All of it ships together, after the owner's answer
    in [Open](#open): without deleting, a full repository would stay full.
    - First, and live before 2027-01-17: the version that runs today deletes a request older than 30 days when the
-     tenant's next one is kept, and the oldest can be from 2026-12-18.
+     tenant's next one is kept, and the oldest can be from 2026-12-18. If there is
+     no answer in time, the part that ends expiry ships alone before that date.
    - Its migration adds a trigger that skips every deletion whose transaction hasn't set `mek.delete_requests`, which
      only the new code does. So a rollback keeps the old requests. The old version doesn't show them, but counts them,
      so it can answer `full` while it shows few.
@@ -284,3 +289,6 @@ waiting period, which an admin can override to act at once. So there are three a
 - a wait that nobody can skip.
 
 During a wait the deletion can be taken back, and the text is still in the database.
+
+A wait would be for what a maintainer deletes. A sender's own request, and those of a deleted account, would still go
+at once: nobody else should be able to keep them. The answer is needed before 2027-01-17 ([Next](#next), step 1).
