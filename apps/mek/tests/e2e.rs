@@ -6040,6 +6040,9 @@ async fn the_version_before_deletes_no_request_on_test_backend() {
     let list = "SELECT title FROM mek_stranger_request WHERE tenant = $1 AND repository = $2 ORDER BY id DESC LIMIT $3";
     let rows = c.query(list, &[&"rolled-back", &"r", &10i64]).await.expect("its list");
     assert_eq!(rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>(), ["its", "new"]);
+    let count = "SELECT count(*), count(*) FILTER (WHERE repository = $2) FROM mek_stranger_request WHERE tenant = $1";
+    let row = c.query_one(count, &[&"rolled-back", &"r"]).await.expect("its count");
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (2, 2));
 }
 
 /// Box runs kept for the next mek (mek#387): in memory and on Postgres.

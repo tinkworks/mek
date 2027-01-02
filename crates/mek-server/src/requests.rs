@@ -847,11 +847,12 @@ pub mod conformance {
             add_all(store, &scope, &["a", "b", "c"]).await;
             let counted = store.count(&scope, &Which::All).await.expect("count");
             let late = new(&scope, "late", 9);
-            let (one, two, added) = futures_util::join!(
+            let (one, two, added) = futures_util::future::join3(
                 store.delete(&scope, &Which::All, &counted, &max, TAKE_BACK_MS),
                 store.delete(&scope, &Which::All, &counted, &ada, TAKE_BACK_MS),
                 store.add(&late),
-            );
+            )
+            .await;
             added.expect("add");
             let done = match (one, two) {
                 (Ok(done), Err(StoreError::Changed)) | (Err(StoreError::Changed), Ok(done)) => done,
@@ -859,7 +860,7 @@ pub mod conformance {
             };
             assert_eq!((done.count, titles(store, &scope).await), (3, vec!["late".to_owned()]));
             let undo = || store.undo(&scope, done.entry, &ada, TAKE_BACK_MS);
-            let both = futures_util::join!(undo(), undo());
+            let both = futures_util::future::join(undo(), undo()).await;
             assert!(matches!(both, (Ok(_), Err(StoreError::NoDeletion)) | (Err(StoreError::NoDeletion), Ok(_))), "one restores: {both:?}");
             assert_eq!(titles(store, &scope).await.len(), 4);
         }
