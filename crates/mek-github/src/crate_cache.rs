@@ -39,8 +39,9 @@ pub(crate) type Tried = Arc<Mutex<BTreeMap<String, String>>>;
 /// The crate cache of one run.
 pub(crate) struct Crates {
     tried: Tried,
-    /// In main's own run, the call that writes each workspace's: the first that asked.
-    writers: Mutex<BTreeMap<String, String>>,
+    /// In main's own run, the call that writes each workspace's, from crates.io and from muztazh: the first that asked. The
+    /// jobs of one have no use for the other's ([`fetch::crates`]).
+    writers: Mutex<BTreeMap<(String, bool), String>>,
 }
 
 impl Crates {
@@ -101,7 +102,8 @@ impl Context<'_> {
         }
         // By what it runs: a call's arguments are looked at before and after they are put in order.
         let call = format!("{function} {command:?}");
-        *lock(&crates.writers).entry(workspace).or_insert_with(|| call.clone()) == call
+        let from = (workspace, self.through_muztazh(arguments, &command).is_some());
+        *lock(&crates.writers).entry(from).or_insert_with(|| call.clone()) == call
     }
 
     /// Whether main's run has no crates to keep under `key`: the copy is of main's `Cargo.lock`, a job was started for that

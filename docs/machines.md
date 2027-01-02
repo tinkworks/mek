@@ -674,9 +674,13 @@ What each rule is for: the repository may be hostile, and a token reads every cr
 know: what cargo prints is the repository's to shape. The log says so in capitals, and a 401 as a setup error. Every other failure fails the
 job: a held version with its name, when it may pass and what to do; "no matching version" with the remark that one may be held.
 
-**With the crate cache** a repository that is on has a copy of its own in the cache, as cargo names its directories by the index. Main's next run writes it.
-After crates.io stood in, nothing is saved. Its git dependencies have their history:
-`mek tool shallow-fetch` comes after this fetch and finds them there. A version that was let through and is found bad later still comes out of the copy.
+**With the crate cache**, the index is in the name of the copy, as cargo 1.101.0 names three directories by it: crates.io's are
+`index.crates.io-1949cf8c6b5b557f` under `registry/index`, `registry/cache` and `registry/src`, another index's have its host and another hash (seen
+2027-01-01). Those of git dependencies stay the same. Main's run writes a copy for each source that its jobs fetch from, through that source. So a job never
+downloads a copy of the wrong source: there is none by its name, which the log says ("cache level 0") after one request for a manifest, and
+the job fetches everything. That is so from the switch until main's next run has saved. After crates.io stood in, nothing is
+saved, and a job that had restored crates fetches them all again. The copy's git dependencies have their history: `mek tool shallow-fetch` comes after
+this fetch and finds them there. A version that was let through and is found bad later still comes out of the copy.
 
 **Compiled dependencies** depend on that directory too: cargo builds them again when the source changes. Measured on a busy Mac,
 2027-01-01, cargo 1.101.0 with 8 jobs, `cargo check --locked --offline --workspace --all-targets` of erk at 0fa0117 in one target directory,

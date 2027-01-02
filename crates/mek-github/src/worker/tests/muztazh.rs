@@ -47,3 +47,31 @@ async fn a_forks_change_gets_none() {
     let specs = specs("octo/repo", true).await;
     assert!(specs.iter().all(|s| s.fetch.muztazh.is_none()), "{specs:?}");
 }
+
+/// Cargo names its directories by the index, so main's run keeps a copy for each source that jobs fetch from, by the same
+/// source: with the first call alone as the writer, the jobs that go through muztazh would find none.
+#[tokio::test]
+async fn mains_run_keeps_what_the_jobs_fetch_by_the_same_source() {
+    const PROGRAM: &str = "await clippy({ sets: [{ name: \"a\" }, { name: \"b\", workspace: \"desktop\" }] }); await lint(); await test();";
+    let machines = passing();
+    let (mut app, _) = main_app(&machines);
+    for at in [sha(3), sha(9)] {
+        app.github.file_at(&at, crate::pipeline::FILE, PROGRAM);
+    }
+    app.github.lock_at(&sha(3), &super::lockfile("three"));
+    app.worker.presence = Some(Arc::new(super::crate_cache::Says(None)));
+    app.worker.crate_cache = crate::crate_cache::parse("octo/repo").expect("names");
+    app.worker.muztazh = app.worker.crate_cache.clone();
+    app.deliver_push("refs/heads/trunk");
+    app.work().await;
+    let main = mek_core::clock::lock(&machines.specs).len();
+    app.deliver("opened");
+    app.work().await;
+    let specs: Vec<Spec> = mek_core::clock::lock(&machines.specs).iter().map(|(_, spec)| spec.clone()).collect();
+    let (written, read) = specs.split_at(main);
+    let of = |spec: &Spec| (spec.fetch.muztazh.is_some(), spec.fetch.cache.as_ref().expect("crates").key.clone());
+    let kept: std::collections::BTreeSet<(bool, String)> = written.iter().map(of).collect();
+    assert_eq!((written.len(), kept.len()), (2, 2), "{written:?}");
+    assert!(written.iter().all(|s| s.fetch.cache.as_ref().is_some_and(|c| c.put.is_some())));
+    assert!(read.len() == 3 && read.iter().all(|spec| kept.contains(&of(spec))), "{read:?}");
+}

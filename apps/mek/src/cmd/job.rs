@@ -146,13 +146,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     phases.fetch_ms = ms(fetching.elapsed());
     let src = match fetched {
         Ok(src) => src,
-        Err(e) => {
-            let mut report = broken(format!("{e:#}"), phases, &spec, &host);
-            if muztazh::fails_the_check(&e) {
-                report.ending = Ending::Failed;
-            }
-            return mek.report(&report).await;
-        }
+        Err(e) => return mek.report(&unfetched(&e, phases, &spec, &host)).await,
     };
 
     // Bazel's remote cache, through a socket in the job's home (#59): it lives as long as the command. One
@@ -194,6 +188,12 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host) }).await
+}
+
+/// The report of a job whose fetch phase ended with `why`.
+fn unfetched(why: &anyhow::Error, phases: Phases, spec: &Spec, host: &Host) -> Report {
+    let report = broken(format!("{why:#}"), phases, spec, host);
+    if muztazh::fails_the_check(why) { Report { ending: Ending::Failed, ..report } } else { report }
 }
 
 /// The source, where it is, with a box run's overlay; beside it, a share's archive of tests unpacked in `root`

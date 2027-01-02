@@ -288,7 +288,7 @@ async fn only_an_outage_or_a_bad_token_leads_to_crates_io() {
         let (through, done, log) = world.fetch(&world.failing(&says.replace("{file}", &file), "exit 101")).await;
         assert_eq!((through.fell_back, done.is_ok()), (falls_back, falls_back), "{status} {says}: {log}");
         assert_eq!(log.contains("THIS JOB'S CRATES COME FROM crates.io"), falls_back, "{log}");
-        assert_eq!(world.home().join(".cargo/config.toml").exists(), false, "no setting for a fetch that failed");
+        assert!(!world.home().join(".cargo/config.toml").exists(), "no setting for a fetch that failed");
         if let Err(why) = done {
             assert!(fails_the_check(&why), "{why:#}");
         }

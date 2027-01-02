@@ -25,7 +25,7 @@ use mek_machines::muztazh::{Answer, Crates, HELD, REFUSED, TOKEN_PREFIX, first_l
 
 use super::{EXIT_POLL, LOG_EVERY, Tools, environment, job_cache, remove_any};
 
-/// cargo's variable for the token of the registry [`settings`] calls `muztazh`.
+/// cargo's variable for the token of the registry that [`Cargo::settings`] calls `muztazh`.
 const TOKEN_ENV: &str = "CARGO_REGISTRIES_MUZTAZH_TOKEN";
 
 /// The tries with the network, as `commands::FETCH` has them: first one that drops a slow download, then one without that limit.
@@ -128,7 +128,10 @@ impl Through {
             };
             let token = match given {
                 Answer::Token { token } => token,
-                Answer::Down { why, setup } => return self.fall_back(&why, setup, t),
+                Answer::Down { why, setup } => {
+                    self.fall_back(&why, setup, t);
+                    return Ok(());
+                }
                 Answer::Refused { why } => return Err(Refused::Surely(why).into()),
             };
             forget_addresses(t.home)?;
@@ -141,8 +144,14 @@ impl Through {
                 let found = if let Some(down) = ran.down { Look::Down(down) } else { cargo.judge(&ran.said, &token).await };
                 match found {
                     Look::Fine => {}
-                    Look::Down(why) => return self.fall_back(&why, false, t),
-                    Look::Setup(why) => return self.fall_back(&why, true, t),
+                    Look::Down(why) => {
+                        self.fall_back(&why, false, t);
+                        return Ok(());
+                    }
+                    Look::Setup(why) => {
+                        self.fall_back(&why, true, t);
+                        return Ok(());
+                    }
                     Look::No(why) => return Err(Refused::Surely(why).into()),
                 }
             }
@@ -163,12 +172,11 @@ impl Through {
     }
 
     /// Leaves the crates to `prepare`, which gets them from crates.io.
-    fn fall_back(&mut self, why: &str, setup: bool, t: &Tools<'_>) -> anyhow::Result<()> {
+    fn fall_back(&mut self, why: &str, setup: bool, t: &Tools<'_>) {
         self.fell_back = true;
         let what = if setup { "MUZTAZH ISN'T SET UP RIGHT" } else { "MUZTAZH IS DOWN" };
         tracing::error!(why, setup, "no crates through muztazh");
         say(t, &format!("mek job: {what}: {why}\nmek job: THIS JOB'S CRATES COME FROM crates.io, WHERE NO NEW VERSION IS HELD BACK\n"));
-        Ok(())
     }
 }
 
