@@ -580,7 +580,17 @@ target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
 - **One copy** for each workspace, main's newest, as `fetch/<owner>/<repo>/main/crates-<hash of the workspace>`. Its manifest
   names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles
   write one part only when that digit agrees (1 in 16); the checks below then apply. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
-  main writes finds a part of another length than the manifest says and fetches everything.
+  main writes finds a part of another length or SHA-256 than the manifest says and fetches everything. The SHA-256 is compared
+  once the archive is unpacked and before anything of it is used; until then it is in a directory of its own. It is no protection
+  from who can write the bucket, as the manifest is beside the part.
+- **A copy from before the SHA-256** (2027-01-02) is used by no job. main's run saves it anew at the repository's next push to main, whatever that
+  changes; until then each job downloads its own.
+- **A save that fails** leaves no copy: main's job first writes a manifest that names no part, then the part, then the manifest. So a part never
+  stays with another's manifest, which jobs would refuse and main take for whole. The price is that an older `Cargo.lock`'s copy is gone too, and for the seconds
+  of each save there is none. Jobs download their own until main saves again: at the next push with another `Cargo.lock`, or the first after
+  mek's next start.
+- **Not noticed:** main asks only whether the part is there, not what is in it. One that the store damaged later, or that two jobs
+  of main wrote at once across a deploy, is refused by each job until `Cargo.lock` changes.
 - **Who writes it:** main's own run alone ([design.md](design.md#mains-own-run)), from its first call that fetches the workspace's crates, and only when
   main's `Cargo.lock` isn't the copy's. That job takes no slot, restores nothing and saves before its command runs. Its command then runs too, so
   a changed `Cargo.lock` costs a whole `lint` or `test` more for each workspace. When saving fails, mek tries again for another
