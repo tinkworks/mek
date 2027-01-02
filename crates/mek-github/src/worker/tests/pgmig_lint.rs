@@ -18,7 +18,10 @@ struct Lints {
 
 impl Lints {
     fn new(exit: i32, title: &str, warning: Option<&str>) -> Arc<Lints> {
-        let said = Said { title: title.to_owned(), warning: warning.map(str::to_owned) };
+        Lints::said(exit, &Said { title: title.to_owned(), warning: warning.map(str::to_owned), nolint: 0 })
+    }
+
+    fn said(exit: i32, said: &Said) -> Arc<Lints> {
         Arc::new(Lints { exit, log: format!("  db/2_b.sql:1:1: found\n{}\n", said.line()), started: Mutex::default() })
     }
 
@@ -101,6 +104,7 @@ async fn a_machine_is_told_what_differs_and_the_bases_configuration() {
     app.github.file_at(&sha(9), "db/1_a.sql", "CREATE TABLE a (y int);");
     app.github.file_at(&sha(3), "db/0_z.sql", "SELECT 1;");
     app.github.file_at(&sha(9), "db/.3_c.sql", "SELECT 1;");
+    app.github.file_at(&sha(9), "db/old/4_d.sql", "SELECT 1;");
     pull(&app).await;
     let names = |name: &str| vec![name.to_owned()];
     let base = Base {
@@ -108,7 +112,7 @@ async fn a_machine_is_told_what_differs_and_the_bases_configuration() {
         new: names("2_b.sql"),
         edited: names("1_a.sql"),
         gone: names("0_z.sql"),
-        ignored: names(".3_c.sql"),
+        ignored: vec![".3_c.sql".to_owned(), "old/4_d.sql".to_owned()],
         ..Base::default()
     };
     assert_eq!(lints.base(), base);
@@ -121,6 +125,19 @@ async fn a_warning_passes_and_is_shown() {
     assert!(app.named().contains(&"mek success".to_owned()), "{:?}", app.named());
     let app = lint_app(&Lints::new(0, "Passed: 1 new migration", None));
     assert_eq!(pull(&app).await, "Passed: 1 new migration");
+}
+
+/// An author can cause a warning at will, here with a file that pgmig passes over: the title still says what is silenced.
+#[tokio::test]
+async fn a_warning_hides_no_nolint() {
+    let title = "Passed: 1 new migration, 1 with pgmig:nolint".to_owned();
+    for (file, warning) in [("db/.x.sql", "pgmig doesn't read .x.sql"), ("db/3_c.SQL", "pgmig doesn't read 3_c.SQL")] {
+        let lints = Lints::said(0, &Said { title: title.clone(), warning: Some(warning.to_owned()), nolint: 1 });
+        let app = lint_app(&lints);
+        app.github.file_at(&sha(9), file, "SELECT 1;");
+        assert_eq!(pull(&app).await, format!("Passed with warnings, 1 with pgmig:nolint: {warning}"));
+        assert_eq!(lints.base().ignored, [file.trim_start_matches("db/")]);
+    }
 }
 
 /// A call mek can't judge is refused before there is a job, and the verdict says why.
@@ -188,6 +205,8 @@ async fn an_answer_is_reused_until_a_migration_or_the_bases_configuration_differ
         (0x94, 0x94, "db/3_c.sql", 2),
         (0x95, 3, "pgmig.toml", 3),
         (0x96, 3, "db/2_b.sql", 4),
+        // Passed over, so there is a warning to show.
+        (0x97, 0x97, "db/old/0_a.sql", 5),
     ] {
         app.github.file_at(&sha(merge), crate::pipeline::FILE, PROGRAM);
         app.github.file_at(&sha(merge), "db/1_a.sql", "CREATE TABLE a (x int);");

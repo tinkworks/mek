@@ -683,20 +683,23 @@ the files the process can, and it has no limit of its own.
   sorts before a merged one; a merged migration that is gone, renamed ones included; and a migration that can't be run. The check's title says which, with file and line, and the
   log has pgmig's words, without control characters. A `dir` that isn't there, or has no `.sql` file but
   `.down.sql`, is refused. pgmig ignores the `.down.sql` beside an `.up.sql`.
-- **A warning:** a finding at `warn`, and a `.sql` file that pgmig passes over (`.1_a.sql`, `1_a.SQL`).
+- **A warning:** a finding at `warn`, and a `.sql` file, in any case, that pgmig passes over: `.1_a.sql`, `1_a.SQL`, a
+  `.down.sql` with no `.up.sql` or `.sql` of its name, and any in a subdirectory of `dir`. With one, the title starts
+  `Passed with warnings`.
 - **What is compared.** A machine has the merge's files and nothing of the base. mek reads both trees and sends the names
   of the migrations that are new, edited and gone, with the base's `pgmig.toml` and the git id of each of the merge's. The tool lints exactly those files: one that is missing,
   another or has other bytes fails. It makes a repository of its own
   whose one commit has the base's names, as pgmig 0.2.1 tells new from merged with git and reads of the base only names and
   which files differ. So the levels are the base's: a change can't turn a rule off for itself in `pgmig.toml`. A rule's `force = true`
-  there also refuses it `-- pgmig:nolint` in a migration; without it, the title says how many have one. An invalid
+  there also refuses it `-- pgmig:nolint` in a migration; without it, the title of a check that passes says how many of the
+  new and edited migrations have one, with a warning or without. An invalid
   `pgmig.toml` at the base fails every call until it is fixed.
 - **What a hostile migration can do.** It runs as the job's user on a machine with no other job, without network. It can read what that
   user can (the change's own files, `/etc/passwd`) and show it in the log, and write files up to 64 MiB each. It finds no secret: pgmig's
   environment is `PATH` and two settings of git's, and the job's tokens are in the environment of `mek job`, which is root's. It can't
   write itself a pass: only one whole report that agrees with pgmig's exit code counts. pgmig is stopped after 10 minutes, and may
   map 4 GiB. A fork's pull request gets no machine.
-- **Inputs:** the blob ids of the migrations in `dir` at the base and at the merge, the base's `pgmig.toml`, the pinned tools, and the versions of the function's
+- **Inputs:** the blob ids of the migrations in `dir`, and of the `.sql` files pgmig passes over, at the base and at the merge, the base's `pgmig.toml`, the pinned tools, and the versions of the function's
   own rules and of those by which a machine gets its files ([machines.md](machines.md#the-commits-own-files)).
   An answer counts again for the same pull request alone, as any machine's.
 - **Not covered:** rows, triggers, grants and locks that block a busy table ([ci.md](ci.md), "Migrations", has pgmig's limits).

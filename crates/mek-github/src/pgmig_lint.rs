@@ -6,7 +6,7 @@
 //! ids, and sends the base's `pgmig.toml`: a change can't turn off a rule for itself. `mek tool pgmig-lint` does the rest,
 //! its exit code alone decides, and its last log line ([`Said`]) makes the check's title.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mek_machines::dispatch::Done;
 use mek_machines::job::{Ending, Spec};
@@ -53,7 +53,7 @@ pub struct Base {
     pub new: Vec<String>,
     pub edited: Vec<String>,
     pub gone: Vec<String>,
-    /// The merge's `.sql` files that pgmig passes over.
+    /// The merge's `.sql` files that pgmig passes over, by their path below the directory.
     pub ignored: Vec<String>,
 }
 
@@ -82,11 +82,6 @@ pub fn is_migration(name: &str) -> bool {
     name.ends_with(".sql") && !name.ends_with(".down.sql") && !name.starts_with('.')
 }
 
-/// Whether a file of this name looks like a migration and isn't one to pgmig.
-fn is_ignored(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(".sql") && !is_migration(name) && !name.ends_with(".down.sql")
-}
-
 /// Git's id of a file with these bytes.
 #[must_use]
 pub fn git_id(bytes: &[u8]) -> String {
@@ -98,13 +93,25 @@ pub fn git_id(bytes: &[u8]) -> String {
 
 /// The migrations directly in `dir`, by name.
 fn migrations<'a>(entries: &'a [TreeEntry], dir: &str) -> Vec<(&'a str, &'a TreeEntry)> {
-    named(entries, dir, is_migration)
+    under(entries, dir).filter(|(path, _)| !path.contains('/') && is_migration(path)).collect()
 }
 
-/// The entries directly in `dir` whose name `wanted` says yes to.
-fn named<'a>(entries: &'a [TreeEntry], dir: &str, wanted: fn(&str) -> bool) -> Vec<(&'a str, &'a TreeEntry)> {
-    let in_dir = |path: &'a str| path.strip_prefix(dir)?.strip_prefix('/').filter(|name| !name.contains('/') && wanted(name));
-    entries.iter().filter_map(|entry| Some((in_dir(&entry.path)?, entry))).collect()
+/// The `.sql` files, in any case, in and below `dir` that pgmig passes over: every one in a subdirectory, and of those
+/// directly in it the ones that are no migration, but not a `.down.sql` beside its `.up.sql`, or beside the `.sql` that
+/// `pgmig migrate import` makes of that.
+fn passed_over<'a>(entries: &'a [TreeEntry], dir: &str) -> Vec<(&'a str, &'a TreeEntry)> {
+    let read: BTreeSet<&str> = migrations(entries, dir).into_iter().map(|(name, _)| name).collect();
+    let has_migration = |down: &str| {
+        let stem = down.strip_suffix(".down.sql");
+        stem.is_some_and(|stem| ["sql", "up.sql"].iter().any(|end| read.contains(format!("{stem}.{end}").as_str())))
+    };
+    let sql = |path: &str| path.to_ascii_lowercase().ends_with(".sql");
+    under(entries, dir).filter(|(path, _)| sql(path) && !read.contains(path) && !has_migration(path)).collect()
+}
+
+/// The entries in and below `dir`, by their path below it.
+fn under<'a>(entries: &'a [TreeEntry], dir: &str) -> impl Iterator<Item = (&'a str, &'a TreeEntry)> {
+    entries.iter().filter_map(move |entry| Some((entry.path.strip_prefix(dir)?.strip_prefix('/')?, entry)))
 }
 
 /// What `mek tool pgmig-lint` got to.
@@ -114,6 +121,9 @@ pub struct Said {
     /// What a check that passed still warns of.
     #[serde(default)]
     pub warning: Option<String>,
+    /// How many of the new and edited migrations have a `-- pgmig:nolint`: a title with a warning says it too.
+    #[serde(default)]
+    pub nolint: usize,
 }
 
 impl Said {
@@ -129,7 +139,7 @@ impl Said {
         let end = String::from_utf8_lossy(end);
         let said: Said = serde_json::from_str(end.lines().rev().find_map(|line| line.strip_prefix(MARK))?).ok()?;
         let shown = |text: &str| scrub(&plain(text)).ok().map(|text| small(text.trim(), MAX_SAID)).filter(|text| !text.is_empty());
-        Some(Said { title: shown(&said.title)?, warning: said.warning.as_deref().and_then(shown) })
+        Some(Said { title: shown(&said.title)?, warning: said.warning.as_deref().and_then(shown), nolint: said.nolint })
     }
 }
 
@@ -152,7 +162,12 @@ pub(crate) fn told(mut answer: Answer, (ending, said): (Option<Ending>, Option<S
     let (Some(Ending::Passed | Ending::Failed), Some(said)) = (ending, said) else { return answer };
     answer.value["title"] = said.title.into();
     if let Some(warning) = said.warning.filter(|_| answer.outcome == Outcome::Passed) {
-        answer.value["title"] = format!("Passed with warnings: {warning}").into();
+        // Before the warning's words: a long title is cut at its end.
+        let nolint = match said.nolint {
+            0 => String::new(),
+            n => format!(", {n} with pgmig:nolint"),
+        };
+        answer.value["title"] = format!("Passed with warnings{nolint}: {warning}").into();
         answer.value["warning"] = warning.into();
     }
     answer
@@ -201,7 +216,7 @@ impl Context<'_> {
                 Err(_) => return Ok(Err(format!("{NAME}: the base's {CONFIG} isn't UTF-8"))),
             },
         };
-        let ignored = named(&now, dir, is_ignored).into_iter().map(|(name, _)| name.to_owned()).collect();
+        let ignored = passed_over(&now, dir).into_iter().map(|(name, _)| name.to_owned()).collect();
         let base = json!(Base::between(&migrations(&old, dir), &merge, ignored, config)).to_string();
         if base.len() > MAX_BASE {
             return Ok(Err(format!("{NAME}: too many migrations to name them in {} KiB", MAX_BASE >> 10)));
@@ -223,11 +238,8 @@ impl Context<'_> {
         let mut slots: Vec<(String, Kind, String)> = Vec::new();
         for (slot, at) in [("base", self.base), ("merge", self.merge)] {
             let entries = self.tree_entries(at).await?;
-            slots.extend(
-                named(&entries, dir, |name| is_migration(name) || is_ignored(name))
-                    .iter()
-                    .map(|(_, e)| (format!("{slot}:{}", e.path), e.kind, e.sha.clone())),
-            );
+            let sql = migrations(&entries, dir).into_iter().chain(passed_over(&entries, dir));
+            slots.extend(sql.map(|(_, e)| (format!("{slot}:{}", e.path), e.kind, e.sha.clone())));
             if slot == "base" {
                 match entries.iter().find(|entry| entry.path == CONFIG) {
                     Some(entry) => slots.push((format!("base:{CONFIG}"), entry.kind, entry.sha.clone())),
@@ -270,16 +282,27 @@ mod tests {
 
     #[test]
     fn what_pgmig_passes_over_is_known() {
-        for (name, migration, ignored) in [
-            ("1_a.sql", true, false),
-            ("1_a.up.sql", true, false),
-            ("1_a.down.sql", false, false),
-            (".1_a.sql", false, true),
-            ("1_a.SQL", false, true),
-            ("README.md", false, false),
-        ] {
-            assert_eq!((is_migration(name), is_ignored(name)), (migration, ignored), "{name}");
-        }
+        let tree = [
+            "m/1_a.sql",
+            "m/1_a.down.sql",
+            "m/2_b.up.sql",
+            "m/2_b.down.sql",
+            "m/3_c.down.sql",
+            "m/.4_d.sql",
+            "m/.4_d.down.sql",
+            "m/5_e.SQL",
+            "m/README.md",
+            "m/x/6_f.sql",
+            "m/x/y/7_g.down.sql",
+            "mm/8_h.SQL",
+        ]
+        .map(|path| entry(path, "1"));
+        let names = |found: Vec<(&str, &TreeEntry)>| found.into_iter().map(|(name, _)| name.to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(migrations(&tree, "m")), ["1_a.sql", "2_b.up.sql"]);
+        assert_eq!(
+            names(passed_over(&tree, "m")),
+            ["3_c.down.sql", ".4_d.sql", ".4_d.down.sql", "5_e.SQL", "x/6_f.sql", "x/y/7_g.down.sql"]
+        );
     }
 
     #[test]
@@ -290,10 +313,10 @@ mod tests {
 
     #[test]
     fn what_a_log_says_is_cleaned_before_it_is_shown() {
-        let said = Said { title: "a `b`\n@c <i>[x](y)".to_owned(), warning: Some("w".repeat(1_000)) };
+        let said = Said { title: "a `b`\n@c <i>[x](y)".to_owned(), warning: Some("w".repeat(1_000)), nolint: 2 };
         let log = format!("{MARK}{{}}\n{}\nmek job: disk after the command\n", said.line());
         let read = Said::read(log.as_bytes()).expect("the line");
-        assert_eq!(read.title, "a ?b???c ?i??x?(y)");
+        assert_eq!((read.title.as_str(), read.nolint), ("a ?b???c ?i??x?(y)", 2));
         assert_eq!(read.warning.map(|w| w.len()), Some(MAX_SAID));
         for none in ["", "mek pgmig-lint: {", "x mek pgmig-lint: {\"title\":\"a\"}", "mek pgmig-lint: {\"title\":\" \"}"] {
             assert_eq!(Said::read(none.as_bytes()), None, "{none}");
@@ -303,9 +326,11 @@ mod tests {
     #[test]
     fn a_title_never_changes_what_the_exit_code_decided() {
         let answer = |outcome| Answer::new(outcome, json!({"title": "machine's"}), "said").expect("an answer");
-        let said = || Said { title: "Passed: 1 new migration".to_owned(), warning: Some("2 warnings".to_owned()) };
+        let said = || Said { title: "Passed: 1 new migration".to_owned(), warning: Some("2 warnings".to_owned()), nolint: 0 };
         let passed = told(answer(Outcome::Passed), (Some(Ending::Passed), Some(said())));
         assert_eq!(passed.value, json!({"title": "Passed with warnings: 2 warnings", "warning": "2 warnings"}));
+        let silenced = told(answer(Outcome::Passed), (Some(Ending::Passed), Some(Said { nolint: 3, ..said() })));
+        assert_eq!(silenced.value["title"], "Passed with warnings, 3 with pgmig:nolint: 2 warnings");
         let failed = told(answer(Outcome::Failed), (Some(Ending::Failed), Some(said())));
         assert_eq!((failed.outcome, failed.value), (Outcome::Failed, json!({"title": "Passed: 1 new migration"})));
         for (ending, said) in [(Some(Ending::TimedOut), Some(said())), (None, Some(said())), (Some(Ending::Failed), None)] {

@@ -257,7 +257,7 @@ fn first_of(places: &[&Place], what: &str) -> Option<String> {
 fn judged(findings: &[Place], base: &Base, silenced: usize) -> (Said, bool) {
     let (errors, warnings): (Vec<&Place>, Vec<&Place>) = findings.iter().partition(|finding| finding.is_error);
     if let Some(title) = first_of(&errors, "error") {
-        return (Said { title, warning: None }, false);
+        return (Said { title, ..Said::default() }, false);
     }
     // pgmig doesn't look at these: one that was renamed could be edited with it.
     if let Some(first) = base.gone.first() {
@@ -265,7 +265,7 @@ fn judged(findings: &[Place], base: &Base, silenced: usize) -> (Said, bool) {
             0 => String::new(),
             more => format!(" and {more} more"),
         };
-        return (Said { title: format!("A merged migration is gone: {}{more}", plain(first)), warning: None }, false);
+        return (Said { title: format!("A merged migration is gone: {}{more}", plain(first)), ..Said::default() }, false);
     }
     let mut title = match base.new.len() {
         0 => "Passed: no new migration".to_owned(),
@@ -279,7 +279,7 @@ fn judged(findings: &[Place], base: &Base, silenced: usize) -> (Said, bool) {
         n => format!("pgmig doesn't read {n} files, {} first", plain(first)),
     });
     let warning: Vec<String> = first_of(&warnings, "warning").into_iter().chain(ignored).collect();
-    (Said { title, warning: (!warning.is_empty()).then(|| warning.join("; ")) }, true)
+    (Said { title, warning: (!warning.is_empty()).then(|| warning.join("; ")), nolint: silenced }, true)
 }
 
 /// The title for a lint that couldn't be done.
@@ -298,7 +298,8 @@ pub(super) fn run(root: &Path, dir: &str, limit: Duration, base: &str) -> anyhow
     let base: Base = serde_json::from_str(base).context("--base is not what the base has")?;
     let files = migrations(&root.join(dir))?;
     if let Some(name) = differs(&files, &base) {
-        println!("{}", Said { title: format!("The migrations here aren't the merge's: {}", plain(name)), warning: None }.line());
+        let title = format!("The migrations here aren't the merge's: {}", plain(name));
+        println!("{}", Said { title, ..Said::default() }.line());
         return Ok(1);
     }
     if files.is_empty() {
@@ -309,7 +310,7 @@ pub(super) fn run(root: &Path, dir: &str, limit: Duration, base: &str) -> anyhow
     let started = Instant::now();
     let end = pgmig(&scratch, dir, limit)?;
     println!("pgmig: {} in {dir}, {} s", count(files.len(), "migration"), started.elapsed().as_secs());
-    let stopped = |title: String| (Said { title, warning: None }, false);
+    let stopped = |title: String| (Said { title, ..Said::default() }, false);
     let (said, passed) = match end {
         End::TimedOut => stopped(format!("Stopped after {} s: the migrations didn't end", limit.as_secs())),
         End::TooMuch => stopped("Stopped: the migrations wrote too much".to_owned()),
@@ -421,6 +422,9 @@ mod tests {
         assert_eq!(said(&["warn"], &gone, 0), ("A merged migration is gone: 1_a.sql".to_owned(), None, false));
         let ignored = Base { ignored: vec![".1_a.sql".to_owned()], ..Base::default() };
         assert_eq!(said(&[], &ignored, 0).1, Some("pgmig doesn't read .1_a.sql".to_owned()));
+        let (said_both, passes) = judged(&[], &ignored, 2);
+        assert_eq!((said_both.title.as_str(), said_both.nolint, passes), ("Passed: no new migration, 2 with pgmig:nolint", 2, true));
+        assert!(said_both.warning.is_some(), "told() has both to put in the title");
         assert_eq!(places(&["warn"])[0].message, "x y");
         let place = |file: &str| Place { at: file.to_owned(), what: String::new(), message: String::new(), is_error: true };
         assert_eq!(failed("load", Some("42P01"), &place("m/2_b.sql:1:1"), "m"), "A migration can't be run: m/2_b.sql:1:1 (SQLSTATE 42P01)");
