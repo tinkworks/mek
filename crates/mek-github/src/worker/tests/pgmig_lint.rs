@@ -197,27 +197,36 @@ async fn an_answer_is_reused_until_a_migration_or_the_bases_configuration_differ
     assert_eq!(lints.started().len(), 0, "main's own run");
     pull(&app).await;
     assert_eq!(lints.started().len(), 1);
-    // Each time a new merge commit of the same pull request, with one more difference.
-    for (merge, at, path, machines) in [
-        (0x91, 0x91, "src/lib.rs", 1),
-        (0x92, 0x92, "db/2_b.down.sql", 1),
-        (0x93, 0x93, "pgmig.toml", 1),
-        (0x94, 0x94, "db/3_c.sql", 2),
-        (0x95, 3, "pgmig.toml", 3),
-        (0x96, 3, "db/2_b.sql", 4),
+    // Each time a new merge commit of the same pull request, with one more difference; the last two are the base's, which is a
+    // new commit then too.
+    let mut base = vec![("db/1_a.sql", "CREATE TABLE a (x int);")];
+    for (merge, at_base, path, machines) in [
+        (0x91, false, "src/lib.rs", 1),
+        (0x92, false, "db/2_b.down.sql", 1),
+        (0x93, false, "pgmig.toml", 1),
+        (0x94, false, "db/3_c.sql", 2),
+        (0x95, true, "pgmig.toml", 3),
+        (0x96, true, "db/2_b.sql", 4),
         // Passed over, so there is a warning to show.
-        (0x97, 0x97, "db/old/0_a.sql", 5),
+        (0x97, false, "db/old/0_a.sql", 5),
     ] {
         app.github.file_at(&sha(merge), crate::pipeline::FILE, PROGRAM);
         app.github.file_at(&sha(merge), "db/1_a.sql", "CREATE TABLE a (x int);");
         app.github.file_at(&sha(merge), "db/2_b.sql", "DROP TABLE a;");
-        app.github.file_at(&sha(at), path, "-- another");
-        if merge != at {
+        if at_base {
+            base.push((path, "-- another"));
             app.github.file_at(&sha(merge), "db/3_c.sql", "-- another");
+        } else {
+            app.github.file_at(&sha(merge), path, "-- another");
         }
+        let onto = if base.len() == 1 { sha(3) } else { sha(merge + 0x10) };
+        for (path, text) in &base {
+            app.github.file_at(&onto, path, text);
+        }
+        app.github.pull(5, &sha(2), &onto, &sha(1));
         app.github.merge(5, &sha(merge));
         app.deliver("synchronize");
         app.work().await;
-        assert_eq!(lints.started().len(), machines, "{path} at {at:x}: {:?}", app.named());
+        assert_eq!(lints.started().len(), machines, "{path}, at the base: {at_base}: {:?}", app.named());
     }
 }
