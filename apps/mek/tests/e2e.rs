@@ -5993,7 +5993,7 @@ async fn stranger_requests_on_test_backend() {
     }
 }
 
-/// A rollback (mek before migration 49): that version's deletion of old requests is skipped, without an error, and it
+/// A rollback (mek before migration 50): that version's deletion of old requests is skipped, without an error, and it
 /// still keeps new ones. Only a transaction that asks for it deletes, and the next one doesn't by itself.
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

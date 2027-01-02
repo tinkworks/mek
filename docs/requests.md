@@ -99,7 +99,7 @@ For good: the owner's decision (2027-01-01). What mek makes of it, such as how r
 is in [issues.md](issues.md#requests): deleting one will hide it, not remove it, and isn't built yet. Nothing expires,
 and none is dropped to make room, so until deleting is built a full repository stays full and refuses new ones with `full`.
 
-The version before migration `000049_requests_kept` deleted requests over 30 days old. A deploy can roll back to it, so
+The version before migration `000050_requests_kept` deleted requests over 30 days old. A deploy can roll back to it, so
 a trigger skips every deletion whose transaction hasn't said `set_config('mek.delete_requests', 'on', true)`. After a
 rollback that version doesn't show the old requests, but counts them, so it can answer `full` while it shows few.
 

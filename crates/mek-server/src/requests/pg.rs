@@ -1,6 +1,6 @@
 //! Postgres [`Requests`], over `mek-db`'s pool (migration `000012_stranger_requests`). An add takes an
 //! advisory lock for its tenant, so the counts against its [`Caps`] and the insert
-//! happen as one. A deletion is skipped unless its transaction asks for it (migration `000049_requests_kept`).
+//! happen as one. A deletion is skipped unless its transaction asks for it (migration `000050_requests_kept`).
 
 use super::{Caps, MAX_LIST, NewRequest, Request, Requests, StoreError};
 use mek_core::cache::BoxFut;

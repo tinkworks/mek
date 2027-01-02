@@ -287,7 +287,7 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 
 One pull request each, in this order. Each works without the ones after it.
 
-1. Requests that never expire, and both refusals (built, migration `000049_requests_kept`). Live before 2027-01-17:
+1. Requests that never expire, and both refusals (built, migration `000050_requests_kept`). Live before 2027-01-17:
    the version before it deletes a request older than 30 days when the tenant's next one is kept, and the oldest can
    be from 2026-12-18.
    - Its migration adds a trigger that skips every deletion whose transaction hasn't set `mek.delete_requests`, which
