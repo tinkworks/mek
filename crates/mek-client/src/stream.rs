@@ -1,3 +1,4 @@
+use crate::dial::Open;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::TokioIo;
 use mek_tls::rustls::ClientConfig;
@@ -83,36 +84,39 @@ impl AsyncWrite for Stream {
 }
 
 /// A [`Stream`] adapted to hyper's IO traits, reporting ALPN to the connection pool.
-pub(crate) struct Conn(pub(crate) TokioIo<Stream>);
+pub(crate) struct Conn {
+    pub(crate) io: TokioIo<Stream>,
+    pub(crate) _open: Option<Open>,
+}
 
 impl Connection for Conn {
     fn connected(&self) -> Connected {
         let c = Connected::new();
-        if self.0.inner().is_h2() { c.negotiated_h2() } else { c }
+        if self.io.inner().is_h2() { c.negotiated_h2() } else { c }
     }
 }
 
 impl hyper::rt::Read for Conn {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: hyper::rt::ReadBufCursor<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
     }
 }
 
 impl hyper::rt::Write for Conn {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
     fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
+        self.io.is_write_vectored()
     }
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, bufs)
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
     }
 }
 

@@ -37,6 +37,9 @@ tokio-rustls.workspace = true
 tower.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+futures-util.workspace = true
+
 # docs.rs: document every feature, with feature badges on gated items.
 [package.metadata.docs.rs]
 all-features = true
