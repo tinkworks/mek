@@ -94,14 +94,19 @@ environment) can ask the route as that person.
 
 ## How long they are kept
 
-30 days (`KEEP_FOR_MS`), until the owner decides otherwise: an open decision. A request older than that
+Until someone deletes them: the owner's decision (2027-01-01). What mek makes of it, such as what a full repository
+answers and how requests are deleted, is in [issues.md](issues.md#requests).
+
+It isn't built yet. Until it is, mek keeps them for 30 days (`KEEP_FOR_MS`): a request older than that
 is never read or counted, and the tenant's expired requests are deleted when its next request is kept,
 never on a timer (nothing asks the database while mek is idle). So a full repository takes requests
 again once its oldest expire.
 
 ## Not here yet
 
+What is decided for these, and how a request becomes an issue: [issues.md](issues.md#requests).
+
 - Who sent it. mek has no sign-in yet, so a request is anonymous: a maintainer can't reply, promote
   the person or block them until a stranger signs in with GitHub.
-- How long they are kept is the owner's to decide (30 days until then); a maintainer can't remove one.
+- Keeping them until they are deleted, and deleting them: by a maintainer, or by who sent them.
 - A maintainer's view in the app and a person-only command; the inbox item a new request makes.
