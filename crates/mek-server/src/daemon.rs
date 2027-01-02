@@ -26,6 +26,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::fmt;
 use std::sync::Arc;
+use subtle::ConstantTimeEq as _;
 
 /// The longest `{"hashes": [...]}` body: 64 KiB, at most [`MAX_FILES`] hashes.
 const MAX_MISSING_JSON: usize = 64 << 10;
@@ -51,9 +52,8 @@ impl DaemonToken {
     }
 
     /// Whether `presented` is the token, compared in constant time.
-    #[expect(deprecated, reason = "the brief requires ring's constant-time comparison; ring 0.17 has no replacement yet")]
     pub fn verify(&self, presented: &[u8]) -> bool {
-        ring::constant_time::verify_slices_are_equal(self.0.as_bytes(), presented).is_ok()
+        self.0.as_bytes().ct_eq(presented).into()
     }
 }
 
@@ -612,7 +612,9 @@ mod tests {
     async fn the_daemon_token_has_no_readable_debug() {
         assert_eq!(format!("{:?}", DaemonToken::new("secret".into())), "DaemonToken(..)");
         assert!(DaemonToken::new("secret".into()).verify(b"secret"));
-        assert!(!DaemonToken::new("secret".into()).verify(b"secre"));
+        for wrong in [&b"secre"[..], b"xsecret", b"secrets", b"secreT", b"Secret", b""] {
+            assert!(!DaemonToken::new("secret".into()).verify(wrong), "{wrong:?}");
+        }
     }
 
     #[tokio::test]

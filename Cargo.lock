@@ -1771,6 +1771,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "subtle",
  "tear-pbt",
  "thiserror",
  "tokio",
@@ -1818,10 +1819,13 @@ version = "0.1.0"
 dependencies = [
  "mek-testkit",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pki-types",
+ "rustls-webpki",
  "thiserror",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

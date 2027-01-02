@@ -18,10 +18,13 @@ workspace = true
 
 [dependencies]
 rcgen.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 thiserror.workspace = true
+webpki.workspace = true
 webpki-roots.workspace = true
+zeroize.workspace = true
 
 # docs.rs: document every feature, with feature badges on gated items.
 [package.metadata.docs.rs]

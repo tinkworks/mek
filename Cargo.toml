@@ -69,6 +69,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # MCP. `server` alone: reading and writing lines is in it, and no macros.
 rmcp = { version = "3.13", default-features = false, features = ["server"] }
+# Compares tokens in constant time (mek-server). rustls already builds it.
+subtle = { version = "2.6", default-features = false }
 thiserror = "2"
 # Repository files in TOML (mek-github). Parsing only: nothing here writes TOML.
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
@@ -127,7 +129,11 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "hyper-client", "trace"] }
 opentelemetry-http = { version = "0.33", default-features = false }
 tracing-opentelemetry = { version = "0.34", default-features = false }
+# The signature algorithms of webpki on ring, and wiping a private key's bytes: what mek-tls builds its
+# rustls provider from. rustls already builds both.
+webpki = { package = "rustls-webpki", version = "0.103.14", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1"
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 # Property and model tests (dev-dependency only): tear's engine, with shrinking and `tpbt2_`
 # replay tokens (docs/development.md#property-and-model-tests). Not on crates.io: pinned to a
 # commit, and Dependabot bumps the rev. Dev-dependencies without a version are dropped on publish.
