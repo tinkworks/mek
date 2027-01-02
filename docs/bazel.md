@@ -49,6 +49,8 @@ build:cache --remote_header=x-grotz-tenant=<owner/repo>
 build:cache --remote_header=x-grotz-key=<key>
 build:cache --remote_header=x-grotz-client=tinkworks/mek/<laptop|ci|lane|mek>
 build:rbe --remote_executor=grpcs://<app>.fly.dev
+build:rbe --bes_backend=grpcs://<app>.fly.dev
+build:rbe --bes_header=x-grotz-key=<key>
 ```
 
 | Flag | What it does |
