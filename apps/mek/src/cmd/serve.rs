@@ -302,6 +302,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let act = act(access.is_some(), &clock, actions)?;
     let signers = local_signers();
     let local = signers.as_ref().and_then(|signers| local_intake(signers.clone(), daemon.is_some(), runs.as_ref()));
+    let local = local.map(|local| {
+        let trust = mek_github::trust::SettingsTrust::new(settings_store.clone());
+        local.with_settings(Arc::new(trust), mek_github::packages::SettingsPackages::new(settings_store.clone()))
+    });
     let signers: Option<Vec<[u8; 32]>> = signers.map(|signers| signers.into_iter().map(|signer| signer.key).collect());
     let local_answers = runs.clone();
     let runs_page = runs.clone();

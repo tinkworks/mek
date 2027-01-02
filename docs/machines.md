@@ -98,7 +98,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   Fly applies an update before it starts the machine, 2.5 s of a 3.6 s start on simee (2026-12-19). The image is
   already on its host, and the build is warm. The rest of the machine's disk starts clean every time. A spare is
   moved to that config when mek starts, and started for no job then: `mek job` finds no seat and ends.
-- **Which jobs:** only the functions that build: cargo's (`check`, `coverage`, `docs`, `features`, `lint`, `test`)
+- **Which jobs:** only the functions that build: cargo's (`check`, `coverage`, `docs`, `features`, `lint`, `releaseCheck`, `test`)
   and `bazel`, whose `~/.cache` (Bazel's output base and repository cache) is the volume's `home-cache`, kept between
   jobs. An Android build also outgrows a machine's 8 GB root file system: simee's ran out of room extracting the JDK
   on 2026-12-19. `format` and the shell and Python checks take a spare or a clean machine and leave the slots free,
@@ -168,6 +168,16 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   time. Before the command, the oldest crates' state goes until `incremental/` is at most 10 GiB (a choice, not a
   measurement). sccache refuses to run with it: a repository whose cargo config has sccache as its `rustc-wrapper`
   says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it.
+- **Release check:** `releaseCheck()` builds in `target/mek-release-check/`, the directory cargo gives its profile, so it
+  overwrites nothing of another command's. It has its own 4 GiB for incremental state (a choice, not a measurement), not
+  counted in the 10 above. When a slot is short of room its directory goes before anything else, for every job, and
+  `releaseCheck()` itself asks for a fifth of the volume free and not for a build's 16 GiB. When its build fills the
+  volume only that directory is dropped for the second try, and another cargo command's loses it first, and the rest of
+  `target/` only when that leaves less than 16 GiB free. mek's own 60.5 MiB binary took
+  1.7 GiB there, 0.8 of it incremental state, and 3.2 GiB with its tests (one check). The build took 273 s cold, 0.4 s with
+  nothing changed and 4.7 s after adding an unused function to `mek-github`; the first check 489 s more to compile the tests, and
+  1.3 s the next time (2027-01-01, a Mac at a load of 21 to 47, 2 cores granted: `mek tool release-check --profile release
+  --args '["-p","mek"]'`, with `--check` for the last two). Not measured on a slot, nor for simee.
 - **Docs:** `docs()` on a slot starts without the pages earlier ones left (`target/doc`, `target/<triple>/doc`). rustdoc
   merges each crate into files that all crates share, under one lock, so on a kept directory each run took longer than
   the last: on simee a slot's `cargo doc` took 218 s at the median and up to 900 s, a clean machine's 80 s (162 and 68
@@ -698,7 +708,8 @@ moved to each new image then by running `/bin/true` on them (`FlyProvider::prewa
 job as soon as it is ready; at most 32. A job with no free slot
 takes a free spare (an update of its config, then a start, as a slot's), and only when every spare is busy gets
 a new machine. Spares are all alike, so a job takes one that has stopped before one that still stops after its last
-job, and waits only when no other is free: 15 s at most for all such spares together. A running spare that had no job of this mek's works for the mek
+job, and waits only when no other is free: 15 s at most for all such spares together, then one more look at each with no
+wait. A job whose run has ended stops waiting at once. A running spare that had no job of this mek's works for the mek
 before it, as just after a deploy: a job doesn't wait for that one. In 1,337 starts of 135 `mek` checks of five
 repositories (their `Time:` lines, 2026-12-27 to 2027-01-01) 13 jobs waited 15 s for a machine that still ran and then
 took a clean one, all in checks that began within 4 minutes of a deploy's end. A spare's root filesystem is the image's

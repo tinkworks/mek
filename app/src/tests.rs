@@ -3279,6 +3279,9 @@ mod server {
         assert_eq!(Reply::answered(200, "x".into()), Reply::Body("x".into()));
         assert_eq!(Reply::answered(403, String::new()), Reply::SignedOut);
         assert!(matches!(Reply::answered(404, String::new()), Reply::Failed(_)));
+        // As `mek_server` answers where it serves nothing, such as the app's own routes without a database.
+        let unrouted = r#"{"error":{"code":"not_found","message":"no route"}}"#;
+        assert!(matches!(Reply::answered(404, unrouted.into()), Reply::Failed(why) if why.contains("doesn't have that")));
         assert!(matches!(Reply::answered(503, String::new()), Reply::Failed(why) if why.contains("503")));
     }
 
@@ -3335,6 +3338,64 @@ mod server {
             real(&rt).requests,
             [wire::REPOSITORIES.to_owned(), runs(None), runs(Some(7)), runs(Some(7)), wire::run(7), wire::log(7, 2), runs(None)]
         );
+    }
+
+    /// A server leaves out the routes that would have nothing to answer with: each screen names what its own need.
+    #[test]
+    fn a_screen_that_isnt_served_says_what_the_server_needs() {
+        let repo = || "octo/repo".to_owned();
+        for (page, needs) in [
+            (Page::Repositories, "doesn't answer the app. For that it needs a database and Cloudflare Access"),
+            (Page::Run { repo: repo(), run: 7 }, "needs a database and Cloudflare Access"),
+            (Page::Code { repo: repo(), at: None, view: Code::Refs }, "doesn't show code. For that it needs its own copies"),
+            (Page::Pulls { repo: repo(), closed: false }, "doesn't show pull requests. For that it needs its GitHub App"),
+            (Page::Issues { repo: repo(), closed: false }, "doesn't show issues. For that it needs its GitHub App"),
+        ] {
+            let mut rt = open_at((1440.0, 900.0), page.clone());
+            answer(&mut rt, Reply::answered(404, r#"{"error":{"code":"not_found","message":"no route"}}"#.into()));
+            let said = rt.elements().into_iter().filter_map(|e| e.text).collect::<String>();
+            assert!(said.contains(needs), "{page:?}: {said}");
+        }
+    }
+
+    /// Each job's row has when it ran within the run, and the summary doesn't list the jobs again.
+    #[test]
+    fn a_run_shows_where_its_time_went() {
+        let at = |id, name: &str, conclusion: &str, started, ended| wire::Job {
+            started_ms: Some(started),
+            ended_ms: ended,
+            ..job(id, name, conclusion)
+        };
+        // The run is from 1 s to 95 s.
+        let jobs = vec![
+            at(1, "fmt", "success", 1_000, Some(1_100)),
+            at(2, "test", "failure", 48_000, Some(95_000)),
+            at(3, "docs", "success", 95_000, Some(95_000)),
+        ];
+        let list = |first: &str| format!("mek refused a call.\n\n**Jobs**\n\n```\n{first}: passed\ntest: failed\ndocs: passed\n```\n\n");
+        let detail = |summary| body(&wire::RunDetail { run: run(7), summary, jobs: jobs.clone() });
+        let mut rt = open_at((1440.0, 900.0), Page::Run { repo: "octo/repo".into(), run: 7 });
+        answer(&mut rt, detail(list("fmt")));
+        let els = rt.elements();
+        let rect = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).expect("it is drawn").rect;
+        for id in 1..=3 {
+            let (row, time) = (rect(&format!("job-{id}")), rect(&format!("time-{id}")));
+            assert!(time[0] >= row[0] && time[0] + time[2] <= row[0] + row[2], "{id}: {time:?} in {row:?}");
+        }
+        // From the start, over the second half, and at the very end, wide enough to see.
+        for (id, start, width) in [(1, 0.0, 3.0), (2, 80.0, 80.0), (3, 157.0, 3.0)] {
+            let (time, ran) = (rect(&format!("time-{id}")), rect(&format!("ran-{id}")));
+            assert!((ran[0] - time[0] - start).abs() < 0.5 && (ran[2] - width).abs() < 0.5, "{id}: {ran:?} in {time:?}");
+        }
+        assert!(texts(&rt).contains("mek refused a call.") && !texts(&rt).contains("test: failed"), "{}", texts(&rt));
+        // As `findings` in mek-github ends a list that is too long.
+        press(&mut rt, "real-refresh");
+        answer(&mut rt, detail(list("fmt") + "And 12 more.\n\n"));
+        assert!(texts(&rt).contains("test: failed") && texts(&rt).contains("And 12 more."), "{}", texts(&rt));
+
+        let mut phone = open_at((390.0, 844.0), Page::Run { repo: "octo/repo".into(), run: 7 });
+        answer(&mut phone, detail(String::new()));
+        assert!(phone.find("job-2").is_some() && phone.find("time-2").is_none());
     }
 
     #[test]

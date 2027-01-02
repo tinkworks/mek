@@ -19,7 +19,7 @@ const PREFIX: &str = "nagz/";
 
 /// The largest cache kept. mek's own, of 497 files, takes 0.3 MiB. Entries of files that changed since stay in it, so one
 /// that outgrows this is dropped whole, and the next lint starts it again.
-const MAX_CACHE: usize = 2 << 20;
+pub(crate) const MAX_CACHE: usize = 2 << 20;
 
 /// How long a lint waits for the bucket: about what it takes to parse the files again.
 const WITHIN: Duration = Duration::from_secs(1);
