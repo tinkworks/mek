@@ -13,7 +13,7 @@ built is in [Built](#built), and the rest is in the order of [Next](#next). A ch
 | | Issues | Requests |
 | --- | --- | --- |
 | Written by | people from `vetted` up, and agents under a grant | anyone, with no role |
-| Read by | those who may read the repository's issues, and their agents | people with `maintain` or `admin`; never an agent |
+| Read by | those who may read the repository's issues, and their agents | people with `maintain` or `admin`, deleted ones only as [below](#requests); never an agent |
 | Kept | for as long as the repository | for good: deleting one hides it |
 | Tables | `mek_issue` (GitHub's), `mek_native_issue` (mek's) and those beside them | `mek_stranger_request` |
 
@@ -165,7 +165,8 @@ run of one, the issue stays open and says which it waits for.
 | `decided_by`, `decided_ms` | the maintainer, and when |
 | `issue` | the number of the mek issue it became |
 | `removal_key` | a digest of the key its sender can delete it with |
-| `hidden_action`, `hidden_ms` | while it is deleted: the action log's entry that hid it, and when |
+| `hidden_action`, `hidden_ms`, `hidden` | a maintainer's deletion: the action log's entry, when, and whether it hides the request now |
+| `sender_hidden_action`, `sender_hidden_ms`, `sender_hidden` | the same for its sender's own deletion |
 
 **From a request to an issue.** A maintainer writes the issue in their own words, with the request beside the
 form. The form starts empty and mek copies nothing: the author is the maintainer, so agents may read it. That is
@@ -206,20 +207,25 @@ those are picked by hand or by date.
 - Every deletion is asked a second time, with the number, and covers exactly the requests counted then: one that
   arrives in between stays.
 - **It is hidden at once**: from every list, count and answer, for everyone but those named here, and its replies with
-  it. An agent never sees a request, deleted or not.
+  it. Its signed-in sender sees "deleted by a maintainer" in its place. An agent never sees a request, deleted or not.
 - **For 7 days** the maintainer who deleted it can take it back, and so can any admin of the repository. The length is
   mek's pick and can be configured; the owner said "short". An admin can skip what is left of it, which only hides the
   request from that maintainer sooner.
-- **After that** only the repository's admins and mek's operators can see it and restore it, at any time. Nothing has to
+- **The repository's admins and mek's operators** can see it and restore it at any time, from the start. After the
+  7 days they are the only ones. Nothing has to
   happen when the 7 days are over: each read compares `hidden_ms` with the clock. No row is ever removed by this, and no
   timer wakes the database.
 - **Operators** otherwise can't read what a project holds ([platform.md](platform.md)). The owner's words make this an
   exception. Each time an operator opens deleted requests, that is logged too.
 - **It can always be undone**, so it isn't an irreversible action. Each deletion and each restoring is an entry in the
   action log: who, when and how many, never a word of a request. The hidden rows name the entry, so one undo brings back
-  all that it hid. One that is already deleted stays with its first deletion.
+  all that it hid. They keep that number after a restore, so that the restore can be undone too. Only the requests' store
+  writes these entries, under a verb of their own, in one transaction with the rows.
+- **A maintainer's deletion and the sender's are kept apart**, and either one hides the request: taking one back doesn't
+  undo the other. A second deletion of the same kind changes nothing. An admin can restore against the sender's wish; the
+  question says so first, and the action log records it.
 - **The button and the question say what happens**: "Delete: hidden from everyone but this repository's admins and mek's
-  operators, who can restore it." Never "permanently", and never that the text is gone.
+  operators, who can restore it. You can take it back for 7 days." Never "permanently", and never that the text is gone.
 - **Text that really has to go** is removed by the two exceptions [platform.md](platform.md) has for it: a secret purge
   for a secret, a legal takedown for a legal demand, such as a person's right to have their data erased. An admin or an
   operator does it, with the second confirmation and the wait those have, and entries in the action log.
@@ -242,7 +248,8 @@ it erased, ask them." With it is how to reach them.
   the name, which needs an entry with an actor that has none.
 - **Anonymous**, they get a key with the answer to sending, shown once. Whoever has the key can delete that request, take
   that back, and do nothing else. mek stores only the key's digest. Every 202 has a key, also where nothing was kept, and
-  using a key always gets the same answer, so neither tells what mek keeps.
+  using a key always gets the same answer, so neither tells what mek keeps. The answer is worded for that: "If this key's
+  request was deleted in the last 7 days, it is back."
 - **Without the key**, they ask the repository's maintainers, or who runs mek, and say what the request said. That is
   also the way for a person whom somebody else's request is about, and for a demand to erase it.
 
@@ -267,7 +274,7 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 
 - The issue store with GitHub's issues and mek's own fields (`crates/mek-issues`, migration `000041_issues`), its
   import and its two routes.
-- Requests: sending, limits, keeping them until they are deleted, and the maintainers' route for the newest 100
+- Requests: sending, limits, keeping them for good, and the maintainers' route for the newest 100
   ([requests.md](requests.md)).
 - Agents' claims and events (`crates/mek-agents`, migration `000038_agents`).
 
@@ -298,7 +305,7 @@ One pull request each, in this order. Each works without the ones after it.
 9. Stopping following GitHub's issues: the last import, edits of `gh-12`, the export.
 10. The "ready" view, acceptance checks and closing.
 11. Requests in the app, deciding them (and deleting all declined ones), from a request to an issue, and the key an
-    anonymous sender removes one with. Replies, a sender's own list and deleting by sender follow once strangers
+    anonymous sender deletes one with. Replies, a sender's own list and deleting by sender follow once strangers
     sign in.
 
 **Very low priority: syncing both ways.** Nothing above rules it out: issues keep GitHub's shape, and imported

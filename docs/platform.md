@@ -393,8 +393,8 @@ other state.
   a dedicated ReBAC service later if enterprise scale needs it.
 - **The admin surface is part of mek**, and its code is open like the rest; the power is in who holds the
   keys. For now the one operator signs with a private key kept in 1Password; hardware keys later.
-- **Operators can see and restore deleted requests from strangers** (owner, 2027-01-01), the one kind of project content
-  they can read: [issues.md](issues.md#requests).
+- **Operators can see deleted requests from strangers** (owner, 2027-01-01). That they can restore them, and that this is
+  the one kind of project content they can read, is mek's reading: [issues.md](issues.md#requests).
 - **Operator actions go in a public transparency log**, redacted only for legal matters.
 - **Anti-abuse models:** code and training method open, the hosted instance's weights and thresholds private,
   later released after a delay. Off-the-shelf models until tot's own are ready.
