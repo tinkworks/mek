@@ -74,4 +74,30 @@ pub async fn run(store: &dyn Store) {
     assert_eq!(store.synced(&here).await, Ok(Some(Synced { at: more.next, complete: true })));
     let elsewhere = Cursor { anchor: 2, ..more.next };
     assert_eq!(store.import(&here, elsewhere, &more).await, Ok(false), "another anchor is another place");
+
+    // A repository that stopped following GitHub is imported into no more: not its issues, nor its cursor.
+    assert_eq!(store.follows_github(&here).await, Ok(true));
+    assert_eq!(store.set_follows_github(&here, Some(100)).await, Ok(()));
+    assert_eq!(store.follows_github(&here).await, Ok(false));
+    let later = Page { issues: vec![(issue(1, "open", "from GitHub"), 50), (issue(4, "open", "four"), 50)], ..more.clone() };
+    let later = Page { next: Cursor::since(50), complete: true, ..later };
+    assert_eq!(store.import(&here, more.next, &later).await, Ok(false));
+    assert_eq!(store.synced(&here).await, Ok(Some(Synced { at: more.next, complete: true })));
+    assert_eq!(store.one(&here, 1).await.expect("read").expect("kept").issue.title, "renamed");
+    assert_eq!(store.one(&here, 4).await, Ok(None));
+    assert_eq!(store.set_own(&here, 1, 1, &Own::default()).await, Ok(2), "mek's own fields can still be set");
+
+    // Also before its first page, and no other repository with it.
+    assert_eq!(store.set_follows_github(&there, Some(100)).await, Ok(()));
+    assert_eq!(store.import(&there, start, &first).await, Ok(false));
+    assert_eq!(store.synced(&there).await, Ok(None));
+    assert_eq!(store.list(&there, all).await, Ok(Vec::new()));
+    assert_eq!(store.follows_github(&Scope::repository("acme", "third").expect("a repository")).await, Ok(true));
+
+    // Following again goes on where the import stopped.
+    assert_eq!(store.set_follows_github(&here, None).await, Ok(()));
+    assert_eq!(store.follows_github(&here).await, Ok(true));
+    assert_eq!(store.follows_github(&there).await, Ok(false));
+    assert_eq!(store.import(&here, more.next, &later).await, Ok(true));
+    assert_eq!(store.one(&here, 4).await.expect("read").expect("kept").issue.title, "four");
 }
