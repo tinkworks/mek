@@ -249,7 +249,12 @@ async fn with_built(
     };
     let dir = src.join(&spec.workspace);
     let made = built::made(spec, &src, &dir, t);
-    let Some(coming) = coming else { return (Ok(src), Some(made)) };
+    let Some(coming) = coming else {
+        // What is saved for others is what this job's command compiled, all of it.
+        let empty = std::fs::symlink_metadata(dir.join("target")).is_err();
+        let made = made.and_then(|made| empty.then_some(made).ok_or_else(|| anyhow::anyhow!("there was a target/ before the command")));
+        return (Ok(src), Some(made));
+    };
     let taken = coming.take(made, &dir, t).await;
     phases.restore_ms = phases.restore_ms.saturating_add(ms(began.elapsed()));
     (taken.map(|()| src), None)

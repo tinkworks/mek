@@ -2298,7 +2298,7 @@ async fn mek_job_with_a_damaged_kept_clone_fetches_it_afresh() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[expect(clippy::disallowed_methods, reason = "git and cargo make the dependency and its lockfile, and tar a hostile part")]
 async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
-    use mek_machines::built::{Built, NO_SET, PARTS};
+    use mek_machines::built::{Built, NO_SET, PARTS, sha256};
     use mek_machines::fetch::{Fetch, Object};
     use mek_machines::job::{Ending, Report};
     let scratch = mek_testkit::Scratch::new("mek-job-built");
@@ -2324,9 +2324,9 @@ async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
         parts: (0..PARTS).map(|n| server.url("http", &format!("/bucket/set.{n}"))).collect(),
     };
     // One directory for them all, as on a machine: where `target/` is counts.
-    let run = async |id: &str, main: bool, image: &str, more: &str| -> (Report, String) {
+    let run_of = async |project: &str, id: &str, main: bool, image: &str, more: &str| -> (Report, String) {
         let built = Built { name: "n".to_owned(), image: image.to_owned(), get: (!main).then(level), put: main.then(level) };
-        let source = format!("cp -R '{}/.' . && {more} cargo fetch --locked", scratch.join("user").display());
+        let source = format!("cp -R '{}/.' . && {more} cargo fetch --locked", scratch.join(project).display());
         let posted = board.post(mek_machines::job::Spec {
             fetch: Fetch { built: Some(built), ..Fetch::default() },
             prepare: vec![vec!["sh".to_owned(), "-c".to_owned(), source]],
@@ -2338,6 +2338,7 @@ async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
         let report = posted.report(Duration::from_secs(60)).await.expect("a report");
         (report, String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned())
     };
+    let run = async |id: &str, main: bool, image: &str, more: &str| run_of("user", id, main, image, more).await;
     let (report, log) = run("bbbbbb01", true, "i", "").await;
     assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
     assert!(log.contains("compiled dependencies saved: ") && log.contains("cargo compiled 1 crates that aren't"), "{log}");
@@ -2362,6 +2363,12 @@ async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
     refused("bbbbbb04", "i", "echo '# more' >> Cargo.toml &&", "Cargo.lock or a manifest").await;
     refused("bbbbbb05", "i", "mkdir -p .cargo && echo '# more' > .cargo/config.toml &&", "cargo's configuration").await;
 
+    let newer = format!(
+        "(cd '{}' && echo newer > input && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam two) && cargo update -q dep &&",
+        scratch.join("dep").display()
+    );
+    refused("bbbbbb16", "i", &newer, "Cargo.lock or a manifest").await;
+
     let bad = |name: &str, bytes: Vec<u8>| {
         let mut all = mek_core::clock::lock(&objects);
         all.clone_from(&saved);
@@ -2369,30 +2376,75 @@ async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
     };
     bad("set.manifest", b"mek cache 2\n5\n".to_vec());
     refused("bbbbbb06", "i", "", "the manifest").await;
+    for (id, line, why) in [
+        ("bbbbbb11", "system ", "the system's packages"),
+        ("bbbbbb12", "compiler ", "the compiler or cargo"),
+        ("bbbbbb13", "place ", "the environment or the path"),
+        ("bbbbbb14", "cpu ", "the processor"),
+    ] {
+        let text = String::from_utf8(saved["set.manifest"].to_vec()).expect("text");
+        bad("set.manifest", text.replace(line, &format!("{line}0")).into_bytes());
+        refused(id, "i", "", why).await;
+    }
+    // The right lengths, another content.
+    let text = String::from_utf8(saved["set.manifest"].to_vec()).expect("text");
+    let first = text.lines().find(|line| line.starts_with("part ")).expect("a part");
+    let (sizes, _) = first.rsplit_once(' ').expect("a hash");
+    bad("set.manifest", text.replacen(first, &format!("{sizes} {}", sha256(b"")), 1).into_bytes());
+    refused("bbbbbb15", "i", "", "aren't the ones that were packed").await;
     bad("set.1", saved["set.1"][..saved["set.1"].len() / 2].to_vec());
     refused("bbbbbb07", "i", "", "part 1").await;
     // Parts of a set made of the same by another job.
-    let text = String::from_utf8(saved["set.manifest"].to_vec()).expect("text");
     bad("set.manifest", text.replace("by bbbbbb01", "by bbbbbb99").into_bytes());
     refused("bbbbbb08", "i", "", "another set's").await;
-    // A part with a link in it, and one with a file that is no dependency's, both of the right length.
-    for (id, plant, why) in [
-        ("bbbbbb09", "ln -s /etc/hosts target/link", "is a link or no file"),
-        ("bbbbbb10", "mkdir -p target/debug/build/user && echo x > target/debug/build/user/x", "isn't a dependency's"),
+    // Whole parts, as their manifest says, that hold what no set may: links, a path out of it, a file written through a
+    // link, and a file that is no dependency's. The last has more in it than the manifest says.
+    let pack = "COPYFILE_DISABLE=1 tar -P -cf ../new.tar";
+    let escape = format!(
+        "ln -s '{}' target/l; {pack} *; rm target/l; mkdir target/l; echo x > target/l/escaped; tar -rf ../new.tar target/l/escaped",
+        scratch.path().display()
+    );
+    for (id, plant, more, why) in [
+        ("bbbbbb09", format!("ln -s /etc/hosts target/link; {pack} *"), 0, "is a link or no file"),
+        ("bbbbbb17", format!("echo x > target/one; ln target/one target/two; {pack} *"), 0, "is a link or no file"),
+        ("bbbbbb10", format!("mkdir -p target/debug/build/user; echo x > target/debug/build/user/x; {pack} *"), 0, "isn't a dependency's"),
+        ("bbbbbb18", format!("echo x > ../escaped; {pack} * ../escaped; rm ../escaped"), 0, NO_SET),
+        ("bbbbbb19", escape, 0, NO_SET),
+        ("bbbbbb20", format!("{pack} *"), 512, "more than it may"),
     ] {
         std::fs::write(scratch.join("part.zst"), &saved["set.0"]).expect("a part");
         shell(&format!(
-            "set -e; rm -rf planted; mkdir planted; cd planted; zstd -dqc ../part.zst | tar -xf -; {plant}
-            COPYFILE_DISABLE=1 tar -cf ../new.tar *; zstd -qf ../new.tar -o ../new.zst"
+            "set -e; rm -rf planted; mkdir planted; cd planted; zstd -dqc ../part.zst | tar -xf -
+            {plant}
+            zstd -qf ../new.tar -o ../new.zst"
         ));
-        let (packed, unpacked) = (std::fs::read(scratch.join("new.zst")).expect("packed"), scratch.join("new.tar"));
-        let length = std::fs::metadata(unpacked).expect("a tar").len();
-        let first = text.lines().find(|line| line.starts_with("part ")).expect("a part");
+        let packed = std::fs::read(scratch.join("new.zst")).expect("packed");
+        let tar = std::fs::read(scratch.join("new.tar")).expect("a tar");
         bad("set.0", packed.clone());
-        let manifest = text.replacen(first, &format!("part {} {length}", packed.len()), 1);
+        let manifest = text.replacen(first, &format!("part {} {} {}", packed.len(), tar.len() - more, sha256(&tar)), 1);
         mek_core::clock::lock(&objects).insert("set.manifest".to_owned(), bytes::Bytes::from(manifest));
         refused(id, "i", "", why).await;
+        assert!(!scratch.join("escaped").exists(), "{id}: a part wrote outside its directory");
     }
+
+    // A dependency that uses a crate the repository patches to a path of its own is compiled again with it: that crate can
+    // change without a word in `Cargo.lock`.
+    shell(
+        "set -e; commit() { git init -q; git add .; git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm one; }
+        crate() { mkdir -p $1/src; printf '[package]\\nname = \"%s\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n' $2 > $1/Cargo.toml; }
+        crate leaf leaf; echo 'pub const A: &str = \"git\";' > leaf/src/lib.rs; (cd leaf; commit)
+        crate mid mid; printf '[dependencies]\\nleaf = { git = \"file://%s/leaf\" }\\n' \"$ROOT\" >> mid/Cargo.toml
+        echo 'pub fn a() -> &'\\''static str { leaf::A }' > mid/src/lib.rs; (cd mid; commit)
+        crate patched user; printf '[dependencies]\\nmid = { git = \"file://%s/mid\" }\\n[patch.\"file://%s/leaf\"]\\nleaf = { path = \"leaf\" }\\n' \"$ROOT\" \"$ROOT\" >> patched/Cargo.toml
+        echo 'fn main() { println!(\"leaf is {}\", mid::a()); }' > patched/src/main.rs
+        crate patched/leaf leaf; echo 'pub const A: &str = \"one\";' > patched/leaf/src/lib.rs
+        cd patched; CARGO_HOME=\"$ROOT/other\" cargo generate-lockfile",
+    );
+    let (report, log) = run_of("patched", "bbbbbb21", true, "i", "").await;
+    assert!(report.ending == Ending::Passed && log.contains("compiled dependencies saved: "), "{report:?}\n{log}");
+    let two = "echo 'pub const A: &str = \"two\";' > leaf/src/lib.rs &&";
+    let (report, log) = run_of("patched", "bbbbbb22", false, "i", two).await;
+    assert!(report.ending == Ending::Passed && log.contains("are in target/: ") && log.contains("leaf is two\n"), "{report:?}\n{log}");
     server.shutdown().await;
 }
 

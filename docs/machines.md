@@ -651,8 +651,10 @@ set that fits it runs nothing. It compares the end and the exit code, each test'
 compiled. To measure it, name a repository, let main's run save and read "compiled dependencies tried" in mek's log: the times of both, the set's download, and how
 many crates from elsewhere cargo still compiled, which is 0 when it took the whole set.
 
+A trial that took no set logs which line of the manifest differed, so the log also tells what `cpu` costs.
+
 Once sets count for checks, a comparison stays on: a proposal is the first job that takes each new set, and one job a day for each repository. A wrong set would show at its first use, and
-what depends on the machine only now and then. That comes with the change that makes sets count.
+what depends on the machine only now and then. For a job of a minute and a set a day that is about 2 machine minutes a day for each repository. That comes with the change that makes sets count.
 
 Measured on GitHub's `ubuntu-24.04` (4 cores), 2027-01-01, three rounds: dependencies fetched anew into an empty cargo home and git checkouts made anew before
 each. The command only compiled. The download isn't in it, and unpacking was one stream, not 8 parts.

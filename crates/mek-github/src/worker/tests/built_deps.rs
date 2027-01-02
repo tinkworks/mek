@@ -3,7 +3,7 @@
 use super::crate_cache::Says;
 use super::{App, Machined, lockfile, main_app, main_jobs, passing};
 use crate::fake::{blob_id, sha};
-use mek_machines::built::{Built, Files, Made, Manifest, PartOf};
+use mek_machines::built::{Built, Files, Machine, Made, Manifest, PartOf};
 use mek_machines::job::{Ending, Spec};
 use std::sync::Arc;
 
@@ -42,8 +42,10 @@ async fn settled() {
 /// A set's manifest as main's job would leave it, for the lockfile `lock` and the image of `built`.
 fn manifest(lock: &str, built: &Built) -> String {
     let files = Files::of([("Cargo.lock".to_owned(), blob_id(lock.as_bytes()))]);
-    let made = Made { files, image: built.image.clone(), machine: "m".to_owned() };
-    Manifest { made, by: "1".to_owned(), parts: vec![PartOf { packed: 1, unpacked: 1 }] }.text()
+    let of = |name: &str| name.to_owned();
+    let machine = Machine { system: of("s"), compiler: of("r"), place: of("p"), cpu: of("u") };
+    let made = Made { files, image: built.image.clone(), machine };
+    Manifest { made, by: "1".to_owned(), parts: vec![PartOf { packed: 1, unpacked: 1, sha256: of("5a") }] }.text()
 }
 
 /// Main's run has one job for each set, which compiles and runs nothing, and its answer is no pass.

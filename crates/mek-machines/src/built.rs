@@ -131,24 +131,42 @@ pub struct Made {
     pub files: Files,
     /// What mek's machines are made from: the linker, the system's libraries and headers, cargo's tools.
     pub image: String,
-    /// What only the machine can tell: [`machine`].
-    pub machine: String,
+    /// What only the machine can tell.
+    pub machine: Machine,
 }
 
-/// A digest of the compiler and cargo as they name themselves with their commits (`-vV`), the environment that cargo and the
-/// build scripts see, and the path of `target/`, which build scripts write down.
+/// What a machine says of itself, each as a digest ([`sha256`]), so that a log can tell which one differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Machine {
+    /// The installed packages with their versions: the C compiler, the linker, libc and the system's libraries. The image's
+    /// recipe doesn't pin them.
+    pub system: String,
+    /// The compiler and cargo as they name themselves, with their commits (`-vV`).
+    pub compiler: String,
+    /// The environment that cargo and the build scripts see, and the path of `target/`, which they write down.
+    pub place: String,
+    /// The processor: a build script can look at it.
+    pub cpu: String,
+}
+
+/// What `/proc/cpuinfo` says of the kind of processor, without what differs between its cores or from one moment to the next.
 #[must_use]
-pub fn machine(versions: &str, env: &[(String, String)], target: &str) -> String {
-    sha256(format!("{versions:?}\n{env:?}\n{target:?}\n").as_bytes())
+pub fn cpu(cpuinfo: &str) -> String {
+    let kind = ["vendor_id", "cpu family", "model", "model name", "stepping", "flags", "Features", "CPU implementer", "CPU part"];
+    let of_kind = |line: &&str| line.split_once(':').is_some_and(|(name, _)| kind.contains(&name.trim()));
+    let lines: std::collections::BTreeSet<&str> = cpuinfo.lines().filter(of_kind).collect();
+    sha256(format!("{} {lines:?}", std::env::consts::ARCH).as_bytes())
 }
 
 /// One archive of a set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartOf {
     /// Its length as it is stored.
     pub packed: u64,
     /// The length of the tar in it.
     pub unpacked: u64,
+    /// That tar's SHA-256.
+    pub sha256: String,
 }
 
 /// What a set's manifest says.
@@ -162,8 +180,8 @@ pub struct Manifest {
 
 impl Made {
     fn text(&self) -> String {
-        let Made { files: Files { config, lock }, image, machine } = self;
-        format!("{FORMAT}\nconfig {config}\nlock {lock}\nimage {image}\nmachine {machine}\n")
+        let Made { files: Files { config, lock }, image, machine: Machine { system, compiler, place, cpu } } = self;
+        format!("{FORMAT}\nconfig {config}\nlock {lock}\nimage {image}\nsystem {system}\ncompiler {compiler}\nplace {place}\ncpu {cpu}\n")
     }
 
     /// What differs between this and `other`, by name; empty: a job with one may take the set of the other.
@@ -173,7 +191,10 @@ impl Made {
             ("the toolchain file or cargo's configuration", &self.files.config, &other.files.config),
             ("Cargo.lock or a manifest", &self.files.lock, &other.files.lock),
             ("the machine's image", &self.image, &other.image),
-            ("the compiler, the environment or the path", &self.machine, &other.machine),
+            ("the system's packages", &self.machine.system, &other.machine.system),
+            ("the compiler or cargo", &self.machine.compiler, &other.machine.compiler),
+            ("the environment or the path", &self.machine.place, &other.machine.place),
+            ("the processor", &self.machine.cpu, &other.machine.cpu),
         ];
         pairs.into_iter().filter(|(_, a, b)| a != b).map(|(name, _, _)| name).collect()
     }
@@ -210,7 +231,7 @@ impl Manifest {
 
     #[must_use]
     pub fn text(&self) -> String {
-        let parts: String = self.parts.iter().map(|p| format!("part {} {}\n", p.packed, p.unpacked)).collect();
+        let parts: String = self.parts.iter().map(|p| format!("part {} {} {}\n", p.packed, p.unpacked, p.sha256)).collect();
         format!("{}{parts}", self.of())
     }
 
@@ -228,10 +249,12 @@ impl Manifest {
             value.map(str::to_owned).ok_or_else(|| format!("the manifest has no `{name}`"))
         };
         let files = Files { config: line("config")?, lock: line("lock")? };
-        let made = Made { files, image: line("image")?, machine: line("machine")? };
+        let machine = Machine { system: line("system")?, compiler: line("compiler")?, place: line("place")?, cpu: line("cpu")? };
+        let made = Made { files, image: line("image")?, machine };
         let part = |line: &str| {
-            let (packed, unpacked) = line.strip_prefix("part ")?.split_once(' ')?;
-            Some(PartOf { packed: packed.parse().ok()?, unpacked: unpacked.parse().ok()? })
+            let (packed, rest) = line.strip_prefix("part ")?.split_once(' ')?;
+            let (unpacked, sha256) = rest.split_once(' ')?;
+            Some(PartOf { packed: packed.parse().ok()?, unpacked: unpacked.parse().ok()?, sha256: sha256.to_owned() })
         };
         let read = Manifest { made, by: line("by")?, parts: text.lines().filter_map(part).collect() };
         if read.text() != text {
@@ -252,7 +275,8 @@ impl Manifest {
     }
 }
 
-fn sha256(bytes: &[u8]) -> String {
+#[must_use]
+pub fn sha256(bytes: &[u8]) -> String {
     hex(digest::digest(&digest::SHA256, bytes).as_ref())
 }
 
@@ -262,11 +286,16 @@ mod tests {
 
     fn made() -> Made {
         let files = Files { config: "c".to_owned(), lock: "a1".to_owned() };
-        Made { files, image: "i".to_owned(), machine: "m".to_owned() }
+        Made { files, image: "i".to_owned(), machine: machine() }
+    }
+
+    fn machine() -> Machine {
+        let of = |name: &str| name.to_owned();
+        Machine { system: of("s"), compiler: of("r"), place: of("p"), cpu: of("u") }
     }
 
     fn manifest(parts: &[(u64, u64)]) -> Manifest {
-        let parts = parts.iter().map(|&(packed, unpacked)| PartOf { packed, unpacked }).collect();
+        let parts = parts.iter().map(|&(packed, unpacked)| PartOf { packed, unpacked, sha256: "5a".to_owned() }).collect();
         Manifest { made: made(), by: "job-1".to_owned(), parts }
     }
 
@@ -294,8 +323,15 @@ mod tests {
 
     #[test]
     fn every_line_counts() {
-        let change: [&dyn Fn(&mut Made); 4] =
-            [&|m| m.files.config.push('x'), &|m| m.files.lock.push('x'), &|m| m.image.push('x'), &|m| m.machine.push('x')];
+        let change: [&dyn Fn(&mut Made); 7] = [
+            &|m| m.files.config.push('x'),
+            &|m| m.files.lock.push('x'),
+            &|m| m.image.push('x'),
+            &|m| m.machine.system.push('x'),
+            &|m| m.machine.compiler.push('x'),
+            &|m| m.machine.place.push('x'),
+            &|m| m.machine.cpu.push('x'),
+        ];
         assert!(made().differs(&made()).is_empty());
         for change in change {
             let mut other = made();
@@ -325,6 +361,15 @@ mod tests {
         assert!(lock.lock != one.lock && lock.config == one.config);
         let moved = Files::of([file("a/Cargo.lock", "1"), file(".cargo/config.toml", "3")]);
         assert_ne!(moved.lock, one.lock);
+    }
+
+    #[test]
+    fn a_processor_is_its_model_and_flags_and_not_its_cores_or_clock() {
+        let info = "processor\t: 0\nmodel name\t: One\ncpu MHz\t\t: 2400.1\nflags\t\t: sse avx\n";
+        let more = format!("{info}\n{}", info.replace(": 0", ": 1").replace("2400.1", "3100.9"));
+        assert_eq!(cpu(info), cpu(&more));
+        assert_ne!(cpu(info), cpu(&info.replace("avx", "avx avx512f")));
+        assert_ne!(cpu(info), cpu(&info.replace("One", "Two")));
     }
 
     /// As `git hash-object` says.

@@ -231,11 +231,41 @@ pub(super) fn is_linked(_: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Copies `from` to `to` up to `most` bytes, and says whether that was all of it. An end that closes early is its process's
-/// failure to tell.
-fn copied_within(mut from: impl std::io::Read, mut to: impl std::io::Write, most: u64) -> bool {
-    let copied = std::io::copy(&mut std::io::Read::take(&mut from, most), &mut to);
-    copied.is_err() || !matches!(from.read(&mut [0u8; 1]), Ok(n) if n > 0)
+/// What an archive has to be once it is unpacked from zstd.
+pub(super) struct Whole<'a> {
+    pub(super) bytes: u64,
+    pub(super) sha256: &'a str,
+}
+
+/// Copies `from` to `to`, and answers how much it was and its SHA-256.
+pub(super) fn hashed(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<(u64, String)> {
+    let (mut hash, mut bytes, mut piece) = (ring::digest::Context::new(&ring::digest::SHA256), 0u64, vec![0u8; 128 << 10]);
+    loop {
+        let n = match from.read(&mut piece) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if n == 0 {
+            let hex = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            return Ok((bytes, hex));
+        }
+        hash.update(&piece[..n]);
+        to.write_all(&piece[..n])?;
+        bytes = bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+}
+
+/// Copies `from` to `to` if it is `whole`, and says what else it is. No more than its length goes to `to`.
+fn copied_whole(mut from: impl std::io::Read, mut to: impl std::io::Write, whole: &Whole<'_>) -> Result<(), String> {
+    let copied = hashed(&mut std::io::Read::take(&mut from, whole.bytes), &mut to);
+    if matches!(from.read(&mut [0u8; 1]), Ok(n) if n > 0) {
+        return Err("it unpacks to more than it may".to_owned());
+    }
+    match copied {
+        Ok((bytes, sha256)) if bytes == whole.bytes && sha256 == whole.sha256 => Ok(()),
+        Ok((bytes, _)) => Err(format!("its {bytes} unpacked bytes aren't the ones that were packed")),
+        Err(e) => Err(format!("unpacking it: {e}")),
+    }
 }
 
 /// The pipes that `child` writes to.
@@ -245,14 +275,14 @@ fn pipes(child: &Mutex<Child>) -> (Option<ChildStdout>, Option<ChildStderr>) {
 }
 
 /// Streams what curl gets through zstd into `tar` in `dir`; the bytes that came, once all three ended well. `tar` runs as
-/// the job's user, whose build wrote the archive. An archive that unpacks to more than `most` bytes is refused there.
+/// the job's user, whose build wrote the archive. An archive that isn't `whole` is refused.
 #[expect(clippy::disallowed_methods, reason = "once per archive: curl, zstd and tar unpack it as it arrives")]
 pub(super) fn unpack_into(
     config: &Path,
     dir: &Path,
     tar: &[String],
     limits: &[String],
-    most: Option<u64>,
+    whole: Option<Whole<'_>>,
     stop: &Stop,
 ) -> anyhow::Result<u64> {
     let (program, args) = tar.split_first().context("no tar")?;
@@ -273,17 +303,17 @@ pub(super) fn unpack_into(
         let (out, said) = pipes(&zstd);
         Ok((zstd, out.context("zstd's stdout")?, listen(said)))
     });
-    let mut over = false;
+    let mut other = None;
     let unpacked = zstd.and_then(|(zstd, out, zstd_said)| {
-        let (given, through) = match most {
+        let (given, through) = match whole {
             None => (Stdio::from(out), None),
-            Some(most) => (Stdio::piped(), Some((out, most))),
+            Some(whole) => (Stdio::piped(), Some((out, whole))),
         };
         let tar = stop.start(Command::new(program).args(args).arg(dir).stdin(given).stdout(Stdio::null()).stderr(Stdio::piped()));
         let tar = tar.context("starting tar").map(|tar| (listen(pipes(&tar).1), tar));
-        if let (Some((out, most)), Ok((_, tar))) = (through, &tar) {
+        if let (Some((out, whole)), Ok((_, tar))) = (through, &tar) {
             let to = lock(tar).stdin.take().context("tar's stdin")?;
-            over = !copied_within(out, to, most);
+            other = copied_whole(out, to, &whole).err();
         }
         let zstd = (heard(zstd_said), lock(&zstd).wait()?);
         let (said, tar) = tar?;
@@ -292,7 +322,7 @@ pub(super) fn unpack_into(
     let curl_said = curl_said.join().unwrap_or_default();
     let fetched = curl_ended(lock(&curl).wait()?, &curl_said);
     // All that failed: a download cut off fails the two after it, and a full disk the two before.
-    let mut why: Vec<String> = over.then(|| "it unpacks to more than it may".to_owned()).into_iter().collect();
+    let mut why: Vec<String> = other.into_iter().collect();
     why.extend(fetched.err().map(|e| e.to_string()));
     why.extend(unpacked?.into_iter().filter(|(_, (_, ended))| !ended.success()).map(|(name, (said, _))| format!("{name} failed: {said}")));
     anyhow::ensure!(why.is_empty(), "{}", why.join("; "));

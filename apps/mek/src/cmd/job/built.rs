@@ -11,10 +11,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use mek_machines::built::{Counts, Files, Made, Manifest, NO_SET, PARTS, PartOf, blob_id, compiled, counts, machine};
+use mek_machines::built::{Counts, Files, Machine, Made, Manifest, NO_SET, PARTS, PartOf, blob_id, compiled, counts, cpu, sha256};
 use mek_machines::job::Spec;
 
-use super::beside::{Stop, only_files, unpack_into};
+use super::beside::{Stop, Whole, hashed, only_files, unpack_into};
 use super::fetching::{CRATES_MANIFEST, config, heard, listen, mb, put, read_manifest, say};
 use super::{Host, Tools, environment, make_private, remove_any};
 
@@ -71,7 +71,7 @@ pub(super) fn coming(spec: &Spec, work: &Path, scratch: &Path, host: &Host) -> O
             let config = config(&scratch, &format!("set-{n}"), url)?;
             let limits = ["--connect-timeout", "2", "--max-time", &most.as_secs().to_string(), "--max-filesize", &part.packed.to_string()]
                 .map(str::to_owned);
-            let got = unpack_into(&config, &to, &tar, &limits, Some(part.unpacked), &stopped);
+            let got = unpack_into(&config, &to, &tar, &limits, Some(Whole { bytes: part.unpacked, sha256: &part.sha256 }), &stopped);
             let _ = std::fs::remove_file(&config);
             let bytes = got.with_context(|| format!("part {n}"))?;
             anyhow::ensure!(bytes == part.packed, "{bytes} bytes of part {n} came, not the manifest's {}", part.packed);
@@ -104,7 +104,27 @@ pub(super) fn made(spec: &Spec, src: &Path, dir: &Path, t: &Tools<'_>) -> anyhow
     for program in ["rustc", "cargo"] {
         versions.push_str(&version(program, dir, &env, t)?);
     }
-    Ok(Made { files: files(src)?, image, machine: machine(&versions, &env, &dir.join("target").display().to_string()) })
+    // Neither is there on a Mac, whose sets are only ever taken in a test.
+    let host = |path: &str| std::fs::read_to_string(path).or_else(|e| if cfg!(target_os = "linux") { Err(e) } else { Ok(String::new()) });
+    let machine = Machine {
+        system: sha256(packages(&host("/var/lib/dpkg/status").context("reading the installed packages")?).as_bytes()),
+        compiler: sha256(versions.as_bytes()),
+        place: sha256(format!("{env:?}\n{}", dir.join("target").display()).as_bytes()),
+        cpu: cpu(&host("/proc/cpuinfo").context("reading the processor's kind")?),
+    };
+    Ok(Made { files: files(src)?, image, machine })
+}
+
+/// The packages that `status`, dpkg's own list, has installed, with their versions.
+fn packages(status: &str) -> String {
+    status.lines().filter(|line| ["Package: ", "Version: ", "Architecture: ", "Status: "].iter().any(|name| line.starts_with(name))).fold(
+        String::new(),
+        |mut all, line| {
+            all.push_str(line);
+            all.push('\n');
+            all
+        },
+    )
 }
 
 /// What `program -vV` says, with its commit.
@@ -410,12 +430,13 @@ fn pack_part(dir: &Path, said: &str, of: &str, paths: &[PathBuf], pack: &Path) -
         .context("starting zstd")?;
     let heard_zstd = listen(zstd.stderr.take());
     let (mut from, mut to) = (tar.stdout.take().context("tar's stdout")?, zstd.stdin.take().context("zstd's stdin")?);
-    let copied = std::io::copy(&mut from, &mut to);
+    let copied = hashed(&mut from, &mut to);
     drop((from, to));
     let (tar, zstd) = (tar.wait()?, zstd.wait()?);
     anyhow::ensure!(tar.success(), "tar failed: {}", heard(heard_tar));
     anyhow::ensure!(zstd.success(), "zstd failed: {}", heard(heard_zstd));
-    Ok((PartOf { packed: std::fs::metadata(&archive)?.len(), unpacked: copied? }, archive))
+    let (unpacked, sha256) = copied?;
+    Ok((PartOf { packed: std::fs::metadata(&archive)?.len(), unpacked, sha256 }, archive))
 }
 
 /// Gives every file at and below `path` one name only, as cargo gives a build script two; all there are files and
