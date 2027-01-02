@@ -76,8 +76,8 @@ pub(super) fn tree(local: &Local, timing: &Value) -> Span {
         .with(vec![Span::leaf("spec", n(phases, "spec_ms")), fetch, Span::leaf("command", n(phases, "run_ms"))])
         .noted(match timing.get("taken_over").and_then(Value::as_str) {
             None => "its boot and the report's way back are unattributed",
-            Some("booked") => "mek restarted meanwhile: its start is in here, unattributed, as its boot is",
-            Some(_) => "mek restarted meanwhile: how long its start and boot took isn't known",
+            Some("booked") => "an earlier attempt began it: its start is in here, unattributed, as its boot is",
+            Some(_) => "an earlier attempt began it: how long its start and boot took isn't known",
         });
     let steps = timing.get("start_steps").and_then(Value::as_str).unwrap_or_default();
     let wait = local.wall.saturating_sub(local.asked);
@@ -173,7 +173,7 @@ mod tests {
         timing["taken_over"] = json!("unknown");
         assert!(render(&tree(&local(), &timing)).contains("isn't known"));
         timing["taken_over"] = Value::Null;
-        assert!(!render(&tree(&local(), &timing)).contains("restarted"));
+        assert!(!render(&tree(&local(), &timing)).contains("earlier attempt"));
     }
 
     #[test]

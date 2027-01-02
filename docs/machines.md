@@ -22,9 +22,9 @@ provider's calls), `boot and report` (what the machine's own phases leave: its b
 `spec`, `source` (a slot's checkout or the tarball), `ready` (handing the files to `job`, a slot's cache), the
 `fetch phase` and the `command`. The check's value has the same numbers as `phases` and `timing`.
 
-A job that a new start of mek took over, as after a deploy, counts from its booking (`booked_ms`). How long the start
-took went with the mek that made it, so the line says `start, boot and report` as one, and that mek restarted
-meanwhile. Where nothing says when the job began (a runner's job has no booking), the line says `at least`, with what the
+A job that an earlier attempt began, as of the mek before a deploy or one whose start got no clear answer, counts from its
+booking (`booked_ms`). How long the start took went with that attempt, so the line says `start, boot and report` as one,
+and that an earlier attempt began it. Where nothing says when the job began (a runner's job has no booking), the line says `at least`, with what the
 machine's own phases took. Answers from before 2027-01-02 counted from the takeover: one whose phases are longer than
 its time reads as `at least` too.
 

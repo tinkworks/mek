@@ -1202,8 +1202,8 @@ pub(crate) fn time_line(timing: &dispatch::Timing, phases: Option<&machine::Phas
     let after = if phases.is_some() { "boot and report" } else { "waiting" };
     let mut parts = match timing.taken_over {
         None => vec![format!("start {}{steps}", secs(timing.start_ms)), format!("{after} {}", secs(rest))],
-        Some(TakenOver::Booked) => vec![format!("start, {after} {} (mek restarted meanwhile)", secs(rest))],
-        Some(TakenOver::Unknown) => vec![format!("start, {after} at least {} (mek restarted meanwhile)", secs(rest))],
+        Some(TakenOver::Booked) => vec![format!("start, {after} {} (an earlier attempt began it)", secs(rest))],
+        Some(TakenOver::Unknown) => vec![format!("start, {after} at least {} (an earlier attempt began it)", secs(rest))],
     };
     if let Some(p) = phases {
         parts.push(format!("spec {}", secs(p.spec_ms)));
@@ -3559,10 +3559,10 @@ mod tests {
         let phase = "spec 0.10 s, source 0.50 s, ready 0.10 s, fetch phase 3.40 s, command 22.90 s.";
         let known = job(json!({"start_ms": 0, "report_ms": 33_600, "settle_ms": 0, "taken_over": Booked}));
         assert_eq!(job_time(&known).as_deref(), Some("33.60 s"));
-        let line = format!("Time: 33.60 s in all: start, boot and report 6.60 s (mek restarted meanwhile), {phase}");
+        let line = format!("Time: 33.60 s in all: start, boot and report 6.60 s (an earlier attempt began it), {phase}");
         assert_eq!(job_time_line(&known), Some(line));
 
-        let least = format!("Time: at least 27.00 s in all: start, boot and report at least 0.00 s (mek restarted meanwhile), {phase}");
+        let least = format!("Time: at least 27.00 s in all: start, boot and report at least 0.00 s (an earlier attempt began it), {phase}");
         for unknown in [
             json!({"start_ms": 0, "report_ms": 27_000, "settle_ms": 0, "taken_over": Unknown}),
             // As the mek before stored it.
