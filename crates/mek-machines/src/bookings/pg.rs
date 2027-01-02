@@ -1,8 +1,9 @@
-//! Postgres [`Bookings`] (migration `000017_machine_bookings`). A booking locks its tenant's budget row
+//! Postgres [`Bookings`] (migrations `000017_machine_bookings` and `000049_booked_at`). A booking locks its tenant's budget row
 //! first, so two bookings for one tenant add the month up one after the other. A limit's change and its log entry
 //! (migration `000033_limit_log`) go in one transaction.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
@@ -40,7 +41,7 @@ fn parse_month(text: &str) -> Result<Month, BookingError> {
     Ok(Month { year: y.parse().map_err(|_| bad())?, month: m.parse().map_err(|_| bad())? })
 }
 
-const BOOKING: &str = "SELECT id, tenant, job, size, most_cents, month, machine, cost_cents, closed FROM mek_machine_booking";
+const BOOKING: &str = "SELECT id, tenant, job, size, most_cents, month, booked_ms, machine, cost_cents, closed FROM mek_machine_booking";
 
 fn booked(row: &Row) -> Result<Booked, BookingError> {
     Ok(Booked {
@@ -50,6 +51,7 @@ fn booked(row: &Row) -> Result<Booked, BookingError> {
         size: row.get("size"),
         most: from_db(row.get("most_cents"))?,
         month: parse_month(row.get("month"))?,
+        at: row.get::<_, Option<i64>>("booked_ms").map(|ms| u64::try_from(ms).map(Duration::from_millis).map_err(store)).transpose()?,
         machine: row.get("machine"),
         cost: row.get::<_, Option<i64>>("cost_cents").map(from_db).transpose()?,
         closed: row.get("closed"),
@@ -182,6 +184,7 @@ impl Bookings for PgBookings {
             }
             let most = most(ask)?;
             let month = Month::of(ask.now);
+            let booked_ms = i64::try_from(ask.now.as_millis()).map_err(store)?;
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
             let row = tx
@@ -193,9 +196,9 @@ impl Bookings for PgBookings {
             let over = fits(&spent(&row, b, month)?, month, most)?;
             let made = tx
                 .execute(
-                    "INSERT INTO mek_machine_booking (id, tenant, job, size, most_cents, month) VALUES ($1, $2, $3, $4, $5, $6) \
+                    "INSERT INTO mek_machine_booking (id, tenant, job, size, most_cents, month, booked_ms) VALUES ($1, $2, $3, $4, $5, $6, $7) \
                      ON CONFLICT DO NOTHING",
-                    &[&ask.id, &ask.tenant, &ask.job, &ask.size.name, &to_db(most)?, &month.to_string()],
+                    &[&ask.id, &ask.tenant, &ask.job, &ask.size.name, &to_db(most)?, &month.to_string(), &booked_ms],
                 )
                 .await
                 .map_err(store)?;
@@ -210,6 +213,7 @@ impl Bookings for PgBookings {
                 size: ask.size.name.to_owned(),
                 most,
                 month,
+                at: Some(ask.now),
                 machine: None,
                 cost: None,
                 closed: false,
