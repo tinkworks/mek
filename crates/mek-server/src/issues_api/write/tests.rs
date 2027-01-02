@@ -112,7 +112,7 @@ async fn what_may_not_write_changes_and_logs_nothing() {
         ("1/own", json!({"revision": 0}), StatusCode::BAD_REQUEST),
         // A misspelled name is refused, not taken for a field left out.
         ("1/own", json!({"revision": 0, "own": {"blockedBy": ["#2"]}}), StatusCode::BAD_REQUEST),
-        ("1/own", json!({"revision": 0, "own": {"decisions": [{"question": "Which?", "anwser": "this"}]}}), StatusCode::BAD_REQUEST),
+        ("1/own", json!({"revision": 0, "own": {"decisions": [{"question": "Which?", "reply": "this"}]}}), StatusCode::BAD_REQUEST),
         ("1/own", asked(0, " "), StatusCode::BAD_REQUEST),
         ("1/own", asked(0, &secret), StatusCode::UNPROCESSABLE_ENTITY),
         ("1/own/7/undo", json!({}), StatusCode::NOT_FOUND),
