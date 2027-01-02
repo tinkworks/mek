@@ -1,11 +1,11 @@
 //! The tree that a run's machines compare their files with, from the webhook to the machine's spec.
 
 use super::{App, Machined, main_app, passing};
-use crate::fake::{Trouble, sha};
+use crate::fake::sha;
 use std::sync::Arc;
 
-const PROGRAM: &str =
-    "await lint(); await format(); await together({ checks: [[\"textLint\", {}], [\"shellLint\", {}]] }); await test({ on: \"mac\" });";
+const PROGRAM: &str = r#"await lint(); await format();
+    await together({ checks: [{ function: "textLint" }, { function: "shellLint" }] }); await test({ on: "mac" });"#;
 
 fn app() -> (App, Arc<Machined>) {
     let machines = passing();
@@ -34,7 +34,7 @@ async fn each_machine_is_told_the_merges_tree() {
 #[tokio::test]
 async fn a_tree_without_an_id_is_named_by_git_on_the_machine() {
     let (app, machines) = app();
-    app.github.trouble(Trouble::Broken("/repos/octo/repo/git/commits/"));
+    app.github.same_tree("no id", &sha(9));
     let told = told(&app, &machines).await;
     assert!(told.iter().all(|(tree, git)| tree.is_none() && *git), "{told:?}");
 }

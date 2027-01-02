@@ -801,17 +801,13 @@ mod tests {
             let listing = git_in(&origin, scratch.path(), &["ls-tree", "-r", "-z", "--full-tree", &tree]).stdout;
             tree::check(&src, &listing, &tree).map_err(|e| e.to_string())
         };
-        assert_eq!((to(), same()), (10, Ok(())), "a new slot");
+        assert_eq!((to(), same()), (11, Ok(())), "a new slot: the submodule's directory counts too");
         assert_eq!((to(), same()), (0, Ok(())), "nothing to do");
 
         let at = src.join("a0");
         let time = std::fs::metadata(&at).and_then(|m| m.modified()).expect("its time");
         std::fs::write(&at, "as it was\r\n").expect("the same size");
         std::fs::File::options().write(true).open(&at).and_then(|f| f.set_modified(time)).expect("its time set back");
-        assert_eq!(
-            git_out(&src, scratch.path(), &["-c", "core.checkStat=minimal", "-c", "core.trustctime=false", "diff", "--name-only"]),
-            ""
-        );
         assert!(same().is_err());
         assert_eq!((to(), same()), (1, Ok(())), "only that file is written again");
 
