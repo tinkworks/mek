@@ -71,6 +71,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_PROVENANCE_NOTARIES` | comma-separated hex public keys of the notaries whose provider proofs count | none: every record is logged as unproven |
 | `MEK_API_TOKENS` | the bearer tokens of the settings, [monthly limits](#monthly-limits), trust ladder and vouches, requests, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
 | `MEK_REQUEST_UNDO_DAYS` | for how many whole days, 1 to 365, a maintainer can take back [deleting a stranger's request](requests.md#deleting-them) | 7 days |
+| `MEK_REQUEST_REMOVAL_WAIT_HOURS` | how many whole hours, 1 to 720, a confirmed [removal of a request's text](requests.md#removing-a-requests-text) waits | 24 hours |
 | `MEK_ACCOUNTS` | `on` serves sign-up and sign-in to admins signed in through Cloudflare Access, and to nobody without `MEK_ACCESS_*`; `open` serves them to anyone ([accounts.md](accounts.md#who-can-reach-them)); not a secret. Leave it unset until the `MEK_MAIL_*` variables below are set | the `/account` pages and `/api/account*` routes are off, and the boot log names `MEK_ACCOUNTS` |
 | `MEK_APP_DIR` | the app's web build, served under `/app/`; ci/Dockerfile builds it into the image and sets `/app` | `/app/` is a 404 |
 | `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD`, `MEK_ADMIN_EMAILS` | Cloudflare Access in front of the pages ([access.md](access.md)) | the pages are public, `/admin/` is off, and the boot log says so |
@@ -622,6 +623,15 @@ kept too, with everything a stranger wrote in them, unmasked.
 `/api/app/repositories/{owner}/{repo}/milestones` and `milestones/{number}` read GitHub as they are asked, as the pull
 requests above do, with the same token as the issues; nothing of them is stored. Without the permission they are a 503
 `issues_refused`.
+
+## Removed requests and a restored database
+
+A [removed request](requests.md#removing-a-requests-text) is still in the database provider's history for as long as that
+goes back. Before restoring to an earlier time, save the ids: `SELECT id, removed_ms, removal FROM mek_request_deleted`.
+After it, and before mek serves: in one transaction, `SELECT set_config('mek.delete_requests', 'on', true)`, delete those
+ids from `mek_stranger_request` and insert the saved rows into `mek_request_deleted`
+with `ON CONFLICT (id) DO NOTHING`, as the restored table may hold some of them; then move the counter of
+`mek_stranger_request.id` past the highest of them.
 
 ## Logs
 

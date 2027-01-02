@@ -133,6 +133,13 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek get`, `mek loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
 | `mek cert` | self-signed certificates for development |
 | `mek grotz login` | let this checkout's Bazel use its repository's grotz: writes the address and key that `grotz tenant show` gives on this computer to `user.bazelrc`, which git must ignore, and prints neither (`--tenant` for another, or for one that grotz's `tenant.sh` made, `--client laptop\|lane`, `--output FILE`; [docs/bazel.md](docs/bazel.md#using-grotz)) |
+| `mek requests deleted` | for mek's operator, where the server runs: a repository's deleted requests, with their text; each look is logged ([docs/requests.md](docs/requests.md#meks-operator)) |
+| `mek requests restore` | take back a deletion, by its entry in the action log |
+| `mek requests remove` | ask to remove a request's text for good (`--why secret-purge\|legal-takedown`) |
+| `mek requests confirm` | ask the second time: starts the wait |
+| `mek requests override` | end a removal's wait |
+| `mek requests cancel` | drop a removal |
+| `mek requests complete` | remove the request, once confirmed and waited for or overridden |
 | `mek grotz assign` | for mek's operator, where the server runs: make a grotz app a tenant's own and its `grotz` setting (`--tenant`, then `--app APP`, or `--shared` for the one `GROTZ_APP` names; it never prints the name; [docs/settings.md](docs/settings.md#whose-a-grotz-name-is)) |
 | `mek hook keygen\|pre\|post` | the agent harness's hooks: sign a record of each edit and send it to mek's provenance log (`--key`, `--server`) |
 | `mek settings list\|get\|set\|delete\|log` | the settings mek's server stores for a repository (`-R OWNER/NAME`) or a tenant (`--owner OWNER`), and who changed them; the token is `MEK_TOKEN` |
@@ -245,6 +252,8 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/repos/{owner}/{repo}/requests/delete` | public | hides requests, for the same people: `{"ids": [1]}`, `{"before_ms": N}` or `{"all": true}` answers how many and a `confirm`; sent again with it, it deletes exactly those, or nothing and a 409 |
 | `GET /api/repos/{owner}/{repo}/requests/deleted` | public | the deleted requests: all to an admin, and to a maintainer those they can still take back |
 | `POST /api/repos/{owner}/{repo}/requests/deletions/{id}/skip` | public | ends the time in which the maintainer can take a deletion back; an admin |
+| `POST /api/repos/{owner}/{repo}/requests/{id}/removal` | public | asks to remove a request's text for good (`{"exception": "secret-purge"}` or `"legal-takedown"`); an admin, never an agent ([docs/requests.md](docs/requests.md#removing-a-requests-text)) |
+| `POST /api/repos/{owner}/{repo}/requests/removals/{id}/{step}` | public | `confirm` (who asked), `override` (ends the wait), `cancel` or `complete` (removes the request) a removal; an admin |
 | `POST /api/repos/{owner}/{repo}/requests/deletions/{id}/undo` | public | restores what a deletion hid, or hides again what a restoring showed: who did it, for 7 days after a deletion, and an admin always |
 | `GET /api/repos/{owner}/{repo}/agents/events` | public | what agents said of a repository, from `?after=N` on, oldest first, with `next` to ask from (`?limit=`, `?kind=`, `?about=`; [crates/mek-agents](crates/mek-agents/README.md)); a token from `MEK_API_TOKENS`, a person's or an agent's with `agents:read` or `agents:write`, for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 until it is set |
 | `GET /api/repos/{owner}/{repo}/agents/claims` | public | who is working on what now; the same token |

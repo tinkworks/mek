@@ -1,16 +1,17 @@
 //! Postgres [`Requests`], over `mek-db`'s pool (migrations `000012_stranger_requests` and
-//! `000052_requests_deleted`). Everything that changes a request or counts them against the [`Caps`] first takes
+//! `000052_requests_deleted` and `000053_requests_removed`). Everything that changes a request or counts them against the [`Caps`] first takes
 //! an advisory lock for its tenant, so each happens as one; a deletion and its undo write their entry in the action log
 //! in the same transaction. Removing a row is skipped unless its transaction asks for it (migration
-//! `000050_requests_kept`), which nothing here does.
+//! `000050_requests_kept`), which only the completion of a removal does.
 
 use super::delete::{self, Counted, Deleted, Done, Hide, Which, Who};
+use super::remove::{self, Removal, RemovalStep};
 use super::{Caps, NewRequest, Page, Request, Requests, Room, StoreError, clock_ms, failed};
 use mek_core::cache::BoxFut;
 use mek_core::clock::SharedClock;
 use mek_db::pg::tokio_postgres::{self, GenericClient, IsolationLevel, Row, Transaction};
 use mek_db::pg::{Pool, PooledClient};
-use mek_settings::action::{self, Name};
+use mek_settings::action::{self, Exception, Name};
 use mek_settings::store::Scope;
 
 /// The lock's first half: every change of requests in this database. The second is the tenant's hash.
@@ -37,7 +38,7 @@ impl PgRequests {
         tx: &impl GenericClient,
         action: Result<action::Action, action::InvalidAction>,
     ) -> Result<action::Entry, StoreError> {
-        action::append_request_in(tx, self.clock.as_ref(), &action.map_err(failed)?).await.map_err(failed)
+        action::append_request_in(tx, self.clock.as_ref(), &action.map_err(failed)?).await.map_err(remove::refused)
     }
 
     /// Under the tenant's lock, the state of what `entry` hid or restored, if `who` may undo it, and how many requests
@@ -131,6 +132,50 @@ async fn chosen(c: &impl GenericClient, scope: &Scope, which: &Which, through: u
     rows.map_err(failed)?.iter().map(|row| number(row, "id")).collect()
 }
 
+/// Whether request `id` of `scope` is kept, hidden or not.
+async fn there(c: &impl GenericClient, scope: &Scope, id: u64) -> Result<bool, StoreError> {
+    let (tenant, repository) = names(scope);
+    let row = c
+        .query_opt(
+            "SELECT id FROM mek_stranger_request WHERE id = $1 AND tenant = $2 AND repository = $3",
+            &[&bound(id), &tenant, &repository],
+        )
+        .await
+        .map_err(failed)?;
+    Ok(row.is_some())
+}
+
+/// The page of `scope`'s hidden requests that `who` may see.
+async fn hidden_in(c: &impl GenericClient, scope: &Scope, who: &Who, now_ms: u64, page: Page) -> Result<Vec<Deleted>, StoreError> {
+    let (tenant, repository) = names(scope);
+    let limit = i64::try_from(page.limit()).map_err(failed)?;
+    let before = bound(page.before.unwrap_or(u64::MAX));
+    let now_ms = bound(now_ms);
+    // The same rule as `Hide::open_to`, for hidden ones.
+    let rows = c
+        .query(
+            "SELECT r.id, r.at_ms, r.title, r.body, r.hidden_action, r.hidden_ms, r.hidden_until_ms, a.person \
+             FROM mek_stranger_request r JOIN mek_action a ON a.id = r.hidden_action \
+             WHERE r.tenant = $1 AND r.repository = $2 AND r.hidden AND r.id < $3 \
+               AND ($5 OR (a.person = $6 AND $7 < r.hidden_until_ms)) \
+             ORDER BY r.id DESC LIMIT $4",
+            &[&tenant, &repository, &before, &limit, &who.admin, &who.name.as_str(), &now_ms],
+        )
+        .await
+        .map_err(failed)?;
+    rows.iter()
+        .map(|row| {
+            Ok(Deleted {
+                request: request(row, scope)?,
+                entry: number(row, "hidden_action")?,
+                by: Name::new(row.get("person")).map_err(failed)?,
+                at_ms: number(row, "hidden_ms")?,
+                until_ms: number(row, "hidden_until_ms")?,
+            })
+        })
+        .collect()
+}
+
 impl Requests for PgRequests {
     fn add<'a>(&'a self, request: &'a NewRequest) -> BoxFut<'a, Result<u64, StoreError>> {
         Box::pin(async move {
@@ -221,34 +266,88 @@ impl Requests for PgRequests {
 
     fn deleted<'a>(&'a self, scope: &'a Scope, who: &'a Who, page: Page) -> BoxFut<'a, Result<Vec<Deleted>, StoreError>> {
         Box::pin(async move {
-            let (tenant, repository) = names(scope);
-            let limit = i64::try_from(page.limit()).map_err(failed)?;
-            let before = bound(page.before.unwrap_or(u64::MAX));
-            let now_ms = bound(clock_ms(self.clock.as_ref()));
+            let now_ms = clock_ms(self.clock.as_ref());
             let client = self.pool.get().await.map_err(failed)?;
-            // The same rule as `Hide::open_to`, for hidden ones.
-            let rows = client
-                .query(
-                    "SELECT r.id, r.at_ms, r.title, r.body, r.hidden_action, r.hidden_ms, r.hidden_until_ms, a.person \
-                     FROM mek_stranger_request r JOIN mek_action a ON a.id = r.hidden_action \
-                     WHERE r.tenant = $1 AND r.repository = $2 AND r.hidden AND r.id < $3 \
-                       AND ($5 OR (a.person = $6 AND $7 < r.hidden_until_ms)) \
-                     ORDER BY r.id DESC LIMIT $4",
-                    &[&tenant, &repository, &before, &limit, &who.admin, &who.name.as_str(), &now_ms],
+            hidden_in(&**client, scope, who, now_ms, page).await
+        })
+    }
+
+    fn look<'a>(&'a self, scope: &'a Scope, who: &'a Who, page: Page) -> BoxFut<'a, Result<Vec<Deleted>, StoreError>> {
+        Box::pin(async move {
+            let mut client = self.pool.get().await.map_err(failed)?;
+            let tx = locked(&mut client, scope.tenant_name()).await?;
+            let found = hidden_in(&tx, scope, who, clock_ms(self.clock.as_ref()), page).await?;
+            self.append(&tx, delete::looking(scope, who, found.len())).await?;
+            tx.commit().await.map_err(failed)?;
+            Ok(found)
+        })
+    }
+
+    fn ask_removal<'a>(
+        &'a self,
+        scope: &'a Scope,
+        id: u64,
+        who: &'a Who,
+        exception: Exception,
+        wait_ms: u64,
+    ) -> BoxFut<'a, Result<Removal, StoreError>> {
+        Box::pin(async move {
+            let mut client = self.pool.get().await.map_err(failed)?;
+            let tx = locked(&mut client, scope.tenant_name()).await?;
+            if !there(&tx, scope, id).await? {
+                return Err(StoreError::NoRemoval);
+            }
+            let entry = self.append(&tx, remove::asking(scope, id, who, exception, wait_ms)).await?;
+            tx.commit().await.map_err(failed)?;
+            Ok(Removal { entry: entry.id, request: id, exception, until_ms: None })
+        })
+    }
+
+    fn step_removal<'a>(
+        &'a self,
+        scope: &'a Scope,
+        entry: u64,
+        who: &'a Who,
+        step: RemovalStep,
+    ) -> BoxFut<'a, Result<Removal, StoreError>> {
+        Box::pin(async move {
+            let mut client = self.pool.get().await.map_err(failed)?;
+            let tx = locked(&mut client, scope.tenant_name()).await?;
+            // No entry has a number Postgres can't hold.
+            if i64::try_from(entry).is_err() {
+                return Err(StoreError::NoRemoval);
+            }
+            let thread = action::get_request_in(&tx, entry).await.map_err(failed)?.ok_or(StoreError::NoRemoval)?;
+            let removal = remove::of(scope, &thread).ok_or(StoreError::NoRemoval)?;
+            // Removed already, by this removal or another: nothing is left to complete, whatever the log says of it.
+            if step == RemovalStep::Complete && !there(&tx, scope, removal.request).await? {
+                return Err(StoreError::NoRemoval);
+            }
+            let done = self.append(&tx, Ok(step.action(who, &thread))).await?;
+            if step == RemovalStep::Complete {
+                // Without this the trigger of migration 50 skips the deletion.
+                tx.query_one("SELECT set_config('mek.delete_requests', 'on', true)", &[]).await.map_err(failed)?;
+                let (tenant, repository) = names(scope);
+                let gone = tx
+                    .execute(
+                        "DELETE FROM mek_stranger_request WHERE id = $1 AND tenant = $2 AND repository = $3",
+                        &[&bound(removal.request), &tenant, &repository],
+                    )
+                    .await
+                    .map_err(failed)?;
+                // The row was there under this lock, so anything else means the trigger skipped it.
+                if gone != 1 {
+                    return Err(failed("the removal took no row"));
+                }
+                tx.execute(
+                    "INSERT INTO mek_request_deleted (id, removed_ms, removal) VALUES ($1, $2, $3)",
+                    &[&bound(removal.request), &bound(done.at_ms), &bound(removal.entry)],
                 )
                 .await
                 .map_err(failed)?;
-            rows.iter()
-                .map(|row| {
-                    Ok(Deleted {
-                        request: request(row, scope)?,
-                        entry: number(row, "hidden_action")?,
-                        by: Name::new(row.get("person")).map_err(failed)?,
-                        at_ms: number(row, "hidden_ms")?,
-                        until_ms: number(row, "hidden_until_ms")?,
-                    })
-                })
-                .collect()
+            }
+            tx.commit().await.map_err(failed)?;
+            Ok(remove::after(removal, &thread, step, &done))
         })
     }
 

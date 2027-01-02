@@ -280,6 +280,8 @@ fn compression() -> CompressionLayer<impl Predicate> {
 ///   `MEK_API_TOKENS` names; `GET` lists them to its maintainers, never to an agent (`requests`)
 /// - `POST .../requests/delete` hides them, `GET .../requests/deleted` lists those to who may restore them, and
 ///   `POST .../requests/deletions/{id}/undo` and `.../skip` do that and end the wait (`requests::delete`)
+/// - `POST .../requests/{id}/removal` and `.../requests/removals/{id}/{step}` remove a request's text, for an admin
+///   (`requests::remove`)
 /// - `/api/repos/{owner}/{repo}/agents/...` takes and reads what agents say of a repository, only when
 ///   `MEK_API_TOKENS` is set (`agent_api`)
 /// - `GET /api/sessions`, `GET` and `PUT /api/sessions/{id}`: the app's sessions of the person holding
@@ -446,6 +448,8 @@ fn request_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/repos/{owner}/{repo}/requests/deleted", get(requests::delete::deleted))
         .route("/api/repos/{owner}/{repo}/requests/deletions/{id}/skip", post(requests::delete::skip))
         .route("/api/repos/{owner}/{repo}/requests/deletions/{id}/undo", post(requests::delete::undo))
+        .route("/api/repos/{owner}/{repo}/requests/{id}/removal", post(requests::remove::ask))
+        .route("/api/repos/{owner}/{repo}/requests/removals/{id}/{step}", post(requests::remove::step))
 }
 
 /// The operator's router, for a listener the internet can't reach (`mek serve --internal-addr`).

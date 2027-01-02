@@ -33,7 +33,7 @@ use clients::{Client, Clients, Tier};
 use mek_core::cache::BoxFut;
 use mek_core::clock::SharedClock;
 use mek_core::ratelimit::Bucket;
-use mek_settings::action;
+use mek_settings::action::{self, Exception};
 use mek_settings::store::Scope;
 use serde_json::{Value as JsonValue, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +49,9 @@ mod pg;
 pub use pg::PgRequests;
 
 use delete::Hide;
+pub(crate) mod remove;
 pub use delete::{Counted, Deleted, Done, TAKE_BACK_MS, Which, Who};
+pub use remove::{REMOVAL_WAIT_MS, Removal, RemovalStep, removal_wait_ms};
 
 /// The longest title, in characters, once cleaned.
 pub const MAX_TITLE: usize = 200;
@@ -298,6 +300,10 @@ pub enum StoreError {
     Changed,
     #[error("there is no such deletion, or not for who asks")]
     NoDeletion,
+    #[error("there is no such request or removal")]
+    NoRemoval,
+    #[error(transparent)]
+    Refused(action::Refused),
     #[error("requests store: {0}")]
     Store(String),
 }
@@ -340,6 +346,26 @@ pub trait Requests: Send + Sync {
     /// `wait_ms` from now. An admin may always, a maintainer only for an entry of their own, and a deletion only
     /// until its wait ends. Otherwise, and for an entry that was undone already, [`StoreError::NoDeletion`].
     fn undo<'a>(&'a self, scope: &'a Scope, entry: u64, who: &'a Who, wait_ms: u64) -> BoxFut<'a, Result<Done, StoreError>>;
+
+    /// [`Requests::deleted`] for mek's operator, with an entry in the action log in the same step.
+    fn look<'a>(&'a self, scope: &'a Scope, who: &'a Who, page: Page) -> BoxFut<'a, Result<Vec<Deleted>, StoreError>>;
+
+    /// Asks to remove the text of request `id` of `scope`, hidden or not ([`StoreError::NoRemoval`] when there is none):
+    /// the first entry of an irreversible action, which waits `wait_ms` once confirmed.
+    fn ask_removal<'a>(
+        &'a self,
+        scope: &'a Scope,
+        id: u64,
+        who: &'a Who,
+        exception: Exception,
+        wait_ms: u64,
+    ) -> BoxFut<'a, Result<Removal, StoreError>>;
+
+    /// Takes `step` of the removal that entry `entry` asked for, as the action log allows it
+    /// ([`StoreError::Refused`]). [`RemovalStep::Complete`] removes the row and keeps its id, in one step with the
+    /// entry. Nothing brings it back.
+    fn step_removal<'a>(&'a self, scope: &'a Scope, entry: u64, who: &'a Who, step: RemovalStep)
+    -> BoxFut<'a, Result<Removal, StoreError>>;
 
     /// Ends the wait of deletion `entry` now, for an admin, with an entry in the action log unless it was over
     /// already. Answers the deletion.
@@ -416,7 +442,7 @@ impl MemRequests {
     }
 
     fn append(&self, action: Result<action::Action, action::InvalidAction>) -> Result<action::Entry, StoreError> {
-        self.actions.append_request_now(&action.map_err(failed)?).map_err(failed)
+        self.actions.append_request_now(&action.map_err(failed)?).map_err(remove::refused)
     }
 
     /// The state of what `entry` hid or restored, if `who` may undo it, and how many requests that is.
@@ -526,6 +552,57 @@ impl Requests for MemRequests {
         })
     }
 
+    fn look<'a>(&'a self, scope: &'a Scope, who: &'a Who, page: Page) -> BoxFut<'a, Result<Vec<Deleted>, StoreError>> {
+        Box::pin(async move {
+            let found = self.deleted(scope, who, page).await?;
+            self.append(delete::looking(scope, who, found.len()))?;
+            Ok(found)
+        })
+    }
+
+    fn ask_removal<'a>(
+        &'a self,
+        scope: &'a Scope,
+        id: u64,
+        who: &'a Who,
+        exception: Exception,
+        wait_ms: u64,
+    ) -> BoxFut<'a, Result<Removal, StoreError>> {
+        Box::pin(async move {
+            let state = self.state();
+            if !state.rows(scope).iter().any(|row| row.request.id == id) {
+                return Err(StoreError::NoRemoval);
+            }
+            let entry = self.append(remove::asking(scope, id, who, exception, wait_ms))?;
+            Ok(Removal { entry: entry.id, request: id, exception, until_ms: None })
+        })
+    }
+
+    fn step_removal<'a>(
+        &'a self,
+        scope: &'a Scope,
+        entry: u64,
+        who: &'a Who,
+        step: RemovalStep,
+    ) -> BoxFut<'a, Result<Removal, StoreError>> {
+        Box::pin(async move {
+            let mut state = self.state();
+            let thread = self.actions.get_now(entry).ok_or(StoreError::NoRemoval)?;
+            let removal = remove::of(scope, &thread).ok_or(StoreError::NoRemoval)?;
+            let there = state.rows(scope).iter().any(|row| row.request.id == removal.request);
+            if step == RemovalStep::Complete && !there {
+                return Err(StoreError::NoRemoval);
+            }
+            let done = self.append(Ok(step.action(who, &thread)))?;
+            if step == RemovalStep::Complete
+                && let Some(rows) = state.kept.get_mut(&row_key(scope))
+            {
+                rows.retain(|row| row.request.id != removal.request);
+            }
+            Ok(remove::after(removal, &thread, step, &done))
+        })
+    }
+
     fn undo<'a>(&'a self, scope: &'a Scope, entry: u64, who: &'a Who, wait_ms: u64) -> BoxFut<'a, Result<Done, StoreError>> {
         Box::pin(async move {
             let mut state = self.state();
@@ -563,7 +640,9 @@ impl Requests for MemRequests {
 /// its own; together they expect an empty store.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{Caps, Counted, Done, MAX_LIST, NewRequest, Page, Request, Requests, Room, StoreError, TAKE_BACK_MS, Which, Who};
+    use super::{
+        Caps, Counted, Done, MAX_LIST, NewRequest, Page, RemovalStep, Request, Requests, Room, StoreError, TAKE_BACK_MS, Which, Who,
+    };
 
     /// Caps small enough that filling a store to them is quick on any database, and still above
     /// [`MAX_LIST`], so that a full repository shows a read is capped.
@@ -574,7 +653,7 @@ pub mod conformance {
         deleted_per_tenant: (MAX_LIST + 30) * 3,
     };
     use mek_core::clock::Fake;
-    use mek_settings::action::{self, Name, Step};
+    use mek_settings::action::{self, Exception, Name, Refused, Step};
     use mek_settings::store::Scope;
     use std::time::Duration;
 
@@ -596,6 +675,8 @@ pub mod conformance {
         a_deletion_is_seen_by_whom_it_may(store, clock).await;
         undoing_and_undoing_that(store, clock).await;
         deleting_makes_room_up_to_its_own_limit(store).await;
+        an_operators_look_is_logged(store, log).await;
+        a_removal_is_asked_twice_and_waits(store, log, clock).await;
         the_log_says_who_and_how_many(store, log).await;
         at_once_only_one_wins(store).await;
     }
@@ -696,6 +777,85 @@ pub mod conformance {
             ids.push(store.add(&new(scope, title, at_ms)).await.expect("add"));
         }
         ids
+    }
+
+    /// An operator reads every deleted request, and each look is an entry without a word of one.
+    pub async fn an_operators_look_is_logged(store: &dyn Requests, log: &dyn action::Store) {
+        let scope = repository("look", "widgets");
+        let operator = Who { name: Name::new("operator").expect("a name"), admin: true };
+        let maya = Who { name: Name::new("maya").expect("a name"), admin: false };
+        add_all(store, &scope, &["zzz-looked-at"]).await;
+        delete(store, &scope, &Which::All, &maya).await;
+
+        let seen = store.look(&scope, &operator, Page::first(MAX_LIST)).await.expect("look");
+        assert_eq!(seen.iter().map(|d| d.request.title.as_str()).collect::<Vec<_>>(), ["zzz-looked-at"]);
+        let entry = log.log("requests/look/widgets", 1).await.expect("log").remove(0);
+        assert_eq!((entry.action.what.as_str(), entry.action.principal.to_string().as_str()), ("request.look", "user:operator"));
+        assert!(!format!("{entry:?}").contains("zzz"), "{entry:?}");
+
+        store.undo(&scope, seen[0].entry, &operator, TAKE_BACK_MS).await.expect("restore");
+        assert_eq!(titles(store, &scope).await, ["zzz-looked-at"]);
+    }
+
+    /// A removal is confirmed by who asked, waits unless an admin ends the wait, can be cancelled, and only its
+    /// completion takes the row.
+    pub async fn a_removal_is_asked_twice_and_waits(store: &dyn Requests, log: &dyn action::Store, clock: &Fake) {
+        let scope = repository("remove", "widgets");
+        let ada = Who { name: Name::new("ada").expect("a name"), admin: true };
+        let bea = Who { name: Name::new("bea").expect("a name"), admin: true };
+        let ids = add_all(store, &scope, &["zzz-secret", "stays", "zzz-legal"]).await;
+        let (secret, legal) = (ids[0], ids[2]);
+        let wait = 1_000;
+
+        let missing = store.ask_removal(&scope, legal.saturating_add(1_000), &ada, Exception::SecretPurge, wait).await;
+        assert_eq!(missing, Err(StoreError::NoRemoval));
+        let elsewhere = repository("remove", "gadgets");
+        assert_eq!(store.ask_removal(&elsewhere, secret, &ada, Exception::SecretPurge, wait).await, Err(StoreError::NoRemoval));
+
+        let asked = store.ask_removal(&scope, secret, &ada, Exception::SecretPurge, wait).await.expect("ask");
+        let step = async |who: &Who, step| store.step_removal(&scope, asked.entry, who, step).await;
+        assert!(matches!(step(&ada, RemovalStep::Complete).await, Err(StoreError::Refused(_))), "not confirmed");
+        assert!(matches!(step(&bea, RemovalStep::Confirm).await, Err(StoreError::Refused(_))), "not who asked");
+        assert_eq!(store.step_removal(&elsewhere, asked.entry, &ada, RemovalStep::Confirm).await, Err(StoreError::NoRemoval));
+        let confirmed = step(&ada, RemovalStep::Confirm).await.expect("confirm");
+        assert!(confirmed.until_ms.is_some());
+        assert!(matches!(step(&ada, RemovalStep::Complete).await, Err(StoreError::Refused(Refused::Waiting { .. }))));
+        assert_eq!(titles(store, &scope).await.len(), 3, "nothing is removed before completion");
+
+        // Another admin ends the wait.
+        step(&bea, RemovalStep::Override).await.expect("override");
+        step(&bea, RemovalStep::Complete).await.expect("complete");
+        assert_eq!(titles(store, &scope).await, ["zzz-legal", "stays"]);
+        assert!(matches!(step(&ada, RemovalStep::Cancel).await, Err(StoreError::Refused(_))), "done for good");
+        assert_eq!(store.ask_removal(&scope, secret, &ada, Exception::SecretPurge, wait).await, Err(StoreError::NoRemoval));
+
+        // A hidden one goes too, after the wait; of two removals of it one completes.
+        delete(store, &scope, &Which::Ids([legal].into()), &ada).await;
+        let unconfirmed = store.ask_removal(&scope, legal, &ada, Exception::LegalTakedown, wait).await.expect("ask");
+        let first = store.ask_removal(&scope, legal, &ada, Exception::LegalTakedown, wait).await.expect("ask");
+        let second = store.ask_removal(&scope, legal, &bea, Exception::LegalTakedown, wait).await.expect("ask");
+        store.step_removal(&scope, first.entry, &ada, RemovalStep::Confirm).await.expect("confirm");
+        store.step_removal(&scope, second.entry, &bea, RemovalStep::Confirm).await.expect("confirm");
+        clock.advance(Duration::from_millis(wait));
+        store.step_removal(&scope, first.entry, &ada, RemovalStep::Complete).await.expect("complete");
+        assert_eq!(store.step_removal(&scope, second.entry, &bea, RemovalStep::Complete).await, Err(StoreError::NoRemoval));
+        // With the row gone, completing answers alike whatever the removal's state: done, unconfirmed or cancelled.
+        let gone = Err(StoreError::NoRemoval);
+        assert_eq!(store.step_removal(&scope, first.entry, &ada, RemovalStep::Complete).await, gone, "twice");
+        store.step_removal(&scope, second.entry, &bea, RemovalStep::Cancel).await.expect("cancel");
+        assert_eq!(store.step_removal(&scope, second.entry, &bea, RemovalStep::Complete).await, gone, "cancelled");
+        for number in [i64::MAX.unsigned_abs().saturating_add(1), u64::MAX] {
+            assert_eq!(store.step_removal(&scope, number, &ada, RemovalStep::Confirm).await, gone, "{number}");
+        }
+        assert_eq!(store.step_removal(&scope, unconfirmed.entry, &ada, RemovalStep::Complete).await, gone, "unconfirmed");
+        assert_eq!(deleted(store, &scope, &ada).await, Vec::<String>::new());
+
+        // The other domain's log can't take a step of one, and no entry holds a word of a request.
+        let entries = log.log(&format!("requests/remove/widgets/{secret}"), 10).await.expect("log");
+        assert_eq!(entries.len(), 4);
+        assert!(!format!("{entries:?}").contains("zzz"), "{entries:?}");
+        let by_hand = log.append(&action::Action::cancel(entries[0].action.principal.clone(), &entries[3])).await;
+        assert!(matches!(by_hand, Err(action::AppendError::Refused(Refused::Reserved(_)))), "{by_hand:?}");
     }
 
     /// Page after page, each request comes once, the deleted ones left out.
@@ -911,6 +1071,8 @@ pub struct RequestsApi {
     behind_proxy: bool,
     scan: Arc<dyn Scan>,
     take_back_ms: u64,
+    removal_wait_ms: u64,
+    clock: SharedClock,
 }
 
 impl fmt::Debug for RequestsApi {
@@ -928,10 +1090,12 @@ impl RequestsApi {
             repositories: BTreeSet::new(),
             store,
             limiter: Bucket::new(RATE, BURST, clock.clone()),
-            clients: Clients::new(CLIENT, NETWORK, MAX_CLIENTS, clock),
+            clients: Clients::new(CLIENT, NETWORK, MAX_CLIENTS, clock.clone()),
             behind_proxy: false,
             scan: Arc::new(Erk),
             take_back_ms: TAKE_BACK_MS,
+            removal_wait_ms: REMOVAL_WAIT_MS,
+            clock,
         }
     }
 
@@ -955,6 +1119,13 @@ impl RequestsApi {
     #[must_use]
     pub fn behind_proxy(mut self) -> Self {
         self.behind_proxy = true;
+        self
+    }
+
+    /// How long a confirmed removal of a request's text waits, instead of [`REMOVAL_WAIT_MS`].
+    #[must_use]
+    pub fn removal_waits(mut self, ms: u64) -> Self {
+        self.removal_wait_ms = ms;
         self
     }
 
@@ -1005,6 +1176,8 @@ fn store_failed(e: &StoreError) -> Response {
             "these are no longer the requests that were counted, so nothing was deleted. Ask again without `confirm`",
         ),
         StoreError::NoDeletion => refuse(StatusCode::NOT_FOUND, "not_found", "there is no such deletion"),
+        StoreError::NoRemoval => refuse(StatusCode::NOT_FOUND, "not_found", "there is no such request or removal"),
+        StoreError::Refused(why) => refuse(StatusCode::CONFLICT, "refused", why.to_string()),
         StoreError::Store(_) => {
             tracing::error!(error = %e, "the requests store failed");
             refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the requests store failed; try again")
@@ -1131,6 +1304,10 @@ fn asked<'a>(s: &'a AppState, headers: &HeaderMap, owner: &str, repo: &str) -> R
     let Principal::User(name) = principal else {
         return no(StatusCode::FORBIDDEN, "forbidden", "an agent never reads strangers' requests; a maintainer does".to_owned());
     };
+    // The action log's name for mek's operator (`mek requests`).
+    if name.eq_ignore_ascii_case("operator") {
+        return no(StatusCode::FORBIDDEN, "forbidden", "`operator` names who runs mek, so no token may".to_owned());
+    }
     if !allows(tenant, grant, Action::ReadRequests, &scope) {
         let message = format!("only a maintainer or an admin of {} reads its requests, and deletes them", scope.owner());
         return no(StatusCode::FORBIDDEN, "forbidden", message);
@@ -1268,6 +1445,31 @@ mod tests {
 
         fn skip<'a>(&'a self, scope: &'a Scope, entry: u64, who: &'a Who) -> BoxFut<'a, Result<Done, StoreError>> {
             self.inner.skip(scope, entry, who)
+        }
+
+        fn look<'a>(&'a self, scope: &'a Scope, who: &'a Who, page: Page) -> BoxFut<'a, Result<Vec<Deleted>, StoreError>> {
+            self.inner.look(scope, who, page)
+        }
+
+        fn ask_removal<'a>(
+            &'a self,
+            scope: &'a Scope,
+            id: u64,
+            who: &'a Who,
+            exception: Exception,
+            wait_ms: u64,
+        ) -> BoxFut<'a, Result<Removal, StoreError>> {
+            self.inner.ask_removal(scope, id, who, exception, wait_ms)
+        }
+
+        fn step_removal<'a>(
+            &'a self,
+            scope: &'a Scope,
+            entry: u64,
+            who: &'a Who,
+            step: RemovalStep,
+        ) -> BoxFut<'a, Result<Removal, StoreError>> {
+            self.inner.step_removal(scope, entry, who, step)
         }
     }
 
@@ -1727,6 +1929,43 @@ mod tests {
             (&room["kept"], &room["deleted"], &room["deleted_max"], &room["nearly_full"]),
             (&json!(0), &json!(3), &json!(1), &json!(true))
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_removes_a_request_asked_twice_and_after_the_wait() {
+        let clock = Arc::new(mek_core::clock::Fake::default());
+        let store = Arc::new(MemRequests::new(clock.clone()));
+        let api = RequestsApi::new(tokens(), store, clock.clone()).for_repositories(["acme/widgets"]).removal_waits(1_000);
+        let app = crate::api::router(AppState::new(Config { requests: Some(api), ..Config::default() }));
+        sent(&app, &["a-secret", "stays"]).await;
+        let base = "/api/repos/acme/widgets/requests";
+        let ask = r#"{"exception": "secret-purge"}"#;
+        let removal = format!("{base}/1/removal");
+        for (token, code) in [(None, 401), (Some(BOT), 403), (Some(WRITER), 403), (Some(MAX), 403)] {
+            assert_eq!(call(&app, "POST", &removal, token, ask).await.0.as_u16(), code);
+        }
+        // The body is read only for an admin.
+        let long = "x".repeat(2_000);
+        assert_eq!(call(&app, "POST", &removal, Some(MAX), &long).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &removal, Some(MAYA), &long).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        for body in ["{}", r#"{"exception": "ownership-transfer"}"#] {
+            assert_eq!(call(&app, "POST", &removal, Some(MAYA), body).await.0, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(call(&app, "POST", &format!("{base}/9/removal"), Some(MAYA), ask).await.0, StatusCode::NOT_FOUND);
+
+        let (code, asked) = call(&app, "POST", &removal, Some(MAYA), ask).await;
+        assert_eq!(code, StatusCode::OK, "{asked}");
+        let step = |step: &str| format!("{base}/removals/{}/{step}", asked["removal"]);
+        for token in [BOT, MAX] {
+            assert_eq!(call(&app, "POST", &step("confirm"), Some(token), "").await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(call(&app, "POST", &step("complete"), Some(MAYA), "").await.1["error"]["code"], "refused");
+        assert!(call(&app, "POST", &step("confirm"), Some(MAYA), "").await.1["until_ms"].is_u64());
+        assert_eq!(call(&app, "POST", &step("complete"), Some(MAYA), "").await.1["error"]["code"], "waiting");
+        assert_eq!(call(&app, "POST", &step("purge"), Some(MAYA), "").await.0, StatusCode::NOT_FOUND);
+        clock.advance(std::time::Duration::from_millis(1_000));
+        assert_eq!(call(&app, "POST", &step("complete"), Some(MAYA), "").await.0, StatusCode::OK);
+        assert_eq!(titles(&app, base, MAYA).await, ["stays"]);
     }
 
     #[tokio::test]

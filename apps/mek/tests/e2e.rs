@@ -5228,6 +5228,21 @@ async fn grotz_assign_says_what_it_needs_and_not_the_shared_name() {
     assert!(!ok && said.contains("--shared") && !said.contains("sekrit"), "{said}");
 }
 
+/// `mek requests` needs the server's database, and only the two exceptions that remove a request.
+#[tokio::test]
+async fn requests_commands_say_what_they_need() {
+    let run = async |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mek"));
+        command.arg("requests").args(args).env_remove("DATABASE_URL").env_remove("DATABASE_URL_DIRECT");
+        let out = command.output().await.expect("mek runs");
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, said) = run(&["deleted", "acme/widgets"]).await;
+    assert!(!ok && said.contains("DATABASE_URL"), "{said}");
+    let (ok, said) = run(&["remove", "acme/widgets", "1", "--why", "ownership-transfer"]).await;
+    assert!(!ok && said.contains("legal-takedown"), "{said}");
+}
+
 /// Errors of the command line name the cause and the next step, and no answer is made up.
 #[tokio::test]
 async fn command_line_errors_say_what_to_do() {

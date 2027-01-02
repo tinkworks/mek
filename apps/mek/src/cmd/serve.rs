@@ -1276,10 +1276,19 @@ fn requests_api(
     );
     let api = mek_server::requests::RequestsApi::new(tokens.clone(), crate::backend::requests_store(db, clock.clone())?, clock.clone())
         .for_repositories(served)
-        .take_back_for(take_back_ms(std::env::var("MEK_REQUEST_UNDO_DAYS").ok().as_deref()));
+        .take_back_for(take_back_ms(std::env::var("MEK_REQUEST_UNDO_DAYS").ok().as_deref()))
+        .removal_waits(removal_wait_ms(std::env::var("MEK_REQUEST_REMOVAL_WAIT_HOURS").ok().as_deref()));
     // On Fly, its proxy appends the client's address and then the app's IP to `X-Forwarded-For`;
     // elsewhere nothing vouches for that header, so the connection's address is the client.
     Ok(if std::env::var_os("FLY_APP_NAME").is_some() { api.behind_proxy() } else { api })
+}
+
+/// How long a removal of a request's text waits: `MEK_REQUEST_REMOVAL_WAIT_HOURS`, or a day.
+fn removal_wait_ms(hours: Option<&str>) -> u64 {
+    mek_server::requests::removal_wait_ms(hours).unwrap_or_else(|| {
+        tracing::error!("MEK_REQUEST_REMOVAL_WAIT_HOURS isn't 1 to 720 whole hours: a removal of a request waits 24 hours");
+        mek_server::requests::REMOVAL_WAIT_MS
+    })
 }
 
 /// How long who deleted strangers' requests can take it back: `MEK_REQUEST_UNDO_DAYS`, 1 to 365 whole days, or 7 days
