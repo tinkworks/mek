@@ -54,6 +54,14 @@ struct Inner {
     locals: BTreeMap<LocalId, Local>,
 }
 
+/// What one signer was contradicted about.
+#[derive(Default)]
+struct Wrong {
+    name: String,
+    /// Each with its repository's number.
+    inputs: std::collections::BTreeSet<(u64, [u8; 32])>,
+}
+
 struct Local {
     answer: LocalAnswer,
     taken_back: bool,
@@ -194,16 +202,15 @@ impl Inner {
     }
 
     fn disagreements(&self) -> Vec<Disagreements> {
-        type Inputs = std::collections::BTreeSet<(u64, [u8; 32])>;
-        let mut by: BTreeMap<[u8; 32], (String, Inputs)> = BTreeMap::new();
+        let mut by: BTreeMap<[u8; 32], Wrong> = BTreeMap::new();
         for local in self.locals.values().filter(|local| self.stands(local)) {
-            let (name, inputs) = by.entry(local.answer.signer).or_default();
+            let Wrong { name, inputs } = by.entry(local.answer.signer).or_default();
             local.answer.name().clone_into(name);
             inputs.insert((local.answer.repository.id, local.answer.inputs.0));
         }
         let count = |inputs: usize| i64::try_from(inputs).unwrap_or(i64::MAX);
         let mut all: Vec<_> =
-            by.into_iter().map(|(signer, (name, inputs))| Disagreements { signer, name, inputs: count(inputs.len()) }).collect();
+            by.into_iter().map(|(signer, Wrong { name, inputs })| Disagreements { signer, name, inputs: count(inputs.len()) }).collect();
         all.sort_by_key(|d| std::cmp::Reverse(d.inputs));
         all
     }
