@@ -655,6 +655,23 @@ impl Mek {
         asked.await?
     }
 
+    /// Tells mek that this job needs no token for its crates: it gives none out from then on.
+    async fn no_crates_token(&self) -> anyhow::Result<()> {
+        let url = format!("{}/crates-token", self.base);
+        let told = across_handover(&mek_core::clock::System, &mek_client::TokioSleeper, async || {
+            let r = match self.http.send(Method::DELETE, &url, &[(header::AUTHORIZATION, self.auth.clone())], None).await {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(anyhow::Error::from(e))),
+            };
+            let said = || anyhow::anyhow!("mek answered {} when told that this job needs no token for its crates", r.status);
+            if not_yet(r.status) {
+                return Ok(Err(said()));
+            }
+            if r.status.is_success() { Ok(Ok(())) } else { Err(said()) }
+        });
+        told.await?
+    }
+
     /// Posts a piece of the log. `Ok(false)`: mek doesn't know this job (404), as after a restart that lost it.
     async fn log(&self, piece: Bytes) -> anyhow::Result<bool> {
         let url = format!("{}/log", self.base);
@@ -968,19 +985,7 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         handoff::restore(h, t).await?;
         phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
     }
-    let mut through = muztazh::Through::default();
-    let prepared = through.prepare(spec, dir, t).await;
-    match prepared {
-        // A version that is held back is so without the restored crates, too.
-        Err(why) if restored.is_some() && cache.is_some_and(|c| c.crates) && !muztazh::is_sure(&why) => {
-            fetching::say(t, format!("mek job: {why:#}\nmek job: once more, without the restored crates\n")).await;
-            // All of cargo's home: what it unpacked from them, and the stamps that say the fetch is done.
-            t.host.end_job_processes();
-            remove_any(&t.home.join(".cargo"))?;
-            through.prepare(spec, dir, t).await?;
-        }
-        prepared => prepared?,
-    }
+    let through = muztazh::ready(spec, dir, restored.is_some() && cache.is_some_and(|c| c.crates), t).await?;
     if let Some(cache) = cache {
         let saving = Instant::now();
         let save = match kept {

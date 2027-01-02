@@ -660,8 +660,11 @@ changed cargo or its home. Nor for what fetches more than the crates of the job'
 What each rule is for: a token reads every crate muztazh has for 15 minutes, and the repository isn't trusted with it.
 
 - **mek's server asks** for the token when it starts the machine, with its own secret, and gives it to the machine once (`POST
-  /machine/jobs/{id}/crates-token`). The spec says only that there is one.
+  /machine/jobs/{id}/crates-token`). The spec says only that there is one. A job that turns out to need none says so before
+  `prepare` (`DELETE`, the same route), and mek gives none out after that.
 - **The machine asks mek** only after `cargo fetch --offline` failed: when the restored crates are all there is to get, no token is used.
+- **No token after `prepare` began.** A fetch that fails with restored crates is tried again without them before it. When
+  `prepare` itself fails, a job whose crates came through muztazh ends.
 - **`cargo fetch` runs** before any command of the spec and after every process of the job's user was ended, and again so after it. Its folder
   is empty and the job's user can't write there, so cargo reads no configuration of the repository's and rustup no toolchain file.
   `mek job` reads the toolchain file, and names the toolchain. One with a `path` fails the job. The source, its

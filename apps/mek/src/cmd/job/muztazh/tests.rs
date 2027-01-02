@@ -64,13 +64,18 @@ async fn given(State(muztazh): State<Arc<Muztazh>>) -> axum::response::Response 
     given.map_or_else(|| StatusCode::GONE.into_response(), |given| axum::Json(given).into_response())
 }
 
+async fn not_needed(State(muztazh): State<Arc<Muztazh>>) -> StatusCode {
+    lock(&muztazh.given).take();
+    StatusCode::NO_CONTENT
+}
+
 /// A repository with one dependency, `tiny` 1.0.0, which muztazh has, and a token for its job.
 async fn world(tag: &str) -> World {
     let scratch = Scratch::new(tag);
     let muztazh = Arc::new(Muztazh { given: Mutex::new(Some(Answer::Token { token: token() })), ..Muztazh::default() });
     let app = axum::Router::new()
         .route("/cargo/{*path}", get(served))
-        .route("/machine/jobs/j/crates-token", post(given))
+        .route("/machine/jobs/j/crates-token", post(given).delete(not_needed))
         .route("/machine/jobs/j/log", post(async || ()))
         .with_state(muztazh.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
@@ -103,7 +108,7 @@ async fn world(tag: &str) -> World {
     )
     .expect("a lockfile");
     std::fs::create_dir_all(scratch.path().join("home")).expect("a home");
-    let host = Host { mac: false, mac_network: false, linux_root: false, unshare: false, ip: false, setpriv: false, job_user: false };
+    let host = Host::default();
     World { host, mek: Mek::new(&url, "j", "t").expect("a client"), crates: Crates::at(&url, "octo/repo"), muztazh, scratch }
 }
 
@@ -137,7 +142,7 @@ impl World {
             Cargo::new(&self.crates, &self.repo(), None, program.to_owned(), Duration::from_mins(2), &tools).expect("an empty folder");
         cargo.pause = Duration::ZERO;
         let mut through = Through::default();
-        let done = through.with(&cargo, &tools).await;
+        let done = through.with(&cargo, &mut None, &tools).await;
         let log = String::from_utf8_lossy(&lock(&self.mek.held)).into_owned();
         assert_hidden(log.as_bytes());
         (through, done, log)
@@ -154,6 +159,78 @@ impl World {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("executable");
         program.display().to_string()
     }
+}
+
+/// What [`ready`] ran for a job whose `prepare` is one command: `offline` and `token` for cargo's fetches, `prepare` for that
+/// command, each of the other two with a `!` if it had the token. Then how it ended, and what mek still had for the job.
+/// `offline`, `token` and `prepare` are how each ends.
+#[cfg(unix)]
+async fn ran(tag: &str, restored: bool, [offline, token, prepare]: [&str; 3]) -> (Vec<String>, anyhow::Result<Through>, Option<Answer>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut world = world(tag).await;
+    let (home, scratch, own) = (world.home(), world.scratch.path().join("private"), world.scratch.path().join("own"));
+    world.host = crate::cmd::job::tests::host_of_stand_ins(&own, &home.join("bin"));
+    let events = world.scratch.path().join("events");
+    let script = |at: PathBuf, text: String| {
+        std::fs::write(&at, format!("#!/bin/sh\n{text}\n")).expect("a script");
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    };
+    let (to, has) = (events.display(), format!("${{{TOKEN_ENV}:+!}}"));
+    let cargo = format!("case \"$*\" in *--offline*) echo offline{has} >> '{to}'; {offline};; esac\necho token >> '{to}'; {token}");
+    script(own.join("cargo"), cargo);
+    script(home.join("bin/ready"), format!("echo prepare{has} >> '{to}'; {prepare}"));
+    std::fs::create_dir_all(home.join(".cargo/registry")).expect("what was restored");
+    let mut spec: Spec = serde_json::from_value(serde_json::json!({
+        "id": "j", "function": "test", "source": {"kind": "tarball", "url": "", "token": "", "commit": ""},
+        "workspace": "", "prepare": [["ready"]], "argv": [], "env": {}, "time_limit_secs": 60,
+    }))
+    .expect("a spec");
+    spec.fetch.muztazh = Some(world.crates.clone());
+    let tools = Tools { host: &world.host, mek: &world.mek, home: &home, scratch: &scratch };
+    let done = ready(&spec, &world.repo(), restored, &tools).await;
+    let ran = std::fs::read_to_string(&events).expect("something ran").lines().map(str::to_owned).collect();
+    let left = lock(&world.muztazh.given).take();
+    (ran, done, left)
+}
+
+/// The order that the token counts on, with and without one: every fetch, then the repository's commands.
+#[cfg(unix)]
+#[tokio::test]
+async fn crates_are_fetched_before_the_first_command_and_no_token_is_left_for_it() {
+    for (token, restored) in [(true, false), (true, true), (false, false), (false, true)] {
+        let offline = if token { "exit 101" } else { "exit 0" };
+        let (ran, done, left) = ran("muztazh-order", restored, [offline, "exit 0", "exit 0"]).await;
+        assert!(done.expect("ready").may_keep());
+        let all: &[&str] = if token { &["offline", "token", "prepare"] } else { &["offline", "prepare"] };
+        assert_eq!((ran.as_slice(), left), (all.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>().as_slice(), None));
+    }
+}
+
+/// With restored crates or without, whether a token was needed or not.
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_is_fetched_again_once_a_command_of_the_repositorys_failed() {
+    for (token, restored) in [(true, true), (false, true), (true, false)] {
+        let offline = if token { "exit 101" } else { "exit 0" };
+        let (ran, done, left) = ran("muztazh-prepare-fails", restored, [offline, "exit 0", "exit 1"]).await;
+        let why = done.expect_err("it failed");
+        assert!(why.to_string().contains("preparing with `ready` failed") && !fails_the_check(&why), "{why:#}");
+        let all: &[&str] = if token { &["offline", "token", "prepare"] } else { &["offline", "prepare"] };
+        assert_eq!((ran, left), (all.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>(), None));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fetch_that_fails_with_restored_crates_is_tried_without_them_before_any_command() {
+    // Its tries fail as long as the restored crates are there.
+    let token = "test ! -d \"$CARGO_HOME/registry\" || exit 101";
+    let (ran, done, left) = ran("muztazh-again", true, ["exit 101", token, "exit 0"]).await;
+    done.expect("ready");
+    assert_eq!((ran.join(" ").as_str(), left), ("offline token token offline token prepare", None));
+    let (ran, done, _) = self::ran("muztazh-once", false, ["exit 101", token, "exit 0"]).await;
+    assert!(fails_the_check(&done.expect_err("failed")));
+    assert_eq!(ran.join(" "), "offline token token");
 }
 
 /// No piece of the token that says anything is in `text`.
@@ -192,7 +269,9 @@ async fn with_cargo_cargo_gets_its_crates_through_muztazh_and_leaves_no_token() 
     let limit = Duration::from_mins(1);
     let (none, home) = (BTreeMap::new(), world.home());
     let flush = crate::cmd::job::Flush::Later;
-    let ran = crate::cmd::job::run_logged(&fetch, &fetch, &world.repo(), &none, &home, "", limit, &world.mek, flush, None).await;
+    let ran =
+        crate::cmd::job::run_logged(&world.host.as_job(&fetch), &fetch, &world.repo(), &none, &home, "", limit, &world.mek, flush, None)
+            .await;
     assert_eq!(ran.expect("cargo").exit, Some(0), "{}", String::from_utf8_lossy(&lock(&world.mek.held)));
 }
 
@@ -418,7 +497,7 @@ fn a_toolchain_is_named_by_its_channel_or_not_at_all() {
         "[toolchain]\nchannel = \"1.101.0\"\nprofile = \"minimal\"\ncomponents = [\"clippy\"]\ntargets = [\"wasm32-unknown-unknown\"]\n",
     );
     let install = "rustup toolchain install 1.101.0 --no-self-update --profile minimal --component clippy --target wasm32-unknown-unknown";
-    assert_eq!(full.expect("a toolchain").install().join(" "), install);
+    assert_eq!(full.expect("a toolchain").install("rustup".to_owned()).join(" "), install);
     for bad in [
         "",
         "--help",

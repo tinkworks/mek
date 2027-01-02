@@ -170,6 +170,15 @@ impl Board {
         coming.await.inspect_err(|error| tracing::error!(id, %error, "asking muztazh for a job's token broke off")).ok()
     }
 
+    /// Job `id` needs no token for muztazh: from now on [`Board::crates_answer`] has none for it.
+    pub fn no_crates_answer(&self, id: &str) {
+        if let Some(e) = lock(&self.jobs).get_mut(id)
+            && let Crates::Coming(coming) = std::mem::replace(&mut e.crates, Crates::Given)
+        {
+            coming.abort();
+        }
+    }
+
     /// Posts `spec` for a machine to take, replacing a job with the same id.
     pub fn post(&self, spec: Spec) -> Posted {
         self.posted(spec, false)

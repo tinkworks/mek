@@ -254,11 +254,21 @@ mod tests {
             let kept = serde_json::to_string(&board.spec(id)).expect("json");
             assert!(kept.contains("octo/repo") && !kept.contains("mzj_") && !kept.contains("mzt_"), "{kept}");
         }
+        // One that said it needs none gets none, asked for already or not. mek's request may have gone out by then.
+        for (id, ahead) in [("aaaaaaa5", true), ("aaaaaaa6", false)] {
+            let _posted = board.post(spec(id, Some(Crates::at(URL, "octo/repo"))));
+            if ahead {
+                board.ask_ahead(id);
+            }
+            board.no_crates_answer(id);
+            board.ask_ahead(id);
+            assert_eq!(board.crates_answer(id).await, None, "{id}");
+        }
         let _posted = board.post(spec("aaaaaaa3", None));
         board.ask_ahead("aaaaaaa3");
         assert_eq!((board.crates_answer("aaaaaaa3").await, board.crates_answer("aaaaaaa4").await), (None, None));
         let asked = mek_core::clock::lock(&asked).clone();
-        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!((2..=3).contains(&asked.len()), "{asked:?}");
         let lower = asked[0].to_ascii_lowercase();
         assert!(lower.starts_with("post /token ") && lower.contains(&format!("authorization: bearer {SECRET}")), "{lower}");
         assert!(asked[0].ends_with(r#"{"repository":"octo/repo","seconds":900}"#), "{}", asked[0]);

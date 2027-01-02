@@ -60,6 +60,16 @@ pub(crate) async fn crates_token(State(state): State<AppState>, Path(id): Path<S
     }
 }
 
+/// `DELETE /machine/jobs/{id}/crates-token`: the job needs none, so there is none for it any more ([`Board::no_crates_answer`]).
+pub(crate) async fn no_crates_token(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let Some(board) = board(&state) else { return refused() };
+    if !known(board, &id, &headers) {
+        return refused();
+    }
+    board.no_crates_answer(&id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// `GET /machine/seats/{machine}`: which job reused machine `machine` was started for, with that job's token and
 /// spec, for the machine's own token ([`Board::seated`]). A machine this mek started for no job is told so with a
 /// 410. Anything else is refused as an unknown job is: a machine then asks again, as this mek may not know its job
@@ -300,6 +310,9 @@ mod tests {
         let app = app(board);
         for (token, status) in [(None, 404), (Some("nope"), 404), (Some(posted.token.as_str()), 410)] {
             let r = app.clone().oneshot(req("POST", "/machine/jobs/aaaaaaa1/crates-token", token, Body::empty())).await.expect("call");
+            assert_eq!(r.status().as_u16(), status, "{token:?}");
+            let status = if status == 410 { 204 } else { status };
+            let r = app.clone().oneshot(req("DELETE", "/machine/jobs/aaaaaaa1/crates-token", token, Body::empty())).await.expect("call");
             assert_eq!(r.status().as_u16(), status, "{token:?}");
         }
     }

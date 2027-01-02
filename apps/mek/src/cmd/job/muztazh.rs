@@ -4,7 +4,7 @@
 //! cargo has the token, and the repository isn't trusted with it. So:
 //!
 //! - Only on a clean machine, where no earlier job could write to cargo or its home ([`not_here`]).
-//! - Before anything of the repository's ran, in an empty folder that the job can't write to ([`Cargo::new`]): cargo reads no
+//! - Before anything of the repository's ran, and never after ([`ready`]), in an empty folder that the job can't write to ([`Cargo::new`]): cargo reads no
 //!   configuration of the repository's there, nor rustup its toolchain file. mek reads that one, and names the toolchain.
 //! - All that cargo prints goes through [`Mask`] before it is logged, kept or judged.
 //! - Whether crates.io may stand in is what muztazh answers mek ([`Cargo::judge`]), not what cargo prints.
@@ -70,29 +70,65 @@ pub(super) fn fails_the_check(why: &anyhow::Error) -> bool {
     why.downcast_ref::<Refused>().is_some_and(|refused| refused.to_string() == why.to_string())
 }
 
-/// Where a job's crates came from, and what it was given for them: a second try has no other token.
-#[derive(Default)]
+/// Where a job's crates came from.
+#[derive(Debug, Default)]
 pub(super) struct Through {
-    given: Option<Answer>,
     fell_back: bool,
 }
 
-impl Through {
-    /// The crates through muztazh, if the spec says so, then `prepare`.
-    pub(super) async fn prepare(&mut self, spec: &Spec, dir: &Path, t: &Tools<'_>) -> anyhow::Result<()> {
-        if let Some(crates) = &spec.fetch.muztazh {
-            self.fetch(crates, spec, dir, t).await?;
-        }
-        super::prepare(spec, dir, t.home, t.host, t.mek).await
+/// The crates through muztazh, if the spec says so, and only then `prepare`, the first of the spec's commands. What fails
+/// with crates that were `restored` is tried once more without them, each of the two by itself: once `prepare` has begun,
+/// nothing is fetched with a token. So a job whose crates came through muztazh ends when `prepare` fails.
+pub(super) async fn ready(spec: &Spec, dir: &Path, restored: bool, t: &Tools<'_>) -> anyhow::Result<Through> {
+    let mut through = Through::default();
+    if let Some(crates) = &spec.fetch.muztazh {
+        through.crates(crates, spec, dir, restored, t).await?;
     }
+    let again = restored && (spec.fetch.muztazh.is_none() || through.fell_back);
+    match super::prepare(spec, dir, t.home, t.host, t.mek).await {
+        Err(why) if again => {
+            without_restored(&why, t)?;
+            super::prepare(spec, dir, t.home, t.host, t.mek).await?;
+        }
+        prepared => prepared?,
+    }
+    Ok(through)
+}
 
+/// Takes the restored crates away after `why`: all of cargo's home, with what it unpacked from them and the stamps that
+/// say the fetch is done.
+fn without_restored(why: &anyhow::Error, t: &Tools<'_>) -> anyhow::Result<()> {
+    say(t, &format!("mek job: {why:#}\nmek job: once more, without the restored crates\n"));
+    t.host.end_job_processes();
+    remove_any(&t.home.join(".cargo"))
+}
+
+impl Through {
     /// Whether what cargo downloaded may be kept for other jobs: not when crates.io stood in, as no job that goes through
     /// muztazh could use it.
     pub(super) fn may_keep(&self) -> bool {
         !self.fell_back
     }
 
-    async fn fetch(&mut self, crates: &Crates, spec: &Spec, dir: &Path, t: &Tools<'_>) -> anyhow::Result<()> {
+    /// Every fetch with the job's token. Afterwards there is none, neither here nor at mek.
+    async fn crates(&mut self, crates: &Crates, spec: &Spec, dir: &Path, restored: bool, t: &Tools<'_>) -> anyhow::Result<()> {
+        let mut given = None;
+        match self.fetch(crates, spec, dir, &mut given, t).await {
+            // A version that is held back is so without the restored crates, too.
+            Err(why) if restored && given.is_some() && !is_sure(&why) => {
+                without_restored(&why, t)?;
+                self.fetch(crates, spec, dir, &mut given, t).await?;
+            }
+            fetched => fetched?,
+        }
+        if given.is_none() {
+            t.mek.no_crates_token().await?;
+        }
+        Ok(())
+    }
+
+    /// `given`: what mek answered for the token, which a second try uses again.
+    async fn fetch(&mut self, crates: &Crates, spec: &Spec, dir: &Path, given: &mut Option<Answer>, t: &Tools<'_>) -> anyhow::Result<()> {
         if let Some(why) = not_here(job_cache().is_some(), t.host.switches_user()) {
             self.fell_back = true;
             say(t, &format!("mek job: {why}: its crates come from crates.io, not through muztazh\n"));
@@ -102,30 +138,30 @@ impl Through {
         t.host.end_job_processes();
         let limit = Duration::from_secs(spec.time_limit_secs);
         let toolchain = toolchain(dir, &spec.workspace)?;
-        let cargo = Cargo::new(crates, dir, toolchain, "cargo".to_owned(), limit, t)?;
+        let cargo = Cargo::new(crates, dir, toolchain, t.host.tool("cargo"), limit, t)?;
         cargo.install(t).await?;
-        let done = self.with(&cargo, t).await;
+        let done = self.with(&cargo, given, t).await;
         // Its `git` or `rustc`, if one outlived it, has the token too.
         t.host.end_job_processes();
         remove_any(&cargo.folder)?;
         done
     }
 
-    async fn with(&mut self, cargo: &Cargo<'_>, t: &Tools<'_>) -> anyhow::Result<()> {
+    async fn with(&mut self, cargo: &Cargo<'_>, given: &mut Option<Answer>, t: &Tools<'_>) -> anyhow::Result<()> {
         let began = Instant::now();
         // Without the token: after a restore everything may be here.
         let mut passed = cargo.run(&["--offline"], &[], None, t).await?.passed;
         let mut asking = Duration::ZERO;
         if !passed {
-            let given = if let Some(given) = &self.given {
+            let answer = if let Some(given) = &*given {
                 given.clone()
             } else {
                 let asked = Instant::now();
-                let given = t.mek.crates_token().await?;
+                let answer = t.mek.crates_token().await?;
                 asking = asked.elapsed();
-                self.given.insert(given).clone()
+                given.insert(answer).clone()
             };
-            let token = match given {
+            let token = match answer {
                 Answer::Token { token } => token,
                 Answer::Down { why, setup } => {
                     self.fall_back(&why, setup, t);
@@ -362,7 +398,7 @@ impl<'a> Cargo<'a> {
         if here {
             return Ok(());
         }
-        let ran = self.command(&toolchain.install(), &[], None, t).await?;
+        let ran = self.command(&toolchain.install(t.host.tool("rustup")), &[], None, t).await?;
         anyhow::ensure!(ran.passed, "installing the toolchain {} failed, as the log shows", toolchain.channel);
         Ok(())
     }
@@ -386,13 +422,15 @@ impl<'a> Cargo<'a> {
         let mut vars = BTreeMap::from([("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]);
         vars.extend(self.toolchain.iter().map(|toolchain| ("RUSTUP_TOOLCHAIN".to_owned(), toolchain.channel.clone())));
         vars.extend(env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
-        let as_job = t.host.as_job(argv);
-        let (program, args) = as_job.split_first().context("an empty command")?;
+        // This program's own `PATH`, without the job's `~/bin`.
+        vars.extend(t.host.path.iter().map(|path| ("PATH".to_owned(), path.to_string_lossy().into_owned())));
+        let (all, vars) = t.host.as_job(argv).start(environment(&vars, t.home, None), t.home)?;
+        let (program, args) = all.split_first().context("an empty command")?;
         let mut child = Command::new(program)
             .args(args)
             .current_dir(&self.folder)
             .env_clear()
-            .envs(environment(&vars, t.home, None))
+            .envs(vars)
             .envs(token.map(|token| (TOKEN_ENV, token)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -511,8 +549,9 @@ impl Toolchain {
         })
     }
 
-    fn install(&self) -> Vec<String> {
-        let mut argv: Vec<String> = ["rustup", "toolchain", "install", &self.channel, "--no-self-update"].map(str::to_owned).to_vec();
+    fn install(&self, rustup: String) -> Vec<String> {
+        let mut argv = vec![rustup];
+        argv.extend(["toolchain", "install", &self.channel, "--no-self-update"].map(str::to_owned));
         for (flag, values) in
             [("--profile", self.profile.as_slice()), ("--component", self.components.as_slice()), ("--target", self.targets.as_slice())]
         {
