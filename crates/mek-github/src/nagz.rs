@@ -1143,7 +1143,6 @@ mod tests {
         assert!(!aside.summary.contains("LICENSE"), "a link to a text is no news: {}", aside.summary);
     }
 
-    /// Review of #513, finding 6: deep nesting is unchecked, and fails, instead of overflowing the stack of the server.
     /// What is found again in a cache is what a parse finds: also a file that is too deep, which a cache has no findings of.
     #[test]
     fn a_cache_changes_no_answer() {
@@ -1172,6 +1171,7 @@ mod tests {
         }
     }
 
+    /// Review of #513, finding 6: deep nesting is unchecked, and fails, instead of overflowing the stack of the server.
     #[test]
     fn deep_nesting_fails_and_does_not_overflow_the_stack() {
         for text in ["fn f() { let _ = ".to_owned() + &"(".repeat(3000), "fn f() ".to_owned() + &"{".repeat(2000), "mod a {".repeat(3000)] {
