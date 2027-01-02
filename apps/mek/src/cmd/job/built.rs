@@ -142,7 +142,7 @@ fn source(home: &Path) -> anyhow::Result<String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("reading cargo's own {name}")),
         };
-        sources.extend(config.get("source").map(ToString::to_string));
+        sources.extend(config.get("source").map(|source| format!("{source:?}")));
     }
     Ok(if sources.is_empty() { "crates-io".to_owned() } else { sha256(format!("{sources:?}").as_bytes()) })
 }

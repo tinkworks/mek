@@ -2763,7 +2763,7 @@ impl Context<'_> {
 
     /// The tree of `at` if this run has listed it.
     pub(crate) fn listed(&self, at: &Sha) -> Option<Vec<TreeEntry>> {
-        lock(&self.trees).get(at.as_str()).cloned()
+        lock(&self.trees).get(at.as_str()).cloned()?.ok()
     }
 
     /// The tree of `at`, listed once in this run.

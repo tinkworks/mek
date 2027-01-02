@@ -128,14 +128,7 @@ impl<S: Sleeper> Worker<S> {
         let merge = Sha::of(&files);
 
         let mirror = Mirror::new(Arc::new(overlay.store().clone()), name);
-        let source = match mirror.file(&merge, pipeline::FILE, pipeline::MAX_SOURCE).await.map_err(git)? {
-            File::Missing => return Ok(Looked::NoPipeline),
-            file => match pipeline::source(file) {
-                Some(Ok(source)) => source,
-                // The push's check says why it can't be read.
-                Some(Err(_)) | None => return Ok(Looked::NoPipeline),
-            },
-        };
+        let Some(source) = program(&mirror, &merge).await? else { return Ok(Looked::NoPipeline) };
 
         let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await.map_err(Error::Runs)?;
         let repository = mek_runs::Repository { id: about.id, name: job.repository.to_string() };
@@ -196,6 +189,15 @@ impl<S: Sleeper> Worker<S> {
         *lock(open) = None;
         Ok(Looked::Ran)
     }
+}
+
+/// The pipeline's program in the files of `merge`; `None` when there is none, or none that can be read, which the push's
+/// check says.
+async fn program(mirror: &Mirror, merge: &Sha) -> Result<Option<String>, Error> {
+    Ok(match mirror.file(merge, pipeline::FILE, pipeline::MAX_SOURCE).await.map_err(git)? {
+        File::Missing => None,
+        file => pipeline::source(file).and_then(Result::ok),
+    })
 }
 
 /// The change's files with their contents, or why it has no run: one is gone, or they are too large together.

@@ -8,15 +8,15 @@ pub(super) fn check(config: &str) -> Result<(), String> {
     let config: toml::Table = config.parse().map_err(|_| "it isn't TOML that mek reads".to_owned())?;
     for (key, value) in &config {
         let harmless = match key.as_str() {
-            // What cargo says and how it downloads. An alias isn't used by mek, and cargo refuses one that hides a command.
-            "alias" | "http" | "net" | "term" => true,
-            // Cargo compares a crate's whole profile.
-            "profile" => true,
+            // What cargo says and how it downloads, and profiles, which it compares whole for each crate.
+            "http" | "net" | "profile" | "term" => true,
+            // Cargo lets one take the place of a command that isn't its own, and mek's jobs use these.
+            "alias" => each(value, |name, _| !["llvm-cov", "nextest"].contains(&name)),
             "build" => each(value, |key, value| match key {
                 "incremental" | "jobs" => true,
                 "rustflags" => flags(value),
                 // A triple, and no file that describes one.
-                "target" => flags(value) && !value.to_string().contains(".json"),
+                "target" => flags(value) && !format!("{value:?}").contains(".json"),
                 _ => false,
             }),
             "target" => each(value, |_, target| {
@@ -101,6 +101,7 @@ mod tests {
             "[target.x86_64-unknown-linux-gnu.foo]\nrustc-link-lib = [\"foo\"]\n",
             "[unstable]\nx = true\n",
             "[something]\n",
+            "[alias]\nllvm-cov = \"run --config other.toml\"\n",
             "not toml",
         ] {
             assert!(check(config).is_err(), "{config}");

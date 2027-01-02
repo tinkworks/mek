@@ -1,6 +1,6 @@
 //! Reads a tar as it goes to the `tar` that unpacks it, and lets through only what a set of compiled dependencies may be
 //! (docs/machines.md, "Compiled dependencies"): plain files and directories at paths inside `target/`, each path once in all
-//! the set's parts, with no special mode bits and no more files than [`MAX_ENTRIES`]. Nothing that isn't is ever unpacked:
+//! the set's parts, with no special mode bits and no more files than `MAX_ENTRIES`. Nothing that isn't is ever unpacked:
 //! a header is judged before its first byte goes on.
 //!
 //! What it reads is what our own packing writes: POSIX's format, with a pax header for what ustar's fields can't hold. It
