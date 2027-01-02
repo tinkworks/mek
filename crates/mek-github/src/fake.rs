@@ -190,7 +190,7 @@ pub fn sign(body: &[u8]) -> String {
 }
 
 /// Git's id for a blob is a digest of its contents; the fake needs only that equal contents give equal ids.
-fn blob_id(bytes: &[u8]) -> String {
+pub(crate) fn blob_id(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }

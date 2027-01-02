@@ -33,11 +33,13 @@ use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec
 
 mod bazel;
 mod beside;
+mod built;
 pub(super) mod checkout;
 mod crates;
 mod egress;
 mod fetching;
 mod handoff;
+mod harmless;
 mod incremental;
 mod memory;
 mod overlay;
@@ -125,9 +127,9 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         empty(&[&src, &home])?;
     }
     let fetching = Instant::now();
-    let (kind, mut moved) = (slot::kind(&spec), None);
+    let (kind, mut moved, mut coming) = (slot::kind(&spec), None, None);
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
-    let sourced = with_source(&mut spec, root.as_deref(), &src, &kind, &mut moved, &tools, &mut phases).await;
+    let sourced = with_source(&mut spec, root.as_deref(), &src, &kind, (&mut moved, &mut coming), &tools, &mut phases).await;
     let fetched = match sourced {
         Ok(src) => {
             let readying = Instant::now();
@@ -144,6 +146,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         Err(e) => Err(e),
     };
+    let (fetched, made) = with_built(fetched, coming, &spec, &tools, &mut phases).await;
     phases.fetch_ms = ms(fetching.elapsed());
     let src = match fetched {
         Ok(src) => src,
@@ -189,6 +192,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     phases.run_ms = ms(running.elapsed());
     left(&spec, &kind, moved.is_some(), ending, &mut phases);
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
+    built::save(&spec, ending, made, &src.join(&spec.workspace), &tools).await;
     let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
     let compared = compared(&spec);
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host), compared }).await
@@ -196,12 +200,13 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
 
 /// The source, where it is, with a box run's overlay; beside it, a share's archive of tests unpacked in `root`
 /// ([`beside`]), from which its command then runs. In `phases`, the source's own time and what the archive took after it.
+/// In `coming`, the dependencies main compiled, on their way.
 async fn with_source(
     spec: &mut Spec,
     root: Option<&Path>,
     src: &Path,
     kind: &str,
-    moved: &mut Option<slot::Moved>,
+    (moved, coming): (&mut Option<slot::Moved>, &mut Option<built::Coming>),
     t: &Tools<'_>,
     phases: &mut Phases,
 ) -> anyhow::Result<PathBuf> {
@@ -210,6 +215,8 @@ async fn with_source(
     // process of `job` too.
     t.host.no_job_process().await.context("the source didn't fetch")?;
     let (archive, stop) = (beside::archive(spec, root), beside::Stop::default());
+    // Not before no process of `job` is left: its tar is one.
+    *coming = built::coming(spec, t);
     let sourcing = async {
         let sourced = source(spec, src, t.host, kind, moved, &mut phases.compare_ms, &stop).await;
         let sourced = with_overlay(sourced, spec, t.mek, t.host, phases).await;
@@ -220,6 +227,42 @@ async fn with_source(
     let sourced = archive.beside(sourcing, &stop, t, &mek_client::TokioSleeper).await;
     phases.restore_ms = ms(began.elapsed()).saturating_sub(phases.source_ms);
     sourced
+}
+
+/// The source once the dependencies main compiled are in its `target/`, for a job that asks for them: without them it is an
+/// error, as the job compares a build with them. And what the set is made of that this job is to save, known before its
+/// command runs.
+async fn with_built(
+    sourced: anyhow::Result<PathBuf>,
+    coming: Option<built::Coming>,
+    spec: &Spec,
+    t: &Tools<'_>,
+    phases: &mut Phases,
+) -> (anyhow::Result<PathBuf>, Option<anyhow::Result<mek_machines::built::Made>>) {
+    if spec.fetch.built.is_none() {
+        return (sourced, None);
+    }
+    let began = Instant::now();
+    let src = match sourced {
+        Ok(src) => src,
+        Err(e) => {
+            if let Some(coming) = coming {
+                coming.drop().await;
+            }
+            return (Err(e), None);
+        }
+    };
+    let dir = src.join(&spec.workspace);
+    let made = built::made(spec, &src, &dir, t);
+    let Some(coming) = coming else {
+        // What is saved for others is what this job's command compiled, all of it.
+        let empty = std::fs::symlink_metadata(dir.join("target")).is_err();
+        let made = made.and_then(|made| empty.then_some(made).ok_or_else(|| anyhow::anyhow!("there was a target/ before the command")));
+        return (Ok(src), Some(made));
+    };
+    let taken = coming.take(made, &dir, t).await;
+    phases.restore_ms = phases.restore_ms.saturating_add(ms(began.elapsed()));
+    (taken.map(|()| src), None)
 }
 
 /// What the job found on its warm slot, for its log and in `phases` ([`slot`]), with what was dropped for room.
@@ -468,6 +511,9 @@ fn room_again(spec: &Spec, ran: &Ran, cache: &Path, host: &Host) -> Option<anyho
 /// phase, what the build wrote.
 async fn execute_measured(spec: &Spec, slot: Option<&Path>, dir: &Path, home: &Path, host: &Host, mek: &Mek) -> anyhow::Result<Ran> {
     let ran = execute(spec, dir, home, host, mek).await;
+    if let Some(line) = ran.as_ref().ok().and_then(|ran| built::compiled_line(spec, ran.elsewhere)) {
+        mek_core::clock::lock(&mek.held).extend_from_slice(line.as_bytes());
+    }
     if slot.is_some() {
         mek_core::clock::lock(&mek.held).extend_from_slice(room::figures("after the command", slot).as_bytes());
     }
@@ -1195,6 +1241,8 @@ struct Ran {
     bazel_out_of_room: bool,
     /// If it is Bazel, a file it counted on is gone ([`bazel::lost_input`]).
     lost_input: bool,
+    /// How many crates cargo compiled that aren't the repository's own ([`built::Count`]).
+    elsewhere: usize,
 }
 
 /// What this host lets `mek job` do to keep a command in: who it is, and which tools it has.
@@ -1671,7 +1719,7 @@ async fn run_logged(
     let mut first = std::mem::take(&mut *mek_core::clock::lock(&mek.held));
     first.extend_from_slice(note.as_bytes());
     let log = Arc::new(Mutex::new(first));
-    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Messages::default()));
     let readers = [
         child.stdout.take().map(|s| read_into(s, log.clone(), None)),
         child.stderr.take().map(|s| read_into(s, log.clone(), Some(stderr.clone()))),
@@ -1715,7 +1763,10 @@ async fn run_logged(
         let _ = r.join();
     }
     let exit = if timed_out { None } else { status.code() };
-    let said = String::from_utf8_lossy(&mek_core::clock::lock(&stderr)).into_owned();
+    let (said, elsewhere) = {
+        let messages = mek_core::clock::lock(&stderr);
+        (String::from_utf8_lossy(&messages.end).into_owned(), messages.compiled.elsewhere())
+    };
     let ran = Ran {
         exit,
         timed_out,
@@ -1723,6 +1774,7 @@ async fn run_logged(
         out_of_room: incremental::out_of_room(exit, &said),
         bazel_out_of_room: bazel::out_of_room(exit, &said),
         lost_input: bazel::lost_input(exit, &said),
+        elsewhere,
     };
     let line = format!("mek job: `{}` took {:.2} s\n", in_short(shown), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
@@ -1756,11 +1808,19 @@ async fn run_logged(
     Ok(ran)
 }
 
-/// Reads `pipe` to its end into `log`, and its last [`incremental::MAX_STDERR`] bytes into `end`.
+/// What is kept of a command's stderr beside the log.
+#[derive(Default)]
+struct Messages {
+    /// Its last [`incremental::MAX_STDERR`] bytes.
+    end: Vec<u8>,
+    compiled: built::Count,
+}
+
+/// Reads `pipe` to its end into `log`, and into `messages` what is kept of them.
 fn read_into(
     mut pipe: impl Read + Send + 'static,
     log: Arc<Mutex<Vec<u8>>>,
-    end: Option<Arc<Mutex<Vec<u8>>>>,
+    messages: Option<Arc<Mutex<Messages>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 << 10];
@@ -1769,8 +1829,10 @@ fn read_into(
                 break;
             }
             mek_core::clock::lock(&log).extend_from_slice(&buf[..n]);
-            if let Some(end) = &end {
-                let mut end = mek_core::clock::lock(end);
+            if let Some(messages) = &messages {
+                let mut messages = mek_core::clock::lock(messages);
+                messages.compiled.heard(&buf[..n]);
+                let end = &mut messages.end;
                 end.extend_from_slice(&buf[..n]);
                 let over = end.len().saturating_sub(incremental::MAX_STDERR);
                 end.drain(..over);
