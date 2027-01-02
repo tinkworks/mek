@@ -1239,11 +1239,13 @@ fn when_false_args(arguments: &Value) -> bool {
 /// ([`Context::shell_inputs`]) that most changes leave them as main has them, it runs none of the repository's code, and it
 /// takes no warm slot, so what it runs on never held a pull request's files. What is still to come goes here: the action
 /// results `bazel()` uploads to grotz (#269) and a copy of main's target directory for a slot (#405). The shares of an
-/// archive's tests record how long each takes ([`timed`]), which a pull request's are split by.
+/// archive's tests record how long each takes ([`timed`]), which a pull request's are split by. `releaseCheck()`'s answer has
+/// the sizes that a pull request's are compared with ([`crate::release_check`]).
 /// A call with an `on` other than `fly` is none: what main's run writes comes from mek's own machines only.
 fn writes_for_pulls(function: &str, arguments: &Value) -> bool {
     let keeps = || commands::command(function, options_of(arguments)).is_ok_and(|command| commands::kept(&command.prepare).is_some());
-    matches!(place(arguments), Ok(None)) && (matches!(function, "bazel" | "shellLint") || keeps() || timed(function, arguments).is_some())
+    matches!(place(arguments), Ok(None))
+        && (matches!(function, "bazel" | "releaseCheck" | "shellLint") || keeps() || timed(function, arguments).is_some())
 }
 
 /// The options that recorded test times belong to, as a name: another profile's tests take another time, and another
@@ -1652,6 +1654,10 @@ impl Context<'_> {
     /// the call. A store that can't say is no answer: the job runs. When #269 or #405 has main's run write more than
     /// the fetch cache, a job that does so isn't skipped here.
     async fn already_kept(&self, job: &Job, spec: Option<&Spec>) -> bool {
+        // Its answer is what it writes, and is of this commit.
+        if job.function == crate::release_check::NAME {
+            return false;
+        }
         if self.push
             && let Some(archived) = timed(&job.function, &job.arguments)
         {
@@ -1837,7 +1843,7 @@ impl Context<'_> {
             let key = fetch::key(&BTreeMap::new(), &[], &fills);
             self.fetch_cache_for(&key, &paths, command.limit_secs)
         });
-        let cache = cache.or_else(|| self.crates_for(arguments, &command));
+        let cache = cache.or_else(|| self.crates_for(function, arguments, &command));
         Spec {
             id: String::new(),
             function: function.to_owned(),
@@ -1974,11 +1980,21 @@ impl Context<'_> {
     /// The answer to a wait on a machine job whose machine has reported (or failed), as [`Self::wait`] gives it.
     async fn machine_done(&self, id: JobId, started: Instant, done: Result<Done, String>, ran: &mut Ran) -> Result<Value, String> {
         let Some(job) = ran.jobs.get(&id).cloned() else { return Err(MEK_FAILED.to_owned()) };
-        let answer = masked_answer(&job.function, done).await.map_err(Error::Runs);
+        let answer = self.machine_answered(&job, done).await;
         self.count(started, ran);
         match self.conclude(&job, answer, ran).await {
             Some(value) => value,
             None => self.wait(Some(id), ran).await,
+        }
+    }
+
+    /// What a machine's end means for `job`.
+    async fn machine_answered(&self, job: &Job, done: Result<Done, String>) -> Result<Answer, Error> {
+        let said = (job.function == crate::release_check::NAME).then(|| crate::release_check::said(&done));
+        let answer = masked_answer(&job.function, done).await.map_err(Error::Runs)?;
+        match said {
+            Some(said) => self.release_checked(job, answer, said).await.map_err(Error::Runs),
+            None => Ok(answer),
         }
     }
 
@@ -2256,7 +2272,7 @@ impl Context<'_> {
                 f if commands::is_machine(f) => match ran.machines.remove(&job.id) {
                     Some(running) => {
                         let done = running.await.unwrap_or_else(|e| Err(format!("the machine's task ended: {e}")));
-                        masked_answer(&job.function, done).await.map_err(Error::Runs)
+                        self.machine_answered(&job, done).await
                     }
                     None => no_machine(&job.function, "this mek has no machines").map_err(Error::Runs),
                 },

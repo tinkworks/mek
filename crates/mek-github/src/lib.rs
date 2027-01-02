@@ -51,6 +51,7 @@ pub mod pulls;
 mod queue;
 mod red_main;
 mod release;
+pub mod release_check;
 mod rerun;
 mod rune_lint;
 mod scrub;

@@ -13,6 +13,8 @@ use std::process::Command;
 
 use anyhow::Context as _;
 
+use crate::cmd::tool::RELEASE_CHECK;
+
 use super::{HOME_CACHE, KEPT_NAME, incremental, remove_any};
 
 /// How much of a volume is kept free before any job: a fifth.
@@ -62,7 +64,9 @@ impl Space {
         match rung {
             Rung::BazelOutput | Rung::BazelRepository if cargo => cargos(),
             Rung::Incremental if cargo && bazel_there => cargos(),
-            Rung::Incremental | Rung::Target if !cargo => {
+            // For the most that any rung after it goes for.
+            Rung::ReleaseCheck if cargo => cargos(),
+            Rung::ReleaseCheck | Rung::Incremental | Rung::Target if !cargo => {
                 self.wanted(need).max(build.min((self.total / 3).saturating_mul(2)).saturating_sub(held))
             }
             _ => self.wanted(need.saturating_sub(held)),
@@ -88,6 +92,8 @@ pub(super) fn space(dir: &Path) -> Option<Space> {
 /// What can be dropped from a slot's volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rung {
+    /// What `releaseCheck()` built, in its own directory below `target/`: its next build is a cold one.
+    ReleaseCheck,
     /// `target/`'s `incremental/` directories: the next build compiles the crates it held again.
     Incremental,
     /// Bazel's output base, `~/.cache/bazel`: rebuilt from the repository cache.
@@ -103,6 +109,7 @@ pub(super) enum Rung {
 impl Rung {
     fn name(self) -> &'static str {
         match self {
+            Rung::ReleaseCheck => "the release check's build",
             Rung::Incremental => "target's incremental state",
             Rung::BazelOutput => "Bazel's output base",
             Rung::BazelRepository => "Bazel's repository cache",
@@ -113,6 +120,7 @@ impl Rung {
 
     fn path(self, cache: &Path) -> PathBuf {
         match self {
+            Rung::ReleaseCheck => cache.join("target").join(RELEASE_CHECK),
             Rung::Incremental | Rung::Target => cache.join("target"),
             Rung::BazelOutput => cache.join(HOME_CACHE).join("bazel"),
             Rung::BazelRepository => cache.join(HOME_CACHE).join("bazel-repo"),
@@ -146,14 +154,19 @@ pub(super) enum Reads {
     Bazel,
 }
 
-/// The order: what a Bazel job reads is the output base and the repository cache, so `target/` goes before them. A cargo
+/// The order. What `releaseCheck()` keeps goes first for every job, its own too, so that it never pushes out what another
+/// command built. Then: what a Bazel job reads is the output base and the repository cache, so `target/` goes before them. A cargo
 /// job gives up its own incremental state first, which costs a compile of the crates it held, then Bazel's caches, which
 /// cost the next Bazel job there its fetch and its action cache.
 pub(super) fn ladder(reads: Reads) -> Vec<Rung> {
     match reads {
-        Reads::Target => vec![Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::HomeCache, Rung::Target],
-        Reads::TargetAndCache => vec![Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache],
-        Reads::Bazel => vec![Rung::Incremental, Rung::Target, Rung::BazelOutput, Rung::HomeCache],
+        Reads::Target => {
+            vec![Rung::ReleaseCheck, Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::HomeCache, Rung::Target]
+        }
+        Reads::TargetAndCache => {
+            vec![Rung::ReleaseCheck, Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache]
+        }
+        Reads::Bazel => vec![Rung::ReleaseCheck, Rung::Incremental, Rung::Target, Rung::BazelOutput, Rung::HomeCache],
     }
 }
 
@@ -207,6 +220,8 @@ fn bazel_holds(cache: &Path) -> u64 {
 pub(super) struct Failed {
     /// It said that it had no room.
     pub said: bool,
+    /// It is `releaseCheck()`'s.
+    pub release_check: bool,
     /// It is a `bazel` job's.
     pub bazel: bool,
     /// It also lost a file its output base remembers (`super::bazel`).
@@ -218,12 +233,21 @@ pub(super) struct Failed {
 /// another file system that filled. One that failed in other words needs less than [`FULL_BELOW`]: tools report a full
 /// disk in many ways, but what they had half written is deleted by now, so a little is free again. For a `bazel` build
 /// that still has less than [`BAZEL_FREE`], or lost a file too, its output base goes as well, where outputs of older
-/// commits pile up. `None` when the volume has room, or when there was nothing to drop.
+/// commits pile up. A release check's build drops what it keeps itself and nothing else, and for another cargo build that
+/// goes first, alone when it leaves [`BUILD_FREE`]. `None` when the volume has room, or when there was nothing to drop.
 pub(super) fn drop_for_build(cache: &Path, failed: Failed, space: &mut dyn FnMut() -> Option<Space>) -> anyhow::Result<Option<Made>> {
     let short = |s: &Space| s.free < if failed.said { s.wanted(0) } else { FULL_BELOW };
     let Some(before) = space().filter(short) else { return Ok(None) };
     let (mut after, mut dropped) = (before, Vec::new());
-    for rung in [Rung::Target].into_iter().chain(failed.bazel.then_some(Rung::BazelOutput)) {
+    let rungs: &[Rung] = match (failed.release_check, failed.bazel) {
+        (true, _) => &[Rung::ReleaseCheck],
+        (_, true) => &[Rung::Target, Rung::BazelOutput],
+        _ => &[Rung::ReleaseCheck, Rung::Target],
+    };
+    for &rung in rungs {
+        if rung == Rung::Target && dropped == [Rung::ReleaseCheck] && after.free >= BUILD_FREE {
+            break;
+        }
         if rung == Rung::BazelOutput && after.free >= BAZEL_FREE && !failed.lost_input {
             break;
         }
@@ -296,7 +320,7 @@ pub(super) fn make_room(
     let short = |now: Space, held: u64, rung: Rung| now.free < now.wanted_of(rung, ladder, need, build, held, bazel_there);
     if ladder.iter().any(|rung| short(now, held, *rung)) {
         // Of every rung there is, before the first: what nobody can use goes before what the next job can.
-        for rung in [Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache] {
+        for rung in [Rung::ReleaseCheck, Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache] {
             clear_leftover(&rung.path(cache)).with_context(|| format!("clearing what was left of {}", rung.name()))?;
         }
         now = space().unwrap_or(now);
@@ -308,7 +332,7 @@ pub(super) fn make_room(
         if rung.drop_from(cache).with_context(|| format!("dropping {}", rung.name()))? {
             dropped.push(*rung);
             now = space().unwrap_or(now);
-            if held > 0 && !matches!(rung, Rung::Incremental | Rung::Target) {
+            if held > 0 && !matches!(rung, Rung::ReleaseCheck | Rung::Incremental | Rung::Target) {
                 held = bazel_holds(cache);
             }
         }
@@ -394,12 +418,15 @@ mod tests {
 
     #[test]
     fn a_cargo_job_loses_its_incremental_state_then_bazels_and_its_target_last() {
-        assert_eq!(ladder(Reads::Target), [Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::HomeCache, Rung::Target]);
+        assert_eq!(
+            ladder(Reads::Target),
+            [Rung::ReleaseCheck, Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::HomeCache, Rung::Target]
+        );
         assert_eq!(
             ladder(Reads::TargetAndCache),
-            [Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache]
+            [Rung::ReleaseCheck, Rung::Incremental, Rung::BazelOutput, Rung::BazelRepository, Rung::Target, Rung::HomeCache]
         );
-        assert_eq!(ladder(Reads::Bazel), [Rung::Incremental, Rung::Target, Rung::BazelOutput, Rung::HomeCache]);
+        assert_eq!(ladder(Reads::Bazel), [Rung::ReleaseCheck, Rung::Incremental, Rung::Target, Rung::BazelOutput, Rung::HomeCache]);
     }
 
     #[test]
@@ -611,6 +638,37 @@ mod tests {
             assert!(!cache.join(left).exists() && cache.join(HOME_CACHE).join("bazel").exists(), "{left}");
             assert!(cache.join("target/debug/incremental").exists(), "{left}: what is in use stays");
         }
+    }
+
+    /// What `releaseCheck()` keeps never costs another command its build: it goes before anything else, and its own job
+    /// that fills the volume loses it and nothing more.
+    #[test]
+    fn a_release_checks_build_goes_before_anything_else() {
+        let scratch = Scratch::new("room-release");
+        let cache = scratch.path();
+        let built = cache.join("target").join(RELEASE_CHECK).join("incremental/a-1/data");
+        kept(cache);
+        for (reads, build) in [(Reads::Target, BUILD_FREE), (Reads::Target, 0), (Reads::Bazel, BAZEL_BUILD)] {
+            file(&built, 12 * GIB);
+            // 83 GiB used: 7 or 17 free, under a fifth, and over it with the 12.
+            let total = if build == BAZEL_BUILD { 100 } else { 90 };
+            let need = if reads == Reads::Bazel { BAZEL_FREE } else { 0 };
+            let made = make_room(cache, &ladder(reads), need, build, &mut volume(cache, total * GIB)).expect("fits").expect("measured");
+            assert_eq!(made.dropped, [Rung::ReleaseCheck], "{reads:?} {build}");
+        }
+        assert!(cache.join("target/debug/incremental/a-1/data").is_file());
+        let filled = |release_check: bool, free: u64| {
+            let failed = Failed { said: true, release_check, ..Failed::default() };
+            let used = incremental::size(cache);
+            drop_for_build(cache, failed, &mut volume(cache, used + free * GIB)).expect("measured").map(|made| made.dropped)
+        };
+        for (release_check, size, dropped) in
+            [(true, 1, vec![Rung::ReleaseCheck]), (false, 20, vec![Rung::ReleaseCheck]), (false, 1, vec![Rung::ReleaseCheck, Rung::Target])]
+        {
+            file(&built, size * GIB);
+            assert_eq!(filled(release_check, 0), Some(dropped), "{release_check} {size}");
+        }
+        assert_eq!(filled(true, 0), None, "it has no more to lose");
     }
 
     #[test]

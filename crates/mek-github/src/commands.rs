@@ -44,6 +44,7 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("lint", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace", "xwin"]),
     ("pythonLint", &["tools", "workspace"]),
     ("pythonTest", &["paths"]),
+    ("releaseCheck", &["checks", "env", "features", "noDefaultFeatures", "package", "profile", "workspace"]),
     ("rustdoc", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "runs", "target", "workspace"]),
     ("shellLint", &["tools"]),
     ("shellTest", &["exclude", "excludeFile", "firstFile", "paths"]),
@@ -216,6 +217,10 @@ const MAX_CRATES: usize = 512;
 
 /// The most sets `clippy({ sets })` takes, and the options of one.
 const MAX_SETS: usize = 8;
+
+/// The most `checks` `releaseCheck` takes: each is a nextest run of its own.
+const MAX_CHECKS: usize = 16;
+
 const SET_OPTIONS: &[&str] =
     &["cfg", "env", "exhaustive", "features", "name", "noDefaultFeatures", "profile", "target", "workspace", "xwin"];
 
@@ -234,7 +239,7 @@ pub(crate) struct Command {
 /// the slot's `~/.cache` (also more room than a machine's 8 GB root file system, which an Android build outgrows).
 /// Only these take one. The rest (`format`, the shell and Python checks) run as fast on a clean machine, and would
 /// hold a slot a build could use.
-const WARM: &[&str] = &["bazel", "check", "clippy", "coverage", "docs", "features", "lint", "rustdoc", "test"];
+const WARM: &[&str] = &["bazel", "check", "clippy", "coverage", "docs", "features", "lint", "releaseCheck", "rustdoc", "test"];
 
 /// The functions whose commands read the repository's git (`git ls-files`, `git archive HEAD`): shell tests do, as
 /// simee's `scripts/test-repo-rules.sh` and `scripts/ci/test-job-scope.sh` do. Their machine, a slot or not, has a
@@ -474,6 +479,10 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
             o.incremental(&mut env)?;
             (cargo(), o.features()?, LIMIT_SECS)
         }
+        "releaseCheck" => {
+            o.env(&mut env)?;
+            (cargo(), o.release_check()?, LIMIT_SECS)
+        }
         "rustdoc" => {
             let (prepare, argv) = o.rustdoc()?;
             (prepare, argv, LIMIT_SECS)
@@ -563,7 +572,7 @@ fn words(w: &[&str]) -> Vec<String> {
 }
 
 /// A crate, feature or profile name: what cargo accepts, no more.
-fn plain_name(s: &str) -> bool {
+pub(crate) fn plain_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
@@ -815,6 +824,37 @@ impl Options<'_> {
             }
             argv.push("--run".to_owned());
             argv.push(Value::from(self.nextest(fields)?).to_string());
+        }
+        Ok(argv)
+    }
+
+    /// `releaseCheck`'s argv: the build's options as cargo and nextest both take them, the profile that the check's own
+    /// inherits, and each of `checks`. Without `checks` the build alone is checked; an empty list is refused, as it is
+    /// more likely a mistake than that.
+    fn release_check(&self) -> Result<Vec<String>, String> {
+        let package = match self.fields.get("package") {
+            Some(Value::String(p)) if plain_name(p) => p.clone(),
+            _ => return Err(self.refuse("`package` names the package whose binary is built")),
+        };
+        let profile = match self.fields.get("profile") {
+            None => "release",
+            // What they leave in, a release build lacks.
+            Some(Value::String(p)) if plain_name(p) && !matches!(p.as_str(), "dev" | "test") => p,
+            Some(_) => return Err(self.refuse("`profile` is the name of the cargo profile that ships, by default `release`")),
+        };
+        let mut build = self.fields.clone();
+        build.remove("profile");
+        build.insert("packages".to_owned(), serde_json::json!([package]));
+        let mut argv = words(&["mek", "tool", "release-check", "--profile", profile, "--args"]);
+        argv.push(Value::from(self.cargo_options(&build, "--profile")?).to_string());
+        let Some(checks) = self.fields.get("checks") else { return Ok(argv) };
+        let checks = checks.as_array().filter(|c| (1..=MAX_CHECKS).contains(&c.len()));
+        let checks = checks.ok_or_else(|| self.refuse(&format!("`checks` is a list of 1 to {MAX_CHECKS} nextest filtersets")))?;
+        for check in checks {
+            let mut one = Map::new();
+            one.insert("filter".to_owned(), check.clone());
+            let filter = self.selection(&one).map_err(|_| self.refuse("each of `checks` is a nextest filterset, as one line"))?;
+            argv.extend(filter.into_iter().skip(1).map(|filter| format!("--check={filter}")));
         }
         Ok(argv)
     }
@@ -1201,9 +1241,36 @@ mod tests {
                 "bazel" => assert!(got.expect_err("targets").contains("targets")),
                 "features" => assert!(got.expect_err("runs").contains("runs")),
                 "clippy" => assert!(got.expect_err("sets").contains("sets")),
+                "releaseCheck" => assert!(got.expect_err("package").contains("package")),
                 "verify" => assert!(got.expect_err("check").contains("check")),
                 _ => assert!(got.is_ok(), "{function}: {got:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_release_check_names_a_package_and_checks_that_can_run() {
+        assert_eq!(argv("releaseCheck", json!({"package": "app"})), r#"mek tool release-check --profile release --args ["-p","app"]"#);
+        assert_eq!(
+            run(
+                "releaseCheck",
+                json!({"package": "app", "profile": "dist", "features": ["a"], "checks": ["test(x) | test(y)", "-test(z)"]})
+            )
+            .expect("a command")
+            .argv[3..],
+            ["--profile", "dist", "--args", r#"["-p","app","--features","a"]"#, "--check=test(x) | test(y)", "--check=-test(z)"]
+        );
+        for refused in [
+            json!({"package": "app lib"}),
+            json!({"package": ["app"]}),
+            json!({"package": "app", "checks": []}),
+            json!({"package": "app", "checks": "test(x)"}),
+            json!({"package": "app", "checks": [""]}),
+            json!({"package": "app", "checks": ["a\nb"]}),
+            json!({"package": "app", "profile": "dev"}),
+            json!({"package": "app", "env": {"CARGO_PROFILE_RELEASE_LTO": "fat"}}),
+        ] {
+            assert!(run("releaseCheck", refused.clone()).is_err(), "{refused}");
         }
     }
 
@@ -1736,6 +1803,8 @@ mod tests {
             ("profile", json!("ci")),
             ("runs", json!([{"packages": ["p"]}])),
             ("sdk", json!(["platforms;android-37.1"])),
+            ("package", json!("q")),
+            ("checks", json!(["test(a)"])),
             ("featureRuns", json!([{"function": "lint"}, {"function": "docs"}])),
             ("clippySets", json!([{"name": "a"}, {"name": "b", "target": "aarch64-apple-darwin"}])),
             ("target", json!("wasm32-unknown-unknown")),
@@ -1759,6 +1828,8 @@ mod tests {
                     json!({"paths": ["u"]})
                 } else if *function == "bazel" {
                     json!({"targets": ["//a"]})
+                } else if *function == "releaseCheck" {
+                    json!({"package": "p"})
                 } else if *function == "verify" {
                     json!({"check": "tla"})
                 } else {

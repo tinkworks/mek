@@ -98,7 +98,7 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   Fly applies an update before it starts the machine, 2.5 s of a 3.6 s start on simee (2026-12-19). The image is
   already on its host, and the build is warm. The rest of the machine's disk starts clean every time. A spare is
   moved to that config when mek starts, and started for no job then: `mek job` finds no seat and ends.
-- **Which jobs:** only the functions that build: cargo's (`check`, `coverage`, `docs`, `features`, `lint`, `test`)
+- **Which jobs:** only the functions that build: cargo's (`check`, `coverage`, `docs`, `features`, `lint`, `releaseCheck`, `test`)
   and `bazel`, whose `~/.cache` (Bazel's output base and repository cache) is the volume's `home-cache`, kept between
   jobs. An Android build also outgrows a machine's 8 GB root file system: simee's ran out of room extracting the JDK
   on 2026-12-19. `format` and the shell and Python checks take a spare or a clean machine and leave the slots free,
@@ -168,6 +168,12 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   time. Before the command, the oldest crates' state goes until `incremental/` is at most 10 GiB (a choice, not a
   measurement). sccache refuses to run with it: a repository whose cargo config has sccache as its `rustc-wrapper`
   says `incremental: false`. On a box, `mek box run -- env CARGO_INCREMENTAL=0 cargo ...` builds without it.
+- **Release check:** `releaseCheck()` builds in `target/mek-release-check/`, the directory cargo gives its profile, so it
+  overwrites nothing of another command's. It has its own 4 GiB for incremental state (a choice, not a measurement), not
+  counted in the 10 above. When a slot is short of room its directory goes before anything else, for every job, and
+  `releaseCheck()` itself asks for a fifth of the volume free and not for a build's 16 GiB. When its build fills the
+  volume only that directory is dropped for the second try, and another cargo command's loses it first, and the rest of
+  `target/` only when that leaves less than 16 GiB free. ROOM_MEASURED
 - **Docs:** `docs()` on a slot starts without the pages earlier ones left (`target/doc`, `target/<triple>/doc`). rustdoc
   merges each crate into files that all crates share, under one lock, so on a kept directory each run took longer than
   the last: on simee a slot's `cargo doc` took 218 s at the median and up to 900 s, a clean machine's 80 s (162 and 68
