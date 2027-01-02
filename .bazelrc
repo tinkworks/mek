@@ -28,7 +28,7 @@ build:rbe --remote_retries=12
 build:rbe --remote_retry_max_delay=20s
 # grotz keeps a page of each build for 30 days, behind a login; Bazel prints its address. Pages of the shared key are all
 # under legacy/legacy. With the last two lines, a page that can't be sent never fails or holds up a build that is done.
-build:rbe --bes_results_url=https://RESULTS_HOST/t/legacy/legacy/
+build:rbe --bes_results_url=https://builds.mekkee.com/t/legacy/legacy/
 build:rbe --bes_upload_mode=nowait_for_upload_complete
 build:rbe --bes_timeout=10s
 
