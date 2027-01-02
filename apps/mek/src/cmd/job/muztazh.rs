@@ -422,7 +422,7 @@ impl<'a> Cargo<'a> {
         let mut vars = BTreeMap::from([("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]);
         vars.extend(self.toolchain.iter().map(|toolchain| ("RUSTUP_TOOLCHAIN".to_owned(), toolchain.channel.clone())));
         vars.extend(env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
-        // This program's own `PATH`, without the job's `~/bin`.
+        // This program's own `PATH`.
         vars.extend(t.host.path.iter().map(|path| ("PATH".to_owned(), path.to_string_lossy().into_owned())));
         let (all, vars) = t.host.as_job(argv).start(environment(&vars, t.home, None), t.home)?;
         let (program, args) = all.split_first().context("an empty command")?;

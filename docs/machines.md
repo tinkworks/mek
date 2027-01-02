@@ -671,7 +671,8 @@ What each rule is for: a token reads every crate muztazh has for 15 minutes, and
 
 - **mek's server asks** for the token when it starts the machine, with its own secret, and gives it to the machine once (`POST
   /machine/jobs/{id}/crates-token`). The spec says only that there is one. A job that turns out to need none says so before
-  `prepare` (`DELETE`, the same route), and mek gives none out after that.
+  `prepare` (`DELETE`, the same route), and mek gives none out after that. It gives them to the jobs it
+  starts: one that asks first after mek restarted ends as one the machine couldn't run.
 - **The machine asks mek** only after `cargo fetch --offline` failed: when the restored crates are all there is to get, no token is used.
 - **No token after `prepare` began.** A fetch that fails with restored crates is tried again without them before it. When
   `prepare` itself fails, a job whose crates came through muztazh ends.

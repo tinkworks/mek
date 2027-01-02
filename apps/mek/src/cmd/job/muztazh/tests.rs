@@ -168,8 +168,9 @@ impl World {
 async fn ran(tag: &str, restored: bool, [offline, token, prepare]: [&str; 3]) -> (Vec<String>, anyhow::Result<Through>, Option<Answer>) {
     use std::os::unix::fs::PermissionsExt as _;
     let mut world = world(tag).await;
-    let (home, scratch, own) = (world.home(), world.scratch.path().join("private"), world.scratch.path().join("own"));
-    world.host = crate::cmd::job::tests::host_of_stand_ins(&own, &home.join("bin"));
+    let (home, scratch) = (world.home(), world.scratch.path().join("private"));
+    let (own, second) = (world.scratch.path().join("own"), world.scratch.path().join("second"));
+    world.host = crate::cmd::job::tests::host_of_stand_ins(&own, &second);
     let events = world.scratch.path().join("events");
     let script = |at: PathBuf, text: String| {
         std::fs::write(&at, format!("#!/bin/sh\n{text}\n")).expect("a script");
@@ -178,11 +179,11 @@ async fn ran(tag: &str, restored: bool, [offline, token, prepare]: [&str; 3]) ->
     let (to, has) = (events.display(), format!("${{{TOKEN_ENV}:+!}}"));
     let cargo = format!("case \"$*\" in *--offline*) echo offline{has} >> '{to}'; {offline};; esac\necho token >> '{to}'; {token}");
     script(own.join("cargo"), cargo);
-    script(home.join("bin/ready"), format!("echo prepare{has} >> '{to}'; {prepare}"));
+    script(second.join("ready"), format!("echo prepare{has} >> '{to}'; {prepare}"));
     std::fs::create_dir_all(home.join(".cargo/registry")).expect("what was restored");
     let mut spec: Spec = serde_json::from_value(serde_json::json!({
         "id": "j", "function": "test", "source": {"kind": "tarball", "url": "", "token": "", "commit": ""},
-        "workspace": "", "prepare": [["ready"]], "argv": [], "env": {}, "time_limit_secs": 60,
+        "workspace": "", "prepare": [["ready"]], "argv": [], "env": {"PATH": second.display().to_string()}, "time_limit_secs": 60,
     }))
     .expect("a spec");
     spec.fetch.muztazh = Some(world.crates.clone());

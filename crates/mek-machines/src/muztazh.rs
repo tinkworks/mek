@@ -267,6 +267,16 @@ mod tests {
         let _posted = board.post(spec("aaaaaaa3", None));
         board.ask_ahead("aaaaaaa3");
         assert_eq!((board.crates_answer("aaaaaaa3").await, board.crates_answer("aaaaaaa4").await), (None, None));
+        // Nor does one that an earlier mek started, with its log handed over or not.
+        for (id, log) in [("aaaaaaa7", None), ("aaaaaaa8", Some(Vec::new()))] {
+            if let Some(log) = log {
+                board.hand(id.to_owned(), crate::board::Left { log, dropped: 0, kept_ms: None });
+            }
+            let _posted = board.post_again(spec(id, Some(Crates::at(URL, "octo/repo"))));
+            assert!(board.ask(id).is_some(), "its machine may ask for the spec again");
+            board.ask_ahead(id);
+            assert_eq!(board.crates_answer(id).await, None, "{id}");
+        }
         let asked = mek_core::clock::lock(&asked).clone();
         assert!((2..=3).contains(&asked.len()), "{asked:?}");
         let lower = asked[0].to_ascii_lowercase();

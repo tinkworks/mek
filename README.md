@@ -218,7 +218,7 @@ GitHub's own shape, with its bare numbers.
 | `GET /machine/seats/{machine}` | public | which job a reused machine (a warm slot or a spare) was started for, with that job's token and spec, for the machine's own token (an HMAC of its id); a 404 as above |
 | `POST /machine/jobs/{id}/log` | public | the next piece of the job's log, at most 256 KiB; the job's token, as above |
 | `POST /machine/jobs/{id}/report` | public | the job's end: how it ended, its exit code, a summary and each phase's time; the first report counts. The job's token, as above |
-| `POST /machine/jobs/{id}/crates-token` | public | what muztazh answered for the job's crates, a token that lasts 15 minutes or why there is none; once, then a 410, as for a job that gets none. The job's token, as above |
+| `POST, DELETE /machine/jobs/{id}/crates-token` | public | what muztazh answered for the job's crates, a token that lasts 15 minutes or why there is none; once, then a 410, as for a job that gets none; `DELETE` says that the job needs none, and it gets none from then on. The job's token, as above |
 | `GET /machine/jobs/{id}/blobs/{hash}` | public | a box job's overlay file, by its SHA-256, only when the job's spec names it; the job's token, as above |
 | `GET /api/v1/box/login` | public | the GitHub App's client id, for `mek box login`'s device flow with GitHub; a 404 until `MEK_GITHUB_CLIENT_ID` and boxes are set |
 | `POST /api/v1/box/token` | public | `{"github_token": "..."}`, the App's user token from that flow: mek asks GitHub whose it is, keeps it nowhere, and answers a box token for that login and GitHub's id for it, good for 30 days; rate-limited, a 404 as above |
