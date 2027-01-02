@@ -125,7 +125,7 @@ pub(crate) async fn terms(
         return daemon::malformed("the key is an Ed25519 public key as 64 hex digits");
     };
     let name = format!("{owner}/{repo}").to_ascii_lowercase();
-    let known = match intake.runs.recent(Some(&name)).await {
+    let known = match intake.runs.history(Some(&name), None, 1).await {
         Ok(runs) => !runs.is_empty(),
         Err(error) => return store_failed(&error),
     };
@@ -187,8 +187,8 @@ pub(crate) async fn report(
     if number == 0 {
         return daemon::malformed("a pull request's number starts at 1");
     }
-    let known = match intake.runs.recent(Some(&name)).await {
-        Ok(runs) => runs.into_iter().next().map(|listed| listed.run.about.repository),
+    let known = match intake.runs.history(Some(&name), None, 1).await {
+        Ok(runs) => runs.into_iter().next().map(|(run, _)| run.about.repository),
         Err(error) => return store_failed(&error),
     };
     let Some(repository) = known else {

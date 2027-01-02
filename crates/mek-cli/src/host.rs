@@ -299,7 +299,7 @@ fn remote(remotes: &[(String, String)]) -> Option<(Host, Repository)> {
 }
 
 /// Reads a remote's URL, in any form git takes. One with a password in it isn't shown anywhere.
-fn from_url(url: &str) -> Option<(Host, Repository)> {
+pub(crate) fn from_url(url: &str) -> Option<(Host, Repository)> {
     let (authority, path, web) = if let Some((scheme, rest)) = url.split_once("://") {
         let (authority, path) = rest.split_once('/')?;
         (authority, path, matches!(scheme, "https" | "http"))

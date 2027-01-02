@@ -12,7 +12,7 @@ mod send;
 mod tree;
 
 use anyhow::Context as _;
-use children::{Children, End};
+use children::{Children, End, EndsAll};
 use mek_github::local::{Neutral, Planned};
 use mek_server::local_key::{LocalKey, Passed};
 use ran::{Ended, Place, kit_of, run_job};
@@ -36,11 +36,11 @@ use std::time::{Duration, Instant};
 /// whether main has moved; if they couldn't count, it says why and runs nothing.
 ///
 /// Exit codes: 0 all passed, 1 one failed, 2 nothing could be checked (such as no pipeline, a conflict with the branch, or
-/// a key that can't be used), 3 an answer wasn't sent or wouldn't count, 8 a job couldn't run here or a changed file was left out, 130 stopped.
+/// a key that can't be used), 3 an answer wasn't sent or wouldn't count, 8 a job couldn't run here or a changed file was left out, 129, 130 or 143 stopped.
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Send the answers for a pull request: N, or without it the open one of this branch, which GitHub is asked for as `mek
-    /// pr` does. Without --pr nothing leaves this machine.
+    /// Send the answers for a pull request: N, or without it the open one of the branch HEAD is pushed to, which GitHub is
+    /// asked for as `mek pr` does. Without --pr nothing leaves this machine.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     #[expect(clippy::option_option, reason = "clap's way to say: an option whose value may be left out")]
     pr: Option<Option<u64>>,
@@ -85,9 +85,14 @@ enum Said {
 
 pub(crate) async fn run(a: Args) -> anyhow::Result<ExitCode> {
     let children = Arc::new(Children::new());
+    // Also where this ends by a failure, such as writing to a terminal that is gone.
+    let _ended = EndsAll(children.clone());
     let mut pressed = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut closed = std::pin::pin!(closed());
     let why = tokio::select! {
         biased;
+        // Nobody is there to read a word.
+        code = &mut closed => return Ok(end_now(&children, code).await),
         _ = &mut pressed => None,
         done = check(a, children.clone()) => match done {
             Ok(code) => return Ok(code),
@@ -101,8 +106,6 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(NOTHING_CHECKED));
         }
     }
-    // Each job holds the scratch directory and runs on a thread that the runtime waits for, so it is removed once the
-    // tools have ended.
     let mut again = std::pin::pin!(tokio::signal::ctrl_c());
     // It listens from its first poll on: before the line that tells of it.
     let twice = tokio::select! {
@@ -113,13 +116,40 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<ExitCode> {
     children.stop(if twice { End::AtOnce } else { End::Asked });
     eprintln!("Stopping when the running tools have ended; Ctrl+C again ends them at once.");
     tokio::select! {
-        () = children.none_left() => {}
-        _ = &mut again, if !twice => {
-            children.stop(End::AtOnce);
-            children.none_left().await;
-        }
+        () = children.none_left() => Ok(ExitCode::from(STOPPED)),
+        _ = &mut again, if !twice => Ok(end_now(&children, STOPPED).await),
+        code = &mut closed => Ok(end_now(&children, code).await),
     }
-    Ok(ExitCode::from(130))
+}
+
+/// The exit code after Ctrl+C.
+const STOPPED: u8 = 130;
+
+/// Ends the tools. Each job holds the scratch directory and runs on a thread that the runtime waits for, so it is removed
+/// once they have ended.
+async fn end_now(children: &Children, code: u8) -> ExitCode {
+    children.stop(End::AtOnce);
+    children.none_left().await;
+    ExitCode::from(code)
+}
+
+/// Returns when the terminal is closed or mek is told to end, with the exit code for it. The tools have process groups of
+/// their own, which the terminal doesn't tell.
+#[cfg(unix)]
+async fn closed() -> u8 {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut hangup), Ok(mut terminate)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = hangup.recv() => 129,
+        _ = terminate.recv() => 143,
+    }
+}
+
+#[cfg(not(unix))]
+async fn closed() -> u8 {
+    std::future::pending().await
 }
 
 /// The exit code when no job could be chosen or started, which is no job's failure.
@@ -157,21 +187,22 @@ async fn check(a: Args, children: Arc<Children>) -> anyhow::Result<ExitCode> {
     let mut packages = None;
     let sender = match (sender, &key) {
         (Some((sender, number)), Some(key)) => {
-            let (number, terms, moved) = tokio::join!(
-                pull(number, &worktree, &repository, &tree.onto),
-                sender.terms(key),
-                has_moved(&worktree, &tree, a.base.is_none())
-            );
-            let number = number?;
-            match (terms, moved) {
-                (Ok(terms), false) => packages = terms.packages.as_deref().and_then(mek_core::packages::parse),
-                (terms, _) => {
-                    let why = terms.err().unwrap_or_else(|| format!("{} has moved since you fetched it: `git fetch` first", tree.onto));
-                    say(&format!(
-                        "Nothing run: an answer for #{number} wouldn't count, as {why}. Without --pr the jobs run for you alone."
-                    ));
-                    return Ok(ExitCode::from(3));
+            let (number, terms, moved) =
+                tokio::join!(pull(number, &worktree, &repository, &tree), sender.terms(key), has_moved(&worktree, &tree, a.base.is_none()));
+            let (number, elsewhere) = number?;
+            let refused = match terms {
+                // mek said nothing about the answers.
+                Err(send::No::Answer(why)) => Some(why),
+                Err(send::No::Counts(why)) => Some(format!("an answer for #{number} wouldn't count, as {why}")),
+                Ok(terms) => {
+                    packages = terms.packages.as_deref().and_then(mek_core::packages::parse);
+                    let moved = moved.then(|| format!("{} has moved since you fetched it: `git fetch` first", tree.onto));
+                    elsewhere.or(moved).map(|why| format!("an answer for #{number} wouldn't count, as {why}"))
                 }
+            };
+            if let Some(why) = refused {
+                say(&format!("Nothing run: {why}. Without --pr the jobs run for you alone."));
+                return Ok(ExitCode::from(3));
             }
             Some((sender, number))
         }
@@ -220,12 +251,24 @@ async fn check(a: Args, children: Arc<Children>) -> anyhow::Result<ExitCode> {
     Ok(finish(&planned, &ended, began.elapsed(), sent, tree.left_out.len()))
 }
 
-/// The pull request `given`, else the open one of the worktree's branch.
-async fn pull(given: Option<u64>, worktree: &Path, repository: &str, onto: &str) -> anyhow::Result<u64> {
-    match given {
-        Some(number) => Ok(number),
-        None => Ok(mek_cli::pull_of_branch(repository, &tree::branch(worktree, onto)?, &mek_cli::Machine).await?),
+/// The pull request `given`, else the open one of the branch that HEAD is pushed to, which is shown. With it, why these
+/// files aren't what mek tests for it, if so.
+async fn pull(given: Option<u64>, worktree: &Path, repository: &str, tree: &tree::Tree) -> anyhow::Result<(u64, Option<String>)> {
+    if let Some(number) = given {
+        return Ok((number, None));
     }
+    let to = tree::pushed(worktree)?;
+    let pull = mek_cli::pull_of_branch(repository, &to.url, &to.branch, &mek_cli::Machine).await?;
+    say(&format!("For #{}: {}", pull.number, pull.title.as_str()));
+    let (into, number) = (pull.base.as_str(), pull.number);
+    let elsewhere = if !pull.tested {
+        Some(format!("#{number} goes to {into}, which is neither the default branch nor a layer of a stack on it"))
+    } else if !tree::is_at(worktree, into, &tree.base) {
+        Some(format!("#{number} goes to {into}, and these files are merged with {}: name its branch with --base", tree.onto))
+    } else {
+        None
+    };
+    Ok((number, elsewhere))
 }
 
 /// How long the remote may take to say where its branch is.
@@ -234,15 +277,9 @@ const REMOTE_ANSWERS: Duration = Duration::from_secs(5);
 /// Whether the remote's branch has another commit than the one fetched: every pull request's merge is then another. `false`
 /// where the remote doesn't say, as without a network, and for a `--base`, which is the user's choice (`fetched`).
 async fn has_moved(worktree: &Path, tree: &tree::Tree, fetched: bool) -> bool {
-    /// Ends the git, also when this is no longer waited for.
-    struct Ended(Arc<Children>);
-    impl Drop for Ended {
-        fn drop(&mut self) {
-            self.0.stop(End::AtOnce);
-        }
-    }
     let Some(mut command) = tree::ask_remote(worktree, &tree.onto).filter(|_| fetched) else { return false };
-    let git = Ended(Arc::new(Children::new()));
+    // Ended also when this is no longer waited for.
+    let git = EndsAll(Arc::new(Children::new()));
     let children = git.0.clone();
     let asked = tokio::task::spawn_blocking(move || children.output(&mut command));
     let Ok(Ok(Ok(said))) = tokio::time::timeout(REMOTE_ANSWERS, asked).await else { return false };

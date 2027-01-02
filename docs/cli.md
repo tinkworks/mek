@@ -190,7 +190,7 @@ Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3
   from `PATH`, and no script of the repository. They get an empty home and nothing else of the environment, so neither a
   setting of yours nor a secret reaches them. They run as you, with your network. Where a directory above the temporary one
   has a configuration they would read, such as `/tmp/rustfmt.toml`, no job runs. Ctrl+C asks the running tools to end and
-  waits for them; a second one kills them.
+  waits for them; a second one kills them, and so does closing the terminal.
 - **What it signs:** a pass, with the key `reseetz key new` made (`--key` or `MEK_CHECK_KEY` names another: an agent has its
   own), and only when each tool has the version mek's machines have (`ci/tools.txt`, and the exact version in
   `rust-toolchain.toml`). The very file that runs is asked: rustfmt and cargo are the ones of rustup's toolchain, whatever
@@ -199,10 +199,13 @@ Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3
   `MEK_DAEMON_TOKEN`. mek takes one only under [its rules](design.md#answers-from-the-owners-machine): that pull
   request, a listed key, `trust` set to `local`, and the same inputs. `format` and `textLint` read every file, so any
   commit to main changes theirs: `git fetch` first.
-- **Which pull request:** `--pr N`, or `--pr` alone for the open one of this branch, found on GitHub with the token `mek pr` uses.
+- **Which pull request:** `--pr N`, or `--pr` alone for the open one of the branch that HEAD is pushed to (`@{push}`, else its
+  own name), found on GitHub with the token `mek pr` uses and shown with its title before anything runs. Where the pushes go to
+  another repository, such as a fork, or git doesn't say where, it asks for the number.
 - **What it asks first,** with `--pr`: mek, whether it lists the key, the repository's `trust` and `packages` settings, and
   which tools it was built with (`GET /daemon/local/{owner}/{repo}/keys/{key}`); and the remote, whether its default branch is still
-  where it was fetched (5 s at most; no answer isn't a no). If an answer wouldn't count, it runs nothing, says why in one line
+  where it was fetched (5 s at most; no answer isn't a no). A pull request that `--pr` found has to go to the branch the files
+  were merged with (`--base origin/part-1` for a layer of a stack), and that is the default branch or a layer: mek tests no other. If an answer wouldn't count, it runs nothing, says why in one line
   and exits 3.
 - **How often an answer still counts:** when no other pull request merged between the fetch and the push. Of the last push of
   each pull request in 14 days (2027-01-01, `git log` of main against each `refs/pull/N/head`'s commit time; simee 1,357,
@@ -212,7 +215,7 @@ Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3
   `--fresh` runs all again.
 - **Exit codes:** 0 when all passed; 1 when one failed; 2 when nothing could be checked, such as without a pipeline, on a
   conflict with the branch, or with a key that can't be used; 3 when an answer wasn't sent or wouldn't count; 8 when a job couldn't run here or
-  a changed file was left out (over 4 MiB, a submodule, or unreadable); 130 when it was stopped.
+  a changed file was left out (over 4 MiB, a submodule, or unreadable); 130 when it was stopped, 129 when its terminal was closed.
 - **No app action:** it works on a checkout, which the app doesn't have, so like `mek daemon` it is an exception to the rule
   that app actions and commands match.
 

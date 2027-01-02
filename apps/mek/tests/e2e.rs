@@ -3263,6 +3263,14 @@ fn mek_check_waits_for_its_tools_when_stopped() {
     assert!(!end.exists(), "the tool never got to its end");
     gone();
 
+    // So does closing the terminal, which tells mek alone.
+    let mut mek = check_command(&s, &["--fresh"]).stdout(std::process::Stdio::null()).spawn().expect("spawn");
+    assert_eq!(std::fs::read_to_string(&began).expect("the tool began"), "began\n");
+    assert!(std::process::Command::new("kill").args(["-HUP", &mek.id().to_string()]).status().expect("kill").success());
+    assert_eq!(mek.wait().expect("wait").code(), Some(129));
+    assert!(!end.exists(), "the tool never got to its end");
+    gone();
+
     // `mek tool` ends at the first, and no tool it started outlives it.
     let pins = repo_file("ci/tools.txt");
     let pin = pins.lines().find(|l| l.split_whitespace().next() == Some("typos")).expect("a pin");
@@ -3282,39 +3290,93 @@ fn mek_check_waits_for_its_tools_when_stopped() {
     assert_eq!(std::fs::read_dir(s.join("tmp")).expect("read").count(), 0);
 }
 
-/// The pull request of the branch, as GitHub has it. Then the remote's main moves: no push would take an answer now.
+/// The pull request of the branch that HEAD is pushed to, as GitHub has it, and no other's. Then the remote's main moves: no
+/// push would take an answer now.
 #[cfg(unix)]
 async fn checks_the_pull_of_the_branch(s: &mek_testkit::Scratch, server: &str, base: &str) {
-    let pull = serde_json::json!([{
-        "number": 7, "state": "open",
-        "head": {"sha": "ab".repeat(20), "ref": "main", "repo": {"full_name": "o/r", "default_branch": "main"}},
-        "base": {"ref": "main", "repo": {"full_name": "o/r", "default_branch": "main"}},
-    }]);
-    let github = mek_cli::fake::FakeServer::start(move |request, _| {
-        if request.path.contains("head=o%3Amain") {
-            mek_cli::fake::Reply::json(&pull)
-        } else {
-            mek_cli::fake::Reply::json(&serde_json::json!([]))
-        }
+    let github = mek_cli::fake::FakeServer::start(|request, _| {
+        // Open in o/r: a pull request from each of these branches, and what it goes to.
+        let open = [(7, "main", "main"), (6, "part-0", "main"), (8, "part-1", "part-0"), (9, "patch-1", "main"), (4, "lone", "dev")];
+        let asked = open.iter().find(|(_, head, _)| request.path.contains(&format!("head=o%3A{head}&")));
+        let repo = serde_json::json!({"full_name": "o/r", "default_branch": "main"});
+        let pulls: Vec<_> = asked
+            .iter()
+            .map(|(number, head, base)| {
+                serde_json::json!({
+                    "number": number, "state": "open", "title": format!("From {head}\u{1b}[31m"),
+                    "head": {"sha": "ab".repeat(20), "ref": head, "repo": repo}, "base": {"ref": base, "repo": repo},
+                })
+            })
+            .collect();
+        mek_cli::fake::Reply::json(&serde_json::json!(pulls))
     })
     .await;
-    let find = || {
-        let out = check_command(s, &["--server", server, "--pr"])
+    let work = s.join("work");
+    let url = |repository: &str| format!("http://{}/{repository}.git", github.address);
+    let find = |extra: &[&str]| {
+        let out = check_command(s, &[&["--server", server, "--pr"], extra].concat())
             .env("GH_HOST", &github.address)
             .env("GH_ENTERPRISE_TOKEN", "secret")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("GH_REPO")
             .output()
             .expect("run mek check");
         (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     };
-    let (code, said) = find();
-    assert!(code == Some(0) && said.contains("Sent 1 answer for #7"), "{said}");
-    git(&s.join("work"), &["checkout", "-q", "-b", "other"]);
-    let (code, said) = find();
-    assert!(code == Some(2) && said.contains("other has no open pull request in o/r"), "{said}");
-    git(&s.join("work"), &["checkout", "-q", "main"]);
-    let work = s.join("work");
-    git(&work, &["remote", "add", "origin", work.to_str().expect("UTF-8")]);
+    git(&work, &["remote", "add", "origin", &url("o/r")]);
+    let (code, said) = find(&[]);
+    assert!(code == Some(0) && said.contains("For #7: From main\n") && said.contains("Sent 1 answer for #7"), "{said}");
+
+    // A branch made from another's follows it, and is pushed under its own name.
+    git(&work, &["update-ref", "refs/remotes/origin/part-1", "HEAD"]);
+    git(&work, &["checkout", "-q", "-b", "part-2", "origin/part-1"]);
+    let (code, said) = find(&[]);
+    assert!(code == Some(2) && said.contains("part-2 has no open pull request in o/r") && !said.contains("#8"), "{said}");
+
+    // One that goes to another branch than the files were merged with.
+    git(&work, &["checkout", "-q", "-b", "part-1", "origin/part-1"]);
+    let (code, said) = find(&[]);
+    assert!(
+        code == Some(3) && said.contains("#8 goes to part-0, and these files are merged with origin/main") && !said.contains("passed"),
+        "{said}"
+    );
+    git(&work, &["update-ref", "refs/remotes/origin/part-0", base]);
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "main moved"]);
+    git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    // A receipt is for one pull request: those sent for #7 don't do.
+    let (code, said) = find(&["--base", "origin/part-0", "--fresh"]);
+    assert!(code == Some(0) && said.contains("Sent 1 answer for #8"), "{said}");
+    git(&work, &["update-ref", "refs/remotes/origin/main", base]);
+
+    // One that goes to a branch without a pull request: mek runs nothing for it.
+    git(&work, &["update-ref", "refs/remotes/origin/dev", base]);
+    git(&work, &["checkout", "-q", "-b", "lone"]);
+    let (code, said) = find(&["--base", "origin/dev"]);
+    assert!(code == Some(3) && said.contains("#4 goes to dev, which is neither") && !said.contains("Sent"), "{said}");
+
+    // `gh pr checkout` of a fork's: it follows the pull request's ref, or the fork by its URL. #9 is somebody else's.
+    let elsewhere = |want: &str| {
+        let (code, said) = find(&[]);
+        assert!(code == Some(2) && said.contains(want) && said.contains("--pr N") && !said.contains("#9"), "{said}");
+    };
+    git(&work, &["checkout", "-q", "-b", "patch-1"]);
+    git(&work, &["config", "branch.patch-1.remote", "origin"]);
+    git(&work, &["config", "branch.patch-1.merge", "refs/pull/5/head"]);
+    elsewhere("follows no branch of the remote");
+    git(&work, &["config", "branch.patch-1.remote", &url("them/r")]);
+    git(&work, &["config", "branch.patch-1.pushRemote", &url("them/r")]);
+    git(&work, &["config", "branch.patch-1.merge", "refs/heads/patch-1"]);
+    elsewhere("pushes don't go to o/r");
+
+    // A fork as `origin`, with the repository as `upstream`.
+    git(&work, &["config", "--remove-section", "branch.patch-1"]);
+    git(&work, &["remote", "set-url", "origin", &url("me/r")]);
+    git(&work, &["remote", "add", "upstream", &url("o/r")]);
+    elsewhere("pushes don't go to o/r");
+    git(&work, &["checkout", "-q", "main"]);
+    git(&work, &["remote", "remove", "upstream"]);
+
+    git(&work, &["remote", "set-url", "origin", work.to_str().expect("UTF-8")]);
     let (code, said) = check(s, &["--pr", "7", "--server", server]);
     assert!(code == Some(3) && said.contains("as origin/main has moved since you fetched it"), "{said}");
     git(&work, &["remote", "remove", "origin"]);

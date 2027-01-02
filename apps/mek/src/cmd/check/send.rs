@@ -6,6 +6,15 @@ use mek_client::{ClientOptions, HttpClient};
 use mek_server::local::{PULL_SIGNATURE, Terms};
 use mek_server::local_key::LocalKey;
 
+/// Why no answer is worth a run.
+#[derive(Debug)]
+pub(super) enum No {
+    /// It wouldn't count.
+    Counts(String),
+    /// mek didn't say.
+    Answer(String),
+}
+
 pub(super) struct Sender {
     http: HttpClient,
     server: String,
@@ -26,17 +35,17 @@ impl Sender {
         Ok(Sender { http: HttpClient::new(ClientOptions::default())?, server, path, auth })
     }
 
-    /// Asks whether answers signed with `key` would count. The error says why not, or that mek can't tell.
-    pub(super) async fn terms(&self, key: &LocalKey) -> Result<Terms, String> {
+    /// Asks whether answers signed with `key` would count.
+    pub(super) async fn terms(&self, key: &LocalKey) -> Result<Terms, No> {
         let url = format!("{}{}/keys/{}", self.server, self.path, key.public_hex());
         let answer = self.http.send(Method::GET, &url, &[(AUTHORIZATION, self.auth.clone())], None).await;
-        let answer = answer.map_err(|_| format!("{} didn't answer", self.server))?;
+        let answer = answer.map_err(|_| No::Answer(format!("{} didn't answer", self.server)))?;
         if !answer.status.is_success() {
-            return Err(self.refusal(key, answer.status, &answer.body));
+            return Err(No::Answer(self.refusal(key, answer.status, &answer.body)));
         }
         let terms: Terms =
-            serde_json::from_slice(&answer.body).map_err(|_| format!("{} gave no answer that this mek reads", self.server))?;
-        refused(&terms, key).map_or(Ok(terms), Err)
+            serde_json::from_slice(&answer.body).map_err(|_| No::Answer(format!("{} gave no answer that this mek reads", self.server)))?;
+        refused(&terms, key).map_or(Ok(terms), |why| Err(No::Counts(why)))
     }
 
     /// Sends one receipt. The error says what to do about it, never what was sent.
@@ -55,8 +64,12 @@ impl Sender {
     fn refusal(&self, key: &LocalKey, status: StatusCode, body: &[u8]) -> String {
         match status {
             StatusCode::UNAUTHORIZED => "mek refuses MEK_DAEMON_TOKEN".to_owned(),
-            StatusCode::NOT_FOUND => format!("{} takes no answers from a developer's machine", self.server),
+            StatusCode::NOT_FOUND => {
+                format!("{} doesn't know this request: it is an older mek, or takes no answers from a developer's machine", self.server)
+            }
+            StatusCode::TOO_MANY_REQUESTS => format!("{} takes no more requests just now: try again in a minute", self.server),
             StatusCode::FORBIDDEN => unlisted(key),
+            status if status.is_server_error() => format!("{} failed to answer ({status})", self.server),
             _ => {
                 let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 let said = body["error"]["message"].as_str();
@@ -103,5 +116,30 @@ mod tests {
         ] {
             assert!(refused(&terms, &key).is_some_and(|said| said.contains(why)), "{why}");
         }
+    }
+
+    #[tokio::test]
+    async fn no_answer_isnt_a_refusal() {
+        use mek_cli::fake::{FakeServer, Reply};
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a key");
+        let key = LocalKey::from_pkcs8(pkcs8.as_ref()).expect("a key");
+        let said = async |server: String| {
+            let http = HttpClient::new(ClientOptions::default()).expect("a client");
+            let sender = Sender { http, server, path: "/daemon/local/o/r".to_owned(), auth: HeaderValue::from_static("Bearer t") };
+            match sender.terms(&key).await {
+                Err(No::Answer(why)) => why,
+                other => panic!("{other:?}"),
+            }
+        };
+        for (status, want) in
+            [(404, "an older mek"), (429, "try again in a minute"), (503, "failed to answer (503"), (401, "MEK_DAEMON_TOKEN")]
+        {
+            let server = FakeServer::start(move |_, _| Reply::status(status)).await;
+            let why = said(format!("http://{}", server.address)).await;
+            assert!(why.contains(want), "{status}: {why}");
+        }
+        let gone = FakeServer::start(|_, _| Reply::status(200)).await.address.clone();
+        let why = said(format!("http://{gone}")).await;
+        assert!(why.contains("didn't answer"), "{why}");
     }
 }
