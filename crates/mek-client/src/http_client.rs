@@ -145,8 +145,7 @@ impl HttpClient {
         };
         match lead {
             None => Ok(self.inner.request(req).await?),
-            // Boxed: it is rare and large, and would make every caller's future as large.
-            Some(lead) => Box::pin(self.dial(req, lead)).await,
+            Some(lead) => self.dial(req, lead).await,
         }
     }
 
@@ -195,7 +194,8 @@ impl HttpClient {
         let span = tracing::info_span!("http_client", method = %req.method(), url = %url.split('?').next().unwrap_or_default());
         span.in_scope(|| mek_telemetry::propagation::inject(req.headers_mut()));
         let fut = async {
-            let resp = self.request(req).await?;
+            // Boxed: every caller's future would hold it, and one that sends several times gets too large.
+            let resp = Box::pin(self.request(req)).await?;
             let (parts, body) = resp.into_parts();
             let body = Limited::new(body, self.max_body).collect().await.map_err(|e| match e.downcast::<hyper::Error>() {
                 Ok(e) => Error::Body(*e),
