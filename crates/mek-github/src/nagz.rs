@@ -7,6 +7,7 @@
 //! `mod` that only some targets lack is a warning, shown and not failed. A merge with no Rust file is neutral (exit 2).
 
 use crate::lock::findings;
+use crate::repo_toml;
 use mek_runs::{Answer, Kind, Outcome};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -237,7 +238,7 @@ fn normalize(path: &Path) -> Option<PathBuf> {
 /// The target files that the manifest `text` in `dir` names by `path` (`[lib]`, `[[bin]]`, `[[test]]`, `[[example]]`,
 /// `[[bench]]`) and its build script: nagz starts from these, and has nothing to start from when all are held.
 fn targets(dir: &Path, text: &str) -> Vec<PathBuf> {
-    let Ok(doc) = text.parse::<toml::Table>() else { return Vec::new() };
+    let Ok(doc) = repo_toml::parse::<toml::Table>(text) else { return Vec::new() };
     let path_of = |table: &toml::Value| table.get("path").and_then(toml::Value::as_str).map(str::to_owned);
     let mut paths: Vec<String> = doc.get("lib").and_then(path_of).into_iter().collect();
     for kind in ["bin", "test", "example", "bench"] {
@@ -360,7 +361,17 @@ fn load_held(paths: Vec<PathBuf>, held: &mut BTreeSet<PathBuf>, load: &mut Load<
     for path in &paths {
         held.remove(path);
     }
-    Ok(paths.into_iter().zip(bytes).collect())
+    let files: Vec<(PathBuf, Vec<u8>)> = paths.into_iter().zip(bytes).collect();
+    configs_within_limits(&files)?;
+    Ok(files)
+}
+
+/// An error names the first config file among `files` that is over a limit of `repo_toml.rs`: nagz parses them itself.
+fn configs_within_limits(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    for (path, bytes) in files.iter().filter(|(path, _)| is_config(&path.to_string_lossy())) {
+        repo_toml::check(&String::from_utf8_lossy(bytes)).map_err(|why| format!("mek doesn't read `{}`: {why}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Where `path` leads through `links`, as text: `None` out of the tree or past 40 links.
@@ -398,7 +409,7 @@ fn held_targets(files: &[(PathBuf, Vec<u8>)], links: &BTreeMap<PathBuf, PathBuf>
 /// for each, and what their crates reach is to be read before the budget is spent.
 fn held_members(files: &[(PathBuf, Vec<u8>)], links: &BTreeMap<PathBuf, PathBuf>, held: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let root = files.iter().find(|(path, _)| path == Path::new("Cargo.toml"));
-    let Some(doc) = root.and_then(|(_, bytes)| String::from_utf8_lossy(bytes).parse::<toml::Table>().ok()) else {
+    let Some(doc) = root.and_then(|(_, bytes)| repo_toml::parse::<toml::Table>(&String::from_utf8_lossy(bytes)).ok()) else {
         return Vec::new();
     };
     let members = doc.get("workspace").and_then(|w| w.get("members")).and_then(toml::Value::as_array);
@@ -635,6 +646,7 @@ pub(crate) fn lint_with(
     let mut sizes = Sizes::default();
     let (rust, mut files): (Vec<_>, Vec<_>) =
         files.into_iter().map(|(path, bytes)| (PathBuf::from(path), bytes)).partition(|(path, _)| is_rust(&path.to_string_lossy()));
+    configs_within_limits(&files)?;
     let mut waiting: BTreeMap<PathBuf, Vec<u8>> = rust.into_iter().collect();
     // What the links lead to in held directories: nagz doesn't find it by itself.
     let mut linked: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1038,6 +1050,22 @@ mod tests {
             let answer = answer(&linted).expect("an answer");
             assert_eq!(answer.outcome, Outcome::Failed, "{threads} threads: {}", answer.summary);
             assert!(answer.summary.contains("`src/lib.rs:3:5` error: unneeded `return`"), "{threads} threads: {}", answer.summary);
+        }
+    }
+
+    #[test]
+    fn a_config_file_over_a_limit_is_an_error() {
+        let over = format!("x = {}{}\n", "[".repeat(repo_toml::MAX_LEVELS), "]".repeat(repo_toml::MAX_LEVELS));
+        // The last one is read when nagz asks for it: the root names it as a member.
+        for path in ["Cargo.toml", "clippy.toml", "vendor/b/Cargo.toml"] {
+            let text = if path == "Cargo.toml" { format!("{over}{MANIFEST}") } else { over.clone() };
+            let root = format!("{MANIFEST}[workspace]\nmembers = [\"vendor/b\"]\n");
+            let mut files: Vec<(&str, &[u8])> = vec![(path, text.as_bytes()), ("src/lib.rs", CLEAN.as_bytes())];
+            if path != "Cargo.toml" {
+                files.push(("Cargo.toml", root.as_bytes()));
+            }
+            let why = Fixture { files: &files, links: &[], submodules: &[] }.lint(false).err().expect("not linted");
+            assert!(why.contains(path), "{why}");
         }
     }
 
@@ -1450,15 +1478,19 @@ mod tests {
         }
     }
 
-    /// A config file that a target names is under the size caps, held or not.
+    /// A file that a target names is under the size caps, held or not. One that nagz reads as configuration is under the
+    /// limits of `repo_toml.rs`.
     #[test]
     fn a_config_file_that_a_target_names_is_under_the_caps() {
         let big = format!("#{}\n", "x".repeat(5 << 20));
-        for path in ["vendor/big.toml", "code/big.toml", "vendor/clippy.toml"] {
+        for (path, config) in [("vendor/big.toml", false), ("code/big.toml", false), ("vendor/clippy.toml", true)] {
             let manifest = format!("{MANIFEST}[lib]\npath = \"{path}\"\n");
             let files: [(&str, &[u8]); 2] = [("Cargo.toml", manifest.as_bytes()), (path, big.as_bytes())];
-            let linted = Fixture { files: &files, links: &[], submodules: &[] }.lint(false).expect("linted");
-            assert!(linted.big.contains_key(path), "{path}");
+            let linted = Fixture { files: &files, links: &[], submodules: &[] }.lint(false);
+            match linted {
+                Ok(linted) => assert!(!config && linted.big.contains_key(path), "{path}"),
+                Err(why) => assert!(config && why.contains(path), "{why}"),
+            }
         }
     }
 

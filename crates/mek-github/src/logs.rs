@@ -19,8 +19,8 @@ use mek_core::idgen::{IdGen, Random};
 use mek_core::retry::{Executor, Policy, Verdict};
 use mek_git::remote::Transport;
 use mek_runs::{
-    Answer, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Job, JobId, LOG_LIFE, Listed, LocalAnswer, LocalId, Log, MAX_ATTEMPTS,
-    NewRun, Opened, Outcome, Run, RunId, RunOf, Seen, Store, Timing, Trace, with_log,
+    Answer, Boot, Call, Commit, Contradicted, Dated, Disagreements, Ending, Error, Found, Held, Job, JobId, LOG_LIFE, Listed, LocalAnswer,
+    LocalId, Log, MAX_ATTEMPTS, NewRun, Opened, Outcome, Run, RunId, RunOf, Seen, Store, Timing, Trace, with_log,
 };
 
 /// What every log's key starts with: the bucket's lifecycle rule names it.
@@ -243,6 +243,14 @@ impl Store for LoggedRuns {
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
         self.store.take_back(job)
+    }
+
+    fn contradict(&self, job: JobId) -> BoxFut<'_, Result<Contradicted, Error>> {
+        self.store.contradict(job)
+    }
+
+    fn disagreements(&self) -> BoxFut<'_, Result<Vec<Disagreements>, Error>> {
+        self.store.disagreements()
     }
 
     fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> BoxFut<'a, Result<Vec<RunId>, Error>> {

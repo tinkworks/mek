@@ -79,6 +79,7 @@ skip = [
     { crate = "hashbrown@0.14", reason = "rowan 0.18 (ra_ap_syntax, through nagz) pins 0.14" },
     { crate = "rustc-hash@1", reason = "rowan 0.18 (ra_ap_syntax, through nagz) pins 1; ra_ap_syntax itself uses 2" },
     { crate = "winnow@0.7", reason = "ra_ap_parser (ra_ap_syntax, through nagz) pins 0.7; toml uses 1" },
+    { crate = "pulldown-cmark@0.11", reason = "nagz pins 0.11.3; repo-rules uses 0.13. Remove once nagz uses 0.13" },
     { crate = "syn@2", reason = "proc-macro ecosystem mid-migration to syn 3 (serde/clap on 3; tokio-macros, thiserror, tracing on 2)" },
 ]
 

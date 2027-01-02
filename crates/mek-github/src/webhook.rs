@@ -219,6 +219,8 @@ pub struct Receiver {
     /// The app's reads of pull requests, over the same client.
     pub(crate) pulls: Arc<crate::pulls::PullReads>,
     pub(crate) secret: WebhookSecret,
+    /// Whether deliveries ask for checks ([`crate::Settings::checks`]).
+    pub(crate) checks: bool,
     pub(crate) repositories: Vec<Repository>,
     pub(crate) queue: Arc<Queue>,
     /// The merge queues whose candidates mek judges.
@@ -390,6 +392,7 @@ impl Receiver {
             return Answer::Unsigned;
         }
         match event {
+            Some(b"pull_request" | b"merge_group" | b"check_run" | b"check_suite") if !self.checks => Answer::Ignored,
             Some(b"pull_request") => self.receive_pull_request(body),
             Some(b"workflow_run") => self.receive_workflow_run(body),
             Some(b"merge_group") => self.receive_merge_group(body),
@@ -518,7 +521,7 @@ impl Receiver {
         let Some(repository) = self.repositories.iter().find(|r| r.is(&event.repository.full_name)) else { return Answer::Ignored };
         let job = |kind| Job { repository: repository.clone(), kind, installation: event.installation.id };
         let default = event.repository.default_branch.as_deref().map(|branch| format!("refs/heads/{branch}"));
-        let candidate = self.pushed_candidate(&event, default.as_deref());
+        let candidate = if self.checks { self.pushed_candidate(&event, default.as_deref()) } else { None };
         if let (Some(name), Some(reference), Some(after)) =
             (mek_git::Name::parse(&repository.to_string()), event.pushed.clone(), event.after)
         {
@@ -527,7 +530,7 @@ impl Receiver {
             self.mirrors.delivered(&name, delivery, to_default);
         }
         let mut queued = self.queue.push(job(Kind::Mirror));
-        if default.is_some() && default == event.pushed {
+        if self.checks && default.is_some() && default == event.pushed {
             queued &= self.queue.push(job(Kind::Push));
         }
         if let Some(candidate) = candidate {
@@ -951,6 +954,29 @@ mod tests {
         assert_eq!(receiver.waiting(), 2, "the mirror's fetch and main's run");
         assert_eq!(send(&receiver, "push", &fake::push_delivery("refs/tags/trunk", &sha(3))), Answer::Queued);
         assert_eq!(receiver.waiting(), 2, "a tag of that name isn't the branch");
+    }
+
+    /// `MEK_CHECKS=off`: nothing asks for a check, and the mirrors and main's Actions runs are still followed.
+    #[test]
+    fn with_checks_off_only_mirrors_and_mains_runs_are_queued() {
+        let receiver = Receiver { checks: false, ..receiver() };
+        let asks = [
+            ("pull_request", delivery("opened", 1)),
+            ("merge_group", fake::group_delivery_of(&sha(1), &sha(2), 1)),
+            ("check_run", fake::rerun_delivery(&sha(2), 1, "mek")),
+            ("check_suite", fake::suite_delivery(&sha(2), "2026-12-20T10:00:00Z")),
+        ];
+        for (event, body) in &asks {
+            assert_eq!(send(&receiver, event, body), Answer::Ignored, "{event}");
+        }
+        assert_eq!(receiver.waiting(), 0);
+        assert_eq!(send(&receiver, "push", &fake::push_delivery("refs/heads/trunk", &sha(2))), Answer::Queued);
+        assert_eq!(receiver.waiting(), 1, "the mirror only");
+        assert_eq!(send(&receiver, "workflow_run", &run_delivery("completed", 1, "trunk", &sha(2), Some("success"))), Answer::Queued);
+        assert_eq!(receiver.waiting(), 2, "and main's run");
+        let unsigned =
+            receiver.receive(&Signature::parse(sign(b"other").as_bytes()).expect("a signature"), Some(b"pull_request"), &asks[0].1);
+        assert_eq!(unsigned, Answer::Unsigned, "the signature still comes first");
     }
 
     #[test]

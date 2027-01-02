@@ -26,8 +26,8 @@ lychee                 0.24.2    -
 cargo-shear            1.14.1
 kani-verifier          0.68.0    -
 aeneas                 nightly-2026.12.17-ab0f217 -
-repo-rules             0.5.1     -
-lock-rules             0.5.4     -
+repo-rules             0.5.3     -
+lock-rules             0.5.5     -
 ci-verdict             0.4.3     -
 ci-setup               0.3.9     -
 tlala                  0.1.7     -

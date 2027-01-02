@@ -1,5 +1,7 @@
 use crate::store::may_release;
-use crate::{Ask, By, Caps, Claim, Event, MAX_CLAIMS, MAX_PAGE, MAX_PAGE_BYTES, NewClaim, NewEvent, Page, Store, StoreError, Subject};
+use crate::{
+    Ask, By, Caps, Claim, Event, MAX_CLAIMS, MAX_PAGE, MAX_PAGE_BYTES, NewClaim, NewEvent, Page, Store, StoreError, Subject, kept_as,
+};
 use mek_core::cache::BoxFut;
 use mek_core::clock::lock;
 use mek_settings::store::Scope;
@@ -40,7 +42,9 @@ impl Repository {
 
     /// Claim `id` on `subject`, if it is held at `now_ms`.
     fn held(&mut self, subject: &Subject, id: u64, now_ms: u64) -> Result<&mut Claim, StoreError> {
-        self.claims.get_mut(subject.as_str()).filter(|c| c.id == id && !c.lapsed(now_ms)).ok_or(StoreError::Over)
+        let names = kept_as(subject.as_str());
+        let mine = self.claims.values_mut().find(|c| c.id == id && names.contains(&c.subject));
+        mine.filter(|c| !c.lapsed(now_ms)).ok_or(StoreError::Over)
     }
 }
 
@@ -66,7 +70,7 @@ impl Store for MemStore {
             let mut all = lock(&self.repositories);
             let repository = all.entry(claim.scope.clone()).or_default();
             repository.claims.retain(|_, c| !c.lapsed(claim.at_ms));
-            if let Some(held) = repository.claims.get(claim.subject.as_str()) {
+            if let Some(held) = kept_as(claim.subject.as_str()).iter().find_map(|name| repository.claims.get(name)) {
                 return Err(StoreError::Held(Box::new(held.clone())));
             }
             if repository.claims.len() >= MAX_CLAIMS {
@@ -115,7 +119,7 @@ impl Store for MemStore {
                 return Err(StoreError::NotYours);
             }
             repository.record(&claim.released(scope, by, now_ms), self.caps)?;
-            repository.claims.remove(subject.as_str());
+            repository.claims.remove(&claim.subject);
             Ok(claim)
         })
     }
@@ -138,10 +142,11 @@ impl Store for MemStore {
         Box::pin(async move {
             let all = lock(&self.repositories);
             let Some(repository) = all.get(scope) else { return Ok(Page::of(Vec::new(), false, ask.after, 0, 0)) };
+            let about = ask.about.as_deref().map(kept_as);
             let wanted = |e: &Event| {
                 e.id > ask.after
                     && ask.kind.is_none_or(|k| k.as_str() == e.kind)
-                    && ask.about.as_deref().is_none_or(|about| about == e.about)
+                    && about.as_ref().is_none_or(|names| names.contains(&e.about))
             };
             let (mut events, mut size, mut more) = (Vec::new(), 0u64, false);
             for (event, bytes, _) in repository.events.iter().filter(|(e, _, _)| wanted(e)) {

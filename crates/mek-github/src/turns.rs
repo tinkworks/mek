@@ -20,6 +20,10 @@ pub(crate) const BUSY: &str = "mek is busy: the turn of these files to be parsed
 /// The process's one place to parse.
 pub(crate) static PARSING: Turns = Turns::new();
 
+/// The one place of `repoRules()` and of `plan()`'s scan of the sources: they wait for each other, so that what they take
+/// doesn't add up, and not for a parse, which may take most of a minute.
+pub(crate) static RULES: Turns = Turns::new();
+
 pub(crate) struct Turns(Mutex<State>);
 
 struct State {

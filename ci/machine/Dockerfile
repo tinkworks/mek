@@ -6,7 +6,7 @@
 ARG MEK_FROM=build
 
 # The same stage as in ci/Dockerfile, which says why: a deploy compiles mek once for both images.
-FROM rust:1.100.1-slim-bookworm AS build
+FROM rust:1.101.0-slim-bookworm AS build
 ARG PROFILE=dist
 ARG FEATURES=full
 WORKDIR /src
@@ -115,7 +115,7 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
 RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
 # repo-rules on PATH, at ci/tools.txt's version, checked against ci/tools.sha256: a repository's own tests of its rules
 # (simee's scripts/test-repo-rules.sh) run it, and a job has no network to download it.
-ARG REPO_RULES=0.5.1
+ARG REPO_RULES=0.5.3
 RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && f="repo-rules-x86_64-unknown-linux-musl-v${REPO_RULES}.tar.gz" \
     && curl -fsSL -o "$f" "https://github.com/tinkworks/repo-rules/releases/download/v${REPO_RULES}/$f" \

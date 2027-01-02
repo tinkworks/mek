@@ -77,6 +77,12 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(46, "box_run_who_id", "000046_box_run_who_id"),
     migration!(47, "first_value", "000047_first_value"),
     migration!(48, "job_log", "000048_job_log"),
+    migration!(49, "booked_at", "000049_booked_at"),
+    migration!(50, "requests_kept", "000050_requests_kept"),
+    migration!(51, "git_pack_indexes", "000051_git_pack_indexes"),
+    migration!(52, "requests_deleted", "000052_requests_deleted"),
+    migration!(53, "requests_removed", "000053_requests_removed"),
+    migration!(54, "local_contradicted", "000054_local_contradicted"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

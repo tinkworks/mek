@@ -13,8 +13,9 @@ use crate::amounts;
 use crate::api::{Error, File, InstallationApi, Sha, TreeEntry};
 use crate::archive;
 use crate::commands;
-use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
+use crate::lock::{Conclusion, Halted, JUDGE, Judge, LockOptions, Verdict, alone, findings};
 use crate::machines::Machines;
+use crate::repo_toml;
 use crate::rerun::{Again, KEPT, with_round, without_round};
 use crate::scrub::{UNJUDGED, Unjudged, scrub, scrub_tail_and_errors};
 use crate::shown;
@@ -28,19 +29,18 @@ use mek_core::packages::Package;
 use mek_core::shell_inputs;
 use mek_core::span;
 use mek_machines::Size;
-use mek_machines::dispatch::Done;
+use mek_machines::dispatch::{self, Done, TakenOver};
 use mek_machines::fetch;
 use mek_machines::job::{self as machine, Handoff, Spec, Splitting};
 use mek_machines::provider::{Pool, Wait};
 use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId, Kind, Log, Outcome, Run, Source, Store, Timing};
 use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramOptions, Runtime};
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 pub mod local;
 
@@ -55,10 +55,14 @@ type Waiting = std::pin::Pin<Box<dyn Future<Output = (JobId, Instant, Reply, Res
 type Polling<'a> = std::pin::Pin<Box<dyn Future<Output = (JobId, Instant, Result<Answer, Error>)> + Send + 'a>>;
 
 /// The functions without a machine that wait for something else: a GitHub run, or their turn to parse.
-const SLOW: &[&str] = &["a11yLint", "actions", "nagz"];
+const SLOW: &[&str] = &["a11yLint", "actions", "nagz", "repoRules"];
 
 /// mek's version, one of a job's inputs: its tools, and the words of its answers, are fixed by it.
 pub(crate) const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The repo-rules that `repoRules()` links, one of its inputs: another one may judge the same files differently, and
+/// mek's own version is the same across deploys.
+pub(crate) const REPO_RULES: &str = "0.5.3";
 
 /// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
 /// (`Cargo.lock` has it; a test compares them).
@@ -124,20 +128,44 @@ const LOG_GONE: &str = "The job's log is gone: mek keeps logs for 7 days.";
 
 /// The most `Cargo.toml` files `plan({ reach: true })` reads: past them it answers every crate.
 const MAX_MANIFESTS: usize = 300;
+/// The most text it keeps of them: past it too it answers every crate. simee's 104 manifests have 183 KB together
+/// (`git ls-tree -r -l origin/main`, 2027-01-01).
+const MAX_MANIFEST_TEXT: usize = 2 << 20;
+/// The most of each manifest's directory times its tokens, all together: one-unit writes the directory before each path
+/// that `reads` lists. simee's have under 1.3 MB.
+const MAX_PLACED: usize = 16 << 20;
+/// The longest `Cargo.lock` that `reach` reads, in bytes and in lines: simee's has 129,306 and 5,667 (`wc`, 2027-01-02).
+const MAX_REACH_LOCK: usize = 2 << 20;
+const MAX_REACH_LOCK_LINES: usize = 1 << 16;
+/// The most pairs of a package and one that it may use, by name: a name can be that of many packages.
+const MAX_USES: usize = 1 << 18;
+/// How long `reach` waits for one-unit, and for its turn: then it answers every crate.
+const REACH_LIMIT: Duration = Duration::from_secs(10);
+/// One `reach` at a time may use the CPU, also one that nobody waits for any more.
+static REACHING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+/// The longest source that is read for `reach.platforms`; the crate of a longer one counts. Our longest has 990 KB (2027-01-01).
+const MAX_SOURCE_TEXT: usize = 2 << 20;
+/// How many of them are read and sent at once, and how long a plan waits for its turn to scan them.
+const SOURCES_AT_ONCE: usize = 16;
+const SOURCES_PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long one plan looks for the files that no pattern covers, and how long for those that reach no crate.
+const MATCHING: Duration = Duration::from_secs(10);
 
 /// The longest file `repoRules()` reads, and the most it reads in one call. A generated source file can be
 /// several MiB (simee's method table is 680 KiB), and a large workspace's Rust is tens of MiB: read from the
 /// mirror, that is well under a second (#217, #218).
 pub(crate) const MAX_TEXT: usize = 8 << 20;
-const MAX_REPO_TEXT: usize = 128 << 20;
+pub(crate) const MAX_REPO_TEXT: usize = 128 << 20;
 /// The most files `repoRules()` looks at in one call when it reads them from GitHub's API, one call each.
-const MAX_REPO_FILES: usize = 5_000;
+pub(crate) const MAX_REPO_FILES: usize = 5_000;
 /// The most it looks at when it reads from mek's mirror: one `git cat-file --batch` for every read, so only
 /// the names grow with this (simee's whole tree is 15,234 entries; its rules scope about 10,000 paths).
-const MAX_MIRROR_FILES: usize = 50_000;
+pub(crate) const MAX_MIRROR_FILES: usize = 50_000;
 /// The most files one call reads from GitHub's API when the mirror can't answer: past it the call fails
 /// instead of making thousands of calls (#217).
-const MAX_API_READS: usize = 300;
+pub(crate) const MAX_API_READS: usize = 300;
 
 /// docs/design.md, "Limits". A pipeline that needs no machine has seconds of work; one that waits on a
 /// machine waits up to its limit and grace. The program's own compute stays bounded by its steps and slices.
@@ -207,6 +235,13 @@ pub fn job_title(job: &Job) -> (Conclusion, String) {
         };
     };
     let conclusion = match answer.outcome {
+        _ if job.taken_back => {
+            if job.advisory() {
+                Conclusion::Neutral
+            } else {
+                Conclusion::Failure
+            }
+        }
         Outcome::Passed if answer.value["conclusion"] == "neutral" => Conclusion::Neutral,
         Outcome::Passed => Conclusion::Success,
         Outcome::Skipped => Conclusion::Neutral,
@@ -215,7 +250,8 @@ pub fn job_title(job: &Job) -> (Conclusion, String) {
         Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled if job.advisory() => Conclusion::Neutral,
         Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled => Conclusion::Failure,
     };
-    let mut title = answer.value["title"].as_str().map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
+    let own = if job.taken_back { Some("Taken back") } else { answer.value["title"].as_str() };
+    let mut title = own.map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
     if job.advisory() {
         title = format!("Advisory: {title}");
     }
@@ -294,9 +330,17 @@ pub fn external_id(merge: &str) -> String {
     format!("{} pipeline {merge}", crate::lock::JUDGE)
 }
 
+/// What the summary says of a run that was to check local answers and compared nothing.
+pub(crate) const NOT_CHECKED: &str = "Not checked:";
+
 /// What the run's outcome says, as [`VERDICT`].
 pub fn run_verdict(run: &Run) -> Verdict {
+    let unchecked = || {
+        let said = run.summary.as_deref().is_some_and(|said| said.contains(NOT_CHECKED));
+        run.about.checks().is_some() && (said || matches!(run.outcome, Some(Outcome::NoAnswer | Outcome::Cancelled)))
+    };
     let (conclusion, title) = match run.outcome {
+        _ if unchecked() => (Conclusion::Neutral, "Not checked"),
         Some(Outcome::Passed) => (Conclusion::Success, "Passed"),
         Some(Outcome::NoAnswer) => (Conclusion::Failure, "No answer"),
         Some(Outcome::Cancelled) => (Conclusion::Failure, "Cancelled"),
@@ -393,37 +437,37 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>)
     verdict
 }
 
-/// How long a machine job took this run, start to settle, for the verdict's table: the job's own section can be cut
-/// past GitHub's limit, the table never is. `None` for a job with no machine timing or an answer from elsewhere.
-fn job_time(job: &Job) -> Option<String> {
-    if job.source() != Source::Mek {
-        return None;
-    }
-    let timing = job.answer.as_ref()?.value.get("timing")?;
-    let ms = ["start_ms", "report_ms", "settle_ms"].iter().try_fold(0u64, |sum, key| sum.checked_add(timing.get(key)?.as_u64()?))?;
-    Some(format!("{}.{:02} s", ms / 1000, ms % 1000 / 10))
+/// A time as the checks show it.
+fn secs(ms: u64) -> String {
+    format!("{}.{:02} s", ms / 1000, ms % 1000 / 10)
 }
 
-/// Where a machine job's time went this run, as its check's `Time:` line says, read back from its answer: for
-/// the runs page, which shows it for a job that passed as for one that failed. Only what the answer's `timing`
-/// and `phases` hold, the same numbers as that line without the provider's calls by kind. `None` for a job with
-/// no machine timing, an answer from elsewhere or one kept from an earlier round (its time isn't this round's).
-pub fn job_time_line(job: &Job) -> Option<String> {
+/// The whole time of a machine job, start to settle: `at least` what is known of it, for one that was taken over from an
+/// earlier start of mek with nothing to say when it began.
+fn whole(timing: &dispatch::Timing) -> String {
+    let ms = timing.start_ms.saturating_add(timing.report_ms).saturating_add(timing.settle_ms);
+    let least = if timing.taken_over == Some(TakenOver::Unknown) { "at least " } else { "" };
+    format!("{least}{}", secs(ms))
+}
+
+/// The time of a machine job this run, read back from its answer, without the provider's calls by kind. `None` for a job
+/// with no machine timing or an answer from elsewhere.
+///
+/// A mek before 2027-01-02 stored the time of a job it took over as if the job began then. The machine's phases show it
+/// where they are longer than that: such an answer reads as [`TakenOver::Unknown`].
+fn kept_time(job: &Job) -> Option<(dispatch::Timing, Option<machine::Phases>)> {
     if job.source() != Source::Mek {
         return None;
     }
-    let answer = job.answer.as_ref()?;
-    if answer.summary.starts_with(KEPT) {
-        return None;
-    }
-    let value = &answer.value;
+    let value = &job.answer.as_ref()?.value;
     let number = |from: &Value, key: &str| from.get(key)?.as_u64();
     let timing = value.get("timing")?;
-    let timing = mek_machines::dispatch::Timing {
+    let mut timing = dispatch::Timing {
         start_ms: number(timing, "start_ms")?,
         start_steps: String::new(),
         report_ms: number(timing, "report_ms")?,
         settle_ms: number(timing, "settle_ms")?,
+        taken_over: timing.get("taken_over").and_then(|t| serde_json::from_value(t.clone()).ok()),
     };
     let phases = value.get("phases").filter(|p| p.is_object()).map(|p| {
         let ms = |key| number(p, key).unwrap_or(0);
@@ -438,6 +482,27 @@ pub fn job_time_line(job: &Job) -> Option<String> {
             ..machine::Phases::default()
         }
     });
+    let on_machine = phases.as_ref().map_or(0, machine::Phases::on_machine_ms);
+    if timing.taken_over.is_none() && on_machine > timing.start_ms.saturating_add(timing.report_ms) {
+        (timing.start_ms, timing.report_ms, timing.taken_over) = (0, on_machine, Some(TakenOver::Unknown));
+    }
+    Some((timing, phases))
+}
+
+/// How long a machine job took this run, start to settle, for the verdict's table: the job's own section can be cut
+/// past GitHub's limit, the table never is. `None` as for `kept_time`.
+fn job_time(job: &Job) -> Option<String> {
+    kept_time(job).map(|(timing, _)| whole(&timing))
+}
+
+/// Where a machine job's time went this run, as its check's `Time:` line says, read back from its answer: for
+/// the runs page, which shows it for a job that passed as for one that failed. `None` as for the table, and for an
+/// answer kept from an earlier round (its time isn't this round's).
+pub fn job_time_line(job: &Job) -> Option<String> {
+    if job.answer.as_ref()?.summary.starts_with(KEPT) {
+        return None;
+    }
+    let (timing, phases) = kept_time(job)?;
     Some(time_line(&timing, phases.as_ref()))
 }
 
@@ -824,11 +889,27 @@ enum Strict {
     Uncovered(Vec<String>),
     /// The merge's files couldn't all be listed, so nothing says which are still there.
     Unlisted,
+    /// Looking at every file took longer than [`MATCHING`].
+    TooLong,
+}
+
+/// The `paths` that no pattern covers, as [`uncovered`]; `None` once it is past `until`.
+fn all_uncovered(config: &ci_verdict::Config, paths: impl IntoIterator<Item = String>, until: Instant) -> Option<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    for path in paths {
+        if Instant::now() >= until {
+            return None;
+        }
+        if uncovered(config, &path) {
+            found.insert(path);
+        }
+    }
+    Some(found)
 }
 
 /// The changed paths that can reach a crate: those `plan`'s `nothing` doesn't cover, matched as ci-verdict
-/// matches them. A config with no `nothing` keeps every path.
-fn reaching_paths(arguments: &Value, changed: &[String]) -> Result<Vec<String>, String> {
+/// matches them. A config with no `nothing` keeps every path, and so does a look that is past `until`.
+fn reaching_paths(arguments: &Value, changed: &[String], until: Instant) -> Result<Vec<String>, String> {
     let nothing = options_of(arguments).map(|fields| strings("plan", fields, "nothing")).transpose()?.unwrap_or_default();
     if nothing.is_empty() {
         return Ok(changed.to_vec());
@@ -839,11 +920,16 @@ fn reaching_paths(arguments: &Value, changed: &[String]) -> Result<Vec<String>, 
     let settings = json!({"nothing": nothing, "check": {"reach": {"paths": [".mek/reach/none"]}}});
     let settings: ci_verdict::Settings = serde_json::from_value(settings).map_err(|e| format!("plan: {e:.200}"))?;
     let config = ci_verdict::Config::new(settings).map_err(|e| format!("plan: {e:.200}"))?;
-    Ok(changed
-        .iter()
-        .filter(|path| config.plan(std::slice::from_ref(*path)).checks.get("reach").is_none_or(|check| check.run))
-        .cloned()
-        .collect())
+    let mut kept = Vec::new();
+    for path in changed {
+        if Instant::now() >= until {
+            return Ok(changed.to_vec());
+        }
+        if config.plan(std::slice::from_ref(path)).checks.get("reach").is_none_or(|check| check.run) {
+            kept.push(path.clone());
+        }
+    }
+    Ok(kept)
 }
 
 /// The workspace manifests to read for `reach`: every `Cargo.toml` that isn't in a directory with a
@@ -864,11 +950,38 @@ fn workspace_manifests(entries: &[TreeEntry]) -> Vec<&TreeEntry> {
     manifests
 }
 
+/// What `reach` read of the workspace's manifests.
+struct Manifests {
+    /// Each package by path: its name, its directory and its manifest.
+    packages: Vec<(String, String, String)>,
+    /// The root's text.
+    root: Option<String>,
+    /// Why not every manifest was read.
+    unread: Option<String>,
+    /// How many weren't.
+    missing: usize,
+}
+
 /// The packages by path of the workspace whose `Cargo.lock` is `lock`: a manifest of any other name belongs to no
 /// member, such as a standalone crate with no lockfile. `None` when the lockfile can't be read.
 fn locked_by_path(lock: &str) -> Option<BTreeSet<String>> {
     let graph = one_unit::deps::graph(lock)?;
     Some(graph.into_iter().filter(|uses| uses.package.source.is_none()).map(|uses| uses.package.name).collect())
+}
+
+/// Whether `lock` is within what `reach` reads of a `Cargo.lock`. One that isn't a lockfile is: one-unit says so itself.
+fn lock_within(lock: &str) -> bool {
+    if lock.lines().count() > MAX_REACH_LOCK_LINES {
+        return false;
+    }
+    let Some(graph) = one_unit::deps::graph(lock) else { return true };
+    let mut named: BTreeMap<&str, usize> = BTreeMap::new();
+    for uses in &graph {
+        let count = named.entry(&uses.package.name).or_default();
+        *count = count.saturating_add(1);
+    }
+    let fits = |entry: &String| named.get(entry.split(' ').next().unwrap_or_default()).copied().unwrap_or_default();
+    graph.iter().flat_map(|uses| &uses.dependencies).map(fits).fold(0, usize::saturating_add) <= MAX_USES
 }
 
 /// Whether `reach.platforms` can depend on the file at `path`: a source one-unit's `platforms` reads or names, or a
@@ -914,7 +1027,7 @@ fn elsewhere(path: &str) -> bool {
 impl Excluded {
     /// From the text of the root manifest; one that isn't TOML excludes nothing.
     fn of(root: &str) -> Excluded {
-        let Ok(table) = root.parse::<toml::Table>() else { return Excluded::default() };
+        let Ok(table) = repo_toml::parse::<toml::Table>(root) else { return Excluded::default() };
         let paths = |key: &str| -> Vec<&str> {
             let list = table.get("workspace").and_then(|w| w.get(key)).and_then(toml::Value::as_array);
             list.into_iter().flatten().filter_map(toml::Value::as_str).collect()
@@ -964,9 +1077,15 @@ pub fn excluded_from_workspace(root: &str, dir: &str) -> bool {
     Excluded::of(root).contains(dir)
 }
 
+/// The time that is `after` from now.
+fn past(after: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(after).unwrap_or(now)
+}
+
 /// A manifest's `[package] name`, or `None` for a virtual manifest or one that isn't TOML.
 fn package_name(text: &str) -> Option<String> {
-    let table: toml::Table = text.parse().ok()?;
+    let table: toml::Table = repo_toml::parse(text).ok()?;
     table.get("package")?.get("name")?.as_str().map(str::to_owned)
 }
 
@@ -1139,6 +1258,16 @@ fn no_machine(function: &str, why: &str) -> Result<Answer, mek_runs::Error> {
     Answer::new(Outcome::NoAnswer, value, &format!("mek couldn't run `{function}()` on a machine: {why}"))
 }
 
+/// The title of a machine job that was killed at its limit.
+const TIMED_OUT: &str = "Timed out";
+
+/// Whether `answer`, of a machine of mek's, is the command's own "no": it ended by itself, with a code that is its own. Not
+/// a command that was killed (128 and above, or at its limit) or wasn't found (126, 127): that can be the machine's fault.
+fn says_no(answer: &Answer) -> bool {
+    let own = answer.value["exit"].as_i64().is_some_and(|exit| (1..=125).contains(&exit));
+    answer.outcome == Outcome::Failed && own && answer.value["title"] != TIMED_OUT
+}
+
 /// What a machine's end means for its job. `None`: what it wrote couldn't be masked.
 fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs::Error> {
     let (outcome, conclusion, title) = match done.report.as_ref().map(|r| r.ending) {
@@ -1146,7 +1275,7 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
         Some(machine::Ending::Failed) => {
             (Outcome::Failed, "failure", format!("Failed with exit code {}", done.report.as_ref().and_then(|r| r.exit).unwrap_or(-1)))
         }
-        Some(machine::Ending::TimedOut) => (Outcome::Failed, "failure", "Timed out".to_owned()),
+        Some(machine::Ending::TimedOut) => (Outcome::Failed, "failure", TIMED_OUT.to_owned()),
         Some(machine::Ending::Broken) => (Outcome::NoAnswer, "neutral", "The machine couldn't run it".to_owned()),
         None => (Outcome::NoAnswer, "neutral", "The machine never reported".to_owned()),
     };
@@ -1160,7 +1289,7 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
             "spec_ms": phases.spec_ms, "fetch_ms": phases.fetch_ms, "source_ms": phases.source_ms, "ready_ms": phases.ready_ms,
             "run_ms": phases.run_ms, "publish_ms": phases.publish_ms, "slot": phases.slot,
         },
-        "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms},
+        "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms, "taken_over": done.timing.taken_over},
         "cents": done.cost.0,
         "machine": done.machine.0,
         MASKED: true,
@@ -1173,14 +1302,18 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
 
 /// Where a machine job's time went, from its dispatch to its answer, as one line of its check: mek's calls,
 /// then the machine's phases. What the machine reports leaves its boot and the report's way back, which is
-/// the rest of `report_ms`.
-pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<&machine::Phases>) -> String {
-    let secs = |ms: u64| format!("{}.{:02} s", ms / 1000, ms % 1000 / 10);
+/// the rest of `report_ms`. The start of a job that was taken over from an earlier start of mek is in that rest too, or
+/// isn't known.
+pub(crate) fn time_line(timing: &dispatch::Timing, phases: Option<&machine::Phases>) -> String {
     let steps = if timing.start_steps.is_empty() { String::new() } else { format!(" ({})", timing.start_steps) };
-    let mut parts = vec![format!("start {}{steps}", secs(timing.start_ms))];
+    let rest = timing.report_ms.saturating_sub(phases.map_or(0, machine::Phases::on_machine_ms));
+    let after = if phases.is_some() { "boot and report" } else { "waiting" };
+    let mut parts = match timing.taken_over {
+        None => vec![format!("start {}{steps}", secs(timing.start_ms)), format!("{after} {}", secs(rest))],
+        Some(TakenOver::Booked) => vec![format!("start, {after} {} (an earlier attempt began it)", secs(rest))],
+        Some(TakenOver::Unknown) => vec![format!("start, {after} at least {} (an earlier attempt began it)", secs(rest))],
+    };
     if let Some(p) = phases {
-        let on_machine = p.spec_ms.saturating_add(p.fetch_ms).saturating_add(p.run_ms).saturating_add(p.publish_ms);
-        parts.push(format!("boot and report {}", secs(timing.report_ms.saturating_sub(on_machine))));
         parts.push(format!("spec {}", secs(p.spec_ms)));
         parts.push(format!("source {}", secs(p.source_ms)));
         parts.push(format!("ready {}", secs(p.ready_ms)));
@@ -1190,16 +1323,13 @@ pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<
         if p.publish_ms > 0 {
             parts.push(format!("publish {}", secs(p.publish_ms)));
         }
-    } else {
-        parts.push(format!("waiting {}", secs(timing.report_ms)));
     }
     // An answer that didn't wait for it has none (#408).
     if timing.settle_ms > 0 {
         parts.push(format!("settle {}", secs(timing.settle_ms)));
     }
-    let total = timing.start_ms.saturating_add(timing.report_ms).saturating_add(timing.settle_ms);
     let slot = phases.and_then(|p| p.slot).map_or_default(|s| format!(" {}", on_slot(&s)));
-    format!("Time: {} in all: {}.{slot}", secs(total), parts.join(", "))
+    format!("Time: {} in all: {}.{slot}", whole(timing), parts.join(", "))
 }
 
 /// What a job found on its warm slot, which explains its command's time: after the `Time:` line, on the same one.
@@ -1266,31 +1396,10 @@ pub(crate) fn timed(function: &str, arguments: &Value) -> Option<commands::Archi
 #[derive(Clone)]
 pub(crate) enum RulesFile {
     Missing,
+    /// Over a limit of `repo_toml.rs`, so no library gets it.
     TooLarge,
     NotText,
     Text(String),
-}
-
-/// The files an `agree` rule reads, named in the rules text. `Rules::scope` does not select them (they are
-/// read by name, whenever the check runs), so a job's inputs must name them another way: they are what the
-/// answer depends on besides the scoped files. A text this cannot read gives no inputs, and nothing is reused.
-fn agree_files(text: &str) -> Option<Vec<String>> {
-    #[derive(Deserialize)]
-    struct At {
-        file: String,
-    }
-    #[derive(Deserialize)]
-    struct Agree {
-        #[serde(default)]
-        at: Vec<At>,
-    }
-    #[derive(Deserialize)]
-    struct Rules {
-        #[serde(default)]
-        agree: Vec<Agree>,
-    }
-    let rules: Rules = toml::from_str(text).ok()?;
-    Some(rules.agree.iter().flat_map(|agree| agree.at.iter().map(|at| at.file.clone())).collect())
 }
 
 /// SHA-256 of what a machine's tools come from, as this mek was built: `ci/tools.txt` and `ci/tools.sha256` (the
@@ -1407,7 +1516,8 @@ pub(crate) struct Context<'a> {
     /// ([`crate::group`]).
     pub(crate) proof: Option<mek_runs::RunId>,
     /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
-    pub(crate) trees: Mutex<BTreeMap<String, Vec<TreeEntry>>>,
+    /// One that is longer than mek reads is kept as why.
+    pub(crate) trees: Mutex<BTreeMap<String, Result<Vec<TreeEntry>, String>>>,
     /// `repo-rules.toml` as first read in this run, so naming `repoRules` inputs and checking them read it once.
     pub(crate) rules_file: Mutex<Option<RulesFile>>,
     /// What `release()` read, so naming its inputs and deciding read it once.
@@ -1447,6 +1557,33 @@ pub(crate) struct Context<'a> {
     pub(crate) firsts: Arc<dyn mek_runs::Firsts>,
     /// GitHub's number for the repository.
     pub(crate) repository_id: u64,
+    pub(crate) local: AgainstLocal,
+}
+
+/// What a run has to do with local answers that other runs took (#431).
+#[derive(Default)]
+pub(crate) struct AgainstLocal {
+    /// The inputs its jobs may have, in a run that checks local answers: a job with others would compare nothing. Empty: any.
+    pub(crate) only: Vec<Inputs>,
+    /// The runs whose local answers this one's failures contradicted ([`Context::contradicting`]).
+    contradicted: Mutex<Vec<mek_runs::RunId>>,
+}
+
+impl AgainstLocal {
+    pub(crate) fn only(only: Vec<Inputs>) -> AgainstLocal {
+        AgainstLocal { only, ..AgainstLocal::default() }
+    }
+
+    /// Why a job with these inputs would compare nothing, if it would.
+    fn refuses(&self, inputs: Option<Inputs>) -> Option<String> {
+        let why = match inputs {
+            _ if self.only.is_empty() => return None,
+            Some(inputs) if self.only.contains(&inputs) => return None,
+            Some(_) => "mek's tools or the repository's `packages` changed since the local answer was taken.",
+            None => "mek couldn't list the files that the local answer was for.",
+        };
+        Some(format!("{NOT_CHECKED} {why}"))
+    }
 }
 
 /// How long the signed `HEAD` that asks for a partitioned `test()`'s archive is good: it is used at once.
@@ -1845,6 +1982,10 @@ impl Context<'_> {
             self.fetch_cache_for(&key, &paths, command.limit_secs)
         });
         let cache = cache.or_else(|| self.crates_for(function, arguments, &command));
+        let mut prepare = command.prepare;
+        if cache.as_ref().is_some_and(|cache| cache.crates && cache.put.is_some()) {
+            commands::keep_shallow(&mut prepare);
+        }
         Spec {
             id: String::new(),
             function: function.to_owned(),
@@ -1856,7 +1997,7 @@ impl Context<'_> {
             workspace: workspace(arguments).unwrap_or_default(),
             // The network phase (the toolchain `rust-toolchain.toml` pins, the crates `Cargo.lock` names), then
             // the command with none: `commands` builds both from the call's options.
-            prepare: command.prepare,
+            prepare,
             fetch: mek_machines::fetch::Fetch { cache, ..mek_machines::fetch::Fetch::default() },
             argv: command.argv,
             env: command.env,
@@ -1981,8 +2122,13 @@ impl Context<'_> {
     /// The answer to a wait on a machine job whose machine has reported (or failed), as [`Self::wait`] gives it.
     async fn machine_done(&self, id: JobId, started: Instant, done: Result<Done, String>, ran: &mut Ran) -> Result<Value, String> {
         let Some(job) = ran.jobs.get(&id).cloned() else { return Err(MEK_FAILED.to_owned()) };
+        // What a job that was taken over took before this start of mek waited for it.
+        let taken = done.as_ref().ok().filter(|done| done.timing.taken_over.is_some()).map(|done| done.timing.report_ms);
+        let waited = self.clock.now().saturating_duration_since(started).as_millis();
+        let unseen = taken.map_or(0, |ms| i64::try_from(u128::from(ms).saturating_sub(waited)).unwrap_or(i64::MAX));
         let answer = self.machine_answered(&job, done).await;
         self.count(started, ran);
+        ran.computed_ms = ran.computed_ms.saturating_add(unseen);
         match self.conclude(&job, answer, ran).await {
             Some(value) => value,
             None => self.wait(Some(id), ran).await,
@@ -2015,6 +2161,7 @@ impl Context<'_> {
         match job.function.as_str() {
             "a11yLint" => self.a11y_lint(job).await,
             "actions" => self.actions(job).await,
+            "repoRules" => self.repo_rules().await,
             _ => self.nagz(job).await,
         }
     }
@@ -2162,6 +2309,7 @@ impl Context<'_> {
         };
         let call = match checked {
             Ok(args) => match self.inputs_of(function, &args).await {
+                Ok(inputs) if let Some(why) = self.local.refuses(inputs) => Err(why),
                 Ok(inputs) => Call::new(function, args, commands::is_machine(function), inputs)
                     .map(|call| if self.trust_local && commands::is_neutral(function) { call.trusting_local() } else { call })
                     .map(|call| match &self.below {
@@ -2287,7 +2435,6 @@ impl Context<'_> {
                 f if SLOW.contains(&f) => self.slow(&job).await,
                 "lockRules" => self.lock_rules(&job).await,
                 "plan" => self.plan(&job).await,
-                "repoRules" => self.repo_rules().await,
                 "provenance" => self.provenance().await,
                 "release" => self.release(&job).await,
                 f if commands::is_machine(f) => match ran.machines.remove(&job.id) {
@@ -2308,11 +2455,63 @@ impl Context<'_> {
         }
     }
 
+    /// Takes back the local answers that passed with `job`'s inputs, if `answer` says they fail (#431), and says in it whose
+    /// they were. No answer, or a store that fails here, takes nothing back.
+    async fn contradicting(&self, job: &Job, answer: Answer) -> Answer {
+        if !commands::is_neutral(&job.function) || job.inputs.is_none() || !says_no(&answer) {
+            return answer;
+        }
+        let found = match self.store.contradict(job.id).await {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(job = job.id, %error, "couldn't take back the local answers that a job contradicts");
+                return answer;
+            }
+        };
+        lock(&self.local.contradicted).extend(found.runs);
+        if found.signers.is_empty() {
+            return answer;
+        }
+        let signers: Vec<String> = found.signers.iter().map(|name| format!("`{}`", name.replace('`', "'"))).collect();
+        let summary = format!(
+            "**mek took back a local answer:** {} signed that this passes on the same files, and it fails on mek's own machine. That \
+             signer's answers for these files don't count until it passes here.\n\n{}",
+            signers.join(", "),
+            answer.summary
+        );
+        match Answer::new(answer.outcome, answer.value.clone(), &summary) {
+            Ok(noted) => match &answer.log {
+                Some(Log::Text(log)) => noted.with_log(log),
+                _ => Answer { log: answer.log, ..noted },
+            },
+            Err(_) => answer,
+        }
+    }
+
+    /// The runs that [`Self::contradicting`] found, once.
+    pub(crate) fn contradicted_runs(&self) -> Vec<mek_runs::RunId> {
+        let mut runs = std::mem::take(&mut *lock(&self.local.contradicted));
+        runs.sort_unstable();
+        runs.dedup();
+        runs
+    }
+
     /// Stores `job`'s answer and gives the program its value; "no answer" on a first attempt starts a second, which is to be
     /// waited for: `None`.
     async fn conclude(&self, job: &Job, answer: Result<Answer, Error>, ran: &mut Ran) -> Option<Result<Value, String>> {
+        let answer = match answer {
+            // An answer, as another attempt finds the same.
+            Err(error @ Error::TooManyFiles(_)) => {
+                let value = json!({"ok": false, "conclusion": "failure", "title": "Couldn't check: too many files"});
+                Answer::new(Outcome::Failed, value, &findings(&[("Why", &[error.to_string()])])).map_err(Error::Runs)
+            }
+            answer => answer,
+        };
         let done = match answer {
-            Ok(answer) => self.store.finish(self.held, job.id, job.attempt, &answer).await.map_err(Error::Runs),
+            Ok(answer) => {
+                let answer = self.contradicting(job, answer).await;
+                self.store.finish(self.held, job.id, job.attempt, &answer).await.map_err(Error::Runs)
+            }
             Err(error) => Err(error),
         };
         match done {
@@ -2347,7 +2546,11 @@ impl Context<'_> {
         {
             return Ok(None);
         }
-        self.inputs(function, arguments).await
+        match self.inputs(function, arguments).await {
+            // The job says so.
+            Err(Error::TooManyFiles(_)) => Ok(None),
+            named => named,
+        }
     }
 
     /// The inputs a call's answer depends on, named before the job is made so the store can reuse an
@@ -2374,11 +2577,11 @@ impl Context<'_> {
             "plan" => {
                 let mut facts: Vec<(String, String)> = vec![("mek".to_owned(), MEK_VERSION.to_owned())];
                 let changed = self.changed_files().await?;
-                if let Ok(config) = plan_config(arguments) {
+                if let Ok(config) = plan_config(arguments).map(Arc::new) {
                     // Which changed files are still there isn't in their names: a strict answer also has these.
-                    match self.strict_plan(&config, &changed).await? {
+                    match self.strict_plan(&config, &changed, past(MATCHING)).await? {
                         Strict::Uncovered(paths) => facts.extend(paths.into_iter().map(|path| ("uncovered".to_owned(), path))),
-                        Strict::Unlisted => return Ok(None),
+                        Strict::Unlisted | Strict::TooLong => return Ok(None),
                     }
                 }
                 for name in changed {
@@ -2389,6 +2592,10 @@ impl Context<'_> {
                 let mut slots: Vec<(String, Kind, String)> = Vec::new();
                 if plan_reach(arguments) {
                     facts.push(("one-unit".to_owned(), ONE_UNIT.to_owned()));
+                    // Every crate is another answer than what a scan finds.
+                    if !self.scans_sources() {
+                        facts.push(("sources".to_owned(), "not scanned".to_owned()));
+                    }
                     let entries = self.tree_entries(self.merge).await?;
                     for manifest in workspace_manifests(&entries) {
                         slots.push((format!("merge:{}", manifest.path), manifest.kind, manifest.sha.clone()));
@@ -2418,7 +2625,7 @@ impl Context<'_> {
             function if commands::is_neutral(function) => {
                 let entries = match self.tree_entries(self.merge).await {
                     Ok(entries) => entries,
-                    Err(Error::Answer { .. }) => return Ok(None),
+                    Err(Error::Answer { .. } | Error::TooManyFiles(_)) => return Ok(None),
                     Err(error) => return Err(error),
                 };
                 // A runner's `mek job` can be older than this mek, and lint the whole tree.
@@ -2483,13 +2690,18 @@ impl Context<'_> {
 
     /// `repoRules` inputs: `repo-rules.toml`'s blob at the merge, every file in the rules' scope at the
     /// merge by path, kind and blob id, and the files an `agree` rule reads by name (its scope does not
-    /// select them, but the check reads them). The base commit is a fact, because a ratchet compares with
-    /// it: its id fixes everything read there. No rules file: its absence is the fact, and the job is
+    /// select them, but the check reads them). Where a symbolic link is among them, or an `agree` file is at no
+    /// path of the tree (it may be below a linked folder), every entry is an input: the check follows links, to
+    /// files outside the scope too. Plus who judges, [`REPO_RULES`]. The base commit is a fact, because a ratchet
+    /// compares with it: its id fixes everything read there. No rules file: its absence is the fact, and the job is
     /// skipped — a skipped answer is not passed, so the store reuses nothing from it.
     async fn repo_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
         let entries = self.tree_entries(self.merge).await?;
-        let mut facts: Vec<(String, String)> =
-            vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("base".to_owned(), self.base.as_str().to_owned())];
+        let mut facts: Vec<(String, String)> = vec![
+            ("mek".to_owned(), MEK_VERSION.to_owned()),
+            ("repo-rules".to_owned(), REPO_RULES.to_owned()),
+            ("base".to_owned(), self.base.as_str().to_owned()),
+        ];
         let text = match self.rules_file().await? {
             RulesFile::Text(text) => text,
             RulesFile::Missing => {
@@ -2498,15 +2710,13 @@ impl Context<'_> {
             }
             RulesFile::TooLarge | RulesFile::NotText => return Ok(None),
         };
-        let Ok(rules) = repo_rules::Rules::parse(&text) else { return Ok(None) };
-        let Ok(scope) = rules.scope(&[]) else { return Ok(None) };
-        let Some(agree) = agree_files(&text) else { return Ok(None) };
-        let mut slots: Vec<(String, Kind, String)> = Vec::new();
-        for entry in &entries {
-            if entry.path == "repo-rules.toml" || scope.has(&entry.path) || agree.contains(&entry.path) {
-                slots.push((entry.path.clone(), entry.kind, entry.sha.clone()));
-            }
-        }
+        let Some(read) = self.rules_read(text, &entries).await else { return Ok(None) };
+        let slots: Vec<(String, Kind, String)> = entries
+            .iter()
+            .zip(read)
+            .filter(|(_, read)| *read)
+            .map(|(entry, _)| (entry.path.clone(), entry.kind, entry.sha.clone()))
+            .collect();
         Ok(Some(digest("repoRules", arguments, &facts, &slots)))
     }
 
@@ -2521,21 +2731,31 @@ impl Context<'_> {
 
     /// The tree of `at`, listed once in this run.
     pub(crate) async fn tree_entries(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
-        if let Some(entries) = lock(&self.trees).get(at.as_str()).cloned() {
-            return Ok(entries);
+        if let Some(listed) = lock(&self.trees).get(at.as_str()).cloned() {
+            return listed.map_err(Error::TooManyFiles);
         }
-        let entries = match &self.mirror {
+        let listed = self.list_tree(at).await;
+        let kept = match &listed {
+            Ok(entries) => Ok(entries.clone()),
+            Err(Error::TooManyFiles(why)) => Err(why.clone()),
+            Err(_) => return listed,
+        };
+        lock(&self.trees).insert(at.as_str().to_owned(), kept);
+        listed
+    }
+
+    async fn list_tree(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
+        match &self.mirror {
             Some(mirror) => match mirror.tree(at).await {
-                Ok(entries) => entries,
+                Ok(entries) => Ok(entries),
+                Err(error @ mek_git::Error::TooMany { .. }) => Err(Error::TooManyFiles(error.to_string())),
                 Err(error) => {
                     tracing::warn!(%error, "the mirror couldn't list the tree; asking GitHub");
-                    self.github.tree_entries(at).await?
+                    self.github.tree_entries(at).await
                 }
             },
-            None => self.github.tree_entries(at).await?,
-        };
-        lock(&self.trees).insert(at.as_str().to_owned(), entries.clone());
-        Ok(entries)
+            None => self.github.tree_entries(at).await,
+        }
     }
 
     /// The changed files, listed once in this run.
@@ -2555,9 +2775,16 @@ impl Context<'_> {
 
     /// The files that differ between the target's newest commit and the merge.
     async fn compared(&self) -> Result<Vec<String>, Error> {
+        if self.mirror.is_some() {
+            // First, as `mek_git::Store::changed` asks.
+            if let Err(error @ Error::TooManyFiles(_)) = self.tree_entries(self.merge).await {
+                return Err(error);
+            }
+        }
         let changed = match &self.mirror {
             Some(mirror) => match mirror.changed(self.base, self.merge).await {
                 Ok(changed) => changed,
+                Err(error @ mek_git::Error::TooMany { .. }) => return Err(Error::TooManyFiles(error.to_string())),
                 Err(error) => {
                     tracing::warn!(%error, "the mirror couldn't list the changed files; asking GitHub");
                     self.github.changed_files(self.base, self.merge).await?
@@ -2581,14 +2808,15 @@ impl Context<'_> {
     }
 
     /// `repo-rules.toml` at the merge, read once in this run.
-    async fn rules_file(&self) -> Result<RulesFile, Error> {
+    pub(crate) async fn rules_file(&self) -> Result<RulesFile, Error> {
         if let Some(file) = lock(&self.rules_file).clone() {
             return Ok(file);
         }
-        let file = match self.file("reading repo-rules.toml", self.merge, "repo-rules.toml", MAX_TEXT).await? {
+        let file = match self.file("reading repo-rules.toml", self.merge, "repo-rules.toml", repo_toml::MAX_BYTES).await? {
             File::Missing => RulesFile::Missing,
             File::TooLarge => RulesFile::TooLarge,
             File::Bytes(bytes) => match String::from_utf8(bytes.into()) {
+                Ok(text) if repo_toml::check(&text).is_err() => RulesFile::TooLarge,
                 Ok(text) => RulesFile::Text(text),
                 Err(_) => RulesFile::NotText,
             },
@@ -2693,42 +2921,41 @@ impl Context<'_> {
         let (Some(lock), Some(root)) = (lock, root) else {
             return Ok(Verdict::new(Conclusion::Failure, "Can't be compared", format!("`{path}` or `Cargo.lock` can't be read as text.")));
         };
-        let parsed = lock_rules::Lock::parse(&lock).and_then(|lock| Ok((lock, lock_rules::Lock::parse(&root)?)));
-        let found = parsed.and_then(|(lock, root)| lock_rules::stale(&lock, &root, "Cargo.lock"));
-        Ok(match found {
-            Err(error) => Verdict::new(Conclusion::Failure, "Can't be compared", format!("lock-rules: {error}")),
-            Ok(found) if found.problems.is_empty() => Verdict::new(
-                Conclusion::Success,
-                format!("`{path}` in step"),
-                format!("The {} crates of ours that both lockfiles have are in step.", found.shared),
-            ),
-            Ok(found) => Verdict::new(
-                Conclusion::Failure,
-                format!("`{path}` out of step"),
-                findings(&[("Out of step with `Cargo.lock`", &found.problems)]),
-            ),
-        })
+        self.judge.stale(path, lock, root).await
     }
 
-    /// The crates the change of `reaching` reaches, from one-unit's `reach_reading`, with no checkout: the workspace's
-    /// manifests and `Cargo.lock` at the merge, and `Cargo.lock` at the base when the change edits it. A changed file
-    /// that a package's `reads` names reaches that package. Whatever can't be read answers every crate, never none. Beside them, `platforms`: the workspace's crates that can
-    /// behave differently on macOS than on Linux ([`platforms_value`]).
-    async fn reach(&self, reaching: &[String]) -> Result<(Value, Vec<String>), Error> {
-        let entries = self.tree_entries(self.merge).await?;
-        let manifests = workspace_manifests(&entries);
-        // Each package by path: its name, its directory and its manifest.
+    /// The workspace's manifests at the merge, within the limits on each and on all of them.
+    async fn manifests(&self, entries: &[TreeEntry]) -> Result<Manifests, Error> {
+        let manifests = workspace_manifests(entries);
         let mut packages: Vec<(String, String, String)> = Vec::new();
-        let mut unread = None;
-        let mut root_manifest = None;
+        let (mut unread, mut kept) = (None, 0usize);
+        // How many were read, what they hold, and what their directories add.
+        let (mut read, mut size, mut placed) = (0usize, repo_toml::Size::default(), 0usize);
+        let mut root = None;
         if manifests.len() > MAX_MANIFESTS {
             unread = Some(format!("the workspace has over {MAX_MANIFESTS} Cargo.toml files"));
         }
         for manifest in manifests.iter().take(MAX_MANIFESTS) {
-            match self.text_at(self.merge, &manifest.path).await? {
+            match self.text_within(self.merge, &manifest.path, repo_toml::MAX_BYTES).await? {
                 Text::Read(text) => {
+                    kept = kept.saturating_add(text.len());
+                    if kept > MAX_MANIFEST_TEXT {
+                        unread = Some(format!("the workspace's Cargo.toml files are over {} MiB", MAX_MANIFEST_TEXT >> 20));
+                        break;
+                    }
+                    let Ok(holds) = repo_toml::check(&text) else {
+                        unread.get_or_insert_with(|| format!("{} is over what mek reads of a Cargo.toml", manifest.path));
+                        continue;
+                    };
+                    size = size.plus(holds);
+                    placed = placed.saturating_add(manifest.path.len().saturating_mul(holds.tokens));
+                    if !size.within(repo_toml::MAX_TOGETHER) || placed > MAX_PLACED {
+                        unread = Some("the workspace's Cargo.toml files hold more than mek reads of them".to_owned());
+                        break;
+                    }
+                    read = read.saturating_add(1);
                     if manifest.path == "Cargo.toml" {
-                        root_manifest = Some(text.clone());
+                        root = Some(text.clone());
                     }
                     if let Some(name) = package_name(&text) {
                         let dir = manifest.path.strip_suffix("Cargo.toml").unwrap_or_default().trim_end_matches('/');
@@ -2740,19 +2967,45 @@ impl Context<'_> {
                 }
             }
         }
-        let lock = match self.text_at(self.merge, "Cargo.lock").await? {
-            Text::Read(text) => Some(text),
-            Text::Missing | Text::Unreadable(_) => None,
+        Ok(Manifests { packages, root, unread, missing: manifests.len().saturating_sub(read) })
+    }
+
+    /// The crates the change of `reaching` reaches, from one-unit's `reach_reading`, with no checkout: the workspace's
+    /// manifests and `Cargo.lock` at the merge, and `Cargo.lock` at the base when the change edits it. A changed file
+    /// that a package's `reads` names reaches that package. Whatever can't be read, or is past a limit, answers every crate, never none. The inner error is why there is no list of
+    /// every crate. Beside them, `platforms`: the workspace's crates that can
+    /// behave differently on macOS than on Linux ([`platforms_value`]).
+    async fn reach(&self, reaching: &[String]) -> Result<Result<(Value, Vec<String>), String>, Error> {
+        let entries = self.tree_entries(self.merge).await?;
+        let Manifests { mut packages, root: root_manifest, unread, missing } = self.manifests(&entries).await?;
+        let lock = match self.text_within(self.merge, "Cargo.lock", MAX_REACH_LOCK).await? {
+            Text::Read(text) if lock_within(&text) => Some(text),
+            Text::Read(_) | Text::Missing | Text::Unreadable(_) => None,
         };
-        // A lockfile that names none of the manifests' packages (cut down to `version = 4`) says nothing about which
-        // are ours: all of them stay, and one-unit says it can't tell.
-        if let Some(members) = lock.as_deref().and_then(locked_by_path)
+        let members = lock.as_deref().and_then(locked_by_path);
+        // Whose manifest wasn't read: "every crate" has them too, so `Cargo.lock` has to name them.
+        let mut nameless = BTreeSet::new();
+        if let Some(why) = &unread {
+            let refused = |lock: &str| Ok(Err(format!("{why}, and {lock}: mek has no list of every crate.")));
+            let Some(members) = &members else { return refused("neither can Cargo.lock") };
+            nameless.clone_from(members);
+            for (name, _, _) in &packages {
+                nameless.remove(name);
+            }
+            // Cut short, or of other crates: who knows which it leaves out.
+            if nameless.len() < missing || packages.iter().any(|(name, _, _)| !members.contains(name)) {
+                return refused("Cargo.lock doesn't name them all");
+            }
+        } else if let Some(members) = &members
             && packages.iter().any(|(name, _, _)| members.contains(name))
         {
+            // A lockfile that names none of the manifests' packages (cut down to `version = 4`) says nothing about which
+            // are ours: all of them stay, and one-unit says it can't tell.
             packages.retain(|(name, _, _)| members.contains(name));
         }
         let excluded = root_manifest.as_deref().map_or_else(Excluded::default, Excluded::of);
         let mut all: Vec<String> = packages.iter().filter(|(_, dir, _)| !excluded.contains(dir)).map(|(name, _, _)| name.clone()).collect();
+        all.extend(nameless);
         all.sort();
         all.dedup();
         let everything = |why: String| {
@@ -2763,90 +3016,106 @@ impl Context<'_> {
             (value, lines)
         };
         if let Some(why) = unread {
-            return Ok(everything(why));
+            return Ok(Ok(everything(why)));
         }
-        let Some(lock) = lock else { return Ok(everything("Cargo.lock can't be read".to_owned())) };
+        let Some(lock) = lock else { return Ok(Ok(everything("Cargo.lock can't be read".to_owned()))) };
         let old_lock = if reaching.iter().any(|path| path == "Cargo.lock") {
-            match self.text_at(self.base, "Cargo.lock").await? {
-                Text::Read(text) => Some(text),
-                Text::Missing | Text::Unreadable(_) => None,
+            match self.text_within(self.base, "Cargo.lock", MAX_REACH_LOCK).await? {
+                Text::Read(text) if lock_within(&text) => Some(text),
+                Text::Read(_) | Text::Missing | Text::Unreadable(_) => None,
             }
         } else {
             None
         };
-        let placed: Vec<one_unit::reach::Package<'_>> =
-            packages.iter().map(|(name, dir, _)| one_unit::reach::Package { name, dir }).collect();
-        // Each manifest, for the files its package's tests and build read (`reads` in `[package.metadata.one-unit]`).
-        let manifests: Vec<one_unit::reach::Manifest<'_>> =
-            packages.iter().map(|(name, _, text)| one_unit::reach::Manifest { name, text }).collect();
-        let paths: Vec<&str> = reaching.iter().map(String::as_str).collect();
-        let reach = one_unit::reach::reach_reading(&lock, old_lock.as_deref(), &placed, &manifests, &paths);
+        let paths = reaching.to_vec();
+        let reached = alone(&REACHING, REACH_LIMIT, move || {
+            let placed: Vec<one_unit::reach::Package<'_>> =
+                packages.iter().map(|(name, dir, _)| one_unit::reach::Package { name, dir }).collect();
+            // Each manifest, for the files its package's tests and build read (`reads` in `[package.metadata.one-unit]`).
+            let manifests: Vec<one_unit::reach::Manifest<'_>> =
+                packages.iter().map(|(name, _, text)| one_unit::reach::Manifest { name, text }).collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let reach = one_unit::reach::reach_reading(&lock, old_lock.as_deref(), &placed, &manifests, &paths);
+            (reach, lock, packages)
+        });
+        let (reach, lock, packages) = match reached.await {
+            Ok(reached) => reached,
+            Err(Halted::Slow) => return Ok(Ok(everything(format!("one-unit took over {} s", REACH_LIMIT.as_secs())))),
+            Err(Halted::Busy) => return Ok(Ok(everything("mek was busy with what other changes reach".to_owned()))),
+            Err(Halted::Crashed) => return Ok(Ok(everything("one-unit had no answer".to_owned()))),
+        };
         let (mut value, mut lines) = reach_value(&reach, &all);
         let (platforms, tests) = self.platforms(&entries, lock, packages).await;
         let (platforms, line) = platforms_value(&platforms, &tests, &all);
         value["platforms"] = platforms;
         lines.push(line);
-        Ok((value, lines))
+        Ok(Ok((value, lines)))
+    }
+
+    /// Whether `plan` scans the sources: for a pushed change of the repository's own.
+    fn scans_sources(&self) -> bool {
+        self.own && !self.unpushed
     }
 
     /// one-unit's `platforms` for macOS on Apple silicon against Linux on x86-64, on the merge: every Rust, C and C++
-    /// file of the workspace's crates, read from mek's mirror, never one by one through GitHub's API. Without a
-    /// mirror, past [`MAX_REPO_FILES`] files or [`MAX_REPO_TEXT`], or when the mirror fails, every crate. On a
-    /// workspace of 1,550 sources (32 MB, simee) that is 0.17 s of pipelined reading and 0.05 s of scanning on 4 cores,
-    /// once: a scan is kept by blob id ([`crate::sources`]), so a later plan reads only the files that changed (#232).
-    async fn platforms(
-        &self,
-        entries: &[TreeEntry],
-        lock: String,
-        packages: Vec<(String, String, String)>,
-    ) -> (one_unit::platforms::Platforms, BTreeMap<String, String>) {
-        use one_unit::platforms::{Platforms, Source};
+    /// file of the workspace's crates, read from mek's mirror, never one by one through GitHub's API, and scanned in a
+    /// process of its own ([`crate::sources`]). For a fork's change, one that isn't pushed and a merge group of several,
+    /// without a mirror, past [`MAX_REPO_FILES`] files, [`MAX_REPO_TEXT`] or a limit of the process, or when the mirror
+    /// fails, every crate.
+    async fn platforms(&self, entries: &[TreeEntry], lock: String, packages: Vec<(String, String, String)>) -> crate::sources::Differing {
+        use crate::sources::{LIMITS, Workspace};
+        let everything = |why: String| (one_unit::platforms::Platforms::Everything(why), BTreeMap::new());
+        if !self.scans_sources() {
+            return everything("mek scans the sources only for a change of the repository's own".to_owned());
+        }
         let Some(mirror) = self.mirror.clone() else {
-            return (
-                Platforms::Everything("mek has no mirror of the repository, and doesn't read it file by file".to_owned()),
-                BTreeMap::new(),
-            );
+            return everything("mek has no mirror of the repository, and doesn't read it file by file".to_owned());
         };
-        let listed: Vec<(String, String)> = entries
-            .iter()
-            .filter(|entry| entry.kind != Kind::Submodule && entry.kind != Kind::Link)
-            .map(|entry| (entry.path.clone(), entry.sha.clone()))
-            .collect();
-        let work = tokio::task::spawn_blocking(move || {
-            let crates: Vec<one_unit::platforms::Crate<'_>> =
-                packages.iter().map(|(name, dir, manifest)| one_unit::platforms::Crate { name, dir, manifest }).collect();
+        let files = entries.iter().filter(|entry| entry.kind != Kind::Submodule && entry.kind != Kind::Link);
+        let listed: Vec<(String, String)> = files.map(|entry| (entry.path.clone(), entry.sha.clone())).collect();
+        let work = move |running: &crate::parser::Running| {
             let pairs: Vec<(&str, &str)> = listed.iter().map(|(path, id)| (path.as_str(), id.as_str())).collect();
             let dirs: Vec<&str> = packages.iter().map(|(_, dir, _)| dir.as_str()).collect();
             let wanted = crate::sources::wanted(&pairs, &dirs);
             if wanted.len() > MAX_REPO_FILES {
-                let why = format!("the workspace has over {MAX_REPO_FILES} source files, more than mek reads");
-                return (Platforms::Everything(why), BTreeMap::new());
+                return Err(format!("the workspace has over {MAX_REPO_FILES} source files, more than mek reads").into());
             }
-            let read = |ids: &[&str]| -> Result<Vec<crate::sources::Read>, String> {
-                let blobs = mirror.blobs(ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the sources: {error}"))?;
-                Ok(blobs
-                    .into_iter()
-                    .map(|blob| match blob {
-                        mek_git::Blob::Bytes(bytes) => crate::sources::Read::Bytes(bytes),
-                        mek_git::Blob::Missing | mek_git::Blob::TooLarge(_) => crate::sources::Read::Unread,
-                    })
-                    .collect())
+            let listing = pairs.iter().flat_map(|(path, _)| [*path, "\0"]).collect();
+            let workspace = Workspace { lock, packages, listing };
+            let mut reading = mirror.reading().map_err(|error| format!("the mirror couldn't read the sources: {error}"))?;
+            let (mut left, mut batches) = (MAX_REPO_TEXT, wanted.chunks(SOURCES_AT_ONCE));
+            let mut next = || {
+                // An empty list is the end, so some of the files have to be there.
+                for some in batches.by_ref() {
+                    let ids: Vec<&str> = some.iter().map(|(_, id)| *id).collect();
+                    let blobs = reading.blobs(&ids, MAX_SOURCE_TEXT, left).map_err(|error| match error {
+                        mek_git::Error::TooMuch { .. } => {
+                            format!("the workspace's sources are over {} MiB, the most mek reads", MAX_REPO_TEXT >> 20)
+                        }
+                        error => format!("the mirror couldn't read the sources: {error}"),
+                    })?;
+                    let read: Vec<(String, Vec<u8>)> = some
+                        .iter()
+                        .zip(blobs)
+                        .filter_map(|((path, _), blob)| match blob {
+                            mek_git::Blob::Bytes(bytes) => Some(((*path).to_owned(), bytes)),
+                            mek_git::Blob::Missing | mek_git::Blob::TooLarge(_) => None,
+                        })
+                        .collect();
+                    left = read.iter().fold(left, |left, (_, bytes)| left.saturating_sub(bytes.len()));
+                    if !read.is_empty() {
+                        return Ok(read);
+                    }
+                }
+                Ok(Vec::new())
             };
-            let scans = match crate::sources::scan(&wanted, read, MAX_REPO_TEXT) {
-                Ok(scans) => scans,
-                Err(why) => return (Platforms::Everything(why), BTreeMap::new()),
-            };
-            tracing::debug!(files = wanted.len(), scanned = scans.scanned, "platforms read the sources");
-            let paths: Vec<&str> = pairs.iter().map(|(path, _)| *path).collect();
-            // A file it can't read puts its crate in: every file it asks for was read above.
-            let mut source = |path: &str| -> Option<Source> { scans.get(path) };
-            let (on, against) = (&one_unit::cfg::AARCH64_MACOS, &one_unit::cfg::X86_64_LINUX);
-            let platforms = one_unit::platforms::platforms(&lock, &crates, &paths, &mut source, on, against);
-            // The same scans again, kept by blob id: only the walk over them is repeated.
-            let tests = one_unit::platforms::tests(&lock, &crates, &paths, &mut source, on, against).unwrap_or_default();
-            (platforms, tests)
-        });
-        work.await.unwrap_or_else(|_| (Platforms::Everything("mek's scan of the sources stopped".to_owned()), BTreeMap::new()))
+            crate::sources::platforms(crate::parser::program(), LIMITS, running, &workspace, &mut next)
+        };
+        match crate::rules::in_turn(LIMITS, self.github.repository_name(), self.goes_first(), SOURCES_PATIENCE, work).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(unjudged)) => everything(unjudged.why()),
+            Err(why) => everything(why.to_owned()),
+        }
     }
 
     /// The files `config`'s `strict` refuses, as ci-verdict's command finds them: the `changed` files the merge
@@ -2854,32 +3123,54 @@ impl Context<'_> {
     /// take the rule of a file that didn't), or when the changed files may not all be listed. The tree is listed
     /// only when a changed file has no rule or every file is checked. Main's own run has no change, so nothing
     /// is refused there.
-    async fn strict_plan(&self, config: &ci_verdict::Config, changed: &[String]) -> Result<Strict, Error> {
+    /// Off the async threads, until `until`.
+    async fn strict_plan(&self, config: &Arc<ci_verdict::Config>, changed: &[String], until: Instant) -> Result<Strict, Error> {
         if !config.strict() || self.push {
             return Ok(Strict::Uncovered(Vec::new()));
         }
         let every_file = changed.len() >= COMPARE_FILES || changed.iter().any(|path| is_own_config(path));
-        if !every_file && !changed.iter().any(|path| uncovered(config, path)) {
-            return Ok(Strict::Uncovered(Vec::new()));
+        let look = |paths: Vec<String>| {
+            let config = Arc::clone(config);
+            async move { tokio::task::spawn_blocking(move || all_uncovered(&config, paths, until)).await.ok().flatten() }
+        };
+        let mut open = BTreeSet::new();
+        if !every_file {
+            open = match look(changed.to_vec()).await {
+                Some(open) if open.is_empty() => return Ok(Strict::Uncovered(Vec::new())),
+                Some(open) => open,
+                None => return Ok(Strict::TooLong),
+            };
         }
         let entries = match self.tree_entries(self.merge).await {
             Ok(entries) => entries,
-            Err(Error::Answer { .. } | Error::Transport { source: mek_client::Error::TooLarge(_), .. }) => return Ok(Strict::Unlisted),
+            Err(Error::Answer { .. } | Error::TooManyFiles(_) | Error::Transport { source: mek_client::Error::TooLarge(_), .. }) => {
+                return Ok(Strict::Unlisted);
+            }
             Err(error) => return Err(error),
         };
+        if every_file {
+            let Some(open) = look(entries.into_iter().map(|entry| entry.path).collect()).await else { return Ok(Strict::TooLong) };
+            return Ok(Strict::Uncovered(open.into_iter().collect()));
+        }
         let there: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-        let checked: BTreeSet<&str> =
-            if every_file { there } else { changed.iter().map(String::as_str).filter(|path| there.contains(path)).collect() };
-        Ok(Strict::Uncovered(checked.into_iter().filter(|path| uncovered(config, path)).map(str::to_owned).collect()))
+        Ok(Strict::Uncovered(open.into_iter().filter(|path| there.contains(path.as_str())).collect()))
     }
 
     /// Which named checks the change needs, and why: the changed files are what a compare of the
     /// target's newest commit with GitHub's merge lists (see [`InstallationApi::changed_files`]).
     async fn plan(&self, job: &Job) -> Result<Answer, Error> {
         let refused = |e: String| Error::Runs(mek_runs::Error::Refused(e));
-        let config = plan_config(&job.arguments).map_err(refused)?;
+        let config = Arc::new(plan_config(&job.arguments).map_err(refused)?);
         let changed = self.changed_files().await?;
-        let plan = config.plan(&changed);
+        let until = past(MATCHING);
+        // Off the async threads.
+        let (of, paths, arguments) = (Arc::clone(&config), changed.clone(), job.arguments.clone());
+        let work = tokio::task::spawn_blocking(move || {
+            let plan = of.plan(&paths);
+            let reaching = plan_reach(&arguments).then(|| reaching_paths(&arguments, &paths, until)).transpose();
+            reaching.map(|reaching| (plan, reaching))
+        });
+        let (plan, reaching) = work.await.unwrap_or_else(|_| Err("plan: mek's look at the change stopped".to_owned())).map_err(refused)?;
         let mut value = Map::new();
         let mut why = Map::new();
         let mut lines = Vec::new();
@@ -2889,16 +3180,21 @@ impl Context<'_> {
             lines.push(format!("{name}: {} ({})", if check.run { "runs" } else { "doesn't run" }, check.why));
         }
         value.insert("why".to_owned(), Value::Object(why));
-        if plan_reach(&job.arguments) {
-            let reaching = reaching_paths(&job.arguments, &changed).map_err(refused)?;
-            let (reach, line) = self.reach(&reaching).await?;
-            value.insert("reach".to_owned(), reach);
-            lines.extend(line);
+        let mut unreached = None;
+        if let Some(reaching) = reaching {
+            match self.reach(&reaching).await? {
+                Ok((reach, line)) => {
+                    value.insert("reach".to_owned(), reach);
+                    lines.extend(line);
+                }
+                Err(why) => unreached = Some(why),
+            }
         }
         // A refused plan still says which checks the change needs: a file without a rule runs them all, so the
         // jobs that wait on them run, and only `plan` and the verdict are red.
         let (mut outcome, mut refusal) = (Outcome::Passed, String::new());
-        let strict = self.strict_plan(&config, &changed).await?;
+        // With time of its own: `reach` may have waited for its turn.
+        let strict = self.strict_plan(&config, &changed, past(MATCHING)).await?;
         let listed = !matches!(strict, Strict::Unlisted);
         let (title, why) = match strict {
             Strict::Uncovered(paths) if paths.is_empty() => (None, Vec::new()),
@@ -2914,6 +3210,10 @@ impl Context<'_> {
                 Some("The files can't be listed".to_owned()),
                 vec!["mek couldn't list every file of the merge, so it can't check the files without a rule.".to_owned()],
             ),
+            Strict::TooLong => (
+                Some("Couldn't check the files".to_owned()),
+                vec![format!("mek couldn't check which files have no rule: it took more than {} s.", MATCHING.as_secs())],
+            ),
         };
         if let Some(title) = title {
             outcome = if listed { Outcome::Failed } else { Outcome::NoAnswer };
@@ -2922,13 +3222,19 @@ impl Context<'_> {
             // A check of that name keeps its value.
             value.entry("title").or_insert_with(|| json!(title));
         }
+        // With no `reach` in the value, a program that acts on it stops.
+        if let Some(why) = unreached {
+            outcome = Outcome::Failed;
+            refusal.push_str(&findings(&[("No answer for `reach`", &[why])]));
+            value.entry("title").or_insert_with(|| json!("The crates can't be listed"));
+        }
         let summary = refusal + &findings(&[("Plan", &lines)]);
-        Answer::new(outcome, Value::Object(value), &summary).map_err(Error::Runs)
+        Answer::new(outcome, Value::Object(value), &summary).or_else(|error| {
+            let value = json!({"ok": false, "conclusion": "failure", "title": "The plan is too long"});
+            Answer::new(Outcome::Failed, value, &findings(&[("Why", &[error.to_string()])])).map_err(Error::Runs)
+        })
     }
 
-    /// `repo-rules.toml` at the merge, checked by repo-rules on the merge's files; the base a ratchet
-    /// compares with is the target's newest commit. No such file: nothing to check, so the job is
-    /// skipped (neutral) and the run can still be green.
     /// `actions()`: the repository's workflow, started at the merge and waited for (`crate::actions`).
     async fn actions(&self, job: &Job) -> Result<Answer, Error> {
         if let Some(workflows) = self.workflows {
@@ -2991,7 +3297,11 @@ impl Context<'_> {
             let mut total = 0usize;
             let mut read = |wanted: &[(String, String)]| -> Result<Vec<Vec<u8>>, String> {
                 let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
-                let blobs = reading.blobs(&ids, MAX_TEXT).map_err(|error| {
+                let over = || format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20);
+                let blobs = reading.blobs(&ids, MAX_TEXT, MAX_REPO_TEXT.saturating_sub(total)).map_err(|error| {
+                    if matches!(error, mek_git::Error::TooMuch { .. }) {
+                        return over();
+                    }
                     broke.store(true, std::sync::atomic::Ordering::Relaxed);
                     format!("the mirror couldn't read the files: {error}")
                 })?;
@@ -3000,9 +3310,6 @@ impl Context<'_> {
                     match blob {
                         mek_git::Blob::Bytes(bytes) => {
                             total = total.saturating_add(bytes.len());
-                            if total > MAX_REPO_TEXT {
-                                return Err(format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20));
-                            }
                             out.push(bytes);
                         }
                         mek_git::Blob::TooLarge(_) => {
@@ -3041,76 +3348,6 @@ impl Context<'_> {
             Ok(answer) if !unread => Ok(answer),
             Err(crate::parser::Unjudged::Files(why) | crate::parser::Unjudged::Stopped(why)) => unanswered("Not linted", &why),
             Ok(_) => unanswered("Not linted", "the mirror couldn't read every file"),
-        }
-    }
-
-    async fn repo_rules(&self) -> Result<Answer, Error> {
-        let failed = |title: &str, lines: &[String]| {
-            let summary = findings(&[("Why", lines)]);
-            let value = json!({"ok": false, "conclusion": "failure", "title": title});
-            Answer::new(Outcome::Failed, value, &summary).map_err(Error::Runs)
-        };
-        let text = match self.rules_file().await? {
-            RulesFile::Missing => {
-                let value = json!({"skipped": true, "conclusion": "neutral", "title": "No repo-rules.toml"});
-                return Answer::new(Outcome::Skipped, value, "There is no `repo-rules.toml`, so there are no rules to check.")
-                    .map_err(Error::Runs);
-            }
-            RulesFile::TooLarge => {
-                return failed(
-                    "Too large to check",
-                    &[format!("`repo-rules.toml` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10)],
-                );
-            }
-            RulesFile::Text(text) => text,
-            RulesFile::NotText => return failed("Not text", &["`repo-rules.toml` isn't UTF-8 text.".to_owned()]),
-        };
-        let rules = match repo_rules::Rules::parse(&text) {
-            Ok(rules) => rules,
-            Err(error) => return failed("Rules can't be parsed", &[format!("{error:#}")]),
-        };
-        let scope = match rules.scope(&[]) {
-            Ok(scope) => scope,
-            Err(error) => return failed("Rules can't be checked", &[format!("{error:#}")]),
-        };
-        let listed = self.tree_entries(self.merge).await?;
-        let paths: Vec<String> =
-            listed.into_iter().filter(|entry| entry.kind != Kind::Submodule && scope.has(&entry.path)).map(|entry| entry.path).collect();
-        let most = if self.mirror.is_some() { MAX_MIRROR_FILES } else { MAX_REPO_FILES };
-        if paths.len() > most {
-            if paths.len() <= MAX_MIRROR_FILES {
-                return unanswered(
-                    "Rules not checked",
-                    &format!("mek has no mirror now, and the rules look at over {most} files, more than it reads from GitHub."),
-                );
-            }
-            return failed("Too many files to check", &[format!("The rules look at over {most} files, more than mek checks.")]);
-        }
-        let checked = repo_check(self.github, self.mirror.clone(), self.base, self.merge, rules, paths).await;
-        let checked = match checked {
-            Ok(checked) => checked,
-            Err(Unchecked::Unread(error)) => return unanswered("Rules not checked", &error),
-            Err(Unchecked::Refused(error)) => return failed("Rules can't be checked", &[error]),
-        };
-        let problems: Vec<String> = checked.problems.iter().map(ToString::to_string).collect();
-        let notes: Vec<String> = checked.notes.clone();
-        if problems.is_empty() {
-            // The line count of rules, for the title: `list` is every rule's id and reason.
-            let value = json!({"ok": true, "conclusion": "success", "title": "Rules hold", "notes": notes});
-            let summary = if checked.notes.is_empty() {
-                "Every rule in `repo-rules.toml` holds.".to_owned()
-            } else {
-                findings(&[("Notes", &checked.notes)])
-            };
-            Answer::new(Outcome::Passed, value, &summary).map_err(Error::Runs)
-        } else {
-            let title = format!("{} problem{}", problems.len(), if problems.len() == 1 { "" } else { "s" });
-            let mut sections: Vec<(&str, &[String])> = vec![("Problems", &problems)];
-            if !notes.is_empty() {
-                sections.push(("Notes", &notes));
-            }
-            let value = json!({"ok": false, "conclusion": "failure", "title": title, "notes": notes});
-            Answer::new(Outcome::Failed, value, &findings(&sections)).map_err(Error::Runs)
         }
     }
 }
@@ -3180,9 +3417,14 @@ impl Context<'_> {
 
     /// A file's text at `at`, within [`MAX_TEXT`].
     async fn text_at(&self, at: &Sha, path: &str) -> Result<Text, Error> {
-        Ok(match self.file("reading a changed file", at, path, MAX_TEXT).await? {
+        self.text_within(at, path, MAX_TEXT).await
+    }
+
+    /// A file's text at `at`, if it has at most `max` bytes.
+    async fn text_within(&self, at: &Sha, path: &str, max: usize) -> Result<Text, Error> {
+        Ok(match self.file("reading a changed file", at, path, max).await? {
             File::Missing => Text::Missing,
-            File::TooLarge => Text::Unreadable(format!("it is over {} KiB", MAX_TEXT >> 10)),
+            File::TooLarge => Text::Unreadable(format!("it is over {} KiB", max >> 10)),
             File::Bytes(bytes) => match String::from_utf8(bytes.into()) {
                 Ok(text) => Text::Read(text),
                 Err(_) => Text::Unreadable("it isn't UTF-8 text".to_owned()),
@@ -3201,154 +3443,10 @@ enum Text {
     Read(String),
 }
 
-/// One file `repoRules()` asked for, from the blocking checker to the async worker that fetches it.
-struct Fetch {
-    /// At the merge commit, or at the base a ratchet compares with.
-    at_merge: bool,
-    path: String,
-    reply: std::sync::mpsc::SyncSender<Result<Option<String>, String>>,
-}
-
-/// Fetches one file for the blocking checker, once per path and commit.
-fn fetch_cached(
-    sender: &mpsc::UnboundedSender<Fetch>,
-    cache: &mut BTreeMap<(bool, String), Result<Option<String>, String>>,
-    at_merge: bool,
-    path: &str,
-) -> Result<Option<String>, String> {
-    let key = (at_merge, path.to_owned());
-    if !cache.contains_key(&key) {
-        let (reply, answered) = std::sync::mpsc::sync_channel(1);
-        sender.send(Fetch { at_merge, path: path.to_owned(), reply }).map_err(|_| "mek stopped reading files".to_owned())?;
-        let fetched = answered.recv().map_err(|_| "mek stopped reading files".to_owned())?;
-        cache.insert(key.clone(), fetched);
-    }
-    cache.get(&key).cloned().unwrap_or(Ok(None))
-}
-
-/// Why repo-rules came to no answer on the rules.
-enum Unchecked {
-    /// mek couldn't read a file, or stopped: nothing is known of the code.
-    Unread(String),
-    /// The files themselves can't be checked.
-    Refused(String),
-}
-
 /// No answer: what went wrong is mek's or GitHub's, not the code's. The job gets its second attempt.
-fn unanswered(title: &str, why: &str) -> Result<Answer, Error> {
+pub(crate) fn unanswered(title: &str, why: &str) -> Result<Answer, Error> {
     let value = json!({"ok": false, "conclusion": "failure", "title": title});
     Answer::new(Outcome::NoAnswer, value, &findings(&[("Why", &[why.to_owned()])])).map_err(Error::Runs)
-}
-
-/// Runs repo-rules' check on a blocking thread, whose synchronous reads this worker — async, holding
-/// GitHub's token — answers one by one over a channel, with the sizes bounded. The thread is one
-/// `spawn_blocking`, so the check itself needs no thread of its own per file and no runtime is nested
-/// inside another; pre-reading was the other way, but the crate's `agree` rules name their files in
-/// fields it doesn't expose, so only the channel learns every path it asks for.
-async fn repo_check(
-    github: &InstallationApi<'_>,
-    mirror: Option<crate::mirrored::Mirror>,
-    base: &Sha,
-    merge: &Sha,
-    rules: repo_rules::Rules,
-    paths: Vec<String>,
-) -> Result<repo_rules::Checked, Unchecked> {
-    let (sender, mut asked) = mpsc::unbounded_channel();
-    let base_rev = base.as_str().to_owned();
-    let merge_rev = merge.as_str().to_owned();
-    let handle = tokio::task::spawn_blocking(move || {
-        let read_sender = sender.clone();
-        let mut read_cache = BTreeMap::new();
-        let mirrored = Mirrored { mirror, total: std::cell::Cell::new(0) };
-        let mut read = |path: &str| -> anyhow::Result<String> {
-            let found = match mirrored.read(&merge_rev, path) {
-                Some(found) => found,
-                None => fetch_cached(&read_sender, &mut read_cache, true, path),
-            };
-            match found {
-                Ok(Some(text)) => Ok(text),
-                Ok(None) => Err(anyhow::anyhow!("no {path}")),
-                Err(error) => Err(anyhow::anyhow!(error)),
-            }
-        };
-        let mut base_cache = BTreeMap::new();
-        let mut at_base = |path: &str| -> anyhow::Result<Option<String>> {
-            match mirrored.read(&base_rev, path) {
-                Some(found) => found,
-                None => fetch_cached(&sender, &mut base_cache, false, path),
-            }
-            .map_err(anyhow::Error::msg)
-        };
-        let base = repo_rules::Base { rev: &base_rev, read: &mut at_base };
-        rules.check(&[], &paths, &mut read, Some(base))
-    });
-    let mut total = 0usize;
-    let mut calls = 0usize;
-    let mut unread = None;
-    while let Some(fetch) = asked.recv().await {
-        let at = if fetch.at_merge { merge } else { base };
-        calls = calls.saturating_add(1);
-        if calls > MAX_API_READS {
-            let why = format!(
-                "mek's mirror couldn't answer, and reading over {MAX_API_READS} files from GitHub's API one call each is more than mek does for one check"
-            );
-            unread.get_or_insert_with(|| why.clone());
-            let _ = fetch.reply.send(Err(why));
-            continue;
-        }
-        let result = match github.file("reading a file for repo-rules", at, &fetch.path, MAX_TEXT).await {
-            Ok(File::Bytes(bytes)) => {
-                total = total.saturating_add(bytes.len());
-                if total > MAX_REPO_TEXT {
-                    Err(format!("mek read over {} MiB of files for this call, the most it checks", MAX_REPO_TEXT >> 20))
-                } else {
-                    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-                }
-            }
-            Ok(File::Missing) => Ok(None),
-            Ok(File::TooLarge) => Err(format!("`{}` is over {} KiB, the most mek reads of it.", fetch.path, MAX_TEXT >> 10)),
-            Err(error) => Err(unread.get_or_insert_with(|| error.to_string()).clone()),
-        };
-        let _ = fetch.reply.send(result);
-    }
-    // First: the checker takes a file it couldn't get for a rule that is broken.
-    if let Some(why) = unread {
-        return Err(Unchecked::Unread(why));
-    }
-    match handle.await {
-        Ok(Ok(checked)) => Ok(checked),
-        Ok(Err(error)) => Err(Unchecked::Refused(format!("{error:#}"))),
-        Err(_) => Err(Unchecked::Unread("mek's checker stopped".to_owned())),
-    }
-}
-
-/// `repoRules()`' reads from the mirror, on the checker's own thread, within the same limits as the API's.
-struct Mirrored {
-    mirror: Option<crate::mirrored::Mirror>,
-    total: std::cell::Cell<usize>,
-}
-
-impl Mirrored {
-    /// The file at `path` in `rev`; `None` when there is no mirror or it failed, for the caller to ask GitHub.
-    fn read(&self, rev: &str, path: &str) -> Option<Result<Option<String>, String>> {
-        let mirror = self.mirror.as_ref()?;
-        match mirror.read(rev, path, MAX_TEXT) {
-            Ok(mek_git::Blob::Missing) => Some(Ok(None)),
-            Ok(mek_git::Blob::TooLarge(_)) => Some(Err(format!("`{path}` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10))),
-            Ok(mek_git::Blob::Bytes(bytes)) => {
-                let total = self.total.get().saturating_add(bytes.len());
-                self.total.set(total);
-                if total > MAX_REPO_TEXT {
-                    return Some(Err(format!("mek read over {} MiB of files for this call, the most it checks", MAX_REPO_TEXT >> 20)));
-                }
-                Some(Ok(Some(String::from_utf8_lossy(&bytes).into_owned())))
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the mirror couldn't read a file for repo-rules; asking GitHub");
-                None
-            }
-        }
-    }
 }
 
 /// What [`VERDICT`] says: why the run isn't green, then each job. The program's error and the refusals quote the
@@ -3484,7 +3582,7 @@ mod tests {
         };
         // Three components, one lookup each of two kinds, and the workspace's own directory: 8 a package.
         assert_eq!(steps(10), 300 * 8);
-        assert_eq!(steps(100_000), 300 * 8, "a longer list costs nothing more");
+        assert_eq!(steps(20_000), 300 * 8, "a longer list costs nothing more");
     }
 
     #[test]
@@ -3513,11 +3611,12 @@ mod tests {
 
     #[test]
     fn a_machine_jobs_time_line_attributes_every_millisecond() {
-        let timing = mek_machines::dispatch::Timing {
+        let timing = dispatch::Timing {
             start_ms: 1_234,
             start_steps: "get 0.12 s, update 0.40 s, start 0.70 s".to_owned(),
             report_ms: 6_000,
             settle_ms: 310,
+            taken_over: None,
         };
         let phases =
             machine::Phases { spec_ms: 120, fetch_ms: 3_000, source_ms: 2_100, ready_ms: 400, run_ms: 610, ..machine::Phases::default() };
@@ -3526,13 +3625,53 @@ mod tests {
             "Time: 7.54 s in all: start 1.23 s (get 0.12 s, update 0.40 s, start 0.70 s), boot and report 2.27 s, spec 0.12 s, source 2.10 s, ready 0.40 s, \
              fetch phase 0.50 s, command 0.61 s, settle 0.31 s."
         );
-        let bare = mek_machines::dispatch::Timing { start_steps: String::new(), ..timing };
+        let bare = dispatch::Timing { start_steps: String::new(), ..timing };
         assert_eq!(time_line(&bare, None), "Time: 7.54 s in all: start 1.23 s, waiting 6.00 s, settle 0.31 s.");
+    }
+
+    /// tinkworks/erk#227, 2027-01-02 00:54 UTC: a deploy in the middle of a job of 33.6 s, and its check said 1.91 s.
+    #[test]
+    fn a_job_taken_over_from_an_earlier_mek_says_what_is_known_of_its_time() {
+        use TakenOver::{Booked, Unknown};
+        let phases = json!({"spec_ms": 100, "fetch_ms": 4_000, "source_ms": 500, "ready_ms": 100, "run_ms": 22_900});
+        let job = |timing: Value| {
+            let value = json!({"timing": timing, "phases": phases});
+            Job {
+                id: 1,
+                function: "lint".to_owned(),
+                arguments: json!([]),
+                machine: true,
+                inputs: None,
+                attempt: 1,
+                answer: Some(Answer::new(Outcome::Passed, value, "Fine.").expect("an answer")),
+                answer_from: None,
+                local_from: None,
+                taken_back: false,
+            }
+        };
+        let phase = "spec 0.10 s, source 0.50 s, ready 0.10 s, fetch phase 3.40 s, command 22.90 s.";
+        let known = job(json!({"start_ms": 0, "report_ms": 33_600, "settle_ms": 0, "taken_over": Booked}));
+        assert_eq!(job_time(&known).as_deref(), Some("33.60 s"));
+        let line = format!("Time: 33.60 s in all: start, boot and report 6.60 s (an earlier attempt began it), {phase}");
+        assert_eq!(job_time_line(&known), Some(line));
+
+        let least = format!("Time: at least 27.00 s in all: start, boot and report at least 0.00 s (an earlier attempt began it), {phase}");
+        for unknown in [
+            json!({"start_ms": 0, "report_ms": 27_000, "settle_ms": 0, "taken_over": Unknown}),
+            // As the mek before stored it.
+            json!({"start_ms": 0, "report_ms": 1_910, "settle_ms": 0}),
+        ] {
+            let unknown = job(unknown);
+            assert_eq!(job_time(&unknown).as_deref(), Some("at least 27.00 s"));
+            assert_eq!(job_time_line(&unknown).as_ref(), Some(&least));
+        }
+        let whole = job(json!({"start_ms": 1_000, "report_ms": 30_000, "settle_ms": 0, "taken_over": null}));
+        assert!(job_time_line(&whole).is_some_and(|line| line.starts_with("Time: 31.00 s in all: start 1.00 s, boot and report 3.00 s, ")));
     }
 
     #[test]
     fn a_job_on_a_slot_says_how_warm_it_was() {
-        let timing = mek_machines::dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 2_000, settle_ms: 0 };
+        let timing = dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 2_000, ..Default::default() };
         let of = |slot| time_line(&timing, Some(&machine::Phases { slot, ..machine::Phases::default() }));
         let slot = machine::OnSlot {
             n: Some(3),
@@ -3560,7 +3699,7 @@ mod tests {
     /// A build that puts its archive (#407) says how long that took, and the time line still adds up.
     #[test]
     fn a_build_that_puts_a_file_says_how_long_it_took() {
-        let timing = mek_machines::dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 10_000, settle_ms: 500 };
+        let timing = dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 10_000, settle_ms: 500, taken_over: None };
         let phases = machine::Phases { fetch_ms: 2_000, run_ms: 6_000, publish_ms: 1_500, ..machine::Phases::default() };
         let line = time_line(&timing, Some(&phases));
         assert!(line.contains("command 6.00 s, publish 1.50 s, settle 0.50 s"), "{line}");
@@ -3578,7 +3717,7 @@ mod tests {
             dropped: 0,
             cost: mek_machines::Cents(3),
             over,
-            timing: mek_machines::dispatch::Timing::default(),
+            timing: dispatch::Timing::default(),
         };
         let over = mek_machines::Over {
             month: mek_machines::Month { year: 2026, month: 12 },
@@ -3602,7 +3741,7 @@ mod tests {
             dropped: 0,
             cost: mek_machines::Cents(3),
             over: None,
-            timing: mek_machines::dispatch::Timing::default(),
+            timing: dispatch::Timing::default(),
         };
         let summary = answered(&done).expect("an answer").summary;
         let from = summary.find("`````\n").expect("a fence longer than the log's longest run");
@@ -3646,7 +3785,7 @@ mod tests {
             dropped,
             cost: mek_machines::Cents(3),
             over: None,
-            timing: mek_machines::dispatch::Timing::default(),
+            timing: dispatch::Timing::default(),
         }
     }
 
@@ -4006,6 +4145,16 @@ mod tests {
     }
 
     #[test]
+    fn a_check_of_local_answers_says_why_it_compares_nothing() {
+        let [same, other] = [1, 2].map(|n| Inputs::from_digest([n; 32]));
+        let check = AgainstLocal::only(vec![same]);
+        assert_eq!(check.refuses(Some(same)), None);
+        assert!(check.refuses(Some(other)).is_some_and(|why| why.starts_with(NOT_CHECKED) && why.contains("`packages` changed")));
+        assert!(check.refuses(None).is_some_and(|why| why.starts_with(NOT_CHECKED) && why.contains("couldn't list")));
+        assert_eq!(AgainstLocal::default().refuses(None), None, "any other run");
+    }
+
+    #[test]
     fn a_call_with_an_archive_that_isnt_true_or_false_is_refused() {
         let call = |archive: Value| validate_call("test", &json!([{"partition": "1/2", "archive": archive}]));
         assert!(call(json!(true)).is_ok() && call(json!(false)).is_ok());
@@ -4050,10 +4199,22 @@ mod tests {
     #[test]
     fn reach_keeps_the_paths_nothing_doesnt_cover() {
         let changed = ["docs/a.md".to_owned(), "crates/x/src/lib.rs".to_owned(), "README.md".to_owned()];
-        let kept = reaching_paths(&json!([{"nothing": ["docs/**", "*.md"], "check": {"r": {"always": true}}}]), &changed).expect("kept");
+        let kept = reaching_paths(&json!([{"nothing": ["docs/**", "*.md"], "check": {"r": {"always": true}}}]), &changed, past(MATCHING))
+            .expect("kept");
         assert_eq!(kept, ["crates/x/src/lib.rs"]);
-        let all = reaching_paths(&json!([{"check": {"r": {"always": true}}}]), &changed).expect("all");
+        let all = reaching_paths(&json!([{"check": {"r": {"always": true}}}]), &changed, past(MATCHING)).expect("all");
         assert_eq!(all, changed, "no `nothing`: every path can reach a crate");
+    }
+
+    /// A plan that is out of time leaves no file out.
+    #[test]
+    fn a_look_that_is_out_of_time_keeps_every_path() {
+        let arguments = json!([{"nothing": ["docs/**"], "strict": true, "check": {"r": {"paths": ["src/**"]}}}]);
+        let changed = ["docs/a.md".to_owned(), "x".to_owned()];
+        assert_eq!(reaching_paths(&arguments, &changed, Instant::now()).expect("kept"), changed);
+        let config = plan_config(&arguments).expect("a config");
+        assert_eq!(all_uncovered(&config, changed.clone(), Instant::now()), None);
+        assert_eq!(all_uncovered(&config, changed, past(MATCHING)), Some(BTreeSet::from(["x".to_owned()])));
     }
 
     #[test]
@@ -4085,6 +4246,23 @@ mod tests {
         assert_eq!(value["macos"]["crates"], json!(["a", "b"]));
         assert_eq!(value["macos"]["why"], json!({"a": "why", "b": "why"}));
         assert_eq!(value["macos"]["tests"], json!({"a": "package(=a)"}), "a crate the workspace excludes has no filter");
+    }
+
+    #[test]
+    fn a_lockfile_within_the_limits_of_reach() {
+        let package = |name: &str, version: usize, uses: usize| {
+            format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\ndependencies = [\n{}]\n", " \"a\",\n".repeat(uses))
+        };
+        let lock = |packages: usize, uses: usize| {
+            let all: String = (0..packages).map(|version| package("a", version, uses)).collect();
+            format!("version = 4\n{all}")
+        };
+        assert!(lock_within(&lock(512, 1)), "each can be any of the 512");
+        assert!(!lock_within(&lock(513, 1)));
+        assert!(lock_within(&lock(1, 60_000)));
+        assert!(!lock_within(&lock(1, MAX_REACH_LOCK_LINES)), "too many lines");
+        assert!(lock_within("not a lockfile\n"), "one-unit says so");
+        assert!(lock_within(include_str!("../workspace-Cargo.lock")));
     }
 
     #[test]

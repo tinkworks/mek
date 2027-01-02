@@ -15,6 +15,8 @@ mod amounts;
 mod crate_cache;
 mod group_reach;
 mod left_open;
+mod local;
+mod long_tree;
 mod mask;
 mod merge_queue;
 mod pgmig_lint;
@@ -30,6 +32,7 @@ mod side_by_side;
 mod split;
 mod sweep;
 mod together;
+mod toml_limits;
 mod traces;
 mod unpushed;
 
@@ -1737,7 +1740,9 @@ async fn a_trusting_change_takes_a_local_answer_instead_of_a_machine() {
         app.github.pull(6, &sha(4), &sha(3), &sha(1));
         app.github.merge(6, &sha(9));
         app.deliver_for("opened", 6);
-        app.work().await;
+        // Not what comes after the verdict, when mek does the job itself to compare (`local`).
+        let look = app.worker.queue.take(false).expect("the pull request");
+        app.worker.look_all(&look).await;
         assert_eq!(mek_core::clock::lock(&machines.specs).len(), if trust { 1 } else { 2 }, "trust {trust}");
         let summary = app.summary("mek / format");
         assert_eq!(summary.contains("reported from a local run"), trust, "trust {trust}: {summary}");
@@ -2861,6 +2866,8 @@ async fn a_run_reads_its_files_from_the_mirror() {
     std::fs::write(source.join("Cargo.lock"), lockfile("three")).expect("write");
     std::fs::create_dir_all(source.join("src")).expect("dir");
     std::fs::write(source.join("src/lib.rs"), "fn a() {}\n").expect("write");
+    std::fs::write(source.join("linked.txt"), "forbidden_call\n").expect("write");
+    std::os::unix::fs::symlink("../linked.txt", source.join("src/link.rs")).expect("link");
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "base"]);
     let base = git(&["rev-parse", "HEAD"]);
@@ -2885,6 +2892,7 @@ async fn a_run_reads_its_files_from_the_mirror() {
     assert_eq!(app.named(), ["mek / repoRules failure", "mek / lockRules success", "mek failure"], "{:?}", app.github.reads());
     let found = app.started("mek / repoRules").2;
     assert!(found.contains("src/methods.rs") && !found.contains("KiB"), "the long file was read and judged: {found}");
+    assert!(found.contains("src/link.rs"), "a link is judged by the file it leads to: {found}");
     let reads = app.github.reads();
     let from_api: Vec<&String> =
         reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
@@ -2969,7 +2977,40 @@ async fn nagz_without_a_mirror_is_skipped() {
 /// that use them, read from the mirror, not from GitHub's API (#232).
 #[tokio::test]
 async fn plan_reach_names_the_crates_that_differ_on_macos_from_the_mirror() {
-    let scratch = mek_testkit::Scratch::new("platforms-mirror");
+    let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                    const mac = p.reach.platforms.macos; \
+                    if (mac.everything || mac.crates.join() !== 'api,core' || mac.why.api !== 'uses core' \
+                        || mac.target !== 'aarch64-apple-darwin' || mac.against !== 'x86_64-unknown-linux-gnu' \
+                        || p.reach.crates.join() !== 'api' || mac.tests.api !== 'package(=api)' \
+                        || typeof mac.tests.core !== 'string') \
+                      throw new Error('platforms wrong: ' + JSON.stringify(p.reach)); \
+                    await lockRules({when: false});";
+    let app = plan_from_the_mirror("platforms-mirror", pipeline, false).await;
+    let (_, conclusion, summary) = app.started("mek / plan");
+    assert_eq!(conclusion, "success", "{summary}");
+    assert!(summary.contains("platforms: 2 of 4 crates can behave differently on macOS than on Linux"), "{summary}");
+    assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
+    let reads = app.github.reads();
+    assert!(!reads.iter().any(|read| read.contains(".rs@")), "no source from the API: {reads:?}");
+}
+
+/// For a fork's change `reach` is the same, and `reach.platforms` is every crate.
+#[tokio::test]
+async fn plan_reach_scans_no_source_for_a_fork() {
+    let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                    const mac = p.reach.platforms.macos; \
+                    if (!mac.everything || mac.crates.join() !== 'api,core,kvm,other' || p.reach.crates.join() !== 'api') \
+                      throw new Error('platforms wrong: ' + JSON.stringify(p.reach)); \
+                    await lockRules({when: false});";
+    let app = plan_from_the_mirror("platforms-fork", pipeline, true).await;
+    let (_, conclusion, summary) = app.started("mek / plan");
+    assert!(conclusion == "success" && summary.contains("platforms: every crate"), "{conclusion}: {summary}");
+    assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
+}
+
+/// `pipeline` on a workspace of four crates in the mirror, one of which a pull request changes.
+async fn plan_from_the_mirror(name: &str, pipeline: &str, fork: bool) -> App {
+    let scratch = mek_testkit::Scratch::new(name);
     let source = scratch.join("remote");
     std::fs::create_dir(&source).expect("dir");
     let git = |args: &[&str]| {
@@ -3020,27 +3061,19 @@ async fn plan_reach_names_the_crates_that_differ_on_macos_from_the_mirror() {
     let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
     store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
 
-    let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
-                    const mac = p.reach.platforms.macos; \
-                    if (mac.everything || mac.crates.join() !== 'api,core' || mac.why.api !== 'uses core' \
-                        || mac.target !== 'aarch64-apple-darwin' || mac.against !== 'x86_64-unknown-linux-gnu' \
-                        || p.reach.crates.join() !== 'api' || mac.tests.api !== 'package(=api)' \
-                        || typeof mac.tests.core !== 'string') \
-                      throw new Error('platforms wrong: ' + JSON.stringify(p.reach)); \
-                    await lockRules({when: false});";
     let mut app = app();
     app.github.pull(5, &sha(2), &base, &base);
+    if fork {
+        // Its pipeline is the target's.
+        app.github.fork(5);
+        app.github.file_at(&base, crate::pipeline::FILE, pipeline);
+    }
     app.github.file_at(&merge, crate::pipeline::FILE, pipeline);
     app.github.merge(5, &merge);
     app.worker = app.worker.with_mirror(store);
     app.deliver("opened");
     app.work().await;
-    let (_, conclusion, summary) = app.started("mek / plan");
-    assert_eq!(conclusion, "success", "{summary}");
-    assert!(summary.contains("platforms: 2 of 4 crates can behave differently on macOS than on Linux"), "{summary}");
-    assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
-    let reads = app.github.reads();
-    assert!(!reads.iter().any(|read| read.contains(".rs@")), "no source from the API: {reads:?}");
+    app
 }
 
 /// `repoRules`: the same rules and same files it reads are reused without re-reading them; a changed
@@ -3724,6 +3757,67 @@ async fn repo_rules_hold_for_this_repository() {
     app.work().await;
     assert_eq!(app.started("mek / repoRules").1, "success", "{}", app.started("mek / repoRules").2);
     assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
+}
+
+/// A new repo-rules may judge the same files differently, so the inputs name the one the workspace locks.
+#[test]
+fn the_repo_rules_inputs_name_the_crate_the_workspace_locks() {
+    let locked = format!("name = \"repo-rules\"\nversion = \"{}\"\n", crate::pipeline::REPO_RULES);
+    assert!(include_str!("../../workspace-Cargo.lock").contains(&locked), "{locked}");
+}
+
+/// repo-rules follows symbolic links by what the tree says: a link to a file is judged by the file it leads to, one
+/// to a folder is no file, and one that leads nowhere can't be checked.
+#[tokio::test]
+async fn repo_rules_follow_symbolic_links() {
+    let rules = "[[forbid]]\nid = \"calls\"\nwhy = \"no\"\nfiles = [\"src/**\"]\npattern = 'forbidden_call'\n";
+    for (target, text, conclusion, says) in [
+        ("../other/code.txt", "fine\n", "success", "src/folder is a symlink to a folder"),
+        ("../other/code.txt", "forbidden_call\n", "failure", "src/a.rs"),
+        ("../gone", "fine\n", "failure", "leads nowhere"),
+        (&format!("a.rs{}", "/x".repeat(3_000)), "fine\n", "failure", "src/a.rs -> (a target too long to follow)"),
+        (&format!("a.rs{}", "/x".repeat(63)), "fine\n", "failure", "a loop of symlinks"),
+    ] {
+        let app = pipeline_app("await repoRules();", &lockfile("three"));
+        app.github.file_at(&sha(9), "repo-rules.toml", rules);
+        app.github.file_at(&sha(9), "other/code.txt", text);
+        app.github.link_at(&sha(9), "src/a.rs", target);
+        app.github.link_at(&sha(9), "src/folder", "../other");
+        app.deliver("opened");
+        app.work().await;
+        let (_, ended, summary) = app.started("mek / repoRules");
+        assert_eq!(ended, conclusion, "{target}: {summary}");
+        assert!(summary.contains(says), "{target}: {summary}");
+    }
+}
+
+/// The file a link in the rules' scope leads to is an input, also outside the scope.
+#[tokio::test]
+async fn reporules_runs_again_when_the_file_behind_a_link_changed() {
+    let rules = "[[forbid]]\nid = \"calls\"\nwhy = \"no\"\nfiles = [\"src/**\"]\npattern = 'forbidden_call'\n";
+    let store: Arc<dyn Store> = Arc::new(MemStore::default());
+    let mut app = pipeline_app("await repoRules();", &lockfile("three"));
+    app.worker = app.worker.with_runs(store);
+    for (at, text) in [(&sha(9), "fine\n"), (&sha(10), "fine\n"), (&sha(12), "forbidden_call\n")] {
+        app.github.file_at(at, crate::pipeline::FILE, "await repoRules();");
+        app.github.lock_at(at, &lockfile("three"));
+        app.github.file_at(at, "repo-rules.toml", rules);
+        app.github.file_at(at, "other/code.txt", text);
+        app.github.link_at(at, "src/a.rs", "../other/code.txt");
+    }
+    app.deliver("opened");
+    app.work().await;
+    let first = jobs_of(&app, 5, &sha(9), &sha(2)).await;
+    let first = job_of(&first, "repoRules").id;
+    for (head, merge, conclusion, from) in [(4, 10, "success", Some(first)), (6, 12, "failure", None)] {
+        app.github.pull(5, &sha(head), &sha(3), &sha(1));
+        app.github.merge(5, &sha(merge));
+        app.deliver("synchronize");
+        app.work().await;
+        assert_eq!(app.started("mek / repoRules").1, conclusion, "{:?}", app.named());
+        let jobs = jobs_of(&app, 5, &sha(merge), &sha(head)).await;
+        assert_eq!(job_of(&jobs, "repoRules").answer_from, from);
+    }
 }
 
 #[tokio::test]

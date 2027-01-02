@@ -90,8 +90,8 @@ Until the backend is served, an action only says which `mek` command would run.
 
 ## Build
 
-Rust 1.100.1, the root `rust-toolchain.toml` version, because `mek-ux` declares
-`rust-version = "1.100"`.
+Rust 1.101.0, the root `rust-toolchain.toml` version, because `mek-ux` declares
+`rust-version = "1.101"`.
 
 ```bash
 cd app
@@ -147,23 +147,23 @@ branches, draft, conflicts, counts and its description as text, without the Mark
 `src/marks.rs` knows) and the checks on its head: mek's runs, which lead to the run's screen, and GitHub's
 other checks, each a link to its page only when that is an `https://` address. While GitHub's hourly budget
 is kept for checks, the screen says when to try again. Their addresses are `/app/o/r/pulls`
-(`?state=closed`), `/pulls/7` and `/pulls/7/checks`. These read what `mek pr list`, `pr view` and
+(`?state=closed`), `/pulls/gh-7` and `/pulls/gh-7/checks`. These read what `mek pr list`, `pr view` and
 `pr checks` are for; `mek` serves only `pr checks` today, and `pr list` has no way to ask for the closed
 ones. From a pull request, "Files" lists the files it changes, a page at a time; a file opens its diff
 (`src/real/diff.rs`): one column with the old and the new line numbers, added and removed lines colored, and
 each review thread under the last line it is on (above the hunks when it is on the whole file, outdated, or on
 a line they don't show). "Conversation" has the comments and reviews, oldest first, as text without the
 Markdown marks. Both are virtual rows, so only those in view are built. A list or a diff of another head than
-the one last read says the pull request moved and offers to refresh. Their addresses are `/pulls/7/files`,
-`/pulls/7/diff?path=…&page=…` and `/pulls/7/conversation`; `mek` has no command for these. "Stack"
-(`src/real/stack.rs`, `/pulls/7/stack`) lists the layers of the stack it is in, as `mek pr stack` does, and lands them.
+the one last read says the pull request moved and offers to refresh. Their addresses are `/pulls/gh-7/files`,
+`/pulls/gh-7/diff?path=…&page=…` and `/pulls/gh-7/conversation`; `mek` has no command for these. "Stack"
+(`src/real/stack.rs`, `/pulls/gh-7/stack`) lists the layers of the stack it is in, as `mek pr stack` does, and lands them.
 
 "Issues" (`src/real/issues.rs`) lists the open or the closed ones from mek's copy, a page at a time, and shows one: who
 wrote it and what they are to the repository, labels, milestone, what blocks it, its decisions and its description as
 text. A line above says when the copy is unfinished or may be behind GitHub, and why. Comments aren't kept: a link opens
 the issue on GitHub. "Milestones" lists them from GitHub, the least done first, each with its closed share and when it is
-due; one shows its issues. Their addresses are `/app/o/r/issues` (`?state=closed`), `/issues/7`, `/milestones` and
-`/milestones/7`. These only read, as `mek issue list`, `issue view` and `milestone list` will.
+due; one shows its issues. Their addresses are `/app/o/r/issues` (`?state=closed`), `/issues/gh-7`, `/milestones` and
+`/milestones/gh-7`. These only read, as `mek issue list`, `issue view` and `milestone list` will.
 Issues and pull requests here are GitHub's, so issue 12 is shown as `gh-12`: plain numbers are for mek's own issues.
 
 A pull request, its diff and its conversation also act on GitHub as the person looking (`src/real/act.rs`,

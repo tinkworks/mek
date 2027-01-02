@@ -43,6 +43,7 @@ pub use error::Error;
 pub use github::GitHub;
 pub use host::{Asked, Host, Machine, Repository, Surroundings, Target, mek_server};
 pub use log::FirstError;
+pub use mek_ux::wire::github_number;
 pub use model::{Check, Checks, Filter, Job, Quota, Run, Runs, State, Verdict};
 pub use table::{Context, Kind, Limits, Need, OPERATIONS, Operation, Param, Safety};
 pub use text::Text;
@@ -76,6 +77,7 @@ fn arg(param: &Param) -> Arg {
     let arg = Arg::new(param.name).help(param.help).value_parser(move |text: &str| kind.read(text)).value_name(match kind {
         Kind::Number if param.need == Need::Always => "ID",
         Kind::Number => "N",
+        Kind::GitHub => "gh-N",
         Kind::Text | Kind::Repository => "NAME",
         Kind::Commit => "SHA",
         Kind::Seconds => "TIME",
@@ -205,12 +207,12 @@ pub struct BranchPull {
 pub async fn pull_of_branch(repository: &str, url: &str, branch: &str, around: &dyn Surroundings) -> Result<BranchPull, Error> {
     // The URL isn't shown: it may have a password in it.
     let Some((host, _)) = host::from_url(url).filter(|(_, pushed)| pushed.to_string().eq_ignore_ascii_case(repository)) else {
-        let text = format!("this branch's pushes don't go to {repository}, so mek can't tell its pull request: name it with --pr N");
+        let text = format!("this branch's pushes don't go to {repository}, so mek can't tell its pull request: name it with --pr gh-N");
         return Err(Error::Usage(text));
     };
     let target = Target::choose(&Asked { host: Some(host.to_string()), repo: Some(repository.to_owned()) }, around)?;
     let Some(repo) = target.repo.as_ref().filter(|_| target.host.kind != host::Kind::Mek) else {
-        return Err(Error::Usage("only GitHub says which pull request a branch has: name it with --pr N".to_owned()));
+        return Err(Error::Usage("only GitHub says which pull request a branch has: name it with --pr gh-N".to_owned()));
     };
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
     GitHub::new(&target.host, Token::find(&target.host, around)?, trust(around)?, clock)?.pull_of(repo, branch).await

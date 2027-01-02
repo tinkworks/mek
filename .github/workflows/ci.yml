@@ -3,7 +3,7 @@ name: CI
 # every other run, which keeps GitHub's own name.
 run-name: "${{ inputs.bisect && format('mek bisect {0}: {1} at {2}', inputs.bisect, inputs.job, inputs.ref) || '' }}"
 
-# Four jobs: `rust` (the tests, in two halves), `lint` (format, clippy, docs), `policy` (what needs no compiling) and `ci`, the one
+# Four jobs: `rust` (the tests, the app's too, in two halves), `lint` (format, clippy, docs), `policy` (what needs no compiling) and `ci`, the one
 # to require. What was cut from the template, and what to run by hand instead: docs/ci.md.
 #
 # This runs a stranger's code on every pull request from a fork, so it uses no secret, no
@@ -145,6 +145,22 @@ jobs:
             --run-ignored only -E 'binary(e2e) & test(/^mek_tool_pgmig_lint_/)'
         env:
           PINNED_DIR: ${{ runner.temp }}/tools
+      # app/ is a workspace of its own, so the steps above don't reach it. Its tests are halved like the others. It builds into
+      # target/, which the first half saves below.
+      - name: The app's tests
+        if: steps.plan.outputs.rust == 'true'
+        # A test named for a run by hand may be the root workspace's: then none runs here, and that passes.
+        run: |
+          only=(--partition "hash:$HALF/2")
+          if [[ -n "$TEST" ]]; then only+=(-E "$TEST" --no-tests=pass); fi
+          scripts/leak-check.sh scripts/ci/ci-setup.sh recover -- cargo nextest run --locked --manifest-path app/Cargo.toml \
+            --target-dir target --config-file .config/nextest.toml --profile ci "${only[@]}"
+        env:
+          TEST: ${{ inputs.test }}
+          HALF: ${{ matrix.half }}
+          CARGO_PROFILE_DEV_DEBUG: "false"
+          PBT_SEED: "20261212"
+          PBT_FAILURE_DIR: none
       - name: loom
         if: matrix.half == 1 && steps.plan.outputs.rust == 'true' && steps.plan.outputs.loom == 'true' && !inputs.test
         run: scripts/verify.sh --require loom
@@ -159,6 +175,7 @@ jobs:
       - if: matrix.half == 1 && github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         run: |
           cargo clean --workspace --profile ci
+          cargo clean --workspace --manifest-path app/Cargo.toml --target-dir target
           cargo clean --workspace --target-dir target/loom
           rm -rf target/doc target/tmp target/nextest target/loom/tmp
           du -sh target

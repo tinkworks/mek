@@ -238,7 +238,7 @@ impl ChecksView {
     fn text(&self) -> String {
         let far = if self.note.is_some() { ", as far as mek can see" } else { "" };
         let commit = short_commit(&self.commit);
-        let mut out = format!("{}{far}: #{} {}, at {commit}\n", self.verdict.word(), self.number, self.title.as_str());
+        let mut out = format!("{}{far}: gh-{} {}, at {commit}\n", self.verdict.word(), self.number, self.title.as_str());
         for (what, names) in [
             ("Not finished", &self.unfinished),
             ("Waits for a person's approval", &self.blocked),

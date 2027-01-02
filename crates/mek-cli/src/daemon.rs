@@ -94,8 +94,11 @@ pub fn hex(bytes: &[u8]) -> String {
 /// loopback host. Returns the URL without a trailing slash. Errors name that URL, so it can't hold a password.
 pub fn server_url(url: &str) -> Result<String, Error> {
     let uri: http::Uri = url.parse().map_err(|_| Error::Usage("the server isn't a URL: write https://HOST".into()))?;
-    if uri.authority().is_some_and(|a| a.as_str().contains('@')) || uri.query().is_some() {
-        return Err(Error::Usage("the server's URL has a user, a password or a query, which mek doesn't use: write https://HOST".into()));
+    // `http::Uri` drops a fragment, so it is looked for in what was written.
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) || uri.query().is_some() || url.contains('#') {
+        return Err(Error::Usage(
+            "the server's URL has a user, a password, a query or a fragment, which mek doesn't use: write https://HOST".into(),
+        ));
     }
     let host = uri.host().unwrap_or_default();
     let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
@@ -255,6 +258,10 @@ fn git(worktree: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
         .output()
         .map_err(|e| Error::Usage(format!("running git: {e}")))?;
     if !out.status.success() {
+        // Only this cause is read from what git says: the rest of it may quote a remote's URL.
+        if String::from_utf8_lossy(&out.stderr).contains("not a git repository") {
+            return Err(Error::Usage("not in a git repository: run this in a clone".into()));
+        }
         return Err(Error::Usage(format!("git {} failed", args.join(" "))));
     }
     Ok(out.stdout)
@@ -298,7 +305,8 @@ pub fn worktree_id(worktree: &Path) -> Result<String, Error> {
 /// The repository as `owner/name`, from the git remote: `upstream`, else `origin`, else the only one.
 pub fn remote_repo(worktree: &Path) -> Result<String, Error> {
     let url = remote_url(worktree)?;
-    repo_from_url(&url).ok_or_else(|| Error::Usage(format!("the remote's URL isn't OWNER/NAME: {url}")))
+    // The URL isn't quoted: it may hold a token.
+    repo_from_url(&url).ok_or_else(|| Error::Usage("the git remote's URL doesn't name an OWNER/NAME: set --repo OWNER/NAME".into()))
 }
 
 /// Whether the remote that [`remote_repo`] reads is on GitHub. An ssh alias for it isn't known to be. This finds a mix-up
@@ -885,7 +893,7 @@ mod tests {
         for good in ["https://mek.fly.dev", "http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080"] {
             assert!(server_url(good).is_ok(), "{good}");
         }
-        for bad in ["http://mek.fly.dev", "ftp://localhost", "mek.fly.dev"] {
+        for bad in ["http://mek.fly.dev", "ftp://localhost", "mek.fly.dev", "https://mek.fly.dev/#runs", "https://mek.fly.dev#x"] {
             assert!(server_url(bad).is_err(), "{bad}");
         }
         assert_eq!(server_url("https://mek.fly.dev/").expect("url"), "https://mek.fly.dev");
@@ -900,6 +908,22 @@ mod tests {
         git(&s, &["remote", "remove", "upstream"]);
         git(&s, &["remote", "remove", "origin"]);
         assert!(remote_repo(&s).is_err(), "no remote");
+    }
+
+    #[test]
+    fn a_remote_that_names_no_repository_is_not_quoted() {
+        let s = repo("scan-remote-token", &[("a", "a1")]);
+        git(&s, &["remote", "set-url", "origin", "https://x:secret-token@example.com/only-one-part"]);
+        let error = remote_repo(&s).expect_err("no owner").to_string();
+        assert!(error.contains("--repo"), "{error}");
+        assert!(!error.contains("secret-token"), "{error}");
+    }
+
+    #[test]
+    fn outside_a_repository_that_is_what_is_said() {
+        let s = mek_testkit::Scratch::new("no-repository");
+        let error = remote_repo(&s).expect_err("no repository").to_string();
+        assert!(error.starts_with("not in a git repository"), "{error}");
     }
 
     #[tokio::test]
