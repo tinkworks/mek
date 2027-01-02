@@ -62,10 +62,9 @@ impl Space {
         let cargo = ladder.contains(&Rung::BazelRepository);
         let cargos = || self.wanted(need.saturating_sub(held)).max(build.min(self.total / 3));
         match rung {
-            Rung::BazelOutput | Rung::BazelRepository if cargo => cargos(),
+            // The release check's build goes for the most that any rung after it does.
+            Rung::ReleaseCheck | Rung::BazelOutput | Rung::BazelRepository if cargo => cargos(),
             Rung::Incremental if cargo && bazel_there => cargos(),
-            // For the most that any rung after it goes for.
-            Rung::ReleaseCheck if cargo => cargos(),
             Rung::ReleaseCheck | Rung::Incremental | Rung::Target if !cargo => {
                 self.wanted(need).max(build.min((self.total / 3).saturating_mul(2)).saturating_sub(held))
             }
