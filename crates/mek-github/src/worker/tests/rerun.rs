@@ -1,7 +1,8 @@
 //! "Re-run" from the webhook to the checks, with the fake GitHub.
 
-use super::{App, Machined, app, expected, lockfile, pipeline_app, posted_in};
+use super::{App, Machined, app, expected, lockfile, pipeline_app, posted_in, until};
 use crate::fake::{FakeGithub, REPOSITORY, REPOSITORY_ID, Trouble, delivery, rerun_delivery, sha, sign, suite_delivery};
+use crate::lock::Judge;
 use crate::pipeline::VERDICT;
 use crate::webhook::{Answer, Receiver, Signature};
 use mek_core::clock::lock;
@@ -337,16 +338,32 @@ async fn a_rerun_during_the_run_waits_for_its_end() {
     let machines = Planned::new(&[("test", &[Ending::Failed])], 0);
     let mut app = pipeline_app(PROGRAM, &lockfile("two"));
     app.worker.machines = Some(machines.clone());
+    let (judging, judged) = std::sync::mpsc::channel::<()>();
+    let judged = Mutex::new(judged);
+    let judge = move |_: &str, _: &str| {
+        let _ = lock(&judged).recv();
+        Err("a problem".to_owned())
+    };
+    app.worker.judge = Judge::with(judge, Duration::from_secs(10));
     app.deliver("opened");
     let (github, receiver, worker) = (app.github.clone(), app.receiver, app.worker);
-    let posted = async |name: &'static str, n: usize| {
-        while posted_in(&github, name).len() < n {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+    // The lockfile is judged on a thread that tokio doesn't know of, and the clock would go on to the judge's limit: each
+    // wait that it may be in keeps the clock still.
+    let posted = |name: &'static str, n: usize| {
+        let github = github.clone();
+        move || posted_in(&github, name).len() >= n
     };
     let stop = async {
-        machines.started(2).await;
-        posted("mek / locks", 1).await;
+        let asked = machines.clone();
+        until("both machines to start", move || lock(&asked.ran).len() >= 2).await;
+        let (locks, mut judging) = (posted("mek / locks", 1), Some(judging));
+        until("the lockfile's answer", move || {
+            let answered = locks();
+            // The judge ends after this has looked once.
+            drop(judging.take());
+            answered
+        })
+        .await;
         // The red job has ended in this run, so neither all checks nor its own are answered by it: they wait.
         assert_eq!(receive(&receiver, "check_suite", &suite_delivery(&sha(2), "t")), Answer::Queued);
         press(&receiver, &github, "mek / locks");
@@ -354,7 +371,7 @@ async fn a_rerun_during_the_run_waits_for_its_end() {
         assert_eq!(machines.ran().len(), 2, "the run goes on, once");
         assert!(posted_in(&github, VERDICT).is_empty(), "no round yet");
         machines.permits.add_permits(MANY);
-        posted(VERDICT, 3).await;
+        until("the second round's verdict", posted(VERDICT, 3)).await;
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
     tokio::time::timeout(Duration::from_secs(60), worker.run(stop)).await.expect("the worker stopped");

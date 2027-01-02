@@ -7,8 +7,9 @@ use crate::fake::{
 };
 use crate::lock::{JUDGE, MAX_LOCK, Report};
 use crate::webhook::{Answer, Signature};
-use mek_core::clock::{Clock as _, Fake};
+use mek_core::clock::{Clock as _, Fake, System};
 use mek_core::retry::Instant;
+use mek_core::wait::{Budget, until_blocking};
 
 mod amounts;
 mod crate_cache;
@@ -521,6 +522,14 @@ impl crate::Machines for NeverCounted {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(std::future::pending())
     }
+}
+
+/// Waits on the real clock until `check` holds. The paused clock stands still meanwhile, as tokio doesn't move it while a
+/// blocking task runs.
+#[expect(clippy::disallowed_methods, reason = "the event may come from another thread, with nothing to signal it")]
+async fn until(what: &'static str, mut check: impl FnMut() -> bool + Send + 'static) {
+    let wait = move || until_blocking(&System, std::thread::sleep, what, Budget::TEST, || check().then_some(()));
+    tokio::task::spawn_blocking(wait).await.expect("no panic").expect(what);
 }
 
 /// A newer delivery for a pull request whose run waits on a machine stops that run and looks again at once,
