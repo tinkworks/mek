@@ -94,7 +94,7 @@ pub(super) async fn restore(h: &Handoff, t: &Tools<'_>) -> anyhow::Result<()> {
 #[expect(clippy::disallowed_methods, reason = "once per handoff: curl fetches the file to disk")]
 fn fetch(url: &str, to: &Path, scratch: &Path) -> anyhow::Result<()> {
     let config = config(scratch, "handoff-get", url)?;
-    let mut curl = Command::new("curl");
+    let mut curl = Command::new(super::own("curl"));
     let out = curl.args(["-fsS", "--retry", "2"]).args(STATUS).arg("-K").arg(&config).arg("-o").arg(to).stdin(Stdio::null()).output();
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl")?;
@@ -208,10 +208,10 @@ async fn split(s: &Splitting, spec: &Spec, dir: &Path, t: &Tools<'_>) -> anyhow:
     let mut argv = ["sh", "-c", "out=$1; shift; exec \"$@\" > \"$out\"", "sh"].map(str::to_owned).to_vec();
     argv.push(t.home.join(LIST).display().to_string());
     argv.extend(s.list.iter().cloned());
-    let (argv, _) = t.host.jailed(&argv);
+    let (wrapped, _) = t.host.jailed(&argv);
     let slot = super::slot_for(spec);
     let ran =
-        super::run_logged(&argv, &s.list, dir, &spec.env, t.home, "", LIST_LIMIT, t.mek, super::Flush::Later, slot.as_deref()).await?;
+        super::run_logged(&wrapped, &s.list, dir, &spec.env, t.home, "", LIST_LIMIT, t.mek, super::Flush::Later, slot.as_deref()).await?;
     anyhow::ensure!(ran.exit == Some(0), "listing them failed");
     t.host.end_job_processes();
     let tests = split::listed(&read(LIST, t.home, split::MAX_LIST)?).map_err(anyhow::Error::msg)?;
@@ -282,7 +282,7 @@ fn written(_: &str, _: &Path) -> anyhow::Result<(std::fs::File, u64)> {
 #[expect(clippy::disallowed_methods, reason = "once per handoff: curl puts the file")]
 fn upload(url: &str, file: std::fs::File, bytes: u64, scratch: &Path) -> anyhow::Result<()> {
     let config = config(scratch, "handoff-put", url)?;
-    let out = Command::new("curl")
+    let out = Command::new(super::own("curl"))
         .args(["-fsS", "--retry", "0"])
         .args(STATUS)
         .arg("-K")

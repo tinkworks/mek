@@ -51,7 +51,7 @@ struct Came {
 pub(super) fn coming(spec: &Spec, t: &Tools<'_>) -> Option<Coming> {
     let level = spec.fetch.built.as_ref()?.get.clone()?;
     let (dir, stop, scratch) = (t.home.parent()?.with_extension("built"), Stop::default(), t.scratch.join("built"));
-    let (as_job, tar) = (t.host.switches_user(), t.host.as_job(&["tar", "-xf", "-", "--no-same-owner", "-C"].map(str::to_owned)));
+    let (as_job, tar) = (t.host.switches_user(), t.host.unpacker());
     let (to, stopped) = (dir.clone(), stop.clone());
     let task = tokio::task::spawn_blocking(move || {
         let began = Instant::now();
@@ -153,13 +153,13 @@ fn toolchain(text: &str) -> Result<(), String> {
     if own || text.contains('/') { Err("it names a toolchain by its path".to_owned()) } else { Ok(()) }
 }
 
-/// What `program -vV` says, with its commit.
+/// What `program -vV` says, with its commit. It is the job's own program, found and started as the job's command finds it.
 #[expect(clippy::disallowed_methods, reason = "twice per job with a set: the compiler's and cargo's version")]
 fn version(program: &str, dir: &Path, env: &[(String, String)], t: &Tools<'_>) -> anyhow::Result<String> {
-    let argv = t.host.as_job(&[program.to_owned(), "-vV".to_owned()]);
+    let (argv, vars) = t.host.as_job(&[program.to_owned(), "-vV".to_owned()]).start(env.to_vec(), t.home)?;
     let (first, args) = argv.split_first().context("no command")?;
     let mut command = Command::new(first);
-    command.args(args).current_dir(dir).env_clear().envs(env.iter().map(|(name, value)| (name, value))).stdin(Stdio::null());
+    command.args(args).current_dir(dir).env_clear().envs(vars).stdin(Stdio::null());
     let out = command.output().with_context(|| format!("starting {program}"))?;
     anyhow::ensure!(out.status.success(), "{program} -vV failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -440,7 +440,7 @@ fn pack_part(dir: &Path, said: &str, of: &str, paths: &[PathBuf], pack: &Path) -
     // A list and not arguments: there can be thousands. Every name is cargo's own, with no line's end in it.
     let names: Vec<_> = paths.iter().map(|path| path.to_str().context("a name that isn't text")).collect::<anyhow::Result<_>>()?;
     std::fs::write(&list, format!("{said}\n{}\n", names.join("\n")))?;
-    let mut tar = Command::new("tar")
+    let mut tar = Command::new(super::own("tar"))
         .args(["--format=pax", "-cf", "-", "-C"])
         .arg(dir)
         .arg("-T")
@@ -453,7 +453,7 @@ fn pack_part(dir: &Path, said: &str, of: &str, paths: &[PathBuf], pack: &Path) -
         .spawn()
         .context("starting tar")?;
     let heard_tar = listen(tar.stderr.take());
-    let mut zstd = Command::new("zstd")
+    let mut zstd = Command::new(super::own("zstd"))
         .args(["-3", "-q", "-c"])
         .stdin(Stdio::piped())
         .stdout(std::fs::File::create(&archive)?)
@@ -596,6 +596,21 @@ mod tests {
             "ci/deps/other-00000000000000bb.d",
         ];
         assert_eq!(kept("built-older", &files), all);
+    }
+
+    /// The job's variables are for its compiler alone, not for what makes it the job's user.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_is_asked_of_the_jobs_own_program() {
+        let scratch = Scratch::new("built-version");
+        let (own, second) = (scratch.join("own"), scratch.join("second"));
+        let host = super::super::tests::host_of_stand_ins(&own, &second);
+        let mek = super::super::Mek::new("http://127.0.0.1:1", "aaaaaaa1", "t").expect("mek");
+        let tools = Tools { host: &host, mek: &mek, home: scratch.path(), scratch: scratch.path() };
+        let env = [("MARK", "the job's".to_owned()), ("PATH", second.display().to_string())].map(|(name, value)| (name.to_owned(), value));
+        let said = version("cargo", scratch.path(), &env, &tools).expect("it ran");
+        assert_eq!(said, "setpriv none\ncargo the job's -vV\nsecond id\n");
+        assert!(Path::new(&host.unpacker()[0]).starts_with(&own), "the switch to `job` before tar");
     }
 
     /// Cargo gives a build script two names: each gets a file of its own, with the time cargo compares.

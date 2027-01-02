@@ -312,7 +312,7 @@ impl Git<'_> {
     #[expect(clippy::disallowed_methods, reason = "a few git commands per job on a slot: its source")]
     fn command(&self, args: &[&str]) -> Command {
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{}", self.token));
-        let mut c = Command::new("git");
+        let mut c = Command::new(super::own("git"));
         c.arg("--git-dir").arg(self.dir);
         if let Some(work) = self.work {
             c.arg("--work-tree").arg(work);
