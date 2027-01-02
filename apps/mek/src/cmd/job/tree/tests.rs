@@ -65,10 +65,9 @@ fn an_empty_tree_and_an_old_mode_have_gits_ids() {
 }
 
 /// What is known of a file is used only while it hasn't changed.
-#[test]
+#[tokio::test]
 #[cfg(unix)]
-#[expect(clippy::disallowed_methods, reason = "the file system's own clock has to pass, which no fake moves")]
-fn a_known_file_that_changed_is_read_again() {
+async fn a_known_file_that_changed_is_read_again() {
     let scratch = mek_testkit::Scratch::new("tree-known");
     let (src, git_dir) = (scratch.path().join("src"), scratch.path().join("git"));
     for dir in [&src, &git_dir] {
@@ -88,7 +87,8 @@ fn a_known_file_that_changed_is_read_again() {
         (Known::of(&git_dir).0.len() == 2).then_some(())
     };
     let (clock, budget) = (mek_core::clock::System, mek_core::wait::Budget::TEST);
-    mek_core::wait::until_blocking(&clock, std::thread::sleep, "the clock to pass the files' time", budget, recorded).expect("known");
+    let known = mek_core::wait::until(&clock, &mek_client::TokioSleeper, "the clock to pass the files' time", budget, recorded);
+    known.await.expect("known");
 
     let wrong = Known(Known::of(&git_dir).0.into_iter().map(|(path, (stamp, _))| (path, (stamp, [7; 20]))).collect());
     assert!(on_disk(&src, &wrong).expect("read").values().all(|e| e.id == [7; 20]), "not read, as its stamp is the same");

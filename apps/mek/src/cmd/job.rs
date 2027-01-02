@@ -43,6 +43,7 @@ mod memory;
 mod overlay;
 mod packages;
 mod parts;
+mod processes;
 mod proxy;
 mod room;
 mod slot;
@@ -205,6 +206,9 @@ async fn with_source(
     phases: &mut Phases,
 ) -> anyhow::Result<PathBuf> {
     let began = Instant::now();
+    // The files are compared once: nothing else may be at work on them. Here and not in [`source`], as the archive's tar is a
+    // process of `job` too.
+    t.host.no_job_process().await.context("the source didn't fetch")?;
     let (archive, stop) = (beside::archive(spec, root), beside::Stop::default());
     let sourcing = async {
         let sourced = source(spec, src, t.host, kind, moved, &mut phases.compare_ms, &stop).await;
@@ -715,8 +719,6 @@ async fn source(
 ) -> anyhow::Result<PathBuf> {
     let Source::Tarball { url, token, commit } = &spec.source;
     let (repo, tree) = (checkout::github_repo(url), spec.tree.clone());
-    // The files are compared once: nothing else may be at work on them.
-    host.no_job_process()?;
     if let (Some(cache), Some((owner, name))) = (slot_for(spec).filter(|_| host.switches_user()), repo) {
         let done = {
             let kind = kind.to_owned();
@@ -1324,23 +1326,15 @@ impl Host {
         }
     }
 
-    /// Ends every process of the `job` user and sees that none is left: an error if one stays.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "once per job, where there is another user to run it as: pkill says whether any was left"
-    )]
-    fn no_job_process(&self) -> anyhow::Result<()> {
+    /// Ends every process of the `job` user and waits until none is left ([`processes`]): an error if one stays. It starts
+    /// no process when there is none.
+    async fn no_job_process(&self) -> anyhow::Result<()> {
         if !self.switches_user() {
             return Ok(());
         }
-        for _ in 0..PKILLS {
-            let ended = Command::new("pkill").args(["-KILL", "-u", "job"]).status().context("starting pkill")?;
-            // 1: it matched none.
-            if ended.code() == Some(1) {
-                return Ok(());
-            }
-        }
-        anyhow::bail!("processes of an earlier job are still there")
+        let uid = job_uid().context("the `job` user's id isn't in /etc/passwd")?;
+        let look = || processes::live(Path::new("/proc"), uid);
+        processes::none_left(&mek_core::clock::System, &mek_client::TokioSleeper, look, || self.end_job_processes()).await
     }
 
     /// On a warm slot, the job's `~/.cache` is the slot's [`HOME_CACHE`]: what tools keep there outlives the job,
@@ -1421,9 +1415,6 @@ impl Host {
     }
 }
 
-/// How often [`Host::no_job_process`] looks: a killed process is gone within a few.
-const PKILLS: u32 = 500;
-
 /// The directory on a slot's volume that is the job's `RUSTUP_HOME`.
 const TOOLCHAINS: &str = "rustup";
 
@@ -1457,14 +1448,17 @@ fn chown_one(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The `job` user's id, from `/etc/passwd`.
+fn job_uid() -> Option<u32> {
+    let users = std::fs::read_to_string("/etc/passwd").ok()?;
+    users.lines().find(|l| l.starts_with("job:"))?.split(':').nth(2)?.parse().ok()
+}
+
 /// Whether `dir` belongs to the `job` user already: then what is in it does too, as only `job` writes there.
 #[cfg(unix)]
 fn owned_by_job(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    let uid = std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|p| p.lines().find(|l| l.starts_with("job:")).and_then(|l| l.split(':').nth(2)).and_then(|u| u.parse::<u32>().ok()));
-    match (uid, std::fs::metadata(dir)) {
+    match (job_uid(), std::fs::metadata(dir)) {
         (Some(uid), Ok(meta)) => meta.uid() == uid,
         _ => false,
     }
@@ -1847,7 +1841,7 @@ mod tests {
     use super::*;
 
     /// A sleep that moves the fake clock.
-    struct Moves(mek_core::clock::Fake);
+    pub(super) struct Moves(pub(super) mek_core::clock::Fake);
 
     impl Sleeper for Moves {
         fn sleep(&self, d: Duration) -> impl Future<Output = ()> + Send {

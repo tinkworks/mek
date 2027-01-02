@@ -753,6 +753,8 @@ on the disk (`apps/mek/src/cmd/job/tree.rs`), before anything of the repository 
 
 - **When:** after the source is there, and before the files become the job user's. A box run's own changes are written over
   them afterwards.
+- **Nothing else is at work on them:** before the source is fetched, `mek job` ends the processes of the job user that an
+  earlier job left, and waits until they are gone, 10 s at most.
 - **A tarball that isn't the tree** is dropped, and the machine fetches the commit with git and compares again. Where mek
   couldn't ask for the tree's id, the machine uses git at once, which names it.
 - **A slot's checkout** is compared with what git lists for the commit, and the list with the tree's id. A file that
