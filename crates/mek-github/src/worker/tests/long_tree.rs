@@ -47,7 +47,7 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
     app.work().await;
 
     let why = "couldn't check: the tree has more than 100000 files";
-    let jobs = jobs_of(&app, 5, &base, &merge).await;
+    let jobs = jobs_of(&app, 5, &merge, &sha(2)).await;
     for function in ["nagz", "plan"] {
         let job = job_of(&jobs, function);
         assert_eq!(job.answer.as_ref().map(|answer| answer.outcome), Some(Outcome::Failed), "{function}");
