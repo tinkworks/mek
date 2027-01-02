@@ -612,7 +612,7 @@ mod tests {
     async fn the_daemon_token_has_no_readable_debug() {
         assert_eq!(format!("{:?}", DaemonToken::new("secret".into())), "DaemonToken(..)");
         assert!(DaemonToken::new("secret".into()).verify(b"secret"));
-        for wrong in [&b"secre"[..], b"ecret", b"secrets", b"secreT", b"Secret", b""] {
+        for wrong in [&b"secre"[..], b"xsecret", b"secrets", b"secreT", b"Secret", b""] {
             assert!(!DaemonToken::new("secret".into()).verify(wrong), "{wrong:?}");
         }
     }
