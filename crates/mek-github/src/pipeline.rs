@@ -1870,6 +1870,10 @@ impl Context<'_> {
             self.fetch_cache_for(&key, &paths, command.limit_secs)
         });
         let cache = cache.or_else(|| self.crates_for(function, arguments, &command));
+        let mut prepare = command.prepare;
+        if cache.as_ref().is_some_and(|cache| cache.crates && cache.put.is_some()) {
+            commands::keep_shallow(&mut prepare);
+        }
         Spec {
             id: String::new(),
             function: function.to_owned(),
@@ -1881,7 +1885,7 @@ impl Context<'_> {
             workspace: workspace(arguments).unwrap_or_default(),
             // The network phase (the toolchain `rust-toolchain.toml` pins, the crates `Cargo.lock` names), then
             // the command with none: `commands` builds both from the call's options.
-            prepare: command.prepare,
+            prepare,
             fetch: mek_machines::fetch::Fetch { cache, ..mek_machines::fetch::Fetch::default() },
             argv: command.argv,
             env: command.env,
