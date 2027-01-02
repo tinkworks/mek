@@ -143,8 +143,10 @@ fn read_and_lint(running: &Running, mirror: &Mirror, root: &str, wanted: &[(Stri
     };
     for some in wanted.chunks(AT_ONCE) {
         let ids: Vec<&str> = some.iter().map(|(_, id)| id.as_str()).collect();
-        let blobs = match reading.blobs(&ids, MAX_FILE) {
+        let over = || unchecked(format!("the `.rs` files are over {} KiB, the most mek reads for one call", MAX_TOTAL >> 10));
+        let blobs = match reading.blobs(&ids, MAX_FILE, MAX_TOTAL.saturating_sub(total)) {
             Ok(blobs) => blobs,
+            Err(mek_git::Error::TooMuch { .. }) => return over(),
             Err(error) => return unread(error),
         };
         for ((path, _), blob) in some.iter().zip(blobs) {
@@ -156,9 +158,6 @@ fn read_and_lint(running: &Running, mirror: &Mirror, root: &str, wanted: &[(Stri
                 mek_git::Blob::Missing => return unchecked(format!("the mirror has no `{path}` at the merge")),
             };
             total = total.saturating_add(bytes.len());
-            if total > MAX_TOTAL {
-                return unchecked(format!("the `.rs` files are over {} KiB, the most mek reads for one call", MAX_TOTAL >> 10));
-            }
             files.push((path.clone(), bytes));
         }
     }

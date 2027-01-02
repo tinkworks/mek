@@ -59,7 +59,7 @@ mod rune_lint;
 mod scrub;
 mod settings;
 mod shown;
-mod sources;
+pub mod sources;
 mod split;
 mod stages;
 mod summary;

@@ -39,8 +39,9 @@ impl Mirror {
 
     /// Notes a failed `read`: its caller asks the API.
     fn noted<T>(&self, read: Result<T, mek_git::Error>) -> Result<T, mek_git::Error> {
-        // A listing that is too long is no failure, and the API isn't asked for it.
-        if read.as_ref().is_err_and(|error| !matches!(error, mek_git::Error::TooMany { .. })) {
+        // What is over a limit is no failure, and the API isn't asked for it.
+        let over = |error: &mek_git::Error| matches!(error, mek_git::Error::TooMany { .. } | mek_git::Error::TooMuch { .. });
+        if read.as_ref().is_err_and(|error| !over(error)) {
             self.failed.store(true, Ordering::Relaxed);
         }
         read
@@ -95,15 +96,16 @@ impl Mirror {
     }
 
     /// The blobs named by `ids`, in order, each if it has at most `max` bytes: one pipelined pass of the same
-    /// reader, with no round trip per file. Blocks: call it from a blocking thread.
-    pub(crate) fn blobs(&self, ids: &[&str], max: usize) -> Result<Vec<mek_git::Blob>, mek_git::Error> {
+    /// reader, with no round trip per file. An error once they are over `total` together. Blocks: call it from a blocking
+    /// thread.
+    pub(crate) fn blobs(&self, ids: &[&str], max: usize, total: usize) -> Result<Vec<mek_git::Blob>, mek_git::Error> {
         let mut reader = mek_core::clock::lock(&self.reader);
         if reader.is_none() {
             *reader = Some(self.store.reader(&self.name)?);
         }
         let Some(open) = reader.as_mut() else { return Err(mek_git::Error::Read("no reader".to_owned())) };
-        let read = open.read_many(ids, max);
-        if matches!(read, Err(mek_git::Error::Read(_))) {
+        let read = open.read_many(ids, max, total);
+        if matches!(read, Err(mek_git::Error::Read(_) | mek_git::Error::TooMuch { .. })) {
             *reader = None;
         }
         read
@@ -113,7 +115,7 @@ impl Mirror {
     pub(crate) fn reading(&self) -> Result<Reading, mek_git::Error> {
         let mut reader = self.store.reader(&self.name)?;
         let stopper = reader.stopper();
-        Reading::of(READING, move |ids, max| reader.read_many(ids, max), move || stopper.stop())
+        Reading::of(READING, move |ids, max, total| reader.read_many(ids, max, total), move || stopper.stop())
     }
 }
 
@@ -122,7 +124,7 @@ type Blobs = Result<Vec<mek_git::Blob>, mek_git::Error>;
 /// The reads of a call that has its turn to parse. They have a git of their own, on a thread of its own, so that neither
 /// a read that doesn't end nor another call's keeps the turn: past the time they have, the caller goes on without them.
 pub(crate) struct Reading {
-    ask: mpsc::Sender<(Vec<String>, usize)>,
+    ask: mpsc::Sender<(Vec<String>, usize, usize)>,
     answers: mpsc::Receiver<Blobs>,
     /// What is left of the time for all its reads.
     left: Duration,
@@ -132,16 +134,16 @@ pub(crate) struct Reading {
 impl Reading {
     fn of(
         left: Duration,
-        mut read: impl FnMut(&[&str], usize) -> Blobs + Send + 'static,
+        mut read: impl FnMut(&[&str], usize, usize) -> Blobs + Send + 'static,
         stop: impl Fn() + Send + 'static,
     ) -> Result<Reading, mek_git::Error> {
-        let (ask, asked) = mpsc::channel::<(Vec<String>, usize)>();
+        let (ask, asked) = mpsc::channel::<(Vec<String>, usize, usize)>();
         let (answer, answers) = mpsc::channel();
         // Not tokio's blocking threads: at shutdown it waits for those, and this one may not end.
         let work = move || {
-            for (ids, max) in asked {
+            for (ids, max, total) in asked {
                 let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-                if answer.send(read(&ids, max)).is_err() {
+                if answer.send(read(&ids, max, total)).is_err() {
                     break;
                 }
             }
@@ -152,10 +154,10 @@ impl Reading {
     }
 
     /// As [`Mirror::blobs`], within the time that is left. Blocks.
-    pub(crate) fn blobs(&mut self, ids: &[&str], max: usize) -> Blobs {
+    pub(crate) fn blobs(&mut self, ids: &[&str], max: usize, total: usize) -> Blobs {
         let began = Instant::now();
         let stopped = || mek_git::Error::Read("the mirror's reader stopped".to_owned());
-        self.ask.send((ids.iter().map(|id| (*id).to_owned()).collect(), max)).map_err(|_| stopped())?;
+        self.ask.send((ids.iter().map(|id| (*id).to_owned()).collect(), max, total)).map_err(|_| stopped())?;
         let read = self.answers.recv_timeout(self.left);
         self.left = self.left.saturating_sub(began.elapsed());
         read.unwrap_or_else(|error| match error {
@@ -183,14 +185,14 @@ mod tests {
     fn a_read_that_does_not_end_is_given_up() {
         let (end, ended) = mpsc::channel::<()>();
         let (stop, stopped) = mpsc::channel();
-        let read = move |_: &[&str], _: usize| -> Blobs {
+        let read = move |_: &[&str], _: usize, _: usize| -> Blobs {
             let _ = ended.recv();
             Ok(Vec::new())
         };
         let stops = move || stop.send(()).expect("the test listens");
         let mut reading = Reading::of(Duration::from_millis(1), read, stops).expect("a thread");
         for _ in 0..2 {
-            let error = reading.blobs(&["ab"], 1).expect_err("no time left");
+            let error = reading.blobs(&["ab"], 1, 1).expect_err("no time left");
             assert!(error.to_string().contains("too long"), "{error}");
             assert!(stopped.try_recv().is_ok(), "its git is stopped");
         }
@@ -199,10 +201,10 @@ mod tests {
 
     #[test]
     fn reads_within_their_time_are_answered_in_order() {
-        let read = |ids: &[&str], max: usize| -> Blobs { Ok(vec![mek_git::Blob::Bytes(format!("{ids:?} {max}").into_bytes())]) };
+        let read = |ids: &[&str], max: usize, _: usize| -> Blobs { Ok(vec![mek_git::Blob::Bytes(format!("{ids:?} {max}").into_bytes())]) };
         let mut reading = Reading::of(Duration::from_mins(1), read, || ()).expect("a thread");
         for id in ["a", "b"] {
-            let blobs = reading.blobs(&[id], 7).expect("read");
+            let blobs = reading.blobs(&[id], 7, 7).expect("read");
             assert_eq!(blobs, [mek_git::Blob::Bytes(format!("[{id:?}] 7").into_bytes())]);
         }
     }

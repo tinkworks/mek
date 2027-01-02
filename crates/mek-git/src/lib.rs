@@ -161,6 +161,12 @@ pub enum Error {
         /// The most bytes of git's output.
         bytes: usize,
     },
+    /// A batch of reads was stopped: the blobs are longer together than its caller takes.
+    #[error("the files are over {} MiB together", .bytes >> 20)]
+    TooMuch {
+        /// The most bytes.
+        bytes: usize,
+    },
 }
 
 /// The most that one listing may have.
@@ -500,9 +506,12 @@ impl Reader {
     /// the answers are read, so git never waits for a round trip: on simee's 1,550 crate sources (32 MB), 0.17 s
     /// against 0.37 s for as many [`Reader::read`]s (4-core Linux, 2026-12-19, a bare clone at bfaa080).
     ///
+    /// git is stopped once the blobs are more than `total` bytes together, and this reader answers nothing more.
+    ///
     /// # Errors
-    /// [`Error::Id`] for an id that isn't hex; [`Error::Read`] if git stopped or answered what it never answers.
-    pub fn read_many(&mut self, ids: &[&str], max: usize) -> Result<Vec<Blob>, Error> {
+    /// [`Error::Id`] for an id that isn't hex; [`Error::TooMuch`] for blobs over `total`; [`Error::Read`] if git stopped or
+    /// answered what it never answers.
+    pub fn read_many(&mut self, ids: &[&str], max: usize, total: usize) -> Result<Vec<Blob>, Error> {
         use std::io::Write as _;
         for id in ids {
             hex(id)?;
@@ -517,13 +526,25 @@ impl Reader {
                 out.flush()
             });
             let mut blobs = Vec::with_capacity(ids.len());
-            let mut read = Ok(());
+            let (mut read, mut left) = (Ok(()), total);
             for _ in ids {
-                match answer(stdout, max) {
-                    Ok(blob) => blobs.push(blob),
+                // A blob longer than what is left is passed over unread, like one over `max`.
+                let blob = match answer(stdout, max.min(left)) {
+                    Ok(Blob::TooLarge(size)) if usize::try_from(size).is_ok_and(|size| size <= max) => Err(Error::TooMuch { bytes: total }),
+                    blob => blob,
+                };
+                match blob {
+                    Ok(blob) => {
+                        if let Blob::Bytes(bytes) = &blob {
+                            left = left.saturating_sub(bytes.len());
+                        }
+                        blobs.push(blob);
+                    }
                     Err(error) => {
                         // A writer blocked on a full pipe ends only when git does.
                         let _ = lock(child).kill();
+                        // What is left is no later call's answer.
+                        let _ = std::io::copy(stdout, &mut std::io::sink());
                         read = Err(error);
                         break;
                     }
@@ -716,7 +737,7 @@ pub(crate) mod tests {
         let (stdin, stdout) = (child.stdin.take().expect("a pipe"), child.stdout.take().expect("a pipe"));
         let mut reader = Reader { child: Arc::new(Mutex::new(child)), stdin, stdout: std::io::BufReader::new(stdout) };
         let stopper = reader.stopper();
-        let read = std::thread::spawn(move || reader.read_many(&["abcd"], 1));
+        let read = std::thread::spawn(move || reader.read_many(&["abcd"], 1, 1));
         stopper.stop();
         assert!(matches!(read.join().expect("no panic"), Err(Error::Read(_))));
     }
@@ -943,14 +964,19 @@ pub(crate) mod tests {
         let mut asked: Vec<&str> = ids.iter().map(String::as_str).collect();
         asked.push(&merge);
         asked.push("0000000000000000000000000000000000000000");
-        let blobs = reader.read_many(&asked, 50).expect("read many");
+        let id = ids.first().expect("an id").as_str();
+        let mut stopped = store.reader(&name).expect("reader");
+        assert_eq!(stopped.read_many(&[id, id], 10, 8).expect("as much as it takes").len(), 2, "4 bytes each");
+        assert!(matches!(stopped.read_many(&[id, id, id, id], 10, 11), Err(Error::TooMuch { bytes: 11 })));
+        assert!(matches!(stopped.read_many(&[id], 10, 8), Err(Error::Read(_))), "its git is stopped");
+        let blobs = reader.read_many(&asked, 50, usize::MAX).expect("read many");
         assert_eq!(
             blobs,
             [Blob::Bytes(b"two\n".to_vec()), Blob::TooLarge(100), Blob::Bytes(b"fn main() {}\n".to_vec()), Blob::Missing, Blob::Missing],
             "blobs in order; a commit and an unknown id are missing"
         );
         assert_eq!(reader.read(&merge, "a.txt", 10).expect("read after"), Blob::Bytes(b"two\n".to_vec()), "the reader goes on");
-        assert_eq!(reader.read_many(&[], 10).expect("none"), Vec::<Blob>::new());
-        assert!(matches!(reader.read_many(&["HEAD"], 10), Err(Error::Id(_))));
+        assert_eq!(reader.read_many(&[], 10, 10).expect("none"), Vec::<Blob>::new());
+        assert!(matches!(reader.read_many(&["HEAD"], 10, 10), Err(Error::Id(_))));
     }
 }

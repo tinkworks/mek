@@ -1543,6 +1543,18 @@ fn repo_rules_has_a_size_and_a_time_limit() {
     }
 }
 
+/// The scan of the sources answers within its limits, and past one it says which.
+#[test]
+fn a_scan_of_the_sources_has_a_time_limit() {
+    use mek_github::parser::{Limits, Unjudged};
+    use mek_github::sources::{LIMITS, platforms_by};
+    let text = "#[cfg(target_os = \"macos\")]\nfn f() {}\n".repeat(500);
+    assert_eq!(platforms_by(&mek_bin(), LIMITS, &text, (1, 1)).expect("an answer"), 1);
+    let short = Limits { work: Duration::from_millis(60), ..LIMITS };
+    let why = platforms_by(&mek_bin(), short, &text, (200, 20)).expect_err("past the limit");
+    assert!(matches!(&why, Unjudged::Files(why) if why.contains("more than 0.06 s of processor time")), "{why:?}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // `mek job` against a live server: the spec, the source, the log and the report.
 // ---------------------------------------------------------------------------------------------

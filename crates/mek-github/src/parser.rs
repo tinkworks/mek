@@ -2,7 +2,7 @@
 //! so a limit on bytes doesn't bound what a parse takes. `nagz()` and `a11yLint()` therefore parse in a process of their
 //! own, this same binary started as `mek __parse`, which ends itself once it is past one of its [`Limits`]. What was being
 //! judged then has no answer, and its job says so and doesn't pass. `repoRules()` has such a process too, with limits and
-//! messages of its own (`rules.rs`). The server ends it too when the run is dropped.
+//! messages of its own (`rules.rs`), and so has `plan()`'s scan of the sources (`sources.rs`). The server ends it too when the run is dropped.
 //!
 //! The server sends the files and the process sends back the answer, with one question in between when nagz asks for a
 //! file that mek holds back. Each message is a frame: eight bytes of length, then the bytes. The process gets none of the
@@ -272,6 +272,9 @@ fn serve(from: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
     let question = receive_json(from)?;
     if question["repoRules"].is_string() {
         return crate::rules::serve(&question, from, out);
+    }
+    if question["platforms"].is_array() {
+        return crate::sources::serve(&question, from, out);
     }
     let paths: Vec<String> = list(&question, "files")?;
     let mut files = Vec::with_capacity(paths.len());
