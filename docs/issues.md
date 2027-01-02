@@ -188,8 +188,8 @@ sender's own takes effect at once. The rest of this section, such as the limits 
 | 20 from one client to one repository in 30 days, 100 from its network; counted in memory, so from zero after a restart | 429 `too_many`: "This repository has had too many requests from your address or network. This one wasn't kept: try again in some weeks." |
 
 - At 4 bytes a character, the most UTF-8 uses, a tenant's 3,000 requests are at most about 50 MB of text.
-- Both refusals say that the request wasn't kept. The price
-  is that a patient stranger can tell which repositories mek serves, as `full` already does.
+- Both refusals say that the request wasn't kept. The price is that a patient stranger can
+  tell which repositories mek serves.
 - Decided requests count too, until they are deleted. Maintainers see how many are kept of how many, and a warning
   from 80% on. It is worked out when they look, never on a timer.
 
@@ -200,10 +200,10 @@ those are picked by hand or by date.
 - Every deletion is asked a second time, with the number, and covers exactly the requests counted then: one that
   arrives in between stays. One that already waits keeps its first deletion and its date, and the new one covers the
   rest.
-- **Then it waits 7 days**, and until they are over a maintainer can take it back, whole or for single requests. The question says so. An admin can
-  skip the wait when the text must go now. The length is mek's pick and can be configured; the owner said "short".
-- **While it waits** the request is in no list but its sender's own. Otherwise only the maintainers see it, in a view of waiting deletions, because they
-  may take it back. Agents never see a request, waiting or not. It still counts towards the limits, as its text is
+- **Then it waits 7 days**, and until they are over a maintainer can take it back, whole or for single
+  requests. The question says so. An admin can skip the wait when the text must go now. The length is mek's pick and can be configured; the owner said "short".
+- **While it waits** the request is in no list but its sender's own. Otherwise only the maintainers see it, in a view of waiting
+  deletions, because they may take it back. Agents never see a request, waiting or not. It still counts towards the limits, as its text is
   still stored: room comes when the wait ends or is skipped.
 - **When the wait is over** it can't be taken back and nobody sees it. The row itself goes at the next read or write of any
   request in mek, which first clears everything that is due, in every tenant, in a transaction of
@@ -267,8 +267,8 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 
 One pull request each, in this order. Each works without the ones after it.
 
-1. Requests that never expire, and both refusals (built, migration `000049_requests_kept`). Live before 2027-01-17: the version that runs today deletes a request
-   older than 30 days when the tenant's next one is kept, and the oldest can be from 2026-12-18.
+1. Requests that never expire, and both refusals (built, migration `000049_requests_kept`). Live before 2027-01-17: the version before it
+   deletes a request older than 30 days when the tenant's next one is kept, and the oldest can be from 2026-12-18.
    - Its migration adds a trigger that skips every deletion whose transaction hasn't set `mek.delete_requests`, which
      only step 2 does. So a rollback keeps the old requests. The old version doesn't show them, but counts them, so it
      can answer `full` while it shows few.
