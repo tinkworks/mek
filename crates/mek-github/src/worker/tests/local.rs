@@ -76,7 +76,7 @@ fn push_again(app: &App, at: u8) {
 }
 
 fn push(app: &App, number: u64, at: u8) {
-    let merge = sha(at + 0x10);
+    let merge = sha(at.saturating_add(0x10));
     app.github.pull(number, &sha(at), &sha(3), &sha(1));
     app.github.file_at(&merge, crate::pipeline::FILE, PROGRAM);
     app.github.lock_at(&merge, &super::lockfile("three"));

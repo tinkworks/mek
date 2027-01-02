@@ -194,7 +194,8 @@ impl Inner {
     }
 
     fn disagreements(&self) -> Vec<Disagreements> {
-        let mut by: BTreeMap<[u8; 32], (String, std::collections::BTreeSet<(u64, [u8; 32])>)> = BTreeMap::new();
+        type Inputs = std::collections::BTreeSet<(u64, [u8; 32])>;
+        let mut by: BTreeMap<[u8; 32], (String, Inputs)> = BTreeMap::new();
         for local in self.locals.values().filter(|local| self.stands(local)) {
             let (name, inputs) = by.entry(local.answer.signer).or_default();
             local.answer.name().clone_into(name);
