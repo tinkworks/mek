@@ -477,11 +477,11 @@ Of the table's functions, `checkUnsafe`, `dependencyPolicy`, `unusedDependencies
 
 | Function | Does | With |
 | --- | --- | --- |
-| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones, those whose `reads` in `[package.metadata.one-unit]` name a changed file or a directory that holds one, and those that use them, or every crate when it can't tell, a `reads` it can't read or place in the repository included, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
+| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones, those whose `reads` in `[package.metadata.one-unit]` name a changed file or a directory that holds one, and those that use them, or every crate when it can't tell, a `reads` it can't read or place in the repository included, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`; every crate for a fork's change, one that isn't pushed and a merge group of several) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
 | `a11yLint({ root })` | accessibility mistakes in the [Rune](https://github.com/anomalyco/rune) views under `root`, from their source, read from the git mirror in memory: a finding fails; neutral where the tool can't answer (no view, a file it can't parse), over 1.5 MiB of Rust, over 512 MiB of memory or 45 s of processor time to check it, without a mirror, and for a fork's pull request, whose files the rules (which have no budget) aren't given | rune-a11y-lint, no machine |
 | `release({ changelog })` | decides what merging would release: whether the merge raises the root `Cargo.toml`'s version to one with no `v{version}` tag, and then, with a `changelog`, whether that file has an entry for it. Reads the manifest at the target and the merge, the changelog at the merge and the tag | release-plan, no machine |
-| `repoRules()` | checks `repo-rules.toml` | repo-rules |
+| `repoRules()` | checks `repo-rules.toml`, in a process of its own; fails, saying which limit, over 256 MiB of memory or 20 s of processor time | repo-rules |
 | `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`, and so does anything nagz didn't check (its exit 4) and a merge that takes over 512 MiB of memory or 45 s of processor time to check, while a `mod` that only some targets lack is a warning shown; neutral with no Rust file, and without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
 | `actions({ workflow, inputs })` | a job of the repository's own GitHub Actions, for what mek's machines can't run yet (Windows, `/dev/kvm`): starts `workflow` from the default branch with `inputs` and `ref` (the merge), waits for the run (read every 15 s, at most 90 minutes) and takes its conclusion. Never for a fork's pull request. Needs the App's Actions write | GitHub's runners |
 | `provenance()` | which changed lines a proven tool call wrote, and which are unaccounted; neutral always ([verification/provenance.md](verification/provenance.md)) | mek's provenance log, no machine |
@@ -1154,7 +1154,7 @@ after everything else in the queue, two at a time for a repository.
   command that was killed or not found, is no answer about the files, and takes nothing back. Nor does a failure where a
   machine's own run has passed on these inputs, in any run of the repository: that pass confirmed the answer.
 - **When it can't be checked,** the answer stays, and the run of the check says "Not checked" and why, in `/runs/` and in the
-  app: GitHub or the store failed past the retries, no machine answered, too many checks waited, or mek's tools or the
+  app: GitHub or the store failed past the retries, no machine answered, too many checks waited, the files couldn't be listed, or mek's tools or the
   repository's `packages` changed since. Only the log says it when the store failed as that run was to be opened.
 - **What is taken back:** each local answer that passed with these inputs in the repository, and each job that has one.
   Until a machine's own answer for these inputs passes, no other answer of the same signer for them counts. Its answers
@@ -1165,7 +1165,8 @@ after everything else in the queue, two at a time for a repository.
   green again, and the signer's answers count again.
 - **After a newer push,** the old commit keeps its check. A newer run that took the same answer is judged again.
 - **After a merge,** mek undoes nothing. The pull request's commit gets a red `mek`, "Taken back after the pull request
-  was closed", which names the jobs and the signer. Auto-merge can land a change in the time the check takes. A merge
+  was closed", which names the jobs and the signer. There is no new round here, so no second try: unless a machine had passed on these
+  inputs before, one failure of a job that isn't deterministic is enough. Auto-merge can land a change in the time the check takes. A merge
   queue can't: its group never takes a local answer.
 - **A deploy** in the middle resumes the check, as it has a run of its own (`NewRun::checking`; `/runs/` and the app say "check of
   local answers"). One in the moment between taking the answer back and the new round leaves the old check until the pull
@@ -1249,6 +1250,7 @@ downloaded.
 | Log | 64 KiB |
 | Whole run, with its waits | 1 hour |
 | Jobs | 40, counted by mek |
+| Files in the merge | 100,000, or 12 MiB of their names: a function that needs the list fails and says so |
 
 A test runs the example under these. One gap: psychoscript can't interrupt a regular expression that
 backtracks, so each program gets a thread of its own.
