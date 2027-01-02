@@ -70,7 +70,7 @@ pub(crate) const REPO_RULES: &str = "0.5.3";
 
 /// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
 /// (`Cargo.lock` has it; a test compares them).
-const ONE_UNIT: &str = "one-unit 0.3.7";
+const ONE_UNIT: &str = "one-unit 0.3.8";
 
 /// Where a repository has its pipeline.
 pub(crate) const FILE: &str = "mek/pull-request.js";

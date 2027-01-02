@@ -3,9 +3,11 @@
 //!
 //! It runs in a process of its own within [`LIMITS`], as a parse does (`parser.rs`). The server sends the lockfile, the
 //! manifests and the names of the files, then the sources as it reads them from the mirror, and holds only some of them at
-//! a time. Past a limit the answer is every crate.
+//! a time. Past a limit of the process, or of one-unit's for all the files together, the answer is every crate. A file past
+//! one-unit's limits for one file puts its crate in.
 
 use crate::parser::{Limits, Running, Stopped, Unjudged, receive, receive_json, receive_within, send, send_json, with_process, wrong};
+use one_unit::limits::Run;
 use one_unit::platforms::{Crate, Platforms, Source};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -89,20 +91,30 @@ impl<'a> Dirs<'a> {
     }
 }
 
-/// one-unit's answer on `workspace`, with each source scanned as it comes.
-fn differing(workspace: &Workspace, next: &mut Next<'_>) -> Result<Differing, String> {
+/// one-unit's answer on `workspace`, with each source scanned as it comes, while all of them are within `read`.
+fn differing(workspace: &Workspace, next: &mut Next<'_>, read: &Run) -> Result<Differing, String> {
     let mut scans: HashMap<String, Source> = HashMap::new();
+    let mut over = None;
     loop {
         let some = next()?;
         if some.is_empty() {
             break;
         }
+        let bytes = some.iter().fold(0, |sum: usize, (_, bytes)| sum.saturating_add(bytes.len()));
+        if let Err(why) = read.take(bytes) {
+            // The rest is still taken, as the server sends all of it before it reads the answer.
+            over = Some(why);
+            continue;
+        }
         let scanned = scan_all(&some);
         scans.extend(some.into_iter().map(|(path, _)| path).zip(scanned));
     }
+    if let Some(over) = over {
+        return Ok((Platforms::Everything(format!("the workspace's sources: a file {over}")), BTreeMap::new()));
+    }
     let crates: Vec<Crate<'_>> = workspace.packages.iter().map(|(name, dir, manifest)| Crate { name, dir, manifest }).collect();
     let paths: Vec<&str> = workspace.listing.split_terminator('\0').collect();
-    // A file it can't read puts its crate in.
+    // A file it can't read, or one over a limit (`Source::over`), puts its crate in.
     let mut source = |path: &str| scans.get(path).cloned();
     let (on, against) = (&one_unit::cfg::AARCH64_MACOS, &one_unit::cfg::X86_64_LINUX);
     let platforms = one_unit::platforms::platforms(&workspace.lock, &crates, &paths, &mut source, on, against);
@@ -154,7 +166,7 @@ pub(crate) fn serve(question: &Value, from: &mut impl Read, out: &mut impl Write
         };
         some().map_err(|error| format!("mek's scan lost the server: {error}"))
     };
-    let found = differing(&Workspace { lock, packages, listing }, &mut next);
+    let found = differing(&Workspace { lock, packages, listing }, &mut next, &Run::bytes());
     send_json(out, &found.as_ref().map_or_else(|why| json!({"refused": why}), said))?;
     out.flush()
 }
@@ -200,7 +212,7 @@ pub(crate) fn platforms(
 ) -> Result<Differing, Unjudged> {
     match program {
         Some(program) => with_process((program, limits, running), |from, out, sent| ask(workspace, next, sent, from, out)),
-        None => differing(workspace, next).map_err(Unjudged::Files),
+        None => differing(workspace, next, &Run::bytes()).map_err(Unjudged::Files),
     }
 }
 
@@ -282,7 +294,7 @@ mod tests {
 
     #[test]
     fn the_answer_through_the_frames_is_the_one_without_them() {
-        let here = differing(&workspace(), &mut sources()).expect("an answer");
+        let here = differing(&workspace(), &mut sources(), &Run::bytes()).expect("an answer");
         let Ok(there) = asked(&mut sources()) else { panic!("no answer") };
         assert_eq!(there, here);
         let Platforms::Crates(crates) = here.0 else { panic!("{here:?}") };
@@ -303,9 +315,41 @@ mod tests {
     /// A source that isn't given puts its crate in, and one that can't be read ends the scan.
     #[test]
     fn a_source_that_is_missing_counts() {
-        let (found, _) = differing(&workspace(), &mut || Ok(Vec::new())).expect("an answer");
+        let (found, _) = differing(&workspace(), &mut || Ok(Vec::new()), &Run::bytes()).expect("an answer");
         assert!(matches!(&found, Platforms::Crates(crates) if crates.len() == 2), "{found:?}");
         let lost = asked(&mut || Err("the mirror is gone".to_owned()));
         assert!(matches!(lost, Err(Stopped::Said(why)) if why == "the mirror is gone"));
+    }
+
+    /// A source that one-unit doesn't scan for its size or depth can differ, whatever it says.
+    #[test]
+    fn a_source_over_a_limit_counts() {
+        // Its one cfg says nothing of macOS; without any, one-unit doesn't look at the brackets.
+        let deep = format!("#[cfg(target_os = \"linux\")]\nfn g() {{}}\n{}{}\n", "mod a { ".repeat(200), "}".repeat(200));
+        let long = "//\n".repeat(6 << 20);
+        for text in [deep, long] {
+            let mut left = vec![("b/src/lib.rs", text), ("a/src/lib.rs", "fn f() {}\n".to_owned())];
+            let mut next = || Ok(left.pop().map(|(path, text)| (path.to_owned(), text.into_bytes())).into_iter().collect());
+            let (found, tests) = differing(&workspace(), &mut next, &Run::bytes()).expect("an answer");
+            let Platforms::Crates(crates) = found else { panic!("{found:?}") };
+            assert_eq!(crates.keys().collect::<Vec<_>>(), ["a", "b"]);
+            assert!(crates["b"][0].contains("to scan"), "{crates:?}");
+            assert_eq!(tests["b"], "package(=b)");
+        }
+    }
+
+    /// Past the limit for all the sources together, every crate can differ, and every source is still taken.
+    #[test]
+    fn sources_over_the_limit_of_a_run_are_every_crate() {
+        let read = Run::bytes();
+        assert!(read.take(usize::MAX).is_err());
+        let (mut given, mut sources) = (0, sources());
+        let mut next = || {
+            given += 1;
+            sources()
+        };
+        let (found, tests) = differing(&workspace(), &mut next, &read).expect("an answer");
+        assert!(matches!(&found, Platforms::Everything(why) if why.contains("too much to scan")), "{found:?}");
+        assert_eq!((given, tests.len()), (3, 0));
     }
 }
