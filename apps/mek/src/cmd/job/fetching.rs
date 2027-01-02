@@ -46,7 +46,7 @@ const CRATES_GET: &str = "connect-timeout = 2\nspeed-limit = 1000000\nspeed-time
 const CRATES_PUT: &str = "connect-timeout = 5\nspeed-limit = 1000000\nspeed-time = 10\nmax-time = 60\nretry = 0\n";
 
 /// [`CRATES_GET`] for crates of `bytes`, with how long they may take: 6 s, or what they take at 15 MB/s where that is more,
-/// up to 20 s. A large copy stands in for a long fetch: rune's clone alone is most of 25 to 47 s.
+/// up to 20 s. A large copy stands in for a long fetch: docs/machines.md, "Crates and git dependencies", has the times.
 fn crates_get(bytes: u64) -> String {
     format!("{CRATES_GET}max-time = {}\n", (bytes / 15_000_000).clamp(6, 20))
 }
@@ -588,7 +588,7 @@ pub(super) async fn say(t: &Tools<'_>, line: String) {
 mod tests {
     use super::*;
 
-    /// spectra's `desktop` is 179 MB: at the 31 MB/s seen on machines it takes 5.8 s, too near 6.
+    /// spectra's `desktop` is 179 MB, which 6 s would often cut off (docs/machines.md has how fast caches came).
     #[test]
     fn a_large_copy_of_crates_has_longer_to_come() {
         for (bytes, secs) in [(0, 6), (56_000_000, 6), (179_000_000, 11), (u64::MAX, 20)] {
