@@ -184,6 +184,13 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let github_worker = github_worker.map(|worker| match mek_machines::store::Bucket::from_env(|name| std::env::var(name).ok()) {
         Ok(bucket) => {
             tracing::info!(?bucket, "bazel()'s fetch phase keeps its cache in this bucket");
+            let worker = match mek_github::nagz_cache::NagzCache::over_https(bucket.clone(), clock.clone()) {
+                Ok(cache) => worker.with_nagz_cache(cache),
+                Err(error) => {
+                    tracing::warn!(%error, "no client for the bucket: what nagz() found is kept until mek stops");
+                    worker
+                }
+            };
             let worker = worker.with_fetch_cache(bucket);
             match std::env::var("MEK_CRATE_CACHE").ok().map(|list| mek_github::crate_cache::parse(&list)) {
                 Some(Ok(repositories)) => {

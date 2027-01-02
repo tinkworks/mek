@@ -93,6 +93,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         crates_tried: crate::crate_cache::Tried::default(),
         presence: None,
         grotz: None,
+        nagz: Arc::default(),
         trust: None,
         packages: None,
         reruns: crate::rerun::Reruns::default(),
@@ -158,6 +159,8 @@ pub struct Worker<S> {
     crates_tried: crate::crate_cache::Tried,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
+    /// What `nagz()` found before, for each repository.
+    nagz: Arc<crate::nagz_cache::NagzCache>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
@@ -332,6 +335,13 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_fetch_cache(mut self, bucket: mek_machines::store::Bucket) -> Self {
         self.fetch_cache = Some(Arc::new(bucket));
+        self
+    }
+
+    /// Keeps what `nagz()` found where `cache` says; in memory only without this.
+    #[must_use]
+    pub fn with_nagz_cache(mut self, cache: crate::nagz_cache::NagzCache) -> Self {
+        self.nagz = Arc::new(cache);
         self
     }
 
@@ -1055,6 +1065,7 @@ impl<S: Sleeper> Worker<S> {
                 .contains(&job.repository.to_string().to_ascii_lowercase())
                 .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
             grotz: self.grotz.clone(),
+            nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),
             firsts: self.firsts.clone(),
