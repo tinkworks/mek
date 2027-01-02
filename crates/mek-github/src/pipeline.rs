@@ -2542,9 +2542,8 @@ impl Context<'_> {
     async fn compared(&self) -> Result<Vec<String>, Error> {
         if self.mirror.is_some() {
             // First, as `mek_git::Store::changed` asks.
-            match self.tree_entries(self.merge).await {
-                Err(error @ Error::TooManyFiles(_)) => return Err(error),
-                Ok(_) | Err(_) => {}
+            if let Err(error @ Error::TooManyFiles(_)) = self.tree_entries(self.merge).await {
+                return Err(error);
             }
         }
         let changed = match &self.mirror {

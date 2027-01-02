@@ -268,7 +268,7 @@ pub(crate) fn serve(question: &Value, from: &mut impl Read, out: &mut impl Write
     let base = question["base"].as_str().unwrap_or_default().to_owned();
     let asked = Question { rules, listing, base, mirrored: question["mirrored"] == true };
     if question["repoRules"] == "reads" {
-        send(out, &reads(&asked).map(|reads| reads.into_iter().map(u8::from).collect::<Vec<u8>>()).unwrap_or_default())?;
+        send(out, &reads(&asked).map_or_default(|reads| reads.into_iter().map(u8::from).collect::<Vec<u8>>()))?;
         return out.flush();
     }
     let mut fetch = |at: ReadFrom, path: &str| {
@@ -360,12 +360,11 @@ async fn in_turn<T: Send + 'static>(
         // Dropped before the turn is, so that no two processes run.
         let _ends = running.ends_with_run();
         let done = tokio::task::spawn_blocking(move || work(&running));
-        match tokio::time::timeout(LIMITS.wait.saturating_add(SLACK), done).await {
-            Ok(done) => done.map_err(|_| stopped),
-            Err(_) => {
-                tracing::warn!(repository, "a read for repoRules() didn't end: its call goes on without it");
-                Err("mek couldn't read the files in time")
-            }
+        if let Ok(done) = tokio::time::timeout(LIMITS.wait.saturating_add(SLACK), done).await {
+            done.map_err(|_| stopped)
+        } else {
+            tracing::warn!(repository, "a read for repoRules() didn't end: its call goes on without it");
+            Err("mek couldn't read the files in time")
         }
     };
     with_run(call).await.unwrap_or(Err(stopped))
