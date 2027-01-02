@@ -99,7 +99,7 @@ fn run(out: &mut String, l: &Listed) {
         Scope::Main if r.about.is_push() => "main, cache only".to_owned(),
         Scope::Main => "main".to_owned(),
         Scope::Pull(n) => {
-            let what = if r.about.checks().is_some() { ", local answers checked" } else { "" };
+            let what = if r.about.checks().is_some() { ", check of local answers" } else { "" };
             format!("<a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>{what}")
         }
         Scope::Group(0) => "merge group".to_owned(),

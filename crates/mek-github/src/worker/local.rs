@@ -7,7 +7,7 @@
 
 use super::post::On;
 use super::split::Part;
-use super::{GAVE_UP, Pipeline, Subject, Worker};
+use super::{Pipeline, Subject, Worker};
 use crate::api::{Error, Sha};
 use crate::lock::{Conclusion, Verdict};
 use crate::pipeline::{self, VERDICT};
@@ -34,18 +34,24 @@ impl<S: Sleeper> Worker<S> {
         let Some(about) = NewRun::checking(run).filter(|_| jobs.iter().any(unchecked)) else { return };
         let opened = async { self.runs.open(*self.boot.get_or_try_init(|| self.runs.boot()).await?, &about).await };
         match opened.await {
-            Ok(Opened::New(_) | Opened::Mine(_)) => self.look_at_local(job, run.id),
+            Ok(Opened::New(_) | Opened::Mine(_)) => {
+                if !self.look_at_local(job, run.id) {
+                    self.end_check(run.id, "Not checked: too many others waited.").await;
+                }
+            }
             // It has ended, or another mek has it.
             Ok(Opened::Known(_)) => {}
             Err(error) => tracing::warn!(repository = %job.repository, run = run.id, %error, "a local answer isn't checked"),
         }
     }
 
-    /// Queues a look at the local answers of `run`, in `job`'s repository.
-    pub(super) fn look_at_local(&self, job: &Job, run: RunId) {
-        if !self.queue.push(Job { kind: Kind::Local(run), ..job.clone() }) {
-            tracing::warn!(repository = %job.repository, run, "no room to check a local answer before the next start");
+    /// Queues a look at the local answers of `run`, in `job`'s repository; false when too many wait.
+    pub(super) fn look_at_local(&self, job: &Job, run: RunId) -> bool {
+        let queued = self.queue.push(Job { kind: Kind::Local(run), ..job.clone() });
+        if !queued {
+            tracing::warn!(repository = %job.repository, run, "no room to look at a run's local answers");
         }
+        queued
     }
 
     pub(super) async fn look_local(&self, job: &Job, run: RunId) {
@@ -54,24 +60,32 @@ impl<S: Sleeper> Worker<S> {
             let stages = Stages::picked("local answers", None, &*self.clock);
             self.timed(self.check_local(job, run, &stages), &stages).await
         };
-        match self.retry.run(try_once, |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop }).await {
-            Ok(became) => tracing::info!(%repository, run, became, "looked at a run's local answers"),
+        let why = match self.retry.run(try_once, |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop }).await {
+            Ok(became) => {
+                tracing::info!(%repository, run, became, "looked at a run's local answers");
+                "Not checked: the answers were taken back before."
+            }
             Err(error) => {
                 tracing::warn!(%repository, run, %error, "could not check a run's local answers");
-                self.end_check(run).await;
+                "Not checked: GitHub or mek's store failed too often."
             }
-        }
+        };
+        // Whatever came of it: nothing else ends this run.
+        self.end_check(run, why).await;
     }
 
-    /// Ends the run that checks `run`, if it is open and this mek's.
-    pub(super) async fn end_check(&self, run: RunId) {
+    /// Ends the run that checks `run`, unless it has ended or another mek has it.
+    pub(super) async fn end_check(&self, run: RunId, why: &str) {
         let held = async {
             let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await?;
             let Some(about) = self.runs.look(run).await?.and_then(|(run, _)| NewRun::checking(&run)) else { return Ok(None) };
-            Ok::<_, mek_runs::Error>(if let Opened::Mine(held) = self.runs.open(boot, &about).await? { Some(held) } else { None })
+            Ok::<_, mek_runs::Error>(match self.runs.open(boot, &about).await? {
+                Opened::New(held) | Opened::Mine(held) => Some(held),
+                Opened::Known(_) => None,
+            })
         };
         match held.await {
-            Ok(Some(held)) => self.end_left(held, GAVE_UP).await,
+            Ok(Some(held)) => self.end_left(held, why).await,
             Ok(None) => {}
             Err(error) => tracing::warn!(run, %error, "couldn't end the check of a run's local answers"),
         }
@@ -98,7 +112,8 @@ impl<S: Sleeper> Worker<S> {
         let (head, merge) = (Sha::of(head), Sha::of(&run.about.files));
         // These functions read the merge's files only, so the target's commit is none of their inputs.
         let files = Pipeline { source: program(local), base: merge.clone(), merge };
-        let part = Part { round: about.round, fresh: false, changed: Vec::new() };
+        let part =
+            Part { round: about.round, fresh: false, changed: Vec::new(), only: local.iter().filter_map(|job| job.inputs).collect() };
         let subject = Subject {
             head: &head,
             repository_id: run.about.repository.id,

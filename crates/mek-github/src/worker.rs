@@ -695,7 +695,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Push => self.end_others(repository, Scope::Main, None, GAVE_UP).await,
             Kind::Group(group) => self.end_group(repository, &group.candidate.head, GAVE_UP).await,
             Kind::Unpushed(unpushed) => self.end_others(repository, unpushed.change.scope(), None, GAVE_UP).await,
-            Kind::Local(run) => self.end_check(*run).await,
+            Kind::Local(run) => self.end_check(*run, GAVE_UP).await,
             Kind::Run(_) | Kind::Mirror | Kind::Rerun(_) => {}
         }
     }
@@ -1085,6 +1085,7 @@ impl<S: Sleeper> Worker<S> {
             firsts: self.firsts.clone(),
             repository_id: subject.repository_id,
             contradicted: std::sync::Mutex::default(),
+            only: subject.part.map_or_else(Vec::new, |part| part.only.clone()),
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;

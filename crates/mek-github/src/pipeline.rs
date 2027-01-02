@@ -302,9 +302,17 @@ pub fn external_id(merge: &str) -> String {
     format!("{} pipeline {merge}", crate::lock::JUDGE)
 }
 
+/// What the summary says of a run that was to check local answers and compared nothing.
+pub(crate) const NOT_CHECKED: &str = "Not checked:";
+
 /// What the run's outcome says, as [`VERDICT`].
 pub fn run_verdict(run: &Run) -> Verdict {
+    let unchecked = || {
+        let said = run.summary.as_deref().is_some_and(|said| said.contains(NOT_CHECKED));
+        run.about.checks().is_some() && (said || matches!(run.outcome, Some(Outcome::NoAnswer | Outcome::Cancelled)))
+    };
     let (conclusion, title) = match run.outcome {
+        _ if unchecked() => (Conclusion::Neutral, "Not checked"),
         Some(Outcome::Passed) => (Conclusion::Success, "Passed"),
         Some(Outcome::NoAnswer) => (Conclusion::Failure, "No answer"),
         Some(Outcome::Cancelled) => (Conclusion::Failure, "Cancelled"),
@@ -1466,6 +1474,8 @@ pub(crate) struct Context<'a> {
     pub(crate) repository_id: u64,
     /// The runs whose local answers this one's failures contradicted ([`Context::contradicting`]).
     pub(crate) contradicted: Mutex<Vec<mek_runs::RunId>>,
+    /// The inputs its jobs may have, in a run that checks local answers: a job with others would compare nothing. Empty: any.
+    pub(crate) only: Vec<Inputs>,
 }
 
 /// How long the signed `HEAD` that asks for a partitioned `test()`'s archive is good: it is used at once.
@@ -2161,6 +2171,9 @@ impl Context<'_> {
         };
         let call = match checked {
             Ok(args) => match self.inputs_of(function, &args).await {
+                Ok(inputs) if !self.only.is_empty() && !inputs.is_some_and(|inputs| self.only.contains(&inputs)) => {
+                    Err(format!("{NOT_CHECKED} mek's tools or the repository's `packages` changed since the local answer was taken."))
+                }
                 Ok(inputs) => Call::new(function, args, commands::is_machine(function), inputs)
                     .map(|call| if self.trust_local && commands::is_neutral(function) { call.trusting_local() } else { call })
                     .map(|call| match &self.below {

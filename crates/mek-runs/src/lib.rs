@@ -873,7 +873,8 @@ pub trait Store: Send + Sync {
     /// Says that `job`, which a machine of mek's ran, failed: every local answer that passed with the same inputs in its
     /// repository is wrong. Each is taken back with every job that has it, as [`Store::take_back`] does, and until a
     /// machine's own answer for these inputs passes, no job gets another answer of the same signer for them. Another signer's
-    /// later answer counts. Called before the job is finished, so that its answer can say so.
+    /// later answer counts. Where a machine's own answer for these inputs has passed already, in any run of the repository,
+    /// that confirmed them: this failure is the odd one, and nothing is taken back. Called before the job is finished, so that its answer can say so.
     fn contradict(&self, job: JobId) -> BoxFut<'_, Result<Contradicted, Error>>;
 
     /// The signers that [`Store::contradict`] found wrong, those with the most inputs first.

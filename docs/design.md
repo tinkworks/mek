@@ -1149,7 +1149,11 @@ after everything else in the queue, two at a time for a repository.
   the same files are checked once. At the monthly limit no machine starts, and nothing is checked.
 - **What contradicts:** mek's own run of the job, on the same inputs, ended by itself with a failing exit code. It may be
   this check, a merge group's run or another pull request's. A machine that broke, sent no report or was too slow, and a
-  command that was killed or not found, is no answer about the files, and takes nothing back.
+  command that was killed or not found, is no answer about the files, and takes nothing back. Nor does a failure where a
+  machine's own run has passed on these inputs, in any run of the repository: that pass confirmed the answer.
+- **When it can't be checked,** the answer stays, and the run of the check says "Not checked" and why, in `/runs/` and in the
+  app: GitHub or the store failed past the retries, no machine answered, too many checks waited, or mek's tools or the
+  repository's `packages` changed since. Only the log says it when the store failed as that run was to be opened.
 - **What is taken back:** each local answer that passed with these inputs in the repository, and each job that has one.
   Until a machine's own answer for these inputs passes, no other answer of the same signer for them counts. Its answers
   for other inputs do, and so does another signer's for these. mek never revokes a key: `/runs/` shows an admin for how
@@ -1161,9 +1165,10 @@ after everything else in the queue, two at a time for a repository.
 - **After a merge,** mek undoes nothing. The pull request's commit gets a red `mek`, "Taken back after the pull request
   was closed", which names the jobs and the signer. Auto-merge can land a change in the time the check takes. A merge
   queue can't: its group never takes a local answer.
-- **A deploy** in the middle resumes the check, as it has a run of its own (`NewRun::checking`; `/runs/` and the app say "local
-  answers checked"). One in the moment between taking the answer back and the new round leaves the old check until the pull
-  request's next event.
+- **A deploy** in the middle resumes the check, as it has a run of its own (`NewRun::checking`; `/runs/` and the app say "check of
+  local answers"). One in the moment between taking the answer back and the new round leaves the old check until the pull
+  request's next event, and so does a GitHub that fails just then.
+- **A pull request closed during the new round** can keep "Running again": nothing looks at it after that.
 
 ### Which lines an agent wrote
 

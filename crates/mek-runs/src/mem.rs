@@ -155,16 +155,18 @@ impl Inner {
         self.locals.iter().rev().find(fits).map(|(id, local)| (*id, local.answer.answer.clone()))
     }
 
-    /// Whether `local` was contradicted, and no machine's own answer for its inputs has passed since.
+    /// Whether `local` was contradicted, and is still not [`Self::confirmed`].
     fn stands(&self, local: &Local) -> bool {
-        let agrees = |job: &Job, by: JobId| {
+        local.contradicted_by.is_some() && !self.confirmed(local.answer.repository.id, local.answer.inputs)
+    }
+
+    /// Whether a machine's own answer for these inputs passed, in the repository.
+    fn confirmed(&self, repository: u64, inputs: crate::Inputs) -> bool {
+        let here = self.runs.values().filter(|row| row.run.about.repository.id == repository);
+        here.flat_map(|row| &row.jobs).map(|e| &e.job).any(|job| {
             let own = job.machine && job.answer_from.is_none() && job.local_from.is_none() && !job.taken_back;
-            own && job.id >= by
-                && job.inputs == Some(local.answer.inputs)
-                && job.answer.as_ref().is_some_and(|a| a.outcome == Outcome::Passed)
-        };
-        let here = || self.runs.values().filter(|row| row.run.about.repository.id == local.answer.repository.id);
-        local.contradicted_by.is_some_and(|by| !here().flat_map(|row| &row.jobs).any(|e| agrees(&e.job, by)))
+            own && job.inputs == Some(inputs) && job.answer.as_ref().is_some_and(|a| a.outcome == Outcome::Passed)
+        })
     }
 
     fn contradict(&mut self, id: JobId) -> Result<Contradicted, Error> {
@@ -174,13 +176,14 @@ impl Inner {
         let passed = job.answer.as_ref().is_some_and(|a| a.outcome == Outcome::Passed);
         let inputs = job.inputs.filter(|_| own && !passed).ok_or_else(|| cant_contradict(id))?;
         let (repository, scope) = (about.repository.id, about.scope);
+        let confirmed = self.confirmed(repository, inputs);
         let (mut signers, mut wrong) = (std::collections::BTreeSet::new(), Vec::new());
         for (local, row) in &mut self.locals {
             let same = row.answer.repository.id == repository && row.answer.inputs == inputs;
             if !same || row.answer.answer.outcome != Outcome::Passed {
                 continue;
             }
-            if !row.taken_back {
+            if !row.taken_back && !confirmed {
                 (row.taken_back, row.contradicted_by) = (true, Some(id));
             }
             if row.contradicted_by == Some(id) {

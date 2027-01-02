@@ -780,7 +780,15 @@ pub async fn a_contradicted_signer_waits_for_meks_own_pass(s: &dyn Store) {
     let next = s.report_local(&signed(wrong, Scope::Pull(3), 36)).await.expect("report");
     let fifth = opened(s, &about(name, Scope::Pull(3), 6)).await;
     assert_eq!(s.call(fifth, &trusting).await.expect("call").local_from, Some(next));
-    for held in [own, third, fourth, elsewhere, fifth] {
+
+    // That pass confirms it: one failure more, in another pull request, takes nothing back.
+    let odd = opened(s, &about(name, Scope::Pull(4), 7)).await;
+    let failed = s.call(odd, &format).await.expect("call");
+    assert_eq!(s.contradict(failed.id).await, Ok(Contradicted::default()));
+    s.finish(odd, failed.id, 1, &answer(Outcome::Failed)).await.expect("finish");
+    assert!(seen(s, fifth.run()).await.1.iter().all(|j| !j.taken_back && j.local_from == Some(next)));
+    assert_eq!(count().await, []);
+    for held in [own, third, fourth, elsewhere, fifth, odd] {
         s.end(held, Ending::Cancelled, "").await.expect("end");
     }
 }

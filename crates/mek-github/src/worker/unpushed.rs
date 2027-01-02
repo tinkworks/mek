@@ -162,6 +162,7 @@ impl<S: Sleeper> Worker<S> {
             change: json!({ "number": null, "labels": [], "unpushed": true }),
             trust_local: false,
             contradicted: Mutex::default(),
+            only: Vec::new(),
             packages,
             own: true,
             push: false,

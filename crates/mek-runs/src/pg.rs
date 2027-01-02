@@ -150,15 +150,20 @@ async fn proved(tx: &Transaction<'_>, run: RunId, proof: RunId, call: &Call) -> 
     Ok(row.map(|row| row.get(0)))
 }
 
-/// That the local answer `d` was contradicted ([`Store::contradict`]), and no machine's own answer for its inputs has passed
-/// since. Jobs are numbered as they are made.
-const STANDS: &str = "d.contradicted_by IS NOT NULL AND NOT EXISTS (
+/// That a machine's own answer for the inputs of the local answer `d` passed, in its repository.
+const CONFIRMED: &str = "EXISTS (
     SELECT 1 FROM mek_run_job j JOIN mek_run r ON r.id = j.run_id
     WHERE j.inputs = d.inputs AND j.outcome = 'passed' AND j.answer_from IS NULL AND j.taken_back_at IS NULL
-      AND j.local_from IS NULL AND j.machine AND j.id >= d.contradicted_by AND r.repository = d.repository)";
+      AND j.local_from IS NULL AND j.machine AND r.repository = d.repository)";
+
+/// That the local answer `d` was contradicted ([`Store::contradict`]), and is still not [`CONFIRMED`]: where there was such a
+/// pass already, nothing is contradicted.
+fn stands() -> String {
+    format!("d.contradicted_by IS NOT NULL AND NOT {CONFIRMED}")
+}
 
 /// The newest local answer that passed and that a job of the run may use: one of its own pull request. Locked like
-/// [`earlier`]'s. None of a signer that was wrong about these inputs ([`STANDS`]).
+/// [`earlier`]'s. None of a signer that was wrong about these inputs ([`stands`]).
 async fn local(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Option<LocalId>, Error> {
     let row = tx
         .query_opt(
@@ -168,8 +173,9 @@ async fn local(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Option
                  WHERE l.inputs = $2 AND l.outcome = 'passed' AND l.taken_back_at IS NULL AND l.pull_signature IS NOT NULL
                    AND l.repository = mine.repository AND l.scope = mine.scope AND mine.scope <> 'main'
                    AND NOT EXISTS (SELECT 1 FROM mek_run_local d
-                       WHERE d.repository = l.repository AND d.inputs = l.inputs AND d.signer = l.signer AND {STANDS})
-                 ORDER BY l.id DESC LIMIT 1 FOR SHARE OF l"
+                       WHERE d.repository = l.repository AND d.inputs = l.inputs AND d.signer = l.signer AND {})
+                 ORDER BY l.id DESC LIMIT 1 FOR SHARE OF l",
+                stands()
             ),
             &[&run, &inputs],
         )
@@ -461,9 +467,11 @@ impl PgStore {
         let about = tx.query_opt(about, &[&job]).await.map_err(err)?.ok_or_else(|| cant_contradict(job))?;
         let (repository, scope, inputs): (i64, &str, &[u8]) = (about.get(0), about.get(1), about.get(2));
         // The local answers first, as `take_back_answer` does.
-        let wrong = "UPDATE mek_run_local SET taken_back_at = now(), contradicted_by = $1
-                     WHERE repository = $2 AND inputs = $3 AND outcome = 'passed' AND taken_back_at IS NULL";
-        tx.execute(wrong, &[&job, &repository, &inputs]).await.map_err(err)?;
+        let wrong = format!(
+            "UPDATE mek_run_local d SET taken_back_at = now(), contradicted_by = $1
+             WHERE d.repository = $2 AND d.inputs = $3 AND d.outcome = 'passed' AND d.taken_back_at IS NULL AND NOT {CONFIRMED}"
+        );
+        tx.execute(&wrong, &[&job, &repository, &inputs]).await.map_err(err)?;
         // Found by their inputs, for which there is an index.
         let of = "local_from IN (SELECT id FROM mek_run_local WHERE inputs = $2 AND contradicted_by = $1)";
         let mark = format!("UPDATE mek_run_job SET taken_back_at = coalesce(taken_back_at, now()) WHERE {of}");
@@ -482,7 +490,8 @@ impl PgStore {
         let all = format!(
             "SELECT d.signer, (array_agg(coalesce(d.value->>'signer', $1) ORDER BY d.id DESC))[1],
                  count(DISTINCT (d.repository, d.inputs)) AS inputs
-             FROM mek_run_local d WHERE {STANDS} GROUP BY d.signer ORDER BY inputs DESC, d.signer"
+             FROM mek_run_local d WHERE {} GROUP BY d.signer ORDER BY inputs DESC, d.signer",
+            stands()
         );
         let rows = self.client().await?.query(&all, &[&NO_NAME]).await.map_err(err)?;
         let one =

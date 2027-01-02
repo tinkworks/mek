@@ -12,7 +12,7 @@ use std::sync::Arc;
 const PROGRAM: &str = r#"await together({ checks: [{ function: "format" }, { function: "textLint", report: "text" }] });"#;
 
 /// Pull request 6, whose `textLint` has a passed local answer of `laptop`'s. Pull request 5 has the same files: its run, on
-/// the first machine, says what the inputs are.
+/// the first machine, says what the inputs are. `textLint` is to fail there, as a pass of mek's own would confirm the answer.
 async fn with_a_local_answer(plan: Plan) -> (App, Arc<Grouped>, Inputs) {
     let (mut app, machines) = grouped(PROGRAM, plan);
     app.worker.trust = Some(Arc::new(Trusting(true)));
@@ -52,6 +52,19 @@ async fn newest(app: &App, number: u64) -> Vec<mek_runs::Job> {
     run.jobs.into_iter().map(|(job, _)| job).collect()
 }
 
+/// Nothing waits, and no run is left open: one would be resumed at every start.
+async fn all_done(app: &App) {
+    assert_eq!(app.worker.queue.len(), 0);
+    let open: Vec<_> = app.worker.runs.recent(None).await.expect("runs").into_iter().filter(|l| l.run.outcome.is_none()).collect();
+    assert!(open.is_empty(), "{open:?}");
+}
+
+/// The titles of pull request 6's checks of local answers, newest first.
+async fn checks(app: &App) -> Vec<String> {
+    let all = runs(app, 6).await.into_iter().filter(|l| l.run.about.checks().is_some());
+    all.map(|l| crate::pipeline::run_verdict(&l.run).title).collect()
+}
+
 /// Looks at the next job in the queue: whether it is a check of local answers is `local`.
 async fn step(app: &App, local: bool) {
     let job = app.worker.queue.take(false).expect("a job");
@@ -84,8 +97,9 @@ fn push(app: &App, number: u64, at: u8) {
     app.deliver_for("synchronize", number);
 }
 
-/// The first machine is pull request 5's, the second pull request 6's, and the later ones do what had a local answer.
-const WRONG: Plan = |nth, function| Some(if nth > 1 && function == "textLint" { Ending::Failed } else { Ending::Passed });
+/// The first machine is pull request 5's, the second pull request 6's, which does `format` only, and the later ones do what had
+/// a local answer.
+const WRONG: Plan = |_, function| Some(if function == "textLint" { Ending::Failed } else { Ending::Passed });
 
 #[tokio::test]
 async fn a_wrong_local_pass_is_taken_back_and_the_check_says_whose_it_was() {
@@ -115,11 +129,16 @@ async fn a_wrong_local_pass_is_taken_back_and_the_check_says_whose_it_was() {
     push_again(&app, 0x42);
     step(&app, false).await;
     assert!(job_of(&newest(&app, 6).await, "textLint").local_from.is_some());
+    app.work().await;
+    all_done(&app).await;
 }
+
+/// As [`WRONG`], but mek's own run passes.
+const RIGHT: Plan = |nth, function| Some(if nth == 0 && function == "textLint" { Ending::Failed } else { Ending::Passed });
 
 #[tokio::test]
 async fn a_right_local_pass_stays_and_is_checked_once() {
-    let (app, machines, _) = with_a_local_answer(|_, _| Some(Ending::Passed)).await;
+    let (app, machines, _) = with_a_local_answer(RIGHT).await;
     app.work().await;
     assert_eq!(verdicts(&app, &sha(4)), ["Passed"]);
     assert_eq!(ran(&machines)[1..], [vec!["format"], vec!["textLint"]]);
@@ -128,15 +147,17 @@ async fn a_right_local_pass_stays_and_is_checked_once() {
     app.work().await;
     assert_eq!(verdicts(&app, &sha(0x41)), ["Passed"]);
     assert_eq!(ran(&machines).len(), 3);
+    assert_eq!(checks(&app).await, ["Passed"]);
+    all_done(&app).await;
 }
 
 /// A machine that broke, sent no report or was too slow isn't mek's own word about the files.
 #[tokio::test]
 async fn a_broken_run_of_meks_takes_nothing_back() {
     let plans: [Plan; 3] = [
-        |nth, _| Some(if nth > 1 { Ending::Broken } else { Ending::Passed }),
-        |nth, _| (nth <= 1).then_some(Ending::Passed),
-        |nth, _| Some(if nth > 1 { Ending::TimedOut } else { Ending::Passed }),
+        |nth, _| Some([Ending::Failed, Ending::Passed].get(nth).copied().unwrap_or(Ending::Broken)),
+        |nth, _| [Ending::Failed, Ending::Passed].get(nth).copied(),
+        |nth, _| Some([Ending::Failed, Ending::Passed].get(nth).copied().unwrap_or(Ending::TimedOut)),
     ];
     for (n, plan) in plans.into_iter().enumerate() {
         let (app, machines, _) = with_a_local_answer(plan).await;
@@ -144,17 +165,19 @@ async fn a_broken_run_of_meks_takes_nothing_back() {
         assert!(ran(&machines).len() > 2, "plan {n}: mek tried");
         assert_eq!(verdicts(&app, &sha(4)), ["Passed"], "plan {n}");
         assert_eq!(app.worker.runs.disagreements().await, Ok(vec![]), "plan {n}");
-        assert!(runs(&app, 6).await.iter().all(|l| l.run.outcome.is_some()), "plan {n}: nothing is left open");
+        assert_eq!(checks(&app).await, [if n == 2 { "Failed" } else { "Not checked" }], "plan {n}");
+        all_done(&app).await;
     }
 }
 
 /// The job fails once and then passes: the next round has mek's own pass, and the check is green again.
 #[tokio::test]
 async fn a_job_that_isnt_deterministic_ends_green_when_it_passes_again() {
-    let (app, _, _) = with_a_local_answer(|nth, _| Some(if nth == 2 { Ending::Failed } else { Ending::Passed })).await;
+    let (app, _, _) = with_a_local_answer(|nth, _| Some(if nth == 0 || nth == 2 { Ending::Failed } else { Ending::Passed })).await;
     app.work().await;
     assert_eq!(verdicts(&app, &sha(4)), ["Passed", "Running again", "Passed"]);
     assert_eq!(app.worker.runs.disagreements().await, Ok(vec![]), "mek agrees now");
+    all_done(&app).await;
 }
 
 /// A newer push of the same files took the answer too, before mek had checked it: its verdict turns red, the old one's stays.
@@ -166,6 +189,7 @@ async fn a_newer_push_meanwhile_is_judged_again_and_the_old_commit_is_left_alone
     app.work().await;
     assert_eq!(verdicts(&app, &sha(4)), ["Passed"]);
     assert_eq!(verdicts(&app, &sha(0x41)), ["Passed", "Running again", "Failed: textLint (exit code 1)"]);
+    all_done(&app).await;
 }
 
 #[tokio::test]
@@ -178,6 +202,7 @@ async fn a_closed_pull_request_gets_a_red_check_that_says_so() {
     let check = last(&app, "mek", &sha(4));
     assert_eq!(check["conclusion"], "failure");
     assert!(check["output"]["summary"].as_str().is_some_and(|s| s.contains("`laptop`") && s.contains("undoes nothing")), "{check}");
+    all_done(&app).await;
 }
 
 /// Another pull request's own run of the same files fails: that is mek's word about them too.
@@ -185,7 +210,7 @@ async fn a_closed_pull_request_gets_a_red_check_that_says_so() {
 async fn another_pull_requests_failure_takes_the_answer_back() {
     // The check of 6's own answer breaks twice, so only 7's run says no.
     let (app, _, _) = with_a_local_answer(|nth, function| match (nth, function) {
-        (0 | 1, _) | (_, "format") => Some(Ending::Passed),
+        (1, _) | (_, "format") => Some(Ending::Passed),
         (2 | 3, _) => Some(Ending::Broken),
         _ => Some(Ending::Failed),
     })
@@ -196,6 +221,50 @@ async fn another_pull_requests_failure_takes_the_answer_back() {
     app.work().await;
     assert_eq!(verdicts(&app, &sha(0x61)), ["Failed: textLint (exit code 1)"]);
     assert_eq!(verdicts(&app, &sha(4)), ["Passed", "Running again", "Failed: textLint (exit code 1)"]);
+    all_done(&app).await;
+}
+
+/// mek's own run confirmed the answer. One failure later, in another pull request, doesn't make the commit red.
+#[tokio::test]
+async fn a_confirmed_answer_outlives_a_failure_elsewhere() {
+    let plan: Plan = |nth, function| Some(if function == "textLint" && nth != 2 { Ending::Failed } else { Ending::Passed });
+    let (app, _, _) = with_a_local_answer(plan).await;
+    app.work().await;
+    app.github.close(6);
+    push(&app, 7, 0x61);
+    app.work().await;
+    assert_eq!(verdicts(&app, &sha(0x61)), ["Failed: textLint (exit code 1)"]);
+    assert_eq!(verdicts(&app, &sha(4)), ["Passed"]);
+    all_done(&app).await;
+}
+
+/// The key was removed before mek did the job: there is nothing to check any more, and the run for it ends.
+#[tokio::test]
+async fn an_answer_revoked_meanwhile_leaves_no_run_open() {
+    let (app, _, _) = with_a_local_answer(WRONG).await;
+    step(&app, false).await;
+    app.worker.runs.revoke_signers(&[]).await.expect("revoked");
+    app.work().await;
+    assert_eq!(checks(&app).await, ["Not checked"]);
+    all_done(&app).await;
+}
+
+/// A deploy changed mek's tools, or someone the `packages`: the job would have other inputs, so no machine starts.
+#[tokio::test]
+async fn an_answer_for_other_inputs_is_shown_as_not_checked() {
+    use mek_settings::store::{Actor, MemStore as Settings, Scope as At, Store as _, Write};
+    let (mut app, machines, _) = with_a_local_answer(WRONG).await;
+    step(&app, false).await;
+    let settings = Arc::new(Settings::new());
+    let at = At::parse(REPOSITORY).expect("a repository");
+    let write = Write::set(at, mek_settings::Key::Packages, "nasm", Actor::new("owner").expect("an actor"), 1);
+    settings.write(&write.expect("a write")).await.expect("stored");
+    app.worker.packages = Some(Arc::new(crate::packages::SettingsPackages::new(settings)));
+    app.work().await;
+    assert_eq!(ran(&machines).len(), 2);
+    assert_eq!(checks(&app).await, ["Not checked"]);
+    assert_eq!(verdicts(&app, &sha(4)), ["Passed"]);
+    all_done(&app).await;
 }
 
 /// A deploy after the verdict and before the check: the next start goes on with it.
@@ -205,8 +274,10 @@ async fn a_deploy_in_between_resumes_the_check() {
     step(&app, false).await;
     assert!(matches!(app.worker.queue.take(false).expect("the check").kind, Kind::Local(_)), "the queue is lost");
     let App { github, mut worker, .. } = app;
+    let store = worker.runs.clone();
     worker.boot = tokio::sync::OnceCell::new();
     worker.run(std::future::ready(())).await;
     let titles: Vec<_> = github.checks().into_iter().filter(|c| c["name"] == "mek" && c["head_sha"] == sha(4)).collect();
     assert_eq!(titles.last().map(|c| c["output"]["title"].clone()), Some(json!("Failed: textLint (exit code 1)")), "{titles:?}");
+    assert!(store.recent(None).await.expect("runs").iter().all(|l| l.run.outcome.is_some()), "nothing is left open");
 }

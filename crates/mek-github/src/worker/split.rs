@@ -27,6 +27,8 @@ pub(super) struct Part {
     pub(super) fresh: bool,
     /// What the whole group changes.
     pub(super) changed: Vec<String>,
+    /// The inputs its jobs may have; empty: any.
+    pub(super) only: Vec<mek_runs::Inputs>,
 }
 
 /// How long a split may take in all, its retries included, before no further part is judged: it keeps a place that other
@@ -119,8 +121,8 @@ impl<S: Sleeper> Worker<S> {
             repository_id: repository.id,
             line: &line,
             source,
-            part: Part { round, fresh: false, changed: changed.clone() },
-            again: Part { round: second, fresh: true, changed },
+            part: Part { round, fresh: false, changed: changed.clone(), only: Vec::new() },
+            again: Part { round: second, fresh: true, changed, only: Vec::new() },
             jobs: BTreeMap::from([(several, jobs.clone())]),
             jobs_again: BTreeMap::new(),
             until,

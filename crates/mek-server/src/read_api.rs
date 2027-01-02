@@ -232,7 +232,7 @@ fn run_row(run: &Run, times: Times) -> wire::Run {
     let what = match run.about.scope {
         Scope::Main if run.about.is_push() => "main, cache only".to_owned(),
         Scope::Main => "main".to_owned(),
-        Scope::Pull(n) if run.about.checks().is_some() => format!("gh-{n}, local answers checked"),
+        Scope::Pull(n) if run.about.checks().is_some() => format!("gh-{n}, check of local answers"),
         Scope::Pull(n) => format!("gh-{n}"),
         Scope::Group(0) => "merge group".to_owned(),
         Scope::Unpushed(_) => "work not pushed".to_owned(),

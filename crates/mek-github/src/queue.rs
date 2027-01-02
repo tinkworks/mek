@@ -14,6 +14,8 @@ pub(crate) const MAX_WAITING: usize = 300;
 
 /// The most runs of one repository whose local answers are checked at once. They are apart from the repository's share of
 /// places.
+///
+/// [`MAX_WAITING`] of them may wait beside the deliveries: they never take a delivery's place there either.
 const MAX_LOCAL: usize = 2;
 
 /// What to look at. Nothing here says what it looked like when GitHub sent the event.
@@ -133,7 +135,8 @@ impl Queue {
                 *older = job;
             }
         } else {
-            if waiting.jobs.len() >= MAX_WAITING {
+            let local = |job: &Job| matches!(job.kind, Kind::Local(_));
+            if waiting.jobs.iter().filter(|other| local(other) == local(&job)).count() >= MAX_WAITING {
                 return false;
             }
             waiting.jobs.push_back(job);
@@ -244,6 +247,21 @@ mod tests {
         assert_eq!(busy, [pull(1), pull(2), of(Kind::Local(1)), of(Kind::Local(2))]);
         busy.remove(0);
         assert_eq!(queue.take_except(false, &busy, 2), Some(pull(3)), "the checks take none of the pushes' places");
+    }
+
+    /// However many checks of local answers wait, a delivery is taken as before.
+    #[test]
+    fn waiting_checks_of_local_answers_cost_no_delivery() {
+        let of = |kind| Job { repository: crate::fake::repository(), kind, installation: 1 };
+        let pull = |number| of(Kind::Pull(PullJob { number, push_time: None, receipt: 0 }));
+        let max = u64::try_from(MAX_WAITING).expect("small");
+        let queue = Queue::default();
+        for run in 0..i64::try_from(max).expect("small") {
+            assert!(queue.push(of(Kind::Local(run))));
+        }
+        assert!(!queue.push(of(Kind::Local(-1))), "they have a limit of their own");
+        assert!((0..max).all(|number| queue.push(pull(number))));
+        assert!(!queue.push(pull(max)), "the deliveries' limit is as it was");
     }
 
     /// Model (tear-pbt): whatever the order of events and work, each accepted event is followed by a
