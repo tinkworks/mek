@@ -45,6 +45,8 @@ jobs:
             printf 'build:cache --remote_header=x-grotz-key=%s\n' "$GROTZ_KEY"
             printf 'build:cache --remote_header=x-grotz-client=tinkworks/mek/ci\n'
             printf 'build:rbe --remote_executor=grpcs://%s.fly.dev\n' "$GROTZ_APP"
+            printf 'build:rbe --bes_backend=grpcs://%s.fly.dev\n' "$GROTZ_APP"
+            printf 'build:rbe --bes_header=x-grotz-key=%s\n' "$GROTZ_KEY"
           } > user.bazelrc
           echo "config=--config=rbe" >> "$GITHUB_OUTPUT"
       # Bazel downloads through muztazh (tinkworks/muztazh), our cache of the public registries, with a token of this job's
@@ -74,7 +76,10 @@ jobs:
           sudo rm -f /usr/local/bin/swiftc
           # muztazh has its proof. Rules see Bazel's whole environment, and need none for anybody else.
           env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-            bazel test --repository_cache="$HOME/.cache/bazel-repos" ${CONFIG:+"$CONFIG"} --config=clippy //...
+            bazel test --repository_cache="$HOME/.cache/bazel-repos" ${CONFIG:+"$CONFIG"} --config=clippy //... ||
+            status=$?
+          bazel shutdown || true # sends the rest of the build's page, 10 s at most, before the runner goes away
+          exit "${status:-0}"
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fetched.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
