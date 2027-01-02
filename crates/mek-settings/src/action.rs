@@ -36,7 +36,7 @@ use std::sync::Mutex;
 #[cfg(feature = "postgres")]
 pub(crate) mod pg;
 #[cfg(feature = "postgres")]
-pub use pg::PgStore;
+pub use pg::{PgStore, append_request_in};
 
 /// The most entries one read returns.
 pub const MAX_LOG: usize = 100;
@@ -226,7 +226,7 @@ fn irreversible_verb(what: &str) -> bool {
 
 /// Verbs only their domain's store writes, each with the change it records in one transaction or
 /// under one lock: [`Store::append`] refuses them, and so an undo of one (which copies its `what`).
-const RESERVED_PREFIXES: &[&str] = &["trust.", "vouch."];
+const RESERVED_PREFIXES: &[&str] = &["request.", "trust.", "vouch."];
 
 fn reserved_verb(what: &str) -> bool {
     RESERVED_PREFIXES.iter().any(|p| what.starts_with(p))
@@ -235,6 +235,11 @@ fn reserved_verb(what: &str) -> bool {
 /// What [`Store::append`] refuses beyond [`Action::check`]: a verb its own domain's store writes.
 fn check_open(action: &Action) -> Result<(), Refused> {
     if reserved_verb(&action.what) { Err(Refused::Reserved(action.what.clone())) } else { Ok(()) }
+}
+
+/// What the requests' store may append: its own verbs, and no other domain's.
+fn check_request(action: &Action) -> Result<(), Refused> {
+    if action.what.starts_with("request.") { Ok(()) } else { Err(Refused::Reserved(action.what.clone())) }
 }
 
 /// An action to append, checked: a principal, what (a verb such as `settings.set`), on what (a
@@ -491,8 +496,9 @@ pub trait Store: Send + Sync {
     /// with the store's clock read once the action is locked: the check and the append are one, so two
     /// steps on one action never both pass. An action that follows a step this build doesn't know
     /// (written by a newer mek) is not judged: that is an [`AppendError::Store`]. A verb its own
-    /// domain's store writes (`trust.*`, [`crate::trust`]) is refused ([`Refused::Reserved`]), and so is
-    /// any step that follows one, an undo included.
+    /// domain's store writes (`trust.*`, [`crate::trust`]; `request.*`, the requests' store in
+    /// `mek-server`) is refused ([`Refused::Reserved`]), and so is any step that follows one, an undo
+    /// included.
     fn append<'a>(&'a self, action: &'a Action) -> BoxFut<'a, Result<Entry, AppendError>>;
 
     /// Entry `id`, if there is one this build can read. (Unlike [`Store::state`], `get` and `log` skip
@@ -541,8 +547,14 @@ impl MemStore {
         Ok(entry)
     }
 
+    /// `append_now` for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
+    pub fn append_request_now(&self, action: &Action) -> Result<Entry, AppendError> {
+        check_request(action)?;
+        self.append_now(action)
+    }
+
     /// [`Store::get`] without a future.
-    pub(crate) fn get_now(&self, id: u64) -> Option<Entry> {
+    pub fn get_now(&self, id: u64) -> Option<Entry> {
         find(&self.entries(), id).cloned()
     }
 
@@ -886,6 +898,16 @@ mod tests {
         let mut ask = Action::request(alice, "t", Exception::SecretPurge, 1).expect("ok");
         ask.step = Step::Request { exception: Exception::SecretPurge, wait_ms: MAX_WAIT_MS + 1 };
         assert_eq!(store.append(&ask).await, Err(AppendError::Refused(Refused::Invalid(InvalidAction::Wait))));
+    }
+
+    #[test]
+    fn the_requests_store_writes_only_its_own_verbs() {
+        let store = MemStore::new(std::sync::Arc::new(mek_core::clock::Fake::at_unix(1)));
+        let by = Principal::person(Name::new("max").expect("a name"));
+        for (what, ok) in [("request.delete", true), ("trust.set", false), ("vouch.hide", false), ("settings.set", false)] {
+            let action = Action::done(by.clone(), what, "x", "back").expect("an action");
+            assert_eq!(store.append_request_now(&action).is_ok(), ok, "{what}");
+        }
     }
 
     #[tokio::test]

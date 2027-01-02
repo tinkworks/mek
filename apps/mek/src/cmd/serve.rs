@@ -274,20 +274,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         }
         _ => None,
     };
-    let requests = match &tokens {
-        Some(tokens) => {
-            tracing::info!(
-                repositories = ?served,
-                "strangers' requests on /api/repos/*/requests, kept for these repositories of MEK_GITHUB_REPOSITORIES whose tenant MEK_API_TOKENS names"
-            );
-            let api = mek_server::requests::RequestsApi::new(tokens.clone(), crate::backend::requests_store(&a.db)?, clock.clone())
-                .for_repositories(&served);
-            // On Fly, its proxy appends the client's address and then the app's IP to `X-Forwarded-For`;
-            // elsewhere nothing vouches for that header, so the connection's address is the client.
-            Some(if std::env::var_os("FLY_APP_NAME").is_some() { api.behind_proxy() } else { api })
-        }
-        None => None,
-    };
+    let requests = tokens.as_ref().map(|tokens| requests_api(tokens, &a.db, &served, &clock)).transpose()?;
     // One store: what the app keeps for an account, `mek session` reads.
     let windows = crate::backend::sessions_store(&a.db)?;
     let sessions = tokens.as_ref().map(|tokens| mek_server::sessions::SessionsApi::new(tokens.clone(), windows.clone()));
@@ -1274,6 +1261,51 @@ fn access(clock: &mek_core::clock::SharedClock) -> Option<Arc<mek_server::access
     };
     tracing::info!(team = %settings.team, admins = settings.admins.len(), "/, /app/ and /admin/ only for an admin signed in through Cloudflare Access");
     Some(Arc::new(mek_server::access::Access::new(settings, Box::new(source), clock.clone())))
+}
+
+/// Strangers' requests, for the repositories of `served`.
+fn requests_api(
+    tokens: &Arc<mek_server::settings::ApiTokens>,
+    db: &crate::backend::DbArgs,
+    served: &[String],
+    clock: &mek_core::clock::SharedClock,
+) -> anyhow::Result<mek_server::requests::RequestsApi> {
+    tracing::info!(
+        repositories = ?served,
+        "strangers' requests on /api/repos/*/requests, kept for these repositories of MEK_GITHUB_REPOSITORIES whose tenant MEK_API_TOKENS names"
+    );
+    let api = mek_server::requests::RequestsApi::new(tokens.clone(), crate::backend::requests_store(db, clock.clone())?, clock.clone())
+        .for_repositories(served)
+        .take_back_for(take_back_ms(std::env::var("MEK_REQUEST_UNDO_DAYS").ok().as_deref()));
+    // On Fly, its proxy appends the client's address and then the app's IP to `X-Forwarded-For`;
+    // elsewhere nothing vouches for that header, so the connection's address is the client.
+    Ok(if std::env::var_os("FLY_APP_NAME").is_some() { api.behind_proxy() } else { api })
+}
+
+/// How long who deleted strangers' requests can take it back: `MEK_REQUEST_UNDO_DAYS`, 1 to 365 whole days, or 7 days
+/// without it or with a malformed one.
+fn take_back_ms(days: Option<&str>) -> u64 {
+    let Some(days) = days.map(str::trim).filter(|d| !d.is_empty()) else { return mek_server::requests::TAKE_BACK_MS };
+    if let Ok(n @ 1..=365) = days.parse::<u64>() {
+        return n * 24 * 60 * 60 * 1000;
+    }
+    tracing::error!("MEK_REQUEST_UNDO_DAYS isn't 1 to 365 whole days: a deleted request can be taken back for 7 days");
+    mek_server::requests::TAKE_BACK_MS
+}
+
+#[cfg(test)]
+mod take_back_tests {
+    use super::take_back_ms;
+
+    #[test]
+    fn a_deleted_request_can_be_taken_back_for_as_long_as_set() {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        for (set, days) in
+            [(None, 7), (Some(""), 7), (Some(" 1 "), 1), (Some("365"), 365), (Some("0"), 7), (Some("366"), 7), (Some("x"), 7)]
+        {
+            assert_eq!(take_back_ms(set), days * DAY, "{set:?}");
+        }
+    }
 }
 
 #[cfg(test)]

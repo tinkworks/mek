@@ -194,6 +194,12 @@ pub(crate) async fn append_in(tx: &impl GenericClient, clock: &dyn Clock, action
     Ok(Entry { id, at_ms: now_ms, action: action.clone() })
 }
 
+/// `append_in` for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
+pub async fn append_request_in(tx: &impl GenericClient, clock: &dyn Clock, action: &Action) -> Result<Entry, AppendError> {
+    super::check_request(action)?;
+    append_in(tx, clock, action).await
+}
+
 /// Entry `id`, inside the caller's transaction; `None` if there is none this build can read.
 pub(crate) async fn get_in(c: &impl GenericClient, id: u64) -> Result<Option<Entry>, String> {
     let key = i64::try_from(id).map_err(store)?;
