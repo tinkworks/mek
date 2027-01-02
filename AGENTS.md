@@ -67,7 +67,7 @@ in docs/design.md: red main, agents and review, the local daemon, and the forge.
 - Line coverage has a floor (`COVERAGE_FLOOR`, `make coverage`): raise it, never lower it.
 - No `unsafe` outside the crates in "Unsafe boundaries" below (`scripts/check-unsafe.sh`).
 - A number in a doc was measured: say when, where and with which command.
-- App actions and `mek` commands match 1:1 (mek-ux).
+- App actions and `mek` commands match 1:1 (mek-ux), but for commands that work on a checkout, which the app has none of.
 
 ## Layout
 

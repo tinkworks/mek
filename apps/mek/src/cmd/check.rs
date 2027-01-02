@@ -13,9 +13,11 @@ mod tree;
 use anyhow::Context as _;
 use mek_github::local::{Neutral, Planned};
 use mek_server::local_key::{LocalKey, Passed};
-use ran::{Ended, Place, run_job, tools_of};
+use ran::{Ended, Place, kit_of, run_job};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Run the pipeline's checks that answer the same on every machine, and let the push take the answers.
@@ -31,7 +33,8 @@ use std::time::{Duration, Instant};
 /// your key is one it lists, the repository's `trust` setting is `local`, and the push has the same files on the same
 /// main. Main runs every job itself.
 ///
-/// Exit codes: 0 all passed, 1 one failed, 3 an answer wasn't sent, 8 a job couldn't run here.
+/// Exit codes: 0 all passed, 1 one failed, 2 nothing could be checked (such as no pipeline, a conflict with the branch, or
+/// a key that can't be used), 3 an answer wasn't sent, 8 a job couldn't run here or a changed file was left out, 130 stopped.
 #[derive(clap::Args)]
 pub(crate) struct Args {
     /// The pull request to send the answers for. Without it nothing leaves this machine.
@@ -77,15 +80,32 @@ enum Said {
 }
 
 pub(crate) async fn run(a: Args) -> anyhow::Result<ExitCode> {
+    let stopped = Arc::new(AtomicBool::new(false));
     tokio::select! {
         biased;
-        // The jobs are in the terminal's process group, so they were told too. What was made is removed as this drops.
-        _ = tokio::signal::ctrl_c() => Ok(ExitCode::from(130)),
-        done = check(a) => done,
+        // The jobs are in the terminal's process group, so they were told too. Each holds the scratch directory and runs
+        // on a thread that the runtime waits for, so it is removed once they have ended.
+        _ = tokio::signal::ctrl_c() => {
+            stopped.store(true, Ordering::SeqCst);
+            eprintln!("Stopping when the running jobs have ended.");
+            Ok(ExitCode::from(130))
+        }
+        done = check(a, stopped.clone()) => Ok(done.unwrap_or_else(|why| {
+            eprintln!("mek check: {}", mek_cli::Text::block(&format!("{why:#}")).as_str());
+            ExitCode::from(NOTHING_CHECKED)
+        })),
     }
 }
 
-async fn check(a: Args) -> anyhow::Result<ExitCode> {
+/// The exit code when no job could be chosen or started, which is no job's failure.
+const NOTHING_CHECKED: u8 = 2;
+
+/// Prints a line that may have a name from the repository in it.
+fn say(line: &str) {
+    println!("{}", mek_cli::Text::block(line).as_str());
+}
+
+async fn check(a: Args, stopped: Arc<AtomicBool>) -> anyhow::Result<ExitCode> {
     let began = Instant::now();
     let worktree = a.worktree.map_or_else(std::env::current_dir, Ok)?;
     let repository = match a.repo {
@@ -100,9 +120,9 @@ async fn check(a: Args) -> anyhow::Result<ExitCode> {
     };
 
     let tree = tree::Tree::of(&worktree, &repository, a.base.as_deref())?;
-    println!("{}", tree.line());
+    say(&tree.line());
     for left in &tree.left_out {
-        println!("  left out: {left}");
+        say(&format!("  left out: {left}"));
     }
     let planned = mek_github::local::plan(tree.store(), tree.name.clone(), &tree.base, &tree.merge).await.map_err(anyhow::Error::msg)?;
     let Some(planned) = planned else { anyhow::bail!("these files have no mek/pull-request.js, so mek has no jobs to run") };
@@ -117,7 +137,7 @@ async fn check(a: Args) -> anyhow::Result<ExitCode> {
         }
     }
     if !to_run.is_empty() {
-        let place = std::sync::Arc::new(Place::new(&tree)?);
+        let place = Arc::new(Place::new(&tree, stopped)?);
         let (done, mut each) = tokio::sync::mpsc::unbounded_channel();
         for job in to_run {
             let (place, done) = (place.clone(), done.clone());
@@ -129,7 +149,7 @@ async fn check(a: Args) -> anyhow::Result<ExitCode> {
         drop(done);
         while let Some((job, ran)) = each.recv().await {
             let said = match ran {
-                Ok((ran, tools)) => judge(ran, tools, key.as_ref(), &repository, &job, &kept)?,
+                Ok((ran, tools)) => judge(ran, tools, key.as_ref(), &repository, &job, &kept),
                 Err(why) => Said::NotRun(why),
             };
             ended.push(show(job, said));
@@ -139,7 +159,7 @@ async fn check(a: Args) -> anyhow::Result<ExitCode> {
         Some(sender) => send_all(&sender, key.as_ref(), &ended, &tree).await,
         None => None,
     };
-    Ok(finish(&planned, &ended, began.elapsed(), sent))
+    Ok(finish(&planned, &ended, began.elapsed(), sent, tree.left_out.len()))
 }
 
 /// One job's run, and why its tools' answer isn't mek's, if so. The error says why it couldn't run.
@@ -147,21 +167,18 @@ fn one(place: &Place, job: &Neutral) -> Result<(Ended, Option<String>), String> 
     if let Some(why) = &job.refused {
         return Err(why.clone());
     }
-    let tools = tools_of(place, job)?;
-    run_job(place, job).map(|ended| (ended, tools)).map_err(|e| format!("{e:#}"))
+    place.nothing_above()?;
+    let kit = kit_of(place, job)?;
+    let ended = run_job(place, job, &kit).map_err(|e| format!("{e:#}"))?;
+    // Again, as others may write in a shared temporary directory.
+    place.nothing_above()?;
+    Ok((ended, kit.other))
 }
 
 /// What a job's end comes to: a pass on mek's own tools is signed and kept.
-fn judge(
-    ran: Ended,
-    other_tools: Option<String>,
-    key: Option<&LocalKey>,
-    repository: &str,
-    job: &Neutral,
-    kept: &Kept,
-) -> anyhow::Result<Said> {
+fn judge(ran: Ended, other_tools: Option<String>, key: Option<&LocalKey>, repository: &str, job: &Neutral, kept: &Kept) -> Said {
     if !ran.passed {
-        return Ok(Said::Failed { took: ran.took, log: ran.log });
+        return Said::Failed { took: ran.took, log: ran.log };
     }
     let receipt = match (other_tools, key) {
         (Some(why), _) => Err(why),
@@ -175,17 +192,15 @@ fn judge(
                 elapsed_ns: u64::try_from(ran.took.as_nanos()).unwrap_or(u64::MAX),
                 log: mek_cli::daemon::sha256(ran.log.as_bytes()),
             };
-            let receipt = key.receipt(&passed).map_err(anyhow::Error::msg)?;
-            kept.keep(job, &receipt);
-            Ok(receipt)
+            key.receipt(&passed).inspect(|receipt| kept.keep(job, receipt))
         }
     };
-    Ok(Said::Passed { took: ran.took, receipt })
+    Said::Passed { took: ran.took, receipt }
 }
 
 /// Prints a job's line as it ends.
 fn show(job: Neutral, said: Said) -> (Neutral, Said) {
-    println!("{}", line(&job.name, &said));
+    say(&line(&job.name, &said));
     (job, said)
 }
 
@@ -194,7 +209,9 @@ fn line(name: &str, said: &Said) -> String {
     let name = name.as_str();
     match said {
         Said::Passed { took, receipt: Ok(_) } => format!("  passed   {name}  {}", secs(*took)),
-        Said::Passed { took, receipt: Err(why) } => format!("  passed   {name}  {} (not signed: {why})", secs(*took)),
+        Said::Passed { took, receipt: Err(why) } => {
+            format!("  passed   {name}  {} (not signed: {})", secs(*took), mek_cli::Text::line(why).as_str())
+        }
         Said::Reused { ago, .. } => format!("  reused   {name}  passed on the same files {} ago", span(*ago)),
         Said::Failed { took, .. } => format!("  failed   {name}  {}", secs(*took)),
         Said::NotRun(why) => format!("  not run  {name}  {}", mek_cli::Text::line(why).as_str()),
@@ -206,7 +223,7 @@ const SHOWN_LINES: usize = 40;
 const SHOWN_BYTES: usize = 8 << 10;
 
 /// What is said after the jobs' lines, and the exit code.
-fn finish(planned: &Planned, ended: &[(Neutral, Said)], took: Duration, sent: Option<Result<String, String>>) -> ExitCode {
+fn finish(planned: &Planned, ended: &[(Neutral, Said)], took: Duration, sent: Option<Result<String, String>>, left_out: usize) -> ExitCode {
     for (job, said) in ended {
         if let Said::Failed { log, .. } = said {
             let (end, cut) = mek_cli::Text::block(log).tail(Some(SHOWN_LINES), SHOWN_BYTES);
@@ -225,25 +242,28 @@ fn finish(planned: &Planned, ended: &[(Neutral, Said)], took: Duration, sent: Op
         println!("Left to mek: {}.", names(&planned.elsewhere));
     }
     println!("{}", tally(ended, took));
+    if left_out > 0 {
+        println!("Not all of the change was checked: {left_out} changed {} left out.", if left_out == 1 { "file is" } else { "files are" });
+    }
     let unsent = match sent {
         Some(Ok(said)) => {
-            println!("{said}");
+            say(&said);
             false
         }
         Some(Err(why)) => {
-            println!("Not sent: {why}");
+            say(&format!("Not sent: {why}"));
             true
         }
         None => false,
     };
-    ExitCode::from(exit(planned, ended, unsent))
+    ExitCode::from(exit(planned, ended, unsent, left_out > 0))
 }
 
 /// Green means that all of it passed (docs/cli.md).
-fn exit(planned: &Planned, ended: &[(Neutral, Said)], unsent: bool) -> u8 {
+fn exit(planned: &Planned, ended: &[(Neutral, Said)], unsent: bool, left_out: bool) -> u8 {
     if ended.iter().any(|(_, said)| matches!(said, Said::Failed { .. })) {
         1
-    } else if planned.broken.is_some() || ended.iter().any(|(_, said)| matches!(said, Said::NotRun(_))) {
+    } else if left_out || planned.broken.is_some() || ended.iter().any(|(_, said)| matches!(said, Said::NotRun(_))) {
         8
     } else if unsent {
         3
@@ -402,6 +422,7 @@ mod tests {
             (Said::Passed { took, receipt: Ok(vec![1]) }, "  passed   format  1.2s"),
             (Said::Passed { took, receipt: Err("no signing key".to_owned()) }, "  passed   format  1.2s (not signed: no signing key)"),
             (Said::Reused { receipt: vec![1], ago: Duration::from_mins(12) }, "  reused   format  passed on the same files 12m ago"),
+            (Said::Passed { took, receipt: Err("typos 1.\u{1b}[31m0".to_owned()) }, "  passed   format  1.2s (not signed: typos 1.0)"),
             (Said::Failed { took, log: String::new() }, "  failed   format  1.2s"),
             (Said::NotRun("needs typos 1.53.0\u{1b}[31m".to_owned()), "  not run  format  needs typos 1.53.0"),
         ];
@@ -417,13 +438,14 @@ mod tests {
         let failed = || (job("textLint"), Said::Failed { took: Duration::ZERO, log: String::new() });
         let not_run = || (job("shellLint"), Said::NotRun("no shfmt".to_owned()));
         let planned = Planned::default();
-        assert_eq!(exit(&planned, &[], false), 0);
-        assert_eq!(exit(&planned, &[passed()], false), 0);
-        assert_eq!(exit(&planned, &[passed()], true), 3);
-        assert_eq!(exit(&planned, &[passed(), not_run()], true), 8);
-        assert_eq!(exit(&planned, &[passed(), not_run(), failed()], true), 1);
+        assert_eq!(exit(&planned, &[], false, false), 0);
+        assert_eq!(exit(&planned, &[passed()], false, false), 0);
+        assert_eq!(exit(&planned, &[passed()], true, false), 3);
+        assert_eq!(exit(&planned, &[passed(), not_run()], true, false), 8);
+        assert_eq!(exit(&planned, &[passed(), not_run(), failed()], true, false), 1);
+        assert_eq!(exit(&planned, &[passed()], false, true), 8, "a changed file was left out");
         let broken = Planned { broken: Some("TypeError".to_owned()), ..Planned::default() };
-        assert_eq!(exit(&broken, &[passed()], false), 8);
+        assert_eq!(exit(&broken, &[passed()], false, false), 8);
         assert_eq!(tally(&[passed(), not_run(), failed()], Duration::from_secs(3)), "1 failed, 1 not run, 1 passed in 3.0s.");
     }
 }

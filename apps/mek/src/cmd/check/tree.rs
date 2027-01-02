@@ -7,6 +7,7 @@ use mek_git::overlay::{Edit, Overlay};
 use mek_git::{Name, Store};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 /// A directory of this run's own, which only this user can open, removed on drop.
 pub(super) struct Scratch(PathBuf);
@@ -39,7 +40,7 @@ impl Drop for Scratch {
 pub(super) struct Tree {
     // Before `scratch`, which it is in.
     overlay: Overlay,
-    pub(super) scratch: Scratch,
+    pub(super) scratch: Arc<Scratch>,
     pub(super) name: Name,
     /// The commit the change is merged into, and what the user calls it.
     pub(super) base: String,
@@ -47,7 +48,7 @@ pub(super) struct Tree {
     pub(super) merge: String,
     changed: usize,
     untracked: usize,
-    /// Changed files that aren't in it, each with the reason.
+    /// Changed files that aren't in it, each with the reason, fit for a terminal.
     pub(super) left_out: Vec<String>,
 }
 
@@ -59,7 +60,7 @@ impl Tree {
         let (onto, base) = target(&worktree, base)?;
         let scan = scan(&worktree)?;
 
-        let scratch = Scratch::new()?;
+        let scratch = Arc::new(Scratch::new()?);
         let store = Store::new(scratch.path().join("git"));
         let bare = store.path(&name);
         std::fs::create_dir_all(&bare).with_context(|| format!("making {}", bare.display()))?;
@@ -84,7 +85,7 @@ impl Tree {
         let Some(merge) = overlay.merge(&base, &change)? else {
             bail!("your files conflict with {onto}: mek can't test them until they merge");
         };
-        let left_out = scan.skipped.into_iter().map(|file| format!("{} ({})", file.path, file.reason)).collect();
+        let left_out = scan.skipped.into_iter().map(|file| format!("{} ({})", one_line(&file.path), one_line(&file.reason))).collect();
         Ok(Tree { overlay, scratch, name, base, onto, merge, changed: edits.len(), untracked: scan.untracked, left_out })
     }
 
@@ -110,6 +111,11 @@ impl Tree {
         std::fs::remove_file(&archive)?;
         Ok(())
     }
+}
+
+/// A name from the repository, fit for a terminal.
+fn one_line(raw: &str) -> String {
+    mek_cli::Text::line(raw).as_str().to_owned()
 }
 
 /// The commit a change goes to, with its name: `given`, else the remote's default branch.
@@ -145,6 +151,6 @@ pub(super) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 #[expect(clippy::disallowed_methods, reason = "git, tar and the lint tools are what this command is for: a few of each")]
-pub(super) fn process(program: &str) -> Command {
+pub(super) fn process(program: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(program)
 }
