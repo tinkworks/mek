@@ -2495,9 +2495,10 @@ async fn mek_job_takes_nothing_of_a_broken_or_hostile_set() {
     }
     // Whole parts, as their manifest says, that hold what no set may: links, a path out of it, a file written through a
     // link, and a file that is no dependency's. The last has more in it than the manifest says.
-    let pack = "COPYFILE_DISABLE=1 tar -P -cf ../new.tar";
+    // In the format our own packing writes: GNU's tar has another by default, which is refused before what is in it.
+    let pack = "COPYFILE_DISABLE=1 tar --format=pax -P -cf ../new.tar";
     let escape = format!(
-        "ln -s '{}' target/l; {pack} *; rm target/l; mkdir target/l; echo x > target/l/escaped; tar -rf ../new.tar target/l/escaped",
+        "ln -s '{}' target/l; {pack} *; rm target/l; mkdir target/l; echo x > target/l/escaped; COPYFILE_DISABLE=1 tar --format=pax -rf ../new.tar target/l/escaped",
         jobs.scratch.path().display()
     );
     for (id, plant, more, why) in [
@@ -2507,7 +2508,12 @@ async fn mek_job_takes_nothing_of_a_broken_or_hostile_set() {
         ("cccccc09", format!("echo x > ../escaped; {pack} * ../escaped; rm ../escaped"), 0, "isn't a path in target/"),
         ("cccccc10", escape, 0, "is a link or no file"),
         ("cccccc11", format!("{pack} *"), 512, "more than it may"),
-        ("cccccc12", format!("echo x > target/x; {pack} *; tar -rf ../new.tar target/x"), 0, "is in it twice"),
+        (
+            "cccccc12",
+            format!("echo x > target/x; {pack} *; COPYFILE_DISABLE=1 tar --format=pax -rf ../new.tar target/x"),
+            0,
+            "is in it twice",
+        ),
     ] {
         std::fs::write(jobs.scratch.join("part.zst"), &part).expect("a part");
         jobs.shell(&format!(
