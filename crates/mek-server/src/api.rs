@@ -268,7 +268,7 @@ fn compression() -> CompressionLayer<impl Predicate> {
 /// - `POST /api/v1/box/runs` starts a box run over the daemon's change and `GET /api/v1/box/runs/{id}/log` follows
 ///   it, only when `MEK_DAEMON_TOKEN` and `MEK_BOXES` are set and mek has machines (`boxes`)
 /// - `POST /daemon/local/{owner}/{repo}/pulls/{number}` takes a job's answer from the owner's machine as a
-///   signed check receipt, only when `MEK_DAEMON_TOKEN` and `MEK_LOCAL_SIGNERS` are set and there is a run store
+///   signed check receipt, and `GET /daemon/local/{owner}/{repo}/keys/{key}` says whether one would count, only when `MEK_DAEMON_TOKEN` and `MEK_LOCAL_SIGNERS` are set and there is a run store
 /// - `/api/owners/{owner}/settings...` and `/api/repos/{owner}/{repo}/settings...` read and change
 ///   the settings stored for a tenant and a repository, only when `MEK_API_TOKENS` is set
 /// - `/api/owners/{owner}/limits...` read and change a tenant's monthly spending limits, for a person who maintains
@@ -362,7 +362,9 @@ pub fn router(state: AppState) -> Router {
             .route("/daemon/blobs/{hash}", post(daemon::put_blob))
             .route("/daemon/changes", post(daemon::change));
         if state.0.local.is_some() {
-            app = app.route("/daemon/local/{owner}/{repo}/pulls/{number}", post(crate::local::report));
+            app = app
+                .route("/daemon/local/{owner}/{repo}/keys/{key}", get(crate::local::terms))
+                .route("/daemon/local/{owner}/{repo}/pulls/{number}", post(crate::local::report));
         }
         if state.0.provenance.is_some() {
             app = app

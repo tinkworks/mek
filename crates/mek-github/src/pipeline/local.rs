@@ -12,6 +12,7 @@ use super::{
     workspace_manifests,
 };
 use crate::mirrored::Mirror;
+use mek_core::packages::Package;
 use mek_runs::JobId;
 use psychoscript::HostValue;
 use serde_json::{Map, Value, json};
@@ -70,17 +71,29 @@ fn pinned(name: &'static str) -> Result<Need, String> {
     found.map(|version| Need::Tool { name, version }).ok_or_else(|| format!("mek pins no version of {name}"))
 }
 
+/// Names what this mek's tools come from: two meks with the same one give a job the same inputs.
+#[must_use]
+pub fn tools() -> String {
+    format!("{}/{}", super::MEK_VERSION, super::machine_tools())
+}
+
 /// What the pipeline of the commit `merge` calls for, `merge` being the change's merge into `base`. Both are in the
-/// repository `name` of `store`. `None`: it has no pipeline.
+/// repository `name` of `store`, whose `packages` setting is `packages`. `None`: it has no pipeline.
 ///
 /// # Errors
 /// git couldn't read the files, or the pipeline isn't text that mek runs.
-pub async fn plan(store: mek_git::Store, name: mek_git::Name, base: &str, merge: &str) -> Result<Option<Planned>, String> {
+pub async fn plan(
+    store: mek_git::Store,
+    name: mek_git::Name,
+    base: &str,
+    merge: &str,
+    packages: Option<&[&'static Package]>,
+) -> Result<Option<Planned>, String> {
     let sha = |id: &str| mek_runs::Commit::new(id).map(|id| Sha::of(&id)).ok_or_else(|| format!("{id:.80} isn't a commit's id"));
     let files = Files { mirror: Mirror::new(Arc::new(store), name), base: sha(base)?, merge: sha(merge)? };
     let Some(source) = files.text(FILE, MAX_SOURCE).await? else { return Ok(None) };
     let entries = files.mirror.tree(&files.merge).await.map_err(|e| e.to_string())?;
-    let mut calls = Calls { files: &files, entries, values: Vec::new(), planned: Planned::default() };
+    let mut calls = Calls { files: &files, facts: neutral_facts(packages), entries, values: Vec::new(), planned: Planned::default() };
     calls.run(&source).await;
     Ok(Some(calls.planned))
 }
@@ -107,6 +120,8 @@ impl Files {
 /// The program's calls so far. A job's id is its place in `values`, which has what the program gets for it.
 struct Calls<'a> {
     files: &'a Files,
+    /// What the answers depend on beside the files.
+    facts: Vec<(String, String)>,
     entries: Vec<TreeEntry>,
     values: Vec<Value>,
     planned: Planned,
@@ -233,9 +248,7 @@ impl Calls<'_> {
             self.entries.clone()
         };
         let files: Vec<(String, Kind, String)> = entries.iter().map(|e| (e.path.clone(), e.kind, e.sha.clone())).collect();
-        // The `packages` setting is on mek's server, and this is its default: where a repository has set it, the
-        // inputs differ and no job takes the answer.
-        let inputs = digest(function, args, &neutral_facts(None), &files).digest();
+        let inputs = digest(function, args, &self.facts, &files).digest();
         let (needs, refused) = match self.needs(function, args, &workspace).await {
             Ok(needs) => (needs, self.folded()),
             Err(why) => (Vec::new(), Some(why)),

@@ -3123,6 +3123,14 @@ fn mek_check_runs_the_programs_it_asked() {
     let (code, said) = check(&s, &[]);
     assert!(code == Some(0) && said.contains("(not signed: gofmt 1.20.1, mek has "), "{said}");
 
+    // A stand-in that can't choose its program in an empty home isn't a missing program.
+    stand_in(&s, "gofmt", "exit 0");
+    pipeline("await textLint({ tools: ['typos'] });");
+    stand_in(&s, "typos", "echo 'no version is set' >&2; exit 126");
+    let (code, said) = check(&s, &[]);
+    assert!(code == Some(8) && said.contains("bin/typos is here but `typos --version` fails") && !said.contains("needs typos"), "{said}");
+    pipeline("await goFormat();");
+
     // Without gofmt the job isn't run, which is no failure.
     std::fs::remove_file(s.join("bin/gofmt")).expect("remove");
     let bin = s.join("bin").display().to_string();
@@ -3158,6 +3166,27 @@ fn mek_check_says_what_it_couldnt_check() {
     git(&work, &["rm", "-q", "--cached", "--", hostile]);
     std::fs::remove_file(work.join(hostile)).expect("remove");
 
+    // A submodule whose own files changed is no change of this repository; one at another commit is.
+    let sub = work.join("sub");
+    std::fs::create_dir(&sub).expect("dir");
+    git(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("b"), "b\n").expect("write");
+    git(&sub, &["add", "."]);
+    let commit = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qam", "b"];
+    git(&sub, &commit);
+    git(&work, &["-c", "advice.addEmbeddedRepo=false", "add", "sub"]);
+    git(&work, &["commit", "-qm", "a submodule"]);
+    git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    std::fs::write(sub.join("b"), "c\n").expect("write");
+    let (code, said) = check(&s, &[]);
+    assert!(code == Some(0) && !said.contains("left out"), "{said}");
+    git(&sub, &commit);
+    let (code, said) = check(&s, &[]);
+    assert!(code == Some(8) && said.contains("left out: sub (not a regular file"), "{said}");
+    git(&work, &["add", "sub"]);
+    git(&work, &["commit", "-qm", "the submodule's next commit"]);
+    git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
     // The branch changed the same line.
     std::fs::write(work.join("a.md"), "theirs\n").expect("write");
     git(&work, &["commit", "-qam", "theirs"]);
@@ -3174,36 +3203,184 @@ fn mek_check_says_what_it_couldnt_check() {
     assert_eq!(std::fs::read_dir(s.join("tmp")).expect("read").count(), 0);
 }
 
+/// Starts `mek check`, whose tool writes to the pipe `began`, and presses Ctrl+C once it did: returns when mek said that it
+/// stops.
+#[cfg(unix)]
+fn check_and_stop(s: &mek_testkit::Scratch) -> std::process::Child {
+    use std::io::BufRead as _;
+    let piped = std::process::Stdio::piped;
+    let mut mek = check_command(s, &["--fresh"]).stdout(std::process::Stdio::null()).stderr(piped()).spawn().expect("spawn");
+    assert_eq!(std::fs::read_to_string(s.join("began")).expect("the tool began"), "began\n");
+    press(&mek);
+    let stderr = std::io::BufReader::new(mek.stderr.take().expect("piped"));
+    assert!(stderr.lines().map_while(Result::ok).any(|line| line.contains("Stopping")), "mek said that it waits");
+    mek
+}
+
+/// Ctrl+C for mek alone, which tells its tools.
+#[cfg(unix)]
+fn press(mek: &std::process::Child) {
+    assert!(std::process::Command::new("kill").args(["-INT", &mek.id().to_string()]).status().expect("kill").success());
+}
+
 /// Stopped, `mek check` removes its copy of the files only once the tool that reads them has ended.
 #[cfg(unix)]
 #[test]
 fn mek_check_waits_for_its_tools_when_stopped() {
-    use std::io::BufRead as _;
     let s = check_repo("e2e-check-stopped");
+    let work = s.join("work");
     std::fs::create_dir_all(s.join("tmp")).expect("dir");
     // Pipes, which the tool opens in turn: it runs from the first until the test writes to the second.
-    let (began, go) = (s.join("began"), s.join("go"));
+    let (began, go, end) = (s.join("began"), s.join("go"), s.join("end"));
     for pipe in [&began, &go] {
         assert!(std::process::Command::new("mkfifo").arg(pipe).status().expect("mkfifo").success());
     }
-    let pins = repo_file("ci/tools.txt");
-    let pin = pins.lines().find(|l| l.split_whitespace().next() == Some("typos")).expect("a pin");
-    let version = pin.split_whitespace().nth(1).expect("a version");
-    let (began_at, go_at, end) = (began.display(), go.display(), s.join("end"));
-    let does = format!("echo began > '{began_at}'; read -r _ < '{go_at}'; cat a.md > '{}'", end.display());
-    stand_in(&s, "typos", &format!("if [ \"$1\" = --version ]; then echo 'typos {version}'; exit 0; fi\n{does}"));
-    let mut mek = check_command(&s, &[]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().expect("spawn");
-    assert_eq!(std::fs::read_to_string(&began).expect("the tool began"), "began\n");
-    // Only mek is told, so that the tool goes on.
-    let told = std::process::Command::new("kill").args(["-INT", &mek.id().to_string()]).status().expect("kill");
-    assert!(told.success());
-    let stderr = std::io::BufReader::new(mek.stderr.take().expect("piped"));
-    let stopping = stderr.lines().map_while(Result::ok).any(|line| line.contains("Stopping"));
-    assert!(stopping, "mek said that it waits");
+    // It goes on after a Ctrl+C that asks it to end.
+    let does = format!("trap '' INT; echo began > '{}'; read -r _ < '{}'; cat a.md > '{}'", began.display(), go.display(), end.display());
+    let tool = |name: &str, version: &str| {
+        stand_in(&s, name, &format!("if [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\n{does}"));
+    };
+    let gone = || assert_eq!(std::fs::read_dir(s.join("tmp")).expect("read").count(), 0);
+    std::fs::write(work.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.101.0\"\n").expect("write");
+    std::fs::write(work.join("mek/pull-request.js"), "await format({ files: ['a.rs'] });").expect("write");
+    git(&work, &["add", "."]);
+    stand_in(&s, "rustup", &format!("echo '{}'", s.join("bin/toolchain/rustfmt").display()));
+    stand_in(&s, "toolchain/rustc", "echo 'rustc 1.101.0 (4fe83d837 2026-12-22)'");
+    stand_in(&s, "toolchain/cargo", "echo 'cargo 1.101.0 (1234567 2026-12-20)'");
+    tool("toolchain/rustfmt", "rustfmt 1.12.0-stable (4fe83d837d 2026-12-22)");
+
+    let mut mek = check_and_stop(&s);
     std::fs::write(&go, "go\n").expect("write");
     assert_eq!(mek.wait().expect("wait").code(), Some(130));
     assert_eq!(std::fs::read_to_string(&end).expect("the tool's end"), "the text\n", "the files were there to the end");
+    gone();
+    std::fs::remove_file(&end).expect("remove");
+
+    // A second Ctrl+C ends the tool at once, though it waits for a line that never comes.
+    let mut mek = check_and_stop(&s);
+    press(&mek);
+    assert_eq!(mek.wait().expect("wait").code(), Some(130));
+    assert!(!end.exists(), "the tool never got to its end");
+    gone();
+
+    // So does closing the terminal, which tells mek alone.
+    let mut mek = check_command(&s, &["--fresh"]).stdout(std::process::Stdio::null()).spawn().expect("spawn");
+    assert_eq!(std::fs::read_to_string(&began).expect("the tool began"), "began\n");
+    assert!(std::process::Command::new("kill").args(["-HUP", &mek.id().to_string()]).status().expect("kill").success());
+    assert_eq!(mek.wait().expect("wait").code(), Some(129));
+    assert!(!end.exists(), "the tool never got to its end");
+    gone();
+
+    // `mek tool` ends at the first, and no tool it started outlives it.
+    let pins = repo_file("ci/tools.txt");
+    let pin = pins.lines().find(|l| l.split_whitespace().next() == Some("typos")).expect("a pin");
+    tool("typos", pin.split_whitespace().nth(1).expect("a version"));
+    std::fs::write(work.join("mek/pull-request.js"), "await textLint({ tools: ['typos'] });").expect("write");
+    let mut mek = check_and_stop(&s);
+    assert_eq!(mek.wait().expect("wait").code(), Some(130));
+    assert!(!end.exists(), "the tool never got to its end");
+    gone();
+
+    // While git prepares the files, Ctrl+C ends git too: that is no failed check.
+    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH")).map(|dir| dir.join("git")).find(|git| git.is_file());
+    let real = real.expect("git").display().to_string();
+    stand_in(&s, "git", &format!("if [ \"$1\" = init ]; then kill -INT $PPID; exit 130; fi\nexec '{real}' \"$@\""));
+    let (code, said) = check(&s, &[]);
+    assert!(code == Some(130) && !said.contains("mek check:"), "{said}");
     assert_eq!(std::fs::read_dir(s.join("tmp")).expect("read").count(), 0);
+}
+
+/// The pull request of the branch that HEAD is pushed to, as GitHub has it, and no other's. Then the remote's main moves: no
+/// push would take an answer now.
+#[cfg(unix)]
+async fn checks_the_pull_of_the_branch(s: &mek_testkit::Scratch, server: &str, base: &str) {
+    let github = mek_cli::fake::FakeServer::start(|request, _| {
+        // Open in o/r: a pull request from each of these branches, and what it goes to.
+        let open = [(7, "main", "main"), (6, "part-0", "main"), (8, "part-1", "part-0"), (9, "patch-1", "main"), (4, "lone", "dev")];
+        let asked = open.iter().find(|(_, head, _)| request.path.contains(&format!("head=o%3A{head}&")));
+        let repo = serde_json::json!({"full_name": "o/r", "default_branch": "main"});
+        let pulls: Vec<_> = asked
+            .iter()
+            .map(|(number, head, base)| {
+                serde_json::json!({
+                    "number": number, "state": "open", "title": format!("From {head}\u{1b}[31m"),
+                    "head": {"sha": "ab".repeat(20), "ref": head, "repo": repo}, "base": {"ref": base, "repo": repo},
+                })
+            })
+            .collect();
+        mek_cli::fake::Reply::json(&serde_json::json!(pulls))
+    })
+    .await;
+    let work = s.join("work");
+    let url = |repository: &str| format!("http://{}/{repository}.git", github.address);
+    let find = |extra: &[&str]| {
+        let out = check_command(s, &[&["--server", server, "--pr"], extra].concat())
+            .env("GH_HOST", &github.address)
+            .env("GH_ENTERPRISE_TOKEN", "secret")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GH_REPO")
+            .output()
+            .expect("run mek check");
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    git(&work, &["remote", "add", "origin", &url("o/r")]);
+    let (code, said) = find(&[]);
+    assert!(code == Some(0) && said.contains("For #7: From main\n") && said.contains("Sent 1 answer for #7"), "{said}");
+
+    // A branch made from another's follows it, and is pushed under its own name.
+    git(&work, &["update-ref", "refs/remotes/origin/part-1", "HEAD"]);
+    git(&work, &["checkout", "-q", "-b", "part-2", "origin/part-1"]);
+    let (code, said) = find(&[]);
+    assert!(code == Some(2) && said.contains("part-2 has no open pull request in o/r") && !said.contains("#8"), "{said}");
+
+    // One that goes to another branch than the files were merged with.
+    git(&work, &["checkout", "-q", "-b", "part-1", "origin/part-1"]);
+    let (code, said) = find(&[]);
+    assert!(
+        code == Some(3) && said.contains("#8 goes to part-0, and these files are merged with origin/main") && !said.contains("passed"),
+        "{said}"
+    );
+    git(&work, &["update-ref", "refs/remotes/origin/part-0", base]);
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "main moved"]);
+    git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    // A receipt is for one pull request: those sent for #7 don't do.
+    let (code, said) = find(&["--base", "origin/part-0", "--fresh"]);
+    assert!(code == Some(0) && said.contains("Sent 1 answer for #8"), "{said}");
+    git(&work, &["update-ref", "refs/remotes/origin/main", base]);
+
+    // One that goes to a branch without a pull request: mek runs nothing for it.
+    git(&work, &["update-ref", "refs/remotes/origin/dev", base]);
+    git(&work, &["checkout", "-q", "-b", "lone"]);
+    let (code, said) = find(&["--base", "origin/dev"]);
+    assert!(code == Some(3) && said.contains("#4 goes to dev, which is neither") && !said.contains("Sent"), "{said}");
+
+    // `gh pr checkout` of a fork's: it follows the pull request's ref, or the fork by its URL. #9 is somebody else's.
+    let elsewhere = |want: &str| {
+        let (code, said) = find(&[]);
+        assert!(code == Some(2) && said.contains(want) && said.contains("--pr N") && !said.contains("#9"), "{said}");
+    };
+    git(&work, &["checkout", "-q", "-b", "patch-1"]);
+    git(&work, &["config", "branch.patch-1.remote", "origin"]);
+    git(&work, &["config", "branch.patch-1.merge", "refs/pull/5/head"]);
+    elsewhere("follows no branch of the remote");
+    git(&work, &["config", "branch.patch-1.remote", &url("them/r")]);
+    git(&work, &["config", "branch.patch-1.pushRemote", &url("them/r")]);
+    git(&work, &["config", "branch.patch-1.merge", "refs/heads/patch-1"]);
+    elsewhere("pushes don't go to o/r");
+
+    // A fork as `origin`, with the repository as `upstream`.
+    git(&work, &["config", "--remove-section", "branch.patch-1"]);
+    git(&work, &["remote", "set-url", "origin", &url("me/r")]);
+    git(&work, &["remote", "add", "upstream", &url("o/r")]);
+    elsewhere("pushes don't go to o/r");
+    git(&work, &["checkout", "-q", "main"]);
+    git(&work, &["remote", "remove", "upstream"]);
+
+    git(&work, &["remote", "set-url", "origin", work.to_str().expect("UTF-8")]);
+    let (code, said) = check(s, &["--pr", "7", "--server", server]);
+    assert!(code == Some(3) && said.contains("as origin/main has moved since you fetched it"), "{said}");
+    git(&work, &["remote", "remove", "origin"]);
+    git(&work, &["update-ref", "refs/remotes/origin/main", base]);
 }
 
 /// `mek check` from a change to the job that takes its answer: the first run does the work, signs it and sends it, the next
@@ -3234,7 +3411,17 @@ async fn mek_check_sends_what_passed_and_reuses_it() {
         clock.clone(),
     );
     let signers = mek_server::local::LocalIntake::parse_signers(&public).expect("a signer");
-    let local = mek_server::local::LocalIntake::new(signers, runs.clone());
+    let settings = Arc::new(mek_settings::store::MemStore::new());
+    let set = async |key, value: &str| {
+        let on = mek_settings::store::Scope::repository("o", "r").expect("a repository");
+        let actor = mek_settings::store::Actor::new("owner").expect("an actor");
+        let write = mek_settings::store::Write::set(on, key, value, actor, 1).expect("a write");
+        mek_settings::store::Store::write(&*settings, &write).await.expect("stored");
+    };
+    let local = mek_server::local::LocalIntake::new(signers, runs.clone()).with_settings(
+        Arc::new(mek_github::trust::SettingsTrust::new(settings.clone())),
+        mek_github::packages::SettingsPackages::new(settings.clone()),
+    );
     let state = AppState::new(Config { daemon: Some(daemon), local: Some(local), ..Config::default() });
     let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
     let server = srv.url("http", "");
@@ -3256,6 +3443,14 @@ async fn mek_check_sends_what_passed_and_reuses_it() {
     let (code, said) = check(&s, &[]);
     assert!(code == Some(2) && said.contains("chmod 600"), "a key that others can read: {said}");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    // Answers that wouldn't count: mek is asked first, and no job runs.
+    let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
+    assert!(code == Some(3) && said.contains("Nothing run: an answer for #7 wouldn't count, as the repository's `trust`"), "{said}");
+    assert!(!said.contains("passed"), "{said}");
+    set(mek_settings::Key::Trust, "local").await;
+    // The inputs are those of jobs that see these packages.
+    set(mek_settings::Key::Packages, "nasm").await;
     let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
     assert_eq!(code, Some(0), "{said}");
     assert!(said.contains("2 passed in") && said.contains("Sent 2 answers for #7"), "{said}");
@@ -3267,8 +3462,9 @@ async fn mek_check_sends_what_passed_and_reuses_it() {
     let head = git(&s.join("work"), &["rev-parse", "HEAD"]);
     let base = git(&s.join("work"), &["rev-parse", "origin/main"]);
     let remote = s.join("work");
+    let packages = mek_core::packages::parse("nasm");
     store.fetch(&mek_core::clock::System, &name, remote.to_str().expect("UTF-8"), None).expect("mirror");
-    let planned = mek_github::local::plan(store, name, &base, &head).await.expect("planned").expect("a pipeline");
+    let planned = mek_github::local::plan(store, name, &base, &head, packages.as_deref()).await.expect("planned").expect("a pipeline");
     for job in &planned.jobs {
         let inputs = mek_runs::Inputs::from_digest(job.inputs);
         let call = mek_runs::Call::new(&job.function, serde_json::Value::Null, true, Some(inputs)).expect("a call").trusting_local();
@@ -3291,11 +3487,13 @@ async fn mek_check_sends_what_passed_and_reuses_it() {
     let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
     assert!(code == Some(0) && said.contains("(not signed: typos 0.") && said.contains("Sent 1 answer "), "{said}");
 
+    checks_the_pull_of_the_branch(&s, &server, &base).await;
+
     // A server that lists another key, and nothing left behind in the worktree or in the temporary directory.
     std::fs::write(&key, ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a key").as_ref())
         .expect("write");
     let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
-    assert!(code == Some(3) && said.contains("Not sent: mek doesn't list your key in MEK_LOCAL_SIGNERS"), "{said}");
+    assert!(code == Some(3) && said.contains("wouldn't count, as mek doesn't list your key in MEK_LOCAL_SIGNERS"), "{said}");
     assert_eq!(git(&s.join("work"), &["status", "--porcelain"]), "M a.md\n?? secret");
     assert_eq!(std::fs::read_dir(s.join("tmp")).expect("read").count(), 0);
 }

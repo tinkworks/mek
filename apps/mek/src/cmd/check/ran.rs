@@ -3,14 +3,14 @@
 //! Each tool is looked up once. Its file is asked for its version, in the directory the job runs in, and the job finds that
 //! same file: another program of its name can't answer for it.
 
+use super::children::Children;
 use super::tree::{Scratch, Tree, process};
 use anyhow::Context as _;
 use mek_github::local::{Need, Neutral};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Files and directories that a tool looks for in each directory above the one it reads.
@@ -48,8 +48,7 @@ pub(super) struct Place {
     /// The absolute directories of `PATH`: another would be looked up in the files.
     path: Vec<PathBuf>,
     rustup: Option<PathBuf>,
-    /// Set once the user stops `mek check`: no job starts a program after that.
-    stopped: Arc<AtomicBool>,
+    children: Arc<Children>,
     /// Last, and held by each running job: the files are removed only when no job's program is left.
     scratch: Arc<Scratch>,
 }
@@ -73,7 +72,7 @@ impl Kit {
 }
 
 impl Place {
-    pub(super) fn new(tree: &Tree, stopped: Arc<AtomicBool>) -> anyhow::Result<Place> {
+    pub(super) fn new(tree: &Tree, children: Arc<Children>) -> anyhow::Result<Place> {
         let scratch = tree.scratch.clone();
         let at = |name: &str| scratch.path().join(name);
         let (files, home, tools) = (at("files"), at("home"), at("tools"));
@@ -82,24 +81,18 @@ impl Place {
         let set = |name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
         let rustup = set("RUSTUP_HOME").or_else(|| set("HOME").map(|home| home.join(".rustup")));
         let path = absolute(&std::env::var_os("PATH").unwrap_or_default());
-        Ok(Place { files, home, tools, path, rustup, stopped, scratch })
+        Ok(Place { files, home, tools, path, rustup, children, scratch })
     }
 
     /// `program` in `dir`, with nothing of the user's environment but `path` and where rustup has its toolchains.
     fn command(&self, program: &Path, dir: &Path, path: &OsStr) -> Command {
         let mut command = process(program);
-        command.current_dir(dir).stdin(Stdio::null()).env_clear();
+        command.current_dir(dir).env_clear();
         command.env("PATH", path).env("HOME", &self.home).env("CARGO_HOME", self.home.join(".cargo"));
         // `mek tool` has scratch directories of its own: a job that is stopped leaves none behind.
         command.env("TMPDIR", self.home.join("tmp")).env("GOTOOLCHAIN", "local");
         command.envs(self.rustup.as_ref().map(|dir| ("RUSTUP_HOME", dir)));
         command
-    }
-
-    /// Runs `command` to its end, unless the user stopped `mek check`.
-    fn output(&self, command: &mut Command) -> anyhow::Result<Output> {
-        anyhow::ensure!(!self.stopped.load(Ordering::SeqCst), "stopped");
-        Ok(command.output()?)
     }
 
     /// The file that `PATH` has for `name`.
@@ -111,7 +104,7 @@ impl Place {
     /// What the program `file` prints for `args`, run as the job runs it.
     fn says(&self, file: &Path, args: &[&str], job: &Neutral, kit: &Kit) -> Option<String> {
         let mut command = self.command(file, &self.files.join(&job.workspace), &kit.path());
-        let out = self.output(command.args(args).envs(kit.env.iter().cloned())).ok()?;
+        let out = self.children.output(command.args(args).envs(kit.env.iter().cloned())).ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
@@ -182,7 +175,7 @@ pub(super) fn run_job(place: &Place, job: &Neutral, kit: &Kit) -> anyhow::Result
     let mut command = place.command(&file, &place.files.join(&job.workspace), &kit.path());
     command.args(args).envs(&job.env).envs(kit.env.iter().cloned());
     let (started_ns, began) = (now_ns(), Instant::now());
-    let out = place.output(&mut command).with_context(|| format!("running {program}"))?;
+    let out = place.children.output(&mut command).with_context(|| format!("running {program}"))?;
     let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
     log.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(Ended { passed: out.status.success(), log, started_ns, took: began.elapsed() })
@@ -193,7 +186,7 @@ pub(super) fn kit_of(place: &Place, job: &Neutral) -> Result<Kit, String> {
     let dir = place.tools.join(mek_cli::daemon::hex(&job.inputs));
     std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
     let mut kit = Kit { dir, env: Vec::new(), other: None };
-    let (mut missing, mut other) = (Vec::new(), Vec::new());
+    let (mut missing, mut silent, mut other) = (Vec::new(), Vec::new(), Vec::new());
     for need in &job.needs {
         match need {
             Need::Rust(version) => match toolchain(place, version) {
@@ -212,8 +205,8 @@ pub(super) fn kit_of(place: &Place, job: &Neutral) -> Result<Kit, String> {
             Need::Tool { name, version } => {
                 // What a job runs of Go's is gofmt, which needn't be the one of the `go` beside it.
                 let program = if *name == "go" { "gofmt" } else { *name };
-                let found = place.look_up(program).and_then(|file| file.canonicalize().ok());
-                let Some(file) = found else {
+                let found = place.look_up(program).and_then(|found| Some((found.canonicalize().ok()?, found)));
+                let Some((file, found)) = found else {
                     missing.push(format!("{program} {version}"));
                     continue;
                 };
@@ -224,7 +217,10 @@ pub(super) fn kit_of(place: &Place, job: &Neutral) -> Result<Kit, String> {
                 } else if let Some(said) = place.says(&at, &["--version"], job, &kit) {
                     version_in(&said).map(str::to_owned)
                 } else {
-                    missing.push(format!("{program} {version}"));
+                    silent.push(format!(
+                        "{} is here but `{program} --version` fails in an empty home, as a stand-in of mise or asdf does: put the program itself first on PATH",
+                        found.display()
+                    ));
                     continue;
                 };
                 match here {
@@ -236,7 +232,10 @@ pub(super) fn kit_of(place: &Place, job: &Neutral) -> Result<Kit, String> {
         }
     }
     if !missing.is_empty() {
-        return Err(format!("needs {}", missing.join(", ")));
+        silent.insert(0, format!("needs {}", missing.join(", ")));
+    }
+    if !silent.is_empty() {
+        return Err(silent.join("; "));
     }
     kit.other = (!other.is_empty()).then(|| other.join("; "));
     Ok(kit)
@@ -249,7 +248,7 @@ fn toolchain(place: &Place, version: &str) -> Option<PathBuf> {
     let mut rustup = place.command(&place.look_up("rustup")?, &place.home, &path);
     // Never fetched for this.
     rustup.env("RUSTUP_AUTO_INSTALL", "0").args(["which", "--toolchain", version, "rustfmt"]);
-    let out = place.output(&mut rustup).ok().filter(|out| out.status.success())?;
+    let out = place.children.output(&mut rustup).ok().filter(|out| out.status.success())?;
     let rustfmt = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
     (rustfmt.is_absolute() && runs(&rustfmt)).then(|| rustfmt.parent().map(Path::to_owned)).flatten()
 }
