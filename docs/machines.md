@@ -569,8 +569,8 @@ target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
 - **Git dependencies without their history.** main's job runs `mek tool shallow-fetch` first ([above](#several-checks-on-one-machine)), so a
   kept clone has one commit. Stable cargo takes it, offline too, and a pull request that names another commit of the dependency downloads what is
   missing (10 s for rune, 12 s on a whole clone; busy Mac, cargo 1.100.1, 2027-01-02). The price: a build script that counts a git dependency's history (`git describe`,
-  `git rev-list --count`) sees one commit on such a machine. None does in what erk, reseetz, spectra and tot depend on (searched for
-  `git` in their `build.rs`, 2027-01-02).
+  `git rev-list --count`) sees one commit on such a machine. None does in what erk, reseetz, spectra and tot build (their git dependencies' `build.rs`
+  searched for `git`, 2027-01-02: only rune-cli's has it, and none of them builds rune-cli).
 - **One copy** for each workspace, main's newest, as `fetch/<owner>/<repo>/main/crates-<hash of the workspace>`. Its manifest
   names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles
   write one part only when that digit agrees (1 in 16); the checks below then apply. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
