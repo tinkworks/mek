@@ -577,6 +577,10 @@ Ed25519 signature, as 128 hex digits, over `mek-local-pull/1`, a zero byte, the 
 (highest first) and the SHA-256 of the receipt's bytes (`mek_server::local::pull_message`). Without it, or with another
 pull request's, the answer is a 422 and nothing is kept. Receipts and signatures are kept in `mek_run_local`.
 
+`GET /daemon/local/{owner}/{repo}/keys/{key}`, with the same token, rate limit and conditions to be there, is asked first. It
+says whether the public key is listed, whether mek has a run of the repository, its `trust` and `packages` settings, and
+what this mek's tools come from (`mek_server::local::Terms`).
+
 An answer that a mek before the signature kept answers no new job; its signer can send the same receipt again with the
 header. After a rollback to such a mek, it ignores the header and takes receipts as it did, and what it keeps then
 doesn't count once mek is deployed forward again.

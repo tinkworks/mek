@@ -305,7 +305,11 @@ async fn execute_in_target(spec: &mut Spec, dir: &Path, home: &Path, host: &Host
     let target = incremental::where_kept(spec, slot.as_deref());
     // Before the command and not after the report, which is when mek stops a slot's machine.
     if let Some(target) = &target {
-        prune(target, host);
+        prune(
+            target,
+            if incremental::is_release_check(&spec.argv) { incremental::MAX_RELEASE_STATE } else { incremental::MAX_STATE },
+            host,
+        );
     }
     if let Some(cache) = slot.as_deref().filter(|_| spec.function == "docs") {
         drop_docs(&cache.join("target"), host, mek);
@@ -326,10 +330,10 @@ fn empty(dirs: &[&Path]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Holds the incremental state in `target` under its limit; a failure is only logged.
-fn prune(target: &Path, host: &Host) {
+/// Holds the incremental state in `target` to `max` bytes; a failure is only logged.
+fn prune(target: &Path, max: u64, host: &Host) {
     host.end_job_processes();
-    match incremental::prune(target, incremental::MAX_STATE) {
+    match incremental::prune(target, max) {
         Ok(0) => {}
         Ok(bytes) => tracing::info!(bytes, "dropped the oldest incremental state"),
         Err(e) => tracing::warn!(error = %e, "pruning the incremental state"),
@@ -429,7 +433,12 @@ fn room_again(spec: &Spec, ran: &Ran, cache: &Path, host: &Host) -> Option<anyho
         return None;
     }
     host.end_job_processes();
-    let failed = room::Failed { said: if bazel { ran.bazel_out_of_room } else { ran.out_of_room }, bazel, lost_input: ran.lost_input };
+    let failed = room::Failed {
+        said: if bazel { ran.bazel_out_of_room } else { ran.out_of_room },
+        release_check: incremental::is_release_check(&spec.argv),
+        bazel,
+        lost_input: ran.lost_input,
+    };
     let made = room::drop_for_build(cache, failed, &mut || room::space(cache)).transpose()?;
     Some(made.map(|made| made.filled()))
 }
@@ -1307,6 +1316,8 @@ impl Host {
         let works_in_home_cache = spec.fetch.cache.as_ref().is_some_and(|c| c.paths.iter().any(|p| p.starts_with(".cache")));
         let (need, bazel) = if spec.function == "bazel" { (room::BAZEL_FREE, room::BAZEL_BUILD) } else { (0, 0) };
         let (reads, build) = match (incremental::fills_target(&spec.argv), works_in_home_cache) {
+            // Nothing of another command's goes for the room it would like.
+            (true, _) if incremental::is_release_check(&spec.argv) => (room::Reads::Target, 0),
             (true, false) => (room::Reads::Target, room::BUILD_FREE),
             (true, true) => (room::Reads::TargetAndCache, room::BUILD_FREE),
             (false, true) => (room::Reads::Bazel, bazel),

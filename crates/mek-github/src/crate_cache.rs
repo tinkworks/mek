@@ -49,6 +49,12 @@ impl Crates {
     }
 }
 
+/// Whether main's own run may have `function` keep the crates: not `releaseCheck`, which runs there for its own answer, on a
+/// warm slot, each time.
+fn may_write(function: &str) -> bool {
+    function != crate::release_check::NAME
+}
+
 /// Whether `command`, called with `arguments`, gains from kept crates: it runs on mek's own machines, downloads the crates
 /// of its workspace, and keeps nothing else in the fetch cache (a job has one).
 fn gains(arguments: &Value, command: &Command) -> bool {
@@ -57,20 +63,27 @@ fn gains(arguments: &Value, command: &Command) -> bool {
 
 impl Context<'_> {
     /// The kept crates for a job of `command`: read by every run, written by main's own alone.
-    pub(crate) fn crates_for(&self, arguments: &Value, command: &Command) -> Option<fetch::Cache> {
+    pub(crate) fn crates_for(&self, function: &str, arguments: &Value, command: &Command) -> Option<fetch::Cache> {
         let (Some(_), Some(bucket)) = (&self.crates, self.fetch_cache.as_deref()) else { return None };
         if !gains(arguments, command) {
             return None;
         }
         let life = fetch::url_life(std::time::Duration::from_secs(command.limit_secs));
-        Some(fetch::crates(bucket, &self.repository, &workspace(arguments).ok()?, self.push, self.clock.unix(), life))
+        Some(fetch::crates(
+            bucket,
+            &self.repository,
+            &workspace(arguments).ok()?,
+            self.push && may_write(function),
+            self.clock.unix(),
+            life,
+        ))
     }
 
     /// Whether main's own run has this call write its workspace's crates: the first call of the run that could.
     pub(crate) fn writes_crates(&self, function: &str, arguments: &Value) -> bool {
         let (Some(crates), true, Some(_)) = (&self.crates, self.push, &self.fetch_cache) else { return false };
         // A partitioned test's build goes another way (`archive`).
-        if !matches!(commands::archived(function, options_of(arguments)), Ok(None)) {
+        if !may_write(function) || !matches!(commands::archived(function, options_of(arguments)), Ok(None)) {
             return false;
         }
         let (Ok(command), Ok(workspace)) = (commands::command(function, options_of(arguments)), workspace(arguments)) else { return false };

@@ -15,12 +15,14 @@ mod cfgflags;
 mod clippy;
 mod go;
 mod python_lint;
+mod release_check;
 mod rustdoc;
 mod shallow_fetch;
 mod shell_lint;
 mod shell_test;
 mod verify;
 
+pub(crate) use release_check::PROFILE as RELEASE_CHECK;
 pub(crate) use rustdoc::wrapper as rustdoc_wrapper;
 
 #[derive(clap::Subcommand)]
@@ -98,6 +100,18 @@ pub(crate) enum Command {
     Features {
         #[arg(long = "run", required = true, num_args = 1)]
         runs: Vec<String>,
+    },
+    /// Whether a package's release build works: its binaries built under `--profile` with no LTO, incrementally and in a
+    /// directory of their own, then each `--check`'s tests under that profile. `--args` is a JSON list of the options that
+    /// cargo and nextest both take. The last line says each binary's size and what failed.
+    ReleaseCheck {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        args: String,
+        /// A nextest filterset. One that matches no test fails.
+        #[arg(long = "check")]
+        checks: Vec<String>,
     },
     /// The lints of `cargo doc` for each `--run` (JSON: `label`, `argv` of a `cargo doc` and its `env`), without
     /// rendering HTML or sharing an output directory between crates: each crate's rustdoc runs for both lint sets
@@ -179,6 +193,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             let dir = stamp.and_then(std::env::var_os).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-clippy"));
             clippy::clippy(Path::new("."), &sets, &packages, dir.as_deref())?
         }
+        Command::ReleaseCheck { profile, args, checks } => release_check::run(Path::new("."), &profile, &args, &checks)?,
         Command::Rustdoc { runs } => rustdoc::lint(&runs)?,
         Command::WithCfg { cfg, target, argv } => cfgflags::run(&cfg, target.as_deref(), &argv)?,
         Command::KeepLock { argv } => keep_lock(Path::new("Cargo.lock"), &argv)?,

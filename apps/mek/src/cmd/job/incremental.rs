@@ -17,12 +17,17 @@ use std::time::SystemTime;
 
 use mek_machines::job::Spec;
 
+use crate::cmd::tool::RELEASE_CHECK;
+
 const VARIABLE: &str = "CARGO_INCREMENTAL";
 const TARGET_DIR: &str = "CARGO_TARGET_DIR";
 
 /// The most a kept target directory's `incremental/` directories hold when a job's command starts: a choice, not a
 /// measurement, that leaves most of a 100 GB slot to the build itself.
 pub(super) const MAX_STATE: u64 = 10 << 30;
+
+/// The same for what `releaseCheck()` keeps: a choice too, of its own, so that the other commands' state never goes for it.
+pub(super) const MAX_RELEASE_STATE: u64 = 4 << 30;
 
 /// How much of the end of a command's stderr is kept for [`stale`]: cargo stops soon after the first failure.
 pub(super) const MAX_STDERR: usize = 256 << 10;
@@ -48,7 +53,13 @@ fn read(argv: &[String]) -> (Vec<(&str, &str)>, &[String]) {
 fn builds(argv: &[String]) -> bool {
     let (_, argv) = read(argv);
     let argv: Vec<&str> = argv.iter().take(3).map(String::as_str).collect();
-    matches!(argv.as_slice(), ["cargo", ..] | ["mek", "tool", "coverage" | "features" | "rustdoc" | "with-cfg"])
+    matches!(argv.as_slice(), ["cargo", ..] | ["mek", "tool", "coverage" | "features" | "release-check" | "rustdoc" | "with-cfg"])
+}
+
+/// Whether `argv` is `releaseCheck()`'s, which builds in a directory of its own below the kept `target/`
+/// ([`RELEASE_CHECK`]): what is cleared for it, or because of it, is there alone.
+pub(super) fn is_release_check(argv: &[String]) -> bool {
+    read(argv).1.iter().take(3).eq(["mek", "tool", "release-check"])
 }
 
 /// Turns incremental on for a cargo build whose target directory is kept in `cache`, unless the spec or an `env`
@@ -61,7 +72,8 @@ pub(super) fn where_kept(spec: &mut Spec, cache: Option<&Path>) -> Option<PathBu
     }
     let said = set.iter().rev().find(|(name, _)| *name == VARIABLE).map(|(_, value)| (*value).to_owned());
     let value = said.unwrap_or_else(|| spec.env.entry(VARIABLE.to_owned()).or_insert_with(|| "1".to_owned()).clone());
-    (value == "1").then(|| cache.join("target"))
+    let target = cache.join("target");
+    (value == "1").then(|| if is_release_check(&spec.argv) { target.join(RELEASE_CHECK) } else { target })
 }
 
 /// Why a build failed, when kept state did it and not the code.
@@ -240,7 +252,7 @@ pub(super) fn prune(target: &Path, max: u64) -> std::io::Result<u64> {
     Ok(dropped)
 }
 
-/// The `incremental/` directories under `target`, at most [`DEPTH`] down.
+/// The `incremental/` directories under `target`, at most [`DEPTH`] down, but `releaseCheck()`'s in the whole `target/`.
 fn states(target: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     // A symlink in the target directory's own place leads out of it.
@@ -251,7 +263,7 @@ fn states(target: &Path) -> Vec<PathBuf> {
             match name.as_str() {
                 "incremental" => found.push(path),
                 // Large, and never above one.
-                DROPPED | ".fingerprint" | "build" | "deps" | "doc" | "examples" => {}
+                RELEASE_CHECK | DROPPED | ".fingerprint" | "build" | "deps" | "doc" | "examples" => {}
                 _ => next.push(path),
             }
         }
@@ -334,6 +346,8 @@ mod tests {
             assert_eq!(of(argv, &[], None), (None, None), "{argv:?}");
             assert_eq!(of(argv, &[(VARIABLE, "1")], None), (on.clone(), None), "{argv:?}");
         }
+        let release = ["mek", "tool", "release-check", "--profile", "release"];
+        assert_eq!(of(&release, &[], Some(cache)), (on.clone(), Some(PathBuf::from("/cache/target/mek-release-check"))));
         // An `env` before the command says it too (docs/machines.md), and wins.
         assert_eq!(of(&["env", "CARGO_INCREMENTAL=0", "cargo", "build"], &[], Some(cache)), (None, None));
         assert_eq!(of(&["env", "CARGO_INCREMENTAL=1", "cargo", "build"], &[(VARIABLE, "0")], Some(cache)), (off, target));
@@ -343,6 +357,24 @@ mod tests {
         assert_eq!(of(&["bazel", "build"], &[], Some(cache)), (None, None));
         assert_eq!(of(&["mek", "tool", "shell-test"], &[("CARGO_TARGET_DIR", "")], Some(cache)), (None, None));
         assert_eq!(of(&["cargo", "test"], &[("CARGO_TARGET_DIR", "")], Some(cache)), (None, None));
+    }
+
+    /// `releaseCheck()` and the other commands each hold their own state to their own limit: neither's goes for the other's.
+    #[test]
+    fn a_release_checks_state_is_held_apart() {
+        let scratch = Scratch::new("incremental-release");
+        let target = scratch.join("target");
+        let state = |profile: &str| target.join(profile).join("incremental/a-1");
+        for profile in ["ci", RELEASE_CHECK] {
+            std::fs::create_dir_all(state(profile)).expect("dirs");
+            std::fs::write(state(profile).join("data"), [0; 100]).expect("state");
+        }
+        assert_eq!(prune(&target, 100).expect("fits"), 0, "the release check's isn't counted");
+        assert_eq!(prune(&target.join(RELEASE_CHECK), 0).expect("pruned"), 100);
+        assert!(state("ci").exists() && !state(RELEASE_CHECK).exists());
+        std::fs::create_dir_all(state(RELEASE_CHECK)).expect("dirs");
+        assert!(drop_all(&target).expect("dropped"));
+        assert!(!state("ci").exists() && state(RELEASE_CHECK).exists());
     }
 
     #[test]

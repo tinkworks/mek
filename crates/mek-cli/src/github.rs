@@ -315,6 +315,38 @@ impl GitHub {
         }
     }
 
+    /// The one open pull request on `branch`, which is the repository's own: mek takes no local answer for a fork's.
+    pub(crate) async fn pull_of(&self, repo: &Repository, branch: &str) -> Result<crate::BranchPull, Error> {
+        let found = self.pulls_from(repo, branch).await?;
+        let [pull] = found.as_slice() else {
+            let count = if found.is_empty() { "no" } else { "more than one" };
+            let branch = Text::line(branch);
+            return Err(Error::Usage(format!("{} has {count} open pull request in {repo}: name one with --pr N", branch.as_str())));
+        };
+        let (main, mut on) = (&pull.base.repo.default_branch, pull.base.name.clone());
+        // The rule of mek's worker (`layer_below`), with its limit.
+        for _ in 0..MAX_BELOW {
+            if on == *main {
+                break;
+            }
+            let Ok([below]) = <[StackPull; 1]>::try_from(self.pulls_from(repo, &on).await?) else { break };
+            on = below.base.name;
+        }
+        let (title, base) = (Text::line(&pull.title), Text::line(&pull.base.name));
+        Ok(crate::BranchPull { number: pull.number, title, base, tested: on == *main })
+    }
+
+    /// The open pull requests from `branch` of the repository itself.
+    async fn pulls_from(&self, repo: &Repository, branch: &str) -> Result<Vec<StackPull>, Error> {
+        let owner = repo.to_string().split('/').next().unwrap_or_default().to_owned();
+        let path = format!("/repos/{repo}/pulls?state=open&head={}", encode(&format!("{owner}:{branch}")));
+        let mut found: Vec<StackPull> = self.whole("finding the branch's pull request", &path, |page: Vec<StackPull>| page).await?;
+        found.retain(|pull| {
+            pull.head.name == branch && pull.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&pull.base.repo.full_name))
+        });
+        Ok(found)
+    }
+
     /// See [`Backend::stack`]. The stack ends where no single open pull request of the same repository is on a
     /// branch: a fork's branch is never a layer, since a stack of a fork's isn't the repository's to land.
     async fn stack_of(&self, repo: &Repository, number: u64) -> Result<Stack, Error> {
@@ -780,6 +812,9 @@ struct PullAnswer {
     head: CommitAnswer,
     base: BaseAnswer,
 }
+
+/// The most pull requests below one in a stack.
+const MAX_BELOW: usize = 16;
 
 #[derive(Deserialize)]
 struct StackPull {

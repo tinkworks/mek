@@ -19,6 +19,7 @@ mod mask;
 mod merge_queue;
 mod posted;
 mod release;
+mod release_check;
 mod rerun;
 mod rune_lint;
 mod shared_level;

@@ -490,6 +490,7 @@ Of the table's functions, `checkUnsafe`, `dependencyPolicy`, `unusedDependencies
 | `docs({ features, ... })` | rustdoc, broken links fail, with the `cfg` the call names (rustdoc gets them in `RUSTDOCFLAGS`, not only the compiler); takes the build options below | the toolchain |
 | `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one machine, on a warm slot when one is free, builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)) | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
+| `releaseCheck({ package, checks, features, noDefaultFeatures, env, profile, workspace })` | whether `package`'s release build still works: its binaries under `profile` (`release` by default) without LTO, then each of `checks`, and their size against main's ([below](#does-the-release-build-still-work)) | the toolchain and nextest |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
 | `goFormat({ workspace })` | `gofmt -d` over every Go file below `workspace`: one it would change fails, with the diff, and so does a tree with no Go file; vendored and generated files count | pinned in mek's image |
@@ -636,6 +637,38 @@ pass cargo (#163):
   slot, a box) and left to the profile on a clean machine, where the state would be thrown away
   ([machines.md](machines.md#warm-slots)).
 - `workspace`: the directory of another workspace in the repository, such as `desktop`; the root's by default.
+
+### Does the release build still work
+
+*Built (#467), but for the build with LTO.* What a merge breaks in a release build alone is nearly always a compile error:
+an item under `cfg(debug_assertions)` used outside it, a feature that only a debug build has. Finding it needs no LTO.
+
+```js
+await releaseCheck({
+  package: "app",
+  features: ["desktop"],
+  checks: ["test(no_debug_symbols)", "test(starts_and_exits)"],
+  when: change.push === true, // after each merge only; without it, on each pull request too
+});
+```
+
+- **The build** is `cargo build --bins` of the package under a profile of mek's own that inherits `profile`, with LTO off,
+  256 codegen units and incremental. All else is as the repository's profile says: its `cfg`s, `strip`, `panic`.
+- **`checks`** is 1 to 16 nextest filtersets over the package's tests, each a run of its own on that profile, where
+  `CARGO_BIN_EXE_<name>` is the binary. One that matches no test fails, as does a package with no binary with these
+  features. Without `checks` the build alone is checked, and the check says that nothing ran the binary. cargo may turn on
+  more features for a test build (a dev-dependency's), so the binary that the tests start can have more than the one built first, which is the one measured.
+- **On main** it runs in [main's own run](#mains-own-run) after each merge, as its sizes are what pull requests are
+  compared with. That run posts no check: a failure there is in the store and the app, and doesn't turn a commit red.
+- **The size** is beside main's own run's of the same build (the same options but `checks`): at the commit that the change is merged into,
+  or else of the newest of the repository's last 50 runs that is main's. The check names the commit, or says there is none. Less than 0.05
+  MiB is no change, as a binary holds paths that differ from machine to machine. It is not the size that ships, which LTO
+  makes smaller, and it decides nothing: main's job uses a warm slot like a pull request's, so what a pull request left
+  there could be in main's figure.
+- **What the check says:** `Passed: app is 62.0 MiB, 2.0 MiB more than on main`, `The release build failed`, `Check 2 of 3
+  failed on the release build` or `Check 2 of 3 matched no test`, then the job's log.
+- **Where it builds, and the room it takes:** [machines.md](machines.md#warm-slots), "Release check".
+- **Not built:** the profile as written, LTO on, apart from merges. mek starts no run on a schedule or for a tag.
 
 ### `clippy()`
 
@@ -897,7 +930,7 @@ only as the rule above says, and writes nothing to main's level.
   every pull request with the same [inputs](#what-shelllint-reads) takes. The rule above is as it was: that answer is
   main's own, from a machine that took no warm slot and ran nothing of the repository's code, a pull request's answer
   still reaches no other, and main's run doesn't take one. It starts a machine only when no run of main has passed with
-  these inputs. Once a week also a `test()` with `partition` and `archive: true`, to record how long each test takes, by which
+  these inputs. And `releaseCheck()`, at each push, whose sizes a pull request's are compared with. Once a week also a `test()` with `partition` and `archive: true`, to record how long each test takes, by which
   pull requests' shares are split ([machines.md](machines.md#split-by-recorded-time)). For a repository whose [crates are kept](machines.md#crates-and-git-dependencies), also the first call that fetches each workspace's
   crates, when `Cargo.lock` isn't the one they were kept for. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
   main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
