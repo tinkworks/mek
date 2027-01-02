@@ -89,6 +89,10 @@ pub(super) struct Moved {
     pub rewritten: u32,
     pub fetched: Duration,
     pub checked_out: Duration,
+    /// Comparing the files with the commit's.
+    pub compared: Duration,
+    /// The commit's files.
+    pub files: super::tree::Listing,
 }
 
 /// How many of `files`, below `src`, were written at `since` or later.
@@ -138,10 +142,11 @@ pub(super) fn line(n: Option<u8>, moved: Option<&Moved>, made: Option<&Made>) ->
             };
             let _ = write!(
                 out,
-                "; files rewritten: {}; fetch {:.2} s, checkout {:.2} s",
+                "; files rewritten: {}; fetch {:.2} s, checkout {:.2} s, compare {:.2} s",
                 m.rewritten,
                 m.fetched.as_secs_f64(),
-                m.checked_out.as_secs_f64()
+                m.checked_out.as_secs_f64(),
+                m.compared.as_secs_f64()
             );
         }
     }
@@ -195,19 +200,21 @@ mod tests {
             rewritten: 4,
             fetched: Duration::from_millis(1_200),
             checked_out: Duration::from_millis(6_310),
+            compared: Duration::from_millis(90),
+            ..Moved::default()
         };
         let none = Made { before: space(12 << 30), after: space(12 << 30), dropped: Vec::new() };
         assert_eq!(
             line(Some(3), Some(&moved), Some(&none)),
             "mek job: slot 3: last job aaaaaaaaaa (lint/1, cut off), files that differ: 3; last with this command bbbbbbbbbb (test/2), \
-             files that differ: 310; files rewritten: 4; fetch 1.20 s, checkout 6.31 s; nothing dropped for room, 12.0 GiB free\n"
+             files that differ: 310; files rewritten: 4; fetch 1.20 s, checkout 6.31 s, compare 0.09 s; nothing dropped for room, 12.0 GiB free\n"
         );
         let some = Made { before: space(3 << 30), after: space(20 << 30), dropped: vec![Rung::Incremental, Rung::Target] };
         let fresh = Moved { last: Some((job('a', None, true), None)), ..Moved::default() };
         assert_eq!(
             line(None, Some(&fresh), Some(&some)),
             "mek job: slot: last job aaaaaaaaaa (a job of no record), files that differ: unknown; none before with this command; \
-             files rewritten: 0; fetch 0.00 s, checkout 0.00 s; dropped for room: target's incremental state, then target/ \
+             files rewritten: 0; fetch 0.00 s, checkout 0.00 s, compare 0.00 s; dropped for room: target's incremental state, then target/ \
              (3.0 GiB free then, 20.0 GiB now)\n"
         );
         assert!(line(Some(0), None, None).contains("its checkout failed"));

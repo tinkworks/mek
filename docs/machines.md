@@ -726,6 +726,9 @@ Now a job that reads git (`Spec::git`, set by `commands::needs_git`) takes a spa
 non-build, and its machine fetches the commit with git instead of the tarball (`checkout::git_source`):
 `git fetch --depth=1` of the merge commit by URL, with the job's token in git's environment, then a checkout.
 
+So does a job whose files aren't its commit's tree otherwise ([The commit's own files](#the-commits-own-files)). A warm
+slot has always used git.
+
 - **Offline:** the shallow fetch brings the commit's blobs, so every object is in `.git` and `git status`, `diff`,
   `ls-files`, `archive HEAD` and `check-attr` answer with no network (the tests run `git` in a `unshare -rn`
   namespace on simee, and a unit test deletes the origin first). A partial clone (`--filter=blob:none`) would fetch
@@ -751,6 +754,47 @@ The shallow fetch with blobs costs about the tarball's time and, being one trans
 trips. The blobless options are slower in total, because the checkout's blobs come in a second request, and leave
 a promisor that fails offline unless the checkout fetched everything. mek's own mirror ([#51](https://github.com/tinkworks/mek/issues/51))
 wasn't measured: it isn't running outside Fly, and it would add a service every job depends on for no fewer bytes.
+
+## The commit's own files
+
+A pipeline's job runs on the files of its commit's tree: every file, with the bytes that are committed, and no others.
+mek names the tree's id in the job (`Spec::tree`), and `mek job` works the id out again from the names, modes and contents
+on the disk (`apps/mek/src/cmd/job/tree.rs`), before anything of the repository runs.
+
+- **When:** after the source is there, and before the files become the job user's. A box run's own changes are written over
+  them afterwards.
+- **Nothing else is at work on them:** before the source is fetched, `mek job` ends the processes of the job user that an
+  earlier job left, and waits until they are gone, 10 s at most.
+- **A tarball that isn't the tree** is dropped, and the machine fetches the commit with git and compares again. Where mek
+  couldn't ask for the tree's id, the machine uses git at once, which names it.
+- **A slot's checkout** is compared with what git lists for the commit, and the list with the tree's id. A file that
+  differs, or isn't the commit's, goes, and git writes the missing ones again. So that a warm job doesn't read every file
+  again, the slot's repository keeps each one's id with its inode, size and change time (`mek-files`).
+- **Files that still differ** fail the job with "Couldn't check: the files aren't the commit's" and the first paths. It
+  isn't tried again by itself.
+- **Not compared,** as `mek job` makes them: `.git` at the top of the source. `target/`, the caches, the toolchains and the
+  job's home are beside the source, not in it. An empty directory is nothing, as to git.
+- **What was made by other rules isn't reused:** `mek_runs::MACHINE_RULES` is in the key of each machine call and in the
+  inputs of those that have them. Raise it when a machine gets its files in another way. A pass from a `mek job` that
+  doesn't say it compared its files is no answer: a runner's owner updates its mek.
+
+**Exact bytes** means that git converts nothing:
+
+| The repository has | Its jobs get |
+| --- | --- |
+| `text`, `text=auto`, `eol=lf` | the committed bytes, as in a checkout on Linux |
+| `eol=crlf` | the committed bytes, LF: a checkout has CRLF. A test that reads CRLF from such a file marks it `-text` and commits CRLF |
+| `working-tree-encoding` | the committed bytes, UTF-8 |
+| `ident` | `$Id$` as it is committed |
+| files in Git LFS, or another `filter` | the pointer that is committed: the machines have no LFS |
+| submodules | an empty directory each |
+| symbolic links | links |
+| file modes | executable or not |
+
+A job's own `git` still reads the repository's attributes (`git check-attr`, `git archive`), and `git status` is clean.
+On a Mac, whose file system takes `A` and `a` for one name, a commit that has both can't be checked.
+
+`mek check` unpacks the merge by the same rules and compares it too.
 
 ## Spare machines
 

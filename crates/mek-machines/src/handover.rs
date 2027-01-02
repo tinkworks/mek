@@ -240,6 +240,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: Network::None,
             handoff: None,
@@ -249,7 +250,15 @@ mod tests {
     }
 
     fn passed() -> Report {
-        Report { ending: Ending::Passed, exit: Some(0), summary: String::new(), phases: Phases::default(), parts: None, output_base: None }
+        Report {
+            ending: Ending::Passed,
+            exit: Some(0),
+            summary: String::new(),
+            phases: Phases::default(),
+            parts: None,
+            output_base: None,
+            compared: true,
+        }
     }
 
     #[tokio::test]

@@ -149,6 +149,7 @@ impl Mek {
             phases: Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         };
         let body = serde_json::to_string(&report).expect("json");
         self.ask("POST", &format!("/machine/jobs/{job}/report"), &job_token(SECRET, job), body).await.0

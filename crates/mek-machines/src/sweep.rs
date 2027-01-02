@@ -396,6 +396,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: Network::None,
             handoff: None,
