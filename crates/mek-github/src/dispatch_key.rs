@@ -14,9 +14,11 @@
 //! what is left out as a secret goes into it, so it is safe to log.
 
 use mek_machines::Size;
+use mek_machines::built::Built;
 use mek_machines::fetch::{Cache, Download, Fetch};
 use mek_machines::grotz::RemoteCache;
 use mek_machines::job::{Handoff, OverlayFile, Part, Source, Spec};
+use mek_machines::muztazh::Crates;
 use ring::digest::{Context, SHA256};
 
 /// Names the layout below. A change to what the key covers changes this, and [`legacy_key`] stays what the version
@@ -41,6 +43,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
     //   `argv` (the build, a share), and the archive's name, path and root are in.
     // - `handoff`'s `split` and `record`: signed for each dispatch too, and they change neither what is built nor which
     //   tests run. The split a share runs by is in its `argv`.
+    // - `fetch.built`'s URLs: signed for each dispatch. Which set it is, and whether the job puts or gets it, is in.
     // - `Cache::part_bytes`: how the store is cut, not what the job does.
     let Spec {
         id: _,
@@ -50,6 +53,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         prepare,
         fetch,
         git,
+        tree,
         packages,
         argv,
         env,
@@ -61,7 +65,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         parts,
     } = spec;
     let Source::Tarball { url, token: _, commit } = source;
-    let Fetch { downloads, cache, remote_cache, muztazh } = fetch;
+    let Fetch { downloads, cache, remote_cache, built, muztazh } = fetch;
     let mut hash = Hash::new();
     hash.str(place);
     hash.str(size.name);
@@ -108,11 +112,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         let RemoteCache { upstream: _, headers: _, action_results } = remote;
         h.flag(*action_results);
     });
-    // Only when set: every other job keeps the key it had.
-    if let Some(crates) = muztazh {
-        hash.str("muztazh");
-        hash.str(&crates.index);
-    }
+    hash_dependencies(&mut hash, muztazh.as_ref(), built.as_ref());
     // The archive a job builds or runs from is part of what it is: shares of other builds have the same command.
     hash.option(handoff.as_ref(), |h, handoff| {
         let Handoff { key, path, root, get: _, put: _, split: _, record: _ } = handoff;
@@ -139,7 +139,28 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
             h.u64(u64::from(*stage));
         });
     }
+    // Only when it is named, as above. A machine that an earlier mek started compares no files, and is never taken for this.
+    if let Some(tree) = tree {
+        hash.str("tree");
+        hash.str(tree);
+    }
     format!("v2:{}", hash.finish())
+}
+
+/// Where a job's dependencies come from: only what is set, so every other job keeps the key it had.
+fn hash_dependencies(hash: &mut Hash, muztazh: Option<&Crates>, built: Option<&Built>) {
+    if let Some(Crates { index, repository: _ }) = muztazh {
+        hash.str("muztazh");
+        hash.str(index);
+    }
+    // A trial with a set is never taken for the job whose answer counts.
+    if let Some(Built { name, image, get, put }) = built {
+        hash.str("built");
+        hash.str(name);
+        hash.str(image);
+        hash.flag(get.is_some());
+        hash.flag(put.is_some());
+    }
 }
 
 /// The key the version before this one computed for `spec`, which left `env` out of a pipeline's jobs (#490). It is
@@ -261,10 +282,10 @@ mod tests {
                     unpack: Unpack::Executable,
                 }],
                 cache: Some(Cache { key: "k".to_owned(), paths: vec![".cache/x".to_owned()], ..Cache::default() }),
-                remote_cache: None,
-                muztazh: None,
+                ..Fetch::default()
             },
             git: false,
+            tree: None,
             packages: None,
             argv: vec!["cargo".to_owned(), "clippy".to_owned()],
             env: BTreeMap::new(),
@@ -286,6 +307,14 @@ mod tests {
             env: BTreeMap::new(),
             stage: 0,
         }
+    }
+
+    fn object() -> mek_machines::fetch::Object {
+        mek_machines::fetch::Object { manifest: String::new(), parts: Vec::new() }
+    }
+
+    fn built(put: Option<mek_machines::fetch::Object>) -> Built {
+        Built { name: "n".to_owned(), image: "i".to_owned(), get: None, put }
     }
 
     /// Each of these changes one field a job's answer can depend on; each must change the key.
@@ -333,6 +362,8 @@ mod tests {
             ("download sha", with(&|s| s.fetch.downloads[0].sha256 = "01".to_owned())),
             ("download to", with(&|s| s.fetch.downloads[0].to = "bin/e".to_owned())),
             ("download unpack", with(&|s| s.fetch.downloads[0].unpack = Unpack::Zip)),
+            ("built", with(&|s| s.fetch.built = Some(built(None)))),
+            ("built put", with(&|s| s.fetch.built = Some(built(Some(object()))))),
             ("no downloads", with(&|s| s.fetch.downloads.clear())),
             ("no cache", with(&|s| s.fetch.cache = None)),
             ("cache key", with(&|s| s.fetch.cache.as_mut().expect("a cache").key = "k2".to_owned())),
@@ -341,6 +372,7 @@ mod tests {
             ("cache crates", with(&|s| s.fetch.cache.as_mut().expect("a cache").crates = true)),
             ("muztazh", with(&|s| s.fetch.muztazh = Some(mek_machines::muztazh::Crates::at("https://example.invalid", "o/r")))),
             ("git", with(&|s| s.git = true)),
+            ("tree", with(&|s| s.tree = Some("def".to_owned()))),
             ("no packages", with(&|s| s.packages = Some(Vec::new()))),
             ("packages", with(&|s| s.packages = Some(vec!["nasm".to_owned()]))),
             ("argv", with(&|s| s.argv.push("--all".to_owned()))),

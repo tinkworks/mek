@@ -167,6 +167,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: mek_machines::job::Network::None,
             handoff: None,
@@ -212,6 +213,7 @@ mod tests {
             phases: Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         };
         let later = Report { ending: Ending::Failed, ..report.clone() };
         for r in [&report, &later] {

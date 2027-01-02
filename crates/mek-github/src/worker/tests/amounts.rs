@@ -62,6 +62,7 @@ async fn ran(limit: Cents, warns: bool) -> App {
                         phases: Phases::default(),
                         parts: None,
                         output_base: None,
+                        compared: true,
                     };
                     board.finish(&job, report);
                 }

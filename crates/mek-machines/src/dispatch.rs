@@ -696,6 +696,7 @@ pub(crate) mod tests {
             time_limit_secs: limit_secs,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: crate::job::Network::None,
             handoff: None,
@@ -721,6 +722,7 @@ pub(crate) mod tests {
             phases: Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         }
     }
 

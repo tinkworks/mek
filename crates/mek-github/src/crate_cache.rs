@@ -75,7 +75,8 @@ impl Context<'_> {
             &self.repository,
             &workspace(arguments).ok()?,
             self.through_muztazh(arguments, command).map(|crates| crates.index).as_deref(),
-            self.push && may_write(function),
+            // Main's job that only compiles dependencies can be another than the one that keeps the crates.
+            self.push && may_write(function) && (!self.writes_built(function, arguments) || self.writes_crates(function, arguments)),
             self.clock.unix(),
             life,
         ))

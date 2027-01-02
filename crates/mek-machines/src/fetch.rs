@@ -197,12 +197,15 @@ pub struct Fetch {
     /// The workspace's crates come through muztazh, on a clean machine ([`crate::muztazh`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muztazh: Option<crate::muztazh::Crates>,
+    /// Dependencies that main compiled ([`crate::built`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built: Option<crate::built::Built>,
 }
 
 impl Fetch {
     /// Whether there is nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.downloads.is_empty() && self.cache.is_none() && self.remote_cache.is_none() && self.muztazh.is_none()
+        self.downloads.is_empty() && self.cache.is_none() && self.remote_cache.is_none() && self.built.is_none() && self.muztazh.is_none()
     }
 }
 
@@ -480,7 +483,7 @@ pub fn key(files: &BTreeMap<String, Vec<u8>>, downloads: &[Download], prepare: &
     hex(ctx.finish().as_ref())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

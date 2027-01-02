@@ -1,7 +1,7 @@
 //! A run of the pipeline on files that aren't pushed ([`crate::unpushed`], #45).
 
 use super::{Pipeline, Worker};
-use crate::api::{Error, Sha};
+use crate::api::{Error, File, Sha};
 use crate::mirrored::Mirror;
 use crate::pipeline;
 use crate::queue::Job;
@@ -123,8 +123,7 @@ impl<S: Sleeper> Worker<S> {
         let Some((overlay, commit, merge)) = made else { return Ok(Looked::Conflict) };
         let overlay: Arc<Overlay> = Arc::new(overlay);
         let _hidden = read_only.hide([&commit, &merge]);
-        let id = |sha: &str| Commit::new(sha).ok_or(Error::Answer { what: "a commit of unpushed files" });
-        let files = id(&merge)?;
+        let files = Commit::new(&merge).ok_or(Error::Answer { what: "a commit of unpushed files" })?;
         let merge = Sha::of(&files);
 
         let mirror = Mirror::new(Arc::new(overlay.store().clone()), name);
@@ -138,8 +137,6 @@ impl<S: Sleeper> Worker<S> {
             Opened::Known(_) => return Ok(Looked::Known),
         };
         *lock(open) = Some(held);
-        // As its push's run reads it: the setting is one of a job's inputs.
-        let packages = self.named_packages(job).await?;
         let context = pipeline::Context {
             github: &github,
             workflows: None,
@@ -155,7 +152,8 @@ impl<S: Sleeper> Worker<S> {
             change: json!({ "number": null, "labels": [], "unpushed": true }),
             trust_local: false,
             local: pipeline::AgainstLocal::default(),
-            packages,
+            // As its push's run reads it: the setting is one of a job's inputs.
+            packages: self.named_packages(job).await?,
             own: true,
             push: false,
             unpushed: true,
@@ -163,8 +161,10 @@ impl<S: Sleeper> Worker<S> {
             fresh: false,
             below: None,
             proof: None,
-            trees: Mutex::default(),
+            trees: self.trees.clone(),
+            unlisted: Mutex::default(),
             rules_file: Mutex::default(),
+            tree: std::sync::OnceLock::new(),
             released: crate::release::Gathered::default(),
             changed: Mutex::default(),
             push_time: None,
@@ -178,6 +178,7 @@ impl<S: Sleeper> Worker<S> {
             fetch_cache: None,
             crates: None,
             muztazh: false,
+            built_deps: None,
             grotz: None,
             nagz: self.nagz.clone(),
             presence: Arc::new(crate::archive::HttpPresence(read_only.github.http.clone())),
@@ -189,6 +190,15 @@ impl<S: Sleeper> Worker<S> {
         *lock(open) = None;
         Ok(Looked::Ran)
     }
+}
+
+/// The pipeline's program in the files of `merge`; `None` when there is none, or none that can be read, which the push's
+/// check says.
+async fn program(mirror: &Mirror, merge: &Sha) -> Result<Option<String>, Error> {
+    Ok(match mirror.file(merge, pipeline::FILE, pipeline::MAX_SOURCE).await.map_err(git)? {
+        File::Missing => None,
+        file => pipeline::source(file).and_then(Result::ok),
+    })
 }
 
 /// The change's files with their contents, or why it has no run: one is gone, or they are too large together.
@@ -213,10 +223,4 @@ async fn edits(change: &Unpushed) -> Result<Result<Vec<(String, Edit)>, Looked>,
         edits.push((path.clone(), edit));
     }
     Ok(Ok(edits))
-}
-
-/// The pipeline at `merge`, if there is one that can be read: the push's check says why it can't be.
-async fn program(mirror: &Mirror, merge: &Sha) -> Result<Option<String>, Error> {
-    let file = mirror.file(merge, pipeline::FILE, pipeline::MAX_SOURCE).await.map_err(git)?;
-    Ok(pipeline::source(file).and_then(Result::ok))
 }
