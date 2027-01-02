@@ -214,11 +214,7 @@ impl Runners {
         inner.jobs.retain(|_, j| !matches!(j.stage, Stage::Done { at } if now.saturating_sub(at) > KEEP_DONE));
         let seq = inner.seq;
         inner.seq = seq.saturating_add(1);
-        let holder = inner
-            .running
-            .iter()
-            .find(|(name, ids)| self.registry.get(name.as_str()).is_some_and(|t| t == tenant) && ids.iter().any(|r| r == id))
-            .map(|(name, _)| name.clone());
+        let holder = self.holder(&inner, id, tenant);
         let stage = match holder {
             Some(runner) => Stage::Claimed { runner },
             None => Stage::Queued,
@@ -311,6 +307,19 @@ impl Runners {
         Claimed { job, stop }
     }
 
+    /// The runner of `tenant` that named job `id` as running in its last claim.
+    fn holder(&self, inner: &Inner, id: &str, tenant: &str) -> Option<String> {
+        let holds = |(name, ids): &(&String, &Vec<String>)| {
+            self.registry.get(name.as_str()).is_some_and(|t| t == tenant) && ids.iter().any(|r| r == id)
+        };
+        inner.running.iter().find(holds).map(|(name, _)| name.clone())
+    }
+
+    /// Whether a runner of `tenant` runs job `id` already: an earlier start of mek handed it out.
+    fn holds(&self, id: &str, tenant: &str) -> bool {
+        self.holder(&lock(&self.inner), id, tenant).is_some()
+    }
+
     /// Has `tenant`'s runner that named job `id` as running in its last claim stop it, when this mek knows no such job:
     /// an earlier version of mek handed it out under a key this one no longer asks for, so nothing here waits for its
     /// report. Whether it was told to stop; a job this mek queued itself is left to its own dispatch.
@@ -319,11 +328,7 @@ impl Runners {
         if inner.jobs.contains_key(id) {
             return false;
         }
-        let holder = inner
-            .running
-            .iter()
-            .find(|(name, ids)| self.registry.get(name.as_str()).is_some_and(|t| t == tenant) && ids.iter().any(|r| r == id))
-            .map(|(name, _)| name.clone());
+        let holder = self.holder(&inner, id, tenant);
         let Some(runner) = holder else { return false };
         let seq = inner.seq;
         inner.seq = seq.saturating_add(1);
@@ -404,6 +409,7 @@ impl RunnerDispatcher {
         let provider = RunnerProvider::new(self.runners.clone(), tenant);
         let job = Job { id: id.clone(), size: crate::money::Size::OWN, time_limit: limit, env, pool: None };
         self.runners.first_claim(tenant).await;
+        let taken_over = self.runners.holds(&id, tenant).then_some(crate::dispatch::TakenOver::Unknown);
         let machine = match provider.start(&job).await {
             Ok(machine) => machine,
             Err(e) => {
@@ -414,13 +420,15 @@ impl RunnerDispatcher {
         let waiting = self.runners.clock.now();
         let report = posted.report(limit).await;
         let report_ms = u64::try_from(self.runners.clock.now().saturating_duration_since(waiting).as_millis()).unwrap_or(u64::MAX);
+        // No booking says when a job began that a runner had already: no less than its phases took.
+        let on_machine = report.as_ref().filter(|_| taken_over.is_some()).map_or(0, |r| r.phases.on_machine_ms());
         let (log, dropped) = self.board.log(&id).unwrap_or_default();
         self.board.forget(&id);
         // A runner that never reported is told to stop its job.
         if report.is_none() {
             let _ = provider.stop(&machine).await;
         }
-        let timing = crate::dispatch::Timing { report_ms, ..crate::dispatch::Timing::default() };
+        let timing = crate::dispatch::Timing { report_ms: report_ms.max(on_machine), taken_over, ..crate::dispatch::Timing::default() };
         Ok(crate::dispatch::Done { id, machine, report, log, dropped, cost: Cents(0), over: None, timing })
     }
 }
@@ -674,13 +682,19 @@ mod tests {
             ending: crate::job::Ending::Passed,
             exit: Some(0),
             summary: "test passed".to_owned(),
-            phases: crate::job::Phases::default(),
+            phases: crate::job::Phases { fetch_ms: 2_000, run_ms: 23_000, ..crate::job::Phases::default() },
             parts: None,
             output_base: None,
         };
         assert!(board.finish(&got.id, report.clone()));
         let done = running.await.expect("join").expect("done");
         assert_eq!((done.id, done.report), (got.id, Some(report)));
+        let timing = crate::dispatch::Timing {
+            report_ms: 25_000,
+            taken_over: Some(crate::dispatch::TakenOver::Unknown),
+            ..crate::dispatch::Timing::default()
+        };
+        assert_eq!(done.timing, timing, "nothing says when it began: no less than its phases");
         assert_eq!(done.log, b"tests\n", "from the first whole line on, as the log's start is lost");
     }
 
