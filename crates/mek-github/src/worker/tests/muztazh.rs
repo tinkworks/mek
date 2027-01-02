@@ -23,8 +23,8 @@ async fn specs(repositories: &str, fork: bool) -> Vec<Spec> {
     }
     app.deliver("opened");
     app.work().await;
-    let specs = mek_core::clock::lock(&machines.specs).iter().map(|(_, spec)| spec.clone()).collect();
-    specs
+    let posted = mek_core::clock::lock(&machines.specs);
+    posted.iter().map(|(_, spec)| spec.clone()).collect()
 }
 
 #[tokio::test]

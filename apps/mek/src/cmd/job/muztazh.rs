@@ -396,7 +396,7 @@ impl<'a> Cargo<'a> {
         // What the offline try lacks is no news.
         let quiet = argv.iter().any(|arg| arg == "--offline");
         let (mut said, mut down, mut looked, mut sent) = (Vec::new(), None, false, Instant::now());
-        let mut take = |said: &mut Vec<u8>| {
+        let take = |said: &mut Vec<u8>| {
             let new = std::mem::take(&mut *lock(&came));
             if !quiet {
                 lock(&t.mek.held).extend_from_slice(&new);
@@ -436,7 +436,8 @@ impl<'a> Cargo<'a> {
         take(&mut said);
         let shown = argv.iter().take_while(|arg| *arg != "--config").cloned().collect::<Vec<_>>().join(" ");
         let how = status.code().map_or_else(|| "stopped".to_owned(), |code| format!("exit {code}"));
-        say(t, &format!("mek job: `{shown}` through muztazh took {} ms, {how}\n", began.elapsed().as_millis()));
+        let through = if argv.iter().any(|arg| arg == "--config") { " through muztazh" } else { "" };
+        say(t, &format!("mek job: `{shown}`{through} took {} ms, {how}\n", began.elapsed().as_millis()));
         Ok(Ran { passed: status.success() && down.is_none(), said: String::from_utf8_lossy(&said).into_owned(), down })
     }
 

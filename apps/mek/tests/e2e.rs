@@ -2001,6 +2001,7 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
             crates: false,
         }),
         remote_cache: None,
+        muztazh: None,
     };
     let spec = |id: &str| mek_machines::job::Spec {
         fetch: fetch.clone(),
@@ -2079,6 +2080,7 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
                 crates: false,
             }),
             remote_cache: None,
+            muztazh: None,
         },
         prepare: if clean {
             vec![vec![
@@ -2815,6 +2817,7 @@ async fn mek_job_refuses_a_download_that_isnt_the_pinned_file() {
         }],
         cache: None,
         remote_cache: None,
+        muztazh: None,
     };
     let posted = board.post(spec);
     let out = run_job(&server, &scratch, "aaaaaaa5", &posted.token.clone()).await;

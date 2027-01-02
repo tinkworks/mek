@@ -989,6 +989,12 @@ impl<S: Sleeper> Worker<S> {
         Some(times.ended_ms?.saturating_sub(times.started_ms?))
     }
 
+    /// The crates kept for the repository of `job`, if they are.
+    fn keeps_crates(&self, job: &Job) -> Option<crate::crate_cache::Crates> {
+        let named = self.crate_cache.contains(&job.repository.to_string().to_ascii_lowercase());
+        named.then(|| crate::crate_cache::Crates::new(self.crates_tried.clone()))
+    }
+
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
     /// recorded when it first ended, or can't be measured. Last, why it read from GitHub's API although mek keeps
@@ -1081,10 +1087,7 @@ impl<S: Sleeper> Worker<S> {
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
-            crates: self
-                .crate_cache
-                .contains(&job.repository.to_string().to_ascii_lowercase())
-                .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
+            crates: self.keeps_crates(job),
             muztazh: self.muztazh.contains(&job.repository.to_string().to_ascii_lowercase()),
             grotz: self.grotz.clone(),
             nagz: self.nagz.clone(),
