@@ -84,7 +84,7 @@ jobs:
         if: steps.plan.outputs.rust == 'true'
         run: echo "list=$(scripts/ci/tools.sh install-action cargo-nextest)" >> "$GITHUB_OUTPUT"
       - if: steps.plan.outputs.rust == 'true'
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: ${{ steps.tools.outputs.list }}
       # `ci-setup.sh recover`: a broken cache gets its narrow fix and one retry (docs/ci.md).
@@ -217,7 +217,7 @@ jobs:
       # The v0.4.3 action puts ci-verdict on PATH from its release (checksum checked); `workflows`
       # refuses a workflow that posts the required `ci` check without running on pull_request and
       # merge_group, or whose `ci` job needs fewer than every other job (this file's own gap).
-      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
       - run: ci-verdict workflows
       - id: plan
         run: scripts/ci/verdict.sh plan --check tla --check lean --check migrations
@@ -225,7 +225,7 @@ jobs:
           EVENT: ${{ github.event_name }}
       - id: tools
         run: echo "list=$(scripts/ci/tools.sh install-missing shellcheck typos zizmor cargo-deny cargo-shear)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: ${{ steps.tools.outputs.list }}
       - run: scripts/ci/actionlint.sh
@@ -288,4 +288,4 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
       - if: failure() && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
+        uses: tinkworks/ci-verdict/red-main@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
