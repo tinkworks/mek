@@ -94,7 +94,7 @@ environment) can ask the route as that person.
 
 ## How long they are kept
 
-Until someone deletes them: the owner's decision (2027-01-01). What follows from it, such as what a full repository
+Until someone deletes them: the owner's decision (2027-01-01). What mek makes of it, such as what a full repository
 answers and how requests are deleted, is in [issues.md](issues.md#requests).
 
 It isn't built yet. Until it is, mek keeps them for 30 days (`KEEP_FOR_MS`): a request older than that
