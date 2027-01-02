@@ -313,8 +313,9 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
    `filter` and `env`. Nothing is compiled and no crate is fetched. A share takes no slot. `mek job` downloads the archive
    while the source comes, straight into zstd and tar (`apps/mek/src/cmd/job/beside.rs`), and gives nextest the unpacked
    files instead (`--binaries-metadata`, `--cargo-metadata`, `--target-dir-remap`), so the archive is never on the disk
-   beside what is in it. It is unpacked in a directory of its own and becomes `/cache/target` only once it is whole. A
-   download that fails or crawls is tried once more. When the archive or the source fails, the other is ended first.
+   beside what is in it. It is unpacked in a directory of its own and becomes `/cache/target` only once it is whole. An
+   archive with a link, or anything but files and directories, is refused, as nextest does. A
+   download that fails or crawls is tried once more, 1.5 s later. When the archive or the source fails, the other is ended first.
 3. **Same paths:** paths compiled into tests (`env!("CARGO_MANIFEST_DIR")`, `env!("CARGO_BIN_EXE_*")`, `env!("OUT_DIR")`) lead
    where the build had them: every machine of the call has the source in `/cache/src` and cargo's target directory in
    `/cache/target`, where a warm slot has them (`Handoff::root`). A machine with no slot has no volume there, so `mek job`
