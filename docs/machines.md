@@ -22,6 +22,12 @@ provider's calls), `boot and report` (what the machine's own phases leave: its b
 `spec`, `source` (a slot's checkout or the tarball), `ready` (handing the files to `job`, a slot's cache), the
 `fetch phase` and the `command`. The check's value has the same numbers as `phases` and `timing`.
 
+A job that an earlier attempt began, as of the mek before a deploy or one whose start got no clear answer, counts from its
+booking (`booked_ms`). How long the start took went with that attempt, so the line says `start, boot and report` as one,
+and that an earlier attempt began it. Where nothing says when the job began (a runner's job has no booking), the line says `at least`, with what the
+machine's own phases took. Answers from before 2027-01-02 counted from the takeover: one whose phases are longer than
+its time reads as `at least` too.
+
 The answer doesn't wait for the machine to be stopped and its booking settled
 ([#408](https://github.com/tinkworks/mek/issues/408)): both go on after it, and mek's log says how long they took
 (`settle_ms`). The booking holds its maximum until then, which counts against the month's limit for a job that starts in

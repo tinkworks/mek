@@ -58,8 +58,8 @@ Once, as yourself, after installing `mek` at `/usr/local/bin/mek`. `cargo instal
 default toolchain, not the one `rust-toolchain.toml` pins, so name it:
 
 ```bash
-rustup toolchain install 1.100.1 --profile minimal
-cargo +1.100.1 install --locked --git https://github.com/tinkworks/mek mek
+rustup toolchain install 1.101.0 --profile minimal
+cargo +1.101.0 install --locked --git https://github.com/tinkworks/mek mek
 sudo install -m 755 ~/.cargo/bin/mek /usr/local/bin/mek
 ```
 

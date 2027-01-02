@@ -13,7 +13,7 @@ ARG MEK_FROM=build
 # ci/machine/fly.toml): the builder compiles mek once, for the machines' image, and takes it from its cache here. An e2e
 # test compares the two. Debian bookworm, because its glibc is older than that of both images that /mek runs in.
 # A target cache holds host binaries linked against one glibc: every target mount names its release.
-FROM rust:1.100.1-slim-bookworm AS build
+FROM rust:1.101.0-slim-bookworm AS build
 # `dist` (thin LTO, 1 CGU) is the smallest; `--build-arg PROFILE=release` builds faster.
 # fly.toml sets both of these for the deployed image.
 ARG PROFILE=dist
@@ -30,7 +30,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # build lays the app out without a GPU (`--html`). Its own stage, so it builds beside the wasm. Rune and the
 # rest build at opt-level 0 here, not the 2 that app/Cargo.toml gives a window you use: 214 s on a cold
 # builder where 500 s, and the same HTML byte for byte (docs/hosting.md, "The web app's build").
-FROM rust:1.100.1-slim-trixie AS first
+FROM rust:1.101.0-slim-trixie AS first
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,id=first-cargo-registry,target=/usr/local/cargo/registry \
@@ -45,7 +45,7 @@ RUN --mount=type=cache,id=first-cargo-registry,target=/usr/local/cargo/registry 
 # The app's web build (app/README.md, "Build"), served under /app/ by `mek serve --app-dir`. Its own
 # stage, so BuildKit builds it beside the server. It takes Rune's `web-build.sh` and `rune` CLI from a
 # checkout of the revision app/Cargo.toml pins, which must name the same one.
-FROM rust:1.100.1-slim-trixie AS web
+FROM rust:1.101.0-slim-trixie AS web
 ARG RUNE_REV=4152d10f0851e4ccf59921f4c1870e01fdf9b9eb
 ARG WASM_BINDGEN=0.2.129
 # Python 3.13 (trixie's) for web-build.sh, with Brotli for app/web/finish.py; git for the Rune
@@ -54,7 +54,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git python3 python3-brotli \
     && rm -rf /var/lib/apt/lists/*
 # The image's toolchain for every build, Rune's checkout included (its rust-toolchain.toml names another).
-ENV RUSTUP_TOOLCHAIN=1.100.1
+ENV RUSTUP_TOOLCHAIN=1.101.0
 # Its own cargo caches: cargo locks them in CARGO_HOME, outside the mounts, so the `build` stage
 # running beside this one must never share them.
 RUN rustup target add wasm32-unknown-unknown

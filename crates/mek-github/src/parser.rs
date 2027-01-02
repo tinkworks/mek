@@ -87,7 +87,7 @@ pub fn child() -> Option<u8> {
     if watching.is_err() {
         return Some(UNWATCHED);
     }
-    let judge = || serve(&mut BufReader::new(io::stdin()), &mut BufWriter::new(io::stdout()));
+    let judge = || serve(&mut io::stdin().lock(), &mut BufWriter::new(io::stdout()));
     let judged = std::thread::Builder::new().stack_size(STACK).spawn(judge).map(std::thread::JoinHandle::join);
     Some(u8::from(!matches!(judged, Ok(Ok(Ok(()))))))
 }
