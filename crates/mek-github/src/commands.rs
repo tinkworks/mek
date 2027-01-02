@@ -243,6 +243,11 @@ pub(crate) fn compiles(function: &str, options: Option<&Map<String, Value>>) -> 
         return None;
     }
     let mut fields = options?.clone();
+    // A build script can read the file that a path in `env` names, which no one compares.
+    let paths = |env: &Value| env.as_object().is_some_and(|env| env.values().any(|v| v.as_str().is_some_and(|v| v.contains(['/', '\\']))));
+    if fields.get("env").is_some_and(paths) {
+        return None;
+    }
     let runs_nothing = |fields: &mut Map<String, Value>| fields.retain(|key, _| !["filter", "ignored", "threads"].contains(&key.as_str()));
     runs_nothing(&mut fields);
     fields.get_mut("runs").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut).for_each(runs_nothing);
@@ -1523,6 +1528,8 @@ mod tests {
         assert_eq!(of(runs).as_deref(), Some(argv));
         assert_ne!(of(json!({"floor": 72, "features": ["a/b"]})).as_deref(), Some(argv));
         assert!(compiles("test", json!({}).as_object()).is_none());
+        assert!(of(json!({ "floor": 5, "env": { "SCHEMA": "on" } })).is_some());
+        assert!(of(json!({ "floor": 5, "env": { "SCHEMA": "/work/src/schema.json" } })).is_none(), "a file that no one compares");
     }
 
     #[test]

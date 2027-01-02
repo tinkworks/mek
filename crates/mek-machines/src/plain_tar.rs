@@ -50,8 +50,14 @@ pub struct Plain<W> {
     /// The header that is coming, or the pax header after it.
     held: Vec<u8>,
     next: Next,
-    /// The path that the last pax header gave the entry after it, and whether there was one.
-    pax: Option<Option<String>>,
+    /// What the pax header before the next entry says of it.
+    pax: Option<Pax>,
+}
+
+/// What a pax header says that matters here.
+struct Pax {
+    /// The entry's path, in place of its header's.
+    path: Option<String>,
 }
 
 enum Next {
@@ -131,18 +137,17 @@ impl<W: Write> Plain<W> {
                 _ => Err("a pax header that is empty, too long or one of two".to_owned()),
             };
         }
-        let named = match self.pax.take().flatten() {
-            Some(path) => path,
-            None => {
-                let text = |field: &[u8]| {
-                    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
-                    std::str::from_utf8(field.get(..end).unwrap_or_default())
-                        .map(str::to_owned)
-                        .map_err(|_| "a path that isn't text".to_owned())
-                };
-                let (name, before) = (text(field(0, 100))?, text(field(345, 500))?);
-                if before.is_empty() { name } else { format!("{before}/{name}") }
-            }
+        let named = if let Some(path) = self.pax.take().and_then(|pax| pax.path) {
+            path
+        } else {
+            let text = |field: &[u8]| {
+                let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+                std::str::from_utf8(field.get(..end).unwrap_or_default())
+                    .map(str::to_owned)
+                    .map_err(|_| "a path that isn't text".to_owned())
+            };
+            let (name, before) = (text(field(0, 100))?, text(field(345, 500))?);
+            if before.is_empty() { name } else { format!("{before}/{name}") }
         };
         let (directory, path) = match kind {
             b"0" if !named.ends_with('/') => (false, named.as_str()),
@@ -206,9 +211,9 @@ fn octal(field: &[u8]) -> Option<u64> {
     u64::from_str_radix(std::str::from_utf8(number).ok()?, 8).ok()
 }
 
-/// The path in a pax header's records (`<length> <key>=<value>\n`), when it has one; refused when it says anything that isn't
+/// What a pax header's records say (`<length> <key>=<value>\n`); refused when it says anything that isn't
 /// in [`PAX`], such as another size or a link's target.
-fn pax(mut records: &[u8]) -> Result<Option<String>, String> {
+fn pax(mut records: &[u8]) -> Result<Pax, String> {
     let bad = || "a pax header that isn't one".to_owned();
     let mut path = None;
     while !records.is_empty() {
@@ -228,10 +233,11 @@ fn pax(mut records: &[u8]) -> Result<Option<String>, String> {
         }
         records = rest;
     }
-    Ok(path)
+    Ok(Pax { path })
 }
 
 #[cfg(test)]
+#[expect(clippy::arithmetic_side_effects, reason = "sizes of the tests' own")]
 mod tests {
     use super::*;
 
@@ -268,7 +274,7 @@ mod tests {
     }
 
     fn record(said: &str) -> Vec<u8> {
-        let length = (said.len() + 3..).find(|n| n.to_string().len() + 2 + said.len() == *n).expect("a length");
+        let length = (said.len() + 3..said.len() + 9).find(|n| n.to_string().len() + 2 + said.len() == *n).expect("a length");
         format!("{length} {said}\n").into_bytes()
     }
 
