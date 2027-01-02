@@ -94,6 +94,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         if github.is_some() || tokens.is_some() { Some(crate::backend::people_stores(&a.db, clock.clone())?) } else { None };
     // The writes of a signed-in admin go in it too.
     let actions = people_stores.as_ref().map(|stores| stores.2.clone());
+    let issues = crate::backend::issue_store(&a.db, clock.clone(), people_stores.as_ref().and_then(|stores| stores.3.clone()))?;
     // One store for the worker that fetches the mirrors and the routes that read them: it knows which are current.
     let git_dir = std::env::var_os("MEK_GIT_DIR").filter(|dir| !dir.is_empty()).map(std::path::PathBuf::from);
     let git = git_dir.clone().map(mek_git::Store::new);
@@ -102,6 +103,9 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         Some(settings) => {
             let repositories: Vec<String> = settings.repositories().iter().map(ToString::to_string).collect();
             tracing::info!(?repositories, "GitHub App: taking deliveries at /github/webhook");
+            if !settings.checks() {
+                tracing::warn!("MEK_CHECKS=off: no pull request, merge group or push to main gets a check, and no red main is bisected");
+            }
             let (mut receiver, mut worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
             if let Some(address) = a.app_dir.as_ref().and_then(|_| public_url()) {
                 worker = worker.with_app(&address);
@@ -117,7 +121,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             }
             // Whoever installs the App is the tenant's first owner (docs/platform.md).
             let receiver = match &people_stores {
-                Some((trust, _, _)) => receiver.with_founding(trust.clone(), mek_client::TokioSleeper),
+                Some((trust, _, _, _)) => receiver.with_founding(trust.clone(), mek_client::TokioSleeper),
                 None => receiver,
             };
             (Some(receiver), Some(worker))
@@ -193,13 +197,24 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
                 }
             };
             let worker = worker.with_fetch_cache(bucket);
-            match std::env::var("MEK_CRATE_CACHE").ok().map(|list| mek_github::crate_cache::parse(&list)) {
+            let worker = match std::env::var("MEK_CRATE_CACHE").ok().map(|list| mek_github::crate_cache::parse(&list)) {
                 Some(Ok(repositories)) => {
                     tracing::info!(?repositories, "what cargo downloads is kept there too, for these repositories");
                     worker.with_crate_cache(repositories)
                 }
                 Some(Err(why)) => {
                     tracing::warn!(why, "MEK_CRATE_CACHE isn't read: each machine downloads its crates");
+                    worker
+                }
+                None => worker,
+            };
+            match std::env::var("MEK_BUILT_DEPS_TRIAL").ok().map(|list| mek_github::crate_cache::parse(&list)) {
+                Some(Ok(repositories)) => {
+                    tracing::info!(?repositories, "main's compiled dependencies are kept there and tried, for these repositories");
+                    worker.with_built_deps_trial(repositories)
+                }
+                Some(Err(why)) => {
+                    tracing::warn!(why, "MEK_BUILT_DEPS_TRIAL isn't read: no compiled dependencies are kept or tried");
                     worker
                 }
                 None => worker,
@@ -260,7 +275,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     // A level granted over the routes is bound to the GitHub account that has the login then.
     let accounts_on_github = github.as_ref().map(mek_github::Receiver::accounts);
     let people = match (&tokens, people_stores) {
-        (Some(tokens), Some((trust, vouches, actions))) => {
+        (Some(tokens), Some((trust, vouches, actions, _))) => {
             tracing::info!(
                 "the trust ladder and vouches on /api/owners/*/people and /api/repos/*/statements, authorized by MEK_API_TOKENS"
             );
@@ -337,7 +352,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         runs: runs_page,
         code,
         git: git_http,
-        issues: Some(Arc::new(mek_server::issues_api::IssuesApi::new(crate::backend::issue_store(&a.db)?))),
+        issues: Some(Arc::new(mek_server::issues_api::IssuesApi::new(issues))),
         act,
         accounts,
         app: a.app_dir.clone(),

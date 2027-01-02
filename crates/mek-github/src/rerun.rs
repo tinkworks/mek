@@ -357,11 +357,11 @@ pub(crate) fn names(id: &str, files: &Commit) -> bool {
 }
 
 /// Whether the verdict with this `id` speaks for its files: `runs`, the store's at that commit, has no newer round of
-/// them, nor one that hasn't come to its end or that another judge answered in. Without a run of them there is only the check to go by.
+/// them, nor one that hasn't come to its end or has an [`outdated`] answer. Without a run of them there is only the check to go by.
 pub(crate) fn speaks(runs: &[Listed], id: &str) -> bool {
     let newest = runs.iter().filter(|l| names(id, &l.run.about.files)).max_by_key(|l| l.run.about.round);
     newest.is_none_or(|l| {
-        let stale = l.jobs.iter().any(|(job, _)| judged_by_another(job));
+        let stale = l.jobs.iter().any(|(job, _)| outdated(job));
         l.run.outcome.is_some_and(|outcome| outcome != Outcome::Cancelled)
             && !stale
             && with_round(without_round(id), l.run.about.round) == id
@@ -389,6 +389,12 @@ pub(crate) fn will_answer(open: &Listed, doing: &What, what: &What, id: Option<&
 pub(crate) fn judged_by_another(job: &Job) -> bool {
     let judged = |answer: &Answer| matches!(answer.outcome, Outcome::Passed | Outcome::Failed) && answer.value["judge"] != JUDGE;
     job.function == "lockRules" && job.answer.as_ref().is_some_and(judged)
+}
+
+/// Whether the answer of `job` no longer counts, so that its run's verdict doesn't either: another judge gave it, or it was
+/// taken back, as a local answer is that mek's own run contradicts (#431).
+pub(crate) fn outdated(job: &Job) -> bool {
+    job.taken_back || judged_by_another(job)
 }
 
 /// A round after the first: what was asked, and the jobs of the round before.
@@ -436,7 +442,10 @@ impl Again {
         }
         let answer = before.answer.as_ref()?;
         let keep = match answer.outcome {
-            Outcome::Passed => before.inputs.is_none() && job.inputs.is_none() && !before.taken_back && (own || !before.machine),
+            Outcome::Passed => {
+                let ours = !before.machine || (own && crate::pipeline::by_these_rules(answer));
+                before.inputs.is_none() && job.inputs.is_none() && !before.taken_back && ours
+            }
             Outcome::Failed | Outcome::NoAnswer => !self.what.all,
             Outcome::Cancelled | Outcome::Skipped => false,
         };
@@ -553,7 +562,12 @@ mod tests {
             machine,
             inputs: inputs.then(|| Inputs::from_digest([1; 32])),
             attempt: 1,
-            answer: outcome.map(|outcome| Answer { outcome, value: Value::Null, summary: "it said".to_owned(), log: None }),
+            answer: outcome.map(|outcome| Answer {
+                outcome,
+                value: json!({ "source": mek_runs::MACHINE_RULES }),
+                summary: "it said".to_owned(),
+                log: None,
+            }),
             answer_from: None,
             local_from: None,
             taken_back: false,
@@ -583,6 +597,11 @@ mod tests {
             assert_eq!(kept(what, job(None, false, true), None, true), None);
         }
         assert_eq!(kept(&one, job(Some(passed), false, true), Some("a"), true), None, "asked for by name");
+        for (machine, outcome) in [(true, None), (false, Some(passed))] {
+            let mut before = job(Some(passed), false, machine);
+            before.answer.as_mut().expect("an answer").value = Value::Null;
+            assert_eq!(kept(&all, before, None, true), outcome, "a machine's of other rules runs again");
+        }
     }
 
     /// A round takes nothing of the one before for a job it has begun, nor when nobody knows what was asked.

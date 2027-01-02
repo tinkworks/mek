@@ -669,6 +669,18 @@ pub struct IssueDetail {
     pub locked: bool,
     pub decisions: Vec<Decision>,
     pub sync: IssueSync,
+    /// The revision of mek's own fields (`blocked_by`, `route`, `decisions`): what a write of them is sent with.
+    #[serde(default)]
+    pub own_revision: u64,
+}
+
+/// What a write or an undo of an issue's own fields answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueWritten {
+    /// The fields' revision now.
+    pub revision: u64,
+    /// The action log's entry, which undoes it.
+    pub entry: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

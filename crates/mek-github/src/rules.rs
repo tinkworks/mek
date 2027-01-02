@@ -5,15 +5,16 @@
 //! server reads them, from the mirror or from GitHub's API: the process has no token, and none of the server's
 //! environment.
 
-use crate::api::{File, InstallationApi, Sha, TreeEntry};
+use crate::api::{File, InstallationApi, Sha};
 use crate::lock::{findings, findings_and_more};
 use crate::parser::{Limits, Running, Stopped, Unjudged, heard, receive, receive_within, said, send, send_json, with_process, wrong};
 use crate::pipeline::{
     Context, MAX_API_READS, MAX_MIRROR_FILES, MAX_REPO_FILES, MAX_REPO_TEXT, MAX_TEXT, RulesFile, unanswered as no_answer,
 };
 use crate::repo_toml;
+use crate::trees::{Listing, Tree};
 use crate::turns::{BUSY, PATIENCE, RULES, with_run};
-use mek_runs::{Answer, Kind, Outcome};
+use mek_runs::{Answer, Inputs, Kind, Outcome};
 use repo_rules::{Entry, Found, Rules};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -38,6 +40,9 @@ const MAX_SAID: u64 = 2 << 20;
 
 /// The most bytes of notes in a job's value, which holds 64 KiB in all (`mek_runs::Answer`). The rest are counted.
 const MAX_NOTES_VALUE: usize = 32 << 10;
+
+/// The most text that one call reads from GitHub's API. It is kept while the call lasts.
+const MAX_API_TEXT: usize = 32 << 20;
 
 /// The longest path that is asked for.
 const MAX_PATH: usize = 64 << 10;
@@ -75,7 +80,7 @@ type Fetch<'a> = dyn FnMut(ReadFrom, &str) -> Result<Option<String>, String> + '
 /// What a process is asked about.
 struct Question {
     /// The text of `repo-rules.toml`.
-    rules: String,
+    rules: Arc<str>,
     /// The merge's tree, as [`listing`] writes it.
     listing: String,
     /// The commit a ratchet compares with.
@@ -85,15 +90,15 @@ struct Question {
 }
 
 /// A tree's entries as one text: each one's kind and path, ended by a NUL, which no path has.
-fn listing(entries: &[TreeEntry]) -> String {
+fn listing(entries: &Listing) -> String {
     let mut out = String::with_capacity(entries.iter().map(|entry| entry.path.len().saturating_add(2)).fold(0, usize::saturating_add));
-    for entry in entries {
+    for entry in entries.iter() {
         out.push(match entry.kind {
             Kind::File | Kind::Executable => 'f',
             Kind::Link => 'l',
             Kind::Submodule => 's',
         });
-        out.push_str(&entry.path);
+        out.push_str(entry.path);
         out.push('\0');
     }
     out
@@ -308,7 +313,7 @@ pub(crate) fn serve(question: &Value, from: &mut impl Read, out: &mut impl Write
     let mut text = || String::from_utf8(receive(from)?).map_err(|_| wrong("not UTF-8"));
     let (rules, listing) = (text()?, text()?);
     let base = question["base"].as_str().unwrap_or_default().to_owned();
-    let asked = Question { rules, listing, base, mirrored: question["mirrored"] == true };
+    let asked = Question { rules: rules.into(), listing, base, mirrored: question["mirrored"] == true };
     if question["repoRules"] == "reads" {
         send(out, &reads(&asked).map_or_default(|reads| reads.into_iter().map(u8::from).collect::<Vec<u8>>()))?;
         return out.flush();
@@ -413,7 +418,14 @@ pub(crate) async fn in_turn<T: Send + 'static>(
     with_run(call).await.unwrap_or(Err(stopped))
 }
 
-/// One file that is read from GitHub's API, from the thread that talks with the process to the run, which has the token.
+/// What the thread that talks with the process asks of the run, which has the token for GitHub's API.
+enum Asked {
+    /// The merge's tree, which the mirror couldn't list.
+    Tree(std::sync::mpsc::SyncSender<Tree>),
+    File(Wanted),
+}
+
+/// One file that is read from GitHub's API.
 struct Wanted {
     from: ReadFrom,
     /// The file's path, or the id of the blob that holds a link's target: asked for by its path, GitHub answers with the
@@ -428,10 +440,24 @@ struct Files {
     mirrored: Mirrored,
     base: String,
     merge: String,
-    /// The blob of each symbolic link of the merge.
-    links: BTreeMap<String, String>,
-    api: mpsc::UnboundedSender<Wanted>,
+    tree: Tree,
+    /// The places in `tree` of the merge's symbolic links, by their paths.
+    links: Vec<usize>,
+    api: mpsc::UnboundedSender<Asked>,
     fetched: BTreeMap<(ReadFrom, String), Result<Option<String>, String>>,
+}
+
+/// The places in `tree` of its symbolic links, sorted by path.
+fn links_of(tree: &Listing) -> Vec<usize> {
+    let mut links: Vec<usize> = tree.iter().enumerate().filter(|(_, entry)| entry.kind == Kind::Link).map(|(at, _)| at).collect();
+    links.sort_unstable_by_key(|at| tree.get(*at).map(|entry| entry.path));
+    links
+}
+
+/// The blob that holds the target of the symbolic link at `path`, one of `links`.
+fn link_at<'a>(tree: &'a Listing, links: &[usize], path: &str) -> Option<&'a str> {
+    let at = links.binary_search_by_key(&Some(path), |at| tree.get(*at).map(|entry| entry.path)).ok()?;
+    Some(tree.get(*links.get(at)?)?.sha)
 }
 
 impl Files {
@@ -440,8 +466,8 @@ impl Files {
             ReadFrom::Merge => (path, self.mirrored.read(&self.merge, path)),
             ReadFrom::Base => (path, self.mirrored.read(&self.base, path)),
             ReadFrom::Target => {
-                let Some(id) = self.links.get(path) else { return Ok(None) };
-                (id.as_str(), self.mirrored.target(id))
+                let Some(id) = link_at(&self.tree, &self.links, path) else { return Ok(None) };
+                (id, self.mirrored.target(id))
             }
         };
         if let Some(found) = found {
@@ -453,7 +479,7 @@ impl Files {
         }
         let gone = |()| "mek stopped reading files".to_owned();
         let (reply, answered) = std::sync::mpsc::sync_channel(1);
-        self.api.send(Wanted { from, name: name.to_owned(), reply }).map_err(|_| gone(()))?;
+        self.api.send(Asked::File(Wanted { from, name: name.to_owned(), reply })).map_err(|_| gone(()))?;
         let fetched = answered.recv().map_err(|_| gone(()))?;
         self.fetched.insert(key, fetched.clone());
         fetched
@@ -529,12 +555,16 @@ impl FromApi<'_> {
         };
         match file {
             Ok(File::Bytes(bytes)) => {
-                self.total = self.total.saturating_add(bytes.len());
-                if self.total > MAX_REPO_TEXT {
-                    Err(format!("mek read over {} MiB of files for this call, the most it checks", MAX_REPO_TEXT >> 20))
-                } else {
-                    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                self.total = self.total.saturating_add(text.len());
+                if self.total > MAX_API_TEXT {
+                    let why = format!(
+                        "mek's mirror couldn't answer, and the files are over {} MiB, the most mek reads from GitHub's API for one check",
+                        MAX_API_TEXT >> 20
+                    );
+                    return Err(self.unread.get_or_insert(why).clone());
                 }
+                Ok(Some(text))
             }
             Ok(File::Missing) => Ok(None),
             Ok(File::TooLarge) if wanted.from == ReadFrom::Target => Ok(Some(TARGET_TOO_LONG.to_owned())),
@@ -545,15 +575,75 @@ impl FromApi<'_> {
 }
 
 impl Context<'_> {
-    /// For each of `entries`, whether the answer on the rules `text` depends on it. `None` when that can't be told.
-    pub(crate) async fn rules_read(&self, text: String, entries: &[TreeEntry]) -> Option<Vec<bool>> {
-        let question = Question { rules: text, listing: listing(entries), base: String::new(), mirrored: false };
-        let work = move |running: &Running| match crate::parser::program() {
-            Some(program) => reads_by(program, LIMITS, running, &question),
-            None => Ok(reads(&question)),
+    /// The reads of one call from GitHub's API.
+    fn api_reads(&self) -> FromApi<'_> {
+        FromApi { github: self.github, base: self.base, merge: self.merge, total: 0, calls: 0, unread: None }
+    }
+
+    /// Does `work` in its turn with the merge's tree, which it gets only then: many calls wait for theirs, and a tree is
+    /// large. What `work` asks for is read by `api`.
+    async fn with_tree<T: Send + 'static>(
+        &self,
+        patience: Duration,
+        api: &mut FromApi<'_>,
+        work: impl FnOnce(&Running, Tree, mpsc::UnboundedSender<Asked>) -> T + Send + 'static,
+    ) -> Result<Result<T, &'static str>, crate::api::Error> {
+        // What is wrong with the tree needs no turn.
+        drop(self.tree_entries(self.merge).await?);
+        let (ask, mut asked) = mpsc::unbounded_channel();
+        let (trees, mirror) = (Arc::clone(&self.trees), self.mirror.clone());
+        let (repository, merge) = (self.repository.clone(), self.merge.as_str().to_owned());
+        let call = move |running: &Running| {
+            // Without the run where it can: it may be at another job.
+            let here = trees.get(&repository, &merge).or_else(|| trees.listed(mirror.as_ref()?, &repository, &merge).ok());
+            let tree = if let Some(tree) = here {
+                tree
+            } else {
+                let (reply, answered) = std::sync::mpsc::sync_channel(1);
+                ask.send(Asked::Tree(reply)).ok()?;
+                answered.recv().ok()?
+            };
+            Some(work(running, tree, ask))
         };
-        let done = in_turn(LIMITS, self.github.repository_name(), self.goes_first(), NAMING_PATIENCE, work).await;
-        done.ok()?.ok()?.filter(|read| read.len() == entries.len())
+        let mut calling = std::pin::pin!(in_turn(LIMITS, self.github.repository_name(), self.goes_first(), patience, call));
+        let mut unlisted = None;
+        let done = loop {
+            tokio::select! {
+                done = &mut calling => break done,
+                Some(asked) = asked.recv() => match asked {
+                    Asked::Tree(reply) => match self.tree_entries(self.merge).await {
+                        Ok(tree) => drop(reply.send(tree)),
+                        Err(error) => unlisted = Some(error),
+                    },
+                    Asked::File(wanted) => drop(wanted.reply.send(api.read(&wanted).await)),
+                },
+            }
+        };
+        match (done, unlisted) {
+            (Ok(Some(done)), _) => Ok(Ok(done)),
+            (_, Some(error)) => Err(error),
+            (Ok(None), None) => Ok(Err("mek couldn't list the files")),
+            (Err(why), None) => Ok(Err(why)),
+        }
+    }
+
+    /// The inputs of an answer on the rules `text`, as `named` makes them of the tree and, for each of its entries, whether
+    /// the answer depends on it. `None` when that can't be told.
+    pub(crate) async fn rules_read(
+        &self,
+        text: Arc<str>,
+        named: impl FnOnce(&Listing, Vec<bool>) -> Inputs + Send + 'static,
+    ) -> Result<Option<Inputs>, crate::api::Error> {
+        let work = move |running: &Running, tree: Tree, _| {
+            let question = Question { rules: text, listing: listing(&tree), base: String::new(), mirrored: false };
+            let read = match crate::parser::program() {
+                Some(program) => reads_by(program, LIMITS, running, &question).ok()?,
+                None => reads(&question),
+            };
+            drop(question);
+            read.filter(|read| read.len() == tree.len()).map(|read| named(&tree, read))
+        };
+        Ok(self.with_tree(NAMING_PATIENCE, &mut self.api_reads(), work).await?.ok().flatten())
     }
 
     /// `repo-rules.toml` at the merge, checked by repo-rules on the merge's files; the base a ratchet
@@ -581,30 +671,20 @@ impl Context<'_> {
             RulesFile::Text(text) => text,
             RulesFile::NotText => return failed("Not text", "`repo-rules.toml` isn't UTF-8 text.".to_owned()),
         };
-        let entries = self.tree_entries(self.merge).await?;
         let (base, merge) = (self.base.as_str().to_owned(), self.merge.as_str().to_owned());
-        let question = Question { rules, listing: listing(&entries), base: base.clone(), mirrored: self.mirror.is_some() };
-        let links = entries.into_iter().filter(|entry| entry.kind == Kind::Link).map(|entry| (entry.path, entry.sha)).collect();
-        let (api, mut asked) = mpsc::unbounded_channel();
         let mirrored = Mirrored { mirror: self.mirror.clone(), total: 0 };
-        let mut files = Files { mirrored, base, merge, links, api, fetched: BTreeMap::new() };
-        let work = move |running: &Running| {
+        let work = move |running: &Running, tree: Tree, api| {
+            let question = Question { rules, listing: listing(&tree), base: base.clone(), mirrored: mirrored.mirror.is_some() };
+            let links = links_of(&tree);
+            let mut files = Files { mirrored, base, merge, tree, links, api, fetched: BTreeMap::new() };
             let fetch: &mut Fetch<'_> = &mut |from, path| files.fetch(from, path);
             match crate::parser::program() {
                 Some(program) => judge_by(program, LIMITS, running, &question, fetch),
                 None => judge(&question, fetch).map_err(|error| Unjudged::Files(error.to_string())),
             }
         };
-        let mut checking = std::pin::pin!(in_turn(LIMITS, self.github.repository_name(), self.goes_first(), PATIENCE, work));
-        let mut api = FromApi { github: self.github, base: self.base, merge: self.merge, total: 0, calls: 0, unread: None };
-        let done = loop {
-            tokio::select! {
-                done = &mut checking => break done,
-                Some(wanted) = asked.recv() => {
-                    let _ = wanted.reply.send(api.read(&wanted).await);
-                }
-            }
-        };
+        let mut api = self.api_reads();
+        let done = self.with_tree(PATIENCE, &mut api, work).await?;
         // First: the checker takes a file it couldn't get for a rule that is broken.
         if let Some(why) = api.unread {
             return unanswered(&why);
@@ -629,10 +709,10 @@ pub fn rules_by(
     links: &[(&str, String)],
     text: &mut dyn FnMut(&str) -> String,
 ) -> Result<Answer, Unjudged> {
-    let entry = |path: &str, kind: Kind| TreeEntry { path: path.to_owned(), kind, sha: String::new() };
-    let entries: Vec<TreeEntry> =
-        files.iter().map(|path| entry(path, Kind::File)).chain(links.iter().map(|(path, _)| entry(path, Kind::Link))).collect();
-    let question = Question { rules: rules.to_owned(), listing: listing(&entries), base: String::new(), mirrored: true };
+    let files = files.iter().map(|path| (path.as_str(), Kind::File));
+    let entries = files.chain(links.iter().map(|(path, _)| (*path, Kind::Link)));
+    let entries: Listing = entries.map(|(path, kind)| crate::trees::TreeEntry { path, kind, sha: "" }).collect();
+    let question = Question { rules: rules.into(), listing: listing(&entries), base: String::new(), mirrored: true };
     let mut fetch = |from: ReadFrom, path: &str| {
         let target = links.iter().find(|(link, _)| *link == path).map(|(_, target)| target.clone());
         Ok(if from == ReadFrom::Target { target } else { Some(text(path)) })
@@ -643,6 +723,7 @@ pub fn rules_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trees::TreeEntry;
 
     /// Every link leads to `loops`, whose target is `target`: what each of `links` links says, how many targets were
     /// read, and the most names that the tree got in one.
@@ -662,7 +743,7 @@ mod tests {
 
     fn judged(rules: &str, text: &str) -> Answer {
         let listing = "frepo-rules.toml\0fsrc/a.rs\0".to_owned();
-        let question = Question { rules: rules.to_owned(), listing, base: "base".to_owned(), mirrored: false };
+        let question = Question { rules: rules.into(), listing, base: "base".to_owned(), mirrored: false };
         judge(&question, &mut |_, _| Ok(Some(text.to_owned()))).expect("an answer")
     }
 
@@ -716,6 +797,16 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
+    #[test]
+    fn a_link_is_found_by_its_path_in_any_order() {
+        let entry = |path, kind, sha| TreeEntry { path, kind, sha };
+        let entries =
+            [entry("z", Kind::Link, "1"), entry("m", Kind::File, "2"), entry("a/b", Kind::Link, "3"), entry("k", Kind::Link, "4")];
+        let tree: Listing = entries.into_iter().collect();
+        let links = links_of(&tree);
+        assert_eq!(["z", "m", "a/b", "k", "a"].map(|path| link_at(&tree, &links, path)), [Some("1"), None, Some("3"), Some("4"), None]);
+    }
+
     /// From the mirror, a target over the limit isn't read whole. A target is a blob like a file's, so files stand for links.
     #[test]
     fn a_target_from_the_mirror_has_the_same_longest_length() {
@@ -755,9 +846,8 @@ mod tests {
         [[ratchet]]\nid = \"floor\"\nwhy = \"w\"\nfile = \"n\"\npattern = '(.*)'\nmay = \"rise\"\n";
 
     fn question(rules: &str, entries: &[(&str, Kind)]) -> Question {
-        let entry = |(path, kind): &(&str, Kind)| TreeEntry { path: (*path).to_owned(), kind: *kind, sha: String::new() };
-        let entries: Vec<TreeEntry> = entries.iter().map(entry).collect();
-        Question { rules: rules.to_owned(), listing: listing(&entries), base: "main".to_owned(), mirrored: true }
+        let entries: Listing = entries.iter().map(|&(path, kind)| TreeEntry { path, kind, sha: "" }).collect();
+        Question { rules: rules.into(), listing: listing(&entries), base: "main".to_owned(), mirrored: true }
     }
 
     fn asked() -> Question {

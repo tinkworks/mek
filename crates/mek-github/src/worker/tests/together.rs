@@ -9,10 +9,10 @@ use mek_machines::job::{ALL_PARTS, Ending, PartReport, Parts, Phases, Report, Sp
 use std::sync::{Arc, Mutex};
 
 /// How a machine ends the check `function` in the `nth` machine of the test; `None` is a machine that sent no report.
-type Plan = fn(nth: usize, function: &str) -> Option<Ending>;
+pub(super) type Plan = fn(nth: usize, function: &str) -> Option<Ending>;
 
 /// Machines that run a spec's parts as `mek job` does, by a plan.
-struct Grouped {
+pub(super) struct Grouped {
     plan: Plan,
     specs: Mutex<Vec<Spec>>,
     /// What each check also prints and reports: nothing, but where a test says otherwise.
@@ -57,6 +57,7 @@ impl crate::Machines for Grouped {
             phases: Phases::default(),
             parts: Some(Parts { mark: "m".to_owned(), ended }),
             output_base: None,
+            compared: true,
         });
         Box::pin(async move {
             Ok(Done {
@@ -73,7 +74,7 @@ impl crate::Machines for Grouped {
     }
 }
 
-fn grouped(program: &str, plan: Plan) -> (super::App, Arc<Grouped>) {
+pub(super) fn grouped(program: &str, plan: Plan) -> (super::App, Arc<Grouped>) {
     let mut app = pipeline_app(program, &lockfile("three"));
     app.github.file_at(&sha(3), crate::pipeline::FILE, program);
     let machines = Arc::new(Grouped { plan, specs: Mutex::default(), says: String::new() });
@@ -82,7 +83,7 @@ fn grouped(program: &str, plan: Plan) -> (super::App, Arc<Grouped>) {
 }
 
 /// The functions each machine ran, in order.
-fn ran(machines: &Grouped) -> Vec<Vec<String>> {
+pub(super) fn ran(machines: &Grouped) -> Vec<Vec<String>> {
     lock(&machines.specs).iter().map(|spec| spec.parts.iter().map(|part| part.function.clone()).collect()).collect()
 }
 

@@ -344,4 +344,4 @@ pub(crate) async fn sign_out(AdminEmail(email): AdminEmail, _: SameOrigin, State
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

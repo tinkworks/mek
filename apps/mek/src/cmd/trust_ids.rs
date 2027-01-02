@@ -29,7 +29,7 @@ pub(crate) async fn run(c: Command) -> anyhow::Result<()> {
     let settings = mek_github::Settings::from_env(|name| std::env::var(name).ok())?
         .context("set the GitHub App's MEK_GITHUB_* variables, as the server has them (docs/hosting.md)")?;
     let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
-    let (trust, _, _) = crate::backend::people_stores(&a.db, clock.clone())?;
+    let (trust, _, _, _) = crate::backend::people_stores(&a.db, clock.clone())?;
     let accounts = mek_github::accounts::Accounts::new(settings, Arc::new(mek_github::http_client()?), clock);
     let report = accounts.backfill(trust.as_ref(), a.dry_run).await?;
     let verb = if a.dry_run { "would bind" } else { "bound" };

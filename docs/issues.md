@@ -94,10 +94,11 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 | --- | --- | --- |
 | `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed; new: `revision`, `accepted`, and `outside` and `imported`, both empty until it is edited in mek |
 | `mek_native_issue` | issue of mek's own | the same columns as `mek_issue`, its author's mek account, and `outside` |
-| `mek_issue_home` | repository | the next number, for issues and CRs alike, `follows_github`, when that stopped, when its issues close |
+| `mek_issue_home` (built) | repository | the next number, for issues and CRs alike, `follows_github`, when that stopped, when its issues close |
 | `mek_issue_comment` | comment | number, author, body, times, `revision`, `accepted`; `outside`; if imported, GitHub's id, `author_association` and `imported`, and `outside` is empty until it is edited in mek |
 | `mek_issue_text` | replaced title or body | the text before an edit, by revision, with its `outside` and `accepted` |
-| `mek_issue_link` | link | `parent` or `blocked_by`, the other issue, in any repository of the tenant, and whether GitHub or mek set it |
+| `mek_issue_link` (built) | link | `parent` or `blocked_by`, the other issue, in any repository of the tenant, and whether GitHub or mek set it |
+| `mek_issue_own_history` (built) | replaced own fields | blockers, route and decisions before a write, by revision |
 | `mek_issue_label` | label of an issue | its name, for filtering |
 | `mek_label`, `mek_milestone` | label, milestone | name, color, description; title, description, state, due date |
 | `mek_issue_check` | acceptance check | the job that must pass on main, and the commit and run where it last did |
@@ -111,7 +112,7 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 - **`revision`** goes up with each edit. A write names the revision it read and is refused if another came
   first, as `Store::set_own` already does.
 - **Links in a table**, not in `own`, because "ready" and "what does this block" ask from both ends. For one
-  release both are written, so the version before still reads its own. There `#12` means GitHub's, as it does today;
+  release both are written, so the version before still reads its own; this one reads the blockers from the table. There `#12` means GitHub's, as it does today;
   a link to an issue of mek's own is written only to the table, and only after that release. An import adds and removes only the links
   GitHub set, and doesn't copy them to `own`.
 - **Claims aren't stored again.** `mek_agent_claim` will hold `gh-42` or `42` with its time limit. Today's name,
@@ -123,7 +124,7 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
   `pull-42`, in the events of reviews, stays GitHub's too. "Ready" is open, with every blocker closed and no claim in force.
 - **History is the action log.** Each write adds its `mek_action` row in the same transaction: who, for whom,
   under which grant, and how to undo it. An undo holds 4,096 bytes and a body more, so a text edit's undo names
-  a revision in `mek_issue_text`.
+  a revision in `mek_issue_text`, and an undo of mek's own fields one in `mek_issue_own_history`.
 - **Text is checked as it is written**: cleaned by `mek_core::text`, refused if erk finds a secret, and at most
   65,536 characters, GitHub's own limit. Imported text is kept as GitHub has it and cleaned when shown.
 
@@ -277,7 +278,9 @@ A repository that is removed takes its requests with it when it is purged, after
 | stop following GitHub's issues, follow them again | the repository's owner |
 
 An agent may do what its grant names, never more than its person, and never the last three rows. Until mek has
-per-repository readers, every route is for admins signed in through Cloudflare Access, as now.
+per-repository readers, every route is for admins signed in through Cloudflare Access, as now. A write also needs
+their GitHub sign-in, whose login the action log names. No grant names a write to an issue yet, so the routes refuse
+an agent; the store logs one under its grant.
 
 ## Built
 
@@ -285,6 +288,8 @@ per-repository readers, every route is for admins signed in through Cloudflare A
   import and its two routes.
 - Requests: sending, limits, keeping them for good, the maintainers' route, and deleting and restoring
   ([requests.md](requests.md)).
+- `mek_issue_home`, and an import that leaves alone a repository that stopped following GitHub (migration
+  `000055_issue_home`). No server can stop one yet.
 - Agents' claims and events (`crates/mek-agents`, migration `000038_agents`).
 
 ## Next
@@ -310,8 +315,13 @@ One pull request each, in this order. Each works without the ones after it.
    the `/repos/…` routes, which are GitHub's own shape; the numbers in JSON (`--json`, the app's API, a review's
    `pull`); what mek writes to GitHub, where `#12` is GitHub's; the action log's `owner/name#12`; and the commands
    that aren't built.
-4. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 9.
-5. Writes to mek's own fields (blockers, route, decisions), with links in their table.
+4. (Built, migration `000055_issue_home`.) `mek_issue_home`, and an import that leaves alone a repository that stopped
+   following. It has to be deployed before step 9. The store can stop a repository and follow it again, for its tests:
+   nothing in the server does either, and the numbers and the closing rule aren't read yet.
+5. (Built, migration `000056_issue_own`.) Writes to mek's own fields (blockers, route, decisions), with links in
+   their table: `POST .../issues/{number}/own` and `.../own/{entry}/undo`, each in the action log as `issue.fields`
+   on `owner/name#gh-12`. A blocker is an issue of the same owner. The release after this one stops writing the
+   links to `own`.
 6. Working out who is outside, and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.
 7. Comments, labels, milestones, sub-issues and GitHub's blocked-by in the import and the store. Milestones are then
    read from the store.

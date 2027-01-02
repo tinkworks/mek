@@ -204,6 +204,8 @@ GitHub's own shape, with its bare numbers.
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/merge` | public | merges the head they saw into the base they saw, squashed unless they ask otherwise, by a way the repository allows; as above |
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/land` | public | lands the stack they saw, up to this pull request, bottom first, or nothing if a layer moved or is held; as above |
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/state` | public | closes or reopens; as above |
+| `POST /api/app/repositories/{owner}/{repo}/issues/{number}/own` | public | replaces mek's own blockers, route and decisions of an issue (`{"revision", "own"}`, the revision as the issue's `own_revision`), in mek's store and its action log, nothing on GitHub; for the same and from the same page as the writes above, and a 403 for an agent; refused (409) when someone wrote first, and (422) when the text holds what looks like a secret |
+| `POST /api/app/repositories/{owner}/{repo}/issues/{number}/own/{entry}/undo` | public | puts back what that write replaced, while nothing wrote since (409), and logs it as its undo, which can be undone the same way; as above |
 | `GET /healthz` | public | the process answers, 503 while a new machine warms up beside the old one; it never asks the database |
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
 | `POST /daemon/blobs/missing` | public | `{"hashes": ["<64hex>", ...]}`: which of the hashes aren't stored; a 404 until `MEK_DAEMON_TOKEN` is set |

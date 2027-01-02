@@ -1,9 +1,10 @@
 //! In-memory [`Store`], for tests: the same rules as Postgres, and nothing left after a restart.
 
 use crate::{
-    Answer, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Job, JobId, LOG_LIFE, Listed, LocalAnswer, LocalId, Log, MAX_AT_HEAD,
-    MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing,
-    Trace, check_note, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
+    Answer, Boot, Call, Commit, Contradicted, Dated, Disagreements, Ending, Error, Found, Held, Job, JobId, LOG_LIFE, Listed, LocalAnswer,
+    LocalId, Log, MAX_AT_HEAD, MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Run, RunId, RunOf, Scope,
+    Seen, Store, Times, Timing, Trace, cant_contradict, check_note, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace,
+    verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_core::clock::{SharedClock, lock};
@@ -50,8 +51,22 @@ struct Inner {
     runs: BTreeMap<RunId, Row>,
     jobs: i64,
     boots: i32,
-    /// Local answers, with whether each was taken back.
-    locals: BTreeMap<LocalId, (LocalAnswer, bool)>,
+    locals: BTreeMap<LocalId, Local>,
+}
+
+/// What one signer was contradicted about.
+#[derive(Default)]
+struct Wrong {
+    name: String,
+    /// Each with its repository's number.
+    inputs: std::collections::BTreeSet<(u64, [u8; 32])>,
+}
+
+struct Local {
+    answer: LocalAnswer,
+    taken_back: bool,
+    /// The job that showed it to be wrong.
+    contradicted_by: Option<JobId>,
 }
 
 struct Row {
@@ -126,23 +141,90 @@ impl Inner {
     /// The newest local answer that passed and that a job of `repository` and `scope` may use.
     fn local(&self, call: &Call, repository: u64, scope: Scope) -> Option<(LocalId, Answer)> {
         let inputs = call.inputs.filter(|_| call.local && scope != Scope::Main)?;
-        let fits = |(_, (local, taken_back)): &(&LocalId, &(LocalAnswer, bool))| {
+        let fits = |(_, Local { answer: local, taken_back, .. }): &(&LocalId, &Local)| {
             !taken_back
                 && local.repository.id == repository
                 && local.scope == scope
                 && local.inputs == inputs
                 && local.answer.outcome == Outcome::Passed
+                && !self.locals.values().any(|other| {
+                    let same = other.answer.signer == local.signer && other.answer.inputs == inputs;
+                    same && other.answer.repository.id == repository && self.stands(other)
+                })
         };
-        self.locals.iter().rev().find(fits).map(|(id, (local, _))| (*id, local.answer.clone()))
+        self.locals.iter().rev().find(fits).map(|(id, local)| (*id, local.answer.answer.clone()))
+    }
+
+    /// Whether `local` was contradicted, and is still not [`Self::confirmed`].
+    fn stands(&self, local: &Local) -> bool {
+        local.contradicted_by.is_some() && !self.confirmed(local.answer.repository.id, local.answer.inputs)
+    }
+
+    /// Whether a machine's own answer for these inputs passed, in the repository.
+    fn confirmed(&self, repository: u64, inputs: crate::Inputs) -> bool {
+        let here = self.runs.values().filter(|row| row.run.about.repository.id == repository);
+        here.flat_map(|row| &row.jobs).map(|e| &e.job).any(|job| {
+            let own = job.machine && job.answer_from.is_none() && job.local_from.is_none() && !job.taken_back;
+            own && job.inputs == Some(inputs) && job.answer.as_ref().is_some_and(|a| a.outcome == Outcome::Passed)
+        })
+    }
+
+    fn contradict(&mut self, id: JobId) -> Result<Contradicted, Error> {
+        let mut jobs = self.runs.values().flat_map(|row| row.jobs.iter().map(move |e| (&row.run.about, &e.job)));
+        let (about, job) = jobs.find(|(_, job)| job.id == id).ok_or_else(|| no_such_job(id))?;
+        let own = job.machine && job.answer_from.is_none() && job.local_from.is_none();
+        let passed = job.answer.as_ref().is_some_and(|a| a.outcome == Outcome::Passed);
+        let inputs = job.inputs.filter(|_| own && !passed).ok_or_else(|| cant_contradict(id))?;
+        let (repository, scope) = (about.repository.id, about.scope);
+        let confirmed = self.confirmed(repository, inputs);
+        let (mut signers, mut wrong) = (std::collections::BTreeSet::new(), Vec::new());
+        for (local, row) in &mut self.locals {
+            let same = row.answer.repository.id == repository && row.answer.inputs == inputs;
+            if !same || row.answer.answer.outcome != Outcome::Passed {
+                continue;
+            }
+            if !row.taken_back && !confirmed {
+                (row.taken_back, row.contradicted_by) = (true, Some(id));
+            }
+            if row.contradicted_by == Some(id) {
+                wrong.push(*local);
+            }
+            if row.contradicted_by.is_some() && row.answer.scope == scope {
+                signers.insert(row.answer.name().to_owned());
+            }
+        }
+        let mut runs = Vec::new();
+        for (run, row) in &mut self.runs {
+            for job in row.jobs.iter_mut().map(|e| &mut e.job).filter(|j| j.local_from.is_some_and(|l| wrong.contains(&l))) {
+                job.taken_back = true;
+                runs.push(*run);
+            }
+        }
+        runs.dedup();
+        Ok(Contradicted { signers: signers.into_iter().collect(), runs })
+    }
+
+    fn disagreements(&self) -> Vec<Disagreements> {
+        let mut by: BTreeMap<[u8; 32], Wrong> = BTreeMap::new();
+        for local in self.locals.values().filter(|local| self.stands(local)) {
+            let Wrong { name, inputs } = by.entry(local.answer.signer).or_default();
+            local.answer.name().clone_into(name);
+            inputs.insert((local.answer.repository.id, local.answer.inputs.0));
+        }
+        let count = |inputs: usize| i64::try_from(inputs).unwrap_or(i64::MAX);
+        let mut all: Vec<_> =
+            by.into_iter().map(|(signer, Wrong { name, inputs })| Disagreements { signer, name, inputs: count(inputs.len()) }).collect();
+        all.sort_by_key(|d| std::cmp::Reverse(d.inputs));
+        all
     }
 
     fn report_local(&mut self, answer: &LocalAnswer) -> Result<LocalId, Error> {
         answer.check()?;
-        if let Some((id, (known, _))) = self.locals.iter().find(|(_, (known, _))| known.receipt == answer.receipt) {
-            return if known.says_the_same(answer) { Ok(*id) } else { Err(crate::same_receipt_other_answer()) };
+        if let Some((id, known)) = self.locals.iter().find(|(_, known)| known.answer.receipt == answer.receipt) {
+            return if known.answer.says_the_same(answer) { Ok(*id) } else { Err(crate::same_receipt_other_answer()) };
         }
         let id = self.locals.last_key_value().map_or(1, |(id, _)| id + 1);
-        self.locals.insert(id, (answer.clone(), false));
+        self.locals.insert(id, Local { answer: answer.clone(), taken_back: false, contradicted_by: None });
         Ok(id)
     }
 
@@ -270,7 +352,7 @@ impl Inner {
         let left = |row: &&mut Row| {
             let about = &row.run.about;
             let its = about.repository.name.eq_ignore_ascii_case(name) && about.scope == scope;
-            row.run.outcome.is_none() && row.epoch <= boot.0 && its && current != Some(&about.files)
+            row.run.outcome.is_none() && row.epoch <= boot.0 && its && about.checks().is_none() && current != Some(&about.files)
         };
         let end = |row: &mut Row| {
             for entry in &mut row.jobs {
@@ -289,8 +371,8 @@ impl Inner {
         let job =
             self.runs.values().flat_map(|row| row.jobs.iter().map(|e| &e.job)).find(passed).ok_or_else(|| nothing_to_take_back(id))?;
         if let Some(local) = job.local_from {
-            if let Some((_, taken_back)) = self.locals.get_mut(&local) {
-                *taken_back = true;
+            if let Some(local) = self.locals.get_mut(&local) {
+                local.taken_back = true;
             }
             let mut runs = Vec::new();
             for (run, row) in &mut self.runs {
@@ -316,9 +398,9 @@ impl Inner {
 
     fn revoke_signers(&mut self, keep: &[[u8; 32]]) -> Vec<RunId> {
         let mut revoked = Vec::new();
-        for (id, (local, taken_back)) in &mut self.locals {
-            if !keep.contains(&local.signer) {
-                *taken_back = true;
+        for (id, local) in &mut self.locals {
+            if !keep.contains(&local.answer.signer) {
+                local.taken_back = true;
                 revoked.push(*id);
             }
         }
@@ -470,6 +552,14 @@ impl Store for MemStore {
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
         ready(self.inner().take_back(job))
+    }
+
+    fn contradict(&self, job: JobId) -> BoxFut<'_, Result<Contradicted, Error>> {
+        ready(self.inner().contradict(job))
+    }
+
+    fn disagreements(&self) -> BoxFut<'_, Result<Vec<Disagreements>, Error>> {
+        ready(Ok(self.inner().disagreements()))
     }
 
     fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> BoxFut<'a, Result<Vec<RunId>, Error>> {

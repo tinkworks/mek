@@ -106,16 +106,24 @@ impl Tree {
         format!("Checking {} on {} {}{untracked}", count(self.changed, "changed"), self.onto, super::short(&self.base))
     }
 
-    /// Writes the merge's files in `dir`, as GitHub's archive of a commit has them.
+    /// Writes the merge's files in `dir`, byte for byte and all of them, as a machine has them (docs/machines.md, "The
+    /// commit's own files").
     pub(super) fn unpack(&self, dir: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
         let archive = self.scratch.path().join("files.tar");
         let to = archive.to_str().context("the scratch directory's path isn't UTF-8")?;
-        git(&self.overlay.store().path(&self.name), &["archive", "--format=tar", "--output", to, &self.merge])?;
+        let bare = self.overlay.store().path(&self.name);
+        std::fs::create_dir_all(bare.join("info"))?;
+        std::fs::write(bare.join("info/attributes"), crate::cmd::job::checkout::EXACT)?;
+        git(&bare, &["archive", "--format=tar", "--output", to, &self.merge])?;
         let unpacked = process("tar").arg("-xf").arg(&archive).arg("-C").arg(dir).stdin(Stdio::null()).output().context("running tar")?;
         anyhow::ensure!(unpacked.status.success(), "tar: {}", String::from_utf8_lossy(&unpacked.stderr).trim());
         std::fs::remove_file(&archive)?;
-        Ok(())
+        let tree = git(&bare, &["rev-parse", &format!("{}^{{tree}}", self.merge)])?;
+        // Not as text: a path need not be UTF-8.
+        let listing = git_in(&bare, &["ls-tree", "-r", "-z", "--full-tree", &tree]).output().context("running git")?;
+        anyhow::ensure!(listing.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&listing.stderr).trim());
+        crate::cmd::job::tree::check(dir, &listing.stdout, &tree)
     }
 }
 

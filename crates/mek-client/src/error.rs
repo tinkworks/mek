@@ -8,6 +8,9 @@ pub enum Error {
     Tls(#[from] mek_tls::Error),
     #[error("request: {0}")]
     Request(#[from] hyper_util::client::legacy::Error),
+    /// No connection, for the request that dialed and for those that waited for it.
+    #[error(transparent)]
+    Dial(std::sync::Arc<Error>),
     #[error("reading body: {0}")]
     Body(#[from] hyper::Error),
     #[error("the response is longer than {0} bytes")]

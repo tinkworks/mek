@@ -327,3 +327,26 @@ async fn a_cancelled_run_hides_no_older_pass_from_a_group() {
     store.end(held, mek_runs::Ending::Cancelled, "").await.expect("end");
     assert_eq!(app.machines_for_group_of(&machines, 5).await.len(), 1);
 }
+
+/// `MEK_CHECKS=off`: the next start ends what an earlier one left of pull requests and main, and looks at none of it.
+#[tokio::test]
+async fn with_checks_off_a_run_left_open_is_ended_and_not_resumed() {
+    let (mut app, _, store) = waiting_app();
+    app.worker.checks = false;
+    let boot = store.boot().await.expect("boot");
+    for (scope, head, round) in [(mek_runs::Scope::Pull(5), Some(2), 1), (mek_runs::Scope::Main, None, mek_runs::PUSH_ROUND)] {
+        let commit = |n| mek_runs::Commit::new(&sha(n)).expect("a commit");
+        let about = mek_runs::NewRun {
+            repository: mek_runs::Repository { id: crate::fake::REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope,
+            files: commit(9),
+            head: head.map(commit),
+            round,
+        };
+        assert!(matches!(store.open(boot, &about).await.expect("open"), mek_runs::Opened::New(_)));
+    }
+    app.worker.resume().await;
+    assert!(app.worker.queue.take(false).is_none(), "nothing to look at");
+    let runs = store.recent(None).await.expect("runs");
+    assert_eq!(runs.iter().map(|l| l.run.outcome).collect::<Vec<_>>(), [Some(Outcome::Cancelled); 2]);
+}

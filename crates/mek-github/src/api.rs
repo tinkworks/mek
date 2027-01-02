@@ -5,6 +5,7 @@ use crate::PERMISSIONS;
 use crate::accounts::Installed;
 use crate::lock::Verdict;
 use crate::settings::Repository;
+use crate::trees::{Listing, TreeEntry};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use mek_client::{ClientOptions, HttpClient, Response};
@@ -182,15 +183,6 @@ pub(crate) struct Pull {
 pub(crate) struct Repo {
     pub(crate) default_branch: String,
     pub(crate) id: u64,
-}
-
-/// One entry of a commit's tree: where it is, what kind of thing it is, and Git's id for its contents
-/// (a submodule's commit). Enough to name a job's inputs without reading the contents.
-#[derive(Clone, Debug)]
-pub(crate) struct TreeEntry {
-    pub(crate) path: String,
-    pub(crate) kind: mek_runs::Kind,
-    pub(crate) sha: String,
 }
 
 /// An Actions run as GitHub shows it.
@@ -1331,16 +1323,15 @@ impl InstallationApi<'_> {
 
     /// The paths that are only in one of two commits' trees, or differ in contents or mode, sorted.
     async fn differing_files(&self, base: &Sha, head: &Sha) -> Result<Vec<String>, Error> {
-        let mut before: BTreeMap<String, TreeEntry> =
-            self.tree_entries(base).await?.into_iter().map(|entry| (entry.path.clone(), entry)).collect();
+        let (old, new) = (self.tree_entries(base).await?, self.tree_entries(head).await?);
+        let mut before: BTreeMap<&str, TreeEntry<'_>> = old.iter().map(|entry| (entry.path, entry)).collect();
         let mut out = Vec::new();
-        for entry in self.tree_entries(head).await? {
-            let same = before.remove(&entry.path).is_some_and(|was| was.kind == entry.kind && was.sha == entry.sha);
-            if !same {
-                out.push(entry.path);
+        for entry in new.iter() {
+            if before.remove(entry.path) != Some(entry) {
+                out.push(entry.path.to_owned());
             }
         }
-        out.extend(before.into_keys());
+        out.extend(before.into_keys().map(str::to_owned));
         out.sort();
         Ok(out)
     }
@@ -1606,7 +1597,7 @@ impl InstallationApi<'_> {
 
     /// Every entry in the tree of `at` that has a kind and a blob id, without reading any contents:
     /// a job's inputs are these ids, so an earlier answer can be reused without re-reading the files.
-    pub(crate) async fn tree_entries(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
+    pub(crate) async fn tree_entries(&self, at: &Sha) -> Result<Listing, Error> {
         #[derive(Deserialize)]
         struct Entry {
             path: String,
@@ -1631,7 +1622,7 @@ impl InstallationApi<'_> {
         if answer.truncated || answer.tree.len() > MAX_LISTED {
             return Err(Error::TooManyFiles(format!("the tree has more than {MAX_LISTED} files, or more than GitHub lists in one answer")));
         }
-        let mut entries = Vec::new();
+        let mut entries = Listing::default();
         for entry in answer.tree {
             // GitHub types a file, symlink or executable `blob` and a submodule `commit`; the mode says which.
             let typed = matches!(entry.kind.as_str(), "blob" | "commit");
@@ -1639,7 +1630,7 @@ impl InstallationApi<'_> {
                 && !entry.sha.is_empty()
                 && let Some(kind) = mek_runs::Kind::from_mode(&entry.mode)
             {
-                entries.push(TreeEntry { path: entry.path, kind, sha: entry.sha });
+                entries.push(TreeEntry { path: &entry.path, kind, sha: &entry.sha });
             }
         }
         Ok(entries)

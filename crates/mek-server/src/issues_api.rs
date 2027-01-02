@@ -1,6 +1,7 @@
 //! `GET /api/app/repositories/{owner}/{repo}/issues` and `.../issues/{number}`: a configured repository's issues, from
 //! mek's store (`mek_issues`), for the app (`mek_ux::wire`). Behind the same gate as `read_api`: the routes exist only
-//! with Cloudflare Access and the GitHub App, and each handler asks for the admin.
+//! with Cloudflare Access and the GitHub App, and each handler asks for the admin. Writes of mek's own fields are
+//! the module `write`.
 //!
 //! A read first brings the store up to date with GitHub, at most once a minute and for 5 seconds; nothing runs
 //! on a timer, so an idle mek asks neither GitHub nor the database. When GitHub can't be read, what is kept is
@@ -8,6 +9,8 @@
 //!
 //! An issue's text is a stranger's: it is passed on as data, and nothing here acts on it.
 #![deny(clippy::arithmetic_side_effects)]
+
+pub(crate) mod write;
 
 use crate::pulls_api::{number, read, reads, refuse, why};
 use crate::read_api::{SignedIn, no_store};
@@ -75,6 +78,11 @@ impl IssuesApi {
         let mut problem = None;
         let mut ended = false;
         for _ in 0..IMPORT_PAGES {
+            // One that stopped following GitHub's issues keeps what it has, and GitHub isn't asked. Looked at before
+            // each page: the store refuses one that stopped while it was read.
+            if !self.store.follows_github(scope).await? {
+                return Ok(None);
+            }
             let from = self.store.synced(scope).await?.unwrap_or_default().at;
             match reads.issues_from(repository, from).await {
                 // `false`: another mek imported this page first, and the next turn goes on from there.
@@ -209,6 +217,7 @@ mod tests {
     use mek_core::clock::Fake;
     use mek_github::fake::FakeGithub;
     use mek_issues::{Decision, MemStore, Own};
+    use mek_settings::action::{Name, Principal};
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -228,7 +237,8 @@ mod tests {
         let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
         let settings = FakeGithub::settings(&pem, "https://api.github.com");
         let (receiver, _) = mek_github::start(settings, github.clone(), clock.clone(), mek_client::TokioSleeper);
-        let store = Arc::new(MemStore::new());
+        let actions = Arc::new(mek_settings::action::MemStore::new(clock.clone()));
+        let store = Arc::new(MemStore::new(actions));
         let config = Config {
             access: with_access.then(|| Arc::new(access(Fake::at_unix(NOW)).0)),
             github: with_app.then_some(receiver),
@@ -326,7 +336,8 @@ mod tests {
             route: Some("a person".into()),
             decisions: vec![Decision { question: "Which?".into(), answer: None }],
         };
-        served.store.set_own(&scope, 1, 0, &own).await.expect("mek's fields");
+        let sam = Principal::person(Name::new("sam").expect("a name"));
+        served.store.set_own(&scope, 1, 0, &own, &sam).await.expect("mek's fields");
 
         served.has(1, 9, json!({"title": "renamed", "body": script}));
         let asked = served.github.requests();
@@ -345,6 +356,21 @@ mod tests {
         assert_eq!(closed.issues.iter().map(|i| (i.number, i.state_reason.as_deref())).collect::<Vec<_>>(), [(2, Some("not_planned"))]);
         let admin = token("owner@example.com");
         assert_eq!(served.ask(&wire::issue(REPO, 3), Some(&admin)).await.0, StatusCode::NOT_FOUND, "a pull request");
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_stopped_following_is_not_asked_for_on_github() {
+        let served = served(true, true);
+        served.has(1, 1, json!({}));
+        let _: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        served.store.set_follows_github(&Scope::parse(REPO).expect("a repository"), Some(0)).await.expect("stop");
+        served.has(1, 9, json!({"title": "renamed on GitHub"}));
+        served.clock.advance(FRESH_FOR);
+        let asked = served.github.requests();
+        let kept: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        assert_eq!(kept.issues.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["issue 1"]);
+        assert_eq!(kept.sync, wire::IssueSync { complete: true, problem: None });
+        assert_eq!(served.github.requests(), asked);
     }
 
     #[tokio::test]

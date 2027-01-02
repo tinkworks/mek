@@ -73,7 +73,8 @@ impl Context<'_> {
             bucket,
             &self.repository,
             &workspace(arguments).ok()?,
-            self.push && may_write(function),
+            // Main's job that only compiles dependencies can be another than the one that keeps the crates.
+            self.push && may_write(function) && (!self.writes_built(function, arguments) || self.writes_crates(function, arguments)),
             self.clock.unix(),
             life,
         ))
@@ -106,7 +107,7 @@ impl Context<'_> {
         };
         let (manifest, parts) = fetch::crates_looks(bucket, &self.repository, key, &digest, self.clock.unix(), HEAD_LIFE);
         let manifest = self.presence.text(manifest).await?;
-        let mut whole = manifest.is_some_and(|text| fetch::manifest_lock(&text) == Some(digest.as_str()));
+        let mut whole = manifest.is_some_and(|text| fetch::manifest_lock(&text).is_some_and(|(lock, _)| lock == digest));
         for part in parts {
             whole = whole && self.presence.present(part).await?;
         }

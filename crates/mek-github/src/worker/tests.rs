@@ -12,10 +12,13 @@ use mek_core::retry::Instant;
 use mek_core::wait::{Budget, until_blocking};
 
 mod amounts;
+mod built_deps;
 mod crate_cache;
 mod group_reach;
 mod left_open;
+mod local;
 mod long_tree;
+mod many_trees;
 mod mask;
 mod merge_queue;
 mod posted;
@@ -32,6 +35,7 @@ mod sweep;
 mod together;
 mod toml_limits;
 mod traces;
+mod tree;
 mod unpushed;
 
 #[test]
@@ -62,6 +66,22 @@ struct App {
 /// A `Cargo.lock` with one published package. A change of only its checksum is a problem.
 fn lockfile(checksum: &str) -> String {
     format!("version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\nchecksum = \"{checksum}\"\n")
+}
+
+/// What git says in `dir` to `args`, with `input` to read and no configuration but the repository's.
+#[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
+fn git(dir: &std::path::Path, input: &str, args: &[&str]) -> String {
+    use std::io::Write as _;
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("git");
+    // Closed once written. A command that reads nothing may have ended before.
+    let _ = child.stdin.take().expect("a pipe").write_all(input.as_bytes());
+    let output = child.wait_with_output().expect("git");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 /// An App whose GitHub has pull request 5, from `sha(1)` on main to `sha(2)`, which changes a checksum
@@ -868,6 +888,7 @@ impl crate::Machines for Machined {
             phases: mek_machines::job::Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         });
         let done = mek_machines::dispatch::Done {
             id: "job00001".to_owned(),
@@ -943,6 +964,7 @@ impl crate::Machines for Scripted {
             phases: mek_machines::job::Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         });
         let done = mek_machines::dispatch::Done {
             id: "job00001".to_owned(),
@@ -1738,7 +1760,9 @@ async fn a_trusting_change_takes_a_local_answer_instead_of_a_machine() {
         app.github.pull(6, &sha(4), &sha(3), &sha(1));
         app.github.merge(6, &sha(9));
         app.deliver_for("opened", 6);
-        app.work().await;
+        // Not what comes after the verdict, when mek does the job itself to compare (`local`).
+        let look = app.worker.queue.take(false).expect("the pull request");
+        app.worker.look_all(&look).await;
         assert_eq!(mek_core::clock::lock(&machines.specs).len(), if trust { 1 } else { 2 }, "trust {trust}");
         let summary = app.summary("mek / format");
         assert_eq!(summary.contains("reported from a local run"), trust, "trust {trust}: {summary}");

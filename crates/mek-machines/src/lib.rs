@@ -26,6 +26,7 @@
 
 pub mod board;
 pub mod bookings;
+pub mod built;
 pub mod decide;
 pub mod dispatch;
 pub mod fake;
@@ -37,6 +38,7 @@ pub mod job;
 pub mod ledger;
 pub mod money;
 pub mod net;
+pub mod plain_tar;
 pub mod provider;
 pub mod runner;
 pub mod slots;

@@ -26,6 +26,7 @@ use std::time::Duration;
 
 mod files;
 mod group;
+mod local;
 mod main_runs;
 mod mirror;
 mod post;
@@ -55,6 +56,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let pulls = Arc::new(crate::pulls::PullReads::new(github.clone(), settings.repositories.clone()));
     let receiver = Receiver {
         secret: settings.webhook_secret,
+        checks: settings.checks,
         repositories: settings.repositories.clone(),
         queue: queue.clone(),
         clock: clock.clone(),
@@ -72,6 +74,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let firsts = Arc::new(mek_runs::MemFirsts::new(clock.clone(), runs.clone()));
     let worker = Worker {
         queue,
+        checks: settings.checks,
         repositories: settings.repositories,
         github,
         retry: Executor::new(policy, sleeper),
@@ -91,9 +94,12 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         fetch_cache: None,
         crate_cache: std::collections::BTreeSet::new(),
         crates_tried: crate::crate_cache::Tried::default(),
+        built_deps: std::collections::BTreeSet::new(),
+        built_known: Arc::default(),
         presence: None,
         grotz: None,
         nagz: Arc::default(),
+        trees: Arc::default(),
         trust: None,
         packages: None,
         reruns: crate::rerun::Reruns::default(),
@@ -125,6 +131,8 @@ pub struct Worker<S> {
     /// Where the app is served, for the link in a check: `https://<host>/app`.
     app: Option<String>,
     queue: Arc<Queue>,
+    /// Whether mek judges changes ([`Settings::checks`]): without, no run is resumed and no red main is bisected.
+    checks: bool,
     /// The repositories mek acts on: a run left open by an earlier start is resumed only for these.
     repositories: Vec<crate::settings::Repository>,
     github: Arc<Github>,
@@ -157,10 +165,15 @@ pub struct Worker<S> {
     /// The repositories whose crates and git dependencies are kept there, `owner/name` in lower case.
     crate_cache: std::collections::BTreeSet<String>,
     crates_tried: crate::crate_cache::Tried,
+    /// The repositories whose compiled dependencies main keeps there and pull requests try, as `crate_cache` has them.
+    built_deps: std::collections::BTreeSet<String>,
+    built_known: Arc<crate::built_deps::Known>,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
     /// What `nagz()` found before, for each repository.
     nagz: Arc<crate::nagz_cache::NagzCache>,
+    /// The files of the commits its runs look at.
+    trees: Arc<crate::trees::Trees>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
@@ -232,7 +245,8 @@ struct Subject<'a> {
     /// Whether this is a push to the default branch, main's own run, not a merge group's (a group has `Scope::Group`):
     /// only then may a job write main's level of the fetch cache, and nothing is posted on the commit.
     push: bool,
-    /// Whether this is a part of a red group, run to find who broke it ([`split`]): nothing is posted on the commit.
+    /// Whether this is a part of a red group, run to find who broke it ([`split`]), or a pull request's jobs that had local
+    /// answers ([`local`]): nothing is posted on the commit.
     part: Option<&'a split::Part>,
 }
 
@@ -349,6 +363,14 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_crate_cache(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
         self.crate_cache = repositories;
+        self
+    }
+
+    /// Keeps the dependencies main compiles for these repositories (`crate_cache::parse`) in the fetch cache's bucket, and
+    /// tries them beside their pull requests' jobs.
+    #[must_use]
+    pub fn with_built_deps_trial(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
+        self.built_deps = repositories;
         self
     }
 
@@ -522,6 +544,10 @@ impl<S: Sleeper> Worker<S> {
                     continue;
                 }
             };
+            if !self.checks {
+                self.end_left(held, "mek's checks were turned off before the run's end.").await;
+                continue;
+            }
             let Some(repository) = self.repositories.iter().find(|r| r.is(&run.about.repository.name)) else {
                 self.end_left(held, "mek no longer acts on this repository.").await;
                 continue;
@@ -548,7 +574,11 @@ impl<S: Sleeper> Worker<S> {
                 }
                 None => continue,
             };
-            let kind = if number == PUSH { Kind::Push } else { Kind::Pull(PullJob { number, push_time: None, receipt }) };
+            let kind = match run.about.checks() {
+                Some(checked) => Kind::Local(checked),
+                None if number == PUSH => Kind::Push,
+                None => Kind::Pull(PullJob { number, push_time: None, receipt }),
+            };
             let queued = self.queue.push(Job { repository: repository.clone(), kind, installation });
             tracing::info!(%repository, number, run = run.id, queued, "resuming a run an earlier start left open");
             if !queued {
@@ -585,6 +615,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Mirror => return self.look_apart("mirror", job, stop).await,
             Kind::Rerun(_) => return self.look_apart("re-run", job, stop).await,
             Kind::Unpushed(_) => return self.look_apart("unpushed", job, stop).await,
+            Kind::Local(_) => return self.look_apart("local answers", job, stop).await,
         };
         let stages = Arc::new(Stages::picked(root, receipt(job), &*self.clock));
         // Boxed by the scope: a look is a large future, and this one is a part of others.
@@ -618,6 +649,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Push => self.look_push(job, stages).await,
             Kind::Rerun(rerun) => self.look_rerun(job, rerun).await,
             Kind::Unpushed(unpushed) => self.look_unpushed(job, unpushed).await,
+            Kind::Local(run) => self.look_local(job, *run).await,
         }
     }
 
@@ -687,6 +719,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Push => self.end_others(repository, Scope::Main, None, GAVE_UP).await,
             Kind::Group(group) => self.end_group(repository, &group.candidate.head, GAVE_UP).await,
             Kind::Unpushed(unpushed) => self.end_others(repository, unpushed.change.scope(), None, GAVE_UP).await,
+            Kind::Local(run) => self.end_check(*run, GAVE_UP).await,
             Kind::Run(_) | Kind::Mirror | Kind::Rerun(_) => {}
         }
     }
@@ -913,8 +946,9 @@ impl<S: Sleeper> Worker<S> {
         let (mut run_id, mut timing, mut fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
         let (mut run, mut jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         // A run that a deploy interrupted can end with the old judge's answer. Its verdict isn't posted, not even for a
-        // moment, as a green one could merge the pull request: the round that judges again comes first.
-        let stale = jobs.iter().any(crate::rerun::judged_by_another);
+        // moment, as a green one could merge the pull request: the round that judges again comes first. The same where a
+        // local answer was taken back meanwhile.
+        let stale = jobs.iter().any(crate::rerun::outdated);
         if stale && run.outcome.is_some() && matches!(subject.scope, Scope::Pull(_)) {
             (run_id, timing, fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
             (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
@@ -935,7 +969,9 @@ impl<S: Sleeper> Worker<S> {
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
-        self.post(github, job, on, &id, &verdict).await?;
+        // Beside each other: the verdict doesn't wait for the store.
+        let (posted, ()) = tokio::join!(self.post(github, job, on, &id, &verdict), self.check_later(job, &run, &jobs));
+        posted?;
         let traced = stages.finish(&*self.clock);
         if let Some(mut timing) = timing {
             timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
@@ -971,11 +1007,37 @@ impl<S: Sleeper> Worker<S> {
         })
     }
 
+    /// The compiled dependencies of one run, when main keeps those of a job's repository.
+    fn built_deps_of(&self, job: &Job) -> Option<crate::built_deps::BuiltDeps> {
+        let named = self.built_deps.contains(&job.repository.to_string().to_ascii_lowercase());
+        named.then(|| crate::built_deps::BuiltDeps::new(self.built_known.clone()))
+    }
+
     /// How long run `id` took by the store's times: one that an earlier start of mek left open began then, not when this
     /// start queued it again.
     async fn took(&self, id: RunId) -> Option<i64> {
         let times = self.runs.one(id).await.ok()??.times;
         Some(times.ended_ms?.saturating_sub(times.started_ms?))
+    }
+
+    /// The cache of crates of a job's repository, where it has one.
+    fn crates_of(&self, job: &Job) -> Option<crate::crate_cache::Crates> {
+        let has = self.crate_cache.contains(&job.repository.to_string().to_ascii_lowercase());
+        has.then(|| crate::crate_cache::Crates::new(self.crates_tried.clone()))
+    }
+
+    /// Whether a job of `subject` may take a local answer: the repository's `trust` says so, and it is a pull request's own run
+    /// of a change from the repository itself.
+    async fn trusts_local(&self, job: &Job, subject: &Subject<'_>) -> bool {
+        match &self.trust {
+            Some(trust) if subject.own && matches!(subject.scope, Scope::Pull(_)) && subject.part.is_none() => {
+                span::traced("settings.trust", trust.local(&job.repository.to_string())).await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read the trust setting: no local answer counts");
+                    false
+                })
+            }
+            _ => false,
+        }
     }
 
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
@@ -995,7 +1057,7 @@ impl<S: Sleeper> Worker<S> {
         let commit = |sha: &Sha| mek_runs::Commit::new(sha.as_str()).ok_or(Error::Answer { what: "reading the pull request" });
         let repository = mek_runs::Repository { id: subject.repository_id, name: job.repository.to_string() };
         let round = subject.round();
-        // A part of a group gets no checks.
+        // A part gets no checks.
         let head = if subject.part.is_some() { None } else { Some(commit(subject.head)?) };
         let mut about = NewRun { repository, scope: subject.scope, files: commit(&files.merge)?, head, round };
         let (opened, again) = self.open_round(boot, &job.repository.to_string(), subject, &mut about).await?;
@@ -1010,13 +1072,13 @@ impl<S: Sleeper> Worker<S> {
             }
         };
         stages.opened(held.run());
-        if let Scope::Pull(_) = subject.scope {
+        if matches!(subject.scope, Scope::Pull(_)) && subject.part.is_none() {
             self.show_running(github, subject.head, (held.run(), &about), shown, receipt(job)).await?;
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),
             Kind::Group(group) => (group.candidate.made, group.receipt),
-            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => (None, 0),
+            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) | Kind::Local(_) => (None, 0),
         };
         let nap = |wait| -> futures_util::future::BoxFuture<'_, ()> { Box::pin(self.retry.sleeper().sleep(wait)) };
         let workflows = crate::actions::Workflows {
@@ -1026,15 +1088,7 @@ impl<S: Sleeper> Worker<S> {
             own: subject.own,
             nap: &nap,
         };
-        let trust_local = match &self.trust {
-            Some(trust) if subject.own && matches!(subject.scope, Scope::Pull(_)) => {
-                span::traced("settings.trust", trust.local(&job.repository.to_string())).await.unwrap_or_else(|error| {
-                    tracing::warn!(%error, "could not read the trust setting: no local answer counts");
-                    false
-                })
-            }
-            _ => false,
-        };
+        let trust_local = self.trusts_local(job, subject).await;
         let packages = self.named_packages(job).await?;
         let context = pipeline::Context {
             trust_local,
@@ -1057,8 +1111,10 @@ impl<S: Sleeper> Worker<S> {
             merge: &files.merge,
             head: subject.head,
             change: subject.change.clone(),
-            trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            trees: self.trees.clone(),
+            unlisted: std::sync::Mutex::default(),
             rules_file: std::sync::Mutex::new(None),
+            tree: std::sync::OnceLock::new(),
             released: crate::release::Gathered::default(),
             changed: std::sync::Mutex::new(subject.part.map(|part| part.changed.clone())),
             push_time,
@@ -1070,19 +1126,22 @@ impl<S: Sleeper> Worker<S> {
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
-            crates: self
-                .crate_cache
-                .contains(&job.repository.to_string().to_ascii_lowercase())
-                .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
+            crates: self.crates_of(job),
             grotz: self.grotz.clone(),
+            built_deps: self.built_deps_of(job),
             nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),
             firsts: self.firsts.clone(),
             repository_id: subject.repository_id,
+            local: pipeline::AgainstLocal::only(subject.part.map_or_else(Vec::new, |part| part.only.clone())),
         };
         stages.planned(&*self.clock);
         let ran = Box::pin(context.run(&files.source)).await;
+        // The run that this one checks is looked at by whoever checks it.
+        for run in context.contradicted_runs().into_iter().filter(|run| about.checks() != Some(*run)) {
+            self.look_at_local(job, run);
+        }
         let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
@@ -1110,6 +1169,6 @@ fn receipt(job: &Job) -> Option<i64> {
     match &job.kind {
         Kind::Pull(pull) => Some(pull.receipt),
         Kind::Group(group) => Some(group.receipt),
-        Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => None,
+        Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) | Kind::Local(_) => None,
     }
 }
