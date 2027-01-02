@@ -61,9 +61,10 @@ jobs:
           muztazh=$(scripts/ci/pinned-binary.sh tinkworks/muztazh) && "$muztazh" setup bazel ||
             echo "::warning title=muztazh::it couldn't be set up, so Bazel asks the public registries. The log says why"
       # What Bazel fetches before it can start: the rules, the crates' sources and the Rust toolchain, unpacked, and
-      # MODULE.bazel.lock, which says what each needs (git ignores it). The small files are modules' own. A toolchain with no `sha256s` in MODULE.bazel
-      # isn't kept. Only a push to main saves it; a pull request that changes one of these files starts from
-      # main's and fetches the rest.
+      # MODULE.bazel.lock, which says what each needs (git ignores it). content_addressable has the modules' MODULE.bazel
+      # files, which Bazel reads on every run. A toolchain with no `sha256s` in MODULE.bazel isn't kept. The key has
+      # every file that makes rules_rust work out the crates again, the crates' Cargo.toml too. Only a push to main
+      # saves it; a pull request that changes one of these files starts from main's and fetches the rest.
       - id: fetched
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -71,10 +72,12 @@ jobs:
             ~/.cache/bazel-repos/contents
             ~/.cache/bazel-repos/content_addressable
             MODULE.bazel.lock
-          key: bazel-repos-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'Cargo.lock', 'bazel/*.patch') }}
+          key: >-
+            bazel-repos-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'Cargo.lock', 'bazel/*.patch',
+            'Cargo.toml', 'apps/*/Cargo.toml', 'crates/*/Cargo.toml') }}
           restore-keys: ${{ github.event_name == 'pull_request' && 'bazel-repos-' || '' }}
-      # rules_rust has a second whole Rust toolchain, 861 MB unpacked, which it runs only to work out the crates again
-      # after one of those files changed. So it is kept by itself, and only such a run restores it.
+      # rules_rust has a second whole Rust toolchain, 861 MB unpacked, which it runs only to work out the crates again,
+      # after one of those files changed. So it is kept by itself, and only a run without an exact hit restores it.
       - id: host-rust
         if: steps.fetched.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -95,13 +98,13 @@ jobs:
           # muztazh has its proof. Rules see Bazel's whole environment, and need none for anybody else.
           env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
             bazel test --repository_cache="$HOME/.cache/bazel-repos" ${CONFIG:+"$CONFIG"} --config=clippy //...
-      # The downloads themselves aren't needed beside what was unpacked from them.
+      # Archives aren't needed beside what was unpacked from them, so only text stays in content_addressable.
       - id: keep
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fetched.outputs.cache-hit != 'true'
         run: |
           bazel shutdown
           cd ~/.cache
-          find bazel-repos/content_addressable -type f -size +200k -delete
+          find bazel-repos/content_addressable -type f ! -exec grep -Iq . {} \; -delete
           rm -rf bazel-host-rust
           mkdir bazel-host-rust
           find bazel-repos/contents -mindepth 2 -maxdepth 3 -name '*rust_host_tools' | cut -d/ -f3 | sort -u |
