@@ -3,7 +3,7 @@
 //!
 //! cargo has the token, which is for the fetch alone. So:
 //!
-//! - Only on a clean machine, where no earlier job could write to cargo or its home ([`not_here`]).
+//! - Only on a clean machine, which keeps nothing of an earlier job's ([`not_here`]).
 //! - Before anything of the repository's ran, and never after ([`ready`]), in an empty folder that the job can't write to ([`Cargo::new`]): cargo reads no
 //!   configuration of the repository's there, nor rustup its toolchain file. mek reads that one, and names the toolchain.
 //! - All that cargo prints goes through [`Mask`] before it is logged, kept or judged.

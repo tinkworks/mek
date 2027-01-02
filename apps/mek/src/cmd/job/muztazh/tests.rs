@@ -210,7 +210,7 @@ async fn crates_are_fetched_before_the_first_command_and_no_token_is_left_for_it
 /// With restored crates or without, whether a token was needed or not.
 #[cfg(unix)]
 #[tokio::test]
-async fn nothing_is_fetched_again_once_a_command_of_the_repositorys_failed() {
+async fn nothing_is_fetched_again_once_prepare_failed() {
     for (token, restored) in [(true, true), (false, true), (true, false)] {
         let offline = if token { "exit 101" } else { "exit 0" };
         let (ran, done, left) = ran("muztazh-prepare-fails", restored, [offline, "exit 0", "exit 1"]).await;
