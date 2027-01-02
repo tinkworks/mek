@@ -785,7 +785,8 @@ repository needs no hand-kept list of the crates to test on a Mac: one-unit scan
 workspace's crates for cfgs that differ, target-specific dependencies, build scripts that read the target and the
 crates that use those, read from mek's mirror (never file by file through GitHub's API; without a mirror it answers
 every crate). On simee's 1,613 Rust files (34.5 MB) that is about 0.3 s of reading and 0.13 s of scanning (a 4-core
-Linux VM, 2026-12-19, `git cat-file --batch` and one-unit's `platforms` in a release build). mek also uses one-unit
+Linux VM, 2026-12-19, `git cat-file --batch` and one-unit's `platforms` in a release build). A source over one-unit's own limits
+(16 MiB, or with a cfg 128 brackets inside each other) puts its crate in, and over 256 MiB of sources together every crate. mek also uses one-unit
 after main goes red, to find the merge that broke a test.
 
 mek reads a repository's TOML up to 512 KiB a file, 64 keys and brackets inside each other, and a number of keys and values over ten

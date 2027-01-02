@@ -87,7 +87,7 @@ lock-rules = { version = "0.5.4", default-features = false }
 # Pinned to the binary version in ci/tools.txt: CI and mek-classify must read the config alike.
 ci-verdict = { version = "=0.4.3", default-features = false }
 # Which crates a change reaches (mek-github's `plan({ reach: true })`). Without `cli`: the library is std alone.
-one-unit = { version = "=0.3.7", default-features = false }
+one-unit = { version = "=0.3.8", default-features = false }
 # Decides what a merge would release (mek-github's `release()`). Without `cli`, as lock-rules.
 release-plan = { version = "=0.5.1", default-features = false }
 # Finds accessibility mistakes in Rune views (mek-github's `a11yLint()`). It has no release, so by commit.
