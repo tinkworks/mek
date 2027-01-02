@@ -313,8 +313,16 @@ impl Requests for PgRequests {
         Box::pin(async move {
             let mut client = self.pool.get().await.map_err(failed)?;
             let tx = locked(&mut client, scope.tenant_name()).await?;
+            // No entry has a number Postgres can't hold.
+            if i64::try_from(entry).is_err() {
+                return Err(StoreError::NoRemoval);
+            }
             let thread = action::get_request_in(&tx, entry).await.map_err(failed)?.ok_or(StoreError::NoRemoval)?;
             let removal = remove::of(scope, &thread).ok_or(StoreError::NoRemoval)?;
+            // Removed already, by this removal or another: nothing is left to complete, whatever the log says of it.
+            if step == RemovalStep::Complete && !there(&tx, scope, removal.request).await? {
+                return Err(StoreError::NoRemoval);
+            }
             let done = self.append(&tx, Ok(step.action(who, &thread))).await?;
             if step == RemovalStep::Complete {
                 // Without this the trigger of migration 50 skips the deletion.
@@ -327,9 +335,9 @@ impl Requests for PgRequests {
                     )
                     .await
                     .map_err(failed)?;
-                // Removed already by another removal: this one stays as it was.
+                // The row was there under this lock, so anything else means the trigger skipped it.
                 if gone != 1 {
-                    return Err(StoreError::NoRemoval);
+                    return Err(failed("the removal took no row"));
                 }
                 tx.execute(
                     "INSERT INTO mek_request_deleted (id, removed_ms, removal) VALUES ($1, $2, $3)",

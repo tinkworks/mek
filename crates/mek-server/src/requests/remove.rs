@@ -7,6 +7,7 @@ use super::delete::Who;
 use super::{Asked, StoreError, asked, clock_ms, failed, refuse, store_failed};
 use crate::state::AppState;
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,6 +16,9 @@ use mek_settings::store::Scope;
 use serde_json::{Value as JsonValue, json};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// The longest JSON the asking reads.
+const MAX_ASK: usize = 1 << 10;
 
 /// How long a confirmed removal waits, unless the server is told otherwise: a day.
 pub const REMOVAL_WAIT_MS: u64 = 24 * HOUR_MS;
@@ -156,14 +160,18 @@ pub(crate) async fn ask(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((owner, repo, id)): Path<(String, String, String)>,
-    body: String,
+    body: Body,
 ) -> Response {
     let asked = match admin(&s, &headers, &owner, &repo) {
         Ok(asked) => asked,
         Err(r) => return *r,
     };
     let Ok(id) = id.parse::<u64>() else { return refuse(StatusCode::BAD_REQUEST, "bad_id", "a request's id is a number") };
-    let exception = serde_json::from_str::<Ask>(&body).ok().and_then(|a| Exception::named(&a.exception));
+    // Read only once the asker is allowed.
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_ASK).await else {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is over {MAX_ASK} bytes"));
+    };
+    let exception = serde_json::from_slice::<Ask>(&bytes).ok().and_then(|a| Exception::named(&a.exception));
     let Some(exception @ (Exception::SecretPurge | Exception::LegalTakedown)) = exception else {
         return refuse(StatusCode::BAD_REQUEST, "malformed", "the body is `{\"exception\": \"secret-purge\"}` or `\"legal-takedown\"`");
     };

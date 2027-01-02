@@ -133,6 +133,8 @@ Where the server runs (`fly ssh console`), with its database: `mek requests dele
 shows a repository's deleted requests with their text, and `mek requests restore OWNER/REPO ENTRY` takes back a
 deletion. Each look is an entry in the action log (`request.look`, with how many it showed), in one transaction with the
 read, and each restoring is the entry an undo always is; all under `operator`. No API route and no MCP tool does this.
+The command can't tell who runs it: whoever has the database has the operator's power, so access to it is the control.
+A token named `operator` is refused on the requests' routes, so no one passes for the operator there.
 mek's public log of operator actions (docs/platform.md) isn't built, so these are in the action log only.
 
 ## Removing a request's text

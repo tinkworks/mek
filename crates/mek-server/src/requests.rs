@@ -779,7 +779,6 @@ pub mod conformance {
         ids
     }
 
-    /// Page after page, each request comes once, the deleted ones left out.
     /// An operator reads every deleted request, and each look is an entry without a word of one.
     pub async fn an_operators_look_is_logged(store: &dyn Requests, log: &dyn action::Store) {
         let scope = repository("look", "widgets");
@@ -832,6 +831,7 @@ pub mod conformance {
 
         // A hidden one goes too, after the wait; of two removals of it one completes.
         delete(store, &scope, &Which::Ids([legal].into()), &ada).await;
+        let unconfirmed = store.ask_removal(&scope, legal, &ada, Exception::LegalTakedown, wait).await.expect("ask");
         let first = store.ask_removal(&scope, legal, &ada, Exception::LegalTakedown, wait).await.expect("ask");
         let second = store.ask_removal(&scope, legal, &bea, Exception::LegalTakedown, wait).await.expect("ask");
         store.step_removal(&scope, first.entry, &ada, RemovalStep::Confirm).await.expect("confirm");
@@ -839,7 +839,15 @@ pub mod conformance {
         clock.advance(Duration::from_millis(wait));
         store.step_removal(&scope, first.entry, &ada, RemovalStep::Complete).await.expect("complete");
         assert_eq!(store.step_removal(&scope, second.entry, &bea, RemovalStep::Complete).await, Err(StoreError::NoRemoval));
+        // With the row gone, completing answers alike whatever the removal's state: done, unconfirmed or cancelled.
+        let gone = Err(StoreError::NoRemoval);
+        assert_eq!(store.step_removal(&scope, first.entry, &ada, RemovalStep::Complete).await, gone, "twice");
         store.step_removal(&scope, second.entry, &bea, RemovalStep::Cancel).await.expect("cancel");
+        assert_eq!(store.step_removal(&scope, second.entry, &bea, RemovalStep::Complete).await, gone, "cancelled");
+        for number in [i64::MAX.unsigned_abs().saturating_add(1), u64::MAX] {
+            assert_eq!(store.step_removal(&scope, number, &ada, RemovalStep::Confirm).await, gone, "{number}");
+        }
+        assert_eq!(store.step_removal(&scope, unconfirmed.entry, &ada, RemovalStep::Complete).await, gone, "unconfirmed");
         assert_eq!(deleted(store, &scope, &ada).await, Vec::<String>::new());
 
         // The other domain's log can't take a step of one, and no entry holds a word of a request.
@@ -850,6 +858,7 @@ pub mod conformance {
         assert!(matches!(by_hand, Err(action::AppendError::Refused(Refused::Reserved(_)))), "{by_hand:?}");
     }
 
+    /// Page after page, each request comes once, the deleted ones left out.
     pub async fn every_request_is_on_some_page(store: &dyn Requests) {
         let scope = repository("paged", "r");
         let ids = add_all(store, &scope, &["a", "b", "c", "d", "e", "f"]).await;
@@ -1295,6 +1304,10 @@ fn asked<'a>(s: &'a AppState, headers: &HeaderMap, owner: &str, repo: &str) -> R
     let Principal::User(name) = principal else {
         return no(StatusCode::FORBIDDEN, "forbidden", "an agent never reads strangers' requests; a maintainer does".to_owned());
     };
+    // The action log's name for mek's operator (`mek requests`).
+    if name.eq_ignore_ascii_case("operator") {
+        return no(StatusCode::FORBIDDEN, "forbidden", "`operator` names who runs mek, so no token may".to_owned());
+    }
     if !allows(tenant, grant, Action::ReadRequests, &scope) {
         let message = format!("only a maintainer or an admin of {} reads its requests, and deletes them", scope.owner());
         return no(StatusCode::FORBIDDEN, "forbidden", message);
@@ -1931,6 +1944,10 @@ mod tests {
         for (token, code) in [(None, 401), (Some(BOT), 403), (Some(WRITER), 403), (Some(MAX), 403)] {
             assert_eq!(call(&app, "POST", &removal, token, ask).await.0.as_u16(), code);
         }
+        // The body is read only for an admin.
+        let long = "x".repeat(2_000);
+        assert_eq!(call(&app, "POST", &removal, Some(MAX), &long).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &removal, Some(MAYA), &long).await.0, StatusCode::PAYLOAD_TOO_LARGE);
         for body in ["{}", r#"{"exception": "ownership-transfer"}"#] {
             assert_eq!(call(&app, "POST", &removal, Some(MAYA), body).await.0, StatusCode::BAD_REQUEST);
         }

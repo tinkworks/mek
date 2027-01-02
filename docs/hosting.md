@@ -629,7 +629,8 @@ requests above do, with the same token as the issues; nothing of them is stored.
 A [removed request](requests.md#removing-a-requests-text) is still in the database provider's history for as long as that
 goes back. Before restoring to an earlier time, save the ids: `SELECT id, removed_ms, removal FROM mek_request_deleted`.
 After it, and before mek serves: in one transaction, `SELECT set_config('mek.delete_requests', 'on', true)`, delete those
-ids from `mek_stranger_request` and insert the saved rows into `mek_request_deleted`; then move the counter of
+ids from `mek_stranger_request` and insert the saved rows into `mek_request_deleted`
+with `ON CONFLICT (id) DO NOTHING`, as the restored table may hold some of them; then move the counter of
 `mek_stranger_request.id` past the highest of them.
 
 ## Logs
