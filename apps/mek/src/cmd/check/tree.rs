@@ -85,7 +85,13 @@ impl Tree {
         let Some(merge) = overlay.merge(&base, &change)? else {
             bail!("your files conflict with {onto}: mek can't test them until they merge");
         };
-        let left_out = scan.skipped.into_iter().map(|file| format!("{} ({})", one_line(&file.path), one_line(&file.reason))).collect();
+        let mut skipped = scan.skipped;
+        if !skipped.is_empty() {
+            // Files that only changed within a submodule's own checkout are no change of this repository: no push has them.
+            let changed = git(&worktree, &["diff", "--raw", "-z", "--no-renames", "--ignore-submodules=dirty", &scan.base])?;
+            skipped.retain(|file| changed.split('\0').any(|path| path == file.path));
+        }
+        let left_out = skipped.into_iter().map(|file| format!("{} ({})", one_line(&file.path), one_line(&file.reason))).collect();
         Ok(Tree { overlay, scratch, name, base, onto, merge, changed: edits.len(), untracked: scan.untracked, left_out })
     }
 
@@ -116,6 +122,26 @@ impl Tree {
 /// A name from the repository, fit for a terminal.
 fn one_line(raw: &str) -> String {
     mek_cli::Text::line(raw).as_str().to_owned()
+}
+
+/// The branch of the remote that HEAD's pushes go to: the one it follows, unless that is `onto`, the branch the change goes
+/// to, else the one of its own name.
+pub(super) fn branch(worktree: &Path, onto: &str) -> anyhow::Result<String> {
+    let own = git(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .map_err(|_| anyhow::anyhow!("HEAD is on no branch, so mek can't tell its pull request: name it with --pr N"))?;
+    let follows = git(worktree, &["config", "--get", &format!("branch.{own}.merge")]).ok();
+    let follows = follows.as_deref().and_then(|name| name.strip_prefix("refs/heads/"));
+    Ok(follows.filter(|name| onto.split_once('/').is_none_or(|(_, onto)| onto != *name)).map_or(own, str::to_owned))
+}
+
+/// What to ask the remote whether `onto` is still at the commit that was fetched. With the user's own configuration, which
+/// says how to sign in, and never a question to them.
+pub(super) fn ask_remote(worktree: &Path, onto: &str) -> Option<Command> {
+    let (remote, branch) = onto.split_once('/')?;
+    let mut command = process("git");
+    command.args(["ls-remote", "--exit-code", "--", remote, &format!("refs/heads/{branch}")]).current_dir(worktree);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    Some(command)
 }
 
 /// The commit a change goes to, with its name: `given`, else the remote's default branch.

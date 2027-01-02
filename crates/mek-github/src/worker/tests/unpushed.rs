@@ -277,7 +277,7 @@ async fn a_developers_machine_names_the_inputs_the_push_has() {
     world.fetch();
 
     let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
-    let planned = crate::local::plan(world.mirror.clone(), name, &world.base, &merge).await.expect("planned").expect("a pipeline");
+    let planned = crate::local::plan(world.mirror.clone(), name, &world.base, &merge, None).await.expect("planned").expect("a pipeline");
     assert_eq!(planned.broken, None);
     assert_eq!(planned.elsewhere.iter().collect::<Vec<_>>(), ["repoRules"]);
     assert_eq!(planned.not_needed.iter().collect::<Vec<_>>(), ["goFormat"]);
@@ -316,7 +316,7 @@ async fn a_pipeline_that_stops_is_planned_up_to_there() {
         world.fetch();
         let head = git(&world.source, &["rev-parse", "HEAD"]);
         let planned =
-            crate::local::plan(world.mirror.clone(), name.clone(), &world.base, &head).await.expect("planned").expect("a pipeline");
+            crate::local::plan(world.mirror.clone(), name.clone(), &world.base, &head, None).await.expect("planned").expect("a pipeline");
         assert_eq!(planned.jobs.len(), jobs, "{program}: {planned:?}");
         assert!(planned.broken.as_deref().unwrap_or_default().contains(why), "{program}: {planned:?}");
         assert_eq!(planned.broken.is_none(), why.is_empty(), "{program}: {planned:?}");

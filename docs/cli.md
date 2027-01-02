@@ -189,7 +189,8 @@ Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3
 - **What it runs:** rustfmt and `cargo metadata`, gofmt, shellcheck, shfmt, actionlint, zizmor, yamllint, typos and lychee
   from `PATH`, and no script of the repository. They get an empty home and nothing else of the environment, so neither a
   setting of yours nor a secret reaches them. They run as you, with your network. Where a directory above the temporary one
-  has a configuration they would read, such as `/tmp/rustfmt.toml`, no job runs. Ctrl+C waits for the running tools to end.
+  has a configuration they would read, such as `/tmp/rustfmt.toml`, no job runs. Ctrl+C asks the running tools to end and
+  waits for them; a second one kills them.
 - **What it signs:** a pass, with the key `reseetz key new` made (`--key` or `MEK_CHECK_KEY` names another: an agent has its
   own), and only when each tool has the version mek's machines have (`ci/tools.txt`, and the exact version in
   `rust-toolchain.toml`). The very file that runs is asked: rustfmt and cargo are the ones of rustup's toolchain, whatever
@@ -198,17 +199,25 @@ Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3
   `MEK_DAEMON_TOKEN`. mek takes one only under [its rules](design.md#answers-from-the-owners-machine): that pull
   request, a listed key, `trust` set to `local`, and the same inputs. `format` and `textLint` read every file, so any
   commit to main changes theirs: `git fetch` first.
+- **Which pull request:** `--pr N`, or `--pr` alone for the open one of this branch, found on GitHub with the token `mek pr` uses.
+- **What it asks first,** with `--pr`: mek, whether it lists the key, the repository's `trust` and `packages` settings, and
+  which tools it was built with (`GET /daemon/local/{owner}/{repo}/keys/{key}`); and the remote, whether its default branch is still
+  where it was fetched (5 s at most; no answer isn't a no). If an answer wouldn't count, it runs nothing, says why in one line
+  and exits 3.
+- **How often an answer still counts:** when no other pull request merged between the fetch and the push. Of the last push of
+  each pull request in 14 days (2027-01-01, `git log` of main against each `refs/pull/N/head`'s commit time; simee 1,357,
+  erk 72, mek 328), none merged in the 2 minutes before it for 65%, 96% and 79%, and in the 15 minutes before for 17%, 74%
+  and 34%. So fetch, check and push in one go.
 - **What it reuses:** its own signed passes on the same inputs, kept in the git directory (`mek-check`, 200 at most);
   `--fresh` runs all again.
 - **Exit codes:** 0 when all passed; 1 when one failed; 2 when nothing could be checked, such as without a pipeline, on a
-  conflict with the branch, or with a key that can't be used; 3 when an answer wasn't sent; 8 when a job couldn't run here or
+  conflict with the branch, or with a key that can't be used; 3 when an answer wasn't sent or wouldn't count; 8 when a job couldn't run here or
   a changed file was left out (over 4 MiB, a submodule, or unreadable); 130 when it was stopped.
 - **No app action:** it works on a checkout, which the app doesn't have, so like `mek daemon` it is an exception to the rule
   that app actions and commands match.
 
-Not yet: finding the pull request by itself, telling whether mek will take an answer (the repository's `trust` and
-`packages` settings, and a mek built from other tools), and a pipeline that calls for more once a job passed: here every
-other function is skipped, and `plan`'s `reach` is every crate.
+Not yet: a pipeline that calls for more once a job passed. Here every other function is skipped, and `plan`'s `reach` is
+every crate.
 
 ## Backends
 

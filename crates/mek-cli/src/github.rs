@@ -315,6 +315,25 @@ impl GitHub {
         }
     }
 
+    /// The one open pull request on `branch`, which is the repository's own: mek takes no local answer for a fork's.
+    pub(crate) async fn pull_of(&self, repo: &Repository, branch: &str) -> Result<u64, Error> {
+        let owner = repo.to_string().split('/').next().unwrap_or_default().to_owned();
+        let path = format!("/repos/{repo}/pulls?state=open&head={}", encode(&format!("{owner}:{branch}")));
+        let found: Vec<StackPull> = self.whole("finding the branch's pull request", &path, |page: Vec<StackPull>| page).await?;
+        let own = |pull: &StackPull| {
+            pull.head.name == branch && pull.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&pull.base.repo.full_name))
+        };
+        let numbers: Vec<u64> = found.iter().filter(|pull| own(pull)).map(|pull| pull.number).collect();
+        match numbers.as_slice() {
+            [number] => Ok(*number),
+            none_or_more => {
+                let count = if none_or_more.is_empty() { "no" } else { "more than one" };
+                let branch = Text::line(branch);
+                Err(Error::Usage(format!("{} has {count} open pull request in {repo}: name one with --pr N", branch.as_str())))
+            }
+        }
+    }
+
     /// See [`Backend::stack`]. The stack ends where no single open pull request of the same repository is on a
     /// branch: a fork's branch is never a layer, since a stack of a fork's isn't the repository's to land.
     async fn stack_of(&self, repo: &Repository, number: u64) -> Result<Stack, Error> {

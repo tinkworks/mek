@@ -186,6 +186,20 @@ pub fn connect(
     Ok(Context { backend, mek, repo: target.repo, clock, sleeper, limits, progress: Arc::new(progress), writes: None, budget })
 }
 
+/// The one open pull request on `branch` of `repository` (`OWNER/NAME`), from the host and with the token that `mek pr`
+/// would use.
+///
+/// # Errors
+/// There is none, or more than one, or GitHub didn't say.
+pub async fn pull_of_branch(repository: &str, branch: &str, around: &dyn Surroundings) -> Result<u64, Error> {
+    let target = Target::choose(&Asked { host: None, repo: Some(repository.to_owned()) }, around)?;
+    let Some(repo) = target.repo.as_ref().filter(|_| target.host.kind != host::Kind::Mek) else {
+        return Err(Error::Usage("only GitHub says which pull request a branch has: name it with --pr N".to_owned()));
+    };
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
+    GitHub::new(&target.host, Token::find(&target.host, around)?, trust(around)?, clock)?.pull_of(repo, branch).await
+}
+
 /// The public certificate authorities, and those in the file `SSL_CERT_FILE` names: an Enterprise Server
 /// often has a certificate of its company's own.
 fn trust(around: &dyn Surroundings) -> Result<mek_tls::Trust, Error> {

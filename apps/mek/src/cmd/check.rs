@@ -6,18 +6,19 @@
 //! own: a job never sees what is untracked, and never writes in the worktree. An answer is signed only when the job's
 //! tools have the versions of mek's machines.
 
+mod children;
 mod ran;
 mod send;
 mod tree;
 
 use anyhow::Context as _;
+use children::{Children, End};
 use mek_github::local::{Neutral, Planned};
 use mek_server::local_key::{LocalKey, Passed};
 use ran::{Ended, Place, kit_of, run_job};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Run the pipeline's checks that answer the same on every machine, and let the push take the answers.
@@ -31,15 +32,18 @@ use std::time::{Duration, Instant};
 ///
 /// With --pr, each pass is signed with your reseetz key and sent to mek. mek takes it for that pull request alone, when
 /// your key is one it lists, the repository's `trust` setting is `local`, and the push has the same files on the same
-/// main. Main runs every job itself.
+/// main. Main runs every job itself. Before it runs a job, it asks mek whether it would take the answers, and the remote
+/// whether main has moved; if they couldn't count, it says why and runs nothing.
 ///
 /// Exit codes: 0 all passed, 1 one failed, 2 nothing could be checked (such as no pipeline, a conflict with the branch, or
-/// a key that can't be used), 3 an answer wasn't sent, 8 a job couldn't run here or a changed file was left out, 130 stopped.
+/// a key that can't be used), 3 an answer wasn't sent or wouldn't count, 8 a job couldn't run here or a changed file was left out, 130 stopped.
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// The pull request to send the answers for. Without it nothing leaves this machine.
+    /// Send the answers for a pull request: N, or without it the open one of this branch, which GitHub is asked for as `mek
+    /// pr` does. Without --pr nothing leaves this machine.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
-    pr: Option<u64>,
+    #[expect(clippy::option_option, reason = "clap's way to say: an option whose value may be left out")]
+    pr: Option<Option<u64>>,
     /// The branch or commit the change goes to. Default: the remote's default branch, as last fetched.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
@@ -80,21 +84,42 @@ enum Said {
 }
 
 pub(crate) async fn run(a: Args) -> anyhow::Result<ExitCode> {
-    let stopped = Arc::new(AtomicBool::new(false));
-    tokio::select! {
+    let children = Arc::new(Children::new());
+    let mut pressed = std::pin::pin!(tokio::signal::ctrl_c());
+    let why = tokio::select! {
         biased;
-        // The jobs are in the terminal's process group, so they were told too. Each holds the scratch directory and runs
-        // on a thread that the runtime waits for, so it is removed once they have ended.
-        _ = tokio::signal::ctrl_c() => {
-            stopped.store(true, Ordering::SeqCst);
-            eprintln!("Stopping when the running jobs have ended.");
-            Ok(ExitCode::from(130))
-        }
-        done = check(a, stopped.clone()) => Ok(done.unwrap_or_else(|why| {
+        _ = &mut pressed => None,
+        done = check(a, children.clone()) => match done {
+            Ok(code) => return Ok(code),
+            Err(why) => Some(why),
+        },
+    };
+    if let Some(why) = why {
+        // Ctrl+C ends the git that prepares the files too, and its failure may be seen first.
+        if tokio::time::timeout(Duration::from_millis(100), &mut pressed).await.is_err() {
             eprintln!("mek check: {}", mek_cli::Text::block(&format!("{why:#}")).as_str());
-            ExitCode::from(NOTHING_CHECKED)
-        })),
+            return Ok(ExitCode::from(NOTHING_CHECKED));
+        }
     }
+    // Each job holds the scratch directory and runs on a thread that the runtime waits for, so it is removed once the
+    // tools have ended.
+    let mut again = std::pin::pin!(tokio::signal::ctrl_c());
+    // It listens from its first poll on: before the line that tells of it.
+    let twice = tokio::select! {
+        biased;
+        _ = &mut again => true,
+        () = std::future::ready(()) => false,
+    };
+    children.stop(if twice { End::AtOnce } else { End::Asked });
+    eprintln!("Stopping when the running tools have ended; Ctrl+C again ends them at once.");
+    tokio::select! {
+        () = children.none_left() => {}
+        _ = &mut again, if !twice => {
+            children.stop(End::AtOnce);
+            children.none_left().await;
+        }
+    }
+    Ok(ExitCode::from(130))
 }
 
 /// The exit code when no job could be chosen or started, which is no job's failure.
@@ -105,7 +130,7 @@ fn say(line: &str) {
     println!("{}", mek_cli::Text::block(line).as_str());
 }
 
-async fn check(a: Args, stopped: Arc<AtomicBool>) -> anyhow::Result<ExitCode> {
+async fn check(a: Args, children: Arc<Children>) -> anyhow::Result<ExitCode> {
     let began = Instant::now();
     let worktree = a.worktree.map_or_else(std::env::current_dir, Ok)?;
     let repository = match a.repo {
@@ -115,16 +140,45 @@ async fn check(a: Args, stopped: Arc<AtomicBool>) -> anyhow::Result<ExitCode> {
     // Before any work: what --pr can't do without.
     let key = key(a.key, a.pr.is_some())?;
     let sender = match a.pr {
-        Some(number) => Some(send::Sender::new(number, &repository, a.server.as_deref())?),
+        Some(number) => Some((send::Sender::new(&repository, a.server.as_deref())?, number)),
         None => None,
     };
 
-    let tree = tree::Tree::of(&worktree, &repository, a.base.as_deref())?;
+    // On another thread, so that Ctrl+C is seen while git works.
+    let tree = tokio::task::spawn_blocking({
+        let (worktree, repository, base) = (worktree.clone(), repository.clone(), a.base.clone());
+        move || tree::Tree::of(&worktree, &repository, base.as_deref()).map(Arc::new)
+    });
+    let tree = tree.await??;
     say(&tree.line());
     for left in &tree.left_out {
         say(&format!("  left out: {left}"));
     }
-    let planned = mek_github::local::plan(tree.store(), tree.name.clone(), &tree.base, &tree.merge).await.map_err(anyhow::Error::msg)?;
+    let mut packages = None;
+    let sender = match (sender, &key) {
+        (Some((sender, number)), Some(key)) => {
+            let (number, terms, moved) = tokio::join!(
+                pull(number, &worktree, &repository, &tree.onto),
+                sender.terms(key),
+                has_moved(&worktree, &tree, a.base.is_none())
+            );
+            let number = number?;
+            match (terms, moved) {
+                (Ok(terms), false) => packages = terms.packages.as_deref().and_then(mek_core::packages::parse),
+                (terms, _) => {
+                    let why = terms.err().unwrap_or_else(|| format!("{} has moved since you fetched it: `git fetch` first", tree.onto));
+                    say(&format!(
+                        "Nothing run: an answer for #{number} wouldn't count, as {why}. Without --pr the jobs run for you alone."
+                    ));
+                    return Ok(ExitCode::from(3));
+                }
+            }
+            Some((sender, number))
+        }
+        _ => None,
+    };
+    let planned = mek_github::local::plan(tree.store(), tree.name.clone(), &tree.base, &tree.merge, packages.as_deref());
+    let planned = planned.await.map_err(anyhow::Error::msg)?;
     let Some(planned) = planned else { anyhow::bail!("these files have no mek/pull-request.js, so mek has no jobs to run") };
 
     let kept = Kept::of(&worktree)?;
@@ -137,7 +191,11 @@ async fn check(a: Args, stopped: Arc<AtomicBool>) -> anyhow::Result<ExitCode> {
         }
     }
     if !to_run.is_empty() {
-        let place = Arc::new(Place::new(&tree, stopped)?);
+        let place = tokio::task::spawn_blocking({
+            let tree = tree.clone();
+            move || Place::new(&tree, children).map(Arc::new)
+        });
+        let place = place.await??;
         let (done, mut each) = tokio::sync::mpsc::unbounded_channel();
         for job in to_run {
             let (place, done) = (place.clone(), done.clone());
@@ -156,10 +214,40 @@ async fn check(a: Args, stopped: Arc<AtomicBool>) -> anyhow::Result<ExitCode> {
         }
     }
     let sent = match sender {
-        Some(sender) => send_all(&sender, key.as_ref(), &ended, &tree).await,
+        Some((sender, number)) => send_all(&sender, number, key.as_ref(), &ended, &tree).await,
         None => None,
     };
     Ok(finish(&planned, &ended, began.elapsed(), sent, tree.left_out.len()))
+}
+
+/// The pull request `given`, else the open one of the worktree's branch.
+async fn pull(given: Option<u64>, worktree: &Path, repository: &str, onto: &str) -> anyhow::Result<u64> {
+    match given {
+        Some(number) => Ok(number),
+        None => Ok(mek_cli::pull_of_branch(repository, &tree::branch(worktree, onto)?, &mek_cli::Machine).await?),
+    }
+}
+
+/// How long the remote may take to say where its branch is.
+const REMOTE_ANSWERS: Duration = Duration::from_secs(5);
+
+/// Whether the remote's branch has another commit than the one fetched: every pull request's merge is then another. `false`
+/// where the remote doesn't say, as without a network, and for a `--base`, which is the user's choice (`fetched`).
+async fn has_moved(worktree: &Path, tree: &tree::Tree, fetched: bool) -> bool {
+    /// Ends the git, also when this is no longer waited for.
+    struct Ended(Arc<Children>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.stop(End::AtOnce);
+        }
+    }
+    let Some(mut command) = tree::ask_remote(worktree, &tree.onto).filter(|_| fetched) else { return false };
+    let git = Ended(Arc::new(Children::new()));
+    let children = git.0.clone();
+    let asked = tokio::task::spawn_blocking(move || children.output(&mut command));
+    let Ok(Ok(Ok(said))) = tokio::time::timeout(REMOTE_ANSWERS, asked).await else { return false };
+    let said = String::from_utf8_lossy(&said.stdout);
+    said.split_whitespace().next().is_some_and(|at| at != tree.base)
 }
 
 /// One job's run, and why its tools' answer isn't mek's, if so. The error says why it couldn't run.
@@ -290,6 +378,7 @@ fn tally(ended: &[(Neutral, Said)], took: Duration) -> String {
 /// Sends every signed pass. `None` when there is none to send.
 async fn send_all(
     sender: &send::Sender,
+    number: u64,
     key: Option<&LocalKey>,
     ended: &[(Neutral, Said)],
     tree: &tree::Tree,
@@ -306,12 +395,12 @@ async fn send_all(
         return None;
     }
     for (at, receipt) in receipts.iter().enumerate() {
-        if let Err(why) = sender.send(key, receipt).await {
+        if let Err(why) = sender.send(number, key, receipt).await {
             return Some(Err(if at == 0 { why } else { format!("{why} ({at} of {} were sent)", receipts.len()) }));
         }
     }
     let answers = if receipts.len() == 1 { "1 answer".to_owned() } else { format!("{} answers", receipts.len()) };
-    Some(Ok(format!("Sent {answers} for #{}: for a push of these files, while {} is at {}.", sender.number, tree.onto, short(&tree.base))))
+    Some(Ok(format!("Sent {answers} for #{number}: for a push of these files, while {} is at {}.", tree.onto, short(&tree.base))))
 }
 
 /// The signing key; `None` without a file at the default place, unless it is `needed`.
