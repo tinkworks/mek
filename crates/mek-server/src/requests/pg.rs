@@ -1,5 +1,5 @@
 //! Postgres [`Requests`], over `mek-db`'s pool (migrations `000012_stranger_requests` and
-//! `000051_requests_deleted`). Everything that changes a request or counts them against the [`Caps`] first takes
+//! `000052_requests_deleted`). Everything that changes a request or counts them against the [`Caps`] first takes
 //! an advisory lock for its tenant, so each happens as one; a deletion and its undo write their entry in the action log
 //! in the same transaction. Removing a row is skipped unless its transaction asks for it (migration
 //! `000050_requests_kept`), which nothing here does.

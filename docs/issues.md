@@ -295,7 +295,7 @@ One pull request each, in this order. Each works without the ones after it.
      can answer `full` while it shows few.
    - The trigger stays: deleting a request never removes a row, so it also keeps a mistake in later code from doing it.
      The down migration drops it and its function.
-2. (Built but for its last paragraph, migration `000051_requests_deleted`, [requests.md](requests.md#deleting-them).) The maintainers' route, paged, so that every kept request can be read; deleting one, those picked, those older than a
+2. (Built but for its last paragraph, migration `000052_requests_deleted`, [requests.md](requests.md#deleting-them).) The maintainers' route, paged, so that every kept request can be read; deleting one, those picked, those older than a
    date, or all, which hides them; restoring; and the limit of deleted ones. A rollback to step 1 shows
    maintainers the deleted ones again, and counts them, so it can answer `full`, until mek goes forward.
 

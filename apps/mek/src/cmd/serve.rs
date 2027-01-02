@@ -2,6 +2,7 @@ use crate::backend::DbArgs;
 use crate::handover::{Gate, Place};
 use crate::tlsargs::ServerTls;
 use anyhow::Context as _;
+use futures_util::StreamExt as _;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -421,7 +422,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         });
     }
     // The mirrors are filled from object storage before this mek takes over, while the one before still serves:
-    // only the local disk is written.
+    // what is written is the local disk and, for a stored index that is no use, its removal from the repository's row.
     let warm_mirrors = mirrors.filter(|_| !served.is_empty()).map(|remote| (remote, served.clone()));
     let place = Arc::new(Place::new(crate::backend::holder(&a.db)?, std::env::var("FLY_MACHINE_ID").ok()));
     // Fly stops the mek before as soon as this one is healthy. So while another holds, this one isn't before its mirrors
@@ -582,13 +583,26 @@ fn mirror_remote(
     Ok(Some(Arc::new(mek_git::remote::Remote::new(store.clone(), bucket, http, manifest, clock.clone()))))
 }
 
-/// Fills each repository's mirror from object storage, for at most [`WARM_LIMIT`]. What is still going on then
-/// goes on: the mirror job of that repository waits for it.
+/// How many mirrors are filled at once. Downloads gain from it; indexes are built one at a time (mek-git).
+const FILLS: usize = 4;
+
+/// Fills each repository's mirror from object storage, [`FILLS`] at once and the largest first, for at most
+/// [`WARM_LIMIT`]. What is still going on then goes on: the mirror job of that repository waits for it.
 async fn fill_mirrors(remote: Arc<mek_git::remote::Remote>, repositories: Vec<String>, stop: impl Future<Output = ()>) {
     let filling = tokio::spawn(async move {
-        for name in repositories.iter().filter_map(|r| mek_git::Name::parse(r)) {
-            drop(remote.begin(&name).await);
-        }
+        let names: Vec<mek_git::Name> = repositories.iter().filter_map(|r| mek_git::Name::parse(r)).collect();
+        let sizes = names.into_iter().map(|name| {
+            let remote = remote.clone();
+            async move { (remote.stored_bytes(&name).await, name) }
+        });
+        let mut sized: Vec<_> = futures_util::stream::iter(sizes).buffered(FILLS).collect().await;
+        // The longest one begun last would be what everything waits for.
+        sized.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        let fills = sized.into_iter().map(|(_, name)| {
+            let remote = remote.clone();
+            async move { drop(remote.begin(&name).await) }
+        });
+        futures_util::stream::iter(fills).buffer_unordered(FILLS).collect::<()>().await;
     });
     tokio::select! {
         filled = tokio::time::timeout(WARM_LIMIT, filling) => {

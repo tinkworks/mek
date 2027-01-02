@@ -1507,6 +1507,42 @@ fn a_parse_has_a_size_and_a_time_limit() {
     assert!(matches!(&wait, Unjudged::Stopped(why) if why.contains("too busy")), "{wait:?}");
 }
 
+/// The process for `repoRules()` answers within its limits, and past one it says which and that nothing was judged. It is
+/// given files until then: no time is waited for.
+#[test]
+fn repo_rules_has_a_size_and_a_time_limit() {
+    use mek_github::parser::{Limits, Unjudged};
+    use mek_github::rules::{LIMITS, rules_by};
+    let links = "[[link]]\nid = \"links\"\nwhy = \"w\"\nfiles = [\"*.md\"]\n";
+    let long = format!("[[forbid]]\nid = \"no\"\nwhy = \"{}\"\nfiles = [\"*.md\"]\npattern = \"x\"\n", "w".repeat(4 << 10));
+    let looping = format!("l{}", "/y".repeat(63));
+    let (small, short) = (Limits { mib: 64, ..LIMITS }, Limits { work: Duration::from_millis(60), ..LIMITS });
+    let cases = [
+        // Long reasons.
+        (long.as_str(), "x\nx\nx\nx\n".to_owned(), String::new(), small, "more than 64 MiB"),
+        // Long targets.
+        (links, "[a](l) [b](l) [c](l) [d](l)\n".to_owned(), "y".repeat(4_000), small, "more than 64 MiB"),
+        // Links that lead back to themselves.
+        (links, "[a](l)\n".repeat(50), looping, short, "more than 0.06 s of processor time"),
+    ];
+    let paths: Vec<String> = (0..20_000).map(|n| format!("{n}.md")).collect();
+    for (rules, text, target, limits, says) in cases {
+        let links: &[(&str, String)] = if target.is_empty() { &[] } else { &[("l", target)] };
+        let mut given = 0;
+        let mut give = |_: &str| {
+            given += 1;
+            text.clone()
+        };
+        let within = rules_by(&mek_bin(), LIMITS, rules, &paths[..1], links, &mut give).expect("an answer");
+        assert_eq!(within.outcome, mek_runs::Outcome::Failed);
+        let count = text.matches(['x', '[']).count();
+        assert_eq!(within.value["title"], format!("{count} problems"), "{}", within.summary);
+        let why = rules_by(&mek_bin(), limits, rules, &paths, links, &mut give).expect_err("past a limit");
+        assert!((3..20_000).contains(&given), "{given} files given: {why:?}");
+        assert!(matches!(&why, Unjudged::Files(why) if why.contains(says)), "{why:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // `mek job` against a live server: the spec, the source, the log and the report.
 // ---------------------------------------------------------------------------------------------
@@ -6031,7 +6067,7 @@ async fn the_version_before_deletes_no_request_on_test_backend() {
     assert_eq!(titles().await, ["its", "new"]);
     assert_eq!(c.execute(old, &[&"rolled-back", &99i64]).await.expect("no error"), 0, "the setting ended with its transaction");
 
-    // The version before migration 51 shows a deleted request and counts it: nothing of it is lost (docs/requests.md).
+    // The version before migration 52 shows a deleted request and counts it: nothing of it is lost (docs/requests.md).
     let who = mek_server::requests::Who { name: mek_settings::action::Name::new("max").expect("a name"), admin: true };
     let all = mek_server::requests::Which::All;
     let counted = store.count(&scope, &all).await.expect("count");

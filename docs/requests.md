@@ -106,7 +106,7 @@ rollback that version doesn't show the old requests, but counts them, so it can 
 
 ## Deleting them
 
-Deleting hides a request and can always be undone; its row stays (migration `000051_requests_deleted`). These routes are
+Deleting hides a request and can always be undone; its row stays (migration `000052_requests_deleted`). These routes are
 for the same people as the list, and every refusal there holds here.
 
 | `/api/repos/{owner}/{repo}/requests` and | Does | Who |
