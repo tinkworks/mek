@@ -439,6 +439,10 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
     out
 }
 
+/// The rules by which machines get the files that their answers are about, as part of each machine call's key: a run takes
+/// no machine's answer that another number of them made. Raised with them.
+pub const MACHINE_RULES: &str = "2";
+
 /// A call of one of mek's functions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
@@ -472,7 +476,7 @@ impl Call {
             return Err(Error::Refused(format!("{function:?} is not a function's name")));
         }
         let text = storable(&arguments).map_err(|why| Error::Refused(format!("{function}: its arguments {why}")))?;
-        let key = digest([function, &text]);
+        let key = digest([function, text.as_str()].into_iter().chain(machine.then_some(MACHINE_RULES)));
         Ok(Call { function: function.to_owned(), arguments, machine, inputs, key, local: false, below: None, proof: None })
     }
 
@@ -980,6 +984,13 @@ fn nothing_to_take_back(job: JobId) -> Error {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_machine_calls_key_has_the_rules_its_files_came_by() {
+        let key = |machine| Call::new("format", Value::Null, machine, None).expect("a call").key;
+        assert_eq!(key(false), digest(["format", "null"]), "the same as ever: no machine, no files");
+        assert_eq!(key(true), digest(["format", "null", MACHINE_RULES]));
+    }
 
     #[test]
     fn names_have_one_spelling() {

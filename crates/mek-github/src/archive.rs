@@ -189,7 +189,7 @@ fn with_token(mut spec: Spec, token: String) -> Spec {
 /// mek deployed in the middle of a run.
 pub(crate) fn key(group: &str, commit: &str, workspace: &str, round: i32) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    for part in [group, commit, workspace] {
+    for part in [group, commit, workspace, mek_runs::MACHINE_RULES] {
         ctx.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
         ctx.update(part.as_bytes());
     }
@@ -218,8 +218,9 @@ fn no_handoff(done: &Done) -> bool {
     done.report.as_ref().is_some_and(|r| r.ending == Ending::Broken && r.summary.starts_with(HANDOFF_FAILED))
 }
 
+/// Whether the build passed on files it compared with the commit's: no share runs from the archive of another.
 fn passed(done: &Done) -> bool {
-    done.report.as_ref().is_some_and(|r| r.ending == Ending::Passed)
+    done.report.as_ref().is_some_and(|r| r.ending == Ending::Passed && r.compared)
 }
 
 /// Starts this share: the group's build if no share has and the store doesn't hold the archive already, then, once
@@ -368,6 +369,7 @@ mod tests {
                 phases: Phases::default(),
                 parts: None,
                 output_base: None,
+                compared: true,
             }),
             log: b"log".to_vec(),
             dropped: 0,
@@ -375,6 +377,14 @@ mod tests {
             over: None,
             timing: Timing::default(),
         }
+    }
+
+    #[test]
+    fn a_build_passed_only_on_files_it_compared() {
+        let mut built = done(Some(Ending::Passed), 1);
+        assert!(passed(&built) && !passed(&done(Some(Ending::Failed), 1)));
+        built.report.as_mut().expect("a report").compared = false;
+        assert!(!passed(&built));
     }
 
     /// Machines whose build waits to be released, and that count the jobs they were asked to run.
@@ -489,6 +499,7 @@ mod tests {
             prepare: Vec::new(),
             fetch: mek_machines::fetch::Fetch::default(),
             git: false,
+            tree: None,
             packages: None,
             round: 0,
             argv: Vec::new(),

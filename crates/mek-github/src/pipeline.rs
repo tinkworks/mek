@@ -60,6 +60,9 @@ const SLOW: &[&str] = &["a11yLint", "actions", "nagz", "repoRules"];
 
 /// mek's version, one of a job's inputs: its tools, and the words of its answers, are fixed by it.
 const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The rules by which a machine gets the files that its answer is about (docs/machines.md, "The commit's own files"). An
+/// answer from before they changed is reused for nothing: raise it with them.
+const SOURCE_RULES: &str = mek_runs::MACHINE_RULES;
 
 /// The repo-rules that `repoRules()` links, one of its inputs: another one may judge the same files differently, and
 /// mek's own version is the same across deploys.
@@ -476,6 +479,7 @@ fn kept_time(job: &Job) -> Option<(dispatch::Timing, Option<machine::Phases>)> {
             spec_ms: ms("spec_ms"),
             fetch_ms: ms("fetch_ms"),
             source_ms: ms("source_ms"),
+            compare_ms: ms("compare_ms"),
             ready_ms: ms("ready_ms"),
             run_ms: ms("run_ms"),
             publish_ms: ms("publish_ms"),
@@ -1259,6 +1263,11 @@ fn no_machine(function: &str, why: &str) -> Result<Answer, mek_runs::Error> {
     Answer::new(Outcome::NoAnswer, value, &format!("mek couldn't run `{function}()` on a machine: {why}"))
 }
 
+/// Whether a machine made this answer on files that it got by today's rules ([`SOURCE_RULES`]).
+pub(crate) fn by_these_rules(answer: &Answer) -> bool {
+    answer.value.get("source").and_then(Value::as_str) == Some(SOURCE_RULES)
+}
+
 /// The title of a machine job that was killed at its limit.
 const TIMED_OUT: &str = "Timed out";
 
@@ -1271,7 +1280,15 @@ fn says_no(answer: &Answer) -> bool {
 
 /// What a machine's end means for its job. `None`: what it wrote couldn't be masked.
 fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs::Error> {
-    let (outcome, conclusion, title) = match done.report.as_ref().map(|r| r.ending) {
+    let report = done.report.as_ref();
+    let (outcome, conclusion, title) = match report.map(|r| r.ending) {
+        // A runner's own, which its owner updates: it can't say that it had the commit's files.
+        Some(machine::Ending::Passed) if !report.is_some_and(|r| r.compared) => {
+            (Outcome::NoAnswer, "neutral", "The machine's mek is of an earlier version".to_owned())
+        }
+        Some(machine::Ending::Failed) if report.is_some_and(|r| r.exit.is_none() && r.summary.starts_with(machine::NOT_THE_COMMITS)) => {
+            (Outcome::Failed, "failure", "Couldn't check: the files aren't the commit's".to_owned())
+        }
         Some(machine::Ending::Passed) => (Outcome::Passed, "success", "Passed".to_owned()),
         Some(machine::Ending::Failed) => {
             (Outcome::Failed, "failure", format!("Failed with exit code {}", done.report.as_ref().and_then(|r| r.exit).unwrap_or(-1)))
@@ -1286,8 +1303,10 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
         "conclusion": conclusion,
         "title": title,
         "exit": done.report.as_ref().and_then(|r| r.exit),
+        "source": SOURCE_RULES,
         "phases": {
             "spec_ms": phases.spec_ms, "fetch_ms": phases.fetch_ms, "source_ms": phases.source_ms, "ready_ms": phases.ready_ms,
+            "compare_ms": phases.compare_ms,
             "run_ms": phases.run_ms, "publish_ms": phases.publish_ms, "slot": phases.slot,
         },
         "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms, "taken_over": done.timing.taken_over},
@@ -1316,7 +1335,8 @@ pub(crate) fn time_line(timing: &dispatch::Timing, phases: Option<&machine::Phas
     };
     if let Some(p) = phases {
         parts.push(format!("spec {}", secs(p.spec_ms)));
-        parts.push(format!("source {}", secs(p.source_ms)));
+        let compared = if p.compare_ms > 0 { format!(" (compare {})", secs(p.compare_ms)) } else { String::new() };
+        parts.push(format!("source {}{compared}", secs(p.source_ms)));
         parts.push(format!("ready {}", secs(p.ready_ms)));
         let rest = p.fetch_ms.saturating_sub(p.source_ms).saturating_sub(p.ready_ms);
         parts.push(format!("fetch phase {}", secs(rest)));
@@ -1433,7 +1453,11 @@ pub(crate) fn machine_tools() -> String {
 
 /// What a [neutral](commands::is_neutral) function's answer depends on beside the files, where jobs see `packages`.
 fn neutral_facts(packages: Option<&[&'static Package]>) -> Vec<(String, String)> {
-    let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
+    let mut facts = vec![
+        ("mek".to_owned(), MEK_VERSION.to_owned()),
+        ("source".to_owned(), SOURCE_RULES.to_owned()),
+        ("tools".to_owned(), machine_tools()),
+    ];
     // What the job sees, not how the setting says it: never set and all of them named are the same programs.
     let seen = mek_core::packages::seen(packages);
     facts.extend(seen.iter().map(|p| ("package".to_owned(), format!("{} {}", p.name, p.version))));
@@ -1524,6 +1548,8 @@ pub(crate) struct Context<'a> {
     pub(crate) unlisted: Mutex<BTreeMap<String, String>>,
     /// `repo-rules.toml` as first read in this run, so naming `repoRules` inputs and checking them read it once.
     pub(crate) rules_file: Mutex<Option<RulesFile>>,
+    /// The id of the merge's tree, once it was asked for ([`Self::learn_tree`]).
+    pub(crate) tree: std::sync::OnceLock<Option<String>>,
     /// What `release()` read, so naming its inputs and deciding read it once.
     pub(crate) released: crate::release::Gathered,
     /// The changed files, as first listed in this run: `plan` is named by them, and then answered from them.
@@ -1990,6 +2016,7 @@ impl Context<'_> {
         if cache.as_ref().is_some_and(|cache| cache.crates && cache.put.is_some()) {
             commands::keep_shallow(&mut prepare);
         }
+        let tree = self.tree.get().cloned().flatten();
         Spec {
             id: String::new(),
             function: function.to_owned(),
@@ -2007,7 +2034,9 @@ impl Context<'_> {
             env: command.env,
             time_limit_secs: command.limit_secs,
             overlay: Vec::new(),
-            git: commands::needs_git(function),
+            // git names the tree where mek couldn't.
+            git: commands::needs_git(function) || tree.is_none(),
+            tree,
             packages: self.packages.as_ref().map(|named| named.iter().map(|p| p.name.to_owned()).collect()),
             network: mek_machines::job::Network::None,
             handoff: None,
@@ -2281,6 +2310,12 @@ impl Context<'_> {
             }
             Err(refused) => (Err(refused), None),
         };
+        if self.own
+            && commands::is_machine(function)
+            && checked.as_ref().is_ok_and(|args| !when_false_args(args) && !self.left_out(function, args))
+        {
+            self.learn_tree().await;
+        }
         // `bazel()`'s spec reads the repository's module files: a call mek can't run is refused here, where the
         // verdict says why.
         let mut prepared = None;
@@ -2706,6 +2741,15 @@ impl Context<'_> {
         }
         let entries = self.tree_entries(self.merge).await?;
         Ok(Some(nagz_digest(arguments, crate::nagz::NAGZ, &entries)))
+    }
+
+    /// Asks for the id of the merge's tree, once in a run: its machines compare their files with it.
+    async fn learn_tree(&self) {
+        if self.tree.get().is_none() {
+            let tree = self.github.tree_of(self.merge).await;
+            let tree = tree.inspect_err(|error| tracing::warn!(%error, "the merge's tree has no id: its machines use git")).ok();
+            let _ = self.tree.set(tree);
+        }
     }
 
     /// The tree of `at`. It is large: don't hold it during a wait.
@@ -3606,6 +3650,8 @@ mod tests {
             "Time: 7.54 s in all: start 1.23 s (get 0.12 s, update 0.40 s, start 0.70 s), boot and report 2.27 s, spec 0.12 s, source 2.10 s, ready 0.40 s, \
              fetch phase 0.50 s, command 0.61 s, settle 0.31 s."
         );
+        let compared = machine::Phases { compare_ms: 90, ..phases };
+        assert!(time_line(&timing, Some(&compared)).contains(", source 2.10 s (compare 0.09 s), ready 0.40 s, "));
         let bare = dispatch::Timing { start_steps: String::new(), ..timing };
         assert_eq!(time_line(&bare, None), "Time: 7.54 s in all: start 1.23 s, waiting 6.00 s, settle 0.31 s.");
     }
@@ -3708,6 +3754,32 @@ mod tests {
         let said = answered(&done(Some(over))).expect("an answer");
         assert!(said.summary.contains(amounts::PAST_LIMIT) && !said.summary.contains('$'), "{}", said.summary);
         assert!(!answered(&done(None)).expect("an answer").summary.contains("limit"));
+    }
+
+    #[test]
+    fn a_pass_says_what_it_was_of_and_files_that_werent_the_commits_fail() {
+        use machine::Ending::{Failed, Passed};
+        let report = |ending, exit, summary: &str, compared| machine::Report {
+            ending,
+            exit,
+            summary: summary.to_owned(),
+            phases: machine::Phases::default(),
+            parts: None,
+            output_base: None,
+            compared,
+        };
+        let of = |report| {
+            let answer = answered(&Done { report: Some(report), ..printed(Vec::new(), 0) }).expect("an answer");
+            (answer.outcome, answer.value["title"].as_str().expect("a title").to_owned(), by_these_rules(&answer))
+        };
+        assert_eq!(of(report(Passed, Some(0), "ok", true)), (Outcome::Passed, "Passed".to_owned(), true));
+        assert_eq!(of(report(Passed, Some(0), "ok", false)).0, Outcome::NoAnswer, "a mek job of before this");
+        let why = format!("{}: a/b", machine::NOT_THE_COMMITS);
+        assert_eq!(of(report(Failed, None, &why, true)).1, "Couldn't check: the files aren't the commit's");
+        assert_eq!(of(report(Failed, None, &why, true)).0, Outcome::Failed, "nothing tries it again");
+        assert_eq!(of(report(Failed, Some(1), &why, true)).1, "Failed with exit code 1", "the command's own");
+        let before = Answer::new(Outcome::Passed, json!({"title": "Passed"}), "ok").expect("an answer");
+        assert!(!by_these_rules(&before));
     }
 
     /// A log with a fence in it can't end its block and write the rest of the check (#418).
@@ -3821,6 +3893,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: machine::Network::None,
             handoff: None,
