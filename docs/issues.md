@@ -38,10 +38,12 @@ itself. The repository's owner does it, as an entry in the action log:
 3. GitHub's issues are left as they are. The owner can turn them off there, so that nobody writes where
    nobody reads.
 
-Following again is the undo. Then GitHub's text and state win, and what mek had is kept: text in `mek_issue_text`,
-states in the action log, and comments written in mek as they are. Nothing in mek is written to GitHub.
-`mek issue export`
-gives every issue in GitHub's shape.
+Following again is the undo. An imported issue or comment is kept as it was last imported (`imported`) when it is
+first edited in mek. In one transaction, following again saves mek's text in `mek_issue_text`, puts each imported row
+back with its author's association and its change time, empties `outside` and `accepted`, and resumes the import where
+it stopped, so GitHub's text and state win. Comments written in mek stay as they are. Nothing in mek is written to
+GitHub. Stopping once more doesn't bring mek's edits back: they are in the history. `mek issue export` gives every
+issue in GitHub's shape.
 
 **Rolling back mek.** A version that doesn't know `follows_github` would import over mek's edits of `gh-12`. So the
 check in the import ships in a deploy of its own, before any version that can stop following.
@@ -86,10 +88,10 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 
 | Table | One row per | Holds |
 | --- | --- | --- |
-| `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed; new: `revision`, `accepted`, and `outside`, empty until it is edited in mek |
+| `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed; new: `revision`, `accepted`, and `outside` and `imported`, both empty until it is edited in mek |
 | `mek_native_issue` | issue of mek's own | the same columns as `mek_issue`, its author's mek account, and `outside` |
 | `mek_issue_home` | repository | the next number, for issues and CRs alike, `follows_github`, when that stopped, when its issues close |
-| `mek_issue_comment` | comment | number, author, body, times, `revision`, `accepted`; `outside`, empty for an imported one until it is edited in mek; GitHub's id and `author_association` if imported |
+| `mek_issue_comment` | comment | number, author, body, times, `revision`, `accepted`; `outside`; if imported, GitHub's id, `author_association` and `imported`, and `outside` is empty until it is edited in mek |
 | `mek_issue_text` | replaced title or body | the text before an edit, by revision, with its `outside` and `accepted` |
 | `mek_issue_link` | link | `parent` or `blocked_by`, the other issue, in any repository of the tenant, and whether GitHub or mek set it |
 | `mek_issue_label` | label of an issue | its name, for filtering |
@@ -133,7 +135,7 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 - **A maintainer accepts exactly what they saw.** Accepting sends a digest of the full title and the full body, each
   hashed as a field of its own, and is refused when either has changed since or was shown cut. It is kept in
   `accepted` and compared at each read, so a changed text is outside again. A new label changes nothing.
-- **Editing isn't accepting.** When a maintainer edits outside text, or undoes an edit, the result stays outside until
+- **Editing isn't accepting.** When a maintainer edits outside text that nobody accepted, the result stays outside until
   it is accepted; the form offers "Save and accept" beside "Save". Each text in `mek_issue_text` is kept with whether
   it was outside and what was accepted, and an undo brings that back with it.
 - Until then an agent gets the number, state, author and the fact that it is outside, never the title, the body or
@@ -154,7 +156,7 @@ run of one, the issue stays open and says which it waits for.
 
 | Column | For |
 | --- | --- |
-| `sender_account`, `sender_github` | the mek account (`ON DELETE CASCADE`) or the GitHub id that sent it, once strangers can sign in; both empty means anonymous |
+| `sender_account`, `sender_github` | the mek account or the GitHub id that sent it, once strangers can sign in; both empty means anonymous |
 | `state` | `new`, `declined` or `became_issue` |
 | `decided_by`, `decided_ms` | the maintainer, and when |
 | `issue` | the number of the mek issue it became |
@@ -194,19 +196,22 @@ those are picked by hand or by date.
   arrives in between stays.
 - It can't be undone, and the question says so: an undo would have to keep the text. That makes it a new exception to
   "as reversible as possible" ([platform.md](platform.md)), which the owner has to approve ([Open](#open)).
-- The rows are deleted, replies with them, in one transaction. The action log has one entry: who deleted, when and how
-  many, and for a sender's own deletion "its sender" in place of a name. The ids are in a table of their own,
-  `mek_request_deleted`. Neither has a word of a request, and neither does mek's own log.
+- The rows are deleted, replies with them, in one transaction. The action log says who deleted, when and how many. For
+  a sender's own deletion it says only that the sender did it. That needs a new kind of entry in the action log, with
+  its own verb and an actor without a name. The ids are in a table of their own, `mek_request_deleted`. Neither has a
+  word of a request, and neither does mek's own log.
 - Afterwards no answer of mek has the text. The database's provider can still restore an earlier state for as long as
   its history goes back, and `docs/hosting.md` is to say how long that is. After such a restore the ids in
-  `mek_request_deleted`, saved before restoring, are deleted again before mek serves.
+  `mek_request_deleted`, saved before restoring, are deleted again before mek serves, and the
+  counter for new ids is moved past the highest of them, so that none is used twice.
 - An issue that came from it stays: it is the maintainer's own words. Names or details of the sender that the
   maintainer wrote into it are theirs to remove, and removing them takes them out of `mek_issue_text` as well.
 
 **A sender's own request.** Who sent a request may have it removed, whatever a maintainer decided on it, without
 giving a reason:
 
-- **Signed in**, they see their requests and delete them, one or all. Deleting the account deletes them too.
+- **Signed in**, they see their requests and delete them, one or all. Deleting the account first deletes
+  them the same way, in the same transaction, so their ids are recorded too.
 - **Anonymous**, they get a key with the answer to sending, shown once. Whoever has the key can delete that request
   and do nothing else. mek stores only the key's digest. Every 202 has a key, also where nothing was kept, and
   using a key always gets the same answer, so neither tells what mek keeps.
@@ -240,10 +245,15 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 One pull request each, in this order. Each works without the ones after it.
 
 1. Requests that never expire, both refusals, and the maintainers' route: paged, so that every kept request can be read,
-   and deleting one, those picked, those older than a date, or all. First, because the version that runs today deletes
-   a request after 30 days, and the oldest can be from 2026-12-18. Its migration adds a trigger that skips every
-   deletion whose transaction hasn't set `mek.delete_requests`, which only the new code does: a rollback then keeps the
-   old requests, though it doesn't show them. Deleting waits for the owner's approval; the rest doesn't.
+   and deleting one, those picked, those older than a date, or all. All of it ships together, after the owner's answer
+   in [Open](#open): without deleting, a full repository would stay full.
+   - First, and live before 2027-01-17: the version that runs today deletes a request older than 30 days when the
+     tenant's next one is kept, and the oldest can be from 2026-12-18.
+   - Its migration adds a trigger that skips every deletion whose transaction hasn't set `mek.delete_requests`, which
+     only the new code does. So a rollback keeps the old requests. The old version doesn't show them, but counts them,
+     so it can answer `full` while it shows few.
+   - The down migration drops the trigger and its function. So does the step that adds `sender_account`, as the
+     version before it no longer deletes anything by age.
 2. `gh-12` for GitHub's issues and pull requests, and its milestones, in the CLI, the routes, the app's addresses,
    agents' claims and the `/runs/` page. The app's screens have it already for issues and pull requests.
 3. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 8.
@@ -265,6 +275,12 @@ and a record of which `gh-` number each of mek's issues has there.
 
 ## Open
 
-For the owner: **may deleting a request be final at once?** This page assumes yes, after the second question. The rule
-for irreversible actions also asks for a waiting period, in which a deletion could still be taken back, and for the
-owner's direct approval of each new kind. With a wait, the text would stay in the database until the wait is over.
+For the owner: **may deleting a request be final at once?** This page assumes yes, after the second question.
+[platform.md](platform.md) asks for the owner's direct approval of each new kind of irreversible action, and for a
+waiting period, which an admin can override to act at once. So there are three answers:
+
+- no wait;
+- a wait that an admin can skip;
+- a wait that nobody can skip.
+
+During a wait the deletion can be taken back, and the text is still in the database.
