@@ -27,6 +27,7 @@ impl crate::Machines for Printing {
                 phases: Phases::default(),
                 parts: None,
                 output_base: None,
+                compared: true,
             }),
             log,
             dropped: 0,

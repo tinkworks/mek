@@ -62,6 +62,10 @@ pub struct Spec {
     /// fetches the commit with git instead of the tarball, and says so as its own failure when that fails.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git: bool,
+    /// The id of the commit's tree, 40 hex digits: `mek job` runs nothing on other files ([`NOT_THE_COMMITS`]). `None`
+    /// for a box run, and from a mek of before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     /// The packages of mek's list the job sees, by name (#164, `mek_core::packages`): the machine has them all, and one
     /// that isn't named says which setting names it. `None`: the repository never set the setting, and sees them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +280,10 @@ impl Network {
     }
 }
 
+/// What a job's summary starts with when its source's files weren't its commit's, whichever way they came. It ends as
+/// [`Ending::Failed`] with no exit code: its command never ran, and another try would end the same.
+pub const NOT_THE_COMMITS: &str = "couldn't check: the files aren't the commit's";
+
 /// How a job ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -301,6 +309,9 @@ pub struct Phases {
     /// Of `fetch_ms`, the source: a slot's checkout, or the tarball's download and unpacking.
     #[serde(default)]
     pub source_ms: u64,
+    /// Of `source_ms`, comparing the files with the commit's tree.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compare_ms: u64,
     /// Of `source_ms`, a box run's overlay: fetching its blobs and writing them over the source (#278).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub overlay_ms: u64,
@@ -375,6 +386,10 @@ pub struct Report {
     /// there is no volume, and from a `mek job` of before this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_base: Option<bool>,
+    /// Whether the files were compared with the commit's tree before the command ran. A `mek job` of before this says
+    /// nothing, and a pass of it is no answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compared: bool,
 }
 
 /// The token for job `id` under `secret`, as lowercase hex.
@@ -454,6 +469,7 @@ mod tests {
             time_limit_secs: 1800,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: crate::job::Network::None,
             handoff: None,
@@ -487,6 +503,7 @@ mod tests {
             phases: Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         };
         let json = serde_json::to_string(&report).expect("json");
         assert!(json.contains(r#""ending":"timed_out""#));

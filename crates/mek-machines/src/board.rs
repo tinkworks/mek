@@ -370,6 +370,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: crate::job::Network::None,
             handoff: None,
@@ -447,7 +448,8 @@ mod tests {
                 summary: String::new(),
                 phases: crate::job::Phases::default(),
                 parts: None,
-                output_base: None
+                output_base: None,
+                compared: true,
             }
         ));
         woken.await;

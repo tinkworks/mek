@@ -172,8 +172,15 @@ async fn start(
     };
     if let Some(refusal) = refuse(&spec, &a.repos) {
         tracing::warn!(job = job.id, refusal, "refused");
-        let report =
-            Report { ending: Ending::Broken, exit: None, summary: refusal, phases: Phases::default(), parts: None, output_base: None };
+        let report = Report {
+            ending: Ending::Broken,
+            exit: None,
+            summary: refusal,
+            phases: Phases::default(),
+            parts: None,
+            output_base: None,
+            compared: false,
+        };
         if let Err(e) = mek.report(&job_url, &job.id, &job_token, &report).await {
             tracing::warn!(job = job.id, error = %format!("{e:#}"), "the refusal wasn't taken");
         }
@@ -394,6 +401,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: mek_machines::job::Network::None,
             handoff: None,

@@ -57,6 +57,7 @@ impl crate::Machines for Grouped {
             phases: Phases::default(),
             parts: Some(Parts { mark: "m".to_owned(), ended }),
             output_base: None,
+            compared: true,
         });
         Box::pin(async move {
             Ok(Done {

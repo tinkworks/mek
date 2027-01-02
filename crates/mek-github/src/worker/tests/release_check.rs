@@ -46,6 +46,7 @@ impl crate::Machines for Builds {
                 phases: Phases::default(),
                 parts: None,
                 output_base: None,
+                compared: true,
             }),
             log: log.into_bytes(),
             dropped: 0,
