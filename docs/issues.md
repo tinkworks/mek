@@ -186,7 +186,7 @@ the ways to delete and what exactly is hidden from whom, is mek's reading.
 | Limit | Past it |
 | --- | --- |
 | a title of 200 characters and a body of 4,000 | 400, as now |
-| 1,000 requests in a repository, 3,000 in a tenant, without the deleted ones | 429 `full`: "There is no room for more requests here. Yours wasn't kept." |
+| 1,000 requests in a repository, 3,000 in a tenant, without the deleted ones within their own limit | 429 `full`: "There is no room for more requests here. Yours wasn't kept." |
 | 20 from one client to one repository in 30 days, 100 from its network; counted in memory, so from zero after a restart | 429 `too_many`: "This repository has had too many requests from your address or network. This one wasn't kept: try again in some weeks." |
 | 5,000 deleted requests in a repository, 15,000 in a tenant | a deletion still hides the request, but makes no room |
 
@@ -196,8 +196,9 @@ the ways to delete and what exactly is hidden from whom, is mek's reading.
   serves.
 - Decided requests count until they are deleted. Deleted ones are still stored, so they have a limit of their own, and
   a larger one: deleting makes room for new requests, and a stranger still can't fill the store.
-- **Deleting is never refused.** Past the limit of deleted ones it still hides the request at once, but that request goes
-  on counting towards the 1,000 and the 3,000. The answer to a maintainer says so, and that an admin can ask mek's
+- **Deleting is never refused.** Past the limit of deleted ones it still hides the request at once, but makes
+  no room. The rule, worked out at each new request: the ones not deleted plus the deleted ones past 5,000 must be under
+  1,000, and the same for the tenant with 15,000 and 3,000. The answer to a maintainer says so, and that an admin can ask mek's
   operators to raise the limit. A sender's answer is the same as always, as their request is hidden either way.
 - **Restoring is never refused** either, also past the first limit: new requests are then refused until there is room.
 - Admins see how many there are of how many, for both, and a warning from 80% on. It is worked out when they look,
@@ -323,4 +324,5 @@ For the owner. It holds up no step until strangers can sign in.
 
 - **What happens to a person's requests when they delete their account.** This page keeps to what
   [accounts.md](accounts.md) says: everything kept for the account goes with it. But the owner says that a deleted
-  request isn't expunged. Nothing before that stores who sent a request.
+  request isn't expunged. Nothing before strangers can sign in stores who sent
+  a request.
