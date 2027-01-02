@@ -3279,6 +3279,11 @@ mod server {
         assert_eq!(Reply::answered(200, "x".into()), Reply::Body("x".into()));
         assert_eq!(Reply::answered(403, String::new()), Reply::SignedOut);
         assert!(matches!(Reply::answered(404, String::new()), Reply::Failed(_)));
+        // As `mek_server` answers where it serves nothing, such as the app's own routes without a database.
+        let unrouted = r#"{"error":{"code":"not_found","message":"no route"}}"#;
+        assert!(
+            matches!(Reply::answered(404, unrouted.into()), Reply::Failed(why) if why.contains("needs a database and Cloudflare Access"))
+        );
         assert!(matches!(Reply::answered(503, String::new()), Reply::Failed(why) if why.contains("503")));
     }
 
@@ -3335,6 +3340,41 @@ mod server {
             real(&rt).requests,
             [wire::REPOSITORIES.to_owned(), runs(None), runs(Some(7)), runs(Some(7)), wire::run(7), wire::log(7, 2), runs(None)]
         );
+    }
+
+    /// Each job's row has when it ran within the run, and the summary doesn't list the jobs again.
+    #[test]
+    fn a_run_shows_where_its_time_went() {
+        let at = |id, name: &str, conclusion: &str, started, ended| wire::Job {
+            started_ms: Some(started),
+            ended_ms: ended,
+            ..job(id, name, conclusion)
+        };
+        // The run is from 1 s to 95 s.
+        let jobs = vec![
+            at(1, "fmt", "success", 1_000, Some(1_100)),
+            at(2, "test", "failure", 48_000, Some(95_000)),
+            at(3, "docs", "success", 95_000, Some(95_000)),
+        ];
+        let list = |first: &str| format!("mek refused a call.\n\n**Jobs**\n\n```\n{first}: passed\ntest: failed\ndocs: passed\n```\n\n");
+        let detail = |summary| body(&wire::RunDetail { run: run(7), summary, jobs: jobs.clone() });
+        let mut rt = open_at((1440.0, 900.0), Page::Run { repo: "octo/repo".into(), run: 7 });
+        answer(&mut rt, detail(list("fmt")));
+        let els = rt.elements();
+        let rect = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).expect("it is drawn").rect;
+        for id in 1..=3 {
+            let (row, time) = (rect(&format!("job-{id}")), rect(&format!("time-{id}")));
+            assert!(time[0] >= row[0] && time[0] + time[2] <= row[0] + row[2], "{id}: {time:?} in {row:?}");
+        }
+        assert!(texts(&rt).contains("mek refused a call.") && !texts(&rt).contains("test: failed"), "{}", texts(&rt));
+        // Nothing else says that a job is advisory.
+        press(&mut rt, "real-refresh");
+        answer(&mut rt, detail(list("fmt (advisory)")));
+        assert!(texts(&rt).contains("fmt (advisory): passed"), "{}", texts(&rt));
+
+        let mut phone = open_at((390.0, 844.0), Page::Run { repo: "octo/repo".into(), run: 7 });
+        answer(&mut phone, detail(String::new()));
+        assert!(phone.find("job-2").is_some() && phone.find("time-2").is_none());
     }
 
     #[test]

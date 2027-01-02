@@ -338,7 +338,11 @@ impl Reply {
         if said("code") == Some(wire::GITHUB_BUDGET_LOW) {
             return Reply::Held(None);
         }
-        Reply::Failed(match said("message").filter(|m| *m != "no route") {
+        Reply::Failed(match said("message") {
+            // What the server says of every address that it doesn't serve: it leaves the app's own out without what they need.
+            Some("no route") => "This mek server doesn't answer the app. For that it needs a database and Cloudflare Access: \
+                                 docs/hosting.md in mek's repository says how to set them up."
+                .to_owned(),
             Some(message) => format!("mek couldn't answer: {message} (status {status})."),
             None if status == 404 => "mek has nothing at this address.".to_owned(),
             None => format!("mek couldn't answer (status {status})."),
@@ -839,6 +843,33 @@ fn ago(now: i64, at: Option<i64>) -> Option<String> {
     at.map(|at| mek_ux::when::ago(now, at))
 }
 
+/// The width of a run's time beside its jobs.
+const TIME_W: f32 = 160.0;
+
+/// When a job ran within its run, from `span`'s start to its end in milliseconds: where the run's time went, and what ran
+/// side by side. `None` without the times, or in a run too short for it to say anything.
+fn when(job: &wire::Job, span: (Option<i64>, Option<i64>), now: i64) -> Option<(f32, f32)> {
+    let (from, to) = (span.0?, span.1.unwrap_or(now));
+    let whole = to.checked_sub(from).filter(|ms| *ms >= 1000)? as f32;
+    let at = |ms: i64| (ms.clamp(from, to) - from) as f32 / whole;
+    let (start, end) = (at(job.started_ms?), at(job.ended_ms.unwrap_or(to)));
+    Some((start, (end - start).max(0.0)))
+}
+
+/// [`when`] as a bar on a track.
+fn bar((start, length): (f32, f32), status: Status, p: &Pal) -> El {
+    // Wide enough to see, and within the track.
+    let w = (length * TIME_W).max(3.0);
+    let color = if status == Status::Error { p.bad } else { p.accent.alpha(0.7) };
+    row()
+        .w(TIME_W)
+        .h(6.0)
+        .radius(3.0)
+        .fill(p.ink.alpha(0.06))
+        .child(el().w((start * TIME_W).min(TIME_W - w)).h(6.0))
+        .child(el().w(w).h(6.0).radius(3.0).fill(color))
+}
+
 /// A row that leads to `page`: its state, a name and one line.
 fn link(key: String, conclusion: &str, name: String, line: String, page: Page, p: &Pal) -> El {
     let status = status_of(conclusion);
@@ -979,21 +1010,45 @@ fn run_page(real: &Real, repo: &str, detail: &wire::RunDetail, p: &Pal) -> El {
     if jobs.is_empty() {
         c = c.child(note("real-empty", "This run has no jobs.", p));
     }
+    let timed = jobs.len() > 1 && !ui::phone() && ui::content_w() >= 560.0;
     for job in jobs {
         let line = joined([Some(job.title.clone()), (job.source != "mek").then(|| job.source.clone()), took(job.started_ms, job.ended_ms)]);
         let to = Page::Log { repo: repo.to_owned(), run: run.id, job: job.id };
-        c = c.child(link(format!("job-{}", job.id), &job.conclusion, job.name.clone(), line, to, p));
+        let mut row = link(format!("job-{}", job.id), &job.conclusion, job.name.clone(), line, to, p);
+        if timed && let Some(time) = when(job, (run.started_ms, run.ended_ms), real.now_ms) {
+            row = row.child(bar(time, status_of(&job.conclusion), p).key(format!("time-{}", job.id)));
+        }
+        c = c.child(row);
     }
-    if !detail.summary.is_empty() {
-        c = c.child(written("real-summary", &detail.summary, p));
+    let said = besides_jobs(marks::blocks(&detail.summary), detail.jobs.len());
+    if !said.is_empty() {
+        c = c.child(laid_out("real-summary", said, p));
     }
     c
 }
 
-/// What a summary says, without its marks ([`marks`]), in pieces small enough to lay out.
+/// A run's summary without the list of its jobs that ends it, which the rows above say already. Only the list says which
+/// jobs are advisory: with one of those it stays.
+fn besides_jobs(mut said: Vec<(Kind, String)>, jobs: usize) -> Vec<(Kind, String)> {
+    if jobs > 0
+        && let [.., (Kind::Heading, heading), (Kind::Code, list)] = said.as_slice()
+        && heading == "Jobs"
+        && !list.contains(" (advisory): ")
+    {
+        said.truncate(said.len() - 2);
+    }
+    said
+}
+
+/// What a text says, without its marks ([`marks`]).
 fn written(key: &'static str, what: &str, p: &Pal) -> El {
+    laid_out(key, marks::blocks(what), p)
+}
+
+/// What [`marks::blocks`] found, in pieces small enough to lay out.
+fn laid_out(key: &'static str, blocks: Vec<(Kind, String)>, p: &Pal) -> El {
     let mut c = col().key(key).w_full().gap(ui::sp::X3);
-    for (kind, said) in marks::blocks(what) {
+    for (kind, said) in blocks {
         let font = match kind {
             Kind::Heading => ui::strong(),
             Kind::Plain => ui::body(),
@@ -1223,4 +1278,24 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
         .child(column("real-head", head(real, &p)))
         .child(under)
         .children(act::dock(real, &p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_is_placed_within_its_run() {
+        let job = |started_ms, ended_ms| wire::Job { started_ms, ended_ms, ..Default::default() };
+        let run = (Some(1_000), Some(5_000));
+        assert_eq!(when(&job(Some(2_000), Some(4_000)), run, 9_000), Some((0.25, 0.5)));
+        // Still going, in a run that is too.
+        assert_eq!(when(&job(Some(3_000), None), (Some(1_000), None), 5_000), Some((0.5, 0.5)));
+        // A reused answer may be from before the run, and clocks differ.
+        assert_eq!(when(&job(Some(0), Some(500)), run, 9_000), Some((0.0, 0.0)));
+        assert_eq!(when(&job(Some(6_000), Some(4_000)), run, 9_000), Some((1.0, 0.0)));
+        assert_eq!(when(&job(None, None), run, 9_000), None);
+        assert_eq!(when(&job(Some(1_000), Some(1_200)), (Some(1_000), Some(1_200)), 9_000), None);
+        assert_eq!(when(&job(Some(1_000), None), (None, None), 9_000), None);
+    }
 }
