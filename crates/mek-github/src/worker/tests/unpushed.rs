@@ -247,3 +247,78 @@ async fn github_is_never_asked_about_unpushed_commits() {
     drop(hidden);
     assert!(api.lockfile(&one).await.is_ok());
 }
+
+/// `mek check` names each neutral job's inputs on a developer's machine as the pull request's own run does (#430): else no
+/// answer of its would be taken. The `shellLint` here reads fewer files than `format` does.
+#[tokio::test]
+async fn a_developers_machine_names_the_inputs_the_push_has() {
+    const NEUTRAL: &str = "const plans = await plan({ nothing: ['mek/**', '.yamllint', '*.toml'], check: { rust: { paths: ['**/*.rs'] }, go: { paths: ['**/*.go'] } } });\n\
+        await Promise.all([repoRules(), format({ when: plans.rust, report: 'fmt' }), goFormat({ when: plans.go }), format(),\n\
+        together({ checks: [{ function: 'shellLint' }, { function: 'textLint', tools: ['typos'], advisory: true }] })]);";
+    let mut world = World::new("unpushed-check");
+    let machines = super::passing();
+    world.app.worker = world.app.worker.with_machines(machines);
+    let app = &world.app;
+    git(&world.source, &["checkout", "--quiet", "-b", "topic"]);
+    for (path, text) in [
+        (FILE, NEUTRAL),
+        ("src/lib.rs", "fn a() { b(); }\n"),
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.101.0\"\n"),
+        (".yamllint", "extends: default\n"),
+    ] {
+        std::fs::write(world.source.join(path), text).expect("write");
+    }
+    git(&world.source, &["add", "."]);
+    git(&world.source, &["commit", "--quiet", "-m", "the work"]);
+    let head = git(&world.source, &["rev-parse", "HEAD"]);
+    git(&world.source, &["checkout", "--quiet", "-b", "merged", &world.base]);
+    git(&world.source, &["merge", "--quiet", "--no-ff", "-m", "merge", "topic"]);
+    let merge = git(&world.source, &["rev-parse", "HEAD"]);
+    world.fetch();
+
+    let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
+    let planned = crate::local::plan(world.mirror.clone(), name, &world.base, &merge).await.expect("planned").expect("a pipeline");
+    assert_eq!(planned.broken, None);
+    assert_eq!(planned.elsewhere.iter().collect::<Vec<_>>(), ["repoRules"]);
+    assert_eq!(planned.not_needed.iter().collect::<Vec<_>>(), ["goFormat"]);
+
+    app.github.pull(5, &head, &world.base, &world.base);
+    app.github.file_at(&merge, FILE, NEUTRAL);
+    app.github.merge(5, &merge);
+    app.deliver("opened");
+    app.work().await;
+    let jobs = jobs_of(app, 5, &merge, &head).await;
+    for function in ["format", "shellLint", "textLint"] {
+        let here = planned.jobs.iter().find(|job| job.function == function).expect("planned");
+        assert_eq!(here.refused, None, "{function}");
+        assert_eq!(job_of(&jobs, function).inputs.map(|inputs| inputs.digest()), Some(here.inputs), "{function}");
+    }
+    let needs = |function: &str| planned.jobs.iter().find(|job| job.function == function).expect("planned").needs.clone();
+    assert_eq!(needs("format"), [crate::local::Need::Rust("1.101.0".to_owned())]);
+    let tools: Vec<_> = needs("shellLint").into_iter().map(|need| matches!(need, crate::local::Need::Tool { .. })).collect();
+    assert_eq!(tools, [true; 3], "shellcheck, shfmt and yamllint, and nothing for workflows that aren't there");
+}
+
+/// What a pipeline does wrong is said, and what it called before is still planned.
+#[tokio::test]
+async fn a_pipeline_that_stops_is_planned_up_to_there() {
+    let world = World::new("unpushed-check-stops");
+    let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
+    for (program, why, jobs) in [
+        ("await textLint(); await format({ nothing: 1 });", "there is no option `nothing`", 1),
+        ("await textLint(); undefinedThing();", "ReferenceError", 1),
+        // `when` from a plan with `reach`, whose crates are every one here.
+        ("const p = await plan({ reach: true, check: { a: { paths: ['x'] } } }); await textLint({ when: p.reach.everything });", "", 1),
+        ("await test();", "", 0),
+    ] {
+        std::fs::write(world.source.join(FILE), program).expect("write");
+        git(&world.source, &["commit", "--quiet", "-am", "a pipeline"]);
+        world.fetch();
+        let head = git(&world.source, &["rev-parse", "HEAD"]);
+        let planned =
+            crate::local::plan(world.mirror.clone(), name.clone(), &world.base, &head).await.expect("planned").expect("a pipeline");
+        assert_eq!(planned.jobs.len(), jobs, "{program}: {planned:?}");
+        assert!(planned.broken.as_deref().unwrap_or_default().contains(why), "{program}: {planned:?}");
+        assert_eq!(planned.broken.is_none(), why.is_empty(), "{program}: {planned:?}");
+    }
+}

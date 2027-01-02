@@ -25,6 +25,7 @@ mod health;
 pub mod issues_api;
 pub mod limits;
 pub mod local;
+pub mod local_key;
 pub mod machine_jobs;
 pub mod mail;
 mod milestones_api;

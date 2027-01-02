@@ -59,6 +59,8 @@ enum Command {
     /// Run a command on the repository's box, a warm machine of its own, over this working tree.
     #[command(subcommand, name = "box")]
     Box(cmd::boxes::Command),
+    // Its help is on its arguments: what it runs on this machine has to be said whole.
+    Check(cmd::check::Args),
     /// Watch a worktree and send each tracked change to mek, before the push.
     Daemon(cmd::daemon::Args),
     /// Run the job a machine was started for (`MEK_JOB`, `MEK_JOB_TOKEN`), and report it to mek.
@@ -126,6 +128,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             Command::TrustIds(c) => cmd::trust_ids::run(c).await?,
             Command::Jobs(c) => cmd::jobs::run(c).await?,
             Command::Box(c) => return cmd::boxes::run(c).await,
+            Command::Check(a) => return cmd::check::run(a).await,
             Command::Daemon(a) => cmd::daemon::run(a).await?,
             Command::Job(a) => cmd::job::run(a).await?,
             Command::Tool(c) => cmd::tool::run(c)?,
