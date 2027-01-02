@@ -1,10 +1,11 @@
+use super::super::checkout;
 use super::*;
 
-/// git itself, in `dir` of `scratch`, with no configuration but the repository's.
-#[expect(clippy::disallowed_methods, reason = "git itself is what the ids are checked against")]
+/// git itself, which the ids are checked against: the job's own, in `dir`, with no configuration but the repository's.
 fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
-    let mut git = std::process::Command::new("git");
-    git.arg("-C").arg(dir).args(args).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").env("HOME", dir);
+    let git_dir = dir.join(".git");
+    let mut git = checkout::Git { dir: &git_dir, work: Some(dir), token: "" }.command(args);
+    git.current_dir(dir);
     for name in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
         git.env(name, "t@example.invalid");
     }

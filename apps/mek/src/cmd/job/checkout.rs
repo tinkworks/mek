@@ -302,15 +302,15 @@ fn readable(_dir: &Path) -> anyhow::Result<()> {
 }
 
 /// git on one repository, as root, with the token in its environment (never in its arguments) and no hooks.
-struct Git<'a> {
-    dir: &'a Path,
-    work: Option<&'a Path>,
-    token: &'a str,
+pub(super) struct Git<'a> {
+    pub(super) dir: &'a Path,
+    pub(super) work: Option<&'a Path>,
+    pub(super) token: &'a str,
 }
 
 impl Git<'_> {
     #[expect(clippy::disallowed_methods, reason = "a few git commands per job on a slot: its source")]
-    fn command(&self, args: &[&str]) -> Command {
+    pub(super) fn command(&self, args: &[&str]) -> Command {
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{}", self.token));
         let mut c = Command::new("git");
         c.arg("--git-dir").arg(self.dir);
