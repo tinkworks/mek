@@ -22,6 +22,12 @@ provider's calls), `boot and report` (what the machine's own phases leave: its b
 `spec`, `source` (a slot's checkout or the tarball), `ready` (handing the files to `job`, a slot's cache), the
 `fetch phase` and the `command`. The check's value has the same numbers as `phases` and `timing`.
 
+A job that an earlier attempt began, as of the mek before a deploy or one whose start got no clear answer, counts from its
+booking (`booked_ms`). How long the start took went with that attempt, so the line says `start, boot and report` as one,
+and that an earlier attempt began it. Where nothing says when the job began (a runner's job has no booking), the line says `at least`, with what the
+machine's own phases took. Answers from before 2027-01-02 counted from the takeover: one whose phases are longer than
+its time reads as `at least` too.
+
 The answer doesn't wait for the machine to be stopped and its booking settled
 ([#408](https://github.com/tinkworks/mek/issues/408)): both go on after it, and mek's log says how long they took
 (`settle_ms`). The booking holds its maximum until then, which counts against the month's limit for a job that starts in
@@ -555,15 +561,22 @@ report's `restore_ms`, `download_ms` and `save_ms` carry them.
 
 ### Crates and git dependencies
 
-A trial, off unless `MEK_CRATE_CACHE` names the repository ([hosting.md](hosting.md)). It is removed if it saves less than about 3 s on
-the longest job of a check on a real machine. Before naming a repository, check that its copy fits the 6 s limit (spectra's `desktop`, 268 MB,
-needs about 45 MB/s) and that it uses no registry with a git index, as `tidy` checks only `git/db`. With it a job on a clean machine restores what cargo downloaded
+Off unless `MEK_CRATE_CACHE` names the repository ([hosting.md](hosting.md)). On tinkworks/erk it took 3.1 to 4.6 s off the fetch phase of
+each of the eight jobs that fetch crates, and 4.1 s off the longest (11.72 to 7.65 s): the `Time:` lines of one check without it
+(erk#225, 2027-01-02 00:06 UTC) and one with it (erk#227, 00:54 UTC).
+Before naming a repository, check that its copy fits the time limit below (spectra's `desktop`, 179 MB, has 11 s: 16 MB/s), that
+no build script of its git dependencies reads their history (below), and that it uses no registry with a git index, as `tidy` checks only `git/db`. With it a job on a clean machine restores what cargo downloaded
 for main before its `cargo fetch`, and downloads the difference only (`crates/mek-github/src/crate_cache.rs`,
 `apps/mek/src/cmd/job/crates.rs`). A warm slot has a cargo home of its own and restores nothing. Nor do a Windows
 target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
 
 - **What is kept:** `registry/index`, `registry/cache` (the crates as they came) and `git/db` (the bare clones) of the job's
   `CARGO_HOME`. Not `registry/src` and `git/checkouts`, which cargo unpacks again, and not its configuration or credentials.
+- **Git dependencies without their history.** main's job runs `mek tool shallow-fetch` first ([above](#several-checks-on-one-machine)), so a
+  kept clone has one commit. Stable cargo takes it, offline too, and a pull request that names another commit of the dependency downloads what is
+  missing (10 s for rune, 12 s on a whole clone; busy Mac, cargo 1.100.1, 2027-01-02). The price: a build script that counts a git dependency's history (`git describe`,
+  `git rev-list --count`) sees one commit on such a machine. None does in what erk, reseetz, spectra and tot build (their git dependencies' `build.rs`
+  searched for `git`, 2027-01-02: only rune-cli's has it, and none of them builds rune-cli).
 - **One copy** for each workspace, main's newest, as `fetch/<owner>/<repo>/main/crates-<hash of the workspace>`. Its manifest
   names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles
   write one part only when that digit agrees (1 in 16); the checks below then apply. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
@@ -574,7 +587,7 @@ target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
   `Cargo.lock` or after its next start, not at every push. Jobs of pull requests and merge groups have no URL that writes.
 - **Who reads it:** jobs of the same repository. A machine has no credentials for git or a registry, so a private dependency is
   in no copy unless its repository's own job could download it.
-- **A copy that is slow or bad** costs seconds, never the job. A restore ends after 6 s, or 2 s under 1 MB/s (2 s for the manifest), an upload after 60 s, or 10 s
+- **A copy that is slow or bad** costs seconds, never the job. A restore ends after 6 s, or what it takes at 15 MB/s when that is longer, up to 20 s (so a copy over 300 MB has to come faster than 15 MB/s), or 2 s under 1 MB/s (2 s for the manifest), an upload after 60 s, or 10 s
   under 1 MB/s. When cargo refuses what was restored, its home is emptied and `prepare` runs once more without it.
 - **What is checked.** Cargo checks a crate's SHA-256 when it downloads it, and never again: a changed `.crate` in
   `registry/cache` is unpacked and compiled without a word. So `mek job` compares each restored crate with the job's `Cargo.lock` and removes
@@ -594,9 +607,42 @@ runs each. The download from the bucket isn't in it.
 | spectra | 56 MB | 8.2 to 11.5 s | 3.5 to 4.8 s |
 | spectra's `desktop` | 268 MB | 22.5 to 26.5 s | 6.4 to 9.3 s |
 
-With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch took 1.8 and 2.0 s, against 5.6 and 5.7 s. Not measured: a
-machine. To do so, name a repository, let a run of main save, and compare the log's "took" of `cargo fetch` plus "cache restored from level 0 … in … ms", on
-the longest job of a check, with the same before.
+Packed with the history and without it (`tar | zstd`, `cargo fetch --locked` into an empty home, 2027-01-02):
+
+| | With | Without |
+| --- | --- | --- |
+| tot | 31 MB | 26 MB |
+| reseetz | 38 MB | 33 MB |
+| spectra | 56 MB | 48 MB |
+| spectra's `desktop` | 267 MB | 179 MB |
+
+On mek's machines, in the checks of pull requests from 2026-12-28 to 2027-01-02, before any of this: the whole fetch phase of spectra's longest
+job took 25.4 s (median of 14 pushes), and `cargo fetch` in simee's `desktop`, which has rune too, 46.8 s (median of 19 jobs); the Mac's 22.5 to
+26.5 s above are for the fetch alone. mek's other caches came at 31 MB/s (144 MB in 4.6 s) or faster, at which 179 MB take 5.8 s. What a
+restore saves is measured on a machine for erk only.
+
+With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch took 1.8 and 2.0 s, against 5.6 and 5.7 s.
+
+**What is left of `cargo fetch`** after a restore, 2.3 to 2.5 s on erk's machines (erk#227), is no download: its log
+names none. It is unpacking the crates of every target and checking out the git dependencies; on a Mac the offline try, the first, passes. Measured on a busy Mac on 2027-01-01 with cargo 1.101.0, erk
+at 30d044f, `cargo fetch --locked --offline` in a new `CARGO_HOME` that holds what is kept, 3 runs each:
+
+| | Seconds |
+| --- | --- |
+| With what is kept | 1.75, 1.81, 2.50 |
+| And `registry/src` there | 0.65, 0.72, 1.17 |
+| And `git/checkouts` there | 1.14, 1.16, 1.26 |
+| And both there | 0.17, 0.17, 0.19 |
+
+None of these is worth a second, so none was done:
+
+- **Keep what is unpacked.** The copy grows from 35.3 to 63.5 MB, and unpacking it took 1.5 to 4.8 s, not 0.1 to 0.2 s. Nothing
+  would check it either: cargo reads `registry/src` and `git/checkouts` as they are.
+- **Fetch for Linux alone** (`--target x86_64-unknown-linux-gnu`): 0.6 to 1.0 s less (1.16 to 2.00 s against 1.74 to 3.00 s in the same rounds), and a command that
+  reads every target's crates, as `cargo metadata` does, then unpacks the rest.
+- **Unpack the crates side by side**, outside cargo: `tar` took 0.3 to 0.6 s for 8 at once and 1.0 to 1.7 s for one after another.
+
+The log says how long each try of the fetch took and how it ended.
 
 ### The remote cache
 

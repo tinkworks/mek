@@ -28,8 +28,8 @@ the cheap checks first:
 | erk finds a secret in it | 422 `secret`; nothing is kept |
 | erk can't scan it | 503 `scan_failed`; nothing is kept |
 | mek doesn't serve the repository | 202 `received`; nothing is kept |
-| the client has 20 unexpired requests kept in this repository, or its network 100 | 202 `received`; nothing is kept |
-| the repository keeps 1,000 unexpired requests, or its tenant 3,000 | 429 `full` |
+| the client had 20 requests kept in this repository in 30 days, or its network 100 | 429 `too_many`; nothing is kept |
+| the repository keeps 1,000 requests, or its tenant 3,000 | 429 `full`; nothing is kept |
 
 64 KiB holds a title and body at their longest with every character escaped as a surrogate pair
 (two `\u` escapes of four hex digits, 12 bytes), as Python's `json.dumps` writes an emoji.
@@ -38,12 +38,13 @@ Text is cleaned as `mek_core::text` cleans what strangers write everywhere: no t
 sequences, no control characters but the newline and the tab, nothing invisible or that reorders a
 line. It answers 202 `{"status": "received"}` and nothing else: no id, nothing of what is kept.
 
-**Which repositories take requests.** Those mek acts on, `MEK_GITHUB_REPOSITORIES`, whose tenant a token
-in `MEK_API_TOKENS` names, so someone can read them. Both are read at boot, so the check asks nothing.
-A request to any other repository is answered like a kept one, after the same checks and the same rate
-limits, and dropped: the route doesn't tell which repositories or tenants mek serves. Residuals: a full
-repository's 429 `full` says that one is served, and a kept request takes a database round trip that a
-dropped one doesn't.
+**Which repositories take requests.** Those mek acts on, `MEK_GITHUB_REPOSITORIES`, whose tenant a
+token in `MEK_API_TOKENS` names, so someone can read them. Both are read at boot, so the check asks
+nothing. A request to any other repository is answered like a kept one, after the same checks and
+the same rate limits, and dropped. Residuals: `full` and `too_many` come only from a repository mek
+serves, so a patient stranger can tell which those are, accepted so that who writes to one learns
+that a request wasn't kept; and a kept request takes a database round trip that a dropped one
+doesn't.
 
 **Rate limits and shares.** A client is its address: IPv4 whole, IPv6 by its /64; its network is the
 IPv4 /24 or IPv6 /48 around it, so rotating addresses in one network meets the network's limits. On Fly
@@ -59,16 +60,16 @@ any client could send the header.
 Before relying on the per-client limit, check it on the deployed app: send requests with a forged
 `X-Forwarded-For` and see that they still share one client's limit. The buckets and shares reset on
 every deploy and restart. People behind one carrier-grade NAT share an address, so they share one
-client's limit and share; past it their requests are dropped with no sign that they were.
+client's limit and share; past it their requests are refused, and the answer says so.
 
-Each client and network also has a share of each repository: 20 and 100 unexpired requests kept. Past
-it the request is answered like a kept one and dropped, so one address can't fill a repository and
-keep it full for 30 days. The shares and buckets are in memory only, never written with an address,
-and start again at a restart. The limiter remembers 4,096 keys (clients and networks); when full it
-forgets first those whose bucket has refilled and that hold no kept request, then the one seen
-longest ago, with its counts. The client's and network's buckets are asked before everyone's, so a
-limited client spends nothing of everyone's. A malformed body spends no token: it costs a parse of
-at most 64 KiB and never reaches the database, and the sender can still send it right.
+Each client and network also has a share of each repository: 20 and 100 requests kept in 30 days.
+Past it the request is refused with `too_many`, so one address can't fill a repository quickly. The
+shares and buckets are in memory only, never written with an address, and start again at a restart.
+The limiter remembers 4,096 keys (clients and networks); when full it forgets first those whose
+bucket has refilled and that hold no kept request, then the one seen longest ago, with its counts.
+The client's and network's buckets are asked before everyone's, so a limited client spends nothing
+of everyone's. A malformed body spends no token: it costs a parse of at most 64 KiB and never
+reaches the database, and the sender can still send it right.
 
 Residual: many networks together (or one that makes the limiter forget its counts by sending from
 4,096 others) can still fill a repository; the global limit and the tenant's cap bound what it costs.
@@ -94,14 +95,19 @@ environment) can ask the route as that person.
 
 ## How long they are kept
 
-30 days (`KEEP_FOR_MS`), until the owner decides otherwise: an open decision. A request older than that
-is never read or counted, and the tenant's expired requests are deleted when its next request is kept,
-never on a timer (nothing asks the database while mek is idle). So a full repository takes requests
-again once its oldest expire.
+For good: the owner's decision (2027-01-01). What mek makes of it, such as how requests are deleted,
+is in [issues.md](issues.md#requests): deleting one will hide it, not remove it, and isn't built yet. Nothing expires,
+and none is dropped to make room, so until deleting is built a full repository stays full and refuses new ones with `full`.
+
+The version before migration `000050_requests_kept` deleted requests over 30 days old. A deploy can roll back to it, so
+a trigger skips every deletion whose transaction hasn't said `set_config('mek.delete_requests', 'on', true)`. After a
+rollback that version doesn't show the old requests, but counts them, so it can answer `full` while it shows few.
 
 ## Not here yet
 
+What is decided for these, and how a request becomes an issue: [issues.md](issues.md#requests).
+
 - Who sent it. mek has no sign-in yet, so a request is anonymous: a maintainer can't reply, promote
   the person or block them until a stranger signs in with GitHub.
-- How long they are kept is the owner's to decide (30 days until then); a maintainer can't remove one.
+- Deleting them, which hides them: by a maintainer, or by who sent them.
 - A maintainer's view in the app and a person-only command; the inbox item a new request makes.

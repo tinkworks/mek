@@ -30,9 +30,9 @@ MEK_PUBLIC_URL = "https://mekkee.com"
 # Which repositories' pull requests mek acts on, once the GitHub App's secrets are set (docs/hosting.md).
 MEK_GITHUB_REPOSITORIES = "tinkworks/mek"
 
-# A trial: clean machines of this repository restore the crates main downloaded (docs/machines.md, "Crates and git
-# dependencies"). It goes, with its code, if it saves under about 3 s on the longest job of a check.
-MEK_CRATE_CACHE = "tinkworks/erk"
+# Clean machines of these repositories restore the crates and git dependencies main downloaded (docs/machines.md, "Crates
+# and git dependencies", which says what to check before adding one).
+MEK_CRATE_CACHE = "tinkworks/erk,tinkworks/reseetz,tinkworks/spectra,tinkworks/tot"
 
 # Where the git mirrors live: the machine's own disk, filled from MEK_GIT_BUCKET at start. Unset, mek keeps none.
 MEK_GIT_DIR = "/data/git"

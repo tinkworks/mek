@@ -19,7 +19,7 @@ nextest=0.9.152
 # The install hint names rust-toolchain.toml's channel: bump it with that file.
 [[ -x $mek ]] || {
   echo "install mek at $mek first:" >&2
-  echo "  rustup toolchain install 1.100.1 --profile minimal && cargo +1.100.1 install --locked --git https://github.com/tinkworks/mek mek && sudo install -m 755 ~/.cargo/bin/mek $mek" >&2
+  echo "  rustup toolchain install 1.101.0 --profile minimal && cargo +1.101.0 install --locked --git https://github.com/tinkworks/mek mek && sudo install -m 755 ~/.cargo/bin/mek $mek" >&2
   echo "  (cargo install builds with your default toolchain, not the one mek pins in rust-toolchain.toml)" >&2
   exit 1
 }

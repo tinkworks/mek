@@ -327,6 +327,14 @@ pub struct Phases {
     pub slot: Option<OnSlot>,
 }
 
+impl Phases {
+    /// Every phase together: what the machine's own clock saw of the job, without its boot and the report's way back.
+    #[must_use]
+    pub fn on_machine_ms(&self) -> u64 {
+        self.spec_ms.saturating_add(self.fetch_ms).saturating_add(self.run_ms).saturating_add(self.publish_ms)
+    }
+}
+
 /// What a job found on its warm slot and left there, in numbers only: a public check shows them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

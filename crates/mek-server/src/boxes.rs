@@ -461,6 +461,7 @@ impl BoxApi {
                     "start_steps": done.timing.start_steps,
                     "report_ms": done.timing.report_ms,
                     "settle_ms": done.timing.settle_ms,
+                    "taken_over": done.timing.taken_over,
                     "phases": phases,
                 });
                 Ended::of(done.report.as_ref(), done.log, done.cost.0, timing)

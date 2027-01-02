@@ -59,6 +59,8 @@ pub struct Booked {
     /// The most it may cost: the size's price for its time limit.
     pub most: Cents,
     pub month: Month,
+    /// When it was made, since the Unix epoch, to the millisecond; `None` for one from before mek kept that.
+    pub at: Option<Duration>,
     /// The provider's id for its machine, once mek knows it.
     pub machine: Option<String>,
     /// What it did cost, once settled; `None` while open or when released.
@@ -327,6 +329,7 @@ impl Bookings for MemBookings {
                 size: ask.size.name.to_owned(),
                 most,
                 month,
+                at: Some(ask.now),
                 machine: None,
                 cost: None,
                 closed: false,
@@ -496,6 +499,7 @@ pub mod conformance {
         store.set_budget("t1", Budget { limit: Cents(2_600), server: Cents(0), warns: false }).await.expect("budget");
         let b = store.book(&ask("aaaaaaa1", "t1", 1)).await.expect("book");
         assert_eq!((b.most, b.closed, b.machine.as_deref()), (Cents(37), false, None));
+        assert_eq!(store.get("aaaaaaa1").await.expect("get").and_then(|b| b.at), Some(NOW), "when it was made is kept");
         store.placed("aaaaaaa1", "148e21ea7e5089").await.expect("placed");
         assert_eq!(store.get("aaaaaaa1").await.expect("get").and_then(|b| b.machine).as_deref(), Some("148e21ea7e5089"));
         assert_eq!(store.open("t1").await.expect("open").into_iter().collect::<Vec<_>>(), vec!["aaaaaaa1".to_owned()]);

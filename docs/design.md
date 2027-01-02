@@ -62,9 +62,11 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   protocol. Other toolchains and backends come as built-in functions, one at a time.
 - Code moves to mek (owner, 2026-12-18): mek becomes where a repository's code is stored, and GitHub a mirror
   of it, one repository at a time ([#183](https://github.com/tinkworks/mek/issues/183)). Until a repository
-  moves, GitHub stays primary for it and mek mirrors it (#51). Issues (GitHub's shape, synced both ways, with
-  mek's own fields) and changes as stacked CRs, one per commit, stay as decided on 2026-12-13; the owner
-  decides when mek becomes primary for those, asked again as features land.
+  moves, GitHub stays primary for it and mek mirrors it (#51). Changes as stacked CRs, one per commit,
+  stay as decided on 2026-12-13; the owner decides when mek becomes primary for those, asked again as features land.
+- mek keeps its own issues (owner, 2027-01-01), in GitHub's shape with mek's own fields ([issues.md](issues.md)).
+  mek's issues and CRs have normal numbers from one sequence; GitHub's issues and pull requests are `gh-12` in mek.
+  Syncing them with GitHub both ways, decided on 2026-12-13, stays planned at very low priority, and nothing waits for it.
 - Git data starts as bare repositories on a Fly volume, served by `git` itself (owner, 2026-12-18,
   [#184](https://github.com/tinkworks/mek/issues/184)); packs move to object storage with refs in Postgres once
   more than one machine serves git or the volume is the bottleneck. GitHub's mirror is the backup meanwhile.
