@@ -39,7 +39,7 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
     store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
     let mut app = app();
     app.github.pull(5, &sha(2), &base, &base);
-    let program = "await Promise.all([nagz(), plan({ check: { a: { paths: ['**'] } } }), pgmigLint({ dir: '0' })]);";
+    let program = "await Promise.all([nagz(), plan({ check: { a: { paths: ['**'] } } })]); await pgmigLint({ dir: '0' });";
     app.github.file_at(&merge, crate::pipeline::FILE, program);
     app.github.merge(5, &merge);
     app.worker = app.worker.with_mirror(store);
