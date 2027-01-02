@@ -3058,7 +3058,9 @@ async fn plan_from_the_mirror(name: &str, pipeline: &str, fork: bool) -> App {
     let mut app = app();
     app.github.pull(5, &sha(2), &base, &base);
     if fork {
+        // Its pipeline is the target's.
         app.github.fork(5);
+        app.github.file_at(&base, crate::pipeline::FILE, pipeline);
     }
     app.github.file_at(&merge, crate::pipeline::FILE, pipeline);
     app.github.merge(5, &merge);
