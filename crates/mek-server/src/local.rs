@@ -16,8 +16,11 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use mek_github::packages::SettingsPackages;
+use mek_github::trust::Trust;
 use reseetz_receipt::check::{CheckReceipt, MAX_CHECK_RECEIPT_BYTES};
 use ring::signature::{ED25519, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -55,12 +58,20 @@ pub struct Signer {
 pub struct LocalIntake {
     signers: Vec<Signer>,
     runs: Arc<dyn mek_runs::Store>,
+    settings: Option<(Arc<dyn Trust>, SettingsPackages)>,
 }
 
 impl LocalIntake {
     /// With no signer, nothing would ever count: that is `None` at the caller.
     pub fn new(signers: Vec<Signer>, runs: Arc<dyn mek_runs::Store>) -> Self {
-        LocalIntake { signers, runs }
+        LocalIntake { signers, runs, settings: None }
+    }
+
+    /// Reads what a repository's jobs take from the settings that the worker reads. Without them no answer is said to count.
+    #[must_use]
+    pub fn with_settings(mut self, trust: Arc<dyn Trust>, packages: SettingsPackages) -> Self {
+        self.settings = Some((trust, packages));
+        self
     }
 
     /// Entries separated by commas or white space, each `name=key` or a bare key (named `owner`); a key is an
@@ -79,6 +90,58 @@ impl LocalIntake {
         let keys: std::collections::BTreeSet<[u8; 32]> = signers.iter().map(|s| s.key).collect();
         (names.len() == signers.len() && keys.len() == signers.len()).then_some(signers)
     }
+}
+
+/// What has to hold for an answer to count, as `mek check` asks before it runs a job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Terms {
+    /// The name of the key asked about, if it is listed.
+    pub signer: Option<String>,
+    /// Whether mek has a run of the repository, without which it takes no receipt.
+    pub known: bool,
+    /// Whether the repository's `trust` setting is `local`.
+    pub trust: bool,
+    /// [`mek_github::local::tools`] of this mek.
+    pub tools: String,
+    /// The `packages` setting, a fact of each job's inputs; `None` when it isn't set.
+    pub packages: Option<String>,
+}
+
+/// `GET /daemon/local/{owner}/{repo}/keys/{key}`: the [`Terms`] for answers signed with the public key `key`.
+pub(crate) async fn terms(
+    State(state): State<AppState>,
+    Path((owner, repo, key)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(intake) = &state.0.local else { return ApiError::not_found().into_response() };
+    let daemon = match daemon::authorize(&state, &headers) {
+        Ok(daemon) => daemon,
+        Err(response) => return response,
+    };
+    if !daemon.limiter.allow() {
+        return daemon::rate_limited();
+    }
+    let Some(key) = from_hex::<32>(&key) else {
+        return daemon::malformed("the key is an Ed25519 public key as 64 hex digits");
+    };
+    let name = format!("{owner}/{repo}").to_ascii_lowercase();
+    let known = match intake.runs.history(Some(&name), None, 1).await {
+        Ok(runs) => !runs.is_empty(),
+        Err(error) => return store_failed(&error),
+    };
+    let (mut trust, mut packages) = (false, None);
+    // Of a repository that mek has run nothing for, nothing more is said.
+    if let Some((reads_trust, reads_packages)) = intake.settings.as_ref().filter(|_| known) {
+        match tokio::try_join!(reads_trust.local(&name), reads_packages.named(&name)) {
+            Ok((local, named)) => (trust, packages) = (local, named.map(|named| mek_core::packages::text(&named))),
+            Err(error) => {
+                tracing::warn!(%error, "local answers: the settings store failed");
+                return ApiError::internal("the settings store failed; see the log").into_response();
+            }
+        }
+    }
+    let signer = intake.signers.iter().find(|signer| signer.key == key).map(|signer| signer.name.clone());
+    Json(Terms { signer, known, trust, tools: mek_github::local::tools(), packages }).into_response()
 }
 
 /// `POST /daemon/local/{owner}/{repo}/pulls/{number}`.
@@ -124,8 +187,8 @@ pub(crate) async fn report(
     if number == 0 {
         return daemon::malformed("a pull request's number starts at 1");
     }
-    let known = match intake.runs.recent(Some(&name)).await {
-        Ok(runs) => runs.into_iter().next().map(|listed| listed.run.about.repository),
+    let known = match intake.runs.history(Some(&name), None, 1).await {
+        Ok(runs) => runs.into_iter().next().map(|(run, _)| run.about.repository),
         Err(error) => return store_failed(&error),
     };
     let Some(repository) = known else {
@@ -356,6 +419,43 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let job = runs.call(held, &format_call().trusting_local()).await.expect("call");
         assert_eq!(job.answer, None);
+    }
+
+    #[tokio::test]
+    async fn the_terms_are_those_the_worker_goes_by() {
+        use mek_settings::store::{Actor, MemStore, Scope as On, Store as _, Write};
+        let (_, runs, _) = app().await;
+        let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::Fake::default());
+        let settings = Arc::new(MemStore::new());
+        let daemon = Daemon::new(DaemonToken::new("secret".into()), Arc::new(crate::unpushed::MemUnpushed::new()), clock.clone());
+        let local = LocalIntake::new(vec![Signer { name: "owner".into(), key: key(1).1 }], runs)
+            .with_settings(Arc::new(mek_github::trust::SettingsTrust::new(settings.clone())), SettingsPackages::new(settings.clone()));
+        let app = crate::router(AppState::new(Config { daemon: Some(daemon), local: Some(local), clock, ..Config::default() }));
+        let hex = |seed| key(seed).1.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let ask = async |repository: &str, key: &str, token: &str| {
+            let request = axum::http::Request::builder()
+                .uri(format!("/daemon/local/{repository}/keys/{key}"))
+                .header("authorization", format!("Bearer {token}"));
+            let response = app.clone().oneshot(request.body(Body::empty()).expect("request")).await.expect("response");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.expect("body");
+            (status, serde_json::from_slice::<Terms>(&bytes).ok())
+        };
+        let want = Terms { signer: Some("owner".into()), known: true, trust: false, tools: mek_github::local::tools(), packages: None };
+        assert_eq!(ask("Tinkworks/simee", &hex(1), "secret").await, (StatusCode::OK, Some(want.clone())));
+        for (setting, value) in [(mek_settings::Key::Trust, "local"), (mek_settings::Key::Packages, "nasm")] {
+            let on = On::repository("tinkworks", "simee").expect("a repository");
+            settings
+                .write(&Write::set(on, setting, value, Actor::new("owner").expect("an actor"), 1).expect("a write"))
+                .await
+                .expect("stored");
+        }
+        let trusted = Terms { signer: None, trust: true, packages: Some("nasm".into()), ..want.clone() };
+        assert_eq!(ask("tinkworks/simee", &hex(2), "secret").await, (StatusCode::OK, Some(trusted)));
+        let unknown = Terms { known: false, ..want };
+        assert_eq!(ask("tinkworks/other", &hex(1), "secret").await, (StatusCode::OK, Some(unknown)));
+        assert_eq!(ask("tinkworks/simee", "zz", "secret").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(ask("tinkworks/simee", &hex(1), "wrong").await.0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

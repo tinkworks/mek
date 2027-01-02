@@ -163,12 +163,38 @@ pub struct Handoff {
     pub key: String,
     /// Where the file is, relative to the job's home, inside it (no `..`): the command writes or reads it there.
     pub path: String,
+    /// The directory that holds the source (`src`) and cargo's `target` on every machine of the handoff, so that paths
+    /// compiled into what one builds lead to the same files on the others: where a warm slot has them
+    /// ([`crate::slots::MOUNT`]), so the build runs on one, and a machine with no slot puts them there too. `None`, from a
+    /// mek before this: the machine's own directory, and no slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
     /// A signed URL to fetch it from before the command; the machine checks nothing but that it came.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub get: Option<String>,
     /// A signed URL to put it to once the command has passed. A command that fails puts nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub put: Option<String>,
+    /// For the job that builds an archive of tests: how to split them among the shares that run from it, which it puts
+    /// before the archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<Splitting>,
+    /// For a share in main's own run: a signed URL to put how long each of its tests took ([`crate::split::Times`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+}
+
+/// What a machine needs to split an archive's tests by recorded time ([`crate::split`]). Its URLs are signed: secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Splitting {
+    /// The command that lists the built tests as JSON, which compiles nothing after the build.
+    pub list: Vec<String>,
+    /// How many shares.
+    pub shares: u8,
+    /// Where to get what main's run recorded, the newest recording first: each is whole when all of its files are there.
+    pub times: Vec<Vec<String>>,
+    /// Where to put the split ([`crate::split::text`]); with nothing there the shares split by count.
+    pub put: String,
 }
 
 /// What a report's summary starts with when a job could not put or get its [`Handoff`]: not the command's fault, so mek
@@ -281,7 +307,8 @@ pub struct Phases {
     /// Of `fetch_ms`, handing the files to the job's user and readying a slot's cache.
     #[serde(default)]
     pub ready_ms: u64,
-    /// Of `fetch_ms`, restoring the cache, whether it was there or not, and fetching a [`Handoff`] file.
+    /// Of `fetch_ms`, restoring the cache, whether it was there or not, and fetching a [`Handoff`] file: of one that comes
+    /// beside the source, the time after it.
     #[serde(default)]
     pub restore_ms: u64,
     /// Of `fetch_ms`, the pinned downloads.
@@ -295,6 +322,28 @@ pub struct Phases {
     /// After the command: putting its [`Handoff`] to the store.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub publish_ms: u64,
+    /// Not a time but what explains them: what the job found on its warm slot. `None` with no slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<OnSlot>,
+}
+
+/// What a job found on its warm slot and left there, in numbers only: a public check shows them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnSlot {
+    /// Which of the repository's slots.
+    pub n: Option<u8>,
+    /// How many files the checkout wrote; `None` when it failed and the source came another way.
+    pub rewritten: Option<u32>,
+    /// Whether the slot has run the same command to its end before.
+    pub known: bool,
+    /// How many files differ from the commit at which it last did; `None` when it never did, or git couldn't say.
+    pub differ: Option<u32>,
+    /// The bytes that dropping kept state for room made free.
+    pub dropped: u64,
+    /// The volume's free bytes before that, and when the command had ended.
+    pub free_before: Option<u64>,
+    pub free_after: Option<u64>,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if passes a reference")]
@@ -409,7 +458,15 @@ mod tests {
         assert!(!json.contains("handoff"), "a spec with no handoff reads as before: {json}");
         assert_eq!(serde_json::from_str::<Spec>(&json).expect("back"), spec);
         let handed = Spec {
-            handoff: Some(Handoff { key: "k".to_owned(), path: "a.tar.zst".to_owned(), get: None, put: Some("https://x/y".to_owned()) }),
+            handoff: Some(Handoff {
+                split: None,
+                record: None,
+                key: "k".to_owned(),
+                path: "a.tar.zst".to_owned(),
+                root: None,
+                get: None,
+                put: Some("https://x/y".to_owned()),
+            }),
             ..spec
         };
         let json = serde_json::to_string(&handed).expect("json");

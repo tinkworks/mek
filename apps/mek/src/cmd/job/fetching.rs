@@ -13,7 +13,9 @@ use std::time::Instant;
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use mek_machines::fetch::{Cache, Download, MAX_PARTS, Object, Unpack, inside, manifest, parse_manifest};
+use mek_machines::fetch::{
+    Cache, Download, MAX_PARTS, Object, Unpack, inside, lock_digest, manifest, manifest_lock, manifest_of_lock, parse_manifest,
+};
 use ring::digest;
 
 use super::Tools;
@@ -24,7 +26,7 @@ use super::Tools;
 const PACK: [&str; 3] = ["-T0", "-q", "-c"];
 
 /// zstd unpacks, in a pipe of its own before `tar`.
-const UNPACK: [&str; 3] = ["-d", "-q", "-c"];
+pub(super) const UNPACK: [&str; 3] = ["-d", "-q", "-c"];
 
 /// Where a level is unpacked on a warm slot, in the slot's own `~/.cache` ([`unpack_home`]).
 pub(super) const RESTORING: &str = "mek-restore";
@@ -33,7 +35,13 @@ pub(super) const RESTORING: &str = "mek-restore";
 /// minute, breaks the level, and the job goes on to the next one or fetches. A stall isn't tried again, only what fails in
 /// the first 30 s: a second try would send the part from its start into the same zstd. No limit on the whole, which can
 /// be 32 GiB.
-const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry-max-time", "30"];
+pub(super) const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry-max-time", "30"];
+
+/// curl's limits for crates, in place of [`STALLED`]: the fetch they stand in for takes some seconds, so a copy that doesn't
+/// come at once is no use. The manifest, the crates, and main's upload of them, which nothing waits for but its own job.
+const CRATES_MANIFEST: &str = "connect-timeout = 2\nmax-time = 2\nretry = 0\n";
+const CRATES_GET: &str = "connect-timeout = 2\nspeed-limit = 1000000\nspeed-time = 2\nmax-time = 6\nretry = 0\n";
+const CRATES_PUT: &str = "connect-timeout = 5\nspeed-limit = 1000000\nspeed-time = 10\nmax-time = 60\nretry = 0\n";
 
 /// Has curl end what it says on stderr with the last answer's HTTP status, the bytes of it that came, and the bytes its
 /// `Content-Length` said, for [`curl_ended`].
@@ -74,6 +82,12 @@ pub(super) fn curl_ended(status: std::process::ExitStatus, stderr: &[u8]) -> Res
     if status.success() && (200..300).contains(&http) && whole { Ok(()) } else { Err(CurlFailed { http, said: said.trim().to_owned() }) }
 }
 
+/// The bytes of the last answer's body that a curl started with [`STATUS`] got.
+pub(super) fn bytes_came(stderr: &[u8]) -> u64 {
+    let stderr = String::from_utf8_lossy(stderr);
+    stderr.rsplit_once(STATUS_LINE).and_then(|(_, answer)| answer.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0)
+}
+
 /// The most of a tool's messages that is kept, for the job's log.
 const SAID: usize = 2 << 10;
 
@@ -105,14 +119,17 @@ pub(super) async fn restore(cache: &Cache, t: &Tools<'_>) -> anyhow::Result<Opti
 
 /// Reads a level's manifest, then streams its parts in order into one `tar`.
 fn restore_level(level: &Object, cache: &Cache, t: &Tools<'_>) -> Result<(u64, usize), Missed> {
-    let text = read_manifest(&level.manifest, t.scratch)?;
+    let (to_manifest, to_part) = if cache.crates { (CRATES_MANIFEST, CRATES_GET) } else { ("", "") };
+    let text = read_manifest(&level.manifest, t.scratch, to_manifest)?;
+    let of_lock = || manifest_lock(&text).and_then(|lock| level.of_lock(lock)).context("the manifest names no lockfile");
+    let level = if cache.crates { &of_lock().map_err(Missed::Broken)? } else { level };
     let lengths = parse_manifest(&text, cache.part_bytes).map_err(|e| Missed::Broken(anyhow::anyhow!("the manifest: {e}")))?;
     if lengths.len() > level.parts.len() {
         return Err(Missed::Broken(anyhow::anyhow!("the manifest names {} parts; {} are signed", lengths.len(), level.parts.len())));
     }
     let mut configs = Vec::new();
     for (n, url) in level.parts.iter().take(lengths.len()).enumerate() {
-        configs.push(config(t.scratch, &format!("restore-{n}"), url).map_err(Missed::Broken)?);
+        configs.push(config_with(t.scratch, &format!("restore-{n}"), url, to_part).map_err(Missed::Broken)?);
     }
     let got = unpack_home(&cache.paths, t.home, |dir| unpack_from(&configs, &lengths, dir));
     for c in &configs {
@@ -191,8 +208,8 @@ pub(super) fn heard(said: std::thread::JoinHandle<String>) -> String {
 
 /// A level's manifest, or [`Missed::Missing`] when the level has none.
 #[expect(clippy::disallowed_methods, reason = "once per cache level: curl reads its manifest")]
-fn read_manifest(url: &str, scratch: &Path) -> Result<String, Missed> {
-    let config = config(scratch, "manifest", url).map_err(Missed::Broken)?;
+fn read_manifest(url: &str, scratch: &Path, limits: &str) -> Result<String, Missed> {
+    let config = config_with(scratch, "manifest", url, limits).map_err(Missed::Broken)?;
     let out = Command::new("curl")
         .args(["-fsS", "--retry", "2", "--max-filesize", "4096"])
         .args(STALLED)
@@ -204,26 +221,27 @@ fn read_manifest(url: &str, scratch: &Path) -> Result<String, Missed> {
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl").map_err(Missed::Broken)?;
     // A refusal is a missing object's: a 404, or a store's 403 to whoever may not list what is there.
-    curl_ended(out.status, &out.stderr).map_err(|e| if e.http >= 400 { Missed::Missing } else { Missed::Broken(e.into()) })?;
+    curl_ended(out.status, &out.stderr).map_err(|e| if e.http >= 400 { Missed::Missing(e.http) } else { Missed::Broken(e.into()) })?;
     String::from_utf8(out.stdout).map_err(|_| Missed::Broken(anyhow::anyhow!("the manifest isn't text")))
 }
 
 /// Whether `level` has a manifest, so a save to it would only write it again.
 pub(super) fn has(level: &Object, t: &Tools<'_>) -> bool {
-    read_manifest(&level.manifest, t.scratch).is_ok()
+    read_manifest(&level.manifest, t.scratch, "").is_ok()
 }
 
 /// Why a level wasn't restored.
 #[derive(Debug)]
 enum Missed {
-    Missing,
+    /// With the store's status: a 404 is a level nobody saved, a 403 can be a URL it doesn't take.
+    Missing(u16),
     Broken(anyhow::Error),
 }
 
 impl std::fmt::Display for Missed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Missed::Missing => f.write_str("not there"),
+            Missed::Missing(http) => write!(f, "not there (HTTP {http})"),
             Missed::Broken(e) => write!(f, "{e:#}"),
         }
     }
@@ -365,8 +383,9 @@ pub(super) async fn download(d: &Download, t: &Tools<'_>) -> anyhow::Result<()> 
 }
 
 /// Saves the cache's directories to the job's own level: parts first, the manifest last. Nothing here fails
-/// the job: a cache that wasn't saved is fetched again next time, and the log says why.
-pub(super) async fn save(cache: &Cache, t: &Tools<'_>) {
+/// the job: a cache that wasn't saved is fetched again next time, and the log says why. Crates are saved as those of the
+/// `Cargo.lock` in `source`.
+pub(super) async fn save(cache: &Cache, source: &Path, t: &Tools<'_>) {
     let Some(level) = &cache.put else { return };
     t.host.end_job_processes();
     let paths: Vec<&String> = cache.paths.iter().filter(|p| inside(p) && t.home.join(p).exists()).collect();
@@ -377,7 +396,11 @@ pub(super) async fn save(cache: &Cache, t: &Tools<'_>) {
     let began = Instant::now();
     // On a slot, the parts go on its volume: a machine's root file system is 8 GB, and a cache can be most of it.
     let dir = super::job_cache().map_or_else(|| t.scratch.join("pack"), |c| c.join("mek-pack"));
-    let saved = pack_and_put(&paths, &dir, level, cache.part_bytes, t);
+    let tidy = if cache.crates { super::crates::tidy(t.home) } else { Ok(()) };
+    let lock = if cache.crates { std::fs::read(source.join("Cargo.lock")).map(|lock| Some(lock_digest(&lock))) } else { Ok(None) };
+    let saved = tidy
+        .and_then(|()| lock.context("reading Cargo.lock"))
+        .and_then(|lock| pack_and_put(&paths, &dir, level, cache.part_bytes, lock.as_deref(), t));
     let _ = std::fs::remove_dir_all(&dir);
     let line = match saved {
         Ok((bytes, parts)) => format!("mek job: cache saved: {} in {parts} parts in {} ms\n", mb(bytes), began.elapsed().as_millis()),
@@ -390,7 +413,16 @@ pub(super) async fn save(cache: &Cache, t: &Tools<'_>) {
     clippy::disallowed_methods,
     reason = "once per saved cache: tar packs it, split cuts it and curl puts it, which no library here does"
 )]
-fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, t: &Tools<'_>) -> anyhow::Result<(u64, usize)> {
+fn pack_and_put(
+    paths: &[&String],
+    dir: &Path,
+    level: &Object,
+    part_bytes: u64,
+    lock: Option<&str>,
+    t: &Tools<'_>,
+) -> anyhow::Result<(u64, usize)> {
+    let of_lock = lock.map(|lock| level.of_lock(lock).context("no part for this lockfile")).transpose()?;
+    let (level, limits) = of_lock.as_ref().map_or((level, ""), |level| (level, CRATES_PUT));
     // Whatever is there, a plain file too: a path that isn't a directory would stop every later save.
     super::remove_any(dir)?;
     super::make_private(dir)?;
@@ -439,20 +471,20 @@ fn pack_and_put(paths: &[&String], dir: &Path, level: &Object, part_bytes: u64, 
         mb(part_bytes.saturating_mul(u64::try_from(MAX_PARTS).unwrap_or(u64::MAX)))
     );
     for (n, ((part, _), url)) in parts.iter().zip(&level.parts).enumerate() {
-        put(url, part, t.scratch).with_context(|| format!("part {n}"))?;
+        put(url, part, t.scratch, limits).with_context(|| format!("part {n}"))?;
         let _ = std::fs::remove_file(part);
     }
     let lengths: Vec<u64> = parts.iter().map(|(_, len)| *len).collect();
     let manifest_file = dir.join("manifest");
-    std::fs::write(&manifest_file, manifest(&lengths))?;
-    put(&level.manifest, &manifest_file, t.scratch).context("the manifest")?;
+    std::fs::write(&manifest_file, lock.map_or_else(|| manifest(&lengths), |lock| manifest_of_lock(&lengths, lock)))?;
+    put(&level.manifest, &manifest_file, t.scratch, limits).context("the manifest")?;
     Ok((bytes, parts.len()))
 }
 
 /// `PUT`s `file` to `url` with `curl -T`, through a config so the URL is in no process's arguments.
 #[expect(clippy::disallowed_methods, reason = "once per cache part: curl puts it")]
-fn put(url: &str, file: &Path, scratch: &Path) -> anyhow::Result<()> {
-    let config = config(scratch, "save", url)?;
+fn put(url: &str, file: &Path, scratch: &Path, limits: &str) -> anyhow::Result<()> {
+    let config = config_with(scratch, "save", url, limits)?;
     let mut curl = Command::new("curl");
     let out = curl.args(["-fsS", "--retry", "2"]).args(STATUS).arg("-K").arg(&config).arg("-T").arg(file).stdin(Stdio::null()).output();
     let _ = std::fs::remove_file(&config);
@@ -463,6 +495,11 @@ fn put(url: &str, file: &Path, scratch: &Path) -> anyhow::Result<()> {
 /// Writes a curl config naming `url` into `scratch`, readable only by this program's user, so the
 /// signed URL never appears in a process's arguments.
 pub(super) fn config(scratch: &Path, name: &str, url: &str) -> anyhow::Result<PathBuf> {
+    config_with(scratch, name, url, "")
+}
+
+/// [`config`], with more of curl's options, which take the place of those before it in the arguments.
+fn config_with(scratch: &Path, name: &str, url: &str, options_too: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(url.starts_with("https://") || url.starts_with("http://"), "a cache URL that isn't http");
     anyhow::ensure!(!url.contains(['"', '\\', '\n', '\r']), "a cache URL with a character curl's config would misread");
     let path = scratch.join(format!("{name}.curl"));
@@ -474,7 +511,7 @@ pub(super) fn config(scratch: &Path, name: &str, url: &str) -> anyhow::Result<Pa
         options.mode(0o600);
     }
     let mut file = options.open(&path).with_context(|| format!("writing {}", path.display()))?;
-    file.write_all(format!("url = \"{url}\"\n").as_bytes())?;
+    file.write_all(format!("{options_too}url = \"{url}\"\n").as_bytes())?;
     Ok(path)
 }
 
@@ -494,7 +531,7 @@ fn unzip(zip: &Path, into: &Path) -> anyhow::Result<()> {
 }
 
 /// A file's SHA-256 as lowercase hex, and its length.
-fn sha256(path: &Path) -> anyhow::Result<(String, u64)> {
+pub(super) fn sha256(path: &Path) -> anyhow::Result<(String, u64)> {
     let mut file = std::fs::File::open(path)?;
     let mut ctx = digest::Context::new(&digest::SHA256);
     let mut buf = vec![0u8; 1 << 20];
@@ -600,7 +637,7 @@ mod tests {
         assert!(volume.join("bazel/output").is_file() && home.join(".cache").is_symlink());
         let broke = unpack_home(&paths, &home, |dir| {
             level(dir);
-            Err(Missed::Missing)
+            Err(Missed::Missing(404))
         });
         assert!(broke.is_err() && !volume.join(RESTORING).exists());
     }
@@ -676,7 +713,7 @@ mod tests {
             let url = format!("http://{}/{status}", server.address);
             let mut copied = Vec::new();
             let part = config(scratch.path(), "part", &url).and_then(|c| copy_part(&c, &mut copied));
-            (read_manifest(&url, scratch.path()), part, put(&url, &file, scratch.path()), get(&url, &scratch.path().join("got")))
+            (read_manifest(&url, scratch.path(), ""), part, put(&url, &file, scratch.path(), ""), get(&url, &scratch.path().join("got")))
         };
         let (manifest, part, saved, got) = all(200);
         assert_eq!((manifest.expect("read"), part.expect("copied")), ("moved".to_owned(), 5));
@@ -686,7 +723,7 @@ mod tests {
         assert!(server.requests().iter().any(|r| r.method == "PUT" && r.body == b"saved"));
         for status in [302, 403, 404] {
             let (manifest, part, saved, got) = all(status);
-            assert_eq!(matches!(manifest, Err(Missed::Missing)), status >= 400, "{status}: {manifest:?}");
+            assert_eq!(matches!(manifest, Err(Missed::Missing(said)) if said == status), status >= 400, "{status}: {manifest:?}");
             assert!(manifest.is_err() && part.is_err() && got.is_err(), "{status}: {manifest:?} {part:?} {got:?}");
             assert!(saved.is_err(), "{status}: a refused upload counts as saved");
         }

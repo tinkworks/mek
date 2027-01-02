@@ -23,6 +23,53 @@ pub const RUNS: &str = "/api/app/runs";
 /// `GET`: whether mek's git mirror of each repository it serves is there and current.
 pub const MIRRORS: &str = "/api/app/mirrors";
 
+/// `GET`: the signed-in account (docs/accounts.md), by the browser's cookie; 401 without one.
+pub const ACCOUNT: &str = "/api/account";
+/// `POST` a [`Pick`]: what the signed-in person calls a proposed change.
+pub const ACCOUNT_TERM: &str = "/api/account/term";
+/// `GET`: [`Windows`], the account's kept windows, newest first; `POST` a [`Window`] under it by [`window`].
+pub const ACCOUNT_WINDOWS: &str = "/api/account/app-sessions";
+
+/// `POST` a [`Window`]: keeps the window `id` (`session::plain_id`).
+pub fn window(id: &str) -> String {
+    format!("{ACCOUNT_WINDOWS}/{id}")
+}
+
+/// What the app reads of the account.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Account {
+    /// [`crate::term::Term::id`]; `None` until the person picks.
+    pub term: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pick {
+    pub term: String,
+}
+
+/// A window to keep: `web` or `desktop`, and `session`'s text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub client: String,
+    pub session: String,
+}
+
+/// A kept window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptWindow {
+    pub id: String,
+    pub client: String,
+    /// When it was last kept.
+    pub updated_at: i64,
+    pub session: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Windows {
+    pub sessions: Vec<KeptWindow>,
+}
+
 /// The runs in a page when `limit` isn't given.
 pub const PAGE: usize = 20;
 
@@ -116,7 +163,19 @@ pub fn issue(repository: &str, number: u64) -> String {
     format!("{REPOSITORIES}/{repository}/issues/{number}")
 }
 
-/// [`IssueSync::problem`] while the GitHub App may not read the repository's issues.
+/// `GET`: a repository's milestones from GitHub, the least done first; `?state=open` (the default) or `closed`, and
+/// `?after=<next>`.
+pub fn milestones(repository: &str, state: Option<&str>, after: Option<&str>) -> String {
+    code(repository, "milestones", &[("state", state), ("after", after)])
+}
+
+/// `GET`: one milestone and a page of its issues from GitHub; `?state=open` (the default) or `closed`, of the issues,
+/// and `?after=<next>`.
+pub fn milestone(repository: &str, number: u64, state: Option<&str>, after: Option<&str>) -> String {
+    code(repository, &format!("milestones/{number}"), &[("state", state), ("after", after)])
+}
+
+/// [`IssueSync::problem`], and the milestones' error code, while the GitHub App may not read the repository's issues.
 pub const ISSUES_REFUSED: &str = "issues_refused";
 /// [`IssueSync::problem`] when GitHub couldn't be read; mek's log says why.
 pub const GITHUB_UNREAD: &str = "github_unread";
@@ -428,8 +487,11 @@ pub struct Mirror {
     pub delivered: Option<MirrorPush>,
     /// The newest try at a fetch.
     pub fetched: Option<MirrorFetch>,
-    /// Tries that failed since the last that didn't.
+    /// Fetches given up on, their retries included, since the last try that didn't fail.
     pub failed_in_a_row: u32,
+    /// Whether that is so many that the mirror is failing.
+    #[serde(default)]
+    pub failing: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,6 +519,15 @@ pub struct Disk {
     pub used: u64,
 }
 
+/// `GET /api/repos/{owner}/{repo}`, which `mek repo view` shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryView {
+    /// `owner/name`, as mek's settings have it.
+    pub name: String,
+    /// mek's git mirror of it. `fetched.error` says that a fetch failed, not why.
+    pub mirror: Mirror,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repositories {
     pub repositories: Vec<Repository>,
@@ -468,6 +539,9 @@ pub struct Repository {
     pub name: String,
     /// Its newest run.
     pub latest: Run,
+    /// mek's git mirror of it; `None` when mek keeps none of it or couldn't look.
+    #[serde(default)]
+    pub mirror: Option<Mirror>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,6 +662,37 @@ pub struct IssueDetail {
     pub locked: bool,
     pub decisions: Vec<Decision>,
     pub sync: IssueSync,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Milestones {
+    pub milestones: Vec<Milestone>,
+    /// What to pass as `after` for the next page; `None` when this one is the last.
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Milestone {
+    pub number: u64,
+    pub title: String,
+    /// As its author wrote it (Markdown), to be shown as text, never as HTML.
+    pub description: String,
+    /// `open` or `closed`.
+    pub state: String,
+    /// Its open and its closed issues as GitHub counts them: pull requests are among them.
+    pub open: u64,
+    pub closed: u64,
+    pub due_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneDetail {
+    pub milestone: Milestone,
+    /// Issues alone, the newest first. mek's own fields aren't read here: [`issue`] has them.
+    pub issues: Vec<Issue>,
+    /// What to pass as `after` for the next page; `None` when this one is the last. A page can be short, or empty,
+    /// with more after it: GitHub's has the milestone's pull requests too.
+    pub next: Option<String>,
 }
 
 /// A question someone has to decide.
@@ -868,6 +973,8 @@ mod tests {
         assert_eq!(pull_line_comments("o/r", 7), "/api/app/repositories/o/r/pulls/7/line-comments");
         assert_eq!(pull_merge("o/r", 7), "/api/app/repositories/o/r/pulls/7/merge");
         assert_eq!(pull_state("o/r", 7), "/api/app/repositories/o/r/pulls/7/state");
+        assert_eq!(milestones("o/r", Some("closed"), Some("2")), "/api/app/repositories/o/r/milestones?state=closed&after=2");
+        assert_eq!(milestone("o/r", 7, None, None), "/api/app/repositories/o/r/milestones/7");
         assert_eq!(refs("o/r", None), "/api/app/repositories/o/r/refs");
         assert_eq!(tree("o/r", None, "", None), "/api/app/repositories/o/r/tree");
         assert_eq!(file("o/r", Some("a&b"), "d/x y+%.é"), "/api/app/repositories/o/r/file?ref=a%26b&path=d/x%20y%2B%25.%C3%A9");

@@ -1,6 +1,7 @@
 pub(crate) mod auth;
 pub(crate) mod boxes;
 pub(crate) mod cert;
+pub(crate) mod check;
 pub(crate) mod daemon;
 pub(crate) mod devup;
 pub(crate) mod get;

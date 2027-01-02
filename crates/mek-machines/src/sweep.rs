@@ -29,6 +29,9 @@ pub enum RunState {
     Open(i64),
     /// Nobody waits. When it ended, since the Unix epoch, if that is known.
     Ended(Option<Duration>),
+    /// The same of a run of main's. A job of it that this mek has goes on to its end: it can work for later runs, as one
+    /// that keeps main's crates does.
+    EndedMain(Option<Duration>),
 }
 
 /// What a sweep did.
@@ -38,7 +41,7 @@ pub struct Swept {
     pub stopped: Vec<(MachineId, String)>,
     /// Bookings it closed, each with its cost.
     pub closed: Vec<(String, Cents)>,
-    /// Open bookings somebody waits for.
+    /// Open bookings somebody waits for, and those of this mek's jobs that haven't ended.
     pub kept: usize,
     /// The open runs that the kept bookings are for, this mek's own jobs apart: when one ends, a sweep may find more.
     pub runs: BTreeSet<i64>,
@@ -110,12 +113,18 @@ where
     for b in &open {
         let state = runs.get(&b.job);
         match state {
-            _ if board.has(&b.id) => swept.kept = swept.kept.saturating_add(1),
+            _ if board.has(&b.id) => {
+                // A run that has ended never opens again. The job's own end stops its machine and closes the booking.
+                if matches!(state, Some(RunState::Ended(_))) {
+                    board.unwant(&b.id);
+                }
+                swept.kept = swept.kept.saturating_add(1);
+            }
             Some(RunState::Open(run)) => {
                 swept.kept = swept.kept.saturating_add(1);
                 swept.runs.insert(*run);
             }
-            Some(RunState::Ended(at)) => {
+            Some(RunState::Ended(at) | RunState::EndedMain(at)) => {
                 over.push((b, *at));
                 continue;
             }
@@ -410,15 +419,23 @@ mod tests {
         assert_eq!(w.sweep().await, Swept::default(), "nothing is left to do");
     }
 
-    /// A run that is open in the database, this mek's or the other's, and a job on this mek's board.
+    /// A run that is open in the database, this mek's or the other's, and a job on this mek's board. If that one's run has
+    /// ended, the job is told so, and ends by itself; not if the run was main's.
     #[tokio::test]
     async fn a_machine_somebody_waits_for_is_kept() {
         let mut w = World::new().await;
         let resumed = w.run("resumed1", RunState::Open(7)).await;
         let here = w.run("waiting1", w.ended()).await;
         let _posted = w.board.post(spec("waiting1"));
+        w.runs.insert("job-waiting1".to_owned(), RunState::EndedMain(None));
+        w.sweep().await;
+        assert_eq!(w.board.going_on().len(), 1, "main's job works on");
+        w.runs.insert("job-waiting1".to_owned(), w.ended());
         let swept = w.sweep().await;
-        assert_eq!(swept, Swept { kept: 2, runs: BTreeSet::from([7]), ..Swept::default() });
+        let kept = || Swept { kept: 2, runs: BTreeSet::from([7]), ..Swept::default() };
+        assert_eq!(swept, kept());
+        assert_eq!(w.sweep().await, kept());
+        assert_eq!(w.board.going_on(), [], "no later mek asks for its log");
         assert_eq!(w.provider.running(), vec![resumed, here]);
         assert_eq!((w.booked("resumed1").await, w.booked("waiting1").await), (OPEN, OPEN));
     }

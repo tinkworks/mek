@@ -8,7 +8,7 @@
 use super::{Context, Kind, Need, Operation, Param, Params, Safety};
 use crate::answer::Answer;
 use crate::backend::BoxFut;
-use crate::error::Error;
+use crate::error::{Error, why_unreachable};
 use crate::token::MekToken;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method};
@@ -40,6 +40,7 @@ pub(super) const SETTINGS_LIST: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[OWNER, SERVER],
     fields: &["settings", "warnings"],
+    built: true,
     handler: list,
 };
 pub(super) const SETTINGS_GET: Operation = Operation {
@@ -48,6 +49,7 @@ pub(super) const SETTINGS_GET: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[KEY, OWNER, SERVER],
     fields: &["key", "source", "value"],
+    built: true,
     handler: get,
 };
 pub(super) const SETTINGS_SET: Operation = Operation {
@@ -56,6 +58,7 @@ pub(super) const SETTINGS_SET: Operation = Operation {
     safety: Safety::Limited { idempotent: true },
     params: &[KEY, VALUE, OWNER, SERVER],
     fields: &["entry", "setting"],
+    built: true,
     handler: set,
 };
 pub(super) const SETTINGS_DELETE: Operation = Operation {
@@ -64,6 +67,7 @@ pub(super) const SETTINGS_DELETE: Operation = Operation {
     safety: Safety::Limited { idempotent: true },
     params: &[KEY, OWNER, SERVER],
     fields: &["entry", "setting"],
+    built: true,
     handler: delete,
 };
 pub(super) const SETTINGS_LOG: Operation = Operation {
@@ -72,6 +76,7 @@ pub(super) const SETTINGS_LOG: Operation = Operation {
     safety: Safety::ReadOnly,
     params: &[LIMIT, OWNER, SERVER],
     fields: &["entries"],
+    built: true,
     handler: log,
 };
 
@@ -199,7 +204,7 @@ pub(super) async fn call(
     what: &'static str,
 ) -> Result<Map<String, Value>, Error> {
     let server = server(ctx, given)?;
-    send(ctx, &server, ctx.mek.token()?, method, path, body, what).await
+    send(ctx, &server, (ctx.mek.token()?, "set MEK_TOKEN to your mek API token there"), method, path, body, what).await
 }
 
 /// [`call`] for the routes that take an account's session too: without `MEK_TOKEN`, with the token `mek auth login` got.
@@ -213,13 +218,21 @@ pub(super) async fn call_signed_in(
 ) -> Result<Map<String, Value>, Error> {
     let server = server(ctx, given)?;
     let token = ctx.mek.token_or_login(&server)?;
-    send(ctx, &server, &token, method, path, body, what).await
+    let login = if ctx.mek.server().is_ok_and(|usual| usual == server) {
+        "run `mek auth login` again".to_owned()
+    } else {
+        format!("run `mek auth login` with MEK_URL={server}")
+    };
+    let next_step = if ctx.mek.has_token() { "set MEK_TOKEN to your mek API token there" } else { &login };
+    send(ctx, &server, (&token, next_step), method, path, body, what).await
 }
 
+/// Asks `server` with a token. When mek says that it doesn't know the token, the answer is what to do about it, which depends
+/// on where the token came from: the server can't tell.
 async fn send(
     ctx: &Context,
     server: &str,
-    token: &MekToken,
+    (token, next_step): (&MekToken, &str),
     method: Method,
     path: &str,
     body: Option<String>,
@@ -237,13 +250,18 @@ async fn send(
     if body.is_some() {
         headers.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
     }
-    let unreachable = |why: String| Error::Unreachable { what, host: server.to_owned(), why };
-    let http = HttpClient::new(ClientOptions::default()).map_err(|e| unreachable(e.to_string()))?;
-    let answer =
-        http.send(method, &format!("{server}{path}"), &headers, body.map(Into::into)).await.map_err(|e| unreachable(e.to_string()))?;
+    let unreachable = |e: mek_client::Error| Error::Unreachable { what, host: server.to_owned(), why: why_unreachable(&e) };
+    let http = HttpClient::new(ClientOptions::default()).map_err(unreachable)?;
+    let answer = http.send(method, &format!("{server}{path}"), &headers, body.map(Into::into)).await.map_err(unreachable)?;
     let value: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !answer.status.is_success() {
-        let why = value["error"]["message"].as_str().unwrap_or("no reason given").to_owned();
+        // A proxy before mek can answer 401 too, and then the token isn't what is wrong.
+        let unknown = answer.status == http::StatusCode::UNAUTHORIZED && value["error"]["code"] == "unauthorized";
+        let why = if unknown {
+            format!("{server} doesn't know this token: {next_step}")
+        } else {
+            value["error"]["message"].as_str().unwrap_or("no reason given").to_owned()
+        };
         return Err(Error::Refused { host: HOST.into(), status: answer.status.as_u16(), why });
     }
     let Value::Object(answer) = value else { return Err(Error::Answer { what, host: HOST.into() }) };

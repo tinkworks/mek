@@ -3,7 +3,7 @@
 
 use crate::api::{CHECK, Sha};
 use crate::lock::JUDGE;
-use crate::pipeline::{VERDICT, external_id, report_name};
+use crate::pipeline::{VERDICT, external_id, report_name, timed};
 use crate::webhook::{EventRepository, Installation};
 use mek_core::clock::lock;
 use mek_runs::{Answer, Commit, Job, Listed, Outcome};
@@ -46,7 +46,7 @@ impl What {
         Some(What { names: BTreeSet::from([report.to_owned()]), ..What::default() })
     }
 
-    fn and(mut self, other: What) -> What {
+    pub(crate) fn and(mut self, other: What) -> What {
         self.names.extend(other.names);
         What { all: self.all || other.all, names: self.names, lost: self.lost || other.lost }
     }
@@ -261,6 +261,13 @@ impl Reruns {
         pulls.get(&(repository.to_owned(), number))?.doing.clone().filter(|asked| asked.head == *head)
     }
 
+    /// Whether the last look at `number` was at a round after the first, which has no answer yet.
+    pub(crate) fn in_later_round(&self, repository: &str, number: u64) -> bool {
+        let pulls = lock(&self.0);
+        let doing = pulls.get(&(repository.to_owned(), number)).and_then(|pull| pull.doing.as_ref());
+        doing.is_some_and(|asked| asked.round.is_some_and(|round| round > 1))
+    }
+
     /// `round` answers what was asked.
     pub(crate) fn answers(&self, repository: &str, number: u64, round: i32) {
         if let Some(asked) = lock(&self.0).get_mut(&(repository.to_owned(), number)).and_then(|pull| pull.doing.as_mut()) {
@@ -268,12 +275,12 @@ impl Reruns {
         }
     }
 
-    /// The look goes on with `round`, which nobody asked for: a new judge did. A look tried again finds it here, and
-    /// so knows that no job was asked for.
-    pub(crate) fn begins(&self, repository: &str, number: u64, head: &Sha, round: i32) {
+    /// The look goes on with `round`, which nobody asked for: a new judge did, or the round before was stopped. A look
+    /// tried again finds it here, and so knows `what` was asked for, if anything.
+    pub(crate) fn begins(&self, repository: &str, number: u64, head: &Sha, round: i32, what: What) {
         let mut pulls = lock(&self.0);
         let pull = pulls.entry((repository.to_owned(), number)).or_default();
-        pull.doing = Some(Asked { head: head.clone(), what: What::default(), round: Some(round) });
+        pull.doing = Some(Asked { head: head.clone(), what, round: Some(round) });
     }
 
     /// Forgets what waits, when no look will come for it.
@@ -350,12 +357,14 @@ pub(crate) fn names(id: &str, files: &Commit) -> bool {
 }
 
 /// Whether the verdict with this `id` speaks for its files: `runs`, the store's at that commit, has no newer round of
-/// them, nor one that hasn't ended or that another judge answered in. Without a run of them there is only the check to go by.
+/// them, nor one that hasn't come to its end or that another judge answered in. Without a run of them there is only the check to go by.
 pub(crate) fn speaks(runs: &[Listed], id: &str) -> bool {
     let newest = runs.iter().filter(|l| names(id, &l.run.about.files)).max_by_key(|l| l.run.about.round);
     newest.is_none_or(|l| {
         let stale = l.jobs.iter().any(|(job, _)| judged_by_another(job));
-        l.run.outcome.is_some() && !stale && with_round(without_round(id), l.run.about.round) == id
+        l.run.outcome.is_some_and(|outcome| outcome != Outcome::Cancelled)
+            && !stale
+            && with_round(without_round(id), l.run.about.round) == id
     })
 }
 
@@ -388,6 +397,18 @@ pub(crate) struct Again {
     pub(crate) before: Vec<Job>,
     /// The jobs that this round had, without an answer, before this look: nothing but their own work answers them.
     pub(crate) begun: Vec<Job>,
+}
+
+/// How long after its run ended a share's answer can be kept: a day less than the split it ran by is sure to be there
+/// ([`mek_runs::FIRST_LIFE`]). Beside a share that runs by a new split, an older answer would leave a test out.
+const SHARE_LIFE: std::time::Duration = mek_runs::FIRST_LIFE.saturating_sub(std::time::Duration::from_hours(24));
+
+/// The jobs of the round `before` whose answers the next may keep, `now` in milliseconds since the Unix epoch.
+pub(crate) fn of_round(before: Listed, now: i64) -> Vec<Job> {
+    let life = i64::try_from(SHARE_LIFE.as_millis()).unwrap_or(i64::MAX);
+    let old = before.times.ended_ms.is_some_and(|ended| now.saturating_sub(ended) >= life);
+    let jobs = before.jobs.into_iter().map(|(job, _)| job);
+    jobs.filter(|job| !old || timed(&job.function, &job.arguments).is_none()).collect()
 }
 
 impl Again {
@@ -572,6 +593,29 @@ mod tests {
         assert!(kept(What::all(), Vec::new()) && kept(What::all(), vec![Job { arguments: json!(["x"]), ..new.clone() }]));
         assert!(!kept(What::all(), vec![new.clone()]) && !kept(only(&["a"]), vec![new.clone()]), "begun");
         assert!(!kept(What::lost(), Vec::new()) && !kept(only(&["a"]).and(What::lost()), Vec::new()), "lost");
+    }
+
+    /// The split that an old share ran by may be gone, and the other share would run by another.
+    #[test]
+    fn a_share_of_long_ago_is_not_kept() {
+        let share = Job { arguments: json!([{"partition": "1/2", "archive": true}]), ..job(Some(Outcome::Passed), false, true) };
+        let alone = Job { arguments: json!([{"partition": "1/2"}]), ..share.clone() };
+        let about = mek_runs::NewRun {
+            repository: mek_runs::Repository { id: 1, name: "a/b".to_owned() },
+            scope: mek_runs::Scope::Pull(1),
+            files: Commit::new(&sha(1)).expect("a commit"),
+            head: None,
+            round: 1,
+        };
+        let run = mek_runs::Run { id: 1, about, outcome: Some(Outcome::Failed), summary: None, timing: None };
+        let jobs = vec![(share.clone(), mek_runs::Times::default()), (alone.clone(), mek_runs::Times::default())];
+        let of = |ended_ms, now| {
+            of_round(Listed { run: run.clone(), times: mek_runs::Times { started_ms: Some(0), ended_ms }, jobs: jobs.clone() }, now)
+        };
+        let day = 24 * 60 * 60 * 1_000;
+        assert_eq!(of(Some(day), 30 * day - 1), [share.clone(), alone.clone()]);
+        assert_eq!(of(Some(day), 30 * day), std::slice::from_ref(&alone), "29 days after its end");
+        assert_eq!(of(None, 90 * day), [share, alone], "a store without times deletes no split");
     }
 
     #[test]

@@ -12,6 +12,27 @@ tokio::task_local! {
     /// The provider's calls while a machine starts, each with what it was and how long it took in milliseconds: what
     /// a job's `start` time is made of. Set only around [`Provider::start`] by the dispatcher.
     pub static START_STEPS: std::cell::RefCell<Vec<(&'static str, u64)>>;
+    /// Turns true once nobody wants the job that starts. Set only around [`Provider::start`] by the dispatcher.
+    pub(crate) static UNWANTED: tokio::sync::watch::Receiver<bool>;
+}
+
+/// Refuses a start that nobody wants any more, before a call that would start a machine.
+pub(crate) fn wanted() -> Result<(), ProviderError> {
+    if UNWANTED.try_with(|unwanted| *unwanted.borrow()).unwrap_or(false) { Err(unwanted()) } else { Ok(()) }
+}
+
+/// `wait`, which starts nothing, or a refusal as soon as nobody wants the job that waits.
+pub(crate) async fn while_wanted<T>(wait: impl Future<Output = T>) -> Result<T, ProviderError> {
+    let Ok(mut told) = UNWANTED.try_with(Clone::clone) else { return Ok(wait.await) };
+    tokio::select! {
+        biased;
+        Ok(_) = told.wait_for(|unwanted| *unwanted) => Err(unwanted()),
+        waited = wait => Ok(waited),
+    }
+}
+
+fn unwanted() -> ProviderError {
+    ProviderError::Refused("the job's run has ended, so nobody waits for it".to_owned())
 }
 
 /// Notes a provider call of `ms` milliseconds as one of the start's steps, when a start is being timed.
@@ -136,6 +157,13 @@ pub trait Provider: Send + Sync {
         let _ = (machine, holds);
     }
 
+    /// Whether what the job on `machine` writes outlives it, on a warm slot's volume: a stop in the middle of a
+    /// toolchain's install could leave a half-made one for the jobs after it. Known for a machine this provider started.
+    fn keeps_volume(&self, machine: &MachineId) -> bool {
+        let _ = machine;
+        false
+    }
+
     /// Starts a machine for `job`, labeled with the job's id so a sweep can find it.
     /// [`ProviderError::Refused`] means no machine was made; [`ProviderError::Failed`], that one
     /// may have been.
@@ -189,11 +217,27 @@ pub trait List: Provider {
     /// starts no job on it between the look at its label and the stop. [`ProviderError::NotStopped`] when it was asked to
     /// stop and still hasn't.
     fn end(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send;
+
+    /// Job `job`, which this mek started on machine `id`, is over: frees the machine's slot for the next job at once,
+    /// and asks the machine to stop if it still works for `job`. Gives what the job cost by now, without waiting for the
+    /// machine to stop; `None` when the machine has gone on to another job, which is left alone: its run's cost isn't
+    /// `job`'s. Needed only where a machine is reused; else a stop, whatever it answers, and the status.
+    fn leave(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Option<Cents>, ProviderError>> + Send {
+        let _ = job;
+        async move {
+            let _ = self.stop(id).await;
+            Ok(Some(self.status(id).await?.cost))
+        }
+    }
 }
 
 impl<P: Provider> Provider for Arc<P> {
     fn note_output_base(&self, machine: &MachineId, holds: bool) {
         (**self).note_output_base(machine, holds);
+    }
+
+    fn keeps_volume(&self, machine: &MachineId) -> bool {
+        (**self).keeps_volume(machine)
     }
 
     fn start(&self, job: &Job) -> impl Future<Output = Result<MachineId, ProviderError>> + Send {
@@ -219,5 +263,8 @@ impl<P: List> List for Arc<P> {
     }
     fn end(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Work, ProviderError>> + Send {
         (**self).end(id, job)
+    }
+    fn leave(&self, id: &MachineId, job: &str) -> impl Future<Output = Result<Option<Cents>, ProviderError>> + Send {
+        (**self).leave(id, job)
     }
 }

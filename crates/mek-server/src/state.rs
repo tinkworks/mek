@@ -63,6 +63,9 @@ pub struct Config {
     /// The configured repositories' git mirrors, read under `/api/app/repositories/` for an admin (`MEK_GIT_DIR` and
     /// Cloudflare Access). `None`: no such routes.
     pub code: Option<Arc<crate::code_api::CodeApi>>,
+    /// `git clone` and `git fetch` of the configured repositories, from their mirrors (`MEK_GIT_DIR` and
+    /// `MEK_API_TOKENS`). `None`: their routes are a 404.
+    pub git: Option<Arc<crate::git_http::GitHttp>>,
     /// The configured repositories' issues, kept in step with GitHub's when an admin reads them (the GitHub App and
     /// Cloudflare Access). `None`: no such routes.
     pub issues: Option<Arc<crate::issues_api::IssuesApi>>,
@@ -107,6 +110,7 @@ impl Default for Config {
             checks: None,
             runs: None,
             code: None,
+            git: None,
             issues: None,
             act: None,
             accounts: None,
@@ -144,6 +148,7 @@ pub(crate) struct Inner {
     pub checks: Option<ChecksApi>,
     pub runs: Option<Arc<dyn mek_runs::Store>>,
     pub code: Option<Arc<crate::code_api::CodeApi>>,
+    pub git: Option<Arc<crate::git_http::GitHttp>>,
     pub issues: Option<Arc<crate::issues_api::IssuesApi>>,
     /// The turns of the app's reads of GitHub (`pulls_api`).
     pub pull_turns: tokio::sync::Semaphore,
@@ -156,6 +161,7 @@ pub(crate) struct Inner {
     pub runners: Option<Arc<crate::runners::Runners>>,
     pub boxes: Option<Arc<crate::boxes::BoxApi>>,
     pub shutting_down: AtomicBool,
+    pub warming: AtomicBool,
     pub probe_timeout: Duration,
     pub request_timeout: Duration,
 }
@@ -184,6 +190,7 @@ impl AppState {
             checks: cfg.checks,
             runs: cfg.runs,
             code: cfg.code,
+            git: cfg.git,
             issues: cfg.issues,
             act: cfg.act,
             pull_turns: tokio::sync::Semaphore::new(crate::pulls_api::AT_ONCE),
@@ -194,6 +201,7 @@ impl AppState {
             runners: cfg.runners,
             boxes: cfg.boxes,
             shutting_down: AtomicBool::new(false),
+            warming: AtomicBool::new(false),
             probe_timeout: cfg.probe_timeout,
             request_timeout: cfg.request_timeout,
         }))
@@ -206,6 +214,15 @@ impl AppState {
 
     pub fn is_shutting_down(&self) -> bool {
         self.0.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// While set, `/healthz` fails: another mek acts until this one is healthy, and this one isn't ready to follow it.
+    pub fn set_warming(&self, warming: bool) {
+        self.0.warming.store(warming, Ordering::SeqCst);
+    }
+
+    pub fn is_warming(&self) -> bool {
+        self.0.warming.load(Ordering::SeqCst)
     }
 
     pub fn metrics(&self) -> &Arc<Metrics> {

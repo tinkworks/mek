@@ -56,6 +56,45 @@ impl Part {
     }
 }
 
+/// How a parse of a merge's files ended. A closed set: these are the only label values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// It gave its answer.
+    Judged,
+    /// The files were refused.
+    Refused,
+    /// Over the limit on memory.
+    Size,
+    /// Over the limit on processor time.
+    Work,
+    /// Over the limit on the clock.
+    Wait,
+    /// It ended for another reason.
+    Stopped,
+    /// Its turn didn't come.
+    Busy,
+}
+
+impl Parsed {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Parsed::Judged => "judged",
+            Parsed::Refused => "refused",
+            Parsed::Size => "size",
+            Parsed::Work => "work",
+            Parsed::Wait => "wait",
+            Parsed::Stopped => "stopped",
+            Parsed::Busy => "busy",
+        }
+    }
+}
+
+/// How a parse ended, as [`Parsed`] says it.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ParseLabels {
+    pub outcome: String,
+}
+
 /// A span of a run's trace that has children. Bounded: span names are mek's own, never a path or an id.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct SpanLabels {
@@ -121,7 +160,10 @@ pub struct Metrics {
     pub queue_run: Histogram,
     pub queue_job_compute: Histogram,
     pub api_calls: Family<LookLabels, Histogram>,
+    pub parses: Family<ParseLabels, Counter>,
+    pub parse_work: Family<ParseLabels, Histogram>,
     pub mirrors_behind: Gauge,
+    pub mirrors_failing: Gauge,
     pub mirror_fetches_failed: Counter,
 }
 
@@ -175,8 +217,15 @@ impl Metrics {
             api_calls.clone(),
         );
 
+        let parses = Family::<ParseLabels, Counter>::default();
+        let parse_work = Family::<ParseLabels, Histogram>::new_with_constructor(span_histogram as fn() -> Histogram);
+        root.register("parses", "Parses of a merge's files by nagz and a11yLint, by how they ended", parses.clone());
+        root.register("parse_cpu_seconds", "Processor time of a parse, by how it ended", parse_work.clone());
+
         let mirrors_behind = Gauge::default();
         let mirror_fetches_failed = Counter::default();
+        let mirrors_failing = Gauge::default();
+        root.register("mirrors_failing", "Repositories whose git mirror failed 3 fetches in a row", mirrors_failing.clone());
         root.register("mirrors_behind", "Repositories whose git mirror isn't known to be current", mirrors_behind.clone());
         root.register("mirror_fetches_failed", "Tries at fetching a git mirror that failed", mirror_fetches_failed.clone());
 
@@ -196,7 +245,10 @@ impl Metrics {
             queue_run,
             queue_job_compute,
             api_calls,
+            parses,
+            parse_work,
             mirrors_behind,
+            mirrors_failing,
             mirror_fetches_failed,
         }
     }
@@ -236,6 +288,15 @@ impl Metrics {
         self.api_calls.get_or_create(&LookLabels { kind: kind.to_owned() }).observe(calls.max(0) as f64);
     }
 
+    /// Records one parse of a merge's files, with the processor time it used when that is known.
+    pub fn observe_parse(&self, outcome: Parsed, worked: Option<Duration>) {
+        let labels = ParseLabels { outcome: outcome.as_str().to_owned() };
+        self.parses.get_or_create(&labels).inc();
+        if let Some(worked) = worked {
+            self.parse_work.get_or_create(&labels).observe(worked.as_secs_f64());
+        }
+    }
+
     /// Records one span of a run's trace.
     pub fn observe_span(&self, name: &str, millis: i64) {
         self.span.get_or_create(&NameLabels { name: name.to_owned() }).observe(seconds(millis));
@@ -251,9 +312,10 @@ impl Metrics {
         self.verdict_part.get_or_create(&PartLabels { part: part.as_str().to_owned() }).observe(seconds(millis));
     }
 
-    /// Takes the git mirrors' counts as they are now: how many aren't known to be current, and every try at a fetch
-    /// that failed since the start.
-    pub fn set_mirrors(&self, behind: usize, failed: u64) {
+    /// Takes the git mirrors' counts as they are now: how many aren't known to be current, how many failed 3 fetches in
+    /// a row, and every try at a fetch that failed since the start.
+    pub fn set_mirrors(&self, behind: usize, failing: usize, failed: u64) {
+        self.mirrors_failing.set(i64::try_from(failing).unwrap_or(i64::MAX));
         self.mirrors_behind.set(i64::try_from(behind).unwrap_or(i64::MAX));
         // The mirrors keep the count, which only grows.
         self.mirror_fetches_failed.inner().fetch_max(failed, std::sync::atomic::Ordering::Relaxed);
@@ -293,6 +355,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_are_counted_by_how_they_ended() {
+        let m = Metrics::new("mek", "1.2.3");
+        m.observe_parse(Parsed::Judged, Some(Duration::from_secs(2)));
+        m.observe_parse(Parsed::Busy, None);
+        let text = m.render();
+        assert!(text.contains(r#"mek_parses_total{outcome="judged"} 1"#), "{text}");
+        assert!(text.contains(r#"mek_parses_total{outcome="busy"} 1"#), "{text}");
+        assert!(text.contains(r#"mek_parse_cpu_seconds_sum{outcome="judged"} 2.0"#), "{text}");
+        assert!(!text.contains(r#"mek_parse_cpu_seconds_count{outcome="busy"}"#), "{text}");
+    }
+
+    #[test]
     fn a_queue_verdict_and_its_api_calls_are_apart_from_the_pull_requests() {
         let m = Metrics::new("mek", "1.2.3");
         m.observe_queue_verdict(Some(1_200), 300, 0);
@@ -324,10 +398,11 @@ mod tests {
     #[test]
     fn the_mirrors_are_counted_without_a_label() {
         let m = Metrics::new("mek", "1.2.3");
-        m.set_mirrors(2, 5);
-        m.set_mirrors(1, 5);
+        m.set_mirrors(2, 1, 5);
+        m.set_mirrors(1, 0, 5);
         let text = m.render();
         assert!(text.contains("mek_mirrors_behind 1\n"), "{text}");
+        assert!(text.contains("mek_mirrors_failing 0\n"), "{text}");
         assert!(text.contains("mek_mirror_fetches_failed_total 5\n"), "{text}");
     }
 

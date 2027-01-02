@@ -32,7 +32,9 @@ use mek_core::retry::Sleeper;
 use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec};
 
 mod bazel;
+mod beside;
 mod checkout;
+mod crates;
 mod egress;
 mod fetching;
 mod handoff;
@@ -43,6 +45,7 @@ mod packages;
 mod parts;
 mod proxy;
 mod room;
+mod slot;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -109,41 +112,41 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
 
     let host = Host { mac_network: a.host_network, ..Host::here() };
     host.refusal(spec.network).map_or(Ok(()), |why| Err(anyhow::anyhow!("mek job: {why}")))?;
-    let (src, home) = (a.dir.join("src"), a.dir.join("home"));
+    // A job with a handoff has its source and `target` at one path on every machine: a slot's, made here when this is none.
+    let root = handoff::root(&spec, job_cache().as_deref());
+    if let Some(root) = &root {
+        spec.env.entry("CARGO_TARGET_DIR".to_owned()).or_insert_with(|| root.join("target").display().to_string());
+    }
+    let (src, home) = (root.as_deref().unwrap_or(&a.dir).join("src"), a.dir.join("home"));
     // A job that writes main's level starts in directories made for it, whatever a runner or a slot left in them.
     if a.clean || writes_main {
         empty(&[&src, &home])?;
     }
     let fetching = Instant::now();
-    let sourced = with_overlay(source(&spec, &src, &host).await, &spec, &mek, &host, &mut phases).await;
-    phases.source_ms = ms(fetching.elapsed());
+    let (kind, mut moved) = (slot::kind(&spec), None);
+    let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
+    let sourced = with_source(&mut spec, root.as_deref(), &src, &kind, &mut moved, &tools, &mut phases).await;
     let fetched = match sourced {
         Ok(src) => {
             let readying = Instant::now();
-            let ready = packages::here(&spec, &mek).and_then(|()| host.hand_over(&a.dir, &home)).and_then(|()| match job_cache() {
-                Some(c) => host.ready_cache(&c, &spec).and_then(|note| host.keep_home_cache(&c, &home).map(|()| note)),
-                None => Ok(String::new()),
-            });
+            let ready = hand_to_job(&spec, &src, &a.dir, &home, root.as_deref(), &host, &mek);
             phases.ready_ms = ms(readying.elapsed());
             let cache = job_cache().filter(|_| host.switches_user());
-            let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
             match ready {
-                Ok(note) => {
-                    fetching::say(&tools, note).await;
+                Ok(made) => {
+                    fetching::say(&tools, found(&spec, &host, moved.as_ref(), made.as_ref(), &mut phases)).await;
                     fetch_with_figures(&spec, &src.join(&spec.workspace), &tools, cache.as_deref(), &mut phases).await.map(|()| src)
                 }
                 Err(e) => Err(e),
             }
         }
-        Err(e) => Err(e.context("the source didn't fetch")),
+        Err(e) => Err(e),
     };
     phases.fetch_ms = ms(fetching.elapsed());
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            let report =
-                Report { ending: Ending::Broken, exit: None, summary: format!("{e:#}"), phases, parts: None, output_base: output_base() };
-            return mek.report(&report).await;
+            return mek.report(&broken(format!("{e:#}"), phases, &spec, &host)).await;
         }
     };
 
@@ -167,14 +170,13 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             Ok(proxy) => Some(proxy),
             Err(e) => {
                 let summary = format!("the remote cache's proxy didn't start: {e:#}");
-                return mek
-                    .report(&Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base() })
-                    .await;
+                return mek.report(&broken(summary, phases, &spec, &host)).await;
             }
         },
         None => None,
     };
     box_bazel_rc(&spec, &home, &host, &mek).await;
+    handoff::recording(&mut spec, &home);
     let running = Instant::now();
     let killed = memory::kills();
     let ((ending, exit, summary), parts) = asked(&mut spec, &src, &home, &host, &mek).await;
@@ -183,14 +185,100 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     }
     drop(proxy);
     phases.run_ms = ms(running.elapsed());
+    left(&spec, &kind, moved.is_some(), ending, &mut phases);
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
-    let (ending, summary) = handoff::after(&spec, &tools, ending, summary, &mut phases).await;
-    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base() }).await
+    let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
+    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host) }).await
 }
 
-/// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume.
-fn output_base() -> Option<bool> {
-    job_cache().map(|cache| room::has_output_base(&cache))
+/// The source, where it is, with a box run's overlay; beside it, a share's archive of tests unpacked in `root`
+/// ([`beside`]), from which its command then runs. In `phases`, the source's own time and what the archive took after it.
+async fn with_source(
+    spec: &mut Spec,
+    root: Option<&Path>,
+    src: &Path,
+    kind: &str,
+    moved: &mut Option<slot::Moved>,
+    t: &Tools<'_>,
+    phases: &mut Phases,
+) -> anyhow::Result<PathBuf> {
+    let began = Instant::now();
+    let (archive, stop) = (beside::archive(spec, root), beside::Stop::default());
+    let sourcing = async {
+        let sourced = source(spec, src, t.host, kind, moved, &stop).await;
+        let sourced = with_overlay(sourced, spec, t.mek, t.host, phases).await;
+        phases.source_ms = ms(began.elapsed());
+        sourced.context("the source didn't fetch")
+    };
+    let Some(archive) = archive else { return sourcing.await };
+    let sourced = archive.beside(sourcing, &stop, t, &mek_client::TokioSleeper).await;
+    phases.restore_ms = ms(began.elapsed()).saturating_sub(phases.source_ms);
+    sourced
+}
+
+/// What the job found on its warm slot, for its log and in `phases` ([`slot`]), with what was dropped for room.
+fn found(spec: &Spec, host: &Host, moved: Option<&slot::Moved>, made: Option<&room::Made>, phases: &mut Phases) -> String {
+    let mut note = made.map_or_default(room::Made::line);
+    if slot_for(spec).is_some() && host.switches_user() {
+        let n = slot::number();
+        note.push_str(&slot::line(n, moved, made));
+        phases.slot = Some(slot::figures(n, moved, made));
+    }
+    note
+}
+
+/// After the command of a job on a warm slot: the free space it left and, when it ran to its end on the slot's checkout
+/// (`moved`), the slot's record of it.
+fn left(spec: &Spec, kind: &str, moved: bool, ending: Ending, phases: &mut Phases) {
+    let (Some(on), Some(cache)) = (&mut phases.slot, slot_for(spec)) else { return };
+    on.free_after = room::space(&cache).map(|s| s.free);
+    if moved && matches!(ending, Ending::Passed | Ending::Failed) {
+        let Source::Tarball { commit, .. } = &spec.source;
+        checkout::ended(&cache, commit, kind);
+    }
+}
+
+/// Hands the source in `src`, the home and, on a slot, its cache to the job's user; `root` is where a job with a handoff has
+/// its source on a machine with no slot ([`handoff::root`]). What was done for room on a slot.
+fn hand_to_job(
+    spec: &Spec,
+    src: &Path,
+    dir: &Path,
+    home: &Path,
+    root: Option<&Path>,
+    host: &Host,
+    mek: &Mek,
+) -> anyhow::Result<Option<room::Made>> {
+    let slot = job_cache();
+    handoff::placed(spec, src, slot.as_deref())?;
+    packages::here(spec, mek)?;
+    host.hand_over(dir, home)?;
+    if let Some(root) = root {
+        host.give(root)?;
+        handoff::toolchains(root)?;
+    }
+    let Some(cache) = slot else { return Ok(None) };
+    let made = host.ready_cache(&cache, spec)?;
+    host.keep_home_cache(&cache, home)?;
+    Ok(made)
+}
+
+/// The report of a job that couldn't run its command, and why.
+fn broken(summary: String, phases: Phases, spec: &Spec, host: &Host) -> Report {
+    Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(spec, host) }
+}
+
+/// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume. What the job's commands
+/// left running there, such as Bazel's server, is ended first: the slot's next job waits until the machine has stopped, and
+/// a process with files open on the volume can hold up its unmount (#461). So it is for an archive's build and its shares on a
+/// machine with no volume (#407). Asked once [`handoff::after`] is done: its uploads have ended by then, and run as this
+/// program's user, not the job's.
+fn output_base(spec: &Spec, host: &Host) -> Option<bool> {
+    let cache = job_cache();
+    if cache.is_some() || spec.handoff.is_some() {
+        host.end_job_processes();
+    }
+    cache.map(|cache| room::has_output_base(&cache))
 }
 
 /// Runs what the job asks for, its command or its [`parts`]: how it ended, and how each part did.
@@ -217,7 +305,11 @@ async fn execute_in_target(spec: &mut Spec, dir: &Path, home: &Path, host: &Host
     let target = incremental::where_kept(spec, slot.as_deref());
     // Before the command and not after the report, which is when mek stops a slot's machine.
     if let Some(target) = &target {
-        prune(target, host);
+        prune(
+            target,
+            if incremental::is_release_check(&spec.argv) { incremental::MAX_RELEASE_STATE } else { incremental::MAX_STATE },
+            host,
+        );
     }
     if let Some(cache) = slot.as_deref().filter(|_| spec.function == "docs") {
         drop_docs(&cache.join("target"), host, mek);
@@ -238,10 +330,10 @@ fn empty(dirs: &[&Path]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Holds the incremental state in `target` under its limit; a failure is only logged.
-fn prune(target: &Path, host: &Host) {
+/// Holds the incremental state in `target` to `max` bytes; a failure is only logged.
+fn prune(target: &Path, max: u64, host: &Host) {
     host.end_job_processes();
-    match incremental::prune(target, incremental::MAX_STATE) {
+    match incremental::prune(target, max) {
         Ok(0) => {}
         Ok(bytes) => tracing::info!(bytes, "dropped the oldest incremental state"),
         Err(e) => tracing::warn!(error = %e, "pruning the incremental state"),
@@ -341,7 +433,12 @@ fn room_again(spec: &Spec, ran: &Ran, cache: &Path, host: &Host) -> Option<anyho
         return None;
     }
     host.end_job_processes();
-    let failed = room::Failed { said: if bazel { ran.bazel_out_of_room } else { ran.out_of_room }, bazel, lost_input: ran.lost_input };
+    let failed = room::Failed {
+        said: if bazel { ran.bazel_out_of_room } else { ran.out_of_room },
+        release_check: incremental::is_release_check(&spec.argv),
+        bazel,
+        lost_input: ran.lost_input,
+    };
     let made = room::drop_for_build(cache, failed, &mut || room::space(cache)).transpose()?;
     Some(made.map(|made| made.filled()))
 }
@@ -586,17 +683,29 @@ impl Mek {
 /// `job`; else, for a job that reads git (`Spec::git`), the commit fetched into `dir` with a `.git` of its own
 /// ([`checkout::git_source`]); else the tarball unpacked into `dir`. A slot's checkout that fails falls back to
 /// the next of these. A failure to fetch with git is an error, not a tarball without the `.git` the job needs: the
-/// report is `Broken`, which says nothing about the repository's tests.
-async fn source(spec: &Spec, dir: &Path, host: &Host) -> anyhow::Result<PathBuf> {
+/// report is `Broken`, which says nothing about the repository's tests. `moved` gets what a slot's checkout did, for a job of
+/// `kind` ([`slot::kind`]). `stop` can end the tarball's download.
+async fn source(
+    spec: &Spec,
+    dir: &Path,
+    host: &Host,
+    kind: &str,
+    moved: &mut Option<slot::Moved>,
+    stop: &beside::Stop,
+) -> anyhow::Result<PathBuf> {
     let Source::Tarball { url, token, commit } = &spec.source;
     let repo = checkout::github_repo(url);
     if let (Some(cache), Some((owner, name))) = (slot_for(spec).filter(|_| host.switches_user()), repo) {
-        let moved = {
+        let done = {
+            let kind = kind.to_owned();
             let (cache, owner, name, token, commit) = (cache.clone(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
-            tokio::task::spawn_blocking(move || checkout::checkout(&cache, &owner, &name, &token, &commit)).await?
+            tokio::task::spawn_blocking(move || checkout::checkout(&cache, &owner, &name, &token, &commit, &kind)).await?
         };
-        match moved.and_then(|src| host.give(&src).map(|()| src)) {
-            Ok(src) => return Ok(src),
+        match done.and_then(|(src, did)| host.give(&src).map(|()| (src, did))) {
+            Ok((src, did)) => {
+                *moved = Some(did);
+                return Ok(src);
+            }
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: another source instead"),
         }
     }
@@ -608,7 +717,7 @@ async fn source(spec: &Spec, dir: &Path, host: &Host) -> anyhow::Result<PathBuf>
             .await?
             .context("preparing git for the job failed (mek's own step, not the repository's tests)");
     }
-    fetch(&spec.source, dir).await?;
+    fetch(&spec.source, dir, stop).await?;
     Ok(dir.to_path_buf())
 }
 
@@ -617,7 +726,7 @@ fn tarball_headers(auth: HeaderValue) -> [(HeaderName, HeaderValue); 2] {
     [(header::AUTHORIZATION, auth), (header::USER_AGENT, HeaderValue::from_static("mek"))]
 }
 
-async fn fetch(source: &Source, dir: &Path) -> anyhow::Result<()> {
+async fn fetch(source: &Source, dir: &Path, stop: &beside::Stop) -> anyhow::Result<()> {
     let Source::Tarball { url, token, commit } = source;
     let http =
         HttpClient::new(ClientOptions { timeout: Duration::from_secs(300), max_body: Some(MAX_TARBALL), ..ClientOptions::default() })?;
@@ -630,11 +739,12 @@ async fn fetch(source: &Source, dir: &Path) -> anyhow::Result<()> {
         let to = r.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).context("a redirect with no location")?.to_owned();
         anyhow::ensure!(to.starts_with("https://"), "a redirect off https");
         let streamed = {
-            let (to, dir, commit) = (to.clone(), dir.to_path_buf(), commit.clone());
-            tokio::task::spawn_blocking(move || stream_tries(&to, &dir, &commit, CRAWLING_SECS)).await?
+            let (to, dir, commit, stop) = (to.clone(), dir.to_path_buf(), commit.clone(), stop.clone());
+            tokio::task::spawn_blocking(move || stream_tries(&to, &dir, &commit, CRAWLING_SECS, &stop)).await?
         };
         match streamed {
             Ok(()) => return Ok(()),
+            Err(e) if stop.stopped() => return Err(e),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "streaming the tarball failed: downloading it whole");
                 std::fs::remove_dir_all(dir).with_context(|| format!("emptying {}", dir.display()))?;
@@ -658,11 +768,11 @@ pub(super) const CRAWLING: u32 = 1_000_000;
 const STREAMS: u32 = 2;
 
 /// [`stream_unpack`], again from the start in an empty `dir` when a try fails or crawls.
-fn stream_tries(url: &str, dir: &Path, commit: &str, crawling_secs: u32) -> anyhow::Result<()> {
+fn stream_tries(url: &str, dir: &Path, commit: &str, crawling_secs: u32, stop: &beside::Stop) -> anyhow::Result<()> {
     let mut tried = 1;
     loop {
-        match stream_unpack(url, dir, commit, crawling_secs) {
-            Err(e) if tried < STREAMS => {
+        match stream_unpack(url, dir, commit, crawling_secs, stop) {
+            Err(e) if tried < STREAMS && !stop.stopped() => {
                 tracing::warn!(error = %format!("{e:#}"), tried, "streaming the tarball failed: again");
                 remove_any(dir)?;
                 tried += 1;
@@ -676,49 +786,49 @@ fn stream_tries(url: &str, dir: &Path, commit: &str, crawling_secs: u32) -> anyh
 /// its first directory. The link goes to curl on its standard input, not its arguments: codeload's link carries a
 /// token. At most [`MAX_TARBALL`] bytes, and not at a crawl ([`CRAWLING_SECS`]).
 #[expect(clippy::disallowed_methods, reason = "once per job: curl and tar move the source, which no library here streams")]
-fn stream_unpack(url: &str, dir: &Path, commit: &str, crawling_secs: u32) -> anyhow::Result<()> {
+fn stream_unpack(url: &str, dir: &Path, commit: &str, crawling_secs: u32, stop: &beside::Stop) -> anyhow::Result<()> {
     anyhow::ensure!(!url.contains(['"', '\\', '\n', '\r']), "a tarball link curl's config can't quote");
     std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
     anyhow::ensure!(std::fs::read_dir(dir)?.next().is_none(), "{} isn't empty", dir.display());
-    let mut curl = Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--max-time", "300", "--max-filesize"])
+    let mut curl = Command::new("curl");
+    curl.args(["--fail", "--silent", "--show-error", "--max-time", "300", "--max-filesize"])
         .arg(MAX_TARBALL.to_string())
         .args(["--connect-timeout", "10", "--speed-limit", &CRAWLING.to_string(), "--speed-time", &crawling_secs.to_string()])
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting curl")?;
+        .stderr(Stdio::piped());
+    let curl = stop.start(&mut curl).context("starting curl")?;
+    let (stdin, body, said) = {
+        let mut curl = mek_core::clock::lock(&curl);
+        (curl.stdin.take(), curl.stdout.take(), curl.stderr.take())
+    };
+    let fetched = fetching::listen(said);
     // The config is one line: curl reads it to the end before it starts, and the pipe holds it.
-    let config = curl
-        .stdin
-        .take()
+    let config = stdin
         .context("curl's stdin")
         .and_then(|mut stdin| stdin.write_all(format!("url = \"{url}\"\n").as_bytes()).context("giving curl the link"));
-    let body = curl.stdout.take().context("curl's stdout");
+    let body = body.context("curl's stdout");
     let tar = config.and(body).and_then(|body| {
-        Command::new("tar")
-            .args(["-xzf", "-", "--strip-components=1", "--no-same-owner", "-C"])
-            .arg(dir)
-            .stdin(body)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("starting tar")
+        let mut tar = Command::new("tar");
+        tar.args(["-xzf", "-", "--strip-components=1", "--no-same-owner", "-C"]).arg(dir);
+        stop.start(tar.stdin(body).stdout(Stdio::null()).stderr(Stdio::piped())).context("starting tar")
     });
     let tar = match tar {
         Ok(tar) => tar,
         Err(e) => {
+            let mut curl = mek_core::clock::lock(&curl);
             let _ = curl.kill();
             let _ = curl.wait();
             return Err(e);
         }
     };
-    let untarred = tar.wait_with_output()?;
-    let fetched = curl.wait_with_output()?;
-    anyhow::ensure!(fetched.status.success(), "curl failed: {}", String::from_utf8_lossy(&fetched.stderr).trim());
-    anyhow::ensure!(untarred.status.success(), "tar failed: {}", String::from_utf8_lossy(&untarred.stderr).trim());
+    let untarred = fetching::listen(mek_core::clock::lock(&tar).stderr.take());
+    // Their output to its end first: `stop` needs the lock a wait holds.
+    let (untarred, fetched) = (fetching::heard(untarred), fetching::heard(fetched));
+    let (tar, curl) = (mek_core::clock::lock(&tar).wait()?, mek_core::clock::lock(&curl).wait()?);
+    anyhow::ensure!(curl.success(), "curl failed: {fetched}");
+    anyhow::ensure!(tar.success(), "tar failed: {untarred}");
     tracing::info!(commit, "unpacked as it arrived");
     Ok(())
 }
@@ -753,7 +863,8 @@ async fn fetch_with_figures(spec: &Spec, dir: &Path, t: &Tools<'_>, cache: Optio
     let done = fetch_phase(spec, dir, t, phases).await;
     fetching::say(t, room::figures("after the fetch phase", cache)).await;
     match done {
-        Err(e) if room::is_full(cache) => {
+        // A handoff that failed has to say so first, for mek to run the call without one: its own text has the reason.
+        Err(e) if room::is_full(cache) && !e.to_string().starts_with(mek_machines::job::HANDOFF_FAILED) => {
             Err(e.context("the machine's disk filled during the fetch phase (mek's limit, not the repository's; the log has the figures)"))
         }
         done => done,
@@ -780,12 +891,17 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         make_private(t.scratch)?;
     }
     let restoring = Instant::now();
-    if let Some(cache) = fetch.cache.as_ref().filter(|c| c.clean) {
+    // A slot keeps a cargo home of its own, which every job but main's (`clean`) uses.
+    let cache = fetch.cache.as_ref().filter(|c| !c.crates || c.clean || job_cache().is_none());
+    if let Some(cache) = cache.filter(|c| c.clean) {
         drop_kept(cache, fetch, t).await?;
     }
-    let kept = fetch.cache.as_ref().map(|cache| kept(cache, t.home));
-    let restored = match (&fetch.cache, kept) {
-        (Some(cache), Some(Kept::Nothing)) => fetching::restore(cache, t).await?,
+    let kept = cache.map(|cache| kept(cache, t.home));
+    let restored = match (cache, kept) {
+        (Some(cache), Some(Kept::Nothing)) => match fetching::restore(cache, t).await? {
+            Some(_) if cache.crates && !check_crates(cache, dir, t).await? => None,
+            restored => restored,
+        },
         (Some(_), Some(Kept::This)) => {
             fetching::say(t, "mek job: this cache is on the slot's volume already: nothing restored\n".to_owned()).await;
             None
@@ -800,15 +916,16 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         }
         _ => None,
     };
-    phases.restore_ms = ms(restoring.elapsed());
+    phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
     let downloading = Instant::now();
     for d in &fetch.downloads {
         fetching::download(d, t).await.with_context(|| format!("downloading {}", d.to))?;
     }
-    if !fetch.downloads.is_empty() || restored.is_some() {
+    // Of crates also when none is restored: a level that broke leaves this program's directories in cargo's home.
+    if !fetch.downloads.is_empty() || restored.is_some() || cache.is_some_and(|c| c.crates) {
         t.host.give(t.home)?;
         // `chown -R` doesn't follow `~/.cache` where it links to a slot's volume: what the restore put there too.
-        if let Some(cache) = &fetch.cache {
+        if let Some(cache) = cache {
             for p in cache.paths.iter().filter(|p| mek_machines::fetch::inside(p)) {
                 let path = t.home.join(p);
                 if path.exists() {
@@ -823,8 +940,18 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         handoff::restore(h, t).await?;
         phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
     }
-    prepare(spec, dir, t.home, t.host, t.mek).await?;
-    if let Some(cache) = &fetch.cache {
+    let prepared = prepare(spec, dir, t.home, t.host, t.mek).await;
+    match prepared {
+        Err(why) if restored.is_some() && cache.is_some_and(|c| c.crates) => {
+            fetching::say(t, format!("mek job: {why:#}\nmek job: once more, without the restored crates\n")).await;
+            // All of cargo's home: what it unpacked from them, and the stamps that say the fetch is done.
+            t.host.end_job_processes();
+            remove_any(&t.home.join(".cargo"))?;
+            prepare(spec, dir, t.home, t.host, t.mek).await?;
+        }
+        prepared => prepared?,
+    }
+    if let Some(cache) = cache {
         let saving = Instant::now();
         let save = match kept {
             Some(Kept::This) => false,
@@ -833,12 +960,29 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
             _ => restored.is_none(),
         };
         if save {
-            fetching::save(cache, t).await;
+            fetching::save(cache, dir, t).await;
         }
         keep(cache, t.home);
         phases.save_ms = ms(saving.elapsed());
     }
     Ok(())
+}
+
+/// Checks what a restore brought, its crates against the `Cargo.lock` in `dir`, and says so; whether it is of use. When it
+/// can't be checked all of it goes, and the job downloads its own.
+async fn check_crates(cache: &mek_machines::fetch::Cache, dir: &Path, t: &Tools<'_>) -> anyhow::Result<bool> {
+    let checked = crates::tidy(t.home).and_then(|()| crates::keep_named(t.home, &dir.join("Cargo.lock")));
+    let line = match &checked {
+        Ok((stayed, went)) => format!("mek job: {stayed} restored crates are as Cargo.lock names them, {went} others removed\n"),
+        Err(why) => format!("mek job: the restored crates are of no use, so none is used: {why:#}\n"),
+    };
+    if checked.is_err() {
+        for p in cache.paths.iter().filter(|p| mek_machines::fetch::inside(p)) {
+            remove_any(&t.home.join(p))?;
+        }
+    }
+    fetching::say(t, line).await;
+    Ok(checked.is_ok())
 }
 
 /// Before a job that writes a level pull requests read ([`Cache::clean`](mek_machines::fetch::Cache)): the job gets
@@ -971,6 +1115,15 @@ async fn prepare(spec: &Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -
         anyhow::ensure!(ran.exit == Some(0), "preparing with `{}` failed: {ran:?}", argv.join(" "));
     }
     Ok(())
+}
+
+/// The longest argument the log shows whole. A pipeline's own `filter` is shorter; a split of the tests (#407) can be longer.
+const SHOWN: usize = 8 << 10;
+
+/// A command for the log.
+fn in_short(argv: &[String]) -> String {
+    let short = |a: &String| if a.len() > SHOWN { format!("({} bytes)", a.len()) } else { a.clone() };
+    argv.iter().map(short).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether a command's last log is sent when it ends, or left for what comes next.
@@ -1150,27 +1303,28 @@ impl Host {
 
     /// Readies a warm slot's cache on a machine where this runs as root (a Fly slot's volume, [`job_cache`]):
     /// room is made on the volume ([`room::make_room`]), the image's toolchains are copied in once, so a job
-    /// installs none, and the volume's root is given to `job`. A runner's slot does this itself. The line for the
-    /// job's log says what was dropped.
-    fn ready_cache(&self, cache: &Path, spec: &Spec) -> anyhow::Result<String> {
+    /// installs none, and the volume's root is given to `job`. A runner's slot does this itself. What was
+    /// dropped; `None` when nothing was measured.
+    fn ready_cache(&self, cache: &Path, spec: &Spec) -> anyhow::Result<Option<room::Made>> {
         // Gigabytes that a machine stopped in the middle of a restore may have left: gone before room is made, which would
         // drop a build for them. No job fails for it: a restore clears the directory again, and says so when it can't.
         let _ = remove_any(&cache.join(HOME_CACHE).join(fetching::RESTORING));
         if !self.switches_user() {
-            return Ok(String::new());
+            return Ok(None);
         }
         std::fs::create_dir_all(cache).with_context(|| format!("making {}", cache.display()))?;
         let works_in_home_cache = spec.fetch.cache.as_ref().is_some_and(|c| c.paths.iter().any(|p| p.starts_with(".cache")));
         let (need, bazel) = if spec.function == "bazel" { (room::BAZEL_FREE, room::BAZEL_BUILD) } else { (0, 0) };
         let (reads, build) = match (incremental::fills_target(&spec.argv), works_in_home_cache) {
+            // Nothing of another command's goes for the room it would like.
+            (true, _) if incremental::is_release_check(&spec.argv) => (room::Reads::Target, 0),
             (true, false) => (room::Reads::Target, room::BUILD_FREE),
             (true, true) => (room::Reads::TargetAndCache, room::BUILD_FREE),
             (false, true) => (room::Reads::Bazel, bazel),
             (false, false) => (room::Reads::Target, 0),
         };
         let made = room::make_room(cache, &room::ladder(reads), need, build, &mut || room::space(cache))?;
-        let note = made.map_or_default(|m| m.line());
-        let rustup = cache.join("rustup");
+        let rustup = cache.join(TOOLCHAINS);
         let seeded = match std::env::var_os("RUSTUP_HOME").map(PathBuf::from) {
             Some(image) if image.is_dir() && !rustup.exists() => {
                 copy_tree(&image, &rustup)?;
@@ -1185,7 +1339,7 @@ impl Host {
         if !owned_by_job(cache) {
             chown_one(cache)?;
         }
-        Ok(note)
+        Ok(made)
     }
 
     /// Gives the job's directory to the `job` user, once the source is in it.
@@ -1200,6 +1354,9 @@ impl Host {
         Ok(())
     }
 }
+
+/// The directory on a slot's volume that is the job's `RUSTUP_HOME`.
+const TOOLCHAINS: &str = "rustup";
 
 /// The directory on a slot's volume that is the job's `~/.cache` ([`Host::keep_home_cache`]).
 const HOME_CACHE: &str = "home-cache";
@@ -1280,7 +1437,7 @@ fn environment(spec_env: &BTreeMap<String, String>, home: &Path, cache: Option<&
         let bin = cache.join("cargo/bin").display().to_string();
         env.push(("CARGO_HOME".to_owned(), cache.join("cargo").display().to_string()));
         env.push(("CARGO_TARGET_DIR".to_owned(), cache.join("target").display().to_string()));
-        env.push(("RUSTUP_HOME".to_owned(), cache.join("rustup").display().to_string()));
+        env.push(("RUSTUP_HOME".to_owned(), cache.join(TOOLCHAINS).display().to_string()));
         env.push(("PATH".to_owned(), path.map_or_else(|| bin.clone(), |p| format!("{bin}:{p}"))));
     } else {
         env.push(("CARGO_HOME".to_owned(), home.join(".cargo").display().to_string()));
@@ -1504,7 +1661,7 @@ async fn run_logged(
         bazel_out_of_room: bazel::out_of_room(exit, &said),
         lost_input: bazel::lost_input(exit, &said),
     };
-    let line = format!("mek job: `{}` took {:.2} s\n", shown.join(" "), began.elapsed().as_secs_f64());
+    let line = format!("mek job: `{}` took {:.2} s\n", in_short(shown), began.elapsed().as_secs_f64());
     mek_core::clock::lock(&log).extend_from_slice(line.as_bytes());
     if flush == Flush::Later {
         // The next command's log, or the report, sends it: one round trip to mek fewer between commands. A piece
@@ -2031,7 +2188,7 @@ mod tests {
         assert!(out.status.success());
         let (url, served) = crawls_once(out.stdout);
         let dir = scratch.path().join("work");
-        stream_tries(&url, &dir, "abc", 1).expect("the second connection");
+        stream_tries(&url, &dir, "abc", 1, &beside::Stop::default()).expect("the second connection");
         assert_eq!(std::fs::read_to_string(dir.join("a.rs")).expect("read"), "fn main() {}");
         served.join().expect("both connections were used");
     }
@@ -2048,11 +2205,20 @@ mod tests {
         assert!(status.success());
         let url = format!("file://{}", tarball.display());
         let dir = scratch.path().join("work");
-        stream_unpack(&url, &dir, "abc", CRAWLING_SECS).expect("stream");
+        stream_unpack(&url, &dir, "abc", CRAWLING_SECS, &beside::Stop::default()).expect("stream");
         assert_eq!(std::fs::read_to_string(dir.join("crates/a.rs")).expect("read"), "fn main() {}");
-        assert!(stream_unpack(&url, &dir, "abc", CRAWLING_SECS).is_err(), "a second unpack into a full dir is refused");
+        assert!(
+            stream_unpack(&url, &dir, "abc", CRAWLING_SECS, &beside::Stop::default()).is_err(),
+            "a second unpack into a full dir is refused"
+        );
         let missing = format!("file://{}", scratch.path().join("missing.tgz").display());
-        assert!(stream_unpack(&missing, &scratch.path().join("other"), "abc", CRAWLING_SECS).is_err(), "curl's failure is the answer");
-        assert!(stream_unpack("https://x/\"y", &scratch.path().join("q"), "abc", CRAWLING_SECS).is_err(), "a link with a quote is refused");
+        assert!(
+            stream_unpack(&missing, &scratch.path().join("other"), "abc", CRAWLING_SECS, &beside::Stop::default()).is_err(),
+            "curl's failure is the answer"
+        );
+        assert!(
+            stream_unpack("https://x/\"y", &scratch.path().join("q"), "abc", CRAWLING_SECS, &beside::Stop::default()).is_err(),
+            "a link with a quote is refused"
+        );
     }
 }

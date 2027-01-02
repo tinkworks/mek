@@ -5,22 +5,22 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | What | Where |
 | --- | --- |
 | App | Fly app `mek`, <https://mek.fly.dev>, one `shared-cpu-1x` machine with 1 GB in `iad`, always running ([fly.toml](../fly.toml)) |
-| Image | [ci/Dockerfile](../ci/Dockerfile) with the `postgres` feature, built on Fly's builder |
+| Image | [ci/Dockerfile](../ci/Dockerfile) with the `postgres` feature, put together on Fly's builder from the `mek` that the deploy job compiled ([below](#how-long-a-deploy-takes)) |
 | Machine image | [ci/machine/Dockerfile](../ci/machine/Dockerfile): what `mek job` runs a job on ([machines.md](machines.md)); built on Fly's builder by each deploy and pushed to the app's registry as `machine-<commit>` |
 | Database | Neon Postgres in AWS us-east-1, next to `iad`. No Fly Postgres |
 | Git mirrors | bare repositories under `MEK_GIT_DIR` on the machine's own disk, a cache of [what is kept in object storage](#the-mirrors-in-object-storage) (`MEK_GIT_BUCKET`) ([below](#git-mirrors)); no volume |
-| Health | Fly asks `/healthz` every 15 s. It answers without asking the database |
+| Health | Fly asks `/healthz` every 15 s. It answers without asking the database; [503 while it warms up](#handover) |
 | Deploys | [deploy.yml](../.github/workflows/deploy.yml), after CI passes on a push to main |
 
 ## What a stranger can reach
 
 | Address | What | Who |
 | --- | --- | --- |
-| `https://mek.fly.dev/` | a static page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
+| `https://mek.fly.dev/` | leads to the app under `/app/`; without the app, a page that says what this is | anyone; only an admin signed in through Cloudflare Access once it is configured ([access.md](access.md)) |
 | `/admin/`, `/app/`, `/limits/`, `/runs/` | who is signed in; the app; each tenant's monthly limit and spending; mek's newest runs with their jobs, times and, for a job a machine ran, where its time went | only an admin signed in through Cloudflare Access; `/admin/`, `/limits/` and `/runs/` are a 404 without it ([access.md](access.md)) |
 | `/auth/github/*`, `/api/app/github*` | signing an admin in to GitHub to act as themselves ([access.md](access.md#acting-as-yourself-on-github)); a 404 before Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET` are set | only an admin signed in through Cloudflare Access |
 | `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, stack landings, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
-| `/api/app/repositories/*/issues*` | mek's copy of a configured repository's [issues](#the-apps-issues) | only an admin signed in through Cloudflare Access; a 404 before Access and the GitHub App are set up |
+| `/api/app/repositories/*/issues*`, `/api/app/repositories/*/milestones*` | mek's copy of a configured repository's [issues](#the-apps-issues), and its milestones from GitHub | only an admin signed in through Cloudflare Access; a 404 before Access and the GitHub App are set up |
 | `/account`, `/api/account` | people's [accounts](accounts.md): the pages and their API; a 404 before `MEK_ACCOUNTS` is set | only an admin signed in through Cloudflare Access, a 403 otherwise; anyone with `MEK_ACCOUNTS=open` |
 | `https://mek.fly.dev/healthz` | `{"status":"ok"}` | anyone |
 | `https://mek.fly.dev/github/webhook` | takes a delivery, once [the GitHub App](#the-first-check) is set up; a 404 before | whoever has the webhook secret: GitHub. Others get a 401 |
@@ -31,6 +31,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/api/owners/*/limits` | a tenant's [monthly limits](#monthly-limits) and spending; a 404 before `MEK_API_TOKENS` is set | a person whose token has `maintain` or `admin` in that tenant; changing needs `admin`. Never an agent. Others get a 401 or 403 that names no amount |
 | `https://mek.fly.dev/api/repos/*/agents/*` | claims, verdicts, reviews and events of agents ([mek-agents](../crates/mek-agents/README.md)) for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant: a person, or an agent with `agents:read`; posting needs `write` or `agents:write`. Others get a 401 or a 403 |
 | `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for 30 days, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers only `received`. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
+| `https://mek.fly.dev/*/*.git/*` | [`git clone` and `git fetch`](#clone-and-fetch) of a repository of `MEK_GITHUB_REPOSITORIES`, never a push; a 404 before `MEK_API_TOKENS` and `MEK_GIT_DIR` are set | a person with a role in the repository's tenant. Others get a 401, the same for every repository, public and unknown ones too; another tenant's token gets the 404 of an unknown one, an agent's a 403 |
 | port 9091: `/metrics`, `/readyz`, `/mirrors` | request counts and latency, push-to-verdict timing; database probe; the git mirrors' state | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
 | port 9091: `POST /jobs/ping` | adds a `ping` job, deduped per message per minute; only with `MEK_JOBS` | the same |
 
@@ -56,6 +57,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_GROTZ_ROOT` | the one secret every tenant's grotz key comes from (32 printable characters or more; no default). A tenant's grotz is its `grotz` setting, the name of a `grotz-*` app in mek's own Fly organization, and its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex, derived when needed and never stored, logged or returned ([machines.md](machines.md#the-remote-cache), [settings.md](settings.md)). Changing it changes every tenant's key: set the new value on each tenant's app too (`GROTZ_KEY` there), so rotate by bumping `v1` or by a planned reset, never by accident | tenants' grotz is off (a tenant that has one gets no remote cache, never the shared one); `mek serve` starts and the boot log names `MEK_GROTZ_ROOT` |
 | `GROTZ_APP`, `GROTZ_KEY` | the fallback grotz, for repositories whose tenant has none: `bazel()`'s remote cache at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | those repositories' `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
 | `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)) and [the logs](#logs); the key's secret is a secret, no default | every `bazel()` job downloads everything, and Postgres keeps the logs; the boot log names the first missing variable |
+| `MEK_CRATE_CACHE` | the repositories, `owner/name` separated by commas, whose crates and git dependencies are kept in the `MEK_CACHE_*` bucket ([machines.md](machines.md#crates-and-git-dependencies)); a trial, and what ends it is there; not a secret; needs that bucket | every clean machine downloads them; a malformed one is logged and counts as unset |
 | `MEK_GIT_BUCKET`, and optionally `MEK_GIT_ENDPOINT`, `MEK_GIT_KEY_ID`, `MEK_GIT_SECRET`, `MEK_GIT_REGION` | a bucket of the [git mirrors'](#the-mirrors-in-object-storage) own; each of the last four defaults to its `MEK_CACHE_*` value (the region, then, to `auto`); the secret is a secret, no default. Needs `MEK_GIT_DIR` and `DATABASE_URL` | the mirrors are on the machine's own disk only, and each deploy fetches them from GitHub again; the boot log names the first missing or malformed variable |
 | `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN` | the Fly app machines start in, and a token that may create machines there (a secret, no default) | no machines start; the boot log names the missing variable |
 | `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked against the owner's box limit every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
@@ -73,8 +75,9 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD`, `MEK_ADMIN_EMAILS` | Cloudflare Access in front of the pages ([access.md](access.md)) | the pages are public, `/admin/` is off, and the boot log says so |
 | `MEK_GITHUB_ACTIONS_CLIENT_ID`, `MEK_GITHUB_ACTIONS_CLIENT_SECRET` | the client id and secret of the second GitHub App, which only acts as people ([access.md](access.md#acting-as-yourself-on-github)); the secret has no default, and changing it ends every sign-in. Needs `MEK_ACCESS_*` and an `https://` `MEK_PUBLIC_URL` | signing in to GitHub is off; the boot log names the missing variable |
 | `MEK_ACCOUNTS_KEY` | seals authenticator apps' secrets ([accounts.md](accounts.md)): 32 random bytes in base64 (`openssl rand -base64 32`); a secret, no default. Changing it turns off every account's two-factor in effect, so keep it | two-factor can't be turned on, and an account that has it can't finish signing in; the boot log names `MEK_ACCOUNTS_KEY` |
+| `MEK_BREACH_CHECK` | `off` stops asking Have I Been Pwned whether a new password is in a known breach ([accounts.md](accounts.md#how-it-is-kept-safe)); not a secret | new passwords are checked |
 | `MEK_MAIL_ACCOUNT_ID`, `MEK_MAIL_TOKEN`, `MEK_MAIL_FROM` | mail to people through Cloudflare Email ([accounts.md](accounts.md#mail)): the Cloudflare account's id, an API token that may send email (a secret, no default), and the sender, an address on a domain onboarded in Email Service | no mail: no address can be verified and no password reset; the boot log names the missing variable |
-| `MEK_PUBLIC_URL` | the `https://` address the mailed links lead to and passkeys are bound to; not a secret. Changing its host makes every passkey stop working | on Fly, `https://<app>.fly.dev`; elsewhere no mail and no passkeys. `fly.toml` sets `https://mekkee.com` |
+| `MEK_PUBLIC_URL` | the `https://` address that a check's link and the mailed links lead to and passkeys are bound to; not a secret. Changing its host makes every passkey stop working | on Fly, `https://<app>.fly.dev`; elsewhere no mail, no passkeys and no link to the run in a check (which also needs the app, `MEK_APP_DIR`, and an address without a path). `fly.toml` sets `https://mekkee.com` |
 | `MEK_MACHINE_URL` | the `https://` address machines and runners fetch a job's spec from and send its log and report to; not a secret. Not the public address behind Cloudflare Access, which answers them with a 302 to its sign-in | the Fly app's own address, else `MEK_PUBLIC_URL` |
 | `MEK_PROVENANCE_ORIGIN` | the log's name, in every checkpoint it signs | `mek` |
 
@@ -89,7 +92,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 ## Handover
 
 While a deploy has a new machine serving beside the old one, one row of the database (`mek_holder`) says which
-of the two acts. The new one listens, passes `/healthz` and queues deliveries at once, and starts the GitHub worker,
+of the two acts. The new one listens and queues deliveries at once, and starts the GitHub worker,
 the machines' reconcile and prewarm, box runs (a 503 until then) and background jobs only once the old one has released:
 after `SIGTERM`, when its worker, machine dispatch and jobs have stopped writing. Without a database there is no row
 and no wait.
@@ -105,14 +108,31 @@ and no wait.
 - **A version from before the handover never writes the row.** A new machine beside it takes at once and both act,
   so this has to be live before the deploy strategy changes, and again after a rollback past it.
 - A `mek job` asks for its seat and spec for up to 3 minutes, as it does for its report.
+- Once the old one has drained its connections it refuses what a job's machine still sends, as for an unknown job. The
+  machine keeps it and sends it to the new one. A report it took before that it still has 2 s to store.
+
+A job's log goes on over a handover (#415). The old one keeps what it has of each job without a report in `mek_job_log`,
+whole, for at most 3 s and the shortest first, and the new one takes it over before it resumes a run, for at
+most 5 s. A new one that stops before a run asks for its job hands that job's log on. A log isn't masked before the job's end, so it is stored encrypted, under a key made from `MEK_MACHINE_SECRET`,
+and the new one deletes the rows as it reads them. After a crash, or when the database fails, the log begins with the
+first whole line that came after; the job still goes on.
 
 A box run goes on over a handover: once nothing reaches the old one's routes it stores the runs' logs, for at most 3 s and
 before it releases, and the new one goes on with them when it holds ([boxes.md](boxes.md#over-a-deploy)). In those 3 s each
 run has 1.5 s for masking, then 0.75 s to reach [the logs' bucket](#logs), side by side; a log that isn't there by then goes
 to Postgres in the rest.
 
-Before it asks to hold, a new machine fills its git mirrors from object storage, for at most 3 minutes, when
-[they are kept there](#the-mirrors-in-object-storage): that writes only its own disk.
+Before it asks to hold, a new machine fills its git mirrors from object storage, for at most 75 s, when
+[they are kept there](#the-mirrors-in-object-storage): that writes only its own disk. Until then its `/healthz` says
+`warming` with a 503 if another machine holds, so Fly keeps the old one, which goes on acting. Once the new one is healthy
+Fly still takes 20 s to stop the old one (10 s before it stops sending it requests, 10 s more before `SIGTERM`), and what
+the new one gets in that time waits in its queue.
+
+- Before this, `/healthz` passed at once, and nobody acted from the old one's end until the mirrors were filled: 35 s in
+  the deploy of 2027-01-01 23:31 UTC (`fly logs`: released 23:32:11, holds 23:32:46; the fill took 56 s), and a pull
+  request's check waited 52 s in the queue after the one at 22:59.
+- A machine that restarts, or one that finds no holder, is healthy at once: no other could take its requests. A new machine
+  beside a holder that crashed refuses them for those 75 s at most, and asks GitHub for them again once it holds.
 
 ## Settings
 
@@ -268,7 +288,7 @@ Actions are limited to chosen ones, allow `superfly/flyctl-actions`, `tinkworks/
 mek can post one check, `mek / Cargo.lock`, on the pull requests of the repositories in
 `MEK_GITHUB_REPOSITORIES` that are for the default branch. At deploy that is the repository variable
 of the same name (`fly.toml`'s value is tinkworks' default). It does that as a GitHub App, which needs
-three secrets. Without them `/github/webhook` is a 404 and everything else works. The same if one of them
+three secrets. Without them `/github/webhook` is a 404, a warning in the log says so, and everything else works. The same if one of them
 is missing or malformed; then the log also has an error, "the GitHub App is off", with the variable's name
 and never its value.
 
@@ -296,12 +316,25 @@ The App has these permissions and one event, `Pull request`:
 | Pull requests | read | the event, and whether the pull request is open and at which commit |
 
 GitHub adds Metadata, read, to every App. mek asks for each token with exactly these, for one repository.
-`actions()` in a pipeline asks for the same token as the bisect, Actions write and Contents read, to start a workflow and read its run; until the App may write to Actions, its job has no answer and says so. Writing to Actions comes with the step that starts `ci.yml`: the bisect of a red main (#40) asks for a
-token of its own, with Actions write and Contents read, and nothing calls it until the App may write to
-Actions and `ci.yml` takes `job`, `ref` and `test` inputs. Writing to Issues comes with the issue for a red
-main (#41): its report asks for a token of its own, with Actions read, Issues write and Pull requests read,
-and nothing calls it until the owner grants the App Issues write. It makes the label `mek: red main` if the
-repository lacks it, and lists only the open issues with that label its bot opened.
+`actions()` in a pipeline asks for the same token as the bisect, Actions write and Contents read, to start a workflow and read its run; where the App may not write to Actions, its job has no answer and says so.
+
+The bisect of a red main (#40) starts by itself when a push's run of `ci.yml` on the default branch ends red. It starts
+`ci.yml` at the middle merge since the last green run, for the first job that failed, and goes on at each
+`workflow_run` event that ends one of its runs. The answer is a neutral check, `mek: red main`, on the red run's commit.
+mek stores nothing of it: the runs' names say what was tested. A repository opts in with four `workflow_dispatch`
+inputs (`bisect`, `job`, `ref`, `test`) and the `run-name` of this repository's `ci.yml`; `job` is the job's name as
+GitHub shows it, and a choice, so that GitHub refuses one the workflow doesn't have. Without them GitHub refuses the start, and mek's log says so once for each red run. What it can't
+tell: a job that fails at an older merge for another reason (a broken download) counts as failed there.
+
+Once the bisect names a merge, or when main was never green, mek opens an issue (#41): the run and its failed job (each of
+up to four failed jobs of that name, as the halves of `rust` are), the
+merge and its pull request, the bisect's runs and the part of the job's log around the error, masked and with no
+mention in it. One issue stays main's until a run passes: each later red run is a comment there, also if the issue was
+closed. Nothing is opened when the results disagree, or when main passed meanwhile. The report asks for a token of its
+own, with Actions read, Issues write and Pull requests read. Where the installation hasn't accepted Issues write,
+GitHub refuses it: mek's log has one warning for each red run, and the check is posted as before. It makes the label
+`mek: red main` if the repository lacks it, and lists only the issues with that label its bot opened. mek never closes
+the issue.
 
 Watching main's Actions runs (milestone 2, #39) needs more, which the owner added by hand in the App's
 settings on 2026-12-15 and accepted on the organization's installation — mek must not ask for them until
@@ -348,11 +381,35 @@ costs nothing. The machine answers a group makes are its own (`group/<number>` i
 reads them, main's included. A group of several, a pull request pushed to or closed since, one that mek or
 GitHub can't say anything of, or code other than the pull request passed with (main moved on since its last run)
 is not known: no machine, and each machine job in it has no answer, so `mek` is red and the group fails unless every
-answer is reused. Naming the members of a group of several is still to be built. Nothing of this runs while the
+answer is reused. Naming every member of a group of several is still to be built; who broke one is named (below). Nothing of this runs while the
 merge queue is off. A deploy that rolls back leaves `group/<number>` runs in the database, as the migrations' rule
 allows for a scope the mek before doesn't know: it reports such a run when it takes runs over and leaves it, and
 never writes to it. But its runs page and `Store::recent` fail while one is among the newest runs, until newer runs
 push it out (measured by no test: the mek before isn't in this repository).
+
+**A red group of several says what broke it** (#423). The verdict is posted red at once. Then mek judges parts of the group,
+the commits the queue made on the way to the group's own, and halves what is in doubt until one commit is left: the job
+passed on the part before it and fails with it, twice, the second time with no earlier answer reused. The verdict is
+posted again with that at the top, and where GitHub says whose commit it is, that pull request's newest commit gets a grey
+check, `mek: merge queue`. Nothing is posted on the parts.
+
+- Nothing is named when the job fails on the queue's base too (main is red by itself), has no answer on a part, doesn't
+  fail the second time, or the split takes over 5 minutes. A part gets no machine, as no group of several does, so only a
+  job that needs none, or whose answer is reused, can name. A file that mek can't read is no answer, never a failure.
+- Each part is judged as if it changed what the whole group does, so that `plan` asks for the same jobs.
+- A pull request is named only by GitHub's own data: a merge commit's second parent is the newest commit of one open pull
+  request for the default branch, or the commit is the group's own, whose pull request the `merge_group` event names. The
+  message isn't asked, as its author can have written it. So where the queue squashes or rebases, a commit in the middle of
+  the group is named alone; GitHub's list of the queue's entries would say whose it is, and isn't read yet. In a queue that
+  rebases, a commit can also be a part of a pull request that a later commit of it mends.
+- If mek stops in the middle, or GitHub keeps failing, the group stays red with nothing named, and a delivery sent again
+  doesn't start the split again.
+
+**Other queues** go behind the same interface, `MergeQueue` in `crates/mek-github/src/group/queues.rs`: which delivery
+is a candidate of the queue's, what it was made on and whose pull requests it holds, where the answer is posted, and how
+a pull request is taken out. Plugins are mek's own code. Besides `merge_group`, a push of a branch other than the default
+one, and a pull request that a bot opened from a branch of the repository itself, are offered to each queue. GitHub's is
+the only one so far, and it takes neither. Nothing calls for a pull request to be taken out yet (#427).
 
 Recording an organization's first owner (#481) needs one more, which the owner adds in the App's settings. It
 can be added at any time, because no other token asks for it: the only request that does asks for a token of
@@ -451,12 +508,19 @@ from `MEK_DAEMON_TOKEN` only, never a flag.
   authenticated write, changes older than 24 hours are pruned with the blobs they leave unreferenced.
   Nothing asks the database on a timer while idle, so these numbers are enforced on the daemon's own
   writes.
-- **What a manifest records.** The base commit (`HEAD`), the branch or detached `ref`, a worktree id
+- **What a manifest records.** The base commit (the newest one the remote has, else `HEAD`), the branch or detached `ref`, a worktree id
   that is a SHA-256 of the canonical path (never the path itself), `redacted` (a change the user
   reviewed and redacted, sent with `--send-redacted`), each changed tracked path with its action, git
   mode and blob hash, and tracked files left out with a reason. The daemon verifies the base is a
-  commit in the repository (`git cat-file -e`); the server validates the manifest's shape. Matching
-  the base against GitHub and running the pipeline on the files is slice 2 (#45).
+  commit in the repository (`git cat-file -e`); the server validates the manifest's shape.
+- **What it starts (#45).** When the App acts on the repository, mek keeps a git mirror of it and the change left no
+  file out, the answer says `"checking": true` and the pipeline runs on the files
+  ([design.md](design.md#work-that-isnt-pushed)). The commits it makes are in `.unpushed/` under the mirrors' root,
+  apart from the mirror, and are deleted when the run ends. A deploy that rolls back leaves `unpushed/<number>` runs in
+  the database, with the same cost as `group/<number>`: the mek before can't list the newest runs while one is among
+  them, and `POST /daemon/local/*`, which looks a repository up in that list, fails as long.
+  The files of a change may have 32 MiB together, each file counted, also when several have the same content; over it
+  nothing runs before the push.
 - **Scanning and quarantine (#68).** After the token and the limits, before storing, the server scans
   every blob's bytes and the raw manifest JSON (so a secret in a path string or the ref counts too)
   with `erk-scan`. Clean content is stored exactly as above. A finding stores nothing of it: the blob
@@ -502,7 +566,7 @@ share its rate limit.
 
 ## Answers from the owner's machine
 
-`mek check` (not built yet) will send each job it ran on the owner's machine to `POST /daemon/local/{owner}/{repo}/pulls/{number}`, as
+`mek check --pr N` ([cli.md](cli.md#mek-check)) sends each job that passed on the owner's machine to `POST /daemon/local/{owner}/{repo}/pulls/{number}`, as
 a reseetz check receipt ([its format](https://github.com/tinkworks/reseetz/blob/main/docs/check-receipt.md)). The route
 is off unless `MEK_DAEMON_TOKEN`, `MEK_LOCAL_SIGNERS` and `DATABASE_URL` are set, and asks for the daemon token and
 shares its rate limit. Before anything is stored: the receipt's size (1 KiB at most), its strict format and
@@ -512,6 +576,10 @@ repository and the inputs, not the pull request, so the sender signs that too: t
 Ed25519 signature, as 128 hex digits, over `mek-local-pull/1`, a zero byte, the pull request's number as 8 bytes
 (highest first) and the SHA-256 of the receipt's bytes (`mek_server::local::pull_message`). Without it, or with another
 pull request's, the answer is a 422 and nothing is kept. Receipts and signatures are kept in `mek_run_local`.
+
+`GET /daemon/local/{owner}/{repo}/keys/{key}`, with the same token, rate limit and conditions to be there, is asked first. It
+says whether the public key is listed, whether mek has a run of the repository, its `trust` and `packages` settings, and
+what this mek's tools come from (`mek_server::local::Terms`).
 
 An answer that a mek before the signature kept answers no new job; its signer can send the same receipt again with the
 header. After a rollback to such a mek, it ignores the header and takes receipts as it did, and what it keeps then
@@ -549,6 +617,10 @@ minute for a repository, by a token that may read issues and nothing else, under
 the installation hasn't accepted the App's "Issues" permission, or GitHub can't be read, they answer what is kept, and
 `sync.problem` says why: `issues_refused`, `github_budget_low` or `github_unread`. Issues of a private repository are
 kept too, with everything a stranger wrote in them, unmasked.
+
+`/api/app/repositories/{owner}/{repo}/milestones` and `milestones/{number}` read GitHub as they are asked, as the pull
+requests above do, with the same token as the issues; nothing of them is stored. Without the permission they are a 503
+`issues_refused`.
 
 ## Logs
 
@@ -609,8 +681,38 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
   default branch's push named. It is kept in memory since the start, where every mirror is fetched, and asks the database nothing.
   `mek_mirrors_behind` counts the repositories whose mirror isn't known to be current (all of them for a moment after a start) and
   `mek_mirror_fetches_failed_total` the tries that failed, retries included.
+  `mek repo view -R OWNER/NAME` says the same of one repository to a person with a token of `MEK_API_TOKENS`, but for why a
+  fetch failed, which is in the log.
+- **Failing.** A fetch that fails after its retries, for want of a token too, is one failure in a row. At 3 the
+  repository's mirror is `failing`: mek logs the error `the git mirror is failing`, `mek_mirrors_failing` counts it, and
+  the app's list of repositories says so until a fetch succeeds. There is no inbox on mek's server to put it in yet.
+- **Runs that did without it.** A run that read from GitHub's API although mek keeps mirrors says why at the top of its
+  check and of its page in the app.
 - **Room.** After a fetch that leaves the disk at least 80% full, mek logs the warning `the git mirrors' disk is filling up`.
   The disk is the machine's own, so there is no volume to extend: serve fewer repositories, or give the machine more room in `fly.toml`.
+
+### Clone and fetch
+
+With `MEK_API_TOKENS` set, mek serves the mirrors to git (#185), read-only and in protocol v2, git's default since 2.26:
+
+```sh
+git clone https://mek.fly.dev/tinkworks/mek.git   # any user name; the password is your token of mek
+```
+
+- **Who.** A person whose token has any role in the tenant; not an agent yet. Every clone needs a token, a public
+  repository's too: mek doesn't know which ones are public.
+- **What.** What the mirror's branches and tags reach, as of its last fetch. An object can be asked for by id while one of them
+  reaches it, and not after: the commits of a deleted or force-pushed branch and the merge commits mek fetches for pull
+  requests stay in the mirror and in object storage, and are refused as unknown ids are (git alone would serve them in
+  protocol v2). Each request is checked for this before git sees it (`crates/mek-git/src/serve/admit.rs`): a clone or a fetch
+  of branches costs nothing more, a commit by id a walk of the commits, a file by id, as the checkout of a partial clone asks
+  for, a walk of the objects until it is found. Shallow clones, `--filter=blob:none`, `blob:limit=<n>` and `tree:0` work; git refuses other filters. A mirror that
+  isn't filled yet is a 503.
+- **Limits** (`crates/mek-server/src/git_http.rs`): 3 requests run git at once and the next waits 3 s, then gets a 503;
+  a request has at most 4 MiB, zipped or not; an answer has at most 2 GiB and 10 minutes, and ends when either side is silent
+  for 30 s; the check has 30 s before that. git makes a pack with one thread and small buffers. A stop cuts off a clone that outlasts the 10 s mek drains for.
+- **The log** says `served git` with the repository, the bytes and the milliseconds of each answer, and of its check (`check_ms`).
+- **The address.** With Cloudflare Access in front of the whole domain, git can't sign in there: use `https://mek.fly.dev`.
 
 ### The mirrors in object storage
 
@@ -638,7 +740,7 @@ So each full repack leaves the packs before it behind, and storage grows by abou
 **Filling** a mirror: the machine downloads the row's packs it lacks, checks each one's length and SHA-256,
 indexes it, checks that everything the refs reach is there, then moves the refs. A mirror that wasn't there is
 built beside its place and renamed into it, so a half-filled one is never read. A machine does this at start,
-before it takes over ([Handover](#handover)), while the one before still serves; after 3 minutes it takes over
+before it takes over ([Handover](#handover)), while the one before still serves; after 75 s it takes over
 anyway and the rest goes on. A pack that is missing or wrong is logged as a warning, the repository is
 fetched from GitHub, and all its packs are published anew.
 
@@ -681,7 +783,7 @@ A pull request, from a fork or not, can't deploy or read the token: CI has no se
 runs only after a push to this repository's main, and the `production` environment refuses every
 other branch. An e2e test keeps the first two true.
 
-To roll back, re-run the Deploy run of the last good commit: it deploys that commit again. The
+To roll back, re-run the Deploy run of the last good commit, which its name gives: it deploys that commit again. The
 next merge to main deploys forward. Migrations are not rolled back, so a migration must leave the
 previous version working. A commit from before blue/green mounts the volume `mek_git`: keep that volume, or the
 rollback has nothing to mount. Such a rollback stops the running machine before it starts the next, so it has
@@ -691,6 +793,87 @@ know the `grotz` setting, so after a rollback to it a tenant with a grotz builds
 The same for `packages`: a version that doesn't know the setting, or a package it names, lets that repository's jobs see
 every package its image has.
 
+### How long a deploy takes
+
+Fly's builder is a `shared-cpu-8x` machine. Such a machine may use 6.25% of its vCPUs' time, half a core here, and more
+only from a [balance](https://docs.fly.io/machines/cpu-performance) that grows while it idles. One deploy used
+the balance up, and the next ones, each starting as the one before ended, had half a core. Measured on 2027-01-01 (UTC) from
+the deploy runs' step times (`gh api repos/tinkworks/mek/actions/runs/<run>/jobs`) and logs (`gh run view <run> --log`):
+
+| Run | Started | "Machine image" | "Deploy" | Web app | The crate `mek` alone, for the machines |
+| --- | --- | --- | --- | --- | --- |
+| 53162926612 | 16:03 | 102 s | 1,065 s | built | 35 s |
+| 53166749569 | 16:34 | 127 s | 569 s | reused | 40 s |
+| 53167723609 | 16:46 | 527 s | 721 s | reused | 321 s |
+| 53170105370 | 17:07 | 562 s | 1,358 s | built | 328 s |
+| 53173051569 | 17:39 | 660 s | 799 s | reused | 324 s |
+| 53177547217 | 18:04 | 758 s | 1,578 s | built | 311 s |
+| 53182330919 | 18:43 | 679 s | 1,550 s | built | 323 s |
+
+That the balance was empty is read from these times; Fly's own metric for it (`fly_instance_cpu_throttle`) wasn't.
+All but about 70 s of "Deploy" was the image: blue/green took 45 s and `watch-public.sh` watches for 20 s more.
+
+So a deploy asks little of that builder:
+
+- **mek is compiled once, on GitHub's runner** (`scripts/ci/build-mek.sh`), where it was compiled twice on the builder,
+  once for each image. With nothing cached that
+  took 4 min 8 s on `ubuntu-latest` (4 vCPUs) at 916e314, and 2 min 30 s over the target directory of 25 merges before
+  (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). It starts from
+  [the dependencies that an earlier deploy compiled](#the-dependencies-a-deploy-keeps). The compiler runs in a container that has the source read-only and nothing else of the job, because a
+  dependency's build script must not reach the deploy token. When this build fails, the run says so
+  in a warning, and the builder compiles mek as before, and once: the two Dockerfiles' `build` stages are the same.
+- **The web app is built only when it changed** ([below](#the-web-apps-build)). It is still built on Fly's builder, and is now
+  most of what that does.
+
+### The dependencies a deploy keeps
+
+A deploy that had to compile mek's dependencies keeps them for the next ones, as an artifact of its own run called
+`mek-deps-<hash>`. The hash is of every crate from outside with its checksum, what the root `Cargo.toml` asks of
+them, the profiles, `.cargo/config.toml`, the image's name and fly.toml's build arguments (`scripts/ci/build-mek.sh key`). Of the 40 merges
+before 5427deb1 (2027-01-01), 2 changed the crates or what is asked of them.
+
+What is kept is linked into the mek that is deployed: whoever can write it controls the deployed server and all that the
+server can read, and nothing in the repository would show it. So:
+
+- **Only a deploy writes it.** Any run can upload an artifact with this name, a fork's pull request too. So `scripts/ci/mek-deps.sh` takes
+  one only from a run of `deploy.yml` that `workflow_run` started on this repository's main. GitHub takes the workflow for that event from the
+  default branch, and no other run can add to that run's artifacts. Who could still write one can change main or has the
+  deploy job already.
+- **Not GitHub's cache.** A pull request can't write what main's runs read
+  ([GitHub's rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)), but every push to
+  main and every run started by hand on main can, under any key. CI's do that with the tests, the tools and the test
+  dependencies running in the same job, none of which is in mek, and a run by hand can be at any commit (`ref`), one of a pull request
+  included. A `workflow_run` can't save to that cache at all, unless the workflow asks for it. And its 10 GB are full of CI's.
+- **The build scripts stay in the container.** They see the source read-only and this directory. The archive is packed and unpacked
+  in the container too, so the runner follows no path in it.
+- **Other dependencies, another name.** A dependency that is taken out or replaced leaves nothing behind: its build script
+  only ever wrote under the old name. While the crates stay the same, what one of them wrote stays too. To
+  compile everything again, delete the artifacts:
+
+  ```bash
+  gh api --paginate 'repos/{owner}/{repo}/actions/artifacts?per_page=100' \
+    --jq '.artifacts[] | select(.name | startswith("mek-deps-")) | .id' | xargs -I{} gh api -X DELETE 'repos/{owner}/{repo}/actions/artifacts/{}'
+  ```
+
+- **mek's own crates are not kept.** Cargo tells by the files' times whether those changed. Over a target directory with
+  mek's crates in it, newer than the checkout, it compiled nothing, and the mek would have been that of 10 merges before (run 53206776371).
+
+Without a kept one, or when the build over it fails, the deploy compiles everything and keeps that. They expire as the repository's
+artifacts do.
+
+Measured on `ubuntu-latest` on 2027-01-01 with the deploy's scripts at 5427deb1, on three runners, each building over the kept
+dependencies and then from nothing (run 53208713633, whole steps, with about 7 s for the image's download in the first
+of the two):
+
+| Runner | Fetch | Build over them | Build from nothing |
+| --- | --- | --- | --- |
+| 1 | 4 s | 184 s | 394 s |
+| 2 | 3 s | 177 s | 321 s |
+| 3 | 2 s | 182 s | 391 s |
+
+On all three the two binaries have the same SHA-256. The archive is 309 MB. Packing it took about 40 s, which
+only the deploy that compiled everything spends.
+
 ### The web app's build
 
 `ci/Dockerfile`'s `first` and `web` stages build the app (app/README.md, "Build"); deploy.yml skips both
@@ -698,9 +881,11 @@ when the live machine has the same `MEK_APP_KEY`. `scripts/ci/web-key.sh` comput
 stages copy (`COPY . .`: every tracked file) less the files `scripts/ci/web-key.ignore` names, each with its
 reason (prose, Bazel's files, lint settings, scripts, the crates only the server uses), and the Dockerfile's text
 from its first line to the end of the `app` stage, without the `build` stage. So `rust-toolchain.toml`,
-`.cargo/config.toml`, `.dockerignore`, `fly.toml` (its `[build.args]` override the stages' ARGs) and the whole root
-`Cargo.toml` are inputs, and so is a new file, a new server crate included, until the list names it: some
-server-only changes rebuild the app. The script refuses a pattern that covers a family of files in a crate the app
+`.cargo/config.toml`, `.dockerignore` and `fly.toml` (its `[build.args]` override the stages' ARGs) are inputs. Of the root
+`Cargo.toml` the key has what the app's crates can read: not the profiles, nor a dependency none of them inherits. A new
+file, a new server crate included, is an input until the list names it. Of the 35 merges from a54f802 to 5c32708 (2026-12-31 to
+2027-01-01) the whole `Cargo.toml` and two unnamed server crates moved the key at 14, and this key moves at 9
+(`scripts/ci/web-key.sh` run at each, with the list of today). The script refuses a pattern that covers a family of files in a crate the app
 compiles, a `COPY` of a source a pattern covers, and `ADD`, a bind `--mount` or a `COPY --from` of another image
 in those stages. If git or the script fails it prints nothing and exits 1, and deploy.yml then builds the web app
 and sets no key. Before 2026-12-20 the key was
@@ -731,10 +916,14 @@ other as the Dockerfile has them, Cargo's registry and git caches and every targ
 | the same, `web/finish.py` | 129 | 61 |
 | No change at all (a rebuild without the key): `web-build.sh` | 248 | not measured |
 
+Since the app moved to Rune 4152d10 it is built once: `--dual-gpu` and the WebGL variant are gone, as Rune has no WebGL2
+renderer any more (its `webgl` feature is empty) and falls back to the CPU canvas by itself. What the table and the notes
+below say of two variants is from before that.
+
 What each number says:
 
-- **Rune compiles for the wasm twice because the app has two variants** (`--dual-gpu`: WebGPU in
-  `app_bg.wasm`, the fallback in `app-webgl_bg.wasm`), and it needs both: the loader picks one in the
+- **Rune compiled for the wasm twice because the app had two variants** (`--dual-gpu`: WebGPU in
+  `app_bg.wasm`, the fallback in `app-webgl_bg.wasm`), and the loader picked one in the
   browser. The variants differ by the `rune/webgl` feature, which only `rune` and the app compile again. But
   Rune's script gives the fallback thin LTO and the first one fat, a different profile, so Cargo built all 101
   units twice (about 620 CPU seconds each, in `cargo --timings`). `--webgl-lto fat` makes the profiles equal:
@@ -811,11 +1000,32 @@ try counts in the part it was in, added to the next try's. The wait between two 
 the span `retry`. A run that another mek already ended has no parts here.
 
 The parts are the spans of the run's trace (`mek_runs::trace`, #190), and the log line `push to
-verdict` prints that tree for each verdict. Whatever time in a span its children don't cover is
+verdict` prints the stages of that tree for each verdict. Whatever time in a span its children don't cover is
 `mek_unattributed_seconds{span=...}`: the owner's rule is that every millisecond of a run is
-attributed (#189), so anything above the first bucket there is a gap to name. Its labels are mek's own
-span names. `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
+attributed (#189), so anything above the first bucket there is a gap to name. `jobs` still has the wait for
+machines and the jobs' own work in it, which have no spans yet. Its labels are mek's own span names. Under the stages are their calls (#191): each request to GitHub's API, by its method and its path without the
+names in it, each query of the run stores, with the wait for a pooled connection (`postgres.connection`) apart, tokens
+(`github.token`, with `kept` if GitHub wasn't asked), the run's commits brought into the mirror (`git.run_mirror`) and waits. They have numbers as attributes, never a token, a name or a
+text. What is about no run (main's Actions runs, the mirrors, the sweep, re-runs, the start) has traces of its own: in the
+metrics, and as a tree in the debug log. `mek_jobs_claim_wait_seconds{kind=...}` is how long a background job was due before
+a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz()` and `a11yLint()`, and
+`mek_parse_cpu_seconds{outcome=...}` has their processor time: `judged`, `refused`, past a limit (`size`, `work`, `wait`),
+`stopped` or `busy` (its turn didn't come). A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
+`mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
 attempt at a run, main's own runs included; an attempt that a stopping mek left in the middle has none.
+
+Where the time went on 2027-01-01, 23:05 to 23:22 UTC, in the 15 verdicts whose jobs needed no machine (the `push to
+verdict` lines of `fly logs --app mek`; medians, the slowest in parentheses):
+
+| Verdicts | whole | `queue` | `plan` | `jobs` | `checks` |
+| --- | --- | --- | --- | --- | --- |
+| 4 in which `nagz()` ran on mek's own files | 4.6 s (5.0) | 0 | 1.5 s (1.8) | 2.7 s (2.8) | 0.5 s (0.5) |
+| 11 others | 2.3 s (3.0) | 0 | 1.6 s (2.3) | 0.1 s (0.5) | 0.4 s (0.5) |
+
+`plan` was then one round trip after the other: the pull request, its target's tip, the merge's parents, the pipeline, the
+commit's checks, and the fetch of the merge into the mirror. The three reads about the merge are now asked side by side,
+and so are the checks and the fetch (#408). The table starts at the delivery: from the push to it took 2.5 s more on
+average (`mek_webhook_delivery_seconds`, 16 verdicts from 23:00), up to 1 s of it from GitHub's push time in whole seconds.
 
 Per-repository numbers are not yet measured: the labels carry no repository, so a per-repository
 table needs another way to read them.

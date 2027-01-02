@@ -314,8 +314,7 @@ copied from the round before. A fork still gets no machine.
   who judged. At the next event of an open pull request whose run has ended, an answer of another judge gets the files
   a new round, as if someone had asked for that job alone: it is judged again, and every other job keeps its answer as
   after a press. If mek restarts in the middle of that round, it goes on as any round does (above). A merge group has no
-  rounds, so a run of it that has ended, or that the deploy interrupted after `lockRules()` had answered, keeps the
-  old judge's answer.
+  rounds for this, so a run of it that has come to its end keeps the old judge's answer.
 - *The repository is renamed:* mek finds a commit's runs by the repository's name, so a press then finds no later round
   and posts the first round's verdict. Push a commit instead.
 
@@ -341,6 +340,32 @@ are now. A machine job may get the report of the machine that ran on, or a new m
 called again with other inputs than it has, it loses them, so its answer counts for its own run and is never reused.
 
 psychoscript cancels a program's jobs when its run is dropped. mek must not let a shutdown do that.
+
+### When nobody waits for a run
+
+A run that nobody works on any more is ended as cancelled, with why in its summary, never left "running":
+
+| What happened | When the run ends |
+| --- | --- |
+| A newer push stopped it, or its target moved | At the look at the newer files: "Superseded by" its commit |
+| The pull request was closed, or goes into another branch | At the next look at it |
+| mek gave up on it, or a bug stopped the look | Then, and the commit gets a red check. A later round that mek gave up on stays open: the next event goes on with it, as what was asked is known only there |
+| A deploy or a crash | The next start goes on with it. A merge group's run, or one it can't go on with, ends there. While GitHub doesn't say whether the App is installed, the run stays open for the next event or start |
+
+`Store::end_others` ends every open run of the pull request (or of main's pushes) but the newest files', whichever start
+of mek opened it, so one that an earlier version left is found too. Nothing asks for them on a timer. The answers it has
+are reused like any other, and its open jobs are cancelled, which is no answer: if the same files are judged again (the
+pull request is opened again, or the branch is set back), they get a new round, which runs those jobs. A merge group's
+files do too. Main's own run gets none: the next push runs its jobs.
+
+What a run's machines do then: a [sweep](#the-sweep) follows at once. A machine of an earlier start that no run took over it
+stops, on a slot too. A job that this mek started it tells to end, and the job's own end then stops the machine and pays for
+what it ran, as always; one that still waits for its start gets no machine. Three kinds work to their end instead:
+
+- A job of main's run: it may keep main's crates for later runs.
+- A job on a warm slot: the slot's volume outlives it. A checkout that was cut off is made good by the next job, but nobody
+  has shown that of a toolchain's install or a build tool's own state.
+- A job this mek took over, whose machine may be a slot's.
 
 ## The monthly limit
 
@@ -454,10 +479,10 @@ Of the table's functions, `checkUnsafe`, `dependencyPolicy`, `unusedDependencies
 | --- | --- | --- |
 | `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones, those whose `reads` in `[package.metadata.one-unit]` name a changed file or a directory that holds one, and those that use them, or every crate when it can't tell, a `reads` it can't read or place in the repository included, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
-| `a11yLint({ root })` | accessibility mistakes in the [Rune](https://github.com/anomalyco/rune) views under `root`, from their source, read from the git mirror in memory: a finding fails; neutral where the tool can't answer (no view, a file it can't parse), over 1.5 MiB of Rust, without a mirror, and for a fork's pull request, whose files the rules (which have no budget) aren't given | rune-a11y-lint, no machine |
+| `a11yLint({ root })` | accessibility mistakes in the [Rune](https://github.com/anomalyco/rune) views under `root`, from their source, read from the git mirror in memory: a finding fails; neutral where the tool can't answer (no view, a file it can't parse), over 1.5 MiB of Rust, over 512 MiB of memory or 45 s of processor time to check it, without a mirror, and for a fork's pull request, whose files the rules (which have no budget) aren't given | rune-a11y-lint, no machine |
 | `release({ changelog })` | decides what merging would release: whether the merge raises the root `Cargo.toml`'s version to one with no `v{version}` tag, and then, with a `changelog`, whether that file has an entry for it. Reads the manifest at the target and the merge, the changelog at the merge and the tag | release-plan, no machine |
 | `repoRules()` | checks `repo-rules.toml` | repo-rules |
-| `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`, and so does anything nagz didn't check (its exit 4), while a `mod` that only some targets lack is a warning shown; neutral with no Rust file, and without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
+| `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`, and so does anything nagz didn't check (its exit 4) and a merge that takes over 512 MiB of memory or 45 s of processor time to check, while a `mod` that only some targets lack is a warning shown; neutral with no Rust file, and without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
 | `actions({ workflow, inputs })` | a job of the repository's own GitHub Actions, for what mek's machines can't run yet (Windows, `/dev/kvm`): starts `workflow` from the default branch with `inputs` and `ref` (the merge), waits for the run (read every 15 s, at most 90 minutes) and takes its conclusion. Never for a fork's pull request. Needs the App's Actions write | GitHub's runners |
 | `provenance()` | which changed lines a proven tool call wrote, and which are unaccounted; neutral always ([verification/provenance.md](verification/provenance.md)) | mek's provenance log, no machine |
 | `format({ files, workspace })` | rustfmt: `files` alone, or else every package of the workspace at once (`mek tool fmt`; simee's 44 packages in 4.0 s on 4 cores against `cargo fmt --check`'s 14.5 s, measured 2026-12-19 in a cloud container) | the repository's toolchain |
@@ -465,8 +490,9 @@ Of the table's functions, `checkUnsafe`, `dependencyPolicy`, `unusedDependencies
 | `clippy({ sets, packages })` | clippy, warnings fail, for every target and feature set in one job (`mek tool clippy`), linting only what each crate's inputs changed: see [`clippy()`](#clippy) | the toolchain |
 | `check({ packages, target, locked, ... })` | `cargo check`, for a target nothing else builds (`wasm32-unknown-unknown`); takes the build options below. `locked: true` checks only that `Cargo.lock` is in step with the manifests (`cargo metadata --locked`, nothing compiled) and takes only `workspace` | the toolchain |
 | `docs({ features, ... })` | rustdoc, broken links fail, with the `cfg` the call names (rustdoc gets them in `RUSTDOCFLAGS`, not only the compiler); takes the build options below | the toolchain |
-| `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one clean machine builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)) | nextest |
+| `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one machine, on a warm slot when one is free, builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)) | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
+| `releaseCheck({ package, checks, features, noDefaultFeatures, env, profile, workspace })` | whether `package`'s release build still works: its binaries under `profile` (`release` by default) without LTO, then each of `checks`, and their size against main's ([below](#does-the-release-build-still-work)) | the toolchain and nextest |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
 | `goFormat({ workspace })` | `gofmt -d` over every Go file below `workspace`: one it would change fails, with the diff, and so does a tree with no Go file; vendored and generated files count | pinned in mek's image |
@@ -590,8 +616,8 @@ await Promise.all([
   beside the required ones, so it adds only what it takes beyond the slowest of them. Posting before it ends would
   need a second write and a check that changes after it was final; a job the program doesn't wait for is cancelled
   at the end, as any. A repository that wants it sooner names a `report`.
-- **The job's name** has the option in it (`test [{"advisory":true,…}]`): an advisory call and the same call without
-  it are two jobs.
+- **The job's name** in mek's API has the option in it (`test [{"advisory":true,…}]`): an advisory call and the same
+  call without it are two jobs. The check's table and the app leave it out of the name and say `advisory` beside it.
 
 The build options of `lint`, `docs` and `check`, most of them also `test`'s, are what auto-mobile-oss/simee's Linux jobs
 pass cargo (#163):
@@ -613,6 +639,38 @@ pass cargo (#163):
   slot, a box) and left to the profile on a clean machine, where the state would be thrown away
   ([machines.md](machines.md#warm-slots)).
 - `workspace`: the directory of another workspace in the repository, such as `desktop`; the root's by default.
+
+### Does the release build still work
+
+*Built (#467), but for the build with LTO.* What a merge breaks in a release build alone is nearly always a compile error:
+an item under `cfg(debug_assertions)` used outside it, a feature that only a debug build has. Finding it needs no LTO.
+
+```js
+await releaseCheck({
+  package: "app",
+  features: ["desktop"],
+  checks: ["test(no_debug_symbols)", "test(starts_and_exits)"],
+  when: change.push === true, // after each merge only; without it, on each pull request too
+});
+```
+
+- **The build** is `cargo build --bins` of the package under a profile of mek's own that inherits `profile`, with LTO off,
+  256 codegen units and incremental. All else is as the repository's profile says: its `cfg`s, `strip`, `panic`.
+- **`checks`** is 1 to 16 nextest filtersets over the package's tests, each a run of its own on that profile, where
+  `CARGO_BIN_EXE_<name>` is the binary. One that matches no test fails, as does a package with no binary with these
+  features. Without `checks` the build alone is checked, and the check says that nothing ran the binary. cargo may turn on
+  more features for a test build (a dev-dependency's), so the binary that the tests start can have more than the one built first, which is the one measured.
+- **On main** it runs in [main's own run](#mains-own-run) after each merge, as its sizes are what pull requests are
+  compared with. That run posts no check: a failure there is in the store and the app, and doesn't turn a commit red.
+- **The size** is beside main's own run's of the same build (the same options but `checks`): at the commit that the change is merged into,
+  or else of the newest of the repository's last 50 runs that is main's. The check names the commit, or says there is none. Less than 0.05
+  MiB is no change, as a binary holds paths that differ from machine to machine. It is not the size that ships, which LTO
+  makes smaller, and it decides nothing: main's job uses a warm slot like a pull request's, so what a pull request left
+  there could be in main's figure.
+- **What the check says:** `Passed: app is 62.0 MiB, 2.0 MiB more than on main`, `The release build failed`, `Check 2 of 3
+  failed on the release build` or `Check 2 of 3 matched no test`, then the job's log.
+- **Where it builds, and the room it takes:** [machines.md](machines.md#warm-slots), "Release check".
+- **Not built:** the profile as written, LTO on, apart from merges. mek starts no run on a schedule or for a tag.
 
 ### `clippy()`
 
@@ -874,7 +932,9 @@ only as the rule above says, and writes nothing to main's level.
   every pull request with the same [inputs](#what-shelllint-reads) takes. The rule above is as it was: that answer is
   main's own, from a machine that took no warm slot and ran nothing of the repository's code, a pull request's answer
   still reaches no other, and main's run doesn't take one. It starts a machine only when no run of main has passed with
-  these inputs. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
+  these inputs. And `releaseCheck()`, at each push, whose sizes a pull request's are compared with. Once a week also a `test()` with `partition` and `archive: true`, to record how long each test takes, by which
+  pull requests' shares are split ([machines.md](machines.md#split-by-recorded-time)). For a repository whose [crates are kept](machines.md#crates-and-git-dependencies), also the first call that fetches each workspace's
+  crates, when `Cargo.lock` isn't the one they were kept for. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
   main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
   is where each is added, and `bazel()`'s remote cache is where #269 turns on uploads for a run of main.
 - **What every other call returns there.** The answer of a call whose `when` is false: `{ skipped: true, conclusion:
@@ -979,7 +1039,7 @@ booking whose machine has ended by itself is closed the same way, with nothing t
 | --- | --- |
 | of a run this mek took over | the run is open in the database |
 | that another mek waits for, while two run side by side | the same: its run is open, whichever mek has it |
-| that this mek waits for | its job is on this mek's board |
+| that this mek waits for | its job is on this mek's board; if its run has ended and wasn't main's, the job is told to end ([above](#when-nobody-waits-for-a-run)) |
 | booked, but on no list yet | its run is open; or it ended less than 15 minutes ago, so the start may still be on its way |
 | an idle warm slot or spare | it is stopped, and the sweep only stops what runs |
 | a slot that has gone on to another job | its label names that job: mek reads it again just before the stop, and no job of this mek can start on that machine in between (another mek's can: see the limits below) |
@@ -996,7 +1056,9 @@ start, once its machine has ended.
 once, else its pipeline does. If the sweep left a booking for such a run, mek sweeps again when that run ends, and
 never after the last of them, but for one case: a booking whose machine may still be on its way is looked at again
 when the next run of any kind ends, once the 15 minutes are over. What a failed sweep left, or a start since then
-that got no clear answer, is looked at when the next run ends. An idle mek asks nothing. The sweep runs beside the
+that got no clear answer, is looked at when the next run ends. A job's end can come after its run's: if its machine's stop
+or its booking's settling failed, a sweep follows at once. So it does when a run is ended because nobody waits for it, as
+after a newer push. An idle mek asks nothing. The sweep runs beside the
 first pull requests, so the start doesn't wait for it. A call that fails is tried again a few times within seconds;
 what still fails is logged and left for the next run's end or the next start.
 
@@ -1026,7 +1088,7 @@ with that key already, the open booking is too small for the attempt, or the key
   stop, the other mek can start a job there, and that job is stopped. The look is the call right before the stop, so the
   gap is one call to Fly. Fly's lease on a machine might close it, at two more calls for each stop and with a start that
   has to handle a refusal; that was not built or tried. Production replaces its one Fly machine in place.
-- A run stays open when its repository is no longer in mek's list or the App's installation can't be read. Its booking
+- A run stays open while GitHub doesn't say whether the App is still installed, until the next event or start. Its booking
   stays open too, at the most it could cost.
 - A booking with no machine, or with a slot that can't be told yet, waits for the next run that ends after the 15
   minutes, or the next start. Until then it counts at the most it could cost, and after it too if no machine is found. So
@@ -1047,6 +1109,20 @@ same pipeline; the push that follows has the same files and finds the answers, w
 only. mek ran them itself, so it trusts nobody's laptop. Only the owner can send one. It lists the files git
 ignores or doesn't track, because if the push differs nothing is reused. It costs extra only for work that
 is never pushed, and no machine waits for the next change.
+
+**Built: what needs no machine (#45).** `mek daemon` sends the worktree's changes since the newest commit GitHub has
+([cli.md](cli.md#before-the-push)). mek merges them into main's newest commit with git itself, in a repository of its
+own beside the mirror (`mek_git::overlay`), and runs the pipeline of the result, told of no pull request
+(`change.number` is null and `change.unpushed` is true). The run is the branch's (`unpushed/<number>`, a number made
+from its name) and is named by the merge's commit, whose author and date are constants: the same files on the same main
+are the same run. A worktree's newest files take the place of those still waiting. `lockRules`, `repoRules`, `nagz`,
+`plan`, `release` and `a11yLint` run, and the push takes their passes because its inputs are the same. Machine
+functions, `actions` and `provenance` are skipped. The run posts nothing, and it can't ask GitHub about its own
+commits: GitHub would answer that they have no files, and a job could pass on that.
+
+Not built: machine jobs on unpushed files (a machine fetches its source from GitHub, which doesn't have them), taking
+their answers at the push, and judging waiting work again when main moves, which `repoRules` needs, since main's commit
+is one of its inputs.
 
 ### Answers from the owner's machine
 

@@ -23,6 +23,13 @@ pub const MAX_BYTES: usize = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SpanId(usize);
 
+impl SpanId {
+    /// Its place among the trace's spans ([`Trace::at`]).
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
 /// One timed part of a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -109,6 +116,11 @@ impl Trace {
                 span.end = Some(end);
             }
         }
+    }
+
+    /// The span at a place, if there is one.
+    pub fn at(&self, index: usize) -> Option<SpanId> {
+        (index < self.spans.len()).then_some(SpanId(index))
     }
 
     /// The span, if it belongs to this trace.
@@ -245,9 +257,30 @@ impl Trace {
     }
 }
 
+/// A trace's root and its direct children as text ([`Trace::stages`]).
+pub struct TopOf<'a>(&'a Trace);
+
+impl fmt::Display for TopOf<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write(f, 1)
+    }
+}
+
 /// The tree as text, one span a line, indented by depth: `plan  312 ms  (unattributed 4 ms)`.
 impl fmt::Display for Trace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, usize::MAX)
+    }
+}
+
+impl Trace {
+    /// The tree without the calls in each stage, for a log line: a run makes hundreds.
+    pub fn stages(&self) -> TopOf<'_> {
+        TopOf(self)
+    }
+
+    /// The spans at most `deepest` under the root.
+    fn write(&self, f: &mut fmt::Formatter<'_>, deepest: usize) -> fmt::Result {
         let mut order = Vec::with_capacity(self.spans.len());
         let mut stack = vec![self.root()];
         while let Some(span) = stack.pop() {
@@ -258,7 +291,11 @@ impl fmt::Display for Trace {
         }
         for span in order {
             let Some(s) = self.span(span) else { continue };
-            let indent = "  ".repeat(self.depth(span));
+            let depth = self.depth(span);
+            if depth > deepest {
+                continue;
+            }
+            let indent = "  ".repeat(depth);
             match (s.millis(), self.unattributed(span)) {
                 (Some(ms), Some(gap)) if gap > 0 => writeln!(f, "{indent}{}  {ms} ms  (unattributed {gap} ms)", s.name)?,
                 (Some(ms), _) => writeln!(f, "{indent}{}  {ms} ms", s.name)?,
@@ -434,6 +471,7 @@ mod tests {
             t.to_string(),
             "run  50 ms\n  plan  30 ms  (unattributed 12 ms)\n    github GET /repos/{owner}/{repo}/pulls/{n}  18 ms\n  jobs  20 ms\n"
         );
+        assert_eq!(t.stages().to_string(), "run  50 ms\n  plan  30 ms  (unattributed 12 ms)\n  jobs  20 ms\n");
     }
 
     mod props {

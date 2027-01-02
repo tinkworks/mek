@@ -7,7 +7,15 @@
 //! broken costs time, never an answer.
 
 use crate::api::{File, Sha, TreeEntry};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// What a run that the mirror failed says on its check.
+const FAILED_READ: &str = "mek's git mirror failed a read, so this run asked GitHub's API instead.";
+
+/// How long the reads of one call may take together while it has its turn to parse (`turns.rs`).
+const READING: Duration = Duration::from_secs(30);
 
 /// A repository's mirror, with one reader shared by the run's calls.
 #[derive(Clone)]
@@ -15,17 +23,32 @@ pub(crate) struct Mirror {
     store: Arc<mek_git::Store>,
     name: mek_git::Name,
     reader: Arc<Mutex<Option<mek_git::Reader>>>,
+    /// Whether a read that the API then answers failed.
+    failed: Arc<AtomicBool>,
 }
 
 impl Mirror {
     pub(crate) fn new(store: Arc<mek_git::Store>, name: mek_git::Name) -> Mirror {
-        Mirror { store, name, reader: Arc::new(Mutex::new(None)) }
+        Mirror { store, name, reader: Arc::new(Mutex::new(None)), failed: Arc::default() }
+    }
+
+    /// What to say of a run that a failed read sent to GitHub's API; `None` when none did.
+    pub(crate) fn fell_back(&self) -> Option<&'static str> {
+        self.failed.load(Ordering::Relaxed).then_some(FAILED_READ)
+    }
+
+    /// Notes a failed `read`: its caller asks the API.
+    fn noted<T>(&self, read: Result<T, mek_git::Error>) -> Result<T, mek_git::Error> {
+        if read.is_err() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        read
     }
 
     /// Every file of `at`'s tree, as [`crate::api::InstallationApi::tree_entries`] lists them.
     pub(crate) async fn tree(&self, at: &Sha) -> Result<Vec<TreeEntry>, mek_git::Error> {
         let (store, name, at) = (self.store.clone(), self.name.clone(), at.as_str().to_owned());
-        let listed = blocking(move || store.tree(&name, &at)).await?;
+        let listed = self.noted(blocking(move || store.tree(&name, &at)).await)?;
         Ok(listed
             .into_iter()
             .filter(|entry| matches!(entry.kind.as_str(), "blob" | "commit"))
@@ -37,13 +60,13 @@ impl Mirror {
     pub(crate) async fn changed(&self, base: &Sha, head: &Sha) -> Result<Vec<String>, mek_git::Error> {
         let (store, name) = (self.store.clone(), self.name.clone());
         let (base, head) = (base.as_str().to_owned(), head.as_str().to_owned());
-        blocking(move || store.changed(&name, &base, &head)).await
+        self.noted(blocking(move || store.changed(&name, &base, &head)).await)
     }
 
     /// The file at `path` in `at`, if it has at most `max` bytes.
     pub(crate) async fn file(&self, at: &Sha, path: &str, max: usize) -> Result<File, mek_git::Error> {
         let (this, at, path) = (self.clone(), at.as_str().to_owned(), path.to_owned());
-        let blob = blocking(move || this.read(&at, &path, max)).await?;
+        let blob = self.noted(blocking(move || this.read(&at, &path, max)).await)?;
         Ok(match blob {
             mek_git::Blob::Missing => File::Missing,
             mek_git::Blob::TooLarge(_) => File::TooLarge,
@@ -54,6 +77,10 @@ impl Mirror {
     /// [`Mirror::file`] for a thread that may block: the run's one reader, started on first use and again
     /// after it failed.
     pub(crate) fn read(&self, at: &str, path: &str, max: usize) -> Result<mek_git::Blob, mek_git::Error> {
+        self.noted(self.read_once(at, path, max))
+    }
+
+    fn read_once(&self, at: &str, path: &str, max: usize) -> Result<mek_git::Blob, mek_git::Error> {
         let mut reader = mek_core::clock::lock(&self.reader);
         if reader.is_none() {
             *reader = Some(self.store.reader(&self.name)?);
@@ -80,8 +107,115 @@ impl Mirror {
         }
         read
     }
+
+    /// The reads of a call that has its turn to parse. Blocks.
+    pub(crate) fn reading(&self) -> Result<Reading, mek_git::Error> {
+        let mut reader = self.store.reader(&self.name)?;
+        let stopper = reader.stopper();
+        Reading::of(READING, move |ids, max| reader.read_many(ids, max), move || stopper.stop())
+    }
+}
+
+type Blobs = Result<Vec<mek_git::Blob>, mek_git::Error>;
+
+/// The reads of a call that has its turn to parse. They have a git of their own, on a thread of its own, so that neither
+/// a read that doesn't end nor another call's keeps the turn: past the time they have, the caller goes on without them.
+pub(crate) struct Reading {
+    ask: mpsc::Sender<(Vec<String>, usize)>,
+    answers: mpsc::Receiver<Blobs>,
+    /// What is left of the time for all its reads.
+    left: Duration,
+    stop: Box<dyn Fn() + Send>,
+}
+
+impl Reading {
+    fn of(
+        left: Duration,
+        mut read: impl FnMut(&[&str], usize) -> Blobs + Send + 'static,
+        stop: impl Fn() + Send + 'static,
+    ) -> Result<Reading, mek_git::Error> {
+        let (ask, asked) = mpsc::channel::<(Vec<String>, usize)>();
+        let (answer, answers) = mpsc::channel();
+        // Not tokio's blocking threads: at shutdown it waits for those, and this one may not end.
+        let work = move || {
+            for (ids, max) in asked {
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                if answer.send(read(&ids, max)).is_err() {
+                    break;
+                }
+            }
+        };
+        let started = std::thread::Builder::new().name("mirror-read".to_owned()).spawn(work);
+        started.map_err(|source| mek_git::Error::Start { what: "a thread for cat-file", source })?;
+        Ok(Reading { ask, answers, left, stop: Box::new(stop) })
+    }
+
+    /// As [`Mirror::blobs`], within the time that is left. Blocks.
+    pub(crate) fn blobs(&mut self, ids: &[&str], max: usize) -> Blobs {
+        let began = Instant::now();
+        let stopped = || mek_git::Error::Read("the mirror's reader stopped".to_owned());
+        self.ask.send((ids.iter().map(|id| (*id).to_owned()).collect(), max)).map_err(|_| stopped())?;
+        let read = self.answers.recv_timeout(self.left);
+        self.left = self.left.saturating_sub(began.elapsed());
+        read.unwrap_or_else(|error| match error {
+            mpsc::RecvTimeoutError::Disconnected => Err(stopped()),
+            mpsc::RecvTimeoutError::Timeout => {
+                tracing::warn!("the mirror's reads for a parse took too long: they are stopped");
+                self.left = Duration::ZERO;
+                (self.stop)();
+                Err(mek_git::Error::Read("it took too long".to_owned()))
+            }
+        })
+    }
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, mek_git::Error> + Send + 'static) -> Result<T, mek_git::Error> {
     tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err(mek_git::Error::Read("the mirror's reader stopped".to_owned())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The caller goes on though the read never ends, and so does a later read.
+    #[test]
+    fn a_read_that_does_not_end_is_given_up() {
+        let (end, ended) = mpsc::channel::<()>();
+        let (stop, stopped) = mpsc::channel();
+        let read = move |_: &[&str], _: usize| -> Blobs {
+            let _ = ended.recv();
+            Ok(Vec::new())
+        };
+        let stops = move || stop.send(()).expect("the test listens");
+        let mut reading = Reading::of(Duration::from_millis(1), read, stops).expect("a thread");
+        for _ in 0..2 {
+            let error = reading.blobs(&["ab"], 1).expect_err("no time left");
+            assert!(error.to_string().contains("too long"), "{error}");
+            assert!(stopped.try_recv().is_ok(), "its git is stopped");
+        }
+        drop(end);
+    }
+
+    #[test]
+    fn reads_within_their_time_are_answered_in_order() {
+        let read = |ids: &[&str], max: usize| -> Blobs { Ok(vec![mek_git::Blob::Bytes(format!("{ids:?} {max}").into_bytes())]) };
+        let mut reading = Reading::of(Duration::from_mins(1), read, || ()).expect("a thread");
+        for id in ["a", "b"] {
+            let blobs = reading.blobs(&[id], 7).expect("read");
+            assert_eq!(blobs, [mek_git::Blob::Bytes(format!("[{id:?}] 7").into_bytes())]);
+        }
+    }
+
+    /// Only a read that sends its caller to the API is a fallback.
+    #[tokio::test]
+    async fn a_failed_read_is_noted_by_every_clone() {
+        let scratch = mek_testkit::Scratch::new("mirrored-fell-back");
+        let name = mek_git::Name::parse("o/r").expect("a name");
+        let mirror = Mirror::new(Arc::new(mek_git::Store::new(scratch.join("git"))), name);
+        let run = mirror.clone();
+        assert_eq!(run.fell_back(), None);
+        let at = Sha::of(&mek_runs::Commit::new(&"ab".repeat(20)).expect("a commit"));
+        run.tree(&at).await.expect_err("no mirror");
+        assert_eq!(mirror.fell_back(), Some(FAILED_READ));
+    }
 }

@@ -133,28 +133,28 @@ impl Boxes {
         self.repositories.contains_key(&repository.to_ascii_lowercase())
     }
 
-    /// The GitHub login a person's own token belongs to (`mek box login`'s App user token). One call to GitHub; the
+    /// The GitHub login and id a person's own token belongs to (`mek box login`'s App user token). One call to GitHub; the
     /// token is used for nothing else and kept nowhere.
     ///
     /// # Errors
     /// [`Refused::Github`] when GitHub doesn't take the token.
-    pub async fn who(&self, github_token: &str) -> Result<String, Refused> {
-        self.github.user_login(github_token).await.map_err(|e| Refused::Github("who signed in".to_owned(), e.to_string()))
+    pub async fn who(&self, github_token: &str) -> Result<(String, u64), Refused> {
+        self.github.user(github_token).await.map_err(|e| Refused::Github("who signed in".to_owned(), e.to_string()))
     }
 
     /// What `login` may do in `repository` now, as GitHub's role name (`admin`, `maintain`, `write`, `triage`, `read`,
-    /// `none`, or a custom role's): asked at every run, so a person whose access is taken away loses the box at once.
+    /// `none`, or a custom role's), and `none` if GitHub's id for it isn't `id`: asked at every run, so a person whose access is taken away loses the box at once.
     ///
     /// # Errors
     /// [`Refused::NoBox`] for a repository without a box, [`Refused::Github`] when GitHub doesn't answer.
-    pub async fn role(&self, repository: &str, login: &str) -> Result<String, Refused> {
+    pub async fn role(&self, repository: &str, login: &str, id: u64) -> Result<String, Refused> {
         if !self.has(repository) {
             return Err(Refused::NoBox(repository.to_owned()));
         }
         let parsed = Repository::parse(repository).ok_or_else(|| Refused::NoBox(repository.to_owned()))?;
         let github_error = |e: crate::api::Error| Refused::Github(repository.to_owned(), e.to_string());
         let installation = self.github.installation_of(&parsed).await.map_err(github_error)?;
-        self.github.installation(installation, &parsed).await.map_err(github_error)?.role_of(login).await.map_err(github_error)
+        self.github.installation(installation, &parsed).await.map_err(github_error)?.role_of(login, id).await.map_err(github_error)
     }
 
     /// Starts `request` on its repository's box. What it refuses starts nothing.

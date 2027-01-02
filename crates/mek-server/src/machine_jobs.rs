@@ -41,7 +41,7 @@ pub(crate) async fn spec(State(state): State<AppState>, Path(id): Path<String>, 
     if !known(board, &id, &headers) {
         return refused();
     }
-    match board.spec(&id) {
+    match board.ask(&id) {
         Some(spec) => Json(spec).into_response(),
         None => refused(),
     }

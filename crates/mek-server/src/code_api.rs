@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mek_core::clock::SharedClock;
 use mek_git::browse::{Deadline, Failure};
+use mek_git::status::ALERT_AFTER;
 use mek_git::{Entry, Name, Ref, Store};
 use mek_ux::wire;
 use percent_encoding::percent_decode_str;
@@ -79,11 +80,31 @@ impl CodeApi {
         .flatten()
     }
 
-    /// How many repositories' mirrors aren't known to be current, and how many tries at a fetch failed. No git runs.
-    pub(crate) fn behind(&self) -> (usize, u64) {
+    /// How many repositories' mirrors aren't known to be current, how many are failing, and how many tries at a fetch
+    /// failed. No git runs.
+    pub(crate) fn behind(&self) -> (usize, usize, u64) {
         let watch = self.store.watch();
-        let current = |r: &String| Name::parse(r).is_some_and(|name| watch.status(&name).current == Some(true));
-        (self.repositories.iter().filter(|r| !current(r)).count(), watch.failed())
+        let statuses: Vec<_> = self.repositories.iter().map(|r| Name::parse(r).map(|name| watch.status(&name))).collect();
+        let behind = statuses.iter().filter(|status| status.as_ref().is_none_or(|s| s.current != Some(true))).count();
+        let failing = statuses.iter().flatten().filter(|s| s.failed_in_a_row >= ALERT_AFTER).count();
+        (behind, failing, watch.failed())
+    }
+
+    /// The configured repository that `asked` (`owner/name`, in any case) names.
+    pub(crate) fn served(&self, asked: &str) -> Option<Name> {
+        self.repositories.iter().find(|r| r.eq_ignore_ascii_case(asked)).and_then(|r| Name::parse(r))
+    }
+
+    /// One repository's mirror as it is now; `None` when no turn came.
+    pub(crate) async fn mirror(self: &Arc<CodeApi>, name: Name) -> Option<wire::Mirror> {
+        let turn = tokio::time::timeout(TURN, self.turns.clone().acquire_owned()).await.ok()?.ok()?;
+        let code = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            mirror(&code.store, &name)
+        })
+        .await
+        .ok()
     }
 
     /// Every repository's mirror as it is now; `None` when no turn came. All of it in one turn.
@@ -119,6 +140,7 @@ fn mirror(store: &Store, name: &Name) -> wire::Mirror {
             error: f.error,
         }),
         failed_in_a_row: status.failed_in_a_row,
+        failing: status.failed_in_a_row >= ALERT_AFTER,
     }
 }
 

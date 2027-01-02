@@ -1,7 +1,8 @@
 //! "Re-run" from the webhook to the checks, with the fake GitHub.
 
-use super::{App, Machined, app, expected, lockfile, pipeline_app, posted_in};
+use super::{App, Machined, app, expected, lockfile, pipeline_app, posted_in, until};
 use crate::fake::{FakeGithub, REPOSITORY, REPOSITORY_ID, Trouble, delivery, rerun_delivery, sha, sign, suite_delivery};
+use crate::lock::Judge;
 use crate::pipeline::VERDICT;
 use crate::webhook::{Answer, Receiver, Signature};
 use mek_core::clock::lock;
@@ -16,14 +17,14 @@ use tokio::sync::Semaphore;
 const PROGRAM: &str = r#"await Promise.all([test({ report: "tests" }), docs({ report: "docs" }), lockRules({ report: "locks" })]);"#;
 
 /// Machines that end each job as `plan` says for its function, passed when it says nothing more, and wait for a permit.
-struct Planned {
+pub(super) struct Planned {
     plan: Mutex<Vec<(&'static str, VecDeque<Ending>)>>,
     ran: Mutex<Vec<String>>,
-    permits: Arc<Semaphore>,
+    pub(super) permits: Arc<Semaphore>,
 }
 
 impl Planned {
-    fn new(plan: &[(&'static str, &[Ending])], permits: usize) -> Arc<Planned> {
+    pub(super) fn new(plan: &[(&'static str, &[Ending])], permits: usize) -> Arc<Planned> {
         let plan = plan.iter().map(|(function, endings)| (*function, endings.iter().copied().collect())).collect();
         Arc::new(Planned { plan: Mutex::new(plan), ran: Mutex::default(), permits: Arc::new(Semaphore::new(permits)) })
     }
@@ -132,7 +133,7 @@ async fn a_rerun_of_one_job_runs_that_job_and_the_verdict() {
     assert!(app.verdict().starts_with("completed failure "), "{}", app.verdict());
     app.press("mek / tests").await;
     assert_eq!(machines.ran(), ["test"], "nothing else, though `docs` failed too");
-    assert_eq!(app.jobs(), ["test passed", "docs failed", "lockRules passed"]);
+    assert_eq!(app.jobs(), ["docs failed", "test passed", "lockRules passed"]);
     let verdict = app.verdict();
     assert!(verdict.starts_with("completed failure ") && verdict.ends_with(" round 2"), "one green job isn't all: {verdict}");
     let shown = app.posted(VERDICT);
@@ -183,7 +184,7 @@ async fn a_failure_is_judged_again_not_reused() {
     app.press("mek / locks").await;
     assert!(app.github.files_read().len() > read, "the lockfiles were read again");
     assert_eq!(machines.ran(), Vec::<String>::new());
-    assert_eq!(app.jobs(), ["test passed", "docs passed", "lockRules failed"]);
+    assert_eq!(app.jobs(), ["lockRules failed", "test passed", "docs passed"]);
 }
 
 /// The second round's answer stays, whatever event comes after it.
@@ -199,7 +200,7 @@ async fn a_later_event_never_brings_the_first_rounds_answer_back() {
     }
     assert_eq!((app.github.checks(), machines.ran()), (checks, vec![]));
     // Also when the check isn't there any more.
-    app.github.forget_checks();
+    app.never_posted().await;
     app.deliver("edited");
     app.work().await;
     assert!(app.verdict().starts_with("completed success ") && app.verdict().ends_with(" round 2"), "{}", app.verdict());
@@ -337,16 +338,32 @@ async fn a_rerun_during_the_run_waits_for_its_end() {
     let machines = Planned::new(&[("test", &[Ending::Failed])], 0);
     let mut app = pipeline_app(PROGRAM, &lockfile("two"));
     app.worker.machines = Some(machines.clone());
+    let (judging, judged) = std::sync::mpsc::channel::<()>();
+    let judged = Mutex::new(judged);
+    let judge = move |_: &str, _: &str| {
+        let _ = lock(&judged).recv();
+        Err("a problem".to_owned())
+    };
+    app.worker.judge = Judge::with(judge, Duration::from_secs(10));
     app.deliver("opened");
     let (github, receiver, worker) = (app.github.clone(), app.receiver, app.worker);
-    let posted = async |name: &'static str, n: usize| {
-        while posted_in(&github, name).len() < n {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+    // The lockfile is judged on a thread that tokio doesn't know of, and the clock would go on to the judge's limit: each
+    // wait that it may be in keeps the clock still.
+    let posted = |name: &'static str, n: usize| {
+        let github = github.clone();
+        move || posted_in(&github, name).len() >= n
     };
     let stop = async {
-        machines.started(2).await;
-        posted("mek / locks", 1).await;
+        let asked = machines.clone();
+        until("both machines to start", move || lock(&asked.ran).len() >= 2).await;
+        let (locks, mut judging) = (posted("mek / locks", 1), Some(judging));
+        until("the lockfile's answer", move || {
+            let answered = locks();
+            // The judge ends after this has looked once.
+            drop(judging.take());
+            answered
+        })
+        .await;
         // The red job has ended in this run, so neither all checks nor its own are answered by it: they wait.
         assert_eq!(receive(&receiver, "check_suite", &suite_delivery(&sha(2), "t")), Answer::Queued);
         press(&receiver, &github, "mek / locks");
@@ -354,7 +371,7 @@ async fn a_rerun_during_the_run_waits_for_its_end() {
         assert_eq!(machines.ran().len(), 2, "the run goes on, once");
         assert!(posted_in(&github, VERDICT).is_empty(), "no round yet");
         machines.permits.add_permits(MANY);
-        posted(VERDICT, 3).await;
+        until("the second round's verdict", posted(VERDICT, 3)).await;
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
     tokio::time::timeout(Duration::from_secs(60), worker.run(stop)).await.expect("the worker stopped");
@@ -971,7 +988,7 @@ async fn a_new_judge_judges_the_lockfile_of_an_ended_run_again() {
             for (after, refused) in [(0, 0), (0, 1), (0, 4), (1, 1), (1, 4), (2, 4)] {
                 let (app, machines) = ran(&[("test", &[Ending::Failed])], merged).await;
                 let store = left_by_another_judge(&app, judge, before, true).await;
-                app.github.forget_checks();
+                app.never_posted().await;
                 let mut later = app.another();
                 later.worker = later.worker.with_runs(store.clone());
                 later.worker.machines = Some(machines.clone());
@@ -983,10 +1000,16 @@ async fn a_new_judge_judges_the_lockfile_of_an_ended_run_again() {
                     later.deliver(action);
                     later.work().await;
                 }
-                assert_eq!(later.jobs(), ["test failed", "docs passed", &format!("lockRules {now}")]);
+                // What failed comes first.
+                let jobs = if now == "failed" {
+                    ["test failed", "lockRules failed", "docs passed"]
+                } else {
+                    ["test failed", "docs passed", "lockRules passed"]
+                };
+                assert_eq!(later.jobs(), jobs);
                 assert!(later.verdict().ends_with(" round 2"), "{}", later.verdict());
                 // Without its check, the round's own answer is posted again and nothing is judged.
-                later.github.forget_checks();
+                later.never_posted().await;
                 let read = later.github.files_read().len();
                 later.deliver("edited");
                 later.work().await;
@@ -1004,7 +1027,7 @@ async fn a_new_judge_judges_the_lockfile_of_an_ended_run_again() {
 async fn a_new_judge_judges_again_what_a_deploy_interrupted() {
     let (app, machines) = ran(&[("test", &[Ending::Failed])], "two").await;
     let store = left_by_another_judge(&app, None, Outcome::Passed, false).await;
-    app.github.forget_checks();
+    app.never_posted().await;
     let mut later = app.another();
     later.worker = later.worker.with_runs(store.clone());
     later.worker.machines = Some(machines.clone());
@@ -1013,7 +1036,7 @@ async fn a_new_judge_judges_again_what_a_deploy_interrupted() {
         later.work().await;
         let runs = store.recent(None).await.expect("runs");
         assert!(runs.len() == 2 && runs.iter().all(|l| l.run.outcome.is_some()), "{runs:?}");
-        assert_eq!(later.jobs(), ["test failed", "docs passed", "lockRules failed"]);
+        assert_eq!(later.jobs(), ["test failed", "lockRules failed", "docs passed"]);
     }
     assert_eq!(machines.ran(), Vec::<String>::new());
     let ended: Vec<String> = later.posted(VERDICT).into_iter().filter(|v| v.starts_with("completed ")).collect();
@@ -1040,7 +1063,7 @@ async fn a_lockfile_that_nobody_judged_gets_no_new_round() {
     for action in ["opened", "edited", "edited"] {
         app.deliver(action);
         app.work().await;
-        app.github.forget_checks();
+        app.never_posted().await;
     }
     assert_eq!(app.worker.runs.recent(None).await.expect("runs").len(), 1);
 }

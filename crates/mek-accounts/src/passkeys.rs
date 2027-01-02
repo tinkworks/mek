@@ -130,7 +130,7 @@ impl Accounts {
             created_ms: self.now_ms(),
             used_ms: None,
         };
-        match self.store.add_passkey(&passkey).await {
+        match self.store.add_passkey(&passkey, account.generation).await {
             Ok(()) => {}
             Err(StoreError::Taken) => return Err(Refused::Passkey),
             Err(e) => return Err(e.into()),
@@ -191,11 +191,13 @@ impl Accounts {
     async fn waiting(&self, cookie: &str) -> Result<Account, Refused> {
         let token = Token::presented(cookie).ok_or(Refused::Expired)?;
         let c = self.store.take_challenge(&token.digest()).await?.ok_or(Refused::Expired)?;
-        self.store.challenge(&c).await?;
+        if let Err(e) = self.store.challenge(&c).await {
+            return Err(if e == StoreError::Superseded { Refused::Expired } else { e.into() });
+        }
         if self.since_ms(c.created_ms) > self.policy.challenge_life {
             return Err(Refused::Expired);
         }
-        self.store.by_id(&c.account).await?.ok_or(Refused::Expired)
+        self.account_at(&c.account, c.generation).await?.ok_or(Refused::Expired)
     }
 
     /// Checks an assertion against the challenge it names, for `ceremony`, and for `account` if one is
@@ -212,6 +214,9 @@ impl Accounts {
         if a.response.user_handle.as_deref().is_some_and(|h| h != webauthn::user_handle(&passkey.account)) {
             return Err(Refused::Passkey);
         }
+        // Before the passkey counts as used, which fails once a reset removed it: so the account's generation is never
+        // later than the proof.
+        let owner = self.store.by_id(&passkey.account).await?.ok_or(Refused::Passkey)?;
         let verify = ceremony == Ceremony::SignIn;
         let counter = webauthn::assert(a, &challenge, rp, &passkey.key, passkey.counter, verify).map_err(|why| {
             tracing::info!(account = %passkey.account, %why, "a passkey sign-in was refused");
@@ -220,7 +225,7 @@ impl Accounts {
         if !self.store.use_passkey(&passkey.id, counter, self.now_ms()).await? {
             return Err(Refused::Passkey);
         }
-        self.store.by_id(&passkey.account).await?.ok_or(Refused::Passkey)
+        Ok(owner)
     }
 
     /// Signs in with a passkey alone: it verified its person, so no code is asked.
@@ -233,10 +238,10 @@ impl Accounts {
     pub async fn sign_in_passkey(&self, cookie: &str, a: &Assertion) -> Result<SignedIn, Refused> {
         let account = self.waiting(cookie).await?;
         let token = Token::presented(cookie).ok_or(Refused::Expired)?;
-        let checked = self.passkey_is(a, Ceremony::Second, Some(&account.id)).await?;
+        self.passkey_is(a, Ceremony::Second, Some(&account.id)).await?;
         // Done: the sign-in waits no more.
         self.store.take_challenge(&token.digest()).await?;
-        self.start(checked).await
+        self.start(account).await
     }
 
     /// Sudo mode for the session, with one of its account's passkeys.

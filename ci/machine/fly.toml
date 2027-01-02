@@ -6,3 +6,8 @@ app = "mek"
 
 [build]
 dockerfile = "Dockerfile"
+
+# As in the root fly.toml, or the deploy compiles mek a second time for the server's image.
+[build.args]
+FEATURES = "postgres"
+PROFILE = "release"

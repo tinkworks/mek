@@ -32,6 +32,7 @@ pub mod fake;
 pub mod fetch;
 pub mod fly;
 pub mod grotz;
+pub mod handover;
 pub mod job;
 pub mod ledger;
 pub mod money;
@@ -39,6 +40,7 @@ pub mod net;
 pub mod provider;
 pub mod runner;
 pub mod slots;
+pub mod split;
 pub use mek_client::s3 as store;
 pub mod sweep;
 

@@ -6,7 +6,10 @@
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -87,13 +90,33 @@ fn hashed(name: &str) -> bool {
     file.split('.').any(|part| part.len() == 12 && part.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Whether the address names its content's hash in `?v=`, as the page's links to `app.js`,
-/// `app_bg.wasm`, the loaders and the manifest do (`web-build.sh` stamps 16 hex digits): that address
-/// never changes what it serves, so a browser keeps it without asking again on the next visit.
-fn versioned(query: Option<&str>) -> bool {
-    query.is_some_and(|q| {
-        q.split('&').any(|pair| pair.strip_prefix("v=").is_some_and(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit())))
-    })
+/// The hash an address names in `?v=`, as the page's links to `app.js`, `app_bg.wasm`, the loaders
+/// and the manifest do (`web-build.sh` stamps the first 16 hex digits of the file's SHA-256).
+fn versioned(query: Option<&str>) -> Option<&str> {
+    query?.split('&').find_map(|pair| pair.strip_prefix("v=")).filter(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// A file's stamp, with the time and length it had when it was hashed: a watch build writes files anew.
+type Stamp = (SystemTime, u64, String);
+
+/// The stamps of the files asked for, all of them files of the build.
+static STAMPS: LazyLock<Mutex<HashMap<PathBuf, Stamp>>> = LazyLock::new(Mutex::default);
+
+/// Whether `version` is this file's own stamp. Only then does the address never change what it
+/// serves, and may a browser keep it without asking again. During a deploy the machine before can
+/// be asked for the new build's address, and its file must not stay in a browser under that name.
+fn is_stamp_of(version: &str, full: &std::path::Path) -> bool {
+    let Ok((modified, len)) = std::fs::metadata(full).and_then(|m| Ok((m.modified()?, m.len()))) else { return false };
+    let known = STAMPS.lock().unwrap_or_else(PoisonError::into_inner).get(full).cloned();
+    if let Some((_, _, stamp)) = known.filter(|(at, size, _)| *at == modified && *size == len) {
+        return stamp.eq_ignore_ascii_case(version);
+    }
+    let Ok(bytes) = std::fs::read(full) else { return false };
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    let stamp: String = digest.as_ref().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let same = stamp.eq_ignore_ascii_case(version);
+    STAMPS.lock().unwrap_or_else(PoisonError::into_inner).insert(full.to_owned(), (modified, len, stamp));
+    same
 }
 
 /// The encodings the build has a copy in, best first: the suffix of the copy beside the file and
@@ -164,12 +187,17 @@ pub(crate) async fn file(
     let html = kind.starts_with("text/html");
     // The page is rewritten below, so it is read as it is; the rest may come from a compressed copy.
     let wanted = if html { HeaderMap::new() } else { headers };
-    let Ok(Some((bytes, encoding))) = tokio::task::spawn_blocking(move || read(&full, &wanted)).await else {
+    let version = versioned(query.as_deref()).filter(|_| !html).map(str::to_owned);
+    let found = tokio::task::spawn_blocking(move || {
+        let (bytes, encoding) = read(&full, &wanted)?;
+        Some((bytes, encoding, version.is_some_and(|v| is_stamp_of(&v, &full))))
+    });
+    let Ok(Some((bytes, encoding, stamped))) = found.await else {
         return ApiError::not_found().into_response();
     };
     // A chunk named by its hash, or an address carrying it, never changes; everything else, the
     // page and the manifests' bare addresses included, may.
-    let cache = if !route && (hashed(&name) || versioned(query.as_deref())) { "public, max-age=31536000, immutable" } else { "no-cache" };
+    let cache = if !route && (hashed(&name) || stamped) { "public, max-age=31536000, immutable" } else { "no-cache" };
     let bytes = if html { based(bytes) } else { bytes };
     let page = html.then_some(bytes.as_slice());
     let Ok(policy) = HeaderValue::from_str(&policy(page)) else { return ApiError::not_found().into_response() };
@@ -233,10 +261,24 @@ mod tests {
 
     #[test]
     fn an_address_with_its_hash_is_cached_for_good() {
-        assert!(versioned(Some("v=0123456789abcdef")) && versioned(Some("x=1&v=0123456789ABCDEF")));
+        assert_eq!(versioned(Some("v=0123456789abcdef")), Some("0123456789abcdef"));
+        assert_eq!(versioned(Some("x=1&v=0123456789ABCDEF")), Some("0123456789ABCDEF"));
         for other in [None, Some(""), Some("v=0123"), Some("v=0123456789abcdeg"), Some("w=0123456789abcdef")] {
-            assert!(!versioned(other), "{other:?}");
+            assert_eq!(versioned(other), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn only_the_files_own_stamp_is_kept_for_good() {
+        let build = mek_testkit::Scratch::new("app-stamp");
+        let file = build.path().join("app.js");
+        std::fs::write(&file, "run()").expect("a file");
+        // printf 'run()' | shasum -a 256 | cut -c1-16
+        assert!(is_stamp_of("02fcae88bd120f59", &file) && is_stamp_of("02FCAE88BD120F59", &file));
+        assert!(!is_stamp_of("0123456789abcdef", &file), "another build's");
+        std::fs::write(&file, "run(1)").expect("a file");
+        assert!(!is_stamp_of("02fcae88bd120f59", &file), "written anew");
+        assert!(!is_stamp_of("02fcae88bd120f59", &build.path().join("none.js")));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! hashes, then only the files the server lacks, then the change manifest (slice 1 of #44/#45;
 //! docs/cli.md, "Before the push").
 //!
-//! The scan is pure git + filesystem: only tracked files that differ from `HEAD` are read, and
+//! The scan is pure git + filesystem: only tracked files that differ from the newest pushed commit are read, and
 //! untracked and ignored files are never read, sent or named — only their counts. The manifest is the
 //! same canonical JSON the server records ([`canonical_manifest`]); its SHA-256 is what makes a replay
 //! (the same manifest sent again) free. The transport and the sleeper are injected, so tests drive time
@@ -15,7 +15,7 @@
 //! re-scan finds nothing. A scan error holds too: nothing unscanned is ever sent.
 
 use crate::backend::BoxFut;
-use crate::error::Error;
+use crate::error::{Error, why_unreachable};
 use crate::wait::Sleep;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method};
@@ -65,7 +65,7 @@ pub struct Skipped {
     pub reason: String,
 }
 
-/// What the scan found: every tracked change against `HEAD`, and only the counts of what it left out.
+/// What the scan found: every tracked change against its base, and only the counts of what it left out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scan {
     pub base: String,
@@ -91,9 +91,12 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// Whether `url` is a server mek may send a token to: `https://` anywhere, or plain `http://` only to a
-/// loopback host. Returns the URL without a trailing slash.
+/// loopback host. Returns the URL without a trailing slash. Errors name that URL, so it can't hold a password.
 pub fn server_url(url: &str) -> Result<String, Error> {
-    let uri: http::Uri = url.parse().map_err(|_| Error::Usage(format!("--server isn't a URL: {url}")))?;
+    let uri: http::Uri = url.parse().map_err(|_| Error::Usage("the server isn't a URL: write https://HOST".into()))?;
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) || uri.query().is_some() {
+        return Err(Error::Usage("the server's URL has a user, a password or a query, which mek doesn't use: write https://HOST".into()));
+    }
     let host = uri.host().unwrap_or_default();
     let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
     let ok = uri.scheme_str() == Some("https") || (uri.scheme_str() == Some("http") && loopback);
@@ -183,11 +186,10 @@ impl Transport for HttpTransport {
             let body = serde_json::to_vec(&json!({"hashes": hashes})).map_err(|e| Error::Usage(e.to_string()))?;
             let mut headers = Self::headers(token);
             headers.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
-            let answer = self
-                .http
-                .send(Method::POST, &format!("{server}/daemon/blobs/missing"), &headers, Some(body.into()))
-                .await
-                .map_err(|e| Error::Unreachable { what: "asking for missing blobs", host: server.to_owned(), why: e.to_string() })?;
+            let answer =
+                self.http.send(Method::POST, &format!("{server}/daemon/blobs/missing"), &headers, Some(body.into())).await.map_err(
+                    |e| Error::Unreachable { what: "asking for missing blobs", host: server.to_owned(), why: why_unreachable(&e) },
+                )?;
             if !answer.status.is_success() {
                 return Err(Error::Status { what: "asking for missing blobs", host: server.to_owned(), status: answer.status.as_u16() });
             }
@@ -211,7 +213,7 @@ impl Transport for HttpTransport {
                 .http
                 .send(Method::POST, &url, &Self::headers(token), Some(bytes.to_vec().into()))
                 .await
-                .map_err(|e| Error::Unreachable { what: "uploading a blob", host: server.to_owned(), why: e.to_string() })?;
+                .map_err(|e| Error::Unreachable { what: "uploading a blob", host: server.to_owned(), why: why_unreachable(&e) })?;
             if answer.status.is_success() {
                 Ok(())
             } else {
@@ -229,7 +231,7 @@ impl Transport for HttpTransport {
                 .http
                 .send(Method::POST, &format!("{server}/daemon/changes"), &headers, Some(body.into()))
                 .await
-                .map_err(|e| Error::Unreachable { what: "recording the change", host: server.to_owned(), why: e.to_string() })?;
+                .map_err(|e| Error::Unreachable { what: "recording the change", host: server.to_owned(), why: why_unreachable(&e) })?;
             if answer.status.is_success() {
                 Ok(())
             } else {
@@ -295,6 +297,19 @@ pub fn worktree_id(worktree: &Path) -> Result<String, Error> {
 
 /// The repository as `owner/name`, from the git remote: `upstream`, else `origin`, else the only one.
 pub fn remote_repo(worktree: &Path) -> Result<String, Error> {
+    let url = remote_url(worktree)?;
+    repo_from_url(&url).ok_or_else(|| Error::Usage(format!("the remote's URL isn't OWNER/NAME: {url}")))
+}
+
+/// Whether the remote that [`remote_repo`] reads is on GitHub. An ssh alias for it isn't known to be. This finds a mix-up
+/// of hosts; it doesn't make a checkout's code safe to build.
+pub fn remote_is_github(worktree: &Path) -> Result<bool, Error> {
+    let url = remote_url(worktree)?;
+    let github = |host: &str| ["github.com", "www.github.com", "ssh.github.com"].iter().any(|g| host.eq_ignore_ascii_case(g));
+    Ok(host_from_url(&url).is_some_and(github))
+}
+
+fn remote_url(worktree: &Path) -> Result<String, Error> {
     let remotes = git_text(worktree, &["remote"])?;
     let names: Vec<&str> = remotes.lines().collect();
     let pick = names
@@ -306,8 +321,22 @@ pub fn remote_repo(worktree: &Path) -> Result<String, Error> {
     let Some(name) = pick else {
         return Err(Error::Usage("no git remote, and --repo wasn't given; set --repo OWNER/NAME".into()));
     };
-    let url = git_text(worktree, &["remote", "get-url", name])?;
-    repo_from_url(&url).ok_or_else(|| Error::Usage(format!("the remote's URL isn't OWNER/NAME: {url}")))
+    git_text(worktree, &["remote", "get-url", name])
+}
+
+/// The host of a remote URL, without a user or a port. Git reads `git@host:path` up to the first colon. None for a URL
+/// whose host git may read in another way: it ends the host at a `?` or `#`, and decodes `%2F`.
+fn host_from_url(url: &str) -> Option<&str> {
+    let authority = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next()?,
+        None => url.split_once(':')?.0,
+    };
+    if !authority.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@".contains(&b)) {
+        return None;
+    }
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = host.split_once(':').map_or(host, |(host, _)| host);
+    (!host.is_empty()).then_some(host)
 }
 
 /// Reads `owner/name` from a remote URL, in any form git takes.
@@ -326,9 +355,10 @@ fn repo_from_url(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
-/// Scans `worktree`: the tracked changes against `HEAD`, and only the counts of what is left out.
+/// Scans `worktree`: the tracked changes against the newest commit its remote has, committed or not, and only the
+/// counts of what is left out. mek judges them on a commit GitHub has (#45). Without such a commit, against `HEAD`.
 pub fn scan(worktree: &Path) -> Result<Scan, Error> {
-    scan_against(worktree, "HEAD")
+    scan_against(worktree, pushed_base(worktree).as_deref().unwrap_or("HEAD"))
 }
 
 /// Scans `worktree` against commit `base`: every tracked file that differs from it, committed or not, and only the
@@ -632,6 +662,27 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    #[test]
+    fn a_remotes_host_is_read_in_any_form_git_takes() {
+        for (url, host) in [
+            ("https://github.com/acme/widgets.git", Some("github.com")),
+            ("https://user@GitHub.com/acme/widgets", Some("GitHub.com")),
+            ("ssh://git@github.com:22/acme/widgets.git", Some("github.com")),
+            ("git@github.com:acme/widgets.git", Some("github.com")),
+            ("https://github.com@elsewhere.example/acme/widgets", Some("elsewhere.example")),
+            ("https://elsewhere.example/github.com/widgets", Some("elsewhere.example")),
+            ("ssh://git@ssh.github.com:443/acme/widgets.git", Some("ssh.github.com")),
+            // Git connects to elsewhere.example for each of these.
+            ("https://elsewhere.example?@github.com/acme/widgets", None),
+            ("https://elsewhere.example#@github.com/acme/widgets", None),
+            ("ssh://elsewhere.example%2Fx@github.com/acme/widgets", None),
+            ("/srv/git/widgets.git", None),
+            ("file:///srv/git/widgets.git", None),
+        ] {
+            assert_eq!(host_from_url(url), host, "{url}");
+        }
+    }
+
     /// A transport that records what was sent and answers `missing` from a script.
     #[derive(Default)]
     struct Fake {
@@ -741,6 +792,21 @@ mod tests {
         let mut got = actions(&scan.files);
         got.sort_unstable();
         assert_eq!(got, [("a", "upsert"), ("b", "delete"), ("c", "upsert"), ("d", "delete"), ("e", "upsert")]);
+    }
+
+    /// mek judges the change on a commit GitHub has, so a commit that isn't pushed is part of the change (#45).
+    #[test]
+    fn scan_is_against_the_newest_pushed_commit() {
+        let s = repo("scan-pushed", &[("a", "a1"), ("b", "b1")]);
+        let pushed = git(&s, &["rev-parse", "HEAD"]);
+        git(&s, &["update-ref", "refs/remotes/origin/main", &pushed]);
+        std::fs::write(s.join("a"), "a2").expect("modify a");
+        git(&s, &["commit", "-q", "-am", "not pushed"]);
+        std::fs::write(s.join("b"), "b2").expect("modify b");
+
+        let scan = scan(&s).expect("scan");
+        assert_eq!(scan.base, pushed);
+        assert_eq!(actions(&scan.files), [("a", "upsert"), ("b", "upsert")]);
     }
 
     #[cfg(unix)]

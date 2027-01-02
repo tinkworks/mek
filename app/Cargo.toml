@@ -24,17 +24,18 @@ mek-fake = { path = "../crates/mek-fake" }
 mek-ux = { path = "../crates/mek-ux" }
 # The server's answers (`mek_ux::wire`).
 serde_json = "1"
+serde = "1"
 
 # One URL and one rev for every Rune dependency (crates/rune/README.md, "Depending on Rune").
 # The desktop takes Rune's default features, which leave out `tooling`: a release build carries no
 # agent tooling (debug builds keep `--snap`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "85ff08c8e227c109537c6e6c2aa177ff53583ddd", features = ["split"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4152d10f0851e4ccf59921f4c1870e01fdf9b9eb", features = ["split"] }
 
 # The web takes only what the app uses, so `main` stays under the split check's ceiling: no
 # devtools, media, PDF, spellcheck or image decoders.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "85ff08c8e227c109537c6e6c2aa177ff53583ddd", default-features = false, features = [
+rune = { git = "https://github.com/anomalyco/rune", rev = "4152d10f0851e4ccf59921f4c1870e01fdf9b9eb", default-features = false, features = [
     "a11y-tree",
     "accessibility",
     "cpu-boot",
@@ -60,12 +61,9 @@ web-sys = { version = "0.3.106", features = [
     "RequestRedirect",
     "Response",
     "ResponseType",
+    "Storage",
     "Window",
 ] }
-
-[dev-dependencies]
-# The tests write the server's answers.
-serde = "1"
 
 # An unsafe boundary (AGENTS.md, docs/unsafe-boundaries.md): `#[rune::split]` emits
 # `#[allow(unsafe_code)]` on the shim it generates, which is the only unsafe here. So `deny`, not

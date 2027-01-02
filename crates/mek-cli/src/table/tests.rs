@@ -50,8 +50,8 @@ const SERVED: usize = 10;
 #[tokio::test]
 async fn what_isnt_served_says_so_and_a_person_only_operation_refuses_an_agent() {
     let (person, _) = context(Script::default(), Limits::TERMINAL);
-    // `settings`, `session`, `transfer`, `trust` and `vouch` ask mek's own server, which the e2e suite starts.
-    for o in OPERATIONS[SERVED..].iter().filter(|o| !matches!(o.command.0, "settings" | "session" | "transfer" | "trust" | "vouch")) {
+    // `repo view`, `settings`, `session`, `transfer`, `trust` and `vouch` ask mek's own server, which the e2e suite starts.
+    for o in OPERATIONS[SERVED..].iter().filter(|o| !o.built) {
         let mut arguments = Map::new();
         for p in o.params.iter().filter(|p| p.need == Need::Always) {
             let value = match p.kind {
@@ -71,6 +71,32 @@ async fn what_isnt_served_says_so_and_a_person_only_operation_refuses_an_agent()
             assert!(refused.to_string().contains("a person's credential"), "{}: {refused}", o.tool());
         }
     }
+}
+
+/// Nobody signs in only to read that a command isn't built: that is said first, with what does the same on GitHub.
+#[tokio::test]
+async fn what_isnt_built_says_so_before_it_asks_for_a_token() {
+    let asked = |tool: &str| crate::Question {
+        operation: find(tool),
+        params: Map::new(),
+        fields: None,
+        asked: crate::Asked { host: None, repo: None },
+    };
+    let around = crate::fake::Around::default();
+    let error = crate::ask(asked("issue_list"), &around).await.expect_err("not built");
+    assert_eq!(error.to_string(), "`mek issue list` isn't built yet. On GitHub, use `gh issue list`");
+    assert_eq!((error.code(), error.exit()), ("unsupported", 7));
+    let error = crate::ask(asked("billing_view"), &around).await.expect_err("not built");
+    assert_eq!(error.to_string(), "`mek billing view` isn't built yet");
+
+    // An agent isn't sent to GitHub to approve there.
+    let error = crate::ask(asked("review_approve"), &around).await.expect_err("only a person");
+    assert_eq!((error.code(), error.exit()), ("forbidden", 4), "{error}");
+    assert!(!error.to_string().contains("gh "), "{error}");
+
+    assert!(find("issue_list").about().starts_with("Not built yet. ") && !find("run_list").about().contains("Not built yet"));
+    assert_eq!(super::group_about("issue", "Issues"), "Issues (not built yet)");
+    assert_eq!(super::group_about("pr", "Changes"), "Changes", "`mek pr checks` is built");
 }
 
 /// `--json` offers exactly the fields that the answer has.

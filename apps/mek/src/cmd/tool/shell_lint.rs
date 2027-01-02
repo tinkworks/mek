@@ -259,7 +259,8 @@ fn follows_sources(root: &Path) -> anyhow::Result<bool> {
 /// actionlint over the workflow files by name, with the repository's config when it has one: given no files,
 /// actionlint looks for the project through `.git`, which a source unpacked from a tarball doesn't have.
 fn actionlint_argv(root: &Path) -> anyhow::Result<Vec<String>> {
-    let mut argv = vec!["actionlint".to_owned()];
+    // Without pyflakes, which it would run on Python steps where `PATH` has one: mek's image has none, and pins none.
+    let mut argv = vec!["actionlint".to_owned(), "-pyflakes=".to_owned()];
     if let Some(config) = [".github/actionlint.yaml", ".github/actionlint.yml"].into_iter().find(|c| root.join(c).is_file()) {
         argv.extend(["-config-file".to_owned(), config.to_owned()]);
     }
@@ -332,9 +333,12 @@ mod tests {
             root,
             &[(".github/workflows/ci.yml", "on: push\n"), (".github/workflows/a.yaml", "on: push\n"), (".github/workflows/README.md", "")],
         );
-        assert_eq!(actionlint_argv(root).expect("argv"), ["actionlint", ".github/workflows/a.yaml", ".github/workflows/ci.yml"]);
+        assert_eq!(
+            actionlint_argv(root).expect("argv"),
+            ["actionlint", "-pyflakes=", ".github/workflows/a.yaml", ".github/workflows/ci.yml"]
+        );
         write(root, &[(".github/actionlint.yaml", "")]);
-        assert_eq!(actionlint_argv(root).expect("argv")[1..3], ["-config-file", ".github/actionlint.yaml"]);
+        assert_eq!(actionlint_argv(root).expect("argv")[2..4], ["-config-file", ".github/actionlint.yaml"]);
     }
 
     #[test]

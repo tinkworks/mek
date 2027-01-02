@@ -5,7 +5,7 @@
 
 use crate::backend::{Backend, BoxFut};
 use crate::budget::Budget;
-use crate::error::Error;
+use crate::error::{Error, why_unreachable};
 use crate::host::{Host, Repository};
 use crate::model::{Check, Checks, Filter, Job, Layer, Quota, Run, Runs, Stack, State, Verdict};
 use crate::text::Text;
@@ -178,15 +178,10 @@ impl GitHub {
     }
 
     fn unreachable(&self, what: &'static str, error: &mek_client::Error) -> Error {
-        let why = match error {
-            mek_client::Error::TooLarge(bytes) => return Error::TooMuch { what, limit: format!("{} MB", bytes >> 20) },
-            mek_client::Error::Timeout(after) => format!("nothing within {} s", after.as_secs()),
-            // Its own text can hold the URL, and a log's URL is a password for that log.
-            mek_client::Error::Url(..) => "not a URL".to_owned(),
-            mek_client::Error::Request(e) => std::error::Error::source(e).map_or_else(|| "no connection".to_owned(), ToString::to_string),
-            other => other.to_string(),
-        };
-        Error::Unreachable { what, host: self.host.clone(), why }
+        if let mek_client::Error::TooLarge(bytes) = error {
+            return Error::TooMuch { what, limit: format!("{} MB", bytes >> 20) };
+        }
+        Error::Unreachable { what, host: self.host.clone(), why: why_unreachable(error) }
     }
 
     fn judge(&self, what: &'static str, ours: bool, answer: Response) -> Result<Response, Error> {
@@ -318,6 +313,38 @@ impl GitHub {
                 checks: runs.into_iter().map(Check::from).chain(statuses.into_iter().map(Check::from)).collect(),
             })
         }
+    }
+
+    /// The one open pull request on `branch`, which is the repository's own: mek takes no local answer for a fork's.
+    pub(crate) async fn pull_of(&self, repo: &Repository, branch: &str) -> Result<crate::BranchPull, Error> {
+        let found = self.pulls_from(repo, branch).await?;
+        let [pull] = found.as_slice() else {
+            let count = if found.is_empty() { "no" } else { "more than one" };
+            let branch = Text::line(branch);
+            return Err(Error::Usage(format!("{} has {count} open pull request in {repo}: name one with --pr N", branch.as_str())));
+        };
+        let (main, mut on) = (&pull.base.repo.default_branch, pull.base.name.clone());
+        // The rule of mek's worker (`layer_below`), with its limit.
+        for _ in 0..MAX_BELOW {
+            if on == *main {
+                break;
+            }
+            let Ok([below]) = <[StackPull; 1]>::try_from(self.pulls_from(repo, &on).await?) else { break };
+            on = below.base.name;
+        }
+        let (title, base) = (Text::line(&pull.title), Text::line(&pull.base.name));
+        Ok(crate::BranchPull { number: pull.number, title, base, tested: on == *main })
+    }
+
+    /// The open pull requests from `branch` of the repository itself.
+    async fn pulls_from(&self, repo: &Repository, branch: &str) -> Result<Vec<StackPull>, Error> {
+        let owner = repo.to_string().split('/').next().unwrap_or_default().to_owned();
+        let path = format!("/repos/{repo}/pulls?state=open&head={}", encode(&format!("{owner}:{branch}")));
+        let mut found: Vec<StackPull> = self.whole("finding the branch's pull request", &path, |page: Vec<StackPull>| page).await?;
+        found.retain(|pull| {
+            pull.head.name == branch && pull.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&pull.base.repo.full_name))
+        });
+        Ok(found)
     }
 
     /// See [`Backend::stack`]. The stack ends where no single open pull request of the same repository is on a
@@ -785,6 +812,9 @@ struct PullAnswer {
     head: CommitAnswer,
     base: BaseAnswer,
 }
+
+/// The most pull requests below one in a stack.
+const MAX_BELOW: usize = 16;
 
 #[derive(Deserialize)]
 struct StackPull {

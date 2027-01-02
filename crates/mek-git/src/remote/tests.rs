@@ -139,6 +139,30 @@ async fn a_publish_fills_an_empty_machine_and_later_ones_add_only_what_is_new() 
     world.hydrates("c").await;
 }
 
+/// A mirror filled from the bucket has what the packs of earlier pushes brought along, and serves none of it.
+#[tokio::test]
+async fn a_filled_mirror_serves_only_what_its_refs_reach() {
+    use crate::serve::tests::gives;
+    let world = World::new("remote-unreached");
+    let a = world.machine("a");
+    let first = work(&world.source(), &["rev-parse", "HEAD"]);
+    let gone = world.commit(10);
+    world.mirror(&a).await;
+    work(&world.source(), &["reset", "--quiet", "--hard", "HEAD~1"]);
+    let main = world.commit(10);
+    world.mirror(&a).await;
+    let b = world.hydrates("b").await;
+    assert!(b.store().has(&name(), &[&gone]).expect("has"), "the packs bring it along");
+    for (id, given) in [(&first, true), (&main, true), (&gone, false)] {
+        assert_eq!(gives(b.store(), &name(), id).await, given, "{id}");
+    }
+    // The same after a mirror that was there catches up: `a` moves the branch back once more.
+    work(&world.source(), &["reset", "--quiet", "--hard", &first]);
+    world.mirror(&a).await;
+    drop(b.begin(&name()).await);
+    assert!(!gives(b.store(), &name(), &main).await && gives(b.store(), &name(), &first).await);
+}
+
 #[tokio::test]
 async fn packs_are_cut_and_compacted_and_the_old_ones_stay() {
     let world = World::new("remote-compact");

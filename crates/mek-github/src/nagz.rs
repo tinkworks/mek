@@ -38,7 +38,8 @@ pub(crate) const MAX_SUBMODULES: usize = 1_000;
 
 /// The largest Rust file nagz parses, and the most Rust it parses for one job; what is over either isn't parsed, and the
 /// check passes with a warning on its title (the owner, 2026-12-20). nagz keeps what it parsed until the run ends, and the
-/// server has 1 GB: the caps keep the worst shape measured under 650 MB, with room for the server's own use. Release build
+/// server has 1 GB. What bounds the memory whatever the text is the limit on a parse (`parser.rs`); these keep the usual shapes
+/// of generated code within it. Release build
 /// of nagz 06c7d635, one thread, on a Mac, 2026-12-20, `/usr/bin/time -l` on an example that lints the files as modules
 /// of one crate: three 4 MiB chains of `else if` peaked at 609 MB, six 2 MiB ones at 538 MB, three 4 MiB files of flat
 /// `const` arrays at 280 MB and of one-line `fn`s at 388 MB; mek's own 5.5 MB of Rust at 43 MB.
@@ -474,11 +475,26 @@ fn found_targets(manifests: &[(PathBuf, Vec<u8>)], paths: &BTreeSet<PathBuf>, re
     out
 }
 
+/// The modules that `text` declares, from `cache` or kept there for nagz, which looks for them under the same key.
+fn modules(text: &str, cache: &mut nagz::Cache) -> Vec<nagz::ModDecl> {
+    let key = nagz::Cache::bytes_key(text.as_bytes());
+    if let Some(summary) = cache.summary(&key) {
+        return summary.mods.clone();
+    }
+    let summary = nagz::summarize(text);
+    let mods = summary.mods.clone();
+    // As nagz does: a file that is too deep to parse has an empty summary, and nagz has to find that out itself.
+    if !mods.is_empty() {
+        cache.insert_summary(key, summary);
+    }
+    mods
+}
+
 /// Gives `add` where the modules that `file` declares or includes may be, in the order of its text, as rustc and nagz
 /// look for them: each path, whether its own `mod`s are beside it, and whether an `include!` names it.
-fn reaches(file: &Reached, text: &str, add: &mut dyn FnMut(PathBuf, bool, bool)) {
+fn reaches(file: &Reached, text: &str, cache: &mut nagz::Cache, add: &mut dyn FnMut(PathBuf, bool, bool)) {
     let beside = file.path.parent().unwrap_or(Path::new(""));
-    for module in nagz::summarize(text).mods {
+    for module in modules(text, cache) {
         let mut stem = file.path.file_stem().filter(|_| !file.own_dir);
         let mut dir = beside.to_path_buf();
         for (at, name) in module.inline.iter().enumerate() {
@@ -518,8 +534,8 @@ fn spend_on_crates(
     manifests: &[(PathBuf, Vec<u8>)],
     links: &BTreeMap<PathBuf, PathBuf>,
     waiting: &mut BTreeMap<PathBuf, Vec<u8>>,
-    held: &mut BTreeSet<PathBuf>,
-    load: &mut Load<'_>,
+    (held, load): (&mut BTreeSet<PathBuf>, &mut Load<'_>),
+    cache: &mut nagz::Cache,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let all: BTreeSet<PathBuf> = waiting.keys().chain(held.iter()).cloned().collect();
     let unread = held.clone();
@@ -551,7 +567,7 @@ fn spend_on_crates(
             let Some((real, bytes)) = sizes.take(real, bytes) else { continue };
             let parsed = is_rust(&real.to_string_lossy()) && bytes.len() <= MAX_WALKED;
             if let Some(text) = std::str::from_utf8(&bytes).ok().filter(|_| parsed) {
-                reaches(&file, text, &mut |path, own_dir, included| queue(&mut next, path, own_dir, included));
+                reaches(&file, text, cache, &mut |path, own_dir, included| queue(&mut next, path, own_dir, included));
             }
             kept.push((real, bytes));
         }
@@ -591,10 +607,22 @@ fn unfollowed_includes(
     included
 }
 
+/// [`lint_with`] no cache.
+#[cfg(test)]
+pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, threads: usize) -> Result<Linted, String> {
+    lint_with(merge, load, allow_warnings, threads, &mut nagz::Cache::default())
+}
+
 /// Lints `merge`, reading its held files with `load` when nagz asks for them. A warning is an error unless
 /// `allow_warnings`, as with clippy's `-D warnings`. An error when the merge has more links or submodules than mek
-/// follows, or when `load` fails.
-pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, threads: usize) -> Result<Linted, String> {
+/// follows, or when `load` fails. What `cache` has isn't parsed again, and what is found goes in it.
+pub(crate) fn lint_with(
+    merge: Merge,
+    load: &mut Load<'_>,
+    allow_warnings: bool,
+    threads: usize,
+    cache: &mut nagz::Cache,
+) -> Result<Linted, String> {
     let Merge { files, held, links, submodules } = merge;
     if links.len() > MAX_LINKS {
         return Err(format!("the merge has over {MAX_LINKS} symbolic links, more than mek follows"));
@@ -626,7 +654,7 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
     waiting.extend(targeted);
     // The budget goes to what the crates reach, in module order, then to what is in a `src/`, then to the rest, so that
     // files no crate uses can't push a crate's own code past it.
-    let reached = spend_on_crates(&mut sizes, &files, &links, &mut waiting, &mut held, load)?;
+    let reached = spend_on_crates(&mut sizes, &files, &links, &mut waiting, (&mut held, load), cache)?;
     let mut rest: Vec<(PathBuf, Vec<u8>)> = waiting.into_iter().collect();
     rest.sort_by_key(|(path, _)| !path.components().any(|part| part.as_os_str() == "src"));
     files.extend(reached);
@@ -651,7 +679,6 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
     let mut read: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
     let mut config = nagz::Config::default();
     config.deny_warnings = !allow_warnings;
-    let mut cache = nagz::Cache::default();
     let mut pass = 1;
     let mut seen;
     let report = loop {
@@ -666,7 +693,7 @@ pub(crate) fn lint(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, thre
             big: &big,
             paths: &paths,
         };
-        let report = nagz::lint_files(&tree, &config, &mut cache, threads);
+        let report = nagz::lint_files(&tree, &config, cache, threads);
         let asked = tree.asked.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         seen = tree.seen.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         if asked.is_empty() || pass == MAX_PASSES {
@@ -1114,6 +1141,34 @@ mod tests {
         assert_eq!(aside.outcome, Outcome::Passed, "{}", aside.summary);
         assert!(aside.summary.contains("`third-party`: wasn't read, and nagz found no crate that uses it"), "{}", aside.summary);
         assert!(!aside.summary.contains("LICENSE"), "a link to a text is no news: {}", aside.summary);
+    }
+
+    /// What is found again in a cache is what a parse finds: also a file that is too deep, which a cache has no findings of.
+    #[test]
+    fn a_cache_changes_no_answer() {
+        let deep = format!("fn f() -> u8 {{ {}1{} }}\nmod under;\n", "(".repeat(20_000), ")".repeat(20_000));
+        let lib = "mod deep;\nmod a;\nmod gone;\ninclude!(\"more.rs\");\npub fn f() -> u8 {\n    return 1;\n}\n";
+        let merge = |a: &str| Merge {
+            files: [
+                ("Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+                ("src/lib.rs", lib),
+                ("src/deep.rs", &deep),
+                ("src/a.rs", a),
+                ("src/a/b.rs", "pub fn g() {\n    return;\n}\n"),
+                ("src/more.rs", "fn h() {}\n"),
+            ]
+            .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
+            .to_vec(),
+            ..Merge::default()
+        };
+        let mut none = |_: &[String]| Err("nothing is held".to_owned());
+        let mut cache = nagz::Cache::default();
+        for a in ["mod b;\n", "mod b;\n", "mod b;\npub fn i() -> u8 {\n    return 2;\n}\n", "pub mod b;\n"] {
+            let with = answer(&lint_with(merge(a), &mut none, false, 1, &mut cache).expect("linted")).expect("an answer");
+            let without = answer(&lint(merge(a), &mut none, false, 1).expect("linted")).expect("an answer");
+            assert_eq!((with.outcome, with.value, &with.summary), (without.outcome, without.value, &without.summary), "{a}");
+            assert!(with.summary.contains("`src/deep.rs`: its code nests too deep"), "{}", with.summary);
+        }
     }
 
     /// Review of #513, finding 6: deep nesting is unchecked, and fails, instead of overflowing the stack of the server.

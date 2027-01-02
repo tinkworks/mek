@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mek_core::clock::{SharedClock, lock};
+use tokio::sync::Semaphore;
 
 use crate::money::{Cents, Size};
 use crate::provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status, Work};
@@ -33,6 +34,8 @@ struct Inner {
     fail_stops: u32,
     slow_stops: u32,
     fail_lists: u32,
+    keeps_volumes: bool,
+    fail_statuses: u32,
     /// Machines that removed themselves: on no list, and still known by their id.
     destroyed: BTreeMap<MachineId, Machine>,
 }
@@ -47,6 +50,8 @@ pub struct FakeProvider {
     inner: Mutex<Inner>,
     /// Told the job of each start before the start is answered.
     starting: Mutex<Option<OnStart>>,
+    /// What stops wait for ([`FakeProvider::hold_stops`]).
+    held: Mutex<Option<Arc<Semaphore>>>,
 }
 
 impl std::fmt::Debug for FakeProvider {
@@ -58,7 +63,7 @@ impl std::fmt::Debug for FakeProvider {
 impl FakeProvider {
     /// No machines, on `clock`.
     pub fn new(clock: SharedClock) -> Self {
-        FakeProvider { clock, inner: Mutex::default(), starting: Mutex::default() }
+        FakeProvider { clock, inner: Mutex::default(), starting: Mutex::default(), held: Mutex::default() }
     }
 
     /// Calls `f` with the job of each start, before the start is answered: what a machine does meanwhile.
@@ -82,6 +87,18 @@ impl FakeProvider {
         lock(&self.inner).drop_starts = n;
     }
 
+    /// Every [`Provider::stop`] from now on waits until [`FakeProvider::let_stops`].
+    pub fn hold_stops(&self) {
+        *lock(&self.held) = Some(Arc::new(Semaphore::new(0)));
+    }
+
+    /// The stops that wait go on, and later ones don't wait.
+    pub fn let_stops(&self) {
+        if let Some(held) = lock(&self.held).take() {
+            held.close();
+        }
+    }
+
     /// The next `n` stops fail.
     pub fn fail_stops(&self, n: u32) {
         lock(&self.inner).fail_stops = n;
@@ -91,6 +108,16 @@ impl FakeProvider {
     /// until a later stop.
     pub fn slow_stops(&self, n: u32) {
         lock(&self.inner).slow_stops = n;
+    }
+
+    /// Every machine is a warm slot's from now on ([`Provider::keeps_volume`]).
+    pub fn keep_volumes(&self) {
+        lock(&self.inner).keeps_volumes = true;
+    }
+
+    /// The next `n` [`Provider::status`]es get no answer.
+    pub fn fail_statuses(&self, n: u32) {
+        lock(&self.inner).fail_statuses = n;
     }
 
     /// The next `n` listings fail.
@@ -152,18 +179,31 @@ impl Provider for FakeProvider {
         lock(&self.inner).noted.push((machine.clone(), holds));
     }
 
+    fn keeps_volume(&self, _: &MachineId) -> bool {
+        lock(&self.inner).keeps_volumes
+    }
+
     fn start(&self, job: &Job) -> impl Future<Output = Result<MachineId, ProviderError>> + Send {
         // As Fly's provider does for each call, so a dispatch's timing names it.
         crate::provider::note_step("create", 0);
         std::future::ready(self.start_now(job))
     }
 
-    fn stop(&self, id: &MachineId) -> impl Future<Output = Result<(), ProviderError>> + Send {
-        std::future::ready(self.stop_now(id))
+    async fn stop(&self, id: &MachineId) -> Result<(), ProviderError> {
+        let held = lock(&self.held).clone();
+        if let Some(held) = held {
+            // Closed, never given: that is the sign to go on.
+            let _ = held.acquire().await;
+        }
+        self.stop_now(id)
     }
 
     fn status(&self, id: &MachineId) -> impl Future<Output = Result<Status, ProviderError>> + Send {
-        std::future::ready(self.status_now(id))
+        let mut inner = lock(&self.inner);
+        let failed = inner.fail_statuses.checked_sub(1);
+        inner.fail_statuses = failed.unwrap_or(0);
+        drop(inner);
+        std::future::ready(if failed.is_some() { Err(ProviderError::Failed("timed out".into())) } else { self.status_now(id) })
     }
 }
 

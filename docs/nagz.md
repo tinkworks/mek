@@ -213,6 +213,15 @@ those files wherever they are, of the links and of the submodules, the commit of
 rules in mek's `nagz.rs`, so a job with the same inputs gets its earlier answer
 ([design.md](design.md#from-a-push-to-a-result) item 3), and a new nagz or new rules answer anew.
 
+What nagz found in a file is kept for the repository's next `nagz()` (design 1 above; `crates/mek-github/src/nagz_cache.rs`),
+so a run parses the files that changed and not the whole tree (#408). The last cache of each repository is in memory and, with
+`MEK_CACHE_*`, at `nagz/<nagz's commit>/<repository>` in the fetch cache's bucket, where the next mek finds it after a deploy.
+It is sent to the process that parses, which gives it back with its answer unless the change is a fork's. The answer is the same without one: a
+bucket that doesn't answer within a second, or bytes that aren't a cache, cost a parse of every file. A fork's pull request reads
+the cache and never writes it. One over 2 MiB is dropped and starts again, as entries of old files stay in it. When mek links
+another nagz the objects of the one before are left behind, one for each repository; a lifecycle rule on `nagz/` may delete
+them, or any other, at no more cost than a parse.
+
 It is green only for what nagz checked:
 
 | What nagz says | mek's check |

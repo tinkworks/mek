@@ -2,7 +2,9 @@
 //! [`mek_machines::sweep()`]): once at its start, after it has taken over the runs an earlier start left open, and again
 //! when one of those runs ends for which a booking was left. A booking that can't be told yet, as its machine may still be
 //! on its way, is looked at again when the next run of any kind ends after that time; what a failed sweep or a start with no
-//! clear answer left, when the next run ends. Never on a timer.
+//! clear answer left, when the next run ends; what a job's own end left, as it says so ([`Machines::left`]), since its run
+//! can be over by then. And at once when a run ends that nobody waits for, such as one a newer push supersedes: its jobs
+//! may still be on machines ([`Sweeping::nobody_waits`]). Never on a timer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -13,6 +15,7 @@ use mek_machines::{RunState, Swept};
 use mek_runs::{JobId, RunId, Store};
 
 use crate::machines::Machines;
+use crate::stages::Apart;
 
 /// What the sweeps wait for.
 #[derive(Default)]
@@ -29,6 +32,8 @@ struct Seen {
     waited: BTreeSet<RunId>,
     /// The runs that ended while it went on: it may have read them as open.
     ended: BTreeSet<RunId>,
+    /// A run that nobody waits for ended while it went on.
+    again: bool,
     /// From when on a sweep can tell more ([`Swept::later`]), since the Unix epoch.
     later: Option<Duration>,
 }
@@ -45,26 +50,41 @@ impl Sweeping {
         }
     }
 
+    /// A run was ended in the middle: the sweep tells its jobs' machines to stop.
+    pub(crate) fn nobody_waits(&self) {
+        let mut seen = lock(&self.seen);
+        if seen.swept {
+            self.due.notify_one();
+        } else {
+            seen.again = true;
+        }
+    }
+
     /// Sweeps now, and after each [`Sweeping::ended`] that may leave more to do. Never returns.
-    pub(crate) async fn run<S: Sleeper>(&self, machines: Option<&dyn Machines>, runs: &dyn Store, retry: &Executor<S>) {
+    pub(crate) async fn run<S: Sleeper>(&self, machines: Option<&dyn Machines>, runs: &dyn Store, retry: &Executor<S>, apart: &Apart) {
         let Some(machines) = machines else {
             // Nothing will ever be swept, so nothing is remembered either.
             *lock(&self.seen) = Seen { swept: true, ..Seen::default() };
             return std::future::pending().await;
         };
         loop {
-            let (waited, later) = sweep(machines, runs, retry).await;
+            let (waited, later) = apart.run("sweep", sweep(machines, runs, retry)).await;
             let again = {
                 let mut seen = lock(&self.seen);
                 let ended = std::mem::take(&mut seen.ended);
-                let again = waited.iter().any(|run| ended.contains(run)) || (machines.unsettled() && !ended.is_empty());
+                let again = std::mem::take(&mut seen.again)
+                    || waited.iter().any(|run| ended.contains(run))
+                    || (machines.unsettled() && !ended.is_empty());
                 (seen.waited, seen.later) = (waited, later);
                 seen.waited.retain(|run| !ended.contains(run));
                 seen.swept = !again;
                 again
             };
             if !again {
-                self.due.notified().await;
+                tokio::select! {
+                    () = self.due.notified() => {}
+                    () = machines.left() => {}
+                }
                 lock(&self.seen).swept = false;
             }
         }
@@ -102,7 +122,11 @@ async fn states(runs: &dyn Store, jobs: Vec<String>) -> Result<BTreeMap<String, 
     }
     let found = runs.runs_of(&ids).await.map_err(|e| e.to_string())?;
     let at = |ms: i64| u64::try_from(ms).ok().map(Duration::from_millis);
-    let state = |of: mek_runs::RunOf| if of.open { RunState::Open(of.run) } else { RunState::Ended(of.ended_ms.and_then(at)) };
+    let state = |of: mek_runs::RunOf| match (of.open, of.main) {
+        (true, _) => RunState::Open(of.run),
+        (false, false) => RunState::Ended(of.ended_ms.and_then(at)),
+        (false, true) => RunState::EndedMain(of.ended_ms.and_then(at)),
+    };
     Ok(found.into_iter().map(|(id, of)| (id.to_string(), state(of))).collect())
 }
 
@@ -132,7 +156,7 @@ mod tests {
 
     /// Counts its sweeps; each leaves a booking that can be told from second 900 on.
     #[derive(Default)]
-    struct Counted(std::sync::atomic::AtomicU32);
+    struct Counted(std::sync::atomic::AtomicU32, tokio::sync::Notify);
 
     impl Machines for Counted {
         fn run(
@@ -150,6 +174,31 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Ok(Swept { later: Some(Duration::from_mins(15)), ..Swept::default() }) })
         }
+
+        fn left(&self) -> BoxFut<'_, ()> {
+            Box::pin(self.1.notified())
+        }
+    }
+
+    fn apart() -> Apart {
+        Apart { clock: std::sync::Arc::new(mek_core::clock::Fake::default()), metrics: None }
+    }
+
+    #[test]
+    fn a_run_nobody_waits_for_is_swept_at_once_and_once() {
+        let (sweeping, machines, runs) = (Sweeping::default(), Counted::default(), mek_runs::MemStore::default());
+        let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
+        let count = || machines.0.load(std::sync::atomic::Ordering::Relaxed);
+        let apart = apart();
+        // Before the first sweep is over: one more after it.
+        sweeping.nobody_waits();
+        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry, &apart));
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 2);
+        sweeping.nobody_waits();
+        assert!(run.as_mut().now_or_never().is_none());
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 3);
     }
 
     #[test]
@@ -157,7 +206,8 @@ mod tests {
         let (sweeping, machines, runs) = (Sweeping::default(), Counted::default(), mek_runs::MemStore::default());
         let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
         let count = || machines.0.load(std::sync::atomic::Ordering::Relaxed);
-        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry));
+        let apart = apart();
+        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry, &apart));
         assert!(run.as_mut().now_or_never().is_none());
         sweeping.ended(1, Duration::from_mins(14), false);
         assert!(run.as_mut().now_or_never().is_none());
@@ -167,12 +217,30 @@ mod tests {
         assert_eq!(count(), 2);
     }
 
+    /// A job's end can fail after the last run's end, and no other run may follow for hours.
+    #[test]
+    fn what_a_jobs_end_left_is_swept_with_no_run_after_it() {
+        let (sweeping, machines, runs) = (Sweeping::default(), Counted::default(), mek_runs::MemStore::default());
+        let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
+        let count = || machines.0.load(std::sync::atomic::Ordering::Relaxed);
+        let apart = apart();
+        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry, &apart));
+        assert!(run.as_mut().now_or_never().is_none());
+        sweeping.ended(1, Duration::ZERO, false);
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 1);
+        machines.1.notify_one();
+        assert!(run.as_mut().now_or_never().is_none());
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 2, "once, and not again");
+    }
+
     #[test]
     fn without_machines_no_run_is_remembered() {
         let (sweeping, runs) = (Sweeping::default(), mek_runs::MemStore::default());
         let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
         sweeping.ended(1, Duration::ZERO, false);
-        assert!(sweeping.run(None, &runs, &retry).now_or_never().is_none());
+        assert!(sweeping.run(None, &runs, &retry, &apart()).now_or_never().is_none());
         sweeping.ended(2, Duration::ZERO, false);
         assert!(lock(&sweeping.seen).ended.is_empty());
     }

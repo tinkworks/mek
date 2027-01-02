@@ -5,18 +5,19 @@
 //! pipelines.
 
 use self::files::{files, layer_below};
-use self::post::post_once;
+use self::post::{On, Records};
 use crate::api::{Error, Github, Http, InstallationApi, MAX_WAIT, Sha};
 use crate::lock::{Conclusion, Judge, Verdict};
 use crate::pipeline::{self, VERDICT};
 use crate::queue::{Job, Kind, PullJob, Queue};
 use crate::settings::Settings;
-use crate::stages::Stages;
+use crate::stages::{Apart, Stages};
 use crate::time;
 use crate::webhook::Receiver;
 use mek_core::clock::SharedClock;
 use mek_core::retry::{Executor, Policy, Sleeper, Verdict as Retry};
-use mek_runs::{Boot, MainRuns, MemMainRuns, MemStore, NewRun, Opened, RunId, Scope, Store, Timing};
+use mek_core::span;
+use mek_runs::{Boot, MainRuns, MemMainRuns, MemStore, NewRun, Opened, Posted, RunId, Scope, Store, Timing, Traced};
 use mek_telemetry::metrics::Metrics;
 use serde_json::json;
 use std::future::Future;
@@ -30,8 +31,10 @@ mod mirror;
 mod post;
 mod push;
 mod rerun;
+mod split;
 #[cfg(test)]
 pub(crate) mod tests;
+mod unpushed;
 
 /// The two halves of the App: what takes deliveries, and what acts on them. Runs are kept in memory until
 /// [`Worker::with_runs`] gives them a database.
@@ -48,6 +51,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let queue = Arc::new(Queue::default());
     let suites = Arc::new(crate::rerun::Remembered::default());
     let github = Arc::new(Github::new(http, settings.api, settings.app_id, settings.key, clock.clone()));
+    let unpushed = crate::unpushed::ReadOnly::new(&github);
     let pulls = Arc::new(crate::pulls::PullReads::new(github.clone(), settings.repositories.clone()));
     let receiver = Receiver {
         secret: settings.webhook_secret,
@@ -60,10 +64,12 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         founding: None,
         github: github.clone(),
         pulls,
+        queues: crate::group::queues::queues(),
     };
     let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
-    let runs: Arc<dyn Store> = Arc::new(MemStore::default());
-    let main_runs: Arc<dyn MainRuns> = Arc::new(MemMainRuns::default());
+    let runs: Arc<dyn Store> = Arc::new(Traced(Arc::new(MemStore::default()) as Arc<dyn Store>));
+    let main_runs: Arc<dyn MainRuns> = Arc::new(Traced(Arc::new(MemMainRuns::default()) as Arc<dyn MainRuns>));
+    let firsts = Arc::new(mek_runs::MemFirsts::new(clock.clone(), runs.clone()));
     let worker = Worker {
         queue,
         repositories: settings.repositories,
@@ -72,6 +78,8 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         judge: Judge::new(),
         runs,
         main_runs,
+        posted: None,
+        firsts,
         boot: tokio::sync::OnceCell::new(),
         clock,
         metrics: None,
@@ -81,14 +89,19 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         machines: None,
         places: std::collections::BTreeMap::new(),
         fetch_cache: None,
+        crate_cache: std::collections::BTreeSet::new(),
+        crates_tried: crate::crate_cache::Tried::default(),
         presence: None,
         grotz: None,
+        nagz: Arc::default(),
         trust: None,
         packages: None,
-        resumed: std::sync::Mutex::default(),
         reruns: crate::rerun::Reruns::default(),
         suites,
         sweeping: crate::sweep::Sweeping::default(),
+        unpushed,
+        reporting: tokio::sync::Mutex::default(),
+        app: None,
     };
     (receiver, worker)
 }
@@ -109,6 +122,8 @@ const MAX_ROUNDS: usize = 3;
 /// head doesn't have the newest head below it. Giving each target a check of its own was the other way, but then
 /// no one name could be required.
 pub struct Worker<S> {
+    /// Where the app is served, for the link in a check: `https://<host>/app`.
+    app: Option<String>,
     queue: Arc<Queue>,
     /// The repositories mek acts on: a run left open by an earlier start is resumed only for these.
     repositories: Vec<crate::settings::Repository>,
@@ -117,6 +132,10 @@ pub struct Worker<S> {
     judge: Judge,
     runs: Arc<dyn Store>,
     main_runs: Arc<dyn MainRuns>,
+    /// Which checks mek posted; `None`: GitHub is asked each time.
+    posted: Option<Records>,
+    /// What is decided once for a commit, such as how a partitioned `test()`'s tests are split (#407).
+    firsts: Arc<dyn mek_runs::Firsts>,
     /// This start of mek, asked of the store at its first run: an idle mek asks it nothing.
     boot: tokio::sync::OnceCell<Boot>,
     /// The process clock, for stamping a verdict's moment.
@@ -135,23 +154,29 @@ pub struct Worker<S> {
     places: std::collections::BTreeMap<&'static str, Arc<dyn crate::Machines>>,
     /// The bucket a fetch phase's cache is kept in (`bazel()`), when one is configured.
     fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
+    /// The repositories whose crates and git dependencies are kept there, `owner/name` in lower case.
+    crate_cache: std::collections::BTreeSet<String>,
+    crates_tried: crate::crate_cache::Tried,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
+    /// What `nagz()` found before, for each repository.
+    nagz: Arc<crate::nagz_cache::NagzCache>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
     trust: Option<Arc<dyn crate::trust::Trust>>,
     /// Where the `packages` setting is read; `None`: jobs see every package of mek's list.
     packages: Option<Arc<crate::packages::SettingsPackages>>,
-    /// The runs [`Worker::resume`] took over, by repository and pull request: ended when the pull request turns
-    /// out closed, so the next start doesn't resume them again (each resume costs GitHub calls).
-    resumed: std::sync::Mutex<std::collections::HashMap<(String, u64), Vec<mek_runs::Held>>>,
     /// What someone asked to run again.
     reruns: crate::rerun::Reruns,
     /// The events for all checks that the receiver ignores when they come again.
     suites: Arc<crate::rerun::Remembered>,
     /// The sweep of machines nobody waits for (#505).
     sweeping: crate::sweep::Sweeping,
+    /// GitHub as a run of work that isn't pushed has it (#45).
+    unpushed: crate::unpushed::ReadOnly,
+    /// Held while main's red run is reported, so that two at once open one issue (#41).
+    reporting: tokio::sync::Mutex<()>,
 }
 
 /// What a look at a pull request came to.
@@ -207,20 +232,73 @@ struct Subject<'a> {
     /// Whether this is a push to the default branch, main's own run, not a merge group's (a group has `Scope::Group`):
     /// only then may a job write main's level of the fetch cache, and nothing is posted on the commit.
     push: bool,
+    /// Whether this is a part of a red group, run to find who broke it ([`split`]): nothing is posted on the commit.
+    part: Option<&'a split::Part>,
+}
+
+impl Subject<'_> {
+    /// The round its run begins with.
+    fn round(&self) -> i32 {
+        match self.part {
+            Some(part) => part.round,
+            None if self.push => mek_runs::PUSH_ROUND,
+            None => 1,
+        }
+    }
 }
 
 impl<S: Sleeper> Worker<S> {
-    /// Keeps the runs in `store`, the database's when mek has one.
+    /// Links each verdict to its run in the app, which is served under `/app/` of `address`: `https://host`, which may have
+    /// a port. Any other address gives no link, and the log says so.
+    #[must_use]
+    pub fn with_app(mut self, address: &str) -> Self {
+        let address = address.trim_end_matches('/');
+        let host = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://")).unwrap_or_default();
+        let (name, port) = host.split_once(':').map_or((host, None), |(name, port)| (name, Some(port)));
+        let good = !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+        if !good {
+            // Not the address: it could hold a password.
+            tracing::warn!("mek's public address isn't https://host, so its checks have no link to the app");
+        }
+        self.app = good.then(|| format!("{address}/app"));
+        self
+    }
+
+    /// The app's page of a run of `repository`.
+    fn run_page(&self, repository: &str, run: RunId) -> Option<String> {
+        Some(format!("{}/{repository}/runs/{run}", self.app.as_ref()?))
+    }
+
+    /// Keeps the runs in `store`, the database's when mek has one. What is decided once for a commit is then in memory, until
+    /// [`Worker::with_firsts`] is called after this.
     #[must_use]
     pub fn with_runs(mut self, store: Arc<dyn Store>) -> Self {
-        self.runs = store;
+        self.runs = Arc::new(Traced(store));
+        self.firsts = Arc::new(mek_runs::MemFirsts::new(self.clock.clone(), self.runs.clone()));
         self
     }
 
     /// Keeps main's runs in `store`, the database's when mek has one.
     #[must_use]
     pub fn with_main_runs(mut self, store: Arc<dyn MainRuns>) -> Self {
-        self.main_runs = store;
+        self.main_runs = Arc::new(Traced(store));
+        self
+    }
+
+    /// Finds the checks mek posted in `store`, and asks GitHub only when it doesn't know (#447). Every mek that posts to
+    /// these repositories must share it: one of a mek's own doesn't see what another posts during a deploy.
+    #[must_use]
+    pub fn with_posted(mut self, store: Arc<dyn Posted>) -> Self {
+        self.posted = Some(Records::new(Arc::new(Traced(store))));
+        self
+    }
+
+    /// Keeps what is decided once for a commit in `store`, which must outlive a restart as the runs do (#407).
+    #[must_use]
+    pub fn with_firsts(mut self, store: Arc<dyn mek_runs::Firsts>) -> Self {
+        self.firsts = store;
         self
     }
 
@@ -257,6 +335,20 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_fetch_cache(mut self, bucket: mek_machines::store::Bucket) -> Self {
         self.fetch_cache = Some(Arc::new(bucket));
+        self
+    }
+
+    /// Keeps what `nagz()` found where `cache` says; in memory only without this.
+    #[must_use]
+    pub fn with_nagz_cache(mut self, cache: crate::nagz_cache::NagzCache) -> Self {
+        self.nagz = Arc::new(cache);
+        self
+    }
+
+    /// Keeps what cargo downloads for these repositories (`crate_cache::parse`) in the fetch cache's bucket too.
+    #[must_use]
+    pub fn with_crate_cache(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
+        self.crate_cache = repositories;
         self
     }
 
@@ -317,9 +409,15 @@ impl<S: Sleeper> Worker<S> {
     }
 
     pub async fn run(self, stop: impl Future<Output = ()>) {
-        self.resume().await;
-        self.redeliver_missed().await;
-        self.seed_mirrors().await;
+        let apart = self.apart();
+        let start = async {
+            self.clear_unpushed().await;
+            self.resume().await;
+            self.redeliver_missed().await;
+            self.seed_mirrors().await;
+        };
+        // Boxed: it is done before the first look.
+        apart.run("start", Box::pin(start)).await;
         let mut stop = std::pin::pin!(stop);
         let mut stopping = false;
         // Once stopping, how long the jobs being looked at have to end. A run waiting on a machine may take minutes,
@@ -335,7 +433,7 @@ impl<S: Sleeper> Worker<S> {
         let mut handles: Vec<futures_util::future::AbortHandle> = Vec::new();
         let me = &self;
         // Beside the looks, so that no pull request waits for it.
-        let mut sweeps = std::pin::pin!(me.sweeping.run(me.machines.as_deref(), &*me.runs, &me.retry));
+        let mut sweeps = std::pin::pin!(me.sweeping.run(me.machines.as_deref(), &*me.runs, &me.retry, &apart));
         loop {
             if busy.len() < MAX_LOOKING
                 && let Some(job) = self.queue.take_except(stopping, &busy, MAX_LOOKING_FOR_ONE)
@@ -344,7 +442,12 @@ impl<S: Sleeper> Worker<S> {
                 busy.push(job.clone());
                 handles.push(handle);
                 looking.push(async move {
-                    me.look_until(&job, registration).await;
+                    // A bug that one look meets must not end the worker: nothing would be looked at until the next start.
+                    let look = std::panic::AssertUnwindSafe(me.look_until(&job, registration));
+                    if futures_util::FutureExt::catch_unwind(look).await.is_err() {
+                        // Nor may the same bug met again.
+                        let _ = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(me.panicked(&job))).await;
+                    }
                     job
                 });
                 continue;
@@ -362,7 +465,8 @@ impl<S: Sleeper> Worker<S> {
                 () = &mut sweeps => {}
                 () = self.queue.added() => {
                     // A newer push answers for the pull request: the run on its older head stops rather than make
-                    // the new one wait for its machines. Its jobs' machines end on their own limits.
+                    // the new one wait for its machines. The next look ends the run in the store, and with it its jobs'
+                    // machines, unless it goes on with it.
                     for (job, handle) in busy.iter().zip(&handles) {
                         if matches!(job.kind, Kind::Pull(_)) && self.queue.has(job) && !handle.is_aborted() {
                             tracing::info!(repository = %job.repository, "a newer delivery for a pull request stops its older run");
@@ -385,7 +489,8 @@ impl<S: Sleeper> Worker<S> {
 
     /// Takes over the pull requests' runs an earlier start of mek left open (a deploy stops mek in the middle of
     /// runs whose machines are still working) and queues each pull request again, so its run ends without
-    /// waiting for another push. Once, at start: an idle mek asks the store nothing after this.
+    /// waiting for another push. One that no look will go on with is ended here, or it would stay open for good, and
+    /// with it its machines' bookings. Once, at start: an idle mek asks the store nothing after this.
     async fn resume(&self) {
         let found = match self.boot.get_or_try_init(|| self.runs.boot()).await {
             Ok(boot) => self.runs.take_over(*boot).await,
@@ -399,26 +504,56 @@ impl<S: Sleeper> Worker<S> {
             }
         };
         let receipt = time::unix_ms(&*self.clock);
+        // Asked once for each repository, however many runs it has.
+        let mut installations = std::collections::BTreeMap::new();
         for (held, run) in found.runs {
             let number = match run.about.scope {
                 mek_runs::Scope::Pull(number) => number,
                 // Main's own push: its run is resumed by a look at the branch's newest commit, which ends this one if
-                // it is for an older commit. A merge group's run isn't resumed: the queue asks again.
+                // it is for an older commit. A merge group's run isn't resumed: its queue asks again, and gets a new one.
                 mek_runs::Scope::Main if run.about.is_push() => PUSH,
-                mek_runs::Scope::Main | mek_runs::Scope::Group(_) => continue,
-            };
-            let Some(repository) = self.repositories.iter().find(|r| r.is(&run.about.repository.name)) else { continue };
-            let installation = match self.github.installation_of(repository).await {
-                Ok(id) => id,
-                Err(error) => {
-                    tracing::warn!(%repository, number, %error, "couldn't find the App's installation to resume a run");
+                mek_runs::Scope::Main | mek_runs::Scope::Group(_) => {
+                    self.end_left(held, "mek restarted before the run's end.").await;
+                    continue;
+                }
+                // Its files went with the start that had them, and its push is judged anyway.
+                mek_runs::Scope::Unpushed(_) => {
+                    self.end_unpushed(held).await;
                     continue;
                 }
             };
-            mek_core::clock::lock(&self.resumed).entry((repository.to_string(), number)).or_default().push(held);
+            let Some(repository) = self.repositories.iter().find(|r| r.is(&run.about.repository.name)) else {
+                self.end_left(held, "mek no longer acts on this repository.").await;
+                continue;
+            };
+            let name = repository.to_string();
+            if !installations.contains_key(&name) {
+                let found = self
+                    .retry
+                    .run(|_| self.github.installation_of(repository), |e: &Error| if e.is_transient() { Retry::Retry } else { Retry::Stop })
+                    .await;
+                installations.insert(name.clone(), found);
+            }
+            let installation = match installations.get(&name) {
+                Some(Ok(id)) => *id,
+                Some(Err(Error::Status { status: http::StatusCode::NOT_FOUND, .. })) => {
+                    self.end_left(held, "The App is no longer installed on this repository.").await;
+                    continue;
+                }
+                // GitHub doesn't say: the run stays open with its machines, and the next event, or the next start, goes
+                // on with it.
+                Some(Err(error)) => {
+                    tracing::warn!(%repository, number, run = run.id, %error, "couldn't find the App's installation: a run waits for the next event");
+                    continue;
+                }
+                None => continue,
+            };
             let kind = if number == PUSH { Kind::Push } else { Kind::Pull(PullJob { number, push_time: None, receipt }) };
             let queued = self.queue.push(Job { repository: repository.clone(), kind, installation });
             tracing::info!(%repository, number, run = run.id, queued, "resuming a run an earlier start left open");
+            if !queued {
+                self.end_left(held, "mek restarted with too much to do. The next event runs it again.").await;
+            }
         }
     }
 
@@ -443,14 +578,33 @@ impl<S: Sleeper> Worker<S> {
 
     /// Looks at one job until it is done or `stop` says so, and keeps the trace of the run it was about, if any (#190).
     async fn look_until(&self, job: &Job, stop: futures_util::future::AbortRegistration) {
-        let root = if matches!(job.kind, Kind::Push) { "main" } else { "push to verdict" };
-        let stages = Stages::picked(root, receipt(job), &*self.clock);
-        // Boxed: a look is a large future, and this one is a part of others.
-        let look = Box::pin(self.look(job, &stages));
+        let root = match &job.kind {
+            Kind::Pull(_) | Kind::Group(_) => "push to verdict",
+            Kind::Push => "main",
+            Kind::Run(_) => return self.look_apart("main's Actions", job, stop).await,
+            Kind::Mirror => return self.look_apart("mirror", job, stop).await,
+            Kind::Rerun(_) => return self.look_apart("re-run", job, stop).await,
+            Kind::Unpushed(_) => return self.look_apart("unpushed", job, stop).await,
+        };
+        let stages = Arc::new(Stages::picked(root, receipt(job), &*self.clock));
+        // Boxed by the scope: a look is a large future, and this one is a part of others.
+        let look = stages.scope(&self.clock, self.look(job, &stages));
         let _ = futures_util::future::Abortable::new(look, stop).await;
         // A look that came to no verdict ends its trace here.
         stages.finish(&*self.clock);
         self.keep_traces(&stages).await;
+    }
+
+    /// Looks at a job that is about no run, or keeps no trace with it.
+    async fn look_apart(&self, name: &'static str, job: &Job, stop: futures_util::future::AbortRegistration) {
+        // No stage of it is ever read.
+        let stages = Stages::picked(name, None, &*self.clock);
+        let look = Box::pin(self.look(job, &stages));
+        let _ = self.apart().run(name, futures_util::future::Abortable::new(look, stop)).await;
+    }
+
+    fn apart(&self) -> Apart {
+        Apart { clock: self.clock.clone(), metrics: self.metrics.clone() }
     }
 
     /// Looks at one job and logs what came of it. The log has nothing the delivery's author wrote:
@@ -463,6 +617,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Mirror => self.look_mirror(job).await,
             Kind::Push => self.look_push(job, stages).await,
             Kind::Rerun(rerun) => self.look_rerun(job, rerun).await,
+            Kind::Unpushed(unpushed) => self.look_unpushed(job, unpushed).await,
         }
     }
 
@@ -475,8 +630,13 @@ impl<S: Sleeper> Worker<S> {
         match tried {
             Ok(outcome) => {
                 tracing::info!(%repository, number, ?outcome, "looked at a pull request");
-                if matches!(outcome, Outcome::Closed | Outcome::OtherTarget) {
-                    self.end_resumed(repository, number).await;
+                let why = match outcome {
+                    Outcome::Closed => "The pull request was closed.",
+                    Outcome::OtherTarget => "The pull request no longer goes into the default branch.",
+                    _ => "",
+                };
+                if !why.is_empty() {
+                    self.end_others(repository, Scope::Pull(number), None, why).await;
                 }
             }
             Err(error) => {
@@ -485,6 +645,10 @@ impl<S: Sleeper> Worker<S> {
                 match self.give_up(job, number, stages).await {
                     Ok(posted) => tracing::warn!(%repository, number, posted, "gave up on a pull request"),
                     Err(error) => tracing::error!(%repository, number, %error, "could not settle what the pull request shows"),
+                }
+                // A later round stays open: the next event goes on with it, as only it knows what was asked.
+                if !self.reruns.in_later_round(&repository.to_string(), number) {
+                    self.end_others(repository, Scope::Pull(number), None, GAVE_UP).await;
                 }
             }
         }
@@ -497,31 +661,108 @@ impl<S: Sleeper> Worker<S> {
         self.sweeping.ended(run, self.clock.unix(), unsettled);
     }
 
-    /// Ends the runs an earlier start left open for a pull request that is closed or no longer targets the default
-    /// branch: nobody needs their answer, and left open they would be resumed at every start.
-    async fn end_resumed(&self, repository: &crate::settings::Repository, number: u64) {
-        let held = mek_core::clock::lock(&self.resumed).remove(&(repository.to_string(), number)).unwrap_or_default();
-        for h in held {
-            if let Err(error) = self.runs.end(h, mek_runs::Ending::Cancelled, "The pull request was closed.").await {
-                tracing::warn!(%repository, number, %error, "couldn't end a run left open for a closed pull request");
+    /// A look at `job` panicked: its run ends, as nobody works on it, and the commit gets the red check of a look that gave
+    /// up, which a merge queue would otherwise wait for.
+    async fn panicked(&self, job: &Job) {
+        let repository = &job.repository;
+        tracing::error!(%repository, "a look panicked: this is a bug in mek");
+        let give_up = async {
+            match &job.kind {
+                Kind::Pull(pull) => {
+                    let stages = Stages::picked("gave up", None, &*self.clock);
+                    self.give_up(job, pull.number, &stages).await
+                }
+                Kind::Group(group) => self.give_up_group(job, group).await,
+                _ => Ok(false),
             }
-            self.run_ended(h.run());
+        };
+        // The same bug may be met here too.
+        match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(Box::pin(give_up))).await {
+            Ok(Ok(posted)) => tracing::warn!(%repository, posted, "gave up after a panic"),
+            Ok(Err(error)) => tracing::error!(%repository, %error, "could not settle what the commit shows after a panic"),
+            Err(_) => tracing::error!(%repository, "giving up after a panic panicked too"),
+        }
+        match &job.kind {
+            Kind::Pull(pull) => self.end_others(repository, Scope::Pull(pull.number), None, GAVE_UP).await,
+            Kind::Push => self.end_others(repository, Scope::Main, None, GAVE_UP).await,
+            Kind::Group(group) => self.end_group(repository, &group.candidate.head, GAVE_UP).await,
+            Kind::Unpushed(unpushed) => self.end_others(repository, unpushed.change.scope(), None, GAVE_UP).await,
+            Kind::Run(_) | Kind::Mirror | Kind::Rerun(_) => {}
         }
     }
 
-    /// Ends the runs an earlier start left open for pull request `number` other than `current`: they were for older
-    /// pushes, nobody waits for their answer, and left open each start would resume them all again (20 runs on 7 simee
-    /// pull requests at 17:47 UTC on 2026-12-19, 3 of them for #4492).
-    async fn end_superseded(&self, repository: &crate::settings::Repository, number: u64, current: RunId) {
-        let held = mek_core::clock::lock(&self.resumed).remove(&(repository.to_string(), number)).unwrap_or_default();
-        for h in held.into_iter().filter(|h| h.run() != current) {
-            let run = h.run();
-            match self.runs.end(h, mek_runs::Ending::Cancelled, "A newer push replaced it.").await {
-                Ok(_) => tracing::info!(%repository, number, run = %run, "ended a run a newer push replaced"),
-                Err(error) => tracing::warn!(%repository, number, %error, "couldn't end a run a newer push replaced"),
-            }
-            self.run_ended(run);
+    /// Ends a run of this start of mek that no look goes on with.
+    async fn end_left(&self, held: mek_runs::Held, why: &str) {
+        if let Err(error) = self.runs.end(held, mek_runs::Ending::Cancelled, why).await {
+            tracing::warn!(run = held.run(), %error, "couldn't end a run no look goes on with");
         }
+        self.run_ended(held.run());
+    }
+
+    /// Ends the open runs of the merge group `head`, which no look goes on with: its own, and those of its parts ([`split`]).
+    async fn end_group(&self, repository: &crate::settings::Repository, head: &mek_runs::Commit, why: &str) {
+        let name = repository.to_string();
+        let ended = async {
+            let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await?;
+            let mut left: Vec<NewRun> = Vec::new();
+            let mut parts: Vec<i32> = Vec::new();
+            for run in self.runs.at_head(&name, head).await?.into_iter().map(|listed| listed.run) {
+                match (run.about.scope, run.outcome) {
+                    (Scope::Group(_), None) => left.push(run.about),
+                    (Scope::Group(_), Some(_)) => parts.extend(split::rounds(run.id).into_iter().flat_map(|(one, two)| [one, two])),
+                    _ => {}
+                }
+            }
+            if !parts.is_empty() {
+                let recent = self.runs.recent(Some(&name)).await?.into_iter().map(|listed| listed.run);
+                let part = |run: &mek_runs::Run| {
+                    let about = &run.about;
+                    run.outcome.is_none() && about.scope == Scope::Group(0) && about.head.is_none() && parts.contains(&about.round)
+                };
+                left.extend(recent.filter(part).map(|run| run.about));
+            }
+            for about in &left {
+                if let Opened::Mine(held) = self.runs.open(boot, about).await? {
+                    self.end_left(held, why).await;
+                    self.sweeping.nobody_waits();
+                }
+            }
+            Ok::<_, mek_runs::Error>(())
+        };
+        if let Err(error) = ended.await {
+            tracing::warn!(%repository, head = head.as_str(), %error, "couldn't end the runs of a merge group");
+        }
+    }
+
+    /// Ends the open runs of `scope` but those about the files `current`, whichever start of mek opened them: a look that
+    /// a newer delivery stopped leaves its run open, and so do an error and a deploy. Left open, a run shows as running
+    /// though nobody works on it, keeps its machines' bookings, and is resumed at every start. Best effort: what is
+    /// left, the next look or the next start ends.
+    async fn end_others(&self, repository: &crate::settings::Repository, scope: Scope, current: Option<&mek_runs::Commit>, why: &str) {
+        let ended = async {
+            let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await?;
+            self.runs.end_others(boot, &repository.to_string(), scope, current, why).await
+        };
+        match ended.await {
+            Ok(runs) => {
+                for run in runs {
+                    tracing::info!(%repository, %scope, run, why, "ended a run nobody waits for");
+                    self.run_ended(run);
+                    self.sweeping.nobody_waits();
+                }
+            }
+            Err(error) => tracing::warn!(%repository, %scope, %error, "couldn't end the runs nobody waits for"),
+        }
+    }
+
+    /// [`Worker::end_others`] for a look at `head`, whose files are `files` if they get a run.
+    async fn end_superseded(&self, repository: &crate::settings::Repository, scope: Scope, head: &Sha, files: Option<&Sha>) {
+        let why = match files {
+            Some(files) if files != head => format!("Superseded by {head}, merged as {files}."),
+            _ => format!("Superseded by {head}."),
+        };
+        let current = files.and_then(|files| mek_runs::Commit::new(files.as_str()));
+        self.end_others(repository, scope, current.as_ref(), &why).await;
     }
 
     async fn attempts(&self, job: &Job, number: u64, stages: &Stages) -> Result<Outcome, Error> {
@@ -534,7 +775,7 @@ impl<S: Sleeper> Worker<S> {
     }
 
     /// One try, and after a rate limit that ends soon, the wait for its end. A try that fails ends its stage.
-    async fn timed(&self, tried: impl Future<Output = Result<Outcome, Error>>, stages: &Stages) -> Result<Outcome, Error> {
+    async fn timed<T>(&self, tried: impl Future<Output = Result<T, Error>>, stages: &Stages) -> Result<T, Error> {
         stages.tries(&*self.clock);
         let outcome = tried.await;
         if outcome.is_err() {
@@ -555,6 +796,8 @@ impl<S: Sleeper> Worker<S> {
     async fn check(&self, job: &Job, number: u64, stages: &Stages) -> Result<Outcome, Error> {
         let github = self.github.installation(job.installation, &job.repository).await?;
         let mut posted = None;
+        // The head and files that the runs of others were ended for.
+        let mut newest = None;
         for _ in 0..MAX_ROUNDS {
             // GitHub makes a pull request's merge commit after the push, in about a second or two, once asked for
             // the pull request. It is asked again every [`MERGE_POLL`] rather than after the retry's 1, 2 and 4 s.
@@ -582,7 +825,7 @@ impl<S: Sleeper> Worker<S> {
                 match files(&github, &pull, &mut known).await {
                     Err(Error::NotMerged) if polls < MERGE_POLLS => {
                         polls = polls.saturating_add(1);
-                        self.retry.sleeper().sleep(MERGE_POLL).await;
+                        span::traced("github.merge_wait", async { self.retry.sleeper().sleep(MERGE_POLL).await }).await;
                     }
                     found => break (pull, found?, below),
                 }
@@ -592,26 +835,42 @@ impl<S: Sleeper> Worker<S> {
                 tracing::info!(repository = %job.repository, number, polls, "waited for GitHub's merge commit");
             }
             let again = self.wanted(job, &pull.head);
-            let conclusion = match found {
-                Files::Legacy => self.legacy(&github, &pull, receipt(job), again).await?,
-                Files::Verdict(verdict, id) => post_once(&github, &pull.head, VERDICT, &id, &verdict, receipt(job), again).await?,
-                Files::Pipeline(files) => {
-                    // Only if GitHub's merge is onto the layer below's newest commit: that is the one whose runs count.
-                    let below = below.filter(|below| below.head.as_str() == files.base.as_str());
-                    let subject = Subject {
-                        head: &pull.head,
-                        repository_id: pull.repository_id,
-                        scope: Scope::Pull(number),
-                        change: json!({ "number": number, "labels": pull.labels }),
-                        own: !pull.fork,
-                        below,
-                        proof: None,
-                        note: None,
-                        push: false,
-                    };
-                    self.pipeline(&github, job, &subject, &files, stages).await?
+            let now = (pull.head.clone(), if let Files::Pipeline(files) = &found { Some(files.merge.clone()) } else { None });
+            let superseded = async {
+                if newest.as_ref() != Some(&now) {
+                    self.end_superseded(&job.repository, Scope::Pull(number), &now.0, now.1.as_ref()).await;
                 }
             };
+            let judged = async {
+                Ok::<_, Error>(match found {
+                    Files::Legacy => self.legacy(&github, job, &pull, again).await?,
+                    Files::Verdict(verdict, id) => {
+                        let on = On { repository: pull.repository_id, at: &pull.head, name: VERDICT };
+                        self.post_once(&github, job, on, &id, &verdict, again).await?
+                    }
+                    Files::Pipeline(files) => {
+                        // Only if GitHub's merge is onto the layer below's newest commit: that is the one whose runs count.
+                        let below = below.filter(|below| below.head.as_str() == files.base.as_str());
+                        let subject = Subject {
+                            head: &pull.head,
+                            repository_id: pull.repository_id,
+                            scope: Scope::Pull(number),
+                            change: json!({ "number": number, "labels": pull.labels }),
+                            own: !pull.fork,
+                            below,
+                            proof: None,
+                            note: None,
+                            push: false,
+                            part: None,
+                        };
+                        self.pipeline(&github, job, &subject, &files, stages).await?
+                    }
+                })
+            };
+            // Beside each other: the verdict doesn't wait for the older runs' end.
+            let ((), conclusion) = tokio::join!(superseded, judged);
+            let conclusion = conclusion?;
+            newest = Some(now);
             if again && self.wanted(job, &pull.head) {
                 // No run, so no round: the check posted is the answer.
                 self.reruns.answers(&job.repository.to_string(), number, 1);
@@ -637,8 +896,12 @@ impl<S: Sleeper> Worker<S> {
         // The files decide the answer, with mek's version, which fixes the judge's.
         let id = crate::pipeline::external_id(&files.merge.to_string());
         // Main's own run posts nothing, so it has no verdict to find: a run that has ended is found in the store.
-        let newest = if subject.push { Vec::new() } else { github.newest_checks(subject.head).await? };
-        let shown = newest.iter().find(|(name, _)| name == VERDICT).map(|(_, id)| id.as_str());
+        let on = On { repository: subject.repository_id, at: subject.head, name: VERDICT };
+        let newest = async { if subject.push { Ok(None) } else { self.newest_check(github, on).await } };
+        // Side by side: the fetch of the run's commits doesn't need the answer, and is seldom for nothing.
+        let (newest, mirror) = tokio::join!(newest, self.run_mirror(github, job, files));
+        let newest = newest?;
+        let shown = newest.as_deref();
         if let Some(shown) = shown.filter(|shown| crate::rerun::without_round(shown) == id)
             && !self.wanted(job, subject.head)
             // Only a pull request's files have rounds, and the newest one speaks, also when GitHub has only an earlier one's.
@@ -647,13 +910,13 @@ impl<S: Sleeper> Worker<S> {
             return Ok(None);
         }
         let gone = |id| Error::Runs(mek_runs::Error::Store(format!("run {id} is gone")));
-        let (mut run_id, mut timing) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+        let (mut run_id, mut timing, mut fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
         let (mut run, mut jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         // A run that a deploy interrupted can end with the old judge's answer. Its verdict isn't posted, not even for a
         // moment, as a green one could merge the pull request: the round that judges again comes first.
         let stale = jobs.iter().any(crate::rerun::judged_by_another);
         if stale && run.outcome.is_some() && matches!(subject.scope, Scope::Pull(_)) {
-            (run_id, timing) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+            (run_id, timing, fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
             (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         }
         if run.outcome.is_none() {
@@ -665,11 +928,14 @@ impl<S: Sleeper> Worker<S> {
             return Ok(None);
         }
         // One check per commit (owner, 2026-12-19): the jobs are in its summary, not checks of their own.
-        let verdict = pipeline::run_verdict_with_jobs(&run, &jobs, subject.note.as_deref());
+        let note: Vec<&str> = subject.note.as_deref().into_iter().chain(fell_back).collect();
+        let note = (!note.is_empty()).then(|| note.join("\n\n"));
+        let mut verdict = pipeline::run_verdict_with_jobs(&run, &jobs, note.as_deref());
+        verdict.details = self.run_page(&job.repository.to_string(), run_id);
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
-        github.post_check(subject.head, VERDICT, &id, &verdict, receipt(job)).await?;
+        self.post(github, job, on, &id, &verdict).await?;
         let traced = stages.finish(&*self.clock);
         if let Some(mut timing) = timing {
             timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
@@ -679,67 +945,71 @@ impl<S: Sleeper> Worker<S> {
         Ok(Some(verdict.conclusion))
     }
 
+    /// The packages that `job`'s repository names; `None`: it never set any. A store that doesn't answer isn't "never
+    /// set": the run waits for the retry rather than see packages its repository doesn't name.
+    async fn named_packages(&self, job: &Job) -> Result<Option<Vec<&'static mek_core::packages::Package>>, Error> {
+        let Some(packages) = &self.packages else { return Ok(None) };
+        let named = span::traced("settings.packages", packages.named(&job.repository.to_string())).await;
+        named.map_err(|e| Error::Runs(mek_runs::Error::Store(format!("the `packages` setting: {e}"))))
+    }
+
     /// Makes a source token for `job`'s repository whenever it is called: a machine job's, as it is dispatched.
     fn mint_for(&self, job: &Job) -> crate::archive::Mint {
         let (github, installation, repository) = (self.github.clone(), job.installation, job.repository.clone());
+        // A machine job is a task of its own, which is a part of this look's trace all the same.
+        let context = span::Context::current();
         Arc::new(move || {
             let (github, repository) = (github.clone(), repository.clone());
-            Box::pin(async move {
+            let minted = async move {
                 let api = github.installation(installation, &repository).await.map_err(|e| e.to_string())?;
                 api.machine_token().await.map_err(|e| e.to_string())
-            })
+            };
+            match context.clone() {
+                Some(context) => Box::pin(context.scope(minted)),
+                None => Box::pin(minted),
+            }
         })
     }
 
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
-    /// recorded when it first ended, or can't be measured.
+    /// recorded when it first ended, or can't be measured. Last, why it read from GitHub's API although mek keeps
+    /// mirrors, for its check.
     async fn open_and_run(
         &self,
         github: &InstallationApi<'_>,
         job: &Job,
         subject: &Subject<'_>,
-        files: &Pipeline,
+        (files, mirror): (&Pipeline, &mirror::RunMirror),
         shown: Option<&str>,
         stages: &Stages,
-    ) -> Result<(RunId, Option<Timing>), Error> {
+    ) -> Result<(RunId, Option<Timing>, Option<&'static str>), Error> {
         let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await.map_err(Error::Runs)?;
         let commit = |sha: &Sha| mek_runs::Commit::new(sha.as_str()).ok_or(Error::Answer { what: "reading the pull request" });
         let repository = mek_runs::Repository { id: subject.repository_id, name: job.repository.to_string() };
-        let round = if subject.push { mek_runs::PUSH_ROUND } else { 1 };
-        let mut about = NewRun { repository, scope: subject.scope, files: commit(&files.merge)?, head: Some(commit(subject.head)?), round };
-        // Older runs of the same pull request or of main's push end whichever way this one is known, so a run that
-        // GitHub's errors left open doesn't stay open over restarts.
-        let supersede = async |current: RunId| match subject.scope {
-            mek_runs::Scope::Pull(number) => self.end_superseded(&job.repository, number, current).await,
-            mek_runs::Scope::Main if subject.push => self.end_superseded(&job.repository, PUSH, current).await,
-            mek_runs::Scope::Main | mek_runs::Scope::Group(_) => {}
-        };
+        let round = subject.round();
+        // A part of a group gets no checks.
+        let head = if subject.part.is_some() { None } else { Some(commit(subject.head)?) };
+        let mut about = NewRun { repository, scope: subject.scope, files: commit(&files.merge)?, head, round };
         let (opened, again) = self.open_round(boot, &job.repository.to_string(), subject, &mut about).await?;
         let held = match opened {
             Opened::New(held) | Opened::Mine(held) => held,
             // An earlier start of mek stopped in the middle of it, or it has ended.
             Opened::Known(run) => {
                 let found = self.runs.take_over(boot).await.map_err(Error::Runs)?.runs.into_iter().find(|(held, _)| held.run() == run);
-                let Some((held, _)) = found else {
-                    supersede(run).await;
-                    return Ok((run, None));
-                };
+                let Some((held, _)) = found else { return Ok((run, None, None)) };
                 held
             }
         };
         stages.opened(held.run());
-        supersede(held.run()).await;
         if let Scope::Pull(_) = subject.scope {
-            self.show_running(github, subject.head, &about, shown, receipt(job)).await?;
+            self.show_running(github, subject.head, (held.run(), &about), shown, receipt(job)).await?;
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),
-            Kind::Group(group) => (group.made, group.receipt),
-            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => (None, 0),
+            Kind::Group(group) => (group.candidate.made, group.receipt),
+            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => (None, 0),
         };
-        let change = subject.change.clone();
-        let mirror = self.run_mirror(github, job, files).await;
         let nap = |wait| -> futures_util::future::BoxFuture<'_, ()> { Box::pin(self.retry.sleeper().sleep(wait)) };
         let workflows = crate::actions::Workflows {
             github: &self.github,
@@ -750,26 +1020,22 @@ impl<S: Sleeper> Worker<S> {
         };
         let trust_local = match &self.trust {
             Some(trust) if subject.own && matches!(subject.scope, Scope::Pull(_)) => {
-                trust.local(&job.repository.to_string()).await.unwrap_or_else(|error| {
+                span::traced("settings.trust", trust.local(&job.repository.to_string())).await.unwrap_or_else(|error| {
                     tracing::warn!(%error, "could not read the trust setting: no local answer counts");
                     false
                 })
             }
             _ => false,
         };
-        // A store that doesn't answer isn't "never set": the run waits for the retry rather than see packages its repository doesn't name.
-        let packages = match &self.packages {
-            Some(packages) => packages
-                .named(&job.repository.to_string())
-                .await
-                .map_err(|e| Error::Runs(mek_runs::Error::Store(format!("the `packages` setting: {e}"))))?,
-            None => None,
-        };
+        let packages = self.named_packages(job).await?;
         let context = pipeline::Context {
             trust_local,
             packages,
             own: subject.own,
             push: subject.push,
+            unpushed: false,
+            silent: subject.part.is_some(),
+            fresh: subject.part.is_some_and(|part| part.fresh),
             below: subject.below.clone(),
             proof: subject.proof,
             workflows: Some(&workflows),
@@ -782,29 +1048,37 @@ impl<S: Sleeper> Worker<S> {
             base: &files.base,
             merge: &files.merge,
             head: subject.head,
-            change,
+            change: subject.change.clone(),
             trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_file: std::sync::Mutex::new(None),
             released: crate::release::Gathered::default(),
-            changed: std::sync::Mutex::new(None),
+            changed: std::sync::Mutex::new(subject.part.map(|part| part.changed.clone())),
             push_time,
             receipt,
             clock: &*self.clock,
             repository: job.repository.to_string(),
             provenance: self.provenance.as_deref(),
-            mirror,
+            mirror: mirror.clone().ok().flatten(),
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
+            crates: self
+                .crate_cache
+                .contains(&job.repository.to_string().to_ascii_lowercase())
+                .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
             grotz: self.grotz.clone(),
+            nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),
+            firsts: self.firsts.clone(),
+            repository_id: subject.repository_id,
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
+        let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
-        ran.map(|(run, timing)| (run.id, Some(timing)))
+        ran.map(|(run, timing)| (run.id, Some(timing), fell_back))
     }
 }
 
@@ -813,7 +1087,10 @@ impl<S: Sleeper> Worker<S> {
 const MERGE_POLL: Duration = Duration::from_millis(250);
 const MERGE_POLLS: u32 = 40;
 
-/// The key under which `resumed` keeps the open runs of main's pushes: no pull request has this number.
+/// Why a run ended that a look failed on.
+const GAVE_UP: &str = "mek gave up on it: GitHub, the store or a machine failed too often. The next event runs it again.";
+
+/// Stands for main's push where a pull request's number would be: none has this one.
 const PUSH: u64 = 0;
 
 /// When mek accepted the delivery behind `job`: where its checks' time starts. `None` for a kind that has none.
@@ -821,6 +1098,6 @@ fn receipt(job: &Job) -> Option<i64> {
     match &job.kind {
         Kind::Pull(pull) => Some(pull.receipt),
         Kind::Group(group) => Some(group.receipt),
-        Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) => None,
+        Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => None,
     }
 }

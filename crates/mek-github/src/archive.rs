@@ -108,6 +108,47 @@ impl Default for Builds {
     }
 }
 
+/// Keeps a split as the one every share of the commit runs by, and answers with the one that is kept: an earlier one, if
+/// there was ([`mek_runs::Firsts`]).
+pub(crate) type Settle = Arc<dyn Fn(String) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+/// How a share learns which tests are its own, when they are split by the time main's run recorded
+/// ([`mek_machines::split`]).
+///
+/// The split is made once, on the machine that built the archive, and kept under the commit before any share starts: a
+/// share that builds for itself, one of a later round or one after a restart runs by the same, or a test would be lost.
+/// With none made, that is what is kept, and all of them split by count. A store that can't say which is kept is no
+/// answer: the share doesn't run on a guess.
+pub(crate) struct Split {
+    /// This share, from 1, and how many there are.
+    pub share: (u8, u8),
+    /// A signed `GET` of what the build's machine made (a secret).
+    pub made: String,
+    pub settle: Settle,
+}
+
+impl Split {
+    /// Makes `specs`, this share's ways to run, run by the split that is kept; `built`: whether there is an archive, so a
+    /// split may have been made with it.
+    async fn apply(&self, built: bool, presence: &Arc<dyn Presence>, specs: [&mut Spec; 2]) -> Result<(), String> {
+        let (m, n) = self.share;
+        let made = if built { presence.text(self.made.clone()).await } else { Ok(None) };
+        let made = made.and_then(|text| text.map_or(Ok(String::new()), |text| mek_machines::split::read(&text, n).map(|_| text)));
+        let made = made.unwrap_or_else(|why| {
+            tracing::warn!(why, "no split of the tests by time: by count");
+            String::new()
+        });
+        let kept = (self.settle)(made).await?;
+        let Some(filters) = mek_machines::split::read(&kept, n)? else { return Ok(()) };
+        let filter = filters.into_iter().nth(usize::from(m).saturating_sub(1)).ok_or("a split without this share")?;
+        for spec in specs {
+            let at = spec.argv.iter().position(|a| a == "--partition").ok_or("a share's command with no partition")?;
+            spec.argv.splice(at..at.saturating_add(2), ["-E".to_owned(), filter.clone()]);
+        }
+        Ok(())
+    }
+}
+
 /// What a partitioned `test()` call is: the build it shares and the run that is its own.
 pub(crate) struct Plan {
     /// Names the build: shares with the same key share it.
@@ -116,14 +157,17 @@ pub(crate) struct Plan {
     pub build: Spec,
     /// This share's tests, from the archive.
     pub run: Spec,
-    /// This share's call as one command that builds and runs, with the warm slot it may take: what runs when the
-    /// archive could not be handed over (the store refused it, or it is over the limit).
+    /// This share's call as one command that builds and runs: what runs when the archive could not be handed over (the
+    /// store refused it, it is over the limit, or a machine's disk filled).
     pub fallback: Spec,
-    pub fallback_pool: Option<Pool>,
+    /// The warm slot that the build and the fallback may take: one kind, as they compile the same. A share takes none.
+    pub pool: Option<Pool>,
     /// A signed `HEAD` of the archive's object (a secret).
     pub head: String,
     /// Makes the build's and the share's source tokens as each starts.
     pub mint: Mint,
+    /// How the tests are split by time; `None`: by count, whatever was recorded.
+    pub split: Option<Split>,
 }
 
 /// `spec` with a token made now: what the call's token has left is unknown by the time a machine is asked for. An error
@@ -205,9 +249,8 @@ pub(crate) fn dispatch(
             let settled = Arc::new(tokio::sync::Mutex::new(false));
             builds.settled.insert(plan.key.clone(), settled.clone());
             let settle = (machines.clone(), tenant.clone(), size, plan.build.clone(), settled);
-            // On a clean machine, as the shares: both must see the source and `target/` where the build did.
             let (machines, presence, head, tenant, job) = (machines.clone(), presence.clone(), plan.head, tenant.clone(), job.clone());
-            let (build_spec, mint) = (plan.build, plan.mint.clone());
+            let (build_spec, pool, mint) = (plan.build, plan.pool.clone(), plan.mint.clone());
             let running = tokio::spawn(async move {
                 // A restart in the middle of a run finds the archive its earlier start put. A store that can't say is
                 // no store that has it: the build runs.
@@ -217,7 +260,7 @@ pub(crate) fn dispatch(
                     settle_earlier(&settle.0, &settle.1, settle.2, &settle.3, &settle.4);
                     return Ok(None);
                 }
-                machines.run(tenant, None, job, size, minted(build_spec, &mint).await?).await.map(Some)
+                machines.run(tenant, pool, job, size, minted(build_spec, &mint).await?).await.map(Some)
             });
             let build: Build =
                 async move { running.await.unwrap_or_else(|e| Err(format!("the build's task ended: {e}"))) }.boxed().shared();
@@ -225,8 +268,8 @@ pub(crate) fn dispatch(
             (build, true)
         }
     };
-    let machines = machines.clone();
-    let (run, fallback, fallback_pool, mint) = (plan.run, plan.fallback, plan.fallback_pool, plan.mint);
+    let (machines, presence) = (machines.clone(), presence.clone());
+    let (mut run, mut fallback, pool, mint, split) = (plan.run, plan.fallback, plan.pool, plan.mint, plan.split);
     let mut alive = builds.alive.subscribe();
     tokio::spawn(async move {
         let built = tokio::select! {
@@ -236,21 +279,25 @@ pub(crate) fn dispatch(
         // The token is from now, not from the call: a build can take 30 minutes and a token lasts an hour.
         let own = |spec: Spec, pool: Option<Pool>| {
             let (machines, mint, tenant, job) = (machines.clone(), mint.clone(), tenant.clone(), job.clone());
-            async move { machines.run(tenant, pool, job, size, minted(spec, &mint).await?).await }
+            async move { crate::machines::answer(&*machines, tenant, pool, job, size, minted(spec, &mint).await?).await }
         };
         // A build that failed, or ran out of time, is the share's answer too; it starts no machine.
         let built = match built {
             Some(b) if !passed(&b) && !no_handoff(&b) => return Ok(if owner { b } else { not_run(b) }),
             other => other,
         };
+        if let Some(split) = split {
+            split.apply(!built.as_ref().is_some_and(no_handoff), &presence, [&mut run, &mut fallback]).await?;
+        }
         let mut done = if built.as_ref().is_some_and(no_handoff) {
-            own(fallback, fallback_pool).await?
+            own(fallback, pool).await?
         } else {
             if alive.has_changed().is_err() {
                 return Err("the run ended before this share started".to_owned());
             }
+            // No slot: nothing of a kept `target/` is any use to it, and the archive's would go over it.
             let done = own(run, None).await?;
-            if no_handoff(&done) { own(fallback, fallback_pool).await? } else { done }
+            if no_handoff(&done) { own(fallback, pool).await? } else { done }
         };
         if owner {
             fold(&mut done, built.as_ref());
@@ -384,9 +431,10 @@ mod tests {
             build: spec(true),
             run: spec(false),
             fallback: Spec { handoff: None, ..spec(false) },
-            fallback_pool: None,
+            pool: None,
             head: "https://x/h".to_owned(),
             mint,
+            split: None,
         }
     }
 
@@ -449,8 +497,11 @@ mod tests {
             overlay: Vec::new(),
             network: Network::None,
             handoff: Some(Handoff {
+                split: None,
+                record: None,
                 key: "k".to_owned(),
                 path: "a".to_owned(),
+                root: None,
                 get: (!put).then(|| "https://x/g".to_owned()),
                 put: put.then(|| "https://x/p".to_owned()),
             }),

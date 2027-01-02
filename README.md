@@ -34,12 +34,13 @@ The live service at <https://mek.fly.dev> does this for this repository's pull r
 - [Runners](docs/runners.md) on computers you keep yourself, such as a Mac, and
   [boxes](docs/boxes.md), machines to run your own commands on.
 - `provenance`, which says what changed lines agents' signed edit records account for.
-- [Accounts](docs/accounts.md), and receiving unpushed changes from `mek daemon`.
+- [Accounts](docs/accounts.md), and receiving unpushed changes from `mek daemon`, whose
+  jobs that need no machine are answered before the push.
 
 **Planned, not built.** GitHub's runners taking over a fork's machine jobs, and those past the
-limit, and running the pipeline on unpushed changes. A pull request from a fork never gets a
-machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) is
-built, but shows sample data.
+limit, and running machine jobs on unpushed changes. A pull request from a fork never gets a
+machine, so today a job in it that needs one usually has no answer. The [app](app/README.md) shows
+runs, their logs and pull requests; its other screens show sample data.
 
 How it will work, what a pipeline looks like, and what comes first: [docs/design.md](docs/design.md).
 Settings (server, tenant, repository, CR trailers): [docs/settings.md](docs/settings.md).
@@ -50,7 +51,45 @@ How the tools mek links release, from the newest green `main`: [docs/releasing.m
 How it is hosted, what a stranger can reach, and the one-time setup:
 [docs/hosting.md](docs/hosting.md).
 
+## A first pipeline
+
+The repository needs a mek server ([one-time setup](docs/hosting.md#one-time-setup)). Its GitHub App has to be installed
+on the repository, and `MEK_GITHUB_REPOSITORIES` has to name it: mek ignores any other
+([switching it on](docs/hosting.md#switching-it-on)). Then add `mek/pull-request.js` on a branch and open a pull request. This
+one is for a Rust project, and starts no machine:
+
+```js
+const { rust } = await plan({
+  full: ["mek/**"], // a change here runs every check, and so does a file that nothing below covers
+  nothing: ["*.md", "docs/**"],
+  check: { rust: { paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock"] } },
+});
+
+await Promise.all([
+  lockRules({ when: rust }), // what changed in Cargo.lock
+  nagz({ when: rust }), // lints every Rust file without compiling; warnings fail
+]);
+```
+
+A check named `mek` appears on the pull request, with a row for each job. From a branch in the repository the file
+is used as the pull request leaves it, so you see what it does before you merge it. To compile and test, add
+`lint({ when: rust })` and `test({ when: rust })`. They need [machines](docs/machines.md), which the server starts only
+with their settings and a [monthly limit](docs/hosting.md#monthly-limits). Everything that a pipeline can call:
+[docs/design.md](docs/design.md#what-a-pipeline-can-call).
+
+## The command line
+
+```bash
+cargo install --locked --git https://github.com/tinkworks/mek mek
+gh auth login      # mek asks GitHub with gh's token
+mek run list       # in a checkout: its newest GitHub Actions runs; `mek run why <run>` says why one is red
+```
+
+It doesn't show the runs of pipelines yet: those are in the `mek` check and the app.
+
 ## Quick start
+
+To run the server from this checkout:
 
 ```bash
 cargo run -p mek -- serve                             # http://127.0.0.1:8080, no database
@@ -82,7 +121,8 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek pr list\|view\|diff\|create\|merge\|close`, `mek review view\|approve\|comment\|claim\|handoff\|resolve` | changes and review on mek: designed, and not served yet |
 | `mek inbox list\|done\|snooze\|delegate`, `mek queue list`, `mek flaky list`, `mek pipeline view` | what needs you, main and the queue, flaky tests, the pipeline: designed, not served yet |
 | `mek issue list\|view\|create\|claim\|close\|import`, `mek milestone list`, `mek alert list\|view\|delegate\|dismiss`, `mek advisory list\|view\|report\|publish` | issues, milestones, security alerts, private advisories: designed, not served yet |
-| `mek repo view\|add\|archive\|restore\|export`, `mek code view\|refs`, `mek search code\|repos` | repositories and code: designed, not served yet |
+| `mek repo view` | a repository mek serves: whether mek's git mirror of it is current, behind, missing or failing, its last push and last fetch; asks mek with `MEK_TOKEN`, a person's |
+| `mek repo add\|archive\|restore\|export`, `mek code view\|refs`, `mek search code\|repos` | repositories and code: designed, not served yet |
 | `mek billing view\|limit\|request`, `mek access list\|grant\|revoke` | money and who may do what: designed, not served yet. Each is an action in the app too ([crates/mek-ux](crates/mek-ux/README.md)) |
 | `mek auth login\|status\|logout` | sign this command line in to your mek account by approving a code on the account pages, in a browser where you are signed in; the token is kept in a file only you can read (`~/.config/mek/hosts.toml`), and `MEK_TOKEN` wins when set; needs a server with `MEK_ACCOUNTS=open` ([docs/accounts.md](docs/accounts.md#command-line)) |
 | `mek mcp` | the same as tools for an agent, over stdin and stdout |
@@ -92,16 +132,18 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek jobs ping\|counts\|work` | enqueue a ping on a `mek serve --jobs` through its internal address (`--server`, `MEK_INTERNAL_ADDR`); count and run background jobs |
 | `mek get`, `mek loadgen` | HTTP/1.1 + HTTP/2 client, load generator |
 | `mek cert` | self-signed certificates for development |
-| `mek grotz login` | let this checkout's Bazel use a tenant's grotz: writes the address and key that grotz's `tenant.sh` keeps on this computer to `user.bazelrc`, which git must ignore, and prints neither (`--tenant`, `--client laptop\|lane`, `--output FILE`; [docs/bazel.md](docs/bazel.md#using-grotz)) |
+| `mek grotz login` | let this checkout's Bazel use its repository's grotz: writes the address and key that `grotz tenant show` gives on this computer to `user.bazelrc`, which git must ignore, and prints neither (`--tenant` for another, or for one that grotz's `tenant.sh` made, `--client laptop\|lane`, `--output FILE`; [docs/bazel.md](docs/bazel.md#using-grotz)) |
+| `mek grotz assign` | for mek's operator, where the server runs: make a grotz app a tenant's own and its `grotz` setting (`--tenant`, then `--app APP`, or `--shared` for the one `GROTZ_APP` names; it never prints the name; [docs/settings.md](docs/settings.md#whose-a-grotz-name-is)) |
 | `mek hook keygen\|pre\|post` | the agent harness's hooks: sign a record of each edit and send it to mek's provenance log (`--key`, `--server`) |
 | `mek settings list\|get\|set\|delete\|log` | the settings mek's server stores for a repository (`-R OWNER/NAME`) or a tenant (`--owner OWNER`), and who changed them; the token is `MEK_TOKEN` |
 | `mek transfer show\|start\|withdraw\|accept` | hand an org's ownership to a maintainer (`--owner OWNER`, required to start and to accept, else the repository's): only the owner starts, with the login as the ladder keys it shown; it takes effect when that person accepts, and the old owner becomes a maintainer; a person's, never an agent's ([docs/platform.md](docs/platform.md)) |
 | `mek trust list\|set\|agent\|undo\|log` | the trust ladder on mek's server for a tenant (`--owner OWNER`, else the repository's): who is at which level, change a person's level or an agent's, undo a change, who changed what; a person's, never an agent's; the token is `MEK_TOKEN` ([docs/platform.md](docs/platform.md)) |
 | `mek vouch add\|report\|retract\|list\|queue\|hide\|unhide\|log\|limit\|lift` | vouches and reports about people in a repository (`-R OWNER/NAME`): vouch if vetted, report if you can sign in (a stranger's or an agent's goes to a queue; a report by someone vetted or above limits the reported person for 24 hours), retract your own, read what was said and the queue as a maintainer, hide a report and who did, read a limit (your own, or a maintainer's) and lift it as a maintainer; an agent only reports, never reads ([docs/vouching.md](docs/vouching.md)) |
 | `mek session list\|view` | your app sessions on mek's server: where each window was, and the address that opens it, to pick up where you left off; the token is `MEK_TOKEN` |
+| `mek check` | run the pipeline's checks that answer the same on every machine (`format`, `goFormat`, `shellLint`, `textLint`) on your tracked files before the push, with no script of the repository; `--pr N` signs each pass with your reseetz key and sends it, so the push finds its answer (`--base`, `--fresh`, `--key`, `--server`, `--repo`; [docs/cli.md](docs/cli.md#mek-check)) |
 | `mek daemon` | watch a worktree and send each tracked change to mek, before the push (`--once`, `--poll`, `--server`, `--repo`, `--send-redacted`, `--erk-state-dir`) |
 | `mek job` | run the job a machine was started for (`MEK_JOB`, `MEK_JOB_TOKEN`): fetch its source, run its command with no shell and no network where the host allows, send the log and the report to mek (`--server`, `--dir`) |
-| `mek tool shell-lint\|shell-test\|python-test\|go-format\|go-test\|python-lint\|clippy\|coverage\|features\|fmt\|keep-lock\|with-cfg\|locked\|once\|bridge\|rustdoc` | on a machine: what a pipeline function runs when one command isn't enough, with only the tools mek's image pins (docs/design.md) |
+| `mek tool shell-lint\|shell-test\|python-test\|go-format\|go-test\|python-lint\|clippy\|coverage\|features\|fmt\|keep-lock\|with-cfg\|locked\|once\|bridge\|release-check\|rustdoc` | on a machine: what a pipeline function runs when one command isn't enough, with only the tools mek's image pins (docs/design.md) |
 | `mek box run\|login\|logout` | run a command on a box, a Fly machine of up to 16 CPUs kept for you with its cache: send the worktree's unpushed files, then follow the log (`--size`, `--limit`, `--base`, `--net`, `--trace`); sign in for boxes with your GitHub account ([docs/boxes.md](docs/boxes.md)) |
 | `mek runner run\|token` | a machine you keep yourself, such as your Mac: ask mek for jobs over an outgoing connection and run each with `mek job`, as each slot's own user, only for the repositories named (`--name`, `--repo`, `--slots`, `--root`, `--user-prefix`, `--max-load`, and `--host-network`, without which a Mac takes no jobs; [docs/runners.md](docs/runners.md)); print a runner's token from `MEK_RUNNER_SECRET` |
 | `mek devup up\|down\|ps\|logs\|restart\|env` | the local stack in [docker-compose.yml](docker-compose.yml) |
@@ -116,7 +158,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 
 | Route | Listener | |
 | --- | --- | --- |
-| `GET /` | public | a static page that says what this is; with Cloudflare Access configured, only for an admin signed in through it ([docs/access.md](docs/access.md)) |
+| `GET /` | public | leads to the app at `/app/`; without `--app-dir`, a static page that says what this is; with Cloudflare Access configured, only for an admin signed in through it ([docs/access.md](docs/access.md)) |
 | `GET /admin/` | public | which admin is signed in through Cloudflare Access; a 404 until `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD` and `MEK_ADMIN_EMAILS` are set |
 | `GET /limits/` | public | every tenant's monthly spending limit and what of it is spent or booked, for an admin signed in through Cloudflare Access; a 404 without Access |
 | `GET /runs/` | public | mek's newest runs (`?repo=owner/name` for one repository) with their jobs, verdicts and times, for an admin signed in through Cloudflare Access; a 404 without Access or without `DATABASE_URL` |
@@ -137,7 +179,9 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/patch` | public | one changed file's hunks (`?path=`, `?page=` as the files page said); a binary file, or a patch over 512 KiB or 10,000 lines, is named and not sent; as above |
 | `GET /api/app/repositories/{owner}/{repo}/pulls/{number}/stack` | public | the stack it is in, bottom first ([docs/stacks.md](docs/stacks.md)): each layer's head, verdict, what holds it and how many of its jobs were reused; as above |
 | `GET /api/app/repositories/{owner}/{repo}/issues` | public | a page of 50 issues from mek's copy ([crates/mek-issues](crates/mek-issues/README.md)), highest number first (`?state=open`, `closed` or `all`, `?before=NEXT`), brought up to date with GitHub first, at most once a minute; `sync` says whether every issue is in and why not; only for an admin signed in through Cloudflare Access, only for a repository of `MEK_GITHUB_REPOSITORIES` |
-| `GET /api/app/repositories/{owner}/{repo}/issues/{number}` | public | one issue: its text, and mek's own blockers, route and decisions; as above |
+| `GET /api/app/repositories/{owner}/{repo}/issues/{number}` | public | one issue: its text, and mek's own blockers, route and decisions, or a 503 `not_copied` while mek's copy may lack it; as above |
+| `GET /api/app/repositories/{owner}/{repo}/milestones` | public | a page of 50 milestones from GitHub, the least done first (`?state=open` or `closed`, `?after=NEXT`), not stored; for whom and when as the pull requests above, and a 503 `issues_refused` while the App may not read issues |
+| `GET /api/app/repositories/{owner}/{repo}/milestones/{number}` | public | one milestone, and a page of its issues from GitHub without its pull requests (`?state=`, `?after=NEXT`); as above |
 | `GET /auth/github/start` | public | sends an admin signed in through Cloudflare Access to GitHub to sign in, with `state` and PKCE ([docs/access.md](docs/access.md#acting-as-yourself-on-github)); a 404 without Access or `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET`, as the three below |
 | `GET /auth/github/callback` | public | where GitHub sends them back: the sign-in is kept sealed in their browser's cookie and nowhere else, and they land on `/app/`; as above |
 | `GET /api/app/github` | public | whether the admin is signed in to GitHub, and as whom; as above |
@@ -149,14 +193,15 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/merge` | public | merges the head they saw into the base they saw, squashed unless they ask otherwise, by a way the repository allows; as above |
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/land` | public | lands the stack they saw, up to this pull request, bottom first, or nothing if a layer moved or is held; as above |
 | `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/state` | public | closes or reopens; as above |
-| `GET /healthz` | public | the process answers; it never asks the database |
+| `GET /healthz` | public | the process answers, 503 while a new machine warms up beside the old one; it never asks the database |
 | `POST /github/webhook` | public | pull requests of the allowed repositories, signed by GitHub; a 404 until the GitHub App is set up |
 | `POST /daemon/blobs/missing` | public | `{"hashes": ["<64hex>", ...]}`: which of the hashes aren't stored; a 404 until `MEK_DAEMON_TOKEN` is set |
 | `POST /daemon/blobs/{hash}` | public | raw bytes, addressed by their SHA-256, with `?repository=OWNER/NAME` (the repository only attributes a quarantine); a 404 until `MEK_DAEMON_TOKEN` is set |
-| `POST /daemon/changes` | public | a change manifest; a 404 until `MEK_DAEMON_TOKEN` is set |
+| `POST /daemon/changes` | public | a change manifest; `checking` in the answer says whether the pipeline runs on it; a 404 until `MEK_DAEMON_TOKEN` is set |
 | `POST /daemon/provenance/records` | public | a hook's signed edit record; answers its index, whether a proof proved it, and its receipt. A 404 until `MEK_DAEMON_TOKEN` and `MEK_PROVENANCE_KEY` are set |
 | `GET /daemon/provenance/checkpoint` | public | the provenance log's signed checkpoint and public key; the daemon token, as above |
 | `GET /daemon/provenance/receipts/{index}` | public | an entry's receipt in the current checkpoint; the daemon token, as above |
+| `GET /daemon/local/{owner}/{repo}/keys/{key}` | public | whether an answer signed with this public key (64 hex digits) would count: the key's name, the `trust` and `packages` settings and this mek's tools; the daemon token, and a 404 as below |
 | `POST /daemon/local/{owner}/{repo}/pulls/{number}` | public | a job's answer from the owner's machine: a reseetz check receipt signed by a key in `MEK_LOCAL_SIGNERS` (the owner's and their agents'), with that key's signature over the pull request in `Mek-Pull-Signature`, kept for that pull request; a 404 until `MEK_DAEMON_TOKEN`, `MEK_LOCAL_SIGNERS` and `DATABASE_URL` are set |
 | `GET /machine/jobs/{id}` | public | a machine's job spec (`mek_machines::job`), for the job's own token (an HMAC of its id); a 404 for any other token or an unknown job, and until `MEK_MACHINE_SECRET` is set |
 | `GET /machine/seats/{machine}` | public | which job a reused machine (a warm slot or a spare) was started for, with that job's token and spec, for the machine's own token (an HMAC of its id); a 404 as above |
@@ -164,7 +209,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /machine/jobs/{id}/report` | public | the job's end: how it ended, its exit code, a summary and each phase's time; the first report counts. The job's token, as above |
 | `GET /machine/jobs/{id}/blobs/{hash}` | public | a box job's overlay file, by its SHA-256, only when the job's spec names it; the job's token, as above |
 | `GET /api/v1/box/login` | public | the GitHub App's client id, for `mek box login`'s device flow with GitHub; a 404 until `MEK_GITHUB_CLIENT_ID` and boxes are set |
-| `POST /api/v1/box/token` | public | `{"github_token": "..."}`, the App's user token from that flow: mek asks GitHub whose it is, keeps it nowhere, and answers a box token for that login, good for 30 days; rate-limited, a 404 as above |
+| `POST /api/v1/box/token` | public | `{"github_token": "..."}`, the App's user token from that flow: mek asks GitHub whose it is, keeps it nowhere, and answers a box token for that login and GitHub's id for it, good for 30 days; rate-limited, a 404 as above |
 | `POST /api/v1/box/runs` | public | `{"manifest": ..., "argv": [...], "size": "16x", "limit_secs": 1800, "network": "full"}`: run a command on the repository's box over the manifest's files ([docs/boxes.md](docs/boxes.md)); the daemon token, or a developer's box token whose GitHub role the repository's `boxes` setting allows; a 404 until `MEK_DAEMON_TOKEN`, `MEK_BOXES` and machines are set |
 | `GET /api/v1/box/runs/{id}/log` | public | the run's log from `?from=N`, held up to 8 s for more, and its end when it has one; a 503 while a new mek takes over; the daemon token, or the box token of the developer who started it |
 | `POST /runner/claim` | public | a runner asks for work: `{"free": n, "running": [ids]}`, held up to 25 s (less than the request timeout), answered with a job's id and environment and the jobs to stop; the runner's token (`Bearer name:hmac`), and a 404 for any other, and until `MEK_RUNNER_SECRET` and `MEK_RUNNERS` are set |
@@ -173,6 +218,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `PUT, DELETE /api/owners/{owner}/access/{account}` | public | `{"role": "maintain"}` gives a verified account a role in the tenant, `DELETE` takes it away; the same |
 | `GET /api/owners/{owner}/settings/log` | public | the tenant's audit log, its repositories' included, newest first (`?limit=`, at most 100); the same token |
 | `GET, PUT, DELETE /api/owners/{owner}/settings/{key}` | public | one setting; `PUT {"value": "..."}` stores it for the tenant, `DELETE` removes it. Changing needs `maintain`, `admin` or an agent's `settings:write` |
+| `GET /api/repos/{owner}/{repo}` | public | whether mek's git mirror of a repository of `MEK_GITHUB_REPOSITORIES` is there and current, its last push and fetch and its size ([docs/hosting.md](docs/hosting.md#git-mirrors)); a person's token from `MEK_API_TOKENS` with a role in the tenant, never an agent's. A 404 without `MEK_GIT_DIR` and `MEK_API_TOKENS` |
 | `GET /api/repos/{owner}/{repo}/settings` | public | every setting of a repository, as for a tenant |
 | `GET /api/repos/{owner}/{repo}/settings/log` | public | the repository's audit log, newest first |
 | `GET, PUT, DELETE /api/repos/{owner}/{repo}/settings/{key}` | public | one setting of the repository; set and remove as for a tenant |
@@ -215,6 +261,8 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/account/signout` | public | ends the cookie's session on the server and clears the cookie |
 | `POST /api/account/sudo` | public | `{"password": "..."}` or `{"code": "..."}`: sudo mode for this session for 2 hours, which the two-factor changes ask for (403 `sudo` without it) |
 | `POST /api/account/term` | public | `{"term": "change-request"}` or `"pull-request"`: what the signed-in person calls a proposed change, which the app's labels say (204); no sudo mode, as it is a preference |
+| `GET /api/account/app-sessions` | public | the app windows kept for the signed-in account, newest first ([docs/sessions.md](docs/sessions.md)); the browser's cookie only |
+| `POST /api/account/app-sessions/{id}` | public | `{"client": "web", "session": "..."}`: keeps the app's window as it is now, checked strictly; at most 20 per account |
 | `POST /api/account/2fa/totp` | public | a new authenticator app secret, its `otpauth://` URI and that URI as a QR code's rows (`"qr"`), in sudo mode; 501 without `MEK_ACCOUNTS_KEY` |
 | `POST /api/account/2fa/totp/confirm` | public | `{"code": "..."}` from that secret: two-factor on, and ten recovery codes, shown once |
 | `POST /api/account/2fa/recovery` | public | ten new recovery codes in place of the old, in sudo mode |
@@ -228,7 +276,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `GET /api/account/sessions` | public | the signed-in account's sessions: an id, the device's label (`"Firefox on macOS"`), the network, when it started and was last used, and which is the asking one |
 | `POST /api/account/sessions/end` | public | `{"id": "..."}`: ends that session (204), or 404 |
 | `POST /api/account/sessions/end-others` | public | ends every session of the account but the asking one: `{"ended": n}` |
-| `GET /api/account/events` | public | the signed-in account's security log, newest first, the latest 100 of 90 days: sign-ins, wrong passwords, sign-outs, ended sessions and security changes, with the network and device |
+| `GET /api/account/events` | public | the signed-in account's security log, newest first, the latest 100 of 90 days: sign-ins, wrong passwords (those in a row as one entry, with `count` and `first`), sign-outs, ended sessions and security changes, with the network and device |
 | `POST /api/account/delete` | public | `{"confirm": "<the account's address>"}` in sudo mode: deletes the account and everything kept for it, mails the owner and clears the cookie (204); 400 `confirm` if the address differs |
 | `POST /api/account/device/code` | public | `{}`: starts a command line's sign-in (RFC 8628): a `device_code` it keeps, a `user_code` such as `BCDF-GHJK` its person approves at `/account/device`, good for 15 minutes, and the `interval` to poll at. JSON, rate-limited per network |
 | `POST /api/account/device/token` | public | `{"device_code": "..."}`: once approved, the command line's own session (`access_token`), given once; until then 400 `authorization_pending`, `slow_down`, `access_denied` or `expired_token` |
@@ -241,6 +289,8 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/account/reset` | public | `{"token": "...", "password": "..."}`: the new password, every device signed out and the owner mailed; it signs no one in, so two-factor still asks for its code |
 | `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` | public | a commit's checks from mek's runs, in GitHub's shape ([docs/github-api.md](docs/github-api.md)); a token from `MEK_API_TOKENS` with a role in the tenant. Answers 501 until it and `DATABASE_URL` are set |
 | `GET /repos/{owner}/{repo}/commits/{ref}/status` | public | the same checks as GitHub's combined status; the same token |
+| `GET /{owner}/{repo}/info/refs` | public | `git clone` and `git fetch` of a repository of `MEK_GITHUB_REPOSITORIES` from mek's git mirror, in protocol v2 (`?service=git-upload-pack`; `{repo}` is `name.git` or `name`); a person's token from `MEK_API_TOKENS` with a role in the tenant, as the password of basic auth ([docs/hosting.md](docs/hosting.md#clone-and-fetch)); errors are plain text, which git shows. A 404 until it and `MEK_GIT_DIR` are set |
+| `POST /{owner}/{repo}/git-upload-pack` | public | one command of that protocol, `ls-refs` or `fetch`; the same token |
 | `GET /repos/{owner}/{repo}` | public | a configured repository in GitHub's shape, read from GitHub ([docs/github-api.md](docs/github-api.md#repository-reads)); a person's token from `MEK_API_TOKENS` with a role in the tenant, never an agent's. This and the rows below answer 501 until it, `DATABASE_URL` and the GitHub App are set |
 | `GET /repos/{owner}/{repo}/branches/{*branch}` | public | one branch and the checks it requires; the same token |
 | `GET /repos/{owner}/{repo}/commits/{ref}` | public | one commit with its files, without the `email` of its author and committer; the same token |

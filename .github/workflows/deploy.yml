@@ -1,4 +1,10 @@
 name: Deploy
+# GitHub lists these runs under main's newest commit, so the name says which one is deployed. The condition is the job's
+# `if`: a run for any other CI run deploys nothing. Only the commit's id goes in: a branch or a title is a stranger's text.
+run-name: >-
+  ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+  && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
+  && format('Deploy {0}', github.event.workflow_run.head_sha) || 'Deploy: nothing to deploy' }}
 
 # After CI passes on a push to main, deploys exactly that commit to Fly and checks that it answers.
 # Never a pull request, a fork or a manual CI run. The only secret is FLY_API_TOKEN, in the
@@ -12,11 +18,6 @@ on:
     types: [completed]
     branches: [main]
 
-# One deploy at a time, never cancelled halfway.
-concurrency:
-  group: deploy-production
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
@@ -27,9 +28,18 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
+    # One deploy at a time, never cancelled halfway. On the job, not the workflow: a CI run on main that deploys
+    # nothing (one started by hand or by mek's bisect) would replace the deploy that waits.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
     runs-on: ubuntu-latest
-    # The first build of the app (ci/Dockerfile's `web` stage) on a cold builder compiles Rune for wasm twice.
+    # The first build of the app (ci/Dockerfile's `web` stage) on a cold builder compiles Rune for wasm.
     timeout-minutes: 150
+    permissions:
+      contents: read
+      # To read the dependencies that an earlier deploy kept.
+      actions: read
     environment: production
     steps:
       - name: Is there a Fly token?
@@ -43,16 +53,67 @@ jobs:
             echo "::notice title=deployed nothing::FLY_API_TOKEN is not set in the production environment (docs/hosting.md)"
             echo "Deployed nothing: FLY_API_TOKEN is not set in the \`production\` environment." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Which commit
+        if: steps.token.outputs.set == 'true'
+        env:
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.html_url }}
+        run: |
+          echo "Deploys [\`${COMMIT:0:12}\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT), which [CI]($CI_RUN) passed on." >> "$GITHUB_STEP_SUMMARY"
       - if: steps.token.outputs.set == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.event.workflow_run.head_sha }}
+      # mek for both images, once, on this runner: the Fly builder's shared CPUs have an allowance that a few deploys in a
+      # row use up, and the same build then took 8 to 15 min instead of 1 (docs/hosting.md, "How long a deploy takes").
+      # If this fails, MEK_FROM stays `build` and the Fly builder compiles it as before.
+      #
+      # It starts from the dependencies that an earlier deploy compiled, when they are the same. They are linked into what is
+      # deployed, so they are kept as an artifact of this workflow's own run and never in GitHub's cache, which other runs
+      # can write (scripts/ci/mek-deps.sh; docs/hosting.md, "The dependencies a deploy keeps").
+      - name: Compiled dependencies
+        id: deps
+        if: steps.token.outputs.set == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPS: ${{ runner.temp }}/mek-deps
+        # The checkout can be a commit from before this, as below.
+        run: |
+          [[ -e scripts/ci/mek-deps.sh ]] || exit 0
+          name=$(scripts/ci/build-mek.sh key)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          scripts/ci/mek-deps.sh fetch "$name" "$DEPS" ||
+            echo "::notice title=mek's dependencies::none kept for this build, so it compiles them all"
+      - name: Build mek
+        id: mek
+        if: steps.token.outputs.set == 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          DEPS: ${{ runner.temp }}/mek-deps
+        run: |
+          mkdir -p "$DEPS"
+          scripts/ci/build-mek.sh ci/prebuilt/mek "$DEPS"
+          if [[ -e "$DEPS/new.tar.zst" ]]; then echo "new=true" >> "$GITHUB_OUTPUT"; fi
+      # `continue-on-error` shows the step above green. This workflow is main's newest and the checkout is the commit that
+      # CI passed on, which can be older: the script may not be there.
+      - name: Say that mek wasn't built here
+        if: steps.mek.outcome == 'failure'
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          why="scripts/ci/build-mek.sh failed: the log of the step Build mek says why"
+          [[ -e scripts/ci/build-mek.sh ]] || why="$SHA has no scripts/ci/build-mek.sh"
+          echo "::warning title=mek is built on Fly's builder::$why. This deploy takes longer."
+          echo "mek is built on Fly's builder, which takes longer: $why." >> "$GITHUB_STEP_SUMMARY"
       - if: steps.token.outputs.set == 'true'
         uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
         with:
           version: 0.5.33
-      # Built on Fly's builder, so the image never passes through this runner.
+      # The images are put together on Fly's builder, so they never pass through this runner.
       # The Fly app, public URL and repositories are repository variables (docs/hosting.md, Settings),
       # falling back to tinkworks' names; `--app` overrides fly.toml's `app`, and `-e` overrides
       # fly.toml's MEK_GITHUB_REPOSITORIES, so another install sets names and edits nothing.
@@ -65,13 +126,14 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           FLY_APP: ${{ vars.FLY_APP || 'mek' }}
           SHA: ${{ github.event.workflow_run.head_sha }}
+          MEK_FROM: ${{ steps.mek.outcome == 'success' && 'prebuilt' || 'build' }}
         # Depot's builder went silent mid-build four times on 2026-12-19 (12:55, 13:06, 13:32 and 13:50 UTC, for 9 to
         # 22 min, where a warm build takes 70 s): builds go to Fly's own builder (a machine in the org that
         # `flyctl` can inspect) first, and to Depot only when that fails or runs past its `timeout`.
         run: |
           build() {
             timeout 30m flyctl deploy --app "$FLY_APP" --remote-only --build-only --push \
-              --config ci/machine/fly.toml --image-label "machine-$SHA" "$@"
+              --config ci/machine/fly.toml --image-label "machine-$SHA" --build-arg "MEK_FROM=$MEK_FROM" "$@"
           }
           build --depot=false || build --depot=true
       - name: Deploy
@@ -81,6 +143,7 @@ jobs:
           FLY_APP: ${{ vars.FLY_APP || 'mek' }}
           REPOSITORIES: ${{ vars.MEK_GITHUB_REPOSITORIES || 'tinkworks/mek' }}
           SHA: ${{ github.event.workflow_run.head_sha }}
+          MEK_FROM: ${{ steps.mek.outcome == 'success' && 'prebuilt' || 'build' }}
         # As above; a cold build of the server compiles Rune natively and for wasm, so it gets longer: on a new
         # shared-cpu-8x Fly builder (2026-12-19) it was still compiling after 28 min, with most of the web stage left.
         #
@@ -107,12 +170,12 @@ jobs:
           # --yes: flyctl asks before it leaves a machine's volume behind, and a job has no terminal to ask at.
           deploy() {
             timeout 75m flyctl deploy --app "$FLY_APP" --remote-only --ha=false --yes -e MEK_GITHUB_REPOSITORIES="$REPOSITORIES" \
-              -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" "${appkey[@]}" "${reuse[@]}" "$@"
+              -e MEK_MACHINE_IMAGE="registry.fly.io/$FLY_APP:machine-$SHA" "${appkey[@]}" --build-arg "MEK_FROM=$MEK_FROM" "${reuse[@]}" "$@"
           }
           # watch-public.sh asks the public address for as long as this runs and fails on any failed request: a
           # deploy must take nothing down. Fly's own address: MEK_URL may be behind a sign-in page.
           scripts/ci/watch-public.sh "https://$FLY_APP.fly.dev/healthz" bash -c "set -e
-            $(declare -p FLY_APP REPOSITORIES SHA appkey reuse)
+            $(declare -p FLY_APP REPOSITORIES SHA MEK_FROM appkey reuse)
             $(declare -f deploy)
             deploy --depot=false || deploy --depot=true"
       - name: The public address answers
@@ -122,3 +185,15 @@ jobs:
         run: |
           curl --fail --silent --show-error --max-time 10 --retry 6 --retry-delay 5 --retry-all-errors \
             "$MEK_URL/healthz"
+      # Last, so that no deploy waits for it. Only when this run compiled them: then the next deploys start from these.
+      - name: Keep the compiled dependencies
+        if: steps.mek.outputs.new == 'true' && steps.deps.outputs.name != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.deps.outputs.name }}
+          path: ${{ runner.temp }}/mek-deps/new.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true

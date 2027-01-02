@@ -12,6 +12,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::address::Email;
+use crate::breach::Breaches;
 use crate::limit::{Limits, Rate};
 use crate::mail::{Letters, Mail, Mailer};
 use crate::password::{self, Cost, Hash, PARAMS, Weak};
@@ -52,6 +53,8 @@ pub struct Policy {
     pub mail_per_address: Rate,
     /// Password resets asked from one network.
     pub reset_per_network: Rate,
+    /// New passwords tried with an account's reset links: each asks another service about it.
+    pub reset_tries_per_account: Rate,
     /// How long a passkey challenge can be answered.
     pub passkey_life: Duration,
     /// Passkey sign-ins started from one network.
@@ -92,6 +95,7 @@ impl Default for Policy {
             reset_life: Duration::from_hours(1),
             mail_per_address: Rate { burst: 3, every: Duration::from_mins(20) },
             reset_per_network: Rate { burst: 5, every: Duration::from_mins(10) },
+            reset_tries_per_account: Rate { burst: 10, every: Duration::from_mins(1) },
             passkey_life: Duration::from_mins(5),
             passkey_per_network: Rate { burst: 20, every: Duration::from_secs(30) },
             max_passkeys: 20,
@@ -154,7 +158,11 @@ pub enum Refused {
 
 impl From<StoreError> for Refused {
     fn from(e: StoreError) -> Self {
-        Refused::Failed(e.to_string())
+        match e {
+            // Whoever asked proved who they are before the password was reset.
+            StoreError::Superseded => Refused::SignedOut,
+            e => Refused::Failed(e.to_string()),
+        }
     }
 }
 
@@ -206,11 +214,13 @@ pub struct Accounts {
     pub(crate) post: Option<Post>,
     pub(crate) mails: Limits,
     pub(crate) reset_network: Limits,
+    pub(crate) reset_account: Limits,
     pub(crate) passkey_network: Limits,
     pub(crate) device_network: Limits,
     pub(crate) device_polls: Limits,
     pub(crate) device_account: Limits,
     pub(crate) rp: Option<crate::webauthn::RelyingParty>,
+    pub(crate) breaches: Option<Arc<dyn Breaches>>,
 }
 
 /// What sends the letters, in the background.
@@ -244,11 +254,13 @@ impl Accounts {
             codes: limits(policy.code_per_account),
             mails: limits(policy.mail_per_address),
             reset_network: limits(policy.reset_per_network),
+            reset_account: limits(policy.reset_tries_per_account),
             passkey_network: limits(policy.passkey_per_network),
             device_network: limits(policy.device_per_network),
             device_polls: limits(Rate { burst: 1, every: policy.device_interval }),
             device_account: limits(policy.device_per_account),
             rp: None,
+            breaches: None,
             seal: None,
             post: None,
             hashing: Semaphore::new(policy.hashing_at_once.max(1)),
@@ -277,6 +289,13 @@ impl Accounts {
     #[must_use]
     pub fn with_relying_party(mut self, rp: crate::webauthn::RelyingParty) -> Self {
         self.rp = Some(rp);
+        self
+    }
+
+    /// With what lists breached passwords: a new password found there is refused.
+    #[must_use]
+    pub fn with_breaches(mut self, breaches: Arc<dyn Breaches>) -> Self {
+        self.breaches = Some(breaches);
         self
     }
 
@@ -324,6 +343,8 @@ impl Accounts {
                 return Err(refused);
             }
         };
+        // Before the address is looked up, so it says nothing of an account. It keeps the try: another service was asked.
+        self.not_breached(password).await?;
         let (cost, typed) = (self.policy.cost, password.to_owned());
         let hash = self.off_workers(move || password::hash_with(cost, &typed)).await?.map_err(|e| Refused::Failed(e.to_string()))?;
         let account = Account {
@@ -332,6 +353,7 @@ impl Accounts {
             password: hash,
             created_ms: self.now_ms(),
             verified_ms: None,
+            generation: 0,
         };
         // Both answers mail the address once, under the same limit, so neither says which it was.
         let mail = self.mails.take(account.email.as_str()).is_ok();
@@ -391,14 +413,24 @@ impl Accounts {
         let account = self.upgrade(account, password).await;
         if self.store.totp(&account.id).await?.sealed.is_some() {
             let challenge = Token::new().map_err(|e| Refused::Failed(e.to_string()))?;
-            let c = Challenge { digest: challenge.digest(), account: account.id.clone(), created_ms: self.now_ms() };
-            self.store.challenge(&c).await?;
+            let (id, generation) = (account.id.clone(), account.generation);
+            let c = Challenge { digest: challenge.digest(), account: id, created_ms: self.now_ms(), generation };
+            if let Err(e) = self.store.challenge(&c).await {
+                return Err(if e == StoreError::Superseded { Refused::Wrong } else { e.into() });
+            }
             return Ok(SignIn::Code { challenge });
         }
-        Ok(SignIn::Done(self.start(account).await?))
+        let started = self.start(account).await;
+        Ok(SignIn::Done(started.map_err(|e| if e == Refused::SignedOut { Refused::Wrong } else { e })?))
     }
 
-    /// A new session for an account whose person just proved it is them: sudo mode starts with it.
+    /// The account, if its password wasn't reset since `generation`, which a proof was read with.
+    pub(crate) async fn account_at(&self, id: &str, generation: u64) -> Result<Option<Account>, Refused> {
+        Ok(self.store.by_id(id).await?.filter(|a| a.generation == generation))
+    }
+
+    /// A new session for an account whose person just proved it is them: sudo mode starts with it. `account` was read
+    /// before the proof or with it: [`Refused::SignedOut`] if its password was reset since.
     pub(crate) async fn start(&self, account: Account) -> Result<SignedIn, Refused> {
         self.start_as(account, false).await
     }
@@ -416,6 +448,7 @@ impl Accounts {
             agent: None,
             network: None,
             cli,
+            generation: account.generation,
         };
         self.store.start(&session).await?;
         Ok(SignedIn { token, account, session })
@@ -440,7 +473,7 @@ impl Accounts {
         }
         let (cost, typed) = (self.policy.cost, password.to_owned());
         if let Ok(Ok(hash)) = self.off_workers(move || password::hash_with(cost, &typed)).await
-            && self.store.set_password(&account.id, &hash).await.is_ok()
+            && self.store.set_password(&account.id, &hash, account.generation).await.is_ok()
         {
             account.password = hash;
         }
@@ -464,7 +497,7 @@ impl Accounts {
             self.store.end(&digest).await?;
             return Ok(None);
         }
-        let Some(account) = self.store.by_id(&session.account).await? else {
+        let Some(account) = self.account_at(&session.account, session.generation).await? else {
             self.store.end(&digest).await?;
             return Ok(None);
         };
@@ -588,6 +621,31 @@ mod tests {
         assert_eq!(a.sign_up("ada@example.com", PASSWORD, NET).await, Ok(()), "typos cost no tries");
     }
 
+    /// Only the first 5 digits of the SHA-1 are asked for; a taken address gets the same answer.
+    #[tokio::test]
+    async fn sign_up_refuses_a_breached_password() {
+        let (a, store, _) = accounts(cheap());
+        let breaches = Arc::new(crate::breach::tests::Fake::new(&["breached horse battery"]));
+        let a = a.with_breaches(breaches.clone());
+        a.sign_up("ada@example.com", PASSWORD, NET).await.expect("sign up");
+        for email in ["ada@example.com", "grace@example.com"] {
+            assert_eq!(a.sign_up(email, "breached horse battery", NET).await, Err(Refused::Weak(Weak::Breached)), "{email}");
+        }
+        assert!(store.by_email(&Email::parse("grace@example.com").expect("addr")).await.expect("store").is_none());
+        assert_eq!(a.sign_up("ada@example.com", "short", NET).await, Err(Refused::Weak(Weak::TooShort)));
+        let asked = mek_core::clock::lock(&breaches.asked).clone();
+        assert_eq!(asked.len(), 3, "a password the rule refuses is never asked about");
+        assert!(asked.iter().all(|p| p.len() == 5), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_password_that_cant_be_checked_is_allowed() {
+        let (a, _, _) = accounts(cheap());
+        let a = a.with_breaches(Arc::new(crate::breach::tests::Fake { down: true, ..crate::breach::tests::Fake::new(&[PASSWORD]) }));
+        assert_eq!(a.sign_up("ada@example.com", PASSWORD, NET).await, Ok(()));
+        assert!(signed(&a, "ada@example.com", PASSWORD, NET).await.is_ok());
+    }
+
     #[tokio::test]
     async fn guessing_one_address_is_slowed_and_the_owner_still_gets_in_later() {
         let (a, _, clock) = accounts(cheap());
@@ -665,7 +723,14 @@ mod tests {
         let old = password::hash_with(Cost { memory_kib: 32, passes: 1, lanes: 1 }, PASSWORD).expect("hash");
         let email = Email::parse("ada@example.com").expect("addr");
         store
-            .create(&Account { id: "old".into(), email: email.clone(), password: old.clone(), created_ms: 0, verified_ms: None })
+            .create(&Account {
+                id: "old".into(),
+                email: email.clone(),
+                password: old.clone(),
+                created_ms: 0,
+                verified_ms: None,
+                generation: 0,
+            })
             .await
             .expect("create");
         signed(&a, "ada@example.com", PASSWORD, NET).await.expect("sign in");
@@ -673,6 +738,35 @@ mod tests {
         assert_ne!(now, old);
         assert!(!now.outdated(cheap().cost));
         assert!(signed(&a, "ada@example.com", PASSWORD, NET).await.is_ok());
+    }
+
+    /// A sign-in that read the account, then waits to hash while the password is reset: no session, no challenge and not
+    /// the old hash again.
+    #[tokio::test]
+    async fn a_sign_in_under_way_ends_with_a_reset() {
+        for two_factor in [false, true] {
+            let (a, store, _) = accounts(cheap());
+            let old = password::hash_with(Cost { memory_kib: 32, passes: 1, lanes: 1 }, PASSWORD).expect("hash");
+            let email = Email::parse("ada@example.com").expect("addr");
+            let ada = Account { id: "a1".into(), email, password: old, created_ms: 0, verified_ms: None, generation: 0 };
+            store.create(&ada).await.expect("create");
+            if two_factor {
+                store.enable_totp("a1", b"sealed", 1, 1, &[], 0).await.expect("enable");
+            }
+            let busy = a.hashing.acquire_many(4).await.expect("every permit");
+            let mut signing = Box::pin(a.sign_in("ada@example.com", PASSWORD, NET));
+            let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(signing.as_mut().poll(cx).is_pending())).await;
+            assert!(polled, "waiting to hash");
+            let link = Token::new().expect("token").digest();
+            let kept = MailToken { digest: link.clone(), account: "a1".into(), purpose: Purpose::Reset, created_ms: 0 };
+            store.mail_token(&kept).await.expect("keep");
+            let new = password::hash_with(cheap().cost, "a new and longer password").expect("hash");
+            assert_eq!(store.reset("a1", &new, &link, 1).await, Ok(Some(0)));
+            drop(busy);
+            assert_eq!(signing.await.err(), Some(Refused::Wrong), "two-factor: {two_factor}");
+            assert_eq!(store.sessions("a1").await, Ok(vec![]));
+            assert_eq!(store.by_id("a1").await.expect("read").expect("there").password, new);
+        }
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ use serde::Serialize;
 use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::request_id::{MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -99,7 +100,15 @@ fn code_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/commits", get(crate::code_api::commits))
 }
 
-/// The configured repositories' pull requests for the app, read from GitHub (`pulls_api`): only with the GitHub
+/// `git clone` and `git fetch` (`git_http`), where `{repo}` is `name.git` or `name`, and what `mek repo view` shows
+/// (`repo_api`): only with mirrors and `MEK_API_TOKENS`.
+fn git_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/api/repos/{owner}/{repo}", get(crate::repo_api::view))
+        .route("/{owner}/{repo}/info/refs", get(crate::git_http::info_refs))
+        .route("/{owner}/{repo}/git-upload-pack", post(crate::git_http::upload_pack))
+}
+
+/// The configured repositories' pull requests and milestones (`milestones_api`) for the app, read from GitHub (`pulls_api`): only with the GitHub
 /// App, and behind the pages' gate.
 fn pull_routes(app: Router<AppState>) -> Router<AppState> {
     app.route("/api/app/repositories/{owner}/{repo}/pulls", get(crate::pulls_api::pulls))
@@ -109,6 +118,8 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/files", get(crate::pulls_api::files))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/stack", get(crate::pulls_api::stack))
+        .route("/api/app/repositories/{owner}/{repo}/milestones", get(crate::milestones_api::milestones))
+        .route("/api/app/repositories/{owner}/{repo}/milestones/{number}", get(crate::milestones_api::milestone))
 }
 
 /// The configured repositories' issues for the app, from mek's store (`issues_api`): only with the GitHub App, and
@@ -209,6 +220,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/account/2fa/recovery", post(accounts::recovery_codes))
         .route("/api/account/2fa/totp", post(accounts::totp_start))
         .route("/api/account/2fa/totp/confirm", post(accounts::totp_confirm))
+        .route("/api/account/app-sessions", get(accounts::app_sessions))
+        .route("/api/account/app-sessions/{id}", post(accounts::keep_app_session))
         .route("/api/account/delete", post(accounts::delete))
         .route("/api/account/device/code", post(accounts::device_code))
         .route("/api/account/device/decide", post(accounts::device_decide))
@@ -237,9 +250,14 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/account/verify/resend", post(accounts::verify_resend))
 }
 
+/// Zips answers, but not git's: a pack is compressed already.
+fn compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().gzip(true).compress_when(DefaultPredicate::new().and(NotForContentType::new("application/x-git")))
+}
+
 /// The public router: everything in it answers anyone on the internet, with no secret.
 ///
-/// - `GET /` is a static page that says what mek is
+/// - `GET /` leads to the app at `/app/`; without `--app-dir` it is a static page that says what mek is
 /// - `GET /healthz` says the process is up, and nothing else
 /// - `POST /github/webhook` takes what GitHub signed, only when the App's secrets are set
 /// - `POST /daemon/blobs/missing`, `POST /daemon/blobs/{hash}` and `POST /daemon/changes` take what a
@@ -250,7 +268,7 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 /// - `POST /api/v1/box/runs` starts a box run over the daemon's change and `GET /api/v1/box/runs/{id}/log` follows
 ///   it, only when `MEK_DAEMON_TOKEN` and `MEK_BOXES` are set and mek has machines (`boxes`)
 /// - `POST /daemon/local/{owner}/{repo}/pulls/{number}` takes a job's answer from the owner's machine as a
-///   signed check receipt, only when `MEK_DAEMON_TOKEN` and `MEK_LOCAL_SIGNERS` are set and there is a run store
+///   signed check receipt, and `GET /daemon/local/{owner}/{repo}/keys/{key}` says whether one would count, only when `MEK_DAEMON_TOKEN` and `MEK_LOCAL_SIGNERS` are set and there is a run store
 /// - `/api/owners/{owner}/settings...` and `/api/repos/{owner}/{repo}/settings...` read and change
 ///   the settings stored for a tenant and a repository, only when `MEK_API_TOKENS` is set
 /// - `/api/owners/{owner}/limits...` read and change a tenant's monthly spending limits, for a person who maintains
@@ -267,12 +285,18 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 /// - `POST /api/account/signup`, `/signin`, `/signin/code`, `/signout` and `/sudo`, the two-factor
 ///   routes under `/api/account/2fa/`, the mailed links' `/verify`, `/verify/resend`, `/reset/start`
 ///   and `/reset`, `/term`, `/delete`, `/events`, the sessions under `/api/account/sessions`, the
+///   app's windows under `/api/account/app-sessions`, the
 ///   passkey routes under `/api/account/passkey/` and `/api/account/passkeys`, and `GET /api/account`:
 ///   people's accounts and their session cookie, only with `MEK_ACCOUNTS` set (`accounts`)
 /// - `GET /account/` and the pages under it: sign-up, sign-in and the security settings, over those
 ///   routes, only with `MEK_ACCOUNTS` set (`account_pages`)
 /// - `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` and `.../status` answer a commit's checks in
 ///   GitHub's shapes, from mek's runs, only when `MEK_API_TOKENS` is set and there is a run store
+/// - `GET /{owner}/{repo}.git/info/refs` and `POST /{owner}/{repo}.git/git-upload-pack` serve `git clone` and `git
+///   fetch` of a configured repository to a person with a role in its tenant, only when `MEK_API_TOKENS` is set and
+///   there are mirrors (`git_http`)
+/// - `GET /api/repos/{owner}/{repo}` says whether a configured repository's mirror is there and current, to the same
+///   person (`repo_api`)
 /// - `GET /repos/{owner}/{repo}` and, under it, `/pulls`, `/commits/{ref}`, `/branches/{branch}`, `/compare/{range}`,
 ///   `/git/trees/{ref}` and `/contents/{path}` answer a configured repository in GitHub's shapes to a person of its
 ///   tenant, with the same and the GitHub App (`github_api`)
@@ -292,6 +316,8 @@ fn account_routes(app: Router<AppState>) -> Router<AppState> {
 ///   it has the commits, else from GitHub) and what was said on it, and `.../stack` the stack it is in, behind the same
 /// - `GET /api/app/repositories/{owner}/{repo}/issues` and `.../issues/{number}` answer mek's copy of its issues, brought
 ///   up to date with GitHub as they are read, behind the same (`issues_api`)
+/// - `GET /api/app/repositories/{owner}/{repo}/milestones` and `.../milestones/{number}` answer its milestones and one's
+///   issues from GitHub, behind the same (`milestones_api`)
 ///
 /// - `GET /auth/github/start` and `/auth/github/callback` sign the admin in to GitHub, `GET /api/app/github` says who
 ///   is, and `POST /api/app/github/signout` ends it, only with Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and
@@ -336,7 +362,9 @@ pub fn router(state: AppState) -> Router {
             .route("/daemon/blobs/{hash}", post(daemon::put_blob))
             .route("/daemon/changes", post(daemon::change));
         if state.0.local.is_some() {
-            app = app.route("/daemon/local/{owner}/{repo}/pulls/{number}", post(crate::local::report));
+            app = app
+                .route("/daemon/local/{owner}/{repo}/keys/{key}", get(crate::local::terms))
+                .route("/daemon/local/{owner}/{repo}/pulls/{number}", post(crate::local::report));
         }
         if state.0.provenance.is_some() {
             app = app
@@ -368,6 +396,9 @@ pub fn router(state: AppState) -> Router {
     if state.0.checks.is_some() {
         app = github_routes(app, state.0.github.is_some());
     }
+    if state.0.git.is_some() {
+        app = git_routes(app);
+    }
     if state.0.settings.is_some() {
         app = settings_routes(app);
         if state.0.accounts.as_ref().is_some_and(accounts::AccountsApi::is_open) {
@@ -398,7 +429,7 @@ pub fn router(state: AppState) -> Router {
             // Before the deadline starts, for the writes that must answer within it (`act::write`).
             .layer(middleware::map_request(arrived))
             .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))
-            .layer(CompressionLayer::new().gzip(true))
+            .layer(compression())
             .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
             .layer(SetResponseHeaderLayer::if_not_present(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))
             .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))),
@@ -453,8 +484,13 @@ pub(crate) async fn fallback(uri: axum::http::Uri) -> Response {
     }
 }
 
-/// The page has no script, style or form, so its policy allows nothing.
-async fn index() -> Response {
+/// The app where there is one, else a page about mek. The page has no script, style or form, so its policy allows
+/// nothing.
+async fn index(State(state): State<AppState>) -> Response {
+    if state.0.app.is_some() {
+        // Temporary: a browser that kept it would skip the page of a mek without the app.
+        return (StatusCode::FOUND, [(header::LOCATION, "/app/"), (header::CACHE_CONTROL, "no-cache")]).into_response();
+    }
     let headers = [
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
         (header::CACHE_CONTROL, "no-cache"),
@@ -552,14 +588,15 @@ async fn observe(State(s): State<AppState>, matched: Option<MatchedPath>, req: R
 /// Body of `/healthz`.
 #[derive(Serialize)]
 struct HealthStatus {
-    /// Always `ok`: a process that can't say so doesn't answer.
+    /// `ok`, or `warming` while the mek before still acts and this one isn't ready to follow it.
     status: &'static str,
 }
 
 /// The process is up and answering. It asks nothing else, on purpose: Fly calls this every few
 /// seconds, and a query would keep Neon's compute from ever suspending.
-async fn healthz() -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Json(HealthStatus { status: "ok" })).into_response()
+async fn healthz(State(s): State<AppState>) -> Response {
+    let (code, status) = if s.is_warming() { (StatusCode::SERVICE_UNAVAILABLE, "warming") } else { (StatusCode::OK, "ok") };
+    (code, [(header::CACHE_CONTROL, "no-store")], Json(HealthStatus { status })).into_response()
 }
 
 /// Body of `/github/webhook`'s good answers.
@@ -670,8 +707,8 @@ async fn jobs_ping(State(s): State<AppState>, Json(req): Json<PingRequest>) -> R
 
 async fn metrics(State(s): State<AppState>) -> Response {
     if let Some(code) = &s.0.code {
-        let (behind, failed) = code.behind();
-        s.metrics().set_mirrors(behind, failed);
+        let (behind, failing, failed) = code.behind();
+        s.metrics().set_mirrors(behind, failing, failed);
     }
     ([(header::CONTENT_TYPE, mek_telemetry::metrics::CONTENT_TYPE)], s.metrics().render()).into_response()
 }
@@ -858,7 +895,8 @@ mod tests {
     #[tokio::test]
     async fn the_app_is_served_from_its_folder_only() {
         let off = router(AppState::new(Config::default()));
-        assert_eq!(status(off, "GET", "/app/").await, StatusCode::NOT_FOUND);
+        assert_eq!(status(off.clone(), "GET", "/app/").await, StatusCode::NOT_FOUND);
+        assert_eq!(status(off, "GET", "/").await, StatusCode::OK, "a page about mek");
 
         let scratch = mek_testkit::Scratch::new("app");
         let build = scratch.path().join("web");
@@ -868,6 +906,8 @@ mod tests {
         std::fs::write(scratch.path().join("secret.html"), "outside").expect("outside");
         let app = router(AppState::new(Config { app: Some(build.clone()), ..Config::default() }));
 
+        let resp = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).expect("request")).await.expect("response");
+        assert_eq!((resp.status(), resp.headers()[header::LOCATION].as_bytes()), (StatusCode::FOUND, &b"/app/"[..]), "the front door");
         let (code, page) = answer(app.clone(), "GET", "/app/").await;
         assert_eq!((code, page.as_str()), (StatusCode::OK, "<canvas data-rune-canvas></canvas>"));
         let (code, page) = answer(app.clone(), "GET", "/app/northwind/ledger/changes/42/review").await;
@@ -891,7 +931,7 @@ mod tests {
             }
             app.clone().oneshot(req.body(Body::empty()).expect("request"))
         };
-        let resp = get("/app/app_bg.wasm?v=0123456789abcdef", Some("gzip, deflate, br")).await.expect("response");
+        let resp = get("/app/app_bg.wasm?v=63d2ea0c51ff98fd", Some("gzip, deflate, br")).await.expect("response");
         assert_eq!(
             (resp.headers()[header::CONTENT_ENCODING].to_str().ok(), resp.headers()[header::CONTENT_TYPE].to_str().ok()),
             (Some("br"), Some("application/wasm"))
@@ -899,11 +939,19 @@ mod tests {
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable", "its address names its hash");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
         assert_eq!(&body[..], b"brotli bytes");
+        let resp = get("/app/app_bg.wasm?v=0123456789abcdef", Some("br")).await.expect("response");
+        assert_eq!(
+            (resp.status(), &resp.headers()[header::CACHE_CONTROL]),
+            (StatusCode::OK, &HeaderValue::from_static("no-cache")),
+            "another build's"
+        );
         let resp = get("/app/app_bg.wasm", Some("gzip")).await.expect("response");
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "a bare address may change");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
         assert_eq!(&body[..], b"\0asm plain");
+        let resp = get("/app/index.html?v=af98dc541b643a39", None).await.expect("response");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "the page is rewritten, so its hash isn't what is served");
         let resp = get("/app/", Some("br")).await.expect("response");
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none(), "the page is rewritten, never a copy");
         assert_eq!(status(app.clone(), "GET", "/app/app_bg.wasm.br").await, StatusCode::NOT_FOUND);
@@ -1007,6 +1055,17 @@ mod tests {
         assert_eq!(ping(internal_router(AppState::new(Config::default()))).await.0, StatusCode::NOT_FOUND, "no runner, no route");
         let _ = stop.send(());
         tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("stops").expect("joins");
+    }
+
+    /// Fly stops the mek before once this one is healthy, so it isn't while it can't act yet. It answers all the same.
+    #[tokio::test]
+    async fn healthz_fails_while_warming() {
+        let state = AppState::new(Config::default());
+        state.set_warming(true);
+        assert_eq!(status(router(state.clone()), "GET", "/healthz").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status(router(state.clone()), "GET", "/").await, StatusCode::OK);
+        state.set_warming(false);
+        assert_eq!(status(router(state), "GET", "/healthz").await, StatusCode::OK);
     }
 
     /// The health check leaves the database alone; only `/readyz`, on the internal listener, asks.

@@ -66,6 +66,7 @@ pub async fn run_all(s: Arc<dyn Store>) {
             answers_go_to_whom_they_may(&*s),
             a_layer_takes_the_answers_of_the_one_below(&*s),
             a_group_takes_the_answers_of_the_run_that_proved_its_tree(&*s),
+            a_superseded_run_ends_and_keeps_its_answers(&*s),
             a_run_has_a_limit_of_jobs(&*s),
             work_that_begins_again_has_new_inputs(&*s),
             timing_round_trips(&*s),
@@ -118,6 +119,46 @@ pub async fn the_same_files_are_one_run(s: &dyn Store) {
         assert!(matches!(s.open(boot(s).await, &bad).await, Err(Error::Refused(_))));
     }
     assert_eq!(s.look(RunId::MAX).await, Ok(None));
+}
+
+/// A newer push replaces the runs of its pull request that are open, and no others. What they answered is reused, what they
+/// didn't is not, and whoever still had one writes nothing more.
+pub async fn a_superseded_run_ends_and_keeps_its_answers(s: &dyn Store) {
+    let name = "conformance/Superseded";
+    let earlier = opened(s, &about(name, Scope::Pull(5), 1)).await;
+    let old = opened(s, &about(name, Scope::Pull(5), 2)).await;
+    let others = [about(name, Scope::Pull(6), 1), about(name, Scope::Main, 1), about("conformance/superseded2", Scope::Pull(5), 1)];
+    let mut untouched = Vec::new();
+    for other in &others {
+        untouched.push(opened(s, other).await);
+    }
+    let (test, lint) = (call("test", true, Some("1")), call("lint", true, Some("1")));
+    let done = s.call(old, &test).await.expect("call");
+    s.finish(old, done.id, 1, &answer(Outcome::Passed)).await.expect("finish");
+    let open = s.call(old, &lint).await.expect("call");
+    let now = boot(s).await;
+    let Opened::New(new) = s.open(now, &about(name, Scope::Pull(5), 3)).await.expect("open") else { panic!("a new run") };
+    let Opened::New(later) = s.open(boot(s).await, &about(name, Scope::Pull(5), 4)).await.expect("open") else { panic!("a new run") };
+
+    let files = commit(3);
+    let end = || s.end_others(now, "Conformance/superseded", Scope::Pull(5), Some(&files), "Superseded by it.");
+    assert_eq!(end().await, Ok(vec![earlier.run(), old.run()]));
+    assert_eq!(end().await, Ok(vec![]), "asked again");
+    let (run, jobs) = seen(s, old.run()).await;
+    assert_eq!((run.outcome, run.summary.as_deref()), (Some(Outcome::Cancelled), Some("Superseded by it.")));
+    let answers: Vec<_> = jobs.iter().map(|job| job.answer.as_ref().map(|a| (a.outcome, a.summary.as_str()))).collect();
+    assert_eq!(answers, [Some((Outcome::Passed, "passed")), Some((Outcome::Cancelled, "Superseded by it."))]);
+    for held in untouched.into_iter().chain([new, later]) {
+        assert_eq!(seen(s, held.run()).await.0.outcome, None, "{held:?}");
+    }
+    assert_eq!(s.finish(old, open.id, 1, &answer(Outcome::Passed)).await, Err(Error::Lost), "a late answer");
+    assert_eq!(s.end(old, Ending::Done, "").await, Err(Error::Lost));
+    assert_eq!(s.open(now, &about(name, Scope::Pull(5), 2)).await, Ok(Opened::Known(old.run())), "it doesn't open again");
+
+    assert_eq!(s.call(new, &test).await.expect("call").answer_from, Some(done.id), "what it answered is reused");
+    assert_eq!(s.call(new, &lint).await.expect("call").answer, None, "what it didn't is not");
+    assert_eq!(s.end_others(now, name, Scope::Pull(5), None, "closed").await, Ok(vec![new.run()]), "none is current");
+    assert_eq!(seen(s, later.run()).await.0.outcome, None, "a later start's run");
 }
 
 pub async fn the_same_call_is_one_job(s: &dyn Store) {
@@ -386,6 +427,7 @@ pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
     const MINE: &str = "conformance/share";
     let (main, five, six) = (Scope::Main, Scope::Pull(5), Scope::Pull(6));
     let (group5, group6) = (Scope::Group(5), Scope::Group(6));
+    let (unpushed5, unpushed6) = (Scope::Unpushed(5), Scope::Unpushed(6));
     let mut files = 0;
     let mut version = 0;
     for (machine, from, to, user, shared) in [
@@ -402,6 +444,15 @@ pub async fn answers_go_to_whom_they_may(s: &dyn Store) {
         (true, group5, main, MINE, false),
         (true, five, group5, MINE, false),
         (true, main, group5, MINE, true),
+        // Nor may work that isn't pushed: only what needs no machine waits for its push.
+        (true, unpushed5, unpushed5, MINE, true),
+        (true, unpushed5, unpushed6, MINE, false),
+        (true, unpushed5, five, MINE, false),
+        (true, unpushed5, main, MINE, false),
+        (true, five, unpushed5, MINE, false),
+        (true, main, unpushed5, MINE, true),
+        (false, unpushed5, five, MINE, true),
+        (false, unpushed5, main, MINE, true),
         (false, group5, six, MINE, true),
         (false, group5, main, MINE, true),
         (false, five, six, MINE, true),
@@ -861,10 +912,14 @@ pub async fn a_job_names_its_run_and_whether_it_goes_on(s: &dyn Store) {
     s.finish(open, lint, 1, &answer(Outcome::Passed)).await.expect("finish");
     s.end(ended, Ending::Cancelled, "").await.expect("end");
     let found = s.runs_of(&[test, lint, gone, JobId::MAX]).await.expect("runs");
-    let goes_on = crate::RunOf { run: open.run(), open: true, ended_ms: None };
+    let goes_on = crate::RunOf { run: open.run(), main: false, open: true, ended_ms: None };
     assert_eq!(found.len(), 3, "{found:?}");
     assert_eq!((found[&test], found[&lint]), (goes_on, goes_on));
     assert_eq!((found[&gone].run, found[&gone].open), (ended.run(), false));
+    let main = opened(s, &about("conformance/runs-of", Scope::Main, 3)).await;
+    let its = s.call(main, &call("test", true, None)).await.expect("call").id;
+    assert!(s.runs_of(&[its]).await.expect("runs")[&its].main);
+    s.end(main, Ending::Done, "").await.expect("end");
     let listed = s.at_head("conformance/runs-of", &commit(0xee)).await.expect("listed");
     let times = listed.iter().find(|l| l.run.id == ended.run()).expect("the run").times;
     assert_eq!(found[&gone].ended_ms, times.ended_ms);
@@ -1060,6 +1115,8 @@ pub struct Reached {
     pub taken_back: usize,
     /// Runs that passed at the end next to a job of before, which nobody will finish.
     pub left_behind: usize,
+    /// Open runs that a newer push, or the end of their pull request, ended.
+    pub superseded: usize,
 }
 
 /// `len` steps for [`replay`].
@@ -1149,6 +1206,7 @@ impl Model<'_> {
                 self.look(step, mek, again, unseen).await?;
                 self.refresh().await?;
             }
+            (7, _) if pick(step, 28, 2) == 0 => self.end_others(step, mek, again).await?,
             (1..=2, _) | (_, None) => {
                 self.open(step, mek, again, unseen).await?;
                 self.refresh().await?;
@@ -1308,6 +1366,35 @@ impl Model<'_> {
         expect("what was taken back", &self.runs, &expected)
     }
 
+    /// A newer push, or none: the other open runs of a scope end, those of a later start apart.
+    async fn end_others(&mut self, step: u32, mek: usize, again: bool) -> Result<(), String> {
+        let (boot, which) = (self.boots[mek], pick(step, 12, 12));
+        let scope = [Scope::Main, Scope::Pull(5), Scope::Pull(6)][which % 3];
+        let current = (pick(step, 16, 4) > 0).then(|| commit(u8::try_from(which).expect("below 12")));
+        let mut expected = self.runs.clone();
+        let mut ended = Vec::new();
+        for (id, (run, jobs)) in &mut expected {
+            let theirs = run.about.scope == scope && current.as_ref() != Some(&run.about.files);
+            if run.outcome.is_some() || !theirs || self.holders[id].epoch > boot.0 {
+                continue;
+            }
+            (run.outcome, run.summary) = (Some(Outcome::Cancelled), Some("superseded".to_owned()));
+            for job in jobs {
+                job.answer.get_or_insert_with(|| Answer::new(Outcome::Cancelled, Value::Null, "superseded").expect("an answer"));
+            }
+            self.holders.insert(*id, Held { run: *id, epoch: boot.0 });
+            ended.push(*id);
+        }
+        self.reached.superseded += ended.len();
+        let end = || self.s.end_others(boot, self.name, scope, current.as_ref(), "superseded");
+        expect("the runs that ended", &end().await.map_err(text)?, &ended)?;
+        if again {
+            expect("asked again", &end().await.map_err(text)?, &Vec::new())?;
+        }
+        self.refresh().await?;
+        expect("what a newer push ended", &self.runs, &expected)
+    }
+
     async fn end(&mut self, step: u32, held: Held, again: bool) -> Result<Result<(), Error>, String> {
         let endings = [Ending::Done, Ending::Done, Ending::Done, Ending::GaveUp, Ending::Broken, Ending::Cancelled];
         let ending = endings[pick(step, 12, endings.len())];
@@ -1445,6 +1532,7 @@ mod tests {
                     ("an open run found at start", reached.found),
                     ("an answer taken back with a copy", reached.taken_back),
                     ("a job left behind", reached.left_behind),
+                    ("a superseded run", reached.superseded),
                 ] {
                     if times > 0 {
                         cx.collect(what);
@@ -1458,6 +1546,7 @@ mod tests {
             .cover("an open run found at start", 10.0)
             .cover("an answer taken back with a copy", 1.0)
             .cover("a job left behind", 10.0)
+            .cover("a superseded run", 10.0)
             .check();
         }
     }

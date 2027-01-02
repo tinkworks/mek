@@ -4,6 +4,7 @@ use super::{Pipeline, Worker};
 use crate::api::{Error, InstallationApi};
 use crate::queue::{Job, Kind};
 use mek_core::retry::{Sleeper, Verdict as Retry};
+use mek_core::span;
 use std::sync::Arc;
 
 /// Where git reads a repository, from the API's address: `api.github.com` is `github.com`, and a GitHub
@@ -20,6 +21,26 @@ pub(super) fn git_host(api: &str) -> String {
 async fn mirrored(store: &Arc<mek_git::Store>, name: &mek_git::Name) -> bool {
     let (store, name) = (store.clone(), name.clone());
     tokio::task::spawn_blocking(move || store.exists(&name)).await.unwrap_or(false)
+}
+
+/// What a run that has no mirror to read says on its check. No error's text: it can name paths on mek's disk.
+pub(super) const NO_MIRROR: &str = "mek has no git mirror of this repository yet, so this run read its files from GitHub's API.";
+const NOT_FETCHED: &str = "mek's git mirror couldn't fetch this run's commits, so this run read its files from GitHub's API.";
+
+/// What [`Worker::run_mirror`] gives a run.
+pub(super) type RunMirror = Result<Option<crate::mirrored::Mirror>, &'static str>;
+
+/// Why a run read from GitHub's API although mek keeps mirrors, if it did: it had none to read, or a read of the one
+/// it had failed. Noted on the run's trace, where the app reads it.
+pub(super) fn note_fallback(mirror: RunMirror, stages: &crate::stages::Stages) -> Option<&'static str> {
+    let why = match mirror {
+        Ok(mirror) => mirror.and_then(|mirror| mirror.fell_back()),
+        Err(why) => Some(why),
+    };
+    if let Some(why) = why {
+        stages.note(crate::stages::MIRROR_FALLBACK, why);
+    }
+    why
 }
 
 /// How often a mirror is fetched and published again after someone else changed the manifest first.
@@ -101,6 +122,10 @@ impl<S: Sleeper> Worker<S> {
             }
             Err(error) => {
                 tracing::error!(repository = %job.repository, total_ms, %error, "could not mirror");
+                // Once in a row of failures: the count says how long it lasts.
+                if store.watch().gave_up(name) == mek_git::status::ALERT_AFTER {
+                    tracing::error!(repository = %job.repository, "the git mirror is failing: 3 fetches in a row");
+                }
                 false
             }
         }
@@ -110,7 +135,10 @@ impl<S: Sleeper> Worker<S> {
     /// token took, so the fetch's whole time is accounted for.
     async fn mirror_once(&self, job: &Job, store: &Arc<mek_git::Store>, name: &mek_git::Name) -> Result<(u128, mek_git::Fetched), Error> {
         let asked = self.clock.now();
-        let github = self.github.installation(job.installation, &job.repository).await?;
+        let github = self.github.installation(job.installation, &job.repository).await.inspect_err(|error| {
+            let total = self.clock.now().saturating_duration_since(asked);
+            store.watch().try_failed(&*self.clock, name, total, &format!("no token: {error}"));
+        })?;
         let token = github.git_token();
         let token_ms = self.clock.now().saturating_duration_since(asked).as_millis();
         let remote = format!("{}/{}.git", git_host(&self.github.api), job.repository);
@@ -124,12 +152,17 @@ impl<S: Sleeper> Worker<S> {
 
     /// The mirror a run reads its files from, with the run's two commits in it: GitHub's merge is on no
     /// branch, so it is fetched by id, a small pack on top of what the push already brought. `None` when mek
-    /// keeps no mirror of the repository yet or the fetch failed: then the run reads through the API.
-    pub(super) async fn run_mirror(&self, github: &InstallationApi<'_>, job: &Job, files: &Pipeline) -> Option<crate::mirrored::Mirror> {
-        let store = self.mirror.clone()?;
-        let name = mek_git::Name::parse(&job.repository.to_string())?;
+    /// keeps no mirrors. An error when it does and this run can't read from this one: it then reads through the API,
+    /// and says so.
+    pub(super) async fn run_mirror(&self, github: &InstallationApi<'_>, job: &Job, files: &Pipeline) -> RunMirror {
+        span::traced("git.run_mirror", self.ready_mirror(github, job, files)).await
+    }
+
+    async fn ready_mirror(&self, github: &InstallationApi<'_>, job: &Job, files: &Pipeline) -> RunMirror {
+        let Some(store) = self.mirror.clone() else { return Ok(None) };
+        let Some(name) = mek_git::Name::parse(&job.repository.to_string()) else { return Ok(None) };
         if !mirrored(&store, &name).await {
-            return None;
+            return Err(NO_MIRROR);
         }
         let started = self.clock.now();
         let objects = [files.merge.as_str().to_owned(), files.base.as_str().to_owned()];
@@ -149,13 +182,13 @@ impl<S: Sleeper> Worker<S> {
         match fetched {
             Ok(Ok(fetched)) => {
                 tracing::info!(repository = %job.repository, fetched, ms, "the run reads from the mirror");
-                Some(crate::mirrored::Mirror::new(store, name))
+                Ok(Some(crate::mirrored::Mirror::new(store, name)))
             }
             Ok(Err(error)) => {
                 tracing::warn!(repository = %job.repository, ms, %error, "the mirror can't serve this run; reading through the API");
-                None
+                Err(NOT_FETCHED)
             }
-            Err(_) => None,
+            Err(_) => Err(NOT_FETCHED),
         }
     }
 }

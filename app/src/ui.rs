@@ -571,15 +571,19 @@ pub fn head(s: &State, title_text: &str, context: &str, surface: &str, p: &Pal) 
     let asks = asks(surface);
     let has_actions = !asks && ACTIONS.iter().any(|a| a.surface() == surface && !navigates(a.id));
     match form() {
-        Form::Wide => row()
-            .key("surface-head")
-            .w_full()
-            .gap(sp::X3)
-            .center_y()
-            .child(title_el)
-            .child(t(context, small(), p.muted).shrink())
-            .child(spacer())
-            .children(has_actions.then(|| toolbar(s, surface, p))),
+        Form::Wide => {
+            let r = row().key("surface-head").w_full().gap(sp::X3);
+            let name = [title_el, t(context, small(), p.muted).shrink()];
+            if has_actions && s.is_open("actions-more") {
+                // Opened, a long set of actions takes more lines of the room beside the title,
+                // not more width than the window. The title stays at the first of them.
+                r.items_start()
+                    .child(row().gap(sp::X3).h(hit(32.0)).center_y().shrink().children(name))
+                    .child(toolbar(s, surface, p).flex_wrap().justify_end().w(0.0).min_w(240.0).grow(1.0))
+            } else {
+                r.center_y().children(name).child(spacer()).children(has_actions.then(|| toolbar(s, surface, p)))
+            }
+        }
         Form::Small | Form::Tablet => {
             let mut c = col()
                 .key("surface-head")

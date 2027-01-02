@@ -123,6 +123,77 @@ fn a_push_while_mek_restarts_leaves_no_machine_for_the_old_commit() {
     });
 }
 
+/// A newer push while the old commit's job runs on this mek's machine: that machine is stopped and its booking closed at
+/// what it cost, and the new commit's goes on.
+#[test]
+fn a_newer_push_stops_the_old_commits_machine() {
+    let (w, mut app) = (Outside::new(), pipeline_app("await test();", &lockfile("three")));
+    app.deliver("opened");
+    let (github, other) = (app.github.clone(), app.another());
+    let receiver = std::mem::replace(&mut app.receiver, other.receiver);
+    w.mek(app, Arc::new(w.start().machines), async {
+        let (machine, booking) = w.running(None).await;
+        w.clock.advance(Duration::from_mins(10));
+        github.pull(5, &sha(0x40), &sha(3), &sha(1));
+        github.file_at(&sha(0x50), FILE, "await test();");
+        github.lock_at(&sha(0x50), &lockfile("three"));
+        github.merge(5, &sha(0x50));
+        let body = super::delivery("synchronize", 5);
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(receiver.receive(&signature, Some(b"pull_request"), &body), Answer::Queued);
+        assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+        let (new, its) = w.running(Some(&machine)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(w.provider.running(), vec![new]);
+        assert!(!w.bookings.get(&its).await.expect("the store").expect("a booking").closed);
+    });
+}
+
+/// A first try took a merge group for another pull request's, and its machine still works when a later try has judged the
+/// group: mek ends that run, stops its machine and pays for what it ran.
+#[test]
+fn a_merge_groups_run_that_mek_ends_leaves_no_machine() {
+    let w = Outside::new();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().expect("a runtime");
+    let (app, boot, spec, receiver) = runtime.block_on(async {
+        // The pull request's pass is in the store that this mek goes on with.
+        let (mut app, machines) = super::queued_app_on("await shellTest();", w.runs.clone()).await;
+        let spec = mek_core::clock::lock(&machines.specs)[0].clone();
+        let boot = *app.worker.boot.get_or_try_init(|| w.runs.boot()).await.expect("a boot");
+        let other = app.another();
+        let receiver = std::mem::replace(&mut app.receiver, other.receiver);
+        (app, boot, spec, receiver)
+    });
+    let github = app.github.clone();
+    let start = w.start();
+    w.mek(app, Arc::new(start.machines.clone()), async {
+        // The start's own takeover is over, which ends every merge group's run.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let about = mek_runs::NewRun {
+            repository: mek_runs::Repository { id: crate::fake::REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: mek_runs::Scope::Group(0),
+            files: super::commit(&sha(0x30)),
+            head: Some(super::commit(&sha(0x30))),
+            round: 1,
+        };
+        let Ok(mek_runs::Opened::New(held)) = w.runs.open(boot, &about).await else { panic!("a new run") };
+        let call = mek_runs::Call::new("shellTest", serde_json::json!([]), true, None).expect("a call");
+        let job = w.runs.call(held, &call).await.expect("the job").id.to_string();
+        let size = mek_machines::Size::PERFORMANCE_8X;
+        let _job = tokio::spawn(crate::Machines::run(&start.machines, "octo".to_owned(), None, job, size, spec));
+        let (machine, booking) = w.running(None).await;
+        w.clock.advance(Duration::from_mins(10));
+        github.trouble(crate::fake::Trouble::Status(502));
+        let body = super::group_delivery_of(&sha(0x30), &sha(3), 5);
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(receiver.receive(&signature, Some(b"merge_group"), &body), Answer::Queued);
+        let (_, its) = w.running(Some(&machine)).await;
+        assert!(start.board.finish(&its, report(Ending::Passed)));
+        assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+        assert!(!w.provider.running().contains(&machine));
+    });
+}
+
 /// mek restarts and nothing was pushed: the resumed run takes its machine's report, and the sweep leaves it alone.
 #[test]
 fn a_resumed_run_keeps_its_machine() {
@@ -142,6 +213,95 @@ fn a_resumed_run_keeps_its_machine() {
         assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
     });
     assert!(posted_in(&github, VERDICT).last().expect("a verdict").starts_with("completed success "));
+}
+
+/// mek stops while a merge group's machine works. No look goes on with the group's run, so the next start ends it, stops
+/// the machine and closes its booking: left open, the run kept the booking at the most it could cost, for good.
+#[test]
+fn a_restart_leaves_no_machine_for_a_merge_group() {
+    let (w, app) = (Outside::new(), pipeline_app("await lockRules();", &lockfile("three")));
+    let booking = std::cell::OnceCell::new();
+    let earlier = app.another();
+    w.mek(earlier, Arc::new(w.start().machines), async {
+        // The start's own takeover is over: what this mek opens from here is what it leaves.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let about = mek_runs::NewRun {
+            repository: mek_runs::Repository { id: crate::fake::REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: mek_runs::Scope::Group(5),
+            files: super::commit(&sha(0x30)),
+            head: Some(super::commit(&sha(0x30))),
+            round: 1,
+        };
+        let boot = w.runs.boot().await.expect("a boot");
+        let Ok(mek_runs::Opened::New(held)) = w.runs.open(boot, &about).await else { panic!("a new run") };
+        let call = mek_runs::Call::new("test", serde_json::json!([]), true, None).expect("a call");
+        let job = w.runs.call(held, &call).await.expect("the job").id.to_string();
+        let (size, time_limit) = (mek_machines::Size::PERFORMANCE_8X, Duration::from_hours(1));
+        let id = "groups01".to_owned();
+        let ask = mek_machines::Ask {
+            id: id.clone(),
+            tenant: "octo".to_owned(),
+            job,
+            size,
+            time_limit,
+            now: mek_core::clock::Clock::unix(&*w.clock),
+        };
+        w.bookings.book(&ask).await.expect("booked");
+        let job = mek_machines::provider::Job { id: id.clone(), size, time_limit, env: Vec::new(), pool: None };
+        let machine = mek_machines::provider::Provider::start(&*w.provider, &job).await.expect("started");
+        w.bookings.placed(&id, &machine.0).await.expect("placed");
+        let _ = booking.set(id);
+    });
+    w.clock.advance(Duration::from_mins(10));
+    w.mek(app, Arc::new(w.start().machines), async {
+        assert_eq!(w.closed(booking.get().expect("the booking")).await, Some(ten_minutes()));
+    });
+    assert_eq!(w.provider.running(), Vec::<MachineId>::new());
+}
+
+/// #408: the verdict is posted once the machine has reported, and never before: it doesn't wait for the machine's stop,
+/// which goes on after it. If mek ends before that, the next start stops the machine and closes its booking.
+#[test]
+fn the_verdict_is_posted_while_the_machine_still_stops() {
+    for (ending, conclusion) in [(Ending::Passed, "success"), (Ending::Failed, "failure")] {
+        for dies in [false, true] {
+            let (w, app) = (Outside::new(), pipeline_app("await test();", &lockfile("three")));
+            let (github, later) = (app.github.clone(), app.another());
+            app.deliver("opened");
+            w.provider.hold_stops();
+            let start = w.start();
+            let left = std::cell::OnceCell::new();
+            w.mek(app, Arc::new(start.machines.clone()), async {
+                let (machine, booking) = w.running(None).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let early = posted_in(&github, VERDICT);
+                assert!(early.iter().all(|check| !check.starts_with("completed")), "no verdict before the report: {early:?}");
+                w.clock.advance(Duration::from_mins(10));
+                assert!(start.board.finish(&booking, report(ending)));
+                while !posted_in(&github, VERDICT).last().is_some_and(|check| check.starts_with("completed ")) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(w.provider.running(), vec![machine.clone()], "it still stops");
+                assert!(!w.bookings.get(&booking).await.expect("the store").expect("a booking").closed);
+                if !dies {
+                    w.provider.let_stops();
+                    assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+                }
+                let _ = left.set(booking);
+            });
+            let booking = left.into_inner().expect("a booking");
+            if dies {
+                w.mek(later, Arc::new(w.start().machines), async {
+                    assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+                });
+            }
+            assert_eq!(w.provider.running(), vec![]);
+            let posted = posted_in(&github, VERDICT);
+            let verdicts: Vec<_> = posted.iter().filter(|check| check.starts_with("completed ")).collect();
+            assert_eq!(verdicts.len(), 1, "{posted:?}");
+            assert!(verdicts[0].starts_with(&format!("completed {conclusion} ")), "{posted:?}");
+        }
+    }
 }
 
 /// An older mek, which knows no rounds: it gives a later round's job the first round's key.

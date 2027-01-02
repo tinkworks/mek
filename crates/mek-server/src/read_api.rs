@@ -16,7 +16,8 @@ use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use mek_runs::{Error, Job, Listed, MAX_RECENT, Run, Scope, Store, Times};
+use mek_runs::{Error, Job, Listed, MAX_RECENT, Run, Scope, Store, Times, Trace};
+use mek_telemetry::metrics::Part;
 use mek_ux::wire;
 use serde::Serialize;
 use std::sync::Arc;
@@ -69,15 +70,24 @@ pub(crate) async fn repositories(_: SignedIn, State(state): State<AppState>) -> 
         Ok(runs) => runs,
         Err(response) => return response,
     };
-    match runs.repositories().await {
-        Ok(newest) => json(wire::Repositories {
-            repositories: newest
-                .iter()
-                .map(|(run, times)| wire::Repository { name: run.about.repository.name.clone(), latest: run_row(run, *times) })
-                .collect(),
-        }),
-        Err(error) => unread(&error),
-    }
+    let newest = match runs.repositories().await {
+        Ok(newest) => newest,
+        Err(error) => return unread(&error),
+    };
+    // Without a turn for git, the list comes all the same, without the mirrors.
+    let mirrors = match &state.0.code {
+        Some(code) => code.mirrors().await.map_or_else(Vec::new, |all| all.mirrors),
+        None => Vec::new(),
+    };
+    let repositories = newest
+        .iter()
+        .map(|(run, times)| {
+            let name = run.about.repository.name.clone();
+            let mirror = mirrors.iter().find(|m| m.repository.eq_ignore_ascii_case(&name)).cloned();
+            wire::Repository { name, latest: run_row(run, *times), mirror }
+        })
+        .collect();
+    json(wire::Repositories { repositories })
 }
 
 /// The git mirrors' state, for an admin.
@@ -157,17 +167,37 @@ pub(crate) async fn run(_: SignedIn, State(state): State<AppState>, Path(run): P
         Ok(listed) => listed,
         Err(response) => return response,
     };
-    json(run_detail(&listed))
+    let mut detail = run_detail(&listed);
+    if let Some(why) = fell_back(&state, listed.run.id).await {
+        detail.summary = if detail.summary.is_empty() { why } else { format!("{why}\n\n{}", detail.summary) };
+    }
+    json(detail)
+}
+
+/// Why the newest kept attempt that ran `run`'s program read from GitHub's API instead of mek's mirror, from its trace.
+/// `None` when it didn't, or the traces can't be read: the run is shown all the same.
+async fn fell_back(state: &AppState, run: i64) -> Option<String> {
+    let traces = state.0.runs.as_ref()?.traces(run).await.ok()?;
+    // An attempt that only posted an ended run's verdict again ran nothing, and has no say.
+    let ran = |trace: &&Trace| trace.spans().any(|(_, span)| span.name == Part::Jobs.as_str());
+    let newest = traces.iter().rev().find(ran)?;
+    newest.spans().find_map(|(_, span)| span.attributes.get(mek_github::MIRROR_FALLBACK).cloned())
 }
 
 /// A run with its jobs, as the app has it.
 pub(crate) fn run_detail(listed: &Listed) -> wire::RunDetail {
     let open = listed.run.outcome.is_none();
+    let names = names(listed);
     wire::RunDetail {
         run: run_row(&listed.run, listed.times),
         summary: listed.run.summary.clone().unwrap_or_default(),
-        jobs: listed.jobs.iter().map(|(job, times)| job_row(job, *times, open)).collect(),
+        jobs: listed.jobs.iter().zip(names).map(|((job, times), name)| job_row(job, name, *times, open)).collect(),
     }
+}
+
+/// Its jobs' names, in order, as the check `mek` has them.
+fn names(listed: &Listed) -> Vec<String> {
+    mek_github::job_names(listed.jobs.iter().map(|(job, _)| job))
 }
 
 pub(crate) async fn log(_: SignedIn, State(state): State<AppState>, Path((run, job)): Path<(String, String)>) -> Response {
@@ -175,7 +205,8 @@ pub(crate) async fn log(_: SignedIn, State(state): State<AppState>, Path((run, j
         Ok(listed) => listed,
         Err(response) => return response,
     };
-    let Some((job, times)) = job.parse::<i64>().ok().and_then(|id| listed.jobs.iter().find(|(job, _)| job.id == id)) else {
+    let asked = job.parse::<i64>().ok();
+    let Some(((job, times), name)) = listed.jobs.iter().zip(names(&listed)).find(|((job, _), _)| Some(job.id) == asked) else {
         return missing();
     };
     let open = listed.run.outcome.is_none();
@@ -187,7 +218,7 @@ pub(crate) async fn log(_: SignedIn, State(state): State<AppState>, Path((run, j
     let job = &mek_runs::with_log(&*runs, job.clone()).await;
     json(wire::Log {
         run: listed.run.id,
-        job: job_row(job, *times, open),
+        job: job_row(job, name, *times, open),
         // The check's own summary: masked, and without amounts.
         text: (!going).then(|| mek_github::job_verdict(job).summary),
     })
@@ -201,9 +232,10 @@ fn run_row(run: &Run, times: Times) -> wire::Run {
     let what = match run.about.scope {
         Scope::Main if run.about.is_push() => "main, cache only".to_owned(),
         Scope::Main => "main".to_owned(),
-        Scope::Pull(n) => format!("#{n}"),
+        Scope::Pull(n) => format!("gh-{n}"),
         Scope::Group(0) => "merge group".to_owned(),
-        Scope::Group(n) => format!("merge group of #{n}"),
+        Scope::Unpushed(_) => "work not pushed".to_owned(),
+        Scope::Group(n) => format!("merge group of gh-{n}"),
     };
     let verdict = run.outcome.map(|_| mek_github::run_verdict(run));
     wire::Run {
@@ -220,11 +252,9 @@ fn run_row(run: &Run, times: Times) -> wire::Run {
 }
 
 /// A job as its run's table has it; `open` while the run goes on.
-fn job_row(job: &Job, times: Times, open: bool) -> wire::Job {
+fn job_row(job: &Job, name: String, times: Times, open: bool) -> wire::Job {
     let going = open && job.answer.is_none();
     let (conclusion, title) = mek_github::job_title(job);
-    let name = mek_github::check_name(job);
-    let name = name.strip_prefix(mek_github::VERDICT).and_then(|rest| rest.strip_prefix(" / ")).unwrap_or(&name).to_owned();
     wire::Job {
         id: job.id,
         name,
@@ -334,6 +364,41 @@ mod tests {
         }
     }
 
+    /// The list says of each repository what mek knows of its mirror, and a run that read from GitHub's API because of
+    /// it says so, whatever a later attempt that ran nothing kept.
+    #[tokio::test]
+    async fn an_admin_sees_the_mirrors_state_and_which_runs_did_without_it() {
+        let runs = store().await;
+        let mut ran = Trace::new("push to verdict", 0);
+        let jobs = ran.record(ran.root(), Part::Jobs.as_str(), 0, 1);
+        ran.note(jobs, mek_github::MIRROR_FALLBACK, "read from the API.");
+        ran.close_all(1);
+        runs.record_trace(1, &ran).await.expect("trace");
+        let mut posted = Trace::new("push to verdict", 2);
+        posted.close_all(3);
+        runs.record_trace(1, &posted).await.expect("trace");
+
+        let scratch = mek_testkit::Scratch::new("read-api-mirrors");
+        let clock = Arc::new(mek_core::clock::System);
+        let code = crate::code_api::CodeApi::new(mek_git::Store::new(scratch.join("git")), &["o/r".to_owned()], clock);
+        let gate = Some(Arc::new(access(mek_core::clock::Fake::at_unix(NOW)).0));
+        let config = Config { access: gate, runs: Some(runs), code: Some(Arc::new(code)), ..Config::default() };
+        let app = router(AppState::new(config));
+        let admin = token("owner@example.com");
+
+        let (_, _, body) = get(&app, "/api/app/repositories", Some(&admin)).await;
+        let listed: wire::Repositories = serde_json::from_str(&body).expect("repositories");
+        let states: Vec<_> = listed.repositories.iter().map(|r| (r.name.as_str(), r.mirror.as_ref().map(|m| m.state.as_str()))).collect();
+        assert_eq!(states, [("o/other", None), ("o/r", Some("missing"))]);
+
+        let summary = async |path: &str| {
+            let (_, _, body) = get(&app, path, Some(&admin)).await;
+            serde_json::from_str::<wire::RunDetail>(&body).expect("a run").summary
+        };
+        assert!(summary("/api/app/runs/1").await.starts_with("read from the API."));
+        assert!(!summary("/api/app/runs/2").await.contains("API"));
+    }
+
     #[tokio::test]
     async fn an_admin_reads_repositories_runs_jobs_and_masked_logs() {
         let app = app(true, true).await;
@@ -354,7 +419,7 @@ mod tests {
         let (_, first) = read("/api/app/runs?repo=o%2Fr&limit=2").await;
         let first: wire::Runs = serde_json::from_value(first).expect("runs");
         assert_eq!(first.runs.iter().map(|r| r.id).collect::<Vec<_>>(), [3, 2]);
-        assert_eq!((first.next, first.runs[0].conclusion.as_str(), first.runs[0].what.as_str()), (Some(2), "running", "#7"));
+        assert_eq!((first.next, first.runs[0].conclusion.as_str(), first.runs[0].what.as_str()), (Some(2), "running", "gh-7"));
         let (_, last) = read("/api/app/runs?repo=o/r&limit=2&before=2").await;
         let last: wire::Runs = serde_json::from_value(last).expect("runs");
         assert_eq!((last.runs.iter().map(|r| r.id).collect::<Vec<_>>(), last.next), (vec![1], None));

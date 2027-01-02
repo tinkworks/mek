@@ -231,11 +231,18 @@ struct Mem {
     budgets: BTreeMap<String, Budget>,
     bookings: BTreeMap<String, Booked>,
     limits: Vec<LimitEntry>,
+    fail_settles: u32,
 }
 
 impl MemBookings {
     pub fn new() -> Self {
         MemBookings::default()
+    }
+
+    /// The next `n` settles fail and change nothing.
+    #[cfg(test)]
+    pub(crate) fn fail_settles(&self, n: u32) {
+        lock(&self.inner).fail_settles = n;
     }
 }
 
@@ -343,7 +350,13 @@ impl Bookings for MemBookings {
     }
 
     fn settle<'a>(&'a self, id: &'a str, cost: Cents) -> BoxFut<'a, Result<(), BookingError>> {
-        Box::pin(std::future::ready(lock(&self.inner).close(id, Some(cost))))
+        let mut inner = lock(&self.inner);
+        let failed = inner.fail_settles.checked_sub(1);
+        inner.fail_settles = failed.unwrap_or(0);
+        Box::pin(std::future::ready(match failed {
+            Some(_) => Err(BookingError::Store("no answer".to_owned())),
+            None => inner.close(id, Some(cost)),
+        }))
     }
 
     fn release<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), BookingError>> {

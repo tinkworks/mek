@@ -13,7 +13,7 @@ use mek_machines::dispatch::{Dispatcher, Done, Earlier, Request};
 use mek_machines::job::Spec;
 use mek_machines::provider::{List, Pool};
 use mek_machines::{Cents, RunState, RunnerDispatcher, Size, SweepError, Swept};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// A boxed future that owns what it needs: a machine job outlives the call that started it.
 pub type Running = Pin<Box<dyn Future<Output = Result<Done, String>> + Send + 'static>>;
@@ -22,6 +22,22 @@ pub type Running = Pin<Box<dyn Future<Output = Result<Done, String>> + Send + 's
 /// the machine may be a warm slot that keeps its build between jobs (`MEK_MACHINE_SLOTS`).
 pub trait Machines: Send + Sync + 'static {
     fn run(&self, tenant: String, pool: Option<Pool>, job: String, size: Size, spec: Spec) -> Running;
+
+    /// As [`Machines::run`], and `reported` gets the job's end once its machine has reported, before the machine is
+    /// stopped and its booking settled ([`Request::reported`]). Where nothing is settled, `reported` is dropped and the
+    /// end is this future's.
+    fn run_reporting(
+        &self,
+        tenant: String,
+        pool: Option<Pool>,
+        job: String,
+        size: Size,
+        spec: Spec,
+        reported: oneshot::Sender<Done>,
+    ) -> Running {
+        drop(reported);
+        self.run(tenant, pool, job, size, spec)
+    }
 
     /// Stops the machines nobody waits for and closes their bookings ([`mek_machines::sweep()`]); `runs` tells the runs
     /// of the jobs it is given. Nothing to do where nothing is booked.
@@ -32,6 +48,11 @@ pub trait Machines: Send + Sync + 'static {
     /// Whether a sweep has something to do that the last one left ([`Dispatcher::unsettled`]).
     fn unsettled(&self) -> bool {
         false
+    }
+
+    /// Resolves when a job's end left something to a sweep, which can be after its run has ended ([`Dispatcher::left`]).
+    fn left(&self) -> BoxFut<'_, ()> {
+        Box::pin(std::future::pending())
     }
 
     /// Settles what an earlier start of mek left of the job `spec` (its booking and machine) when its answer is no
@@ -49,6 +70,26 @@ pub trait Machines: Send + Sync + 'static {
     /// Ends what is left of job `id`, whose answer is known, and gives its cost ([`Dispatcher::settle`]).
     fn settle(&self, _id: String) -> BoxFuture<'static, Result<Cents, String>> {
         Box::pin(std::future::ready(Ok(Cents::ZERO)))
+    }
+}
+
+/// Runs a job on `machines` to its machine's report, for a check that waits for nothing else (#408). What is left, stopping
+/// the machine and settling its booking, goes on in a task of its own. [`Stoppable`] ends that task as it ends any work, and
+/// a mek that stops in the middle of it leaves an open booking for the next one's sweep.
+pub(crate) async fn answer(
+    machines: &dyn Machines,
+    tenant: String,
+    pool: Option<Pool>,
+    job: String,
+    size: Size,
+    spec: Spec,
+) -> Result<Done, String> {
+    let (reported, report) = oneshot::channel();
+    let mut whole = tokio::spawn(machines.run_reporting(tenant, pool, job, size, spec, reported));
+    tokio::select! {
+        biased;
+        Ok(done) = report => Ok(done),
+        done = &mut whole => done.unwrap_or_else(|error| Err(format!("the job's task ended: {error}"))),
     }
 }
 
@@ -84,26 +125,50 @@ impl Machines for Arc<RunnerDispatcher> {
     }
 }
 
+/// [`Machines::run`] on a dispatcher's machines, and [`Machines::run_reporting`] with a `reported`.
+fn dispatched<P: List + 'static>(
+    dispatcher: Arc<Dispatcher<P>>,
+    tenant: String,
+    pool: Option<Pool>,
+    job: String,
+    size: Size,
+    spec: Spec,
+    reported: Option<oneshot::Sender<Done>>,
+) -> Running {
+    Box::pin(async move {
+        let key = Some(dispatch_key(&spec, PLACE_FLY, size));
+        // A machine the version before started has a booking under its own key, which this one never asks for: it
+        // is stopped and paid for what it cost, not taken for this call (its key was the same for calls that
+        // differed in `env`, so it can't be told which it ran) and not left running for nobody (#490).
+        match Dispatcher::settle_earlier(&dispatcher, &tenant, &legacy_key(&spec)).await {
+            Ok(Earlier::NoBooking | Earlier::Closed) => {}
+            Ok(earlier) => {
+                tracing::info!(job, function = spec.function, ?earlier, "settled a machine an earlier version of mek started");
+            }
+            // Not worth failing the job for: the sweep at the next start of mek finds what this left.
+            Err(error) => {
+                tracing::warn!(job, function = spec.function, %error, "couldn't settle a machine an earlier version of mek started");
+            }
+        }
+        Dispatcher::run(&dispatcher, Request { key, tenant, job, size, spec, pool, reported }).await.map_err(|e| e.to_string())
+    })
+}
+
 impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
     fn run(&self, tenant: String, pool: Option<Pool>, job: String, size: Size, spec: Spec) -> Running {
-        let dispatcher = self.clone();
-        Box::pin(async move {
-            let key = Some(dispatch_key(&spec, PLACE_FLY, size));
-            // A machine the version before started has a booking under its own key, which this one never asks for: it
-            // is stopped and paid for what it cost, not taken for this call (its key was the same for calls that
-            // differed in `env`, so it can't be told which it ran) and not left running for nobody (#490).
-            match Dispatcher::settle_earlier(&dispatcher, &tenant, &legacy_key(&spec)).await {
-                Ok(Earlier::NoBooking | Earlier::Closed) => {}
-                Ok(earlier) => {
-                    tracing::info!(job, function = spec.function, ?earlier, "settled a machine an earlier version of mek started");
-                }
-                // Not worth failing the job for: the sweep at the next start of mek finds what this left.
-                Err(error) => {
-                    tracing::warn!(job, function = spec.function, %error, "couldn't settle a machine an earlier version of mek started");
-                }
-            }
-            Dispatcher::run(&dispatcher, Request { key, tenant, job, size, spec, pool }).await.map_err(|e| e.to_string())
-        })
+        dispatched(self.clone(), tenant, pool, job, size, spec, None)
+    }
+
+    fn run_reporting(
+        &self,
+        tenant: String,
+        pool: Option<Pool>,
+        job: String,
+        size: Size,
+        spec: Spec,
+        reported: oneshot::Sender<Done>,
+    ) -> Running {
+        dispatched(self.clone(), tenant, pool, job, size, spec, Some(reported))
     }
 
     fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
@@ -112,6 +177,10 @@ impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
 
     fn unsettled(&self) -> bool {
         Dispatcher::unsettled(self)
+    }
+
+    fn left(&self) -> BoxFut<'_, ()> {
+        Box::pin(Dispatcher::left(self))
     }
 
     fn settle_earlier(&self, tenant: String, size: Size, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
@@ -124,7 +193,8 @@ impl<P: List + 'static> Machines for Arc<Dispatcher<P>> {
         Box::pin(async move {
             let Resumed { tenant, pool, job, size, spec, fresh } = job;
             let (id, key) = (spec.id.clone(), None);
-            Dispatcher::resume(&dispatcher, id, Request { key, tenant, job, size, spec, pool }, fresh).await.map_err(|e| e.to_string())
+            let request = Request { key, tenant, job, size, spec, pool, reported: None };
+            Dispatcher::resume(&dispatcher, id, request, fresh).await.map_err(|e| e.to_string())
         })
     }
 
@@ -174,12 +244,29 @@ impl Machines for Stoppable {
         self.until_stopped(async move { inner.run(tenant, pool, job, size, spec).await })
     }
 
+    fn run_reporting(
+        &self,
+        tenant: String,
+        pool: Option<Pool>,
+        job: String,
+        size: Size,
+        spec: Spec,
+        reported: oneshot::Sender<Done>,
+    ) -> Running {
+        let inner = self.inner.clone();
+        self.until_stopped(async move { inner.run_reporting(tenant, pool, job, size, spec, reported).await })
+    }
+
     fn sweep<'a>(&'a self, runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, SweepError>> {
         self.inner.sweep(runs)
     }
 
     fn unsettled(&self) -> bool {
         self.inner.unsettled()
+    }
+
+    fn left(&self) -> BoxFut<'_, ()> {
+        self.inner.left()
     }
 
     fn settle_earlier(&self, tenant: String, size: Size, spec: &Spec) -> BoxFuture<'static, Result<(), String>> {
@@ -259,6 +346,7 @@ mod tests {
             size: Size::PERFORMANCE_8X,
             spec: old_call,
             pool: None,
+            reported: None,
         };
         let old = tokio::spawn({
             let dispatcher = dispatcher.clone();
@@ -396,5 +484,47 @@ mod tests {
         assert!(!going.is_finished() && !later.is_finished(), "neither answers: an answer would be written to the run");
         going.abort();
         later.abort();
+    }
+
+    /// #408: what is left of a job after its answer is work in hand too. It ends where it is, as the next mek may have
+    /// given the machine another job by then, and the open booking is that mek's to sweep.
+    #[tokio::test(start_paused = true)]
+    async fn stopped_machines_drop_what_is_left_of_an_answered_job() {
+        use mek_machines::dispatch::Dispatcher;
+        let clock = Arc::new(mek_core::clock::Fake::at_unix(1_766_000_000));
+        let bookings = Arc::new(MemBookings::new());
+        let budget = mek_machines::Budget { limit: Cents(1_000), server: Cents::ZERO, warns: false };
+        bookings.set_budget("octo", budget).await.expect("budget");
+        let provider = Arc::new(mek_machines::FakeProvider::new(clock.clone()));
+        provider.hold_stops();
+        let board = Arc::new(mek_machines::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+        let ids = Arc::new(mek_core::idgen::Sequence::new("job"));
+        let dispatcher = Dispatcher::new(provider.clone(), bookings.clone(), board.clone(), clock, ids, "https://mek.example");
+        let (stop, stopping) = watch::channel(false);
+        let machines = Stoppable::new(Arc::new(Arc::new(dispatcher)), stopping);
+        let going =
+            tokio::spawn(async move { answer(&machines, "octo".to_owned(), None, "j1".to_owned(), Size::PERFORMANCE_8X, spec(&[])).await });
+        while provider.running().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let id = booking_id("octo", Size::PERFORMANCE_8X, &spec(&[]));
+        let report = Report {
+            ending: Ending::Passed,
+            exit: Some(0),
+            summary: String::new(),
+            phases: Phases::default(),
+            parts: None,
+            output_base: None,
+        };
+        assert!(board.finish(&id, report.clone()));
+        assert_eq!(going.await.expect("joined").expect("an answer").report, Some(report));
+
+        stop.send(true).expect("a receiver");
+        // Time for the task to see it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        provider.let_stops();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(provider.running().len(), 1, "no stop after this mek gave its machines up");
+        assert!(!bookings.get(&id).await.expect("store").expect("booked").closed);
     }
 }

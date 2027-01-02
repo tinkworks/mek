@@ -25,6 +25,7 @@ mod archive;
 mod bisect;
 pub mod boxes;
 mod commands;
+pub mod crate_cache;
 mod dispatch_key;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
@@ -33,13 +34,16 @@ pub mod grotz;
 mod group;
 #[cfg(test)]
 mod installer_tests;
+mod job_log;
 mod lock;
 pub mod logs;
 mod machines;
 mod mirrored;
 mod missed;
 mod nagz;
+pub mod nagz_cache;
 pub mod packages;
+pub mod parser;
 pub mod person;
 mod pipeline;
 mod provenance;
@@ -47,17 +51,22 @@ pub mod pulls;
 mod queue;
 mod red_main;
 mod release;
+pub mod release_check;
 mod rerun;
 mod rune_lint;
 mod scrub;
 mod settings;
+mod shown;
 mod sources;
+mod split;
 mod stages;
 mod summary;
 mod sweep;
 mod time;
 mod together;
 pub mod trust;
+mod turns;
+pub mod unpushed;
 mod webhook;
 mod worker;
 
@@ -65,12 +74,15 @@ pub use api::{Error, Http, http_client, is_login};
 pub use bisect::{Bisected, Progress};
 pub use lock::{Conclusion, Verdict};
 pub use machines::{Machines, Resumed, Running, RunsOf, Stoppable, booking_id};
+/// A pipeline's neutral jobs, as `mek check` runs them on a developer's machine.
+pub use pipeline::local;
 pub use pipeline::{PLACES, VERDICT, check_name, excluded_from_workspace, external_id, job_time_line, job_title, job_verdict, run_verdict};
 pub use provenance::{Logged, ProvenanceLog};
-pub use red_main::{Cause, RedMain, Reported};
 pub use rerun::{KEPT as KEPT_NOTE, with_round};
 pub use scrub::{Masking, masked_text, may_hold_secret};
 pub use settings::{Repository, Settings, SettingsError};
+pub use shown::{job_name, job_names};
+pub use stages::MIRROR_FALLBACK;
 pub use webhook::{Answer, MAX_DELIVERY, Receiver, Signature};
 pub use worker::{Worker, start};
 
@@ -93,7 +105,7 @@ pub const EVENTS: &[&str] = &["pull_request", "push"];
 /// proof that the shares cover every test once, with real nextest; not an interface.
 #[doc(hidden)]
 #[must_use]
-pub fn archive_commands(options: &serde_json::Map<String, serde_json::Value>) -> Option<(Vec<String>, Vec<String>)> {
+pub fn archive_commands(options: &serde_json::Map<String, serde_json::Value>) -> Option<[Vec<String>; 3]> {
     let archived = commands::archived("test", Some(options)).ok().flatten()?;
-    Some((archived.build.argv, archived.run.argv))
+    Some([archived.build.argv, archived.run.argv, archived.list])
 }

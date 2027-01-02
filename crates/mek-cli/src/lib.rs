@@ -110,7 +110,7 @@ fn subcommand(operation: &'static Operation) -> clap::Command {
         .value_parser(clap::builder::PossibleValuesParser::new(operation.fields.iter().copied()))
         .action(ArgAction::Append)
         .help("Print these fields as JSON, separated by commas");
-    where_to_ask(clap::Command::new(operation.command.1).about(operation.help).args(operation.params.iter().map(arg)).arg(json))
+    where_to_ask(clap::Command::new(operation.command.1).about(operation.about()).args(operation.params.iter().map(arg)).arg(json))
 }
 
 impl clap::Subcommand for Command {
@@ -118,7 +118,7 @@ impl clap::Subcommand for Command {
         let groups = table::GROUPS.iter().map(|(name, about)| {
             let operations = OPERATIONS.iter().filter(|operation| operation.command.0 == *name);
             clap::Command::new(*name)
-                .about(*about)
+                .about(table::group_about(name, about))
                 .subcommand_required(true)
                 .arg_required_else_help(true)
                 .subcommands(operations.map(subcommand))
@@ -186,6 +186,36 @@ pub fn connect(
     Ok(Context { backend, mek, repo: target.repo, clock, sleeper, limits, progress: Arc::new(progress), writes: None, budget })
 }
 
+/// The pull request of a branch.
+#[derive(Clone, Debug)]
+pub struct BranchPull {
+    pub number: u64,
+    pub title: Text,
+    /// The branch it goes to.
+    pub base: Text,
+    /// Whether mek runs its jobs: it goes to the default branch, or to a layer of a stack on it.
+    pub tested: bool,
+}
+
+/// The one open pull request of `repository` (`OWNER/NAME`) from `branch` at the remote `url`, which has to be that
+/// repository: another's branch may have the same name. Its host is asked, with the token that `mek pr` would use.
+///
+/// # Errors
+/// The remote is another repository, there is no pull request or more than one, or GitHub didn't say.
+pub async fn pull_of_branch(repository: &str, url: &str, branch: &str, around: &dyn Surroundings) -> Result<BranchPull, Error> {
+    // The URL isn't shown: it may have a password in it.
+    let Some((host, _)) = host::from_url(url).filter(|(_, pushed)| pushed.to_string().eq_ignore_ascii_case(repository)) else {
+        let text = format!("this branch's pushes don't go to {repository}, so mek can't tell its pull request: name it with --pr N");
+        return Err(Error::Usage(text));
+    };
+    let target = Target::choose(&Asked { host: Some(host.to_string()), repo: Some(repository.to_owned()) }, around)?;
+    let Some(repo) = target.repo.as_ref().filter(|_| target.host.kind != host::Kind::Mek) else {
+        return Err(Error::Usage("only GitHub says which pull request a branch has: name it with --pr N".to_owned()));
+    };
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
+    GitHub::new(&target.host, Token::find(&target.host, around)?, trust(around)?, clock)?.pull_of(repo, branch).await
+}
+
 /// The public certificate authorities, and those in the file `SSL_CERT_FILE` names: an Enterprise Server
 /// often has a certificate of its company's own.
 fn trust(around: &dyn Surroundings) -> Result<mek_tls::Trust, Error> {
@@ -228,13 +258,15 @@ fn writes(around: &dyn Surroundings) -> Option<Arc<Writes>> {
 }
 
 async fn ask(question: Question, around: &dyn Surroundings) -> Result<u8, Error> {
-    // Settings, sessions, trust and vouches live on mek's own server, so asking for them needs no GitHub token.
+    let writes = writes(around);
+    question.operation.before_sign_in(writes.is_some())?;
+    // Settings, sessions, trust, vouches and mek's view of a repository live on mek's own server, so asking for them needs no GitHub token.
     let mut asked = question.asked.clone();
-    if matches!(question.operation.command.0, "settings" | "session" | "transfer" | "trust" | "vouch") && asked.host.is_none() {
+    if matches!(question.operation.command.0, "repo" | "settings" | "session" | "transfer" | "trust" | "vouch") && asked.host.is_none() {
         asked.host = Some("mek".to_owned());
     }
     let mut ctx = connect(&asked, around, Limits::TERMINAL, None, |doing| eprintln!("{doing}"))?;
-    ctx.writes = writes(around);
+    ctx.writes = writes;
     let answer = question.operation.call(&ctx, question.params).await?;
     let text = match &question.fields {
         Some(fields) => format!("{:#}\n", answer.pick(fields)),

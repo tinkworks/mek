@@ -21,13 +21,19 @@
 pub mod bisect;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+pub mod first;
 pub mod handover;
 pub mod main_runs;
 mod mem;
 #[cfg(feature = "postgres")]
 mod pg;
+pub mod posted;
 pub mod trace;
+mod traced;
 
+#[cfg(feature = "postgres")]
+pub use first::PgFirsts;
+pub use first::{FIRST_LIFE, Firsts, MemFirsts};
 #[cfg(feature = "postgres")]
 pub use handover::PgHolder;
 #[cfg(feature = "postgres")]
@@ -36,7 +42,11 @@ pub use main_runs::{Coverage, MainRun, MainRuns, MemMainRuns, RunConclusion, Run
 pub use mem::MemStore;
 #[cfg(feature = "postgres")]
 pub use pg::PgStore;
+#[cfg(feature = "postgres")]
+pub use posted::PgPosted;
+pub use posted::{MemPosted, Place, Posted};
 pub use trace::Trace;
+pub use traced::Traced;
 
 use mek_core::cache::BoxFut;
 use ring::digest::{Context, SHA256};
@@ -175,6 +185,11 @@ pub enum Scope {
     /// ([`Store::recent`], [`Store::at_head`]) fail while the run is among those they read, and the run is never
     /// written by it. That is the cost of a scope the group's answers can't leak from (docs/hosting.md).
     Group(u64),
+    /// Work that isn't pushed (#45), on the branch that this number stands for: the worker makes it from the branch's
+    /// name. What a machine answered for it would be for that branch alone; what needs none is for everyone with the
+    /// same inputs, as any run's is, and that is how the push finds its answers. The mek before reads `unpushed/<n>` as
+    /// it reads a group's scope.
+    Unpushed(u64),
 }
 
 impl std::fmt::Display for Scope {
@@ -183,6 +198,7 @@ impl std::fmt::Display for Scope {
             Scope::Main => f.write_str("main"),
             Scope::Pull(number) => write!(f, "pull/{number}"),
             Scope::Group(number) => write!(f, "group/{number}"),
+            Scope::Unpushed(branch) => write!(f, "unpushed/{branch}"),
         }
     }
 }
@@ -190,9 +206,10 @@ impl std::fmt::Display for Scope {
 impl Scope {
     #[cfg_attr(not(any(test, feature = "postgres")), expect(dead_code, reason = "only a database has text"))]
     fn parse(text: &str) -> Option<Scope> {
-        let scope = match (text.strip_prefix("pull/"), text.strip_prefix("group/")) {
-            (Some(number), _) => Scope::Pull(number.parse().ok()?),
-            (_, Some(number)) => Scope::Group(number.parse().ok()?),
+        let scope = match text.split_once('/') {
+            Some(("pull", number)) => Scope::Pull(number.parse().ok()?),
+            Some(("group", number)) => Scope::Group(number.parse().ok()?),
+            Some(("unpushed", branch)) => Scope::Unpushed(branch.parse().ok()?),
             _ => Scope::Main,
         };
         (scope.to_string() == text).then_some(scope)
@@ -584,7 +601,12 @@ impl Answer {
 
     /// Of a job that was open when its run ended.
     fn cancelled() -> Answer {
-        Answer { outcome: Outcome::Cancelled, value: Value::Null, summary: "The run ended before this job did.".to_owned(), log: None }
+        Answer::cancelled_for("The run ended before this job did.")
+    }
+
+    /// Of a job whose run ended before it, and `why` that was.
+    fn cancelled_for(why: &str) -> Answer {
+        Answer { outcome: Outcome::Cancelled, value: Value::Null, summary: shown(why), log: None }
     }
 }
 
@@ -723,6 +745,8 @@ pub struct Listed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunOf {
     pub run: RunId,
+    /// Whether it is about main's files ([`Scope::Main`]).
+    pub main: bool,
     pub open: bool,
     /// When it ended, in milliseconds since the Unix epoch, if it has and the store keeps time.
     pub ended_ms: Option<i64>,
@@ -778,6 +802,20 @@ pub trait Store: Send + Sync {
     /// It has [`NoAnswer`](Outcome::NoAnswer) if nothing is wrong with the code, as far as anybody knows, but a job
     /// has no answer or one that was taken back.
     fn end<'a>(&'a self, held: Held, ending: Ending, summary: &'a str) -> BoxFut<'a, Result<Run, Error>>;
+
+    /// Ends, as [`Outcome::Cancelled`] and with `why`, every open run of `scope` in the repository that was named `name`
+    /// (in any case) when they were opened, but those about the files `current`: nobody waits for them any more. Their
+    /// open jobs are cancelled with them, and the answers they have stay, for whoever may reuse them. Returns the runs it
+    /// ended, oldest first. A later start's runs are left alone; whoever had one of an earlier start gets
+    /// [`Error::Lost`] from then on.
+    fn end_others<'a>(
+        &'a self,
+        boot: Boot,
+        name: &'a str,
+        scope: Scope,
+        current: Option<&'a Commit>,
+        why: &'a str,
+    ) -> BoxFut<'a, Result<Vec<RunId>, Error>>;
 
     /// Takes an answer back that was found to be wrong, given the job that has it, the first or a copy: no job gets
     /// it any more, and no open run passes with it. Returns the runs that have it, oldest first, also those that
@@ -882,7 +920,15 @@ mod tests {
 
     #[test]
     fn names_have_one_spelling() {
-        for scope in [Scope::Main, Scope::Pull(0), Scope::Pull(u64::MAX), Scope::Group(0), Scope::Group(u64::MAX)] {
+        for scope in [
+            Scope::Main,
+            Scope::Pull(0),
+            Scope::Pull(u64::MAX),
+            Scope::Group(0),
+            Scope::Group(u64::MAX),
+            Scope::Unpushed(0),
+            Scope::Unpushed(u64::MAX),
+        ] {
             assert_eq!(Scope::parse(&scope.to_string()), Some(scope));
         }
         for bad in [
@@ -898,6 +944,8 @@ mod tests {
             "group/",
             "group/05",
             "group/+5",
+            "unpushed",
+            "unpushed/05",
             "branch/main",
         ] {
             assert_eq!(Scope::parse(bad), None, "{bad}");

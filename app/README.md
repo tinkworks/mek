@@ -24,6 +24,8 @@ Until the backend is served, an action only says which `mek` command would run.
 - `src/welcome.rs`: the question after sign-up at `/app/welcome`, change request or pull request
   (`mek_ux::term`), and its switch in the You menu and the palette (`app.term.switch`). Every label of
   mek-ux's tables that names a change is drawn through `ui::say`, which says the person's word.
+- `src/account.rs`: the signed-in account, which keeps that word and the windows left open, and opens them on
+  another device. Signed out, nothing is sent.
 - `src/panes.rs`: split panes, as a tree of splits. Split right or down, close (the sibling takes
   the parent's place), maximize, move the focus, set a split's share. Each pane has its own view:
   its route and its view state (`ViewState`: the rows selected, the lens, the overlays, the folds
@@ -104,15 +106,12 @@ the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` 0.2.129, Python 3.11 or 
 
 ```bash
 cd app
-RUNE_CLI=<rune>/target/release/rune <rune>/scripts/web-build.sh mek-app --split --dual-gpu --webgl-lto fat --out target/web
+RUNE_CLI=<rune>/target/release/rune <rune>/scripts/web-build.sh mek-app --split --out target/web
 ```
 
-`--dual-gpu` writes `loader.js`, which picks WebGPU (`app_bg.wasm`) or the fallback variant
-(`app-webgl_bg.wasm`). It compiles the app twice, once per variant: `--webgl-lto fat` gives the second the
-same profile as the first, so Cargo compiles 2 units again, `rune` and the app, not all 101 (the default,
-thin LTO for the fallback, recompiles every one; docs/hosting.md, "The web app's build"). Add `?renderer=webgl` to the page's address to force the fallback. At this
-Rune revision the WebGL2 backend is retired, so a browser without WebGPU draws on the CPU canvas
-(`CpuFirst::Auto`). It still draws.
+One build serves every browser: without WebGPU, or when the GPU is lost or fails, Rune draws on the CPU canvas
+(`CpuFirst::Auto`). Add `?renderer=cpu` to the page's address to see that. Until Rune 4152d10 the app was built twice,
+with `--dual-gpu`, for a WebGL2 renderer that Rune no longer has.
 
 Then finish it for the first load (next section): export the first frame, light and dark, from a
 debug desktop build (its dependencies at opt-level 0: the HTML is the same byte for byte, and a cold
@@ -132,7 +131,7 @@ for the deployed image.
 ## What it shows
 
 On the web, `/app/` shows the server's own records (`src/real.rs`): repositories, a repository's
-runs, a run's jobs and a job's log, and its pull requests, read from `/api/app/` (`mek_ux::wire`), which answers only an
+runs, a run's jobs and a job's log, its pull requests, issues and milestones, read from `/api/app/` (`mek_ux::wire`), which answers only an
 admin signed in through Cloudflare Access (docs/access.md). It reads when a screen opens or a button
 is pressed, never on a timer. From a repository's runs, "Code" reads its code from mek's git mirror
 (`src/real/code.rs`): the branches and tags, one directory, one file and a ref's commits, a page at a time.
@@ -158,6 +157,14 @@ Markdown marks. Both are virtual rows, so only those in view are built. A list o
 the one last read says the pull request moved and offers to refresh. Their addresses are `/pulls/7/files`,
 `/pulls/7/diff?path=…&page=…` and `/pulls/7/conversation`; `mek` has no command for these. "Stack"
 (`src/real/stack.rs`, `/pulls/7/stack`) lists the layers of the stack it is in, as `mek pr stack` does, and lands them.
+
+"Issues" (`src/real/issues.rs`) lists the open or the closed ones from mek's copy, a page at a time, and shows one: who
+wrote it and what they are to the repository, labels, milestone, what blocks it, its decisions and its description as
+text. A line above says when the copy is unfinished or may be behind GitHub, and why. Comments aren't kept: a link opens
+the issue on GitHub. "Milestones" lists them from GitHub, the least done first, each with its closed share and when it is
+due; one shows its issues. Their addresses are `/app/o/r/issues` (`?state=closed`), `/issues/7`, `/milestones` and
+`/milestones/7`. These only read, as `mek issue list`, `issue view` and `milestone list` will.
+Issues and pull requests here are GitHub's, so issue 12 is shown as `gh-12`: plain numbers are for mek's own issues.
 
 A pull request, its diff and its conversation also act on GitHub as the person looking (`src/real/act.rs`,
 docs/access.md, "Acting as yourself"): who is signed in to GitHub, with "Sign in" and "Sign out"; a comment,
@@ -194,14 +201,13 @@ The page never says "Loading" (owner, 2026-12-19): its first paint is the app.
   browser last left at that address, if any (`src/first_frame.rs`: kept in `localStorage` when the
   page is hidden or left, one view, at most 384 KiB, never a split, a sheet or the palette, and
   nothing read from the server). Rune swaps it for the live app at its first frame.
-- The same script starts every download the app needs at once: main's wasm of the variant
-  `loader.js` will pick (WebGPU when `navigator.gpu` is there), its JS, the chunk loader, the
-  manifest, `shared` and the chunk of a kept view. Without it they waited on the loader's GPU
-  probe and then on each other.
+- The page starts every download the app needs at once: main's wasm, its JS, the chunk loader, the
+  manifest, `shared` and the chunk of a kept view. Without it they waited on each other.
 - `mek serve` sends a Brotli copy (quality 11) of every wasm, script, manifest and font to a
   browser that takes it, and gzip (level 9) to one that only takes gzip. Before, it gzipped each
   response itself at the default level. An address that carries its hash (`?v=`, or a chunk's
-  name) is cached for good.
+  name) is cached for good; one whose `?v=` isn't this build's file, as a deploy's two machines
+  can meet, is not.
 - A surface whose chunk is still on its way shows its title and the shape of its rows.
 
 Tried and not taken, measured on 2026-12-19 in a 4-vCPU cloud container (shared, so its times are

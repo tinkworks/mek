@@ -540,6 +540,64 @@ fn a_folded_line_opens_its_rows() {
     assert!(rt.state.is_open("fold-0"));
 }
 
+/// The text field has the focus, so Enter goes to it and not to the panel around it.
+#[test]
+fn enter_in_the_palette_opens_the_highlighted_row() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.click("open-palette");
+    settle(&mut rt);
+    rt.update(|s, _| s.palette.as_mut().map(|p| p.query = TextEdit::new("go to insights")).unwrap_or(()));
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    settle(&mut rt);
+    assert!(rt.state.palette.is_none(), "choosing closes the palette");
+    assert_eq!(rt.state.chunk(), "insights");
+}
+
+#[test]
+fn up_and_down_move_the_palettes_highlight_from_its_text_field() {
+    let mut rt = runtime_at((1440.0, 900.0));
+    rt.click("open-palette");
+    settle(&mut rt);
+    let press = |rt: &mut Runtime<State>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        settle(rt);
+    };
+    let sel = |rt: &Runtime<State>| rt.state.palette.as_ref().map(|p| p.sel);
+    press(&mut rt, Key::Up);
+    assert_eq!(sel(&rt), Some(0), "no row above the first");
+    for _ in 0..30 {
+        press(&mut rt, Key::Down);
+    }
+    press(&mut rt, Key::Up);
+    assert_eq!(sel(&rt), Some(29));
+    let in_sight = |rt: &Runtime<State>, r: PaletteRow| {
+        let (list, row) = (rect(rt, "palette-scroll").expect("list"), rect(rt, &palette_key(r)).expect("row"));
+        assert!(row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0, "in sight: {row:?} in {list:?}");
+    };
+    in_sight(&rt, palette_rows("")[29]);
+    rt.key(KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Mods::default() } });
+    settle(&mut rt);
+    assert_eq!(sel(&rt), Some(29), "with Shift the key is the text's");
+
+    press(&mut rt, Key::Text("g".into()));
+    assert_eq!(sel(&rt), Some(0), "other text starts at its best match");
+    in_sight(&rt, palette_rows("g")[0]);
+    rt.update(|s, _| s.palette.as_mut().map(|p| p.query = TextEdit::new("go to")).unwrap_or(()));
+    settle(&mut rt);
+    let PaletteRow::Go(second) = palette_rows("go to")[1] else { panic!("a surface to go to") };
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.chunk(), SURFACES[second].chunk);
+    rt.click("open-palette");
+    settle(&mut rt);
+    rt.update(|s, _| s.palette.as_mut().map(|p| p.query = TextEdit::new("nothing is called this")).unwrap_or(()));
+    settle(&mut rt);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.palette.is_some(), "nothing to choose");
+}
+
 #[test]
 fn the_palette_fills_a_phone() {
     let mut rt = runtime_at((360.0, 740.0));
@@ -614,6 +672,27 @@ fn each_screen(mut f: impl FnMut(&Runtime<State>, &str, (f32, f32))) {
                 rt.click("actions-more");
                 settle(&mut rt);
             }
+        }
+    }
+}
+
+/// Opened, "Actions" takes more lines, not more width than the window.
+#[test]
+fn opened_actions_stay_inside_the_window() {
+    for &size in SIZES {
+        let mut rt = runtime_at(size);
+        for s in SURFACES {
+            open(&mut rt, s.chunk);
+            if rt.find("actions-more").is_none() {
+                continue;
+            }
+            if !rt.state.is_open("actions-more") {
+                rt.click("actions-more");
+                settle(&mut rt);
+            }
+            assert_eq!(overflow(&rt, size.0), Vec::<String>::new(), "{} at {size:?}", s.chunk);
+            rt.click("actions-more");
+            settle(&mut rt);
         }
     }
 }
@@ -3013,7 +3092,6 @@ fn the_page_agrees_with_the_app() {
     assert_eq!(hex("touch-action:pinch-zoom;background:#"), ui::pal(false).bg, "light canvas");
     assert_eq!(hex("html,body{background:#"), ui::pal(true).bg, "dark canvas");
     assert!(finish.contains(&format!("KEY = \"{}\"", first_frame::KEY)));
-    assert!(page.contains(&format!("localStorage.setItem('{}.variant'", first_frame::KEY)), "the variant the loader picked");
     assert!(finish.contains("HOME = \"/app\"") && BASE == "/app");
     // The first frame is the server's screen while it loads, never the sample data.
     assert!(include_str!("../../ci/Dockerfile").contains("--scene live --html"));
@@ -3128,7 +3206,7 @@ mod server {
         wire::Run {
             id,
             repository: "octo/repo".into(),
-            what: format!("PR #{id}"),
+            what: format!("gh-{id}"),
             commit: "0123456789abcdef".into(),
             conclusion: "failure".into(),
             title: "1 of 2 jobs failed".into(),
@@ -3150,7 +3228,7 @@ mod server {
     }
 
     fn repositories() -> wire::Repositories {
-        wire::Repositories { repositories: vec![wire::Repository { name: "octo/repo".into(), latest: run(7) }] }
+        wire::Repositories { repositories: vec![wire::Repository { name: "octo/repo".into(), latest: run(7), mirror: None }] }
     }
 
     #[test]
@@ -3165,6 +3243,13 @@ mod server {
             Page::Pull { repo: "octo/repo".into(), number: 7 },
             Page::Checks { repo: "octo/repo".into(), number: 7 },
             Page::Stack { repo: "octo/repo".into(), number: 7 },
+            Page::Issues { repo: "octo/re.po".into(), closed: false },
+            Page::Issues { repo: "octo/repo".into(), closed: true },
+            Page::Issue { repo: "octo/repo".into(), number: 7 },
+            Page::Milestones { repo: "octo/repo".into(), closed: false },
+            Page::Milestones { repo: "octo/repo".into(), closed: true },
+            Page::Milestone { repo: "octo/repo".into(), number: 7, closed: false },
+            Page::Milestone { repo: "octo/repo".into(), number: 7, closed: true },
         ] {
             assert_eq!(Page::parse(&page.url()), page);
             // The server draws the app for it: no dot in the last segment.
@@ -3173,9 +3258,15 @@ mod server {
             let and = if url.contains('?') { '&' } else { '?' };
             assert_eq!(Page::parse(&format!("https://mek.example{url}{and}tab=1#x")), page);
         }
-        for other in ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"]
-            .into_iter()
-            .chain(["/app/octo/repo/pulls/x", "/app/octo/repo/pulls/0", "/app/octo/repo/pulls/+7", "/app/octo/repo/pulls/7/nothing"])
+        for other in
+            ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"].into_iter().chain([
+                "/app/octo/repo/pulls/x",
+                "/app/octo/repo/pulls/0",
+                "/app/octo/repo/pulls/+7",
+                "/app/octo/repo/pulls/7/nothing",
+                "/app/octo/repo/issues/0",
+                "/app/octo/repo/milestones/x",
+            ])
         {
             assert_eq!(Page::parse(other), Page::Repositories, "{other}");
         }
@@ -3188,7 +3279,25 @@ mod server {
         assert_eq!(Reply::answered(200, "x".into()), Reply::Body("x".into()));
         assert_eq!(Reply::answered(403, String::new()), Reply::SignedOut);
         assert!(matches!(Reply::answered(404, String::new()), Reply::Failed(_)));
+        // As `mek_server` answers where it serves nothing, such as the app's own routes without a database.
+        let unrouted = r#"{"error":{"code":"not_found","message":"no route"}}"#;
+        assert!(matches!(Reply::answered(404, unrouted.into()), Reply::Failed(why) if why.contains("doesn't have that")));
         assert!(matches!(Reply::answered(503, String::new()), Reply::Failed(why) if why.contains("503")));
+    }
+
+    #[test]
+    fn the_list_says_how_mek_s_copy_of_a_repository_is() {
+        for (state, failing, said) in [
+            ("current", false, "mek's copy is current"),
+            ("behind", false, "mek's copy is behind"),
+            ("behind", true, "mek's copy failed to fetch 3 times in a row"),
+        ] {
+            let mut rt = open_at((1440.0, 900.0), Page::Repositories);
+            let mut all = repositories();
+            all.repositories[0].mirror = Some(wire::Mirror { state: state.into(), failing, failed_in_a_row: 3, ..Default::default() });
+            answer(&mut rt, body(&all));
+            assert!(texts(&rt).contains(said), "{said}: {}", texts(&rt));
+        }
     }
 
     #[test]
@@ -3202,7 +3311,7 @@ mod server {
         assert_eq!(real(&rt).page, Page::Runs { repo: "octo/repo".into() });
         assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/runs".to_owned())));
         answer(&mut rt, body(&wire::Runs { runs: vec![run(7)], next: Some(7) }));
-        assert!(texts(&rt).contains("PR #7 · run 7") && texts(&rt).contains("0123456"));
+        assert!(texts(&rt).contains("gh-7 · run 7") && texts(&rt).contains("0123456"));
 
         press(&mut rt, "real-older");
         answer(&mut rt, Reply::Failed("no".into()));
@@ -3229,6 +3338,75 @@ mod server {
             real(&rt).requests,
             [wire::REPOSITORIES.to_owned(), runs(None), runs(Some(7)), runs(Some(7)), wire::run(7), wire::log(7, 2), runs(None)]
         );
+    }
+
+    /// A server leaves out the routes that would have nothing to answer with: each screen names what its own need.
+    #[test]
+    fn a_screen_that_isnt_served_says_what_the_server_needs() {
+        let repo = || "octo/repo".to_owned();
+        for (page, needs) in [
+            (Page::Repositories, "doesn't answer the app. For that it needs a database and Cloudflare Access"),
+            (Page::Run { repo: repo(), run: 7 }, "needs a database and Cloudflare Access"),
+            (Page::Code { repo: repo(), at: None, view: Code::Refs }, "doesn't show code. For that it needs its own copies"),
+            (Page::Pulls { repo: repo(), closed: false }, "doesn't show pull requests. For that it needs its GitHub App"),
+            (Page::Issues { repo: repo(), closed: false }, "doesn't show issues. For that it needs its GitHub App"),
+        ] {
+            let mut rt = open_at((1440.0, 900.0), page.clone());
+            answer(&mut rt, Reply::answered(404, r#"{"error":{"code":"not_found","message":"no route"}}"#.into()));
+            let said = rt.elements().into_iter().filter_map(|e| e.text).collect::<String>();
+            assert!(said.contains(needs), "{page:?}: {said}");
+        }
+    }
+
+    /// Each job's row has when it ran within the run, and the summary doesn't list the jobs again.
+    #[test]
+    fn a_run_shows_where_its_time_went() {
+        let at = |id, name: &str, conclusion: &str, started, ended| wire::Job {
+            started_ms: Some(started),
+            ended_ms: ended,
+            ..job(id, name, conclusion)
+        };
+        // The run is from 1 s to 95 s.
+        let jobs = vec![
+            at(1, "fmt", "success", 1_000, Some(1_100)),
+            at(2, "test", "failure", 48_000, Some(95_000)),
+            at(3, "docs", "success", 95_000, Some(95_000)),
+        ];
+        let list = |first: &str| format!("mek refused a call.\n\n**Jobs**\n\n```\n{first}: passed\ntest: failed\ndocs: passed\n```\n\n");
+        let detail = |summary| body(&wire::RunDetail { run: run(7), summary, jobs: jobs.clone() });
+        let mut rt = open_at((1440.0, 900.0), Page::Run { repo: "octo/repo".into(), run: 7 });
+        answer(&mut rt, detail(list("fmt")));
+        let els = rt.elements();
+        let rect = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).expect("it is drawn").rect;
+        for id in 1..=3 {
+            let (row, time) = (rect(&format!("job-{id}")), rect(&format!("time-{id}")));
+            assert!(time[0] >= row[0] && time[0] + time[2] <= row[0] + row[2], "{id}: {time:?} in {row:?}");
+        }
+        // From the start, over the second half, and at the very end, wide enough to see.
+        for (id, start, width) in [(1, 0.0, 3.0), (2, 80.0, 80.0), (3, 157.0, 3.0)] {
+            let (time, ran) = (rect(&format!("time-{id}")), rect(&format!("ran-{id}")));
+            assert!((ran[0] - time[0] - start).abs() < 0.5 && (ran[2] - width).abs() < 0.5, "{id}: {ran:?} in {time:?}");
+        }
+        assert!(texts(&rt).contains("mek refused a call.") && !texts(&rt).contains("test: failed"), "{}", texts(&rt));
+        // As `findings` in mek-github ends a list that is too long.
+        press(&mut rt, "real-refresh");
+        answer(&mut rt, detail(list("fmt") + "And 12 more.\n\n"));
+        assert!(texts(&rt).contains("test: failed") && texts(&rt).contains("And 12 more."), "{}", texts(&rt));
+
+        let mut phone = open_at((390.0, 844.0), Page::Run { repo: "octo/repo".into(), run: 7 });
+        answer(&mut phone, detail(String::new()));
+        assert!(phone.find("job-2").is_some() && phone.find("time-2").is_none());
+    }
+
+    #[test]
+    fn enter_opens_the_focused_row() {
+        let mut rt = open_at((1440.0, 900.0), Page::Repositories);
+        answer(&mut rt, body(&repositories()));
+        rt.update(|_, tx| tx.focus("repo-octo/repo", true));
+        settle(&mut rt);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        settle(&mut rt);
+        assert_eq!(real(&rt).page, Page::Runs { repo: "octo/repo".into() });
     }
 
     /// Nothing is asked for until a person asks: not with time passing, nor on coming back.
@@ -3294,7 +3472,9 @@ mod server {
         let screens = [
             (
                 Page::Repositories,
-                body(&wire::Repositories { repositories: vec![wire::Repository { name: repo.clone(), latest: named.clone() }] }),
+                body(&wire::Repositories {
+                    repositories: vec![wire::Repository { name: repo.clone(), latest: named.clone(), mirror: None }],
+                }),
             ),
             (Page::Runs { repo: repo.clone() }, body(&wire::Runs { runs: vec![named.clone()], next: Some(1) })),
             (
@@ -3568,7 +3748,7 @@ mod server {
         press(&mut rt, "real-pull-requests");
         assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls".to_owned())));
         answer(&mut rt, body(&pulls(&[9, 7], Some("2"))));
-        assert!(texts(&rt).contains("#7 a change") && texts(&rt).contains("fork/repo:fix into main"));
+        assert!(texts(&rt).contains("gh-7 a change") && texts(&rt).contains("fork/repo:fix into main"));
         press(&mut rt, "real-older");
         answer(&mut rt, Reply::Held(Some(90)));
         assert!(rt.find("real-older-failed").is_some() && texts(&rt).contains("about 2 minutes") && rt.find("pull-9").is_some());
@@ -3684,6 +3864,147 @@ mod server {
                     assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
                     press(&mut rt, "real-refresh");
                 }
+            }
+        }
+    }
+
+    fn issue(number: u64, title: &str) -> wire::Issue {
+        wire::Issue {
+            number,
+            title: title.into(),
+            author: wire::Author { login: "octo".into(), bot: false },
+            state: "open".into(),
+            labels: vec!["bug".into(), "area:app".into()],
+            ..Default::default()
+        }
+    }
+
+    fn issues(numbers: &[u64], next: Option<u64>, complete: bool, problem: Option<&str>) -> wire::Issues {
+        let sync = wire::IssueSync { complete, problem: problem.map(str::to_owned) };
+        wire::Issues { issues: numbers.iter().map(|&n| issue(n, "a bug")).collect(), next, sync }
+    }
+
+    fn milestone(number: u64, open: u64, closed: u64) -> wire::Milestone {
+        wire::Milestone { number, title: format!("M{number}"), state: "open".into(), open, closed, ..Default::default() }
+    }
+
+    #[test]
+    fn a_repository_leads_to_its_issues_and_one_of_them() {
+        let mut rt = open_at((1440.0, 900.0), Page::Runs { repo: "octo/repo".into() });
+        answer(&mut rt, body(&wire::Runs::default()));
+        press(&mut rt, "real-issues");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/issues".to_owned())));
+        answer(&mut rt, body(&issues(&[9, 7], Some(7), true, None)));
+        assert!(texts(&rt).contains("gh-7 a bug") && texts(&rt).contains("bug, area:app"), "{}", texts(&rt));
+        assert!(rt.find("real-issue-sync").is_none());
+        press(&mut rt, "real-older");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::issues("octo/repo", None, Some(7))));
+        answer(&mut rt, body(&issues(&[7, 5], None, true, None)));
+        let rows: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("issue-")).collect();
+        assert_eq!(rows, ["issue-9", "issue-7", "issue-5"]);
+
+        press(&mut rt, "issue-7");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/issues/7".to_owned())));
+        let mut full = issue(7, "a <b>bug</b>");
+        full.blocked_by = vec!["#3".into(), "octo/other#4".into()];
+        full.comments = 2;
+        let detail = wire::IssueDetail {
+            issue: full,
+            body: "## Why\n\n<img src=x>".into(),
+            author_association: Some("NONE".into()),
+            decisions: vec![wire::Decision { question: "Which?".into(), answer: None }],
+            sync: wire::IssueSync { complete: true, problem: None },
+            ..Default::default()
+        };
+        answer(&mut rt, body(&detail));
+        let drawn = texts(&rt);
+        for said in [
+            "a <b>bug</b>",
+            "by octo · no role in this repository",
+            "blocked by gh-3, octo/other gh-4",
+            "Which?",
+            "Not decided yet.",
+            "<img src=x>",
+        ] {
+            assert!(drawn.contains(said), "{said}: {drawn}");
+        }
+        assert!(drawn.contains("Read 2 comments on GitHub"));
+        press(&mut rt, "real-issue-github");
+        assert_eq!(rt.take_url_requests(), ["https://github.com/octo/repo/issues/7"]);
+        press(&mut rt, "crumb-Issues");
+        assert_eq!(real(&rt).page, Page::Issues { repo: "octo/repo".into(), closed: false });
+    }
+
+    #[test]
+    fn issues_that_may_be_missing_are_never_no_issues() {
+        let mut rt = open_at((390.0, 844.0), Page::Issues { repo: "octo/repo".into(), closed: false });
+        for (complete, problem, says) in [
+            (false, None, "still copying"),
+            (false, Some(wire::ISSUES_REFUSED), "doesn't let mek's App read"),
+            (true, Some(wire::GITHUB_BUDGET_LOW), "hourly budget"),
+            (true, Some(wire::GITHUB_UNREAD), "couldn't be read"),
+        ] {
+            answer(&mut rt, body(&issues(&[], None, complete, problem)));
+            assert!(texts(&rt).contains(says) && rt.find("real-empty").is_none(), "{says}: {}", texts(&rt));
+            press(&mut rt, "real-refresh");
+        }
+        answer(&mut rt, body(&issues(&[], None, true, None)));
+        assert!(texts(&rt).contains("No open issues."));
+        press(&mut rt, "real-issue-state");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::issues("octo/repo", Some("closed"), None)));
+    }
+
+    #[test]
+    fn a_milestone_says_how_far_it_is_and_lists_its_issues() {
+        let mut rt = open_at((1440.0, 900.0), Page::Milestones { repo: "octo/repo".into(), closed: false });
+        let mut late = milestone(2, 3, 1);
+        late.due_ms = Some(0);
+        answer(&mut rt, body(&wire::Milestones { milestones: vec![late, milestone(1, 0, 0)], next: None }));
+        let drawn = texts(&rt);
+        assert!(drawn.contains("25% done · 1 of 4 closed") && drawn.contains("past due") && drawn.contains("nothing in it"), "{drawn}");
+        press(&mut rt, "milestone-2");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::milestone("octo/repo", 2, None, None)));
+        let page = |numbers: &[u64], next: Option<&str>| wire::MilestoneDetail {
+            milestone: milestone(2, 3, 1),
+            issues: numbers.iter().map(|&n| issue(n, "a bug")).collect(),
+            next: next.map(str::to_owned),
+        };
+        answer(&mut rt, body(&page(&[], Some("2"))));
+        assert!(texts(&rt).contains("Only pull requests so far."));
+        press(&mut rt, "real-older");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::milestone("octo/repo", 2, None, Some("2"))));
+        answer(&mut rt, body(&page(&[7], None)));
+        assert!(rt.find("issue-7").is_some() && rt.find("real-older").is_none());
+        press(&mut rt, "real-issue-state");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/milestones/2?state=closed".to_owned())));
+    }
+
+    #[test]
+    fn every_issue_screen_fits_every_size() {
+        let long = "a-very-long-name-that-goes-on-".repeat(6);
+        let repo = "octo/a-very-long-repository-name-that-goes-on-and-on-and-on".to_owned();
+        let mut heavy = issue(1_234_567, &long);
+        heavy.labels = vec![long.clone(), long.clone()];
+        heavy.assignees = vec![long.clone()];
+        heavy.milestone = Some(long.clone());
+        heavy.author.login = long.clone();
+        let mut wide = milestone(1_234_567, 1, 1_000_000);
+        wide.title = long.clone();
+        let sync = wire::IssueSync { complete: false, problem: Some(wire::GITHUB_BUDGET_LOW.into()) };
+        let detail = wire::IssueDetail { issue: heavy.clone(), body: long.repeat(5), body_truncated: true, ..Default::default() };
+        let inside = wire::MilestoneDetail { milestone: wide.clone(), issues: vec![heavy.clone()], next: Some("2".into()) };
+        let screens = [
+            (Page::Issues { repo: repo.clone(), closed: true }, body(&wire::Issues { issues: vec![heavy], next: Some(1), sync })),
+            (Page::Issue { repo: repo.clone(), number: 1_234_567 }, body(&detail)),
+            (Page::Milestones { repo: repo.clone(), closed: false }, body(&wire::Milestones { milestones: vec![wide], next: None })),
+            (Page::Milestone { repo, number: 1_234_567, closed: false }, body(&inside)),
+        ];
+        for &size in SIZES {
+            for (page, reply) in &screens {
+                let mut rt = open_at(size, page.clone());
+                answer(&mut rt, reply.clone());
+                let over = overflow(&rt, size.0);
+                assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
             }
         }
     }
@@ -4173,7 +4494,7 @@ mod server {
         let newer = "fedcba9876543210";
         answer(&mut rt, body(&files(newer, 1, &["a"], None)));
         assert!(rt.find("real-moved").is_some());
-        press(&mut rt, "crumb-#7");
+        press(&mut rt, "crumb-gh-7");
         let mut moved = open_detail();
         moved.pull.head.commit = newer.into();
         answer(&mut rt, body(&moved));
@@ -4195,7 +4516,7 @@ mod server {
         let under = |rt: &Runtime<State>, key: &str| rect(rt, key).expect("drawn");
         assert!(under(&rt, "real-confirm")[1] >= under(&rt, "real-close")[1] + under(&rt, "real-close")[3], "under what asked");
         let asked = texts(&rt);
-        for said in ["Merge pull request #7 of octo/repo into main, by rebase and merge?", "head 0123456", "The base is main."] {
+        for said in ["Merge pull request gh-7 of octo/repo into main, by rebase and merge?", "head 0123456", "The base is main."] {
             assert!(asked.contains(said), "{said}: {asked}");
         }
         hit(&mut rt, "real-cancel");
@@ -4234,7 +4555,7 @@ mod server {
         Page::Stack { repo: "octo/repo".into(), number: 7 }
     }
 
-    /// #5, #7 on it and #9 on that one, all green.
+    /// gh-5, gh-7 on it and gh-9 on that one, all green.
     fn green_stack() -> wire::PullStack {
         let layer = |number: u64, base: &str| wire::StackLayer {
             number,
@@ -4264,7 +4585,7 @@ mod server {
         assert_eq!(real(&rt).requests.last(), Some(&wire::pull_stack("octo/repo", 7)));
         answer(&mut rt, body(&green_stack()));
         let said = texts(&rt);
-        for line in ["#9 layer 9", "green · 2 of 4 jobs reused · head 7012345 · on five", "They land on main", "mek pr land 7"] {
+        for line in ["gh-9 layer 9", "green · 2 of 4 jobs reused · head 7012345 · on five", "They land on main", "mek pr land 7"] {
             assert!(said.contains(line), "{line}: {said}");
         }
         let top = |rt: &Runtime<State>, key: &str| rect(rt, key).expect("drawn")[1];
@@ -4273,7 +4594,7 @@ mod server {
         hit(&mut rt, "real-land");
         assert!(posts(&rt).is_empty());
         let asked = texts(&rt);
-        assert!(asked.contains("Land #5 at 5012345, #7 at 7012345 of octo/repo on main, squashed"), "{asked}");
+        assert!(asked.contains("Land gh-5 at 5012345, gh-7 at 7012345 of octo/repo on main, squashed"), "{asked}");
         space(&mut rt);
         assert!(posts(&rt).is_empty() && real(&rt).act.confirm.is_none(), "Space on Cancel takes it back");
         assert_eq!(focused(&rt), "real-land");
@@ -4286,13 +4607,13 @@ mod server {
         let reads = real(&rt).requests.len();
         let came = wire::Landed {
             layers: vec![wire::LandedLayer { number: 5, commit: HEAD.into() }],
-            stopped: Some("#7 didn't land: GitHub refused.".into()),
+            stopped: Some("gh-7 didn't land: GitHub refused.".into()),
             going: false,
         };
         answer_post(&mut rt, 200, &serde_json::to_string(&came).expect("json"));
         assert_eq!(real(&rt).requests[reads..], [wire::pull_stack("octo/repo", 7)], "the stack is read, nothing is sent");
         answer(&mut rt, body(&green_stack()));
-        assert!(texts(&rt).contains("Landed #5. #7 didn't land: GitHub refused."));
+        assert!(texts(&rt).contains("Landed gh-5. gh-7 didn't land: GitHub refused."));
     }
 
     #[test]
@@ -4303,16 +4624,16 @@ mod server {
         held.unknown = vec!["the commit statuses".into()];
         let rt = signed_in_stack(&held);
         assert!(rt.find("real-land").is_none());
-        for line in ["Held: a check is red.", "Held: #5.", "mek can't read the commit statuses"] {
+        for line in ["Held: a check is red.", "Held: gh-5.", "mek can't read the commit statuses"] {
             assert!(texts(&rt).contains(line), "{line}: {}", texts(&rt));
         }
         // What is above the pull request shown doesn't hold it.
         let mut above = green_stack();
         above.layers[2].hold = Some("it is a draft".into());
         assert!(signed_in_stack(&above).find("real-land").is_some());
-        let none = wire::PullStack { into: "main".into(), hold: Some("#7 isn't an open pull request".into()), ..Default::default() };
+        let none = wire::PullStack { into: "main".into(), hold: Some("gh-7 isn't an open pull request".into()), ..Default::default() };
         let rt = signed_in_stack(&none);
-        assert!(rt.find("real-land").is_none() && texts(&rt).contains("Nothing to land: #7 isn't an open pull request."));
+        assert!(rt.find("real-land").is_none() && texts(&rt).contains("Nothing to land: gh-7 isn't an open pull request."));
         // Signed out of GitHub, it is only read.
         let mut rt = open_at((1440.0, 900.0), stack_page());
         answer_session(&mut rt, Reply::Body(SIGNED_OUT.into()));
@@ -4329,7 +4650,7 @@ mod server {
         assert!(texts(&rt).contains("Look at the stack again"));
         rt.update(|s, _| s.real.as_mut().expect("the server's screens").ask_land());
         assert!(real(&rt).act.confirm.is_none(), "nothing more is asked");
-        press(&mut rt, "crumb-#7");
+        press(&mut rt, "crumb-gh-7");
         answer(&mut rt, body(&open_detail()));
         assert!(texts(&rt).contains("may or may not"), "no landing shows here");
         press(&mut rt, "real-stack-of");
@@ -4351,7 +4672,7 @@ mod server {
 
     #[test]
     fn a_space_after_asking_or_cancelling_sends_nothing() {
-        for (asker, asked) in [("real-merge", "Merge pull request #7"), ("real-close", "Close pull request #7")] {
+        for (asker, asked) in [("real-merge", "Merge pull request gh-7"), ("real-close", "Close pull request gh-7")] {
             // With a draft typed, a focus on the wrong button would post it.
             let mut rt = signed_in_pull((1440.0, 900.0));
             type_in(&mut rt, "a draft");
@@ -4414,7 +4735,7 @@ mod server {
         check(&mut rt, "Conversation");
         // The Space read the screen again, and who is signed in with it.
         answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
-        hit(&mut rt, "crumb-#7");
+        hit(&mut rt, "crumb-gh-7");
         check(&mut rt, "the breadcrumb");
 
         let mut rt = signed_in_pull((1440.0, 900.0));
@@ -4442,7 +4763,7 @@ mod server {
     fn closing_is_asked_twice_and_a_closed_one_reopens() {
         let mut rt = signed_in_pull((1024.0, 700.0));
         hit(&mut rt, "real-close");
-        assert!(posts(&rt).is_empty() && texts(&rt).contains("Close pull request #7 of octo/repo, which is into main"));
+        assert!(posts(&rt).is_empty() && texts(&rt).contains("Close pull request gh-7 of octo/repo, which is into main"));
         hit(&mut rt, "real-confirm");
         assert_eq!(posts(&rt), [sent(wire::pull_state("octo/repo", 7), &wire::SetPullState { open: false })]);
         answer_post(&mut rt, 200, r#"{"open":false}"#);
@@ -4524,7 +4845,7 @@ mod server {
         hit(&mut rt, "real-conversation");
         answer(&mut rt, body(&wire::Conversation::default()));
         assert!(texts(&rt).contains("Look at the pull request again"), "no merge shows here");
-        press(&mut rt, "crumb-#7");
+        press(&mut rt, "crumb-gh-7");
         answer(&mut rt, body(&open_detail()));
         assert!(!texts(&rt).contains("may or may not") && posts(&rt).len() == 1);
     }
@@ -4653,4 +4974,146 @@ mod server {
             fits(&rt, "a line comment");
         }
     }
+}
+
+/// An app whose account answered `body`, as `GET /api/account` does.
+fn signed_in(body: &str) -> Runtime<State> {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.account = account::Account::default();
+        s.open_account(None);
+    });
+    account_says(&mut rt, real::Reply::Body(body.to_owned()));
+    rt
+}
+
+/// The answer to the last request sent for the account.
+fn account_says(rt: &mut Runtime<State>, reply: real::Reply) {
+    rt.update(move |s, tx| {
+        let number = s.account.requests.len() as u64;
+        s.account.inbox.lock().expect("inbox").push((number, reply));
+        s.take_account(tx);
+    });
+    settle(rt);
+}
+
+fn posted(status: u16) -> real::Reply {
+    real::Reply::Posted { status, body: String::new(), wait: None }
+}
+
+/// The word is the account's: read as the app opens, and sent when it is switched, the last one last.
+#[test]
+fn the_word_is_kept_on_the_account() {
+    use mek_ux::term::Term;
+    let mut rt = signed_in(r#"{"term": "pull-request"}"#);
+    assert_eq!((rt.state.term, rt.state.welcome), (Some(Term::PullRequest), false));
+    assert_eq!(rt.state.account.requests, [("/api/account".to_owned(), None)], "reading it sends nothing back");
+    rt.update(|s, _| {
+        s.switch_term();
+        s.switch_term();
+        s.switch_term();
+    });
+    let sent = |rt: &Runtime<State>| rt.state.account.requests.last().cloned().expect("a request");
+    let change = ("/api/account/term".to_owned(), Some(r#"{"term":"change-request"}"#.to_owned()));
+    assert_eq!((rt.state.account.requests.len(), sent(&rt)), (2, change), "one at a time");
+    rt.update(|s, _| s.switch_term());
+    account_says(&mut rt, posted(204));
+    assert_eq!(sent(&rt).1.as_deref(), Some(r#"{"term":"pull-request"}"#), "the last one picked follows");
+    account_says(&mut rt, posted(503));
+    assert_eq!(rt.state.account.requests.len(), 3, "not sent again by itself");
+    assert!(rt.state.toast.as_deref().is_some_and(|t| t.contains("only this window")), "{:?}", rt.state.toast);
+}
+
+/// An account with no word yet is asked, over the screen its person opened, and the answer is kept.
+#[test]
+fn an_account_without_a_word_is_asked_once() {
+    use mek_ux::term::Term;
+    let mut rt = runtime();
+    open(&mut rt, "queue");
+    rt.update(|s, _| {
+        s.account = account::Account::default();
+        s.open_account(None);
+    });
+    account_says(&mut rt, real::Reply::Body(r#"{"term": null}"#.to_owned()));
+    assert!(rt.find("welcome").is_some());
+    rt.click("welcome-pull-request");
+    settle(&mut rt);
+    assert_eq!((rt.state.term, rt.state.welcome, rt.state.chunk()), (Some(Term::PullRequest), false, "queue"));
+    assert_eq!(rt.state.account.requests.last().and_then(|r| r.1.as_deref()), Some(r#"{"term":"pull-request"}"#));
+}
+
+/// Signed out, or with accounts off, nothing is sent: the word and the window stay here.
+#[test]
+fn signed_out_nothing_is_sent() {
+    for reply in [real::Reply::SignedOut, real::Reply::answered(404, String::new())] {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.account = account::Account::default();
+            s.open_account(None);
+        });
+        account_says(&mut rt, reply);
+        rt.update(|s, tx| {
+            s.switch_term();
+            s.go_chunk("queue", tx);
+            s.keep_window();
+            perform(s, "inbox.resume", tx);
+        });
+        assert_eq!(rt.state.account.requests.len(), 1);
+        assert!(!rt.state.welcome);
+    }
+}
+
+/// The window is kept when it changed since it opened or was last kept, and only then.
+#[test]
+fn a_hidden_window_is_kept_when_it_changed() {
+    let mut rt = signed_in(r#"{"term": "pull-request"}"#);
+    rt.update(|s, _| s.keep_window());
+    assert_eq!(rt.state.account.requests.len(), 1, "as it was opened");
+    open(&mut rt, "queue");
+    rt.update(|s, _| {
+        s.keep_window();
+        s.keep_window();
+    });
+    let (path, body) = rt.state.account.requests.last().cloned().expect("a request");
+    assert_eq!((rt.state.account.requests.len(), path.as_str()), (2, "/api/account/app-sessions/w-1"), "once");
+    let body: mek_ux::wire::Window = serde_json::from_str(&body.expect("a body")).expect("a window");
+    assert_eq!((body.client.as_str(), body.session), ("web", session::session_of(&rt.state).encode()));
+    account_says(&mut rt, posted(503));
+    rt.update(|s, _| s.keep_window());
+    assert_eq!(rt.state.account.requests.len(), 3, "not kept: sent when the page is next hidden");
+    account_says(&mut rt, posted(200));
+    rt.update(|s, _| s.keep_window());
+    assert_eq!(rt.state.account.requests.len(), 3, "kept as it is");
+}
+
+/// Another device's window opens here: the last one by "Resume", any by "Your sessions".
+#[test]
+fn a_kept_window_opens_on_another_device() {
+    let mut rt = signed_in(r#"{"term": "pull-request"}"#);
+    let kept = |id: &str, session: String| mek_ux::wire::KeptWindow { id: id.into(), client: "web".into(), updated_at: 0, session };
+    let list = mek_ux::wire::Windows {
+        sessions: vec![
+            kept("w-9", "mek-session 99\n".to_owned()),
+            kept("w-3", session::session_of(&rt.state).encode()),
+            kept("w-2", mek_ux::session::Session::single("/northwind/ledger/changes/9").encode()),
+        ],
+    };
+    let list = real::Reply::Body(serde_json::to_string(&list).expect("json"));
+    rt.update(|s, tx| {
+        perform(s, "inbox.resume", tx);
+    });
+    assert_eq!(rt.state.account.requests.last().map(|r| r.0.as_str()), Some("/api/account/app-sessions"));
+    account_says(&mut rt, list.clone());
+    assert_eq!((rt.state.chunk(), rt.state.number), ("change", 9), "the newest that isn't this window as it is");
+
+    open(&mut rt, "queue");
+    rt.update(|s, tx| {
+        perform(s, "inbox.sessions", tx);
+    });
+    account_says(&mut rt, list);
+    assert_eq!(rt.state.sheet, Some(Sheet::Sessions));
+    assert!(rt.find("session-1").is_some() && rt.find("session-2").is_none(), "one a later version kept isn't offered");
+    rt.click("session-1");
+    settle(&mut rt);
+    assert_eq!((rt.state.chunk(), rt.state.sheet), ("change", None));
 }

@@ -46,8 +46,8 @@ whether it changes anything, and becomes a command and an MCP tool.
 The app's surfaces and actions are a table too, `crates/mek-ux`, whose tests fail when an action has
 no command and tool, or a command has no action. The commands of mek's own surfaces (`inbox`, `review`,
 `pr`, `queue`, `flaky`, `pipeline`, `issue`, `alert`, `advisory`, `repo`, `code`, `search`, `billing`,
-`access`) are designed and answer that they aren't served yet. `settings` is served: it asks mek's own
-server, with `MEK_TOKEN`, and that token decides who may change what (docs/settings.md). So are `trust`
+`access`) are designed and answer that they aren't served yet, but `repo view`, which says how mek's git
+mirror of a repository is (#542). `settings` is served: it asks mek's own server, with `MEK_TOKEN`, and that token decides who may change what (docs/settings.md). So are `trust`
 (the trust ladder: levels, agents' levels, undo, log), `transfer` (handing an org's ownership to a
 maintainer: `show`, `start`, `withdraw`, `accept`; the owner starts, the person named accepts, never an
 agent, over a route, a command or MCP, and the answer to anyone else is the same refusal) and `vouch`
@@ -133,8 +133,11 @@ makes this the tool's most valuable command. So from the start:
 **Built (slice 1): `mek daemon`.** It watches a worktree and sends each tracked change to mek, so the
 server has the files before the push: content hashes first, then only the files the server lacks, then a
 change manifest keyed by the base commit and the blobs. Untracked and ignored files are left out, and
-their names never leave the machine — the local output says only their counts. What is still slice 2
-(#45): running the pipeline on the unpushed files and reusing those answers at the push.
+their names never leave the machine — the local output says only their counts. The base is the newest
+commit the remote has, so commits that aren't pushed are part of the change.
+
+**Built (slice 2): the server runs the pipeline on them.** What mek answers itself is ready at the push; what
+needs a machine starts at the push, as before ([design.md](design.md#work-that-isnt-pushed)).
 
 - **A run is for a set of files.** A commit or a pull request is one way to name them. In the trait and
   the JSON a run may have neither.
@@ -159,6 +162,66 @@ fails holds too: nothing partly scanned is ever sent. `--erk-state-dir DIR` also
 you enrolled with `erk known` (the store at `DIR/known.json` and `DIR/key`; nothing is created without
 the flag).
 
+### `mek check`
+
+The jobs that answer the same on every system (`format`, `goFormat`, `shellLint`, `textLint`) needn't wait for a machine of
+mek's: `mek check` runs those the pipeline calls for on this one, before the push.
+
+```text
+$ mek check --pr 12
+Checking 3 changed files on origin/main 1a2b3c4d; 1 untracked file left out
+  reused   shellLint  passed on the same files 12m ago
+  passed   textLint  0.4s
+  failed   format  1.9s
+
+format failed:
+Diff in src/lib.rs:12:
+...
+not formatted: app
+
+Left to mek: lint, test.
+1 failed, 1 passed, 1 reused in 2.3s.
+Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3c4d.
+```
+
+- **What it checks:** the tracked files, committed or not, merged with the remote's default branch as last fetched (`--base`
+  names another), in a directory of their own. The worktree isn't written to.
+- **What it runs:** rustfmt and `cargo metadata`, gofmt, shellcheck, shfmt, actionlint, zizmor, yamllint, typos and lychee
+  from `PATH`, and no script of the repository. They get an empty home and nothing else of the environment, so neither a
+  setting of yours nor a secret reaches them. They run as you, with your network. Where a directory above the temporary one
+  has a configuration they would read, such as `/tmp/rustfmt.toml`, no job runs. Ctrl+C asks the running tools to end and
+  waits for them; a second one kills them, and so does closing the terminal.
+- **What it signs:** a pass, with the key `reseetz key new` made (`--key` or `MEK_CHECK_KEY` names another: an agent has its
+  own), and only when each tool has the version mek's machines have (`ci/tools.txt`, and the exact version in
+  `rust-toolchain.toml`). The very file that runs is asked: rustfmt and cargo are the ones of rustup's toolchain, whatever
+  `PATH` has, and a `go` reads gofmt's version in its file. With another version the job runs and its pass stays here; without the tool it isn't run.
+- **What it sends:** nothing without `--pr`. With it, the signed receipts, never a file or a log, to the server with
+  `MEK_DAEMON_TOKEN`. mek takes one only under [its rules](design.md#answers-from-the-owners-machine): that pull
+  request, a listed key, `trust` set to `local`, and the same inputs. `format` and `textLint` read every file, so any
+  commit to main changes theirs: `git fetch` first.
+- **Which pull request:** `--pr N`, or `--pr` alone for the open one of the branch that HEAD is pushed to (`@{push}`, else its
+  own name), found on GitHub with the token `mek pr` uses and shown with its title before anything runs. Where the pushes go to
+  another repository, such as a fork, or git doesn't say where, it asks for the number.
+- **What it asks first,** with `--pr`: mek, whether it lists the key, the repository's `trust` and `packages` settings, and
+  which tools it was built with (`GET /daemon/local/{owner}/{repo}/keys/{key}`); and the remote, whether its default branch is still
+  where it was fetched (5 s at most; no answer isn't a no). A pull request that `--pr` found has to go to the branch the files
+  were merged with (`--base origin/part-1` for a layer of a stack), and that is the default branch or a layer: mek tests no other. If an answer wouldn't count, it runs nothing, says why in one line
+  and exits 3.
+- **How often an answer still counts:** when no other pull request merged between the fetch and the push. Of the last push of
+  each pull request in 14 days (2027-01-01, `git log` of main against each `refs/pull/N/head`'s commit time; simee 1,357,
+  erk 72, mek 328), none merged in the 2 minutes before it for 65%, 96% and 79%, and in the 15 minutes before for 17%, 74%
+  and 34%. So fetch, check and push in one go.
+- **What it reuses:** its own signed passes on the same inputs, kept in the git directory (`mek-check`, 200 at most);
+  `--fresh` runs all again.
+- **Exit codes:** 0 when all passed; 1 when one failed; 2 when nothing could be checked, such as without a pipeline, on a
+  conflict with the branch, or with a key that can't be used; 3 when an answer wasn't sent or wouldn't count; 8 when a job couldn't run here or
+  a changed file was left out (over 4 MiB, a submodule, or unreadable); 130 when it was stopped, 129 when its terminal was closed.
+- **No app action:** it works on a checkout, which the app doesn't have, so like `mek daemon` it is an exception to the rule
+  that app actions and commands match.
+
+Not yet: a pipeline that calls for more once a job passed. Here every other function is skipped, and `plan`'s `reach` is
+every crate.
+
 ## Backends
 
 Each is behind one trait, `Backend`.
@@ -177,7 +240,7 @@ chosen, that is an error. mek's server is mek's however it is named: `--host 127
 `-R 127.0.0.1:4000/OWNER/NAME`, `GH_HOST` or a remote on it, with `MEK_URL=http://127.0.0.1:4000`, all
 mean mek. Hosts are compared lowercase, without a final dot and without the scheme's own port, so
 `MEK_URL=https://mek.example:443` and `GH_HOST=mek.example` are one server; `localhost` and `127.0.0.1`
-are still two names. `mek settings`, `mek transfer`, `mek trust` and `mek vouch` ask mek's server whatever the repository's host, so it needs no
+are still two names. `mek repo view`, `mek settings`, `mek transfer`, `mek trust` and `mek vouch` ask mek's server whatever the repository's host, so it needs no
 GitHub token; `mek mcp` still needs one for the host it asks, settings tools included.
 
 What a backend can't do is an error that names the backend, the operation and the reason, with exit

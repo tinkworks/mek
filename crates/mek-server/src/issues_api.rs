@@ -129,6 +129,15 @@ fn missing() -> Response {
     refuse(StatusCode::NOT_FOUND, "not_found", "no such issue")
 }
 
+/// The answer for an issue the store hasn't: a milestone lists issues from GitHub that aren't copied yet.
+fn uncopied(sync: &wire::IssueSync) -> Response {
+    if sync.complete && sync.problem.is_none() {
+        let message = "mek has no such issue. One opened just now is copied within a minute";
+        return refuse(StatusCode::NOT_FOUND, "not_found", message);
+    }
+    refuse(StatusCode::SERVICE_UNAVAILABLE, "not_copied", "mek may not have copied this issue from GitHub yet. Refresh to copy more")
+}
+
 /// `state=open|closed|all` and `before=<number>`. Unknown names are ignored; a value that doesn't read is refused,
 /// never taken for no value.
 fn asked(query: Option<&str>) -> Result<Ask, &'static str> {
@@ -183,7 +192,7 @@ pub(crate) async fn issue(
         let (api, scope) = (api(&state)?, scope(&owner, &repo)?);
         let number = number(&issue).ok_or_else(missing)?;
         let sync = api.sync(&state, &format!("{owner}/{repo}"), &scope).await?;
-        let entry = api.store.one(&scope, number).await.map_err(|error| unread(&error))?.ok_or_else(missing)?;
+        let entry = api.store.one(&scope, number).await.map_err(|error| unread(&error))?.ok_or_else(|| uncopied(&sync))?;
         Ok(issue_detail(&entry, sync))
     })
     .await
@@ -362,6 +371,33 @@ mod tests {
             }
         }
         assert_eq!(numbers, (1..=320).rev().collect::<Vec<u64>>());
+    }
+
+    /// A milestone lists issues from GitHub, so one may be opened here before it is copied.
+    #[tokio::test]
+    async fn an_issue_not_copied_yet_is_never_said_not_to_exist() {
+        let admin = token("owner@example.com");
+        let served = served(true, true);
+        for number in 1..=320 {
+            served.has(number, number / 6, json!({}));
+        }
+        let path = wire::issue(REPO, 320);
+        let (status, body) = served.ask(&path, Some(&admin)).await;
+        assert_eq!((status, &body["error"]["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("not_copied")));
+        let mut reads = 1;
+        while served.ask(&path, Some(&admin)).await.0 != StatusCode::OK {
+            reads += 1;
+            assert!(reads < 10, "it is never copied");
+        }
+
+        // Opened since the last import, which was less than a minute ago.
+        served.has(321, 59, json!({}));
+        let path = wire::issue(REPO, 321);
+        let (status, body) = served.ask(&path, Some(&admin)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body["error"]["message"].as_str().is_some_and(|said| said.contains("copied within a minute")), "{body}");
+        served.clock.advance(FRESH_FOR);
+        assert_eq!(served.ask(&path, Some(&admin)).await.0, StatusCode::OK);
     }
 
     #[tokio::test]

@@ -1081,7 +1081,7 @@ mod tests {
     use axum::Router;
     use mek_core::clock::Fake;
     use mek_settings::action::Store as _;
-    use mek_settings::trust::Store as _;
+    use mek_settings::trust::{AccountStore as _, Store as _};
     use mek_settings::vouch::Store as _;
     use tower::ServiceExt as _;
 
@@ -1512,6 +1512,31 @@ mod tests {
         assert_eq!(stores.trust.level_of_account(&account("acme", 1), &account("olive", 2)).await, Ok(Level::Maintainer));
     }
 
+    /// mek#540: the login of the maintainer named is another account's by the time the offer is accepted. Its token still
+    /// names the login, but the level is the first account's: nothing moves, and the offer stands for that account.
+    #[tokio::test]
+    async fn a_reused_login_does_not_accept_a_transfer() {
+        let (accounts, github) = github();
+        let (app, stores) = app_on(None, Some(accounts)).await;
+        let (transfer, accept) = ("/api/owners/acme/transfer", "/api/owners/acme/transfer/accept");
+        // A grant over the route binds max to account 3.
+        for to in ["collaborator", "maintainer"] {
+            assert_eq!(put(&app, "max", OLIVE, to).await.0, StatusCode::OK);
+        }
+        assert_eq!(call(&app, "PUT", transfer, Some(OLIVE), r#"{"to":"max"}"#).await.0, StatusCode::OK);
+        let read = async |login: &str, id: u64| stores.trust.level_of_account(&account("acme", 1), &account(login, id)).await;
+
+        github.account("max", 9, "User");
+        let (status, body) = call(&app, "POST", accept, Some(MAX), "").await;
+        assert_eq!((status, body.to_string().contains("another GitHub account")), (StatusCode::CONFLICT, true), "{body}");
+        assert_eq!(read("max", 9).await, Err(Trust::OtherAccount(Name::new("max").expect("name")).into()));
+        assert_eq!((read("max", 3).await, read("olive", 2).await), (Ok(Level::Maintainer), Ok(Level::Owner)));
+
+        github.account("max", 3, "User");
+        assert_eq!(call(&app, "POST", accept, Some(MAX), "").await.0, StatusCode::OK, "the offer still stood");
+        assert_eq!(read("max", 3).await, Ok(Level::Owner));
+    }
+
     /// The owner withdraws until it is accepted; a second start replaces the first; an agent starts and
     /// accepts nothing, also with its person's token and the header that says it is an agent.
     #[tokio::test]
@@ -1696,7 +1721,7 @@ mod tests {
     async fn a_report_that_cannot_limit_anyone_needs_no_setting() {
         use mek_settings::{
             Stored,
-            store::{Entry, StoreError, Write},
+            store::{Claim, Entry, Holder, StoreError, Write},
         };
         struct Broken;
         impl settings_store::Store for Broken {
@@ -1707,6 +1732,21 @@ mod tests {
                 Box::pin(async { Err(StoreError::Store("down".into())) })
             }
             fn log<'a>(&'a self, _: &'a Scope, _: usize) -> mek_core::cache::BoxFut<'a, Result<Vec<Entry>, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+            fn holder<'a>(&'a self, _: &'a Claim) -> mek_core::cache::BoxFut<'a, Result<Holder, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+            fn claim<'a>(&'a self, _: &'a Claim, _: u64) -> mek_core::cache::BoxFut<'a, Result<u64, StoreError>> {
+                Box::pin(async { Err(StoreError::Store("down".into())) })
+            }
+            fn release<'a>(
+                &'a self,
+                _: &'a Claim,
+                _: u64,
+                _: &'a settings_store::Actor,
+                _: u64,
+            ) -> mek_core::cache::BoxFut<'a, Result<Option<Entry>, StoreError>> {
                 Box::pin(async { Err(StoreError::Store("down".into())) })
             }
         }

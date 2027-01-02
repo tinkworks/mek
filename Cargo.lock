@@ -1684,6 +1684,7 @@ name = "mek-machines"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "http",
  "mek-client",
  "mek-core",
@@ -1734,6 +1735,7 @@ dependencies = [
  "base64",
  "bytes",
  "erk-scan",
+ "flate2",
  "futures-util",
  "http",
  "hyper",

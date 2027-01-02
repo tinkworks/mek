@@ -97,13 +97,12 @@ pub fn mek_server(around: &dyn Surroundings) -> Result<String, Error> {
 /// can't be read as a host is refused too.
 pub(crate) fn mek_url(url: &str, source: &str) -> Result<String, Error> {
     let not_mek = || Error::Usage(format!("{source} isn't mek's server: write https://HOST, or http:// for one on this machine"));
-    let url = crate::daemon::server_url(url).map_err(|_| not_mek())?;
-    let (host, _) = endpoint(&url).ok_or_else(not_mek)?;
+    let (host, _) = endpoint(url).ok_or_else(not_mek)?;
     let github = ["github.com", "ghe.com"].iter().any(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
     if github {
         return Err(Error::Usage(format!("{source} is GitHub's, not mek's server: mek's token never goes to GitHub")));
     }
-    Ok(url)
+    crate::daemon::server_url(url).map_err(|_| not_mek())
 }
 
 /// Where a URL goes: its host, lowercase and without a final dot, and its port, the scheme's if none is
@@ -300,7 +299,7 @@ fn remote(remotes: &[(String, String)]) -> Option<(Host, Repository)> {
 }
 
 /// Reads a remote's URL, in any form git takes. One with a password in it isn't shown anywhere.
-fn from_url(url: &str) -> Option<(Host, Repository)> {
+pub(crate) fn from_url(url: &str) -> Option<(Host, Repository)> {
     let (authority, path, web) = if let Some((scheme, rest)) = url.split_once("://") {
         let (authority, path) = rest.split_once('/')?;
         (authority, path, matches!(scheme, "https" | "http"))

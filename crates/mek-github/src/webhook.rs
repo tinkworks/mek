@@ -1,6 +1,7 @@
 //! What GitHub sends, and who may send it. The endpoint is public, so a stranger's request gets no
 //! further than [`Receiver::receive`]'s first line.
 
+use crate::group::queues::{Candidate, Event, MergeQueue};
 use crate::queue::{GroupJob, Job, Kind, PullJob, Queue, RunEvent};
 use crate::rerun::{self, Remembered, RerunJob};
 use crate::settings::Repository;
@@ -8,7 +9,7 @@ use crate::time;
 use mek_core::clock::SharedClock;
 use mek_github_app::WebhookSecret;
 use mek_runs::{Commit, RunConclusion, RunStatus};
-use mek_settings::trust::Account;
+use mek_settings::trust::{Account, AccountStore};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -42,9 +43,9 @@ pub enum Answer {
 struct PullRequest {
     action: String,
     number: u64,
-    /// The pull request's own fields, of which mek uses only `updated_at`: GitHub's timestamp for
-    /// the update that fired the event (the push, open, reopen or edit). `None` when the delivery
-    /// has no `pull_request` object: the event still works, just with no push time.
+    /// The pull request's own fields, of which mek uses `updated_at`, GitHub's timestamp for the update
+    /// that fired the event (the push, open, reopen or edit), and what tells a merge queue's candidate.
+    /// `None` when the delivery has no `pull_request` object: the event still works, just with no push time.
     #[serde(default, rename = "pull_request")]
     update: Option<PullRequestUpdate>,
     repository: EventRepository,
@@ -55,6 +56,36 @@ struct PullRequest {
 struct PullRequestUpdate {
     #[serde(default)]
     updated_at: Option<String>,
+    /// Who opened it.
+    #[serde(default)]
+    user: Option<Actor>,
+    #[serde(default)]
+    head: Option<End>,
+    #[serde(default)]
+    base: Option<End>,
+}
+
+/// Who did something, as GitHub shows an account in an event.
+#[derive(Deserialize)]
+struct Actor {
+    #[serde(default)]
+    login: String,
+    /// `User`, `Bot` or `Organization`.
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+/// The branch a pull request is from or for.
+#[derive(Deserialize)]
+struct End {
+    #[serde(default)]
+    sha: String,
+    /// Its name, without `refs/heads/`.
+    #[serde(default, rename = "ref")]
+    branch: String,
+    /// `None` when the repository is gone.
+    #[serde(default)]
+    repo: Option<EventRepository>,
 }
 
 /// The part of a `workflow_run` event mek uses: the run, and as which installation to record it.
@@ -73,6 +104,9 @@ struct WorkflowRun {
     event: String,
     /// The workflow's file: only [`CI_WORKFLOW`]'s runs are main's verdicts.
     path: String,
+    /// The run's name: one the bisect started says so (`bisect::title`).
+    #[serde(default)]
+    display_title: String,
     head_branch: String,
     head_sha: String,
     #[serde(default)]
@@ -126,6 +160,11 @@ struct PushEvent {
     /// The commit it moved to.
     #[serde(default)]
     after: Option<String>,
+    #[serde(default)]
+    sender: Option<Actor>,
+    /// The commit it moved to; `None` when the ref was deleted.
+    #[serde(default)]
+    head_commit: Option<HeadCommit>,
     repository: EventRepository,
     installation: Installation,
 }
@@ -182,6 +221,8 @@ pub struct Receiver {
     pub(crate) secret: WebhookSecret,
     pub(crate) repositories: Vec<Repository>,
     pub(crate) queue: Arc<Queue>,
+    /// The merge queues whose candidates mek judges.
+    pub(crate) queues: Vec<Arc<dyn MergeQueue>>,
     pub(crate) clock: SharedClock,
     /// The App's own number: another App's checks aren't mek's to run again.
     pub(crate) app_id: u64,
@@ -201,9 +242,10 @@ pub struct Receiver {
 /// which is harmless: a delivery again finds the owner and is kept.
 pub(crate) const FOUNDING_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 
-/// The trust store that records first owners, and a way to wait that tests can make instant.
+/// The trust store that records first owners, as a delivery may use it (by account, never by login alone), and a way to
+/// wait that tests can make instant.
 pub(crate) struct Founding {
-    pub(crate) store: Arc<dyn mek_settings::trust::Store>,
+    pub(crate) store: Arc<dyn AccountStore>,
     pub(crate) pause: Box<dyn Fn(std::time::Duration) -> mek_core::cache::BoxFut<'static, ()> + Send + Sync>,
 }
 
@@ -230,7 +272,7 @@ impl Receiver {
     /// Records installations' first owners in `store` (docs/platform.md, "Trust ladder"). `sleeper` times
     /// the limit on the store (4 seconds): the tokio timer in production, a fake in tests.
     #[must_use]
-    pub fn with_founding(mut self, store: Arc<dyn mek_settings::trust::Store>, sleeper: impl mek_core::retry::Sleeper + 'static) -> Self {
+    pub fn with_founding(mut self, store: Arc<dyn AccountStore>, sleeper: impl mek_core::retry::Sleeper + 'static) -> Self {
         let sleeper = Arc::new(sleeper);
         let pause = move |d| -> mek_core::cache::BoxFut<'static, ()> {
             let sleeper = sleeper.clone();
@@ -366,12 +408,14 @@ impl Receiver {
         // From here on the name is the one in mek's settings, not the one that was sent.
         let Some(repository) = self.repositories.iter().find(|r| r.is(&event.repository.full_name)) else { return Answer::Ignored };
         let receipt = time::unix_ms(&*self.clock);
-        let push_time = event.update.and_then(|update| update.updated_at).as_deref().and_then(time::rfc3339_ms);
-        let job = Job {
-            repository: repository.clone(),
-            kind: Kind::Pull(PullJob { number: event.number, push_time, receipt }),
-            installation: event.installation.id,
-        };
+        let push_time = event.update.as_ref().and_then(|update| update.updated_at.as_deref()).and_then(time::rfc3339_ms);
+        // A candidate is judged as one, not as a pull request too: both would answer on the one commit.
+        let kind = event.update.as_ref().and_then(|update| self.bot_pull(repository, update, push_time)).unwrap_or(Kind::Pull(PullJob {
+            number: event.number,
+            push_time,
+            receipt,
+        }));
+        let job = Job { repository: repository.clone(), kind, installation: event.installation.id };
         if self.queue.push(job) { Answer::Queued } else { Answer::Busy }
     }
 
@@ -382,9 +426,17 @@ impl Receiver {
         // Only a run a push started covers main's merges. A run the bisect started (`workflow_dispatch`)
         // is also on the default branch, at its newest commit, but tests an older merge: recorded, it
         // would pass for main's newest commit, and its `requested` would replace a waiting push run.
-        if event.workflow_run.event != "push" || event.workflow_run.path != CI_WORKFLOW {
-            return Answer::Ignored;
-        }
+        // The end of one the bisect started is its next step, never recorded; the name is a hint that the
+        // worker checks with GitHub.
+        let bisects = match event.workflow_run.event.as_str() {
+            _ if event.workflow_run.path != CI_WORKFLOW => return Answer::Ignored,
+            "push" => None,
+            "workflow_dispatch" if status == RunStatus::Completed => match crate::bisect::title(&event.workflow_run.display_title) {
+                Some(title) => Some(title.red),
+                None => return Answer::Ignored,
+            },
+            _ => return Answer::Ignored,
+        };
         let conclusion = match event.workflow_run.conclusion.as_deref() {
             None => None,
             Some(text) => match RunConclusion::parse(text) {
@@ -401,6 +453,7 @@ impl Receiver {
             status,
             conclusion,
             attempt: event.workflow_run.run_attempt,
+            bisects,
         };
         let job = Job { repository: repository.clone(), kind: Kind::Run(run), installation: event.installation.id };
         if self.queue.push(job) { Answer::Queued } else { Answer::Busy }
@@ -414,22 +467,58 @@ impl Receiver {
         let group = event.merge_group;
         let (Some(head), Some(base)) = (Commit::new(&group.head_sha), Commit::new(&group.base_sha)) else { return Answer::Malformed };
         let Some(repository) = self.repositories.iter().find(|r| r.is(&event.repository.full_name)) else { return Answer::Ignored };
-        let receipt = time::unix_ms(&*self.clock);
         let made = group.head_commit.and_then(|commit| commit.timestamp).as_deref().and_then(time::rfc3339_ms);
-        let kind = Kind::Group(GroupJob { head, head_ref: group.head_ref, base, base_ref: group.base_ref, made, receipt });
+        let asked = Event::Group(Candidate { head, head_ref: group.head_ref, base: Some(base), base_ref: group.base_ref, made });
+        let Some(kind) = self.candidate(&asked) else { return Answer::Ignored };
         let job = Job { repository: repository.clone(), kind, installation: event.installation.id };
         if self.queue.push(job) { Answer::Queued } else { Answer::Busy }
+    }
+
+    /// The job for a delivery that is about a merge queue's candidate, if one of the queues says so.
+    fn candidate(&self, event: &Event<'_>) -> Option<Kind> {
+        self.queues.iter().find_map(|queue| {
+            let candidate = queue.recognize(event)?;
+            Some(Kind::Group(GroupJob { queue: queue.clone(), candidate, receipt: time::unix_ms(&*self.clock) }))
+        })
+    }
+
+    /// [`Receiver::candidate`] for a pull request, if a bot opened it from a branch of `repository` itself.
+    fn bot_pull(&self, repository: &Repository, update: &PullRequestUpdate, made: Option<i64>) -> Option<Kind> {
+        let author = update.user.as_ref().filter(|user| user.kind == "Bot")?;
+        let (head, base) = (update.head.as_ref()?, update.base.as_ref()?);
+        if !head.repo.as_ref().is_some_and(|from| repository.is(&from.full_name)) {
+            return None;
+        }
+        let (head_ref, base_ref) = (format!("refs/heads/{}", head.branch), format!("refs/heads/{}", base.branch));
+        let head = Commit::new(&head.sha)?;
+        self.candidate(&Event::BotPull { author: &author.login, head: &head, head_ref: &head_ref, base_ref: &base_ref, made })
+    }
+
+    /// [`Receiver::candidate`] for a push that moved a branch other than the `default` one (as `refs/heads/<name>`) to a
+    /// commit. An event that doesn't say which is the default is no candidate's.
+    fn pushed_candidate(&self, event: &PushEvent, default: Option<&str>) -> Option<Kind> {
+        let branch = event.pushed.as_deref().filter(|name| name.starts_with("refs/heads/"))?;
+        if default.is_none_or(|default| default == branch) {
+            return None;
+        }
+        // A deleted branch moves to no commit: all zeros.
+        let after = event.after.as_deref().filter(|after| after.bytes().any(|b| b != b'0')).and_then(Commit::new)?;
+        let sender = event.sender.as_ref().map(|sender| sender.login.as_str());
+        let made = event.head_commit.as_ref().and_then(|commit| commit.timestamp.as_deref()).and_then(time::rfc3339_ms);
+        self.candidate(&Event::Push { branch, after: &after, sender, made })
     }
 
     /// A push to any ref: the mirror fetches every ref as it is then, so the event says only which repository. A push
     /// to the default branch, as the event names it, also asks for the run of the jobs that write what pull
     /// requests read ([`Kind::Push`]); the worker asks GitHub which branch is the default and what its newest
-    /// commit is, so a delivery that lies makes mek look, never run something else.
+    /// commit is, so a delivery that lies makes mek look, never run something else. A push to another branch can be a
+    /// merge queue's candidate.
     fn receive_push(&self, body: &[u8]) -> Answer {
         let Ok(event) = serde_json::from_slice::<PushEvent>(body) else { return Answer::Malformed };
         let Some(repository) = self.repositories.iter().find(|r| r.is(&event.repository.full_name)) else { return Answer::Ignored };
         let job = |kind| Job { repository: repository.clone(), kind, installation: event.installation.id };
         let default = event.repository.default_branch.as_deref().map(|branch| format!("refs/heads/{branch}"));
+        let candidate = self.pushed_candidate(&event, default.as_deref());
         if let (Some(name), Some(reference), Some(after)) =
             (mek_git::Name::parse(&repository.to_string()), event.pushed.clone(), event.after)
         {
@@ -440,6 +529,9 @@ impl Receiver {
         let mut queued = self.queue.push(job(Kind::Mirror));
         if default.is_some() && default == event.pushed {
             queued &= self.queue.push(job(Kind::Push));
+        }
+        if let Some(candidate) = candidate {
+            queued &= self.queue.push(job(candidate));
         }
         if queued { Answer::Queued } else { Answer::Busy }
     }
@@ -478,8 +570,7 @@ mod tests {
     use crate::fake::{self, REPOSITORY, delivery, group_delivery, run_delivery, sha, sign};
     use mek_core::cache::BoxFut;
     use mek_settings::action::Entry;
-    use mek_settings::action::{Name, Principal};
-    use mek_settings::trust::{Accepted, Account, Bind, ChangeError, Ladder, Level, StoreError, Transfer};
+    use mek_settings::trust::{Account, ChangeError, Level};
     use serde_json::json;
 
     fn receiver() -> Receiver {
@@ -510,49 +601,12 @@ mod tests {
         fails: bool,
     }
 
-    impl mek_settings::trust::Store for Stuck {
-        fn level<'a>(&'a self, _: &'a Name, _: &'a Name) -> BoxFut<'a, Result<Level, StoreError>> {
-            unimplemented!("not used")
-        }
-        fn members<'a>(&'a self, _: &'a Name) -> BoxFut<'a, Result<Vec<(Name, Level)>, StoreError>> {
-            unimplemented!("not used")
-        }
+    impl AccountStore for Stuck {
         fn level_of_account<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<Level, ChangeError>> {
             unimplemented!("not used")
         }
         fn found<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<Entry, ChangeError>> {
             if self.fails { Box::pin(async { Err(ChangeError::Store("down".to_owned())) }) } else { Box::pin(std::future::pending()) }
-        }
-        fn change_as<'a>(
-            &'a self,
-            _: &'a Name,
-            _: &'a Principal,
-            _: &'a Name,
-            _: Level,
-            _: Option<Bind>,
-        ) -> BoxFut<'a, Result<Entry, ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn ladders(&self) -> BoxFut<'_, Result<Vec<Ladder>, StoreError>> {
-            unimplemented!("not used")
-        }
-        fn bind_owner<'a>(&'a self, _: &'a Account, _: &'a Account) -> BoxFut<'a, Result<(), ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn undo<'a>(&'a self, _: &'a Name, _: &'a Principal, _: u64) -> BoxFut<'a, Result<Entry, ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn transfer<'a>(&'a self, _: &'a Name) -> BoxFut<'a, Result<Option<Transfer>, StoreError>> {
-            unimplemented!("not used")
-        }
-        fn start_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal, _: &'a Name) -> BoxFut<'a, Result<Entry, ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn withdraw_transfer<'a>(&'a self, _: &'a Name, _: &'a Principal) -> BoxFut<'a, Result<Entry, ChangeError>> {
-            unimplemented!("not used")
-        }
-        fn accept_transfer_as<'a>(&'a self, _: &'a Name, _: &'a Principal, _: Option<Bind>) -> BoxFut<'a, Result<Accepted, ChangeError>> {
-            unimplemented!("not used")
         }
     }
 

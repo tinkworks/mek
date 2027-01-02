@@ -6,7 +6,8 @@
 //! - **Asking for a reset** answers the same whether or not the address has an account: the lookup and
 //!   the mail happen after the answer, and mail to one address is limited
 //!   ([`Policy::mail_per_address`](crate::Policy::mail_per_address)) whoever asks.
-//! - **A reset** sets the password, signs every device out, and counts as verifying the address, since
+//! - **A reset** sets the password, signs every device out, ends sign-ins under way, removes the passkeys added before
+//!   the address was verified, and counts as verifying the address, since
 //!   the link came to it. It doesn't sign anyone in: with two-factor on, the next sign-in still asks for
 //!   a code, so a mailbox alone never opens an account that has it. The owner is told by mail.
 #![deny(clippy::arithmetic_side_effects)]
@@ -14,7 +15,7 @@
 use crate::address::Email;
 use crate::password;
 use crate::service::{Accounts, Post, Refused};
-use crate::store::{MailToken, Purpose, Store};
+use crate::store::{Account, EventKind, MailToken, Purpose, Store};
 use crate::token::Token;
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,26 +76,38 @@ impl Accounts {
         Ok(())
     }
 
-    /// Sets a new password with a reset link, and signs every device out. A password the rule refuses
+    /// Sets a new password with a reset link, and signs every device out ([`Store::reset`]). A password mek refuses
     /// keeps the link for another try.
     pub async fn reset(&self, link: &str, new_password: &str) -> Result<(), Refused> {
-        let kept = self.take_link(link, Purpose::Reset, self.policy.reset_life).await?;
-        let Some(account) = self.store.by_id(&kept.account).await? else { return Err(Refused::Link) };
-        if let Err(weak) = password::check(new_password, &account.email) {
-            self.store.mail_token(&kept).await?;
-            return Err(weak.into());
+        let Some(token) = Token::presented(link) else { return Err(Refused::Link) };
+        // Left where it is until the reset takes it, so nothing that goes wrong before loses it.
+        let Some(kept) = self.store.find_mail_token(&token.digest(), Purpose::Reset).await? else { return Err(Refused::Link) };
+        if self.since_ms(kept.created_ms) > self.policy.reset_life {
+            return Err(Refused::Link);
         }
+        let Some(account) = self.store.by_id(&kept.account).await? else { return Err(Refused::Link) };
+        self.may_reset_to(&account, new_password).await?;
         let (cost, typed) = (self.policy.cost, new_password.to_owned());
         let hash = self.off_workers(move || password::hash_with(cost, &typed)).await?.map_err(failed)?;
-        self.store.set_password(&account.id, &hash).await?;
-        self.store.end_all(&account.id, None).await?;
-        self.store.set_verified(&account.id, self.now_ms()).await?;
-        self.store.drop_mail_tokens(&account.id, Purpose::Reset).await?;
+        let reset = self.store.reset(&account.id, &hash, &kept.digest, self.now_ms()).await?;
+        let Some(passkeys) = reset else { return Err(Refused::Link) };
         self.sign_in_address.give_back(account.email.as_str());
-        self.notify(|l| l.password_changed(&account.email));
-        self.record(&account.id, crate::store::EventKind::PasswordChanged, None, None).await;
+        self.notify(|l| l.password_changed(&account.email, passkeys));
+        self.record(&account.id, EventKind::PasswordChanged, None, None).await;
+        if passkeys > 0 {
+            self.record(&account.id, EventKind::PasskeyRemoved, None, None).await;
+        }
         tracing::info!(account = %account.id, "password reset");
         Ok(())
+    }
+
+    /// Whether `new_password` may be the account's: the rule, then known breaches, a few asked a minute.
+    async fn may_reset_to(&self, account: &Account, new_password: &str) -> Result<(), Refused> {
+        password::check(new_password, &account.email)?;
+        if self.breaches.is_some() {
+            self.reset_account.take(&account.id).map_err(Refused::Slow)?;
+        }
+        self.not_breached(new_password).await
     }
 }
 
@@ -109,10 +122,11 @@ async fn mail_reset(store: Arc<dyn Store>, post: &Post, email: &Email, now: u64,
 
 #[cfg(test)]
 mod tests {
+    use crate::address::Email;
     use crate::mail::{Mail, Outbox};
-    use crate::password::Cost;
+    use crate::password::{Cost, Weak};
     use crate::service::{Accounts, Policy, Refused, SignIn};
-    use crate::store::MemStore;
+    use crate::store::{EventKind, MemStore, Passkey};
     use mek_core::clock::Fake;
     use std::sync::Arc;
     use std::time::Duration;
@@ -224,6 +238,42 @@ mod tests {
         let sent = mail(&outbox).await;
         assert_eq!(sent.len(), 1);
         assert!(sent[0].subject.contains("password was changed"), "{}", sent[0].subject);
+    }
+
+    /// The link survives a breached password, and the tries are limited.
+    #[tokio::test]
+    async fn a_reset_refuses_a_breached_password_and_keeps_the_link() {
+        let (a, outbox, clock) = accounts();
+        let a = a.with_breaches(Arc::new(crate::breach::tests::Fake::new(&[NEW])));
+        a.sign_up("ada@example.com", PASSWORD, NET).await.expect("sign up");
+        a.reset_start("ada@example.com", NET).expect("asked");
+        let token = link(mail(&outbox).await.last().expect("a reset link"));
+        for _ in 0..10 {
+            assert_eq!(a.reset(&token, NEW).await, Err(Refused::Weak(Weak::Breached)));
+        }
+        assert!(matches!(a.reset(&token, "yet another password").await, Err(Refused::Slow(_))));
+        clock.advance(Duration::from_mins(1));
+        a.reset(&token, "yet another password").await.expect("the link still works");
+    }
+
+    /// The owner hears of it, and the log shows it.
+    #[tokio::test]
+    async fn a_reset_removes_passkeys_from_before_the_address_was_verified() {
+        let (a, outbox, _) = accounts();
+        a.sign_up("ada@example.com", PASSWORD, NET).await.expect("sign up");
+        let email = Email::parse("ada@example.com").expect("an address");
+        let account = a.store.by_email(&email).await.expect("read").expect("there").id;
+        let key = crate::webauthn::PublicKey::Ed25519(vec![7; 32]);
+        let passkey =
+            Passkey { id: "cred".into(), account: account.clone(), key, counter: 0, name: "laptop".into(), created_ms: 0, used_ms: None };
+        a.store.add_passkey(&passkey, 0).await.expect("add");
+        a.reset_start("ada@example.com", NET).expect("asked");
+        a.reset(&link(mail(&outbox).await.last().expect("a reset link")), NEW).await.expect("reset");
+        assert_eq!(a.store.passkeys(&account).await.expect("list"), []);
+        let sent = mail(&outbox).await;
+        assert!(sent[0].text.contains("passkeys"), "{}", sent[0].text);
+        let kinds: Vec<_> = a.store.events(&account, 10).await.expect("events").iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [EventKind::PasskeyRemoved, EventKind::PasswordChanged]);
     }
 
     #[tokio::test]

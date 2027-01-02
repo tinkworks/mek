@@ -816,7 +816,7 @@ fn question(confirm: &Confirm, off: bool, p: &Pal) -> El {
     let main = if base == "main" { " The base is main." } else { "" };
     let (question, yes) = match what {
         Asked::Land(layers) => {
-            let heads: Vec<String> = layers.iter().map(|l| format!("#{} at {}", l.number, short(&l.head))).collect();
+            let heads: Vec<String> = layers.iter().map(|l| format!("gh-{} at {}", l.number, short(&l.head))).collect();
             (
                 format!(
                     "Land {} of {repo} on {base}, squashed, in that order? If one doesn't land, those before it stay landed.{main}",
@@ -827,16 +827,16 @@ fn question(confirm: &Confirm, off: bool, p: &Pal) -> El {
         }
         Asked::Merge(head, method) => (
             format!(
-                "Merge pull request #{number} of {repo} into {base}, by {}? GitHub merges head {} or nothing.{main}",
+                "Merge pull request gh-{number} of {repo} into {base}, by {}? GitHub merges head {} or nothing.{main}",
                 method_name(*method),
                 short(head)
             ),
             // The question names the branch; a button can't wrap a long one, so it says only `main`.
-            format!("Yes, merge #{number}{}", if base == "main" { " into main" } else { "" }),
+            format!("Yes, merge gh-{number}{}", if base == "main" { " into main" } else { "" }),
         ),
         Asked::Close => (
-            format!("Close pull request #{number} of {repo}, which is into {base}, without merging it?{main}"),
-            format!("Yes, close #{number}"),
+            format!("Close pull request gh-{number} of {repo}, which is into {base}, without merging it?{main}"),
+            format!("Yes, close gh-{number}"),
         ),
     };
     let cancel = button("real-cancel", "Cancel", Btn::Secondary, false, p, on_real(Real::cancel));

@@ -266,6 +266,24 @@ impl Inner {
         }
     }
 
+    fn end_others(&mut self, boot: Boot, name: &str, scope: Scope, current: Option<&Commit>, why: &str, now: Option<i64>) -> Vec<RunId> {
+        let left = |row: &&mut Row| {
+            let about = &row.run.about;
+            let its = about.repository.name.eq_ignore_ascii_case(name) && about.scope == scope;
+            row.run.outcome.is_none() && row.epoch <= boot.0 && its && current != Some(&about.files)
+        };
+        let end = |row: &mut Row| {
+            for entry in &mut row.jobs {
+                entry.job.answer.get_or_insert_with(|| Answer::cancelled_for(why));
+                entry.answered(now);
+            }
+            (row.run.outcome, row.run.summary) = (Some(Outcome::Cancelled), Some(shown(why)));
+            (row.epoch, row.times.ended_ms) = (boot.0, now);
+            row.run.id
+        };
+        self.runs.values_mut().filter(left).map(end).collect()
+    }
+
     fn take_back(&mut self, id: JobId) -> Result<Vec<RunId>, Error> {
         let passed = |job: &&Job| job.id == id && job.answer.as_ref().is_some_and(|a| a.outcome == Outcome::Passed);
         let job =
@@ -431,6 +449,17 @@ impl Store for MemStore {
         ready(self.inner().end(held, ending, summary, self.now()))
     }
 
+    fn end_others<'a>(
+        &'a self,
+        boot: Boot,
+        name: &'a str,
+        scope: Scope,
+        current: Option<&'a Commit>,
+        why: &'a str,
+    ) -> BoxFut<'a, Result<Vec<RunId>, Error>> {
+        ready(Ok(self.inner().end_others(boot, name, scope, current, why, self.now())))
+    }
+
     fn note_started<'a>(&'a self, held: Held, job: JobId, attempt: i16, note: &'a str) -> BoxFut<'a, Result<String, Error>> {
         ready(self.inner().note_started(held, job, attempt, note))
     }
@@ -454,7 +483,12 @@ impl Store for MemStore {
 
     fn runs_of<'a>(&'a self, jobs: &'a [JobId]) -> BoxFut<'a, Result<BTreeMap<JobId, RunOf>, Error>> {
         let inner = self.inner();
-        let of = |row: &Row| RunOf { run: row.run.id, open: row.run.outcome.is_none(), ended_ms: row.times.ended_ms };
+        let of = |row: &Row| RunOf {
+            run: row.run.id,
+            main: row.run.about.scope == Scope::Main,
+            open: row.run.outcome.is_none(),
+            ended_ms: row.times.ended_ms,
+        };
         let found = inner.runs.values().flat_map(|row| row.jobs.iter().map(move |e| (e.job.id, of(row))));
         ready(Ok(found.filter(|(id, _)| jobs.contains(id)).collect()))
     }

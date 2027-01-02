@@ -1,11 +1,12 @@
 //! The pull requests waiting to be looked at, in memory: a restart loses them (docs/hosting.md).
 
+use crate::group::queues::{Candidate, MergeQueue};
 use crate::rerun::RerunJob;
 use crate::settings::Repository;
 use mek_core::clock::lock;
 use mek_runs::{Commit, RunConclusion, RunStatus};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 /// More than this many waiting deliveries are refused, and GitHub shows those deliveries as failed.
@@ -37,7 +38,7 @@ pub(crate) enum Kind {
     Pull(PullJob),
     /// A run of the repository's default branch.
     Run(RunEvent),
-    /// A group of GitHub's merge queue, to be judged before it lands.
+    /// A candidate of a merge queue, GitHub's or another, to be judged before it lands.
     Group(GroupJob),
     /// Something was pushed: bring the repository's git mirror up to date (#51). One waiting is enough,
     /// since the fetch takes every ref as it is then.
@@ -48,24 +49,17 @@ pub(crate) enum Kind {
     Push,
     /// Someone pressed "Re-run" on a check of mek's.
     Rerun(RerunJob),
+    /// A worktree's files that aren't pushed (#45). Two are the same when they are of one worktree, and the newer one
+    /// takes the place of one that waits.
+    Unpushed(crate::unpushed::UnpushedJob),
 }
 
-/// A `merge_group` delivery's group: the commit to judge, and what the queue says it was made on. Both are
-/// checked with GitHub before anything is judged: the delivery is a hint.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a merge queue wants judged, checked with GitHub before anything is: the delivery is a hint.
+#[derive(Clone, Debug)]
 pub(crate) struct GroupJob {
-    /// The group's commit, which gets the checks: the queue's base with each pull request of the group merged.
-    pub(crate) head: Commit,
-    /// The queue's branch for the group, as the delivery names it. A name anyone with push access can give a branch:
-    /// only a hint for which pull request to ask GitHub about ([`crate::group`]).
-    pub(crate) head_ref: String,
-    /// The queue's base, which can be several commits behind `head`.
-    pub(crate) base: Commit,
-    /// The branch the queue lands on, as `refs/heads/<name>`.
-    pub(crate) base_ref: String,
-    /// When the queue made the group's commit (`merge_group.head_commit.timestamp`), milliseconds since the
-    /// Unix epoch, when the event had it.
-    pub(crate) made: Option<i64>,
+    /// The queue that recognized the delivery.
+    pub(crate) queue: Arc<dyn MergeQueue>,
+    pub(crate) candidate: Candidate,
     /// When mek accepted the delivery, milliseconds since the Unix epoch.
     pub(crate) receipt: i64,
 }
@@ -77,9 +71,13 @@ impl PartialEq for Kind {
         match (self, other) {
             (Kind::Pull(a), Kind::Pull(b)) => a.number == b.number,
             (Kind::Run(a), Kind::Run(b)) => a == b,
-            (Kind::Group(a), Kind::Group(b)) => (&a.head, &a.base, &a.base_ref) == (&b.head, &b.base, &b.base_ref),
+            (Kind::Group(a), Kind::Group(b)) => {
+                let (a, b) = (&a.candidate, &b.candidate);
+                (&a.head, &a.base, &a.base_ref) == (&b.head, &b.base, &b.base_ref)
+            }
             (Kind::Mirror, Kind::Mirror) | (Kind::Push, Kind::Push) => true,
             (Kind::Rerun(a), Kind::Rerun(b)) => a == b,
+            (Kind::Unpushed(a), Kind::Unpushed(b)) => a.worktree == b.worktree,
             _ => false,
         }
     }
@@ -96,6 +94,8 @@ pub(crate) struct RunEvent {
     pub(crate) status: RunStatus,
     pub(crate) conclusion: Option<RunConclusion>,
     pub(crate) attempt: i32,
+    /// The red run a test of the bisect was for, as the run's name says: then it isn't one of main's (#40).
+    pub(crate) bisects: Option<u64>,
 }
 
 #[derive(Default)]
@@ -119,7 +119,12 @@ impl Queue {
         if waiting.closed {
             return false;
         }
-        if !waiting.jobs.contains(&job) {
+        if let Some(at) = waiting.jobs.iter().position(|other| *other == job) {
+            // The others read the newest state when they are looked at; this one carries its files.
+            if let (Kind::Unpushed(_), Some(older)) = (&job.kind, waiting.jobs.get_mut(at)) {
+                *older = job;
+            }
+        } else {
             if waiting.jobs.len() >= MAX_WAITING {
                 return false;
             }
@@ -222,6 +227,7 @@ mod tests {
                 status: RunStatus::Requested,
                 conclusion: None,
                 attempt: 1,
+                bisects: None,
             }
         }
 
@@ -230,11 +236,14 @@ mod tests {
                 0 => Kind::Pull(PullJob { number: id, push_time: None, receipt: 0 }),
                 1 => Kind::Run(run_event(id)),
                 _ => Kind::Group(GroupJob {
-                    head: Commit::new(&format!("{id:040x}")).expect("a commit"),
-                    head_ref: String::new(),
-                    base: Commit::new(&format!("{:040x}", 0)).expect("a commit"),
-                    base_ref: "refs/heads/trunk".to_owned(),
-                    made: None,
+                    queue: Arc::new(crate::group::fake::FakeQueue::default()),
+                    candidate: Candidate {
+                        head: Commit::new(&format!("{id:040x}")).expect("a commit"),
+                        head_ref: String::new(),
+                        base: Commit::new(&format!("{:040x}", 0)),
+                        base_ref: "refs/heads/trunk".to_owned(),
+                        made: None,
+                    },
                     receipt: 0,
                 }),
             };
@@ -245,10 +254,11 @@ mod tests {
             match &job.kind {
                 Kind::Pull(pull) => (0, pull.number),
                 Kind::Run(run) => (1, run.run),
-                Kind::Group(group) => (2, u64::from_str_radix(group.head.as_str(), 16).expect("made from a number")),
+                Kind::Group(group) => (2, u64::from_str_radix(group.candidate.head.as_str(), 16).expect("made from a number")),
                 Kind::Mirror => (3, 0),
                 Kind::Push => (4, 0),
                 Kind::Rerun(_) => (5, 0),
+                Kind::Unpushed(_) => (6, 0),
             }
         }
 

@@ -7,6 +7,7 @@
 //! argv is `mek tool …`, mek's own code in the machine's image (`apps/mek/src/cmd/tool.rs`), never a script of
 //! the repository's.
 
+use mek_machines::slots::MOUNT;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -43,6 +44,7 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("lint", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace", "xwin"]),
     ("pythonLint", &["tools", "workspace"]),
     ("pythonTest", &["paths"]),
+    ("releaseCheck", &["checks", "env", "features", "noDefaultFeatures", "package", "profile", "workspace"]),
     ("rustdoc", &["cfg", "env", "features", "noDefaultFeatures", "packages", "profile", "runs", "target", "workspace"]),
     ("shellLint", &["tools"]),
     ("shellTest", &["exclude", "excludeFile", "firstFile", "paths"]),
@@ -93,6 +95,10 @@ pub(crate) const TARGETS: &[&str] =
 /// this target compiles no C ([`Options::xwin`]).
 const XWIN: &str = "x86_64-pc-windows-msvc";
 
+/// What cargo-xwin downloads the libraries for: [`XWIN`]'s processor alone. Its default is ARM64's too, which no target here
+/// builds for. A cache that holds both still serves: cargo-xwin downloads only when one it is asked for is missing.
+const XWIN_ARCH: &str = "x86_64";
+
 /// What cargo-xwin keeps of the MSVC CRT and Windows SDK, relative to the job's home: `cargo xwin cache xwin` took
 /// 1,064 s of a 20-minute Windows lint on a machine without it (simee, 2026-12-19), so it goes in the fetch phase's cache.
 const XWIN_CACHE: &str = ".cache/cargo-xwin";
@@ -102,6 +108,11 @@ const XWIN_CACHE: &str = ".cache/cargo-xwin";
 pub(crate) fn kept(prepare: &[Vec<String>]) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
     let xwin = words(&["cargo", "xwin", "cache", "xwin"]);
     prepare.contains(&xwin).then(|| (vec![XWIN_CACHE], vec![xwin]))
+}
+
+/// Whether `prepare` downloads the crates of the job's own workspace.
+pub(crate) fn fetches_crates(prepare: &[Vec<String>]) -> bool {
+    prepare.contains(&fetch_locked())
 }
 
 /// Where a partitioned test's archive is in the job's home: the build writes it, each runner reads it
@@ -122,6 +133,13 @@ pub(crate) struct Archived {
     pub run: Command,
     /// What the shares that may take one build have in common, as JSON: their build options and `n`.
     pub group: String,
+    /// Lists the tests the build made, as JSON, and compiles nothing.
+    pub list: Vec<String>,
+    /// Which share this call is, and of how many.
+    pub share: (u8, u8),
+    /// Whether it runs its share of every test that runs by default, so that main's times tell how to split them: with a
+    /// `filter` or `ignored`, nextest counts.
+    pub whole: bool,
 }
 
 /// `test`'s call as a build and a run, when it names a `partition` and says `archive: true` (a repository opts in: its
@@ -132,29 +150,39 @@ pub(crate) fn archived(function: &str, options: Option<&Map<String, Value>>) -> 
     let o = Options { function, fields };
     // Only for a repository that asks: its tests must not read the build machine's paths (see `ARCHIVE`).
     let asked = function == "test" && o.flag("archive")?;
-    let Some((_, n)) = o.share()?.filter(|_| asked) else { return Ok(None) };
+    let Some((m, n)) = o.share()?.filter(|_| asked) else { return Ok(None) };
     let whole = command(function, options)?;
     let mut build_env = BTreeMap::from([("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]);
     o.env(&mut build_env)?;
     o.incremental(&mut build_env)?;
     let home = format!("~/{ARCHIVE}");
     let mut argv = words(&["cargo", "nextest", "archive", "--locked", "--offline"]);
-    argv.extend(o.cargo_options(fields, "--cargo-profile")?);
+    let options = o.cargo_options(fields, "--cargo-profile")?;
+    argv.extend(options.clone());
     argv.extend(["--archive-file".to_owned(), home.clone()]);
+    let mut list = words(&["cargo", "nextest", "list", "--locked", "--offline"]);
+    list.extend(options);
+    list.extend(words(&["--message-format", "json"]));
     let build = Command { prepare: whole.prepare, argv, env: build_env, limit_secs: LIMIT_SECS };
     // The runners keep the call's environment but build nothing: nextest runs the archive's binaries, which
     // `--workspace-remap` points at the checkout for the files the tests read.
     let mut argv = words(&["cargo", "nextest", "run", "--no-fail-fast", "--archive-file"]);
-    // The archive's `target/` goes back where the build had it, in the source at the same path on an identical machine, so
-    // the paths compiled into the tests (`CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*`, `OUT_DIR`) lead to what they name.
-    argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned(), "--extract-to".to_owned(), ".".to_owned()]);
+    // The archive's `target/` goes back where the build had it, beside the source at the same path
+    // (`mek_machines::job::Handoff::root`), so the paths compiled into the tests (`CARGO_MANIFEST_DIR`,
+    // `CARGO_BIN_EXE_*`, `OUT_DIR`) lead to what they name.
+    argv.extend([home, "--workspace-remap".to_owned(), ".".to_owned(), "--extract-to".to_owned(), MOUNT.to_owned()]);
     argv.push("--extract-overwrite".to_owned());
     argv.extend(o.selection(fields)?);
+    // As a call with no archive is split: one share may run from the archive while another, which couldn't get it, builds
+    // for itself, and two ways to split one list would lose tests. A split by recorded time takes the place of both
+    // (`archive::Split`).
     argv.extend(o.partition()?);
     let run = Command { prepare: vec![rustup_show()], argv, env: whole.env, limit_secs: LIMIT_SECS };
     let shared: Map<String, Value> =
         fields.iter().filter(|(k, _)| ARCHIVE_OPTIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-    Ok(Some(Archived { build, run, group: serde_json::json!({"build": shared, "n": n}).to_string() }))
+    let group = serde_json::json!({"build": shared, "n": n}).to_string();
+    let whole = !fields.contains_key("filter") && !fields.contains_key("ignored");
+    Ok(Some(Archived { build, run, group, list, share: (m, n), whole }))
 }
 
 /// The tools `shellLint` runs, in order; `tools` picks some of them.
@@ -189,6 +217,10 @@ const MAX_CRATES: usize = 512;
 
 /// The most sets `clippy({ sets })` takes, and the options of one.
 const MAX_SETS: usize = 8;
+
+/// The most `checks` `releaseCheck` takes: each is a nextest run of its own.
+const MAX_CHECKS: usize = 16;
+
 const SET_OPTIONS: &[&str] =
     &["cfg", "env", "exhaustive", "features", "name", "noDefaultFeatures", "profile", "target", "workspace", "xwin"];
 
@@ -207,7 +239,7 @@ pub(crate) struct Command {
 /// the slot's `~/.cache` (also more room than a machine's 8 GB root file system, which an Android build outgrows).
 /// Only these take one. The rest (`format`, the shell and Python checks) run as fast on a clean machine, and would
 /// hold a slot a build could use.
-const WARM: &[&str] = &["bazel", "check", "clippy", "coverage", "docs", "features", "lint", "rustdoc", "test"];
+const WARM: &[&str] = &["bazel", "check", "clippy", "coverage", "docs", "features", "lint", "releaseCheck", "rustdoc", "test"];
 
 /// The functions whose commands read the repository's git (`git ls-files`, `git archive HEAD`): shell tests do, as
 /// simee's `scripts/test-repo-rules.sh` and `scripts/ci/test-job-scope.sh` do. Their machine, a slot or not, has a
@@ -447,6 +479,10 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
             o.incremental(&mut env)?;
             (cargo(), o.features()?, LIMIT_SECS)
         }
+        "releaseCheck" => {
+            o.env(&mut env)?;
+            (cargo(), o.release_check()?, LIMIT_SECS)
+        }
         "rustdoc" => {
             let (prepare, argv) = o.rustdoc()?;
             (prepare, argv, LIMIT_SECS)
@@ -503,6 +539,10 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
         }
         _ => return Err(format!("mek has no machine function {function:.100}")),
     };
+    // The download and every build read it: a build that asked for more than the download got would download again.
+    if kept(&prepare).is_some() {
+        env.insert("XWIN_ARCH".to_owned(), XWIN_ARCH.to_owned());
+    }
     Ok(Command { prepare, argv, env, limit_secs })
 }
 
@@ -532,7 +572,7 @@ fn words(w: &[&str]) -> Vec<String> {
 }
 
 /// A crate, feature or profile name: what cargo accepts, no more.
-fn plain_name(s: &str) -> bool {
+pub(crate) fn plain_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
@@ -784,6 +824,37 @@ impl Options<'_> {
             }
             argv.push("--run".to_owned());
             argv.push(Value::from(self.nextest(fields)?).to_string());
+        }
+        Ok(argv)
+    }
+
+    /// `releaseCheck`'s argv: the build's options as cargo and nextest both take them, the profile that the check's own
+    /// inherits, and each of `checks`. Without `checks` the build alone is checked; an empty list is refused, as it is
+    /// more likely a mistake than that.
+    fn release_check(&self) -> Result<Vec<String>, String> {
+        let package = match self.fields.get("package") {
+            Some(Value::String(p)) if plain_name(p) => p.clone(),
+            _ => return Err(self.refuse("`package` names the package whose binary is built")),
+        };
+        let profile = match self.fields.get("profile") {
+            None => "release",
+            // What they leave in, a release build lacks.
+            Some(Value::String(p)) if plain_name(p) && !matches!(p.as_str(), "dev" | "test") => p,
+            Some(_) => return Err(self.refuse("`profile` is the name of the cargo profile that ships, by default `release`")),
+        };
+        let mut build = self.fields.clone();
+        build.remove("profile");
+        build.insert("packages".to_owned(), serde_json::json!([package]));
+        let mut argv = words(&["mek", "tool", "release-check", "--profile", profile, "--args"]);
+        argv.push(Value::from(self.cargo_options(&build, "--profile")?).to_string());
+        let Some(checks) = self.fields.get("checks") else { return Ok(argv) };
+        let checks = checks.as_array().filter(|c| (1..=MAX_CHECKS).contains(&c.len()));
+        let checks = checks.ok_or_else(|| self.refuse(&format!("`checks` is a list of 1 to {MAX_CHECKS} nextest filtersets")))?;
+        for check in checks {
+            let mut one = Map::new();
+            one.insert("filter".to_owned(), check.clone());
+            let filter = self.selection(&one).map_err(|_| self.refuse("each of `checks` is a nextest filterset, as one line"))?;
+            argv.extend(filter.into_iter().skip(1).map(|filter| format!("--check={filter}")));
         }
         Ok(argv)
     }
@@ -1097,6 +1168,18 @@ mod tests {
         );
     }
 
+    /// A share that can't get the archive builds for itself while the others run from it: both take the same tests.
+    #[test]
+    fn a_share_has_the_same_tests_with_the_archive_and_without() {
+        for share in ["1/3", "2/3", "3/3"] {
+            let archived = archived_of(json!({"partition": share})).expect("allowed").expect("partitioned");
+            let alone = argv("test", json!({"partition": share, "archive": true}));
+            let split = |argv: &str| argv.split(" --partition ").nth(1).map(str::to_owned);
+            assert_eq!(split(&archived.run.argv.join(" ")), Some(format!("count:{share}")));
+            assert_eq!(split(&alone), Some(format!("count:{share}")));
+        }
+    }
+
     /// A partitioned test is one build and a run from its archive (#407): the build is `cargo nextest archive` with the
     /// call's build options and none of its run options, the run has the run options and the share and no build options.
     #[test]
@@ -1114,7 +1197,7 @@ mod tests {
         );
         assert_eq!(
             run,
-            "cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite --test-threads 4 --run-ignored all -E test(t) \
+            "cargo nextest run --no-fail-fast --archive-file ~/mek-tests.tar.zst --workspace-remap . --extract-to /cache --extract-overwrite --test-threads 4 --run-ignored all -E test(t) \
              --partition count:2/3"
         );
         assert!(both.build.prepare.iter().any(|p| p.join(" ").contains("cargo fetch")), "the build fetches the crates");
@@ -1158,9 +1241,36 @@ mod tests {
                 "bazel" => assert!(got.expect_err("targets").contains("targets")),
                 "features" => assert!(got.expect_err("runs").contains("runs")),
                 "clippy" => assert!(got.expect_err("sets").contains("sets")),
+                "releaseCheck" => assert!(got.expect_err("package").contains("package")),
                 "verify" => assert!(got.expect_err("check").contains("check")),
                 _ => assert!(got.is_ok(), "{function}: {got:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_release_check_names_a_package_and_checks_that_can_run() {
+        assert_eq!(argv("releaseCheck", json!({"package": "app"})), r#"mek tool release-check --profile release --args ["-p","app"]"#);
+        assert_eq!(
+            run(
+                "releaseCheck",
+                json!({"package": "app", "profile": "dist", "features": ["a"], "checks": ["test(x) | test(y)", "-test(z)"]})
+            )
+            .expect("a command")
+            .argv[3..],
+            ["--profile", "dist", "--args", r#"["-p","app","--features","a"]"#, "--check=test(x) | test(y)", "--check=-test(z)"]
+        );
+        for refused in [
+            json!({"package": "app lib"}),
+            json!({"package": ["app"]}),
+            json!({"package": "app", "checks": []}),
+            json!({"package": "app", "checks": "test(x)"}),
+            json!({"package": "app", "checks": [""]}),
+            json!({"package": "app", "checks": ["a\nb"]}),
+            json!({"package": "app", "profile": "dev"}),
+            json!({"package": "app", "env": {"CARGO_PROFILE_RELEASE_LTO": "fat"}}),
+        ] {
+            assert!(run("releaseCheck", refused.clone()).is_err(), "{refused}");
         }
     }
 
@@ -1246,9 +1356,14 @@ mod tests {
         assert_eq!(cmd.prepare.last(), Some(&words(&["cargo", "xwin", "cache", "xwin"])));
         assert_eq!(kept(&cmd.prepare).map(|(paths, _)| paths), Some(vec![XWIN_CACHE]), "the SDK is kept between machines");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
+        // Every function that can download it asks for the same, whichever of them filled the cache.
+        for function in ["check", "docs", "lint", "rustdoc"] {
+            let cmd = run(function, json!({"target": "x86_64-pc-windows-msvc"})).expect(function);
+            assert_eq!(cmd.env.get("XWIN_ARCH").map(String::as_str), Some("x86_64"), "{function}");
+        }
         let arm = run("lint", json!({"target": "aarch64-unknown-linux-gnu"})).expect("arm");
         assert!(arm.argv.starts_with(&words(&["cargo", "clippy"])));
-        assert!(!arm.env.contains_key("XWIN_ACCEPT_LICENSE"));
+        assert!(!arm.env.contains_key("XWIN_ACCEPT_LICENSE") && !arm.env.contains_key("XWIN_ARCH"));
     }
 
     #[test]
@@ -1539,6 +1654,7 @@ mod tests {
         assert!(prepare.contains(&"cargo xwin cache xwin".to_owned()));
         assert!(prepare.iter().any(|p| p.contains("--key desktop/Cargo.lock") && p.ends_with("desktop")), "{prepare:?}");
         assert_eq!(cmd.env.get("XWIN_ACCEPT_LICENSE").map(String::as_str), Some("1"));
+        assert_eq!(cmd.env.get("XWIN_ARCH").map(String::as_str), Some("x86_64"));
         let text = cmd.argv.join(" ");
         assert!(
             text.contains(r#""program":["cargo","xwin"]"#)
@@ -1687,6 +1803,8 @@ mod tests {
             ("profile", json!("ci")),
             ("runs", json!([{"packages": ["p"]}])),
             ("sdk", json!(["platforms;android-37.1"])),
+            ("package", json!("q")),
+            ("checks", json!(["test(a)"])),
             ("featureRuns", json!([{"function": "lint"}, {"function": "docs"}])),
             ("clippySets", json!([{"name": "a"}, {"name": "b", "target": "aarch64-apple-darwin"}])),
             ("target", json!("wasm32-unknown-unknown")),
@@ -1710,6 +1828,8 @@ mod tests {
                     json!({"paths": ["u"]})
                 } else if *function == "bazel" {
                     json!({"targets": ["//a"]})
+                } else if *function == "releaseCheck" {
+                    json!({"package": "p"})
                 } else if *function == "verify" {
                     json!({"check": "tla"})
                 } else {

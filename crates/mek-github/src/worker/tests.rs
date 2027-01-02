@@ -7,19 +7,30 @@ use crate::fake::{
 };
 use crate::lock::{JUDGE, MAX_LOCK, Report};
 use crate::webhook::{Answer, Signature};
-use mek_core::clock::{Clock as _, Fake};
+use mek_core::clock::{Clock as _, Fake, System};
 use mek_core::retry::Instant;
+use mek_core::wait::{Budget, until_blocking};
 
 mod amounts;
+mod crate_cache;
+mod group_reach;
+mod left_open;
 mod mask;
+mod merge_queue;
+mod posted;
 mod release;
+mod release_check;
 mod rerun;
 mod rune_lint;
 mod shared_level;
+mod shares;
 mod shell_inputs;
+mod side_by_side;
+mod split;
 mod sweep;
 mod together;
 mod traces;
+mod unpushed;
 
 #[test]
 fn git_reads_from_the_host_the_api_belongs_to() {
@@ -31,7 +42,7 @@ fn git_reads_from_the_host_the_api_belongs_to() {
 
 impl<S: Sleeper> Worker<S> {
     /// A look that nothing stops.
-    async fn look_all(&self, job: &Job) {
+    pub(super) async fn look_all(&self, job: &Job) {
         self.look_until(job, futures_util::future::AbortHandle::new_pair().1).await;
     }
 }
@@ -42,6 +53,8 @@ struct App {
     worker: Worker<Instant>,
     pem: String,
     clock: SharedClock,
+    /// As the database in production, one for every mek.
+    posted: Arc<mek_runs::MemPosted>,
 }
 
 /// A `Cargo.lock` with one published package. A change of only its checksum is a problem.
@@ -59,19 +72,34 @@ fn app() -> App {
     github.lock_at(&sha(2), &lockfile("two"));
     github.lock_at(&sha(3), &lockfile("three"));
     github.pull(5, &sha(2), &sha(3), &sha(1));
-    app_at(github, pem, clock)
+    app_at(github, pem, clock, Arc::default())
 }
 
-fn app_at(github: Arc<FakeGithub>, pem: String, clock: SharedClock) -> App {
+fn app_at(github: Arc<FakeGithub>, pem: String, clock: SharedClock, posted: Arc<mek_runs::MemPosted>) -> App {
     let settings = FakeGithub::settings(&pem, "https://api.github.com");
     let (receiver, worker) = start(settings, github.clone(), clock.clone(), Instant::default());
-    App { github, receiver, worker, pem, clock }
+    let worker = worker.with_posted(posted.clone());
+    App { github, receiver, worker, pem, clock, posted }
 }
 
 impl App {
     /// A second mek for the same GitHub.
     fn another(&self) -> App {
-        app_at(self.github.clone(), self.pem.clone(), self.clock.clone())
+        app_at(self.github.clone(), self.pem.clone(), self.clock.clone(), self.posted.clone())
+    }
+
+    /// mek stopped in the middle of posting each check, and none reached GitHub.
+    async fn never_posted(&self) {
+        for check in self.github.checks() {
+            let text = |key: &str| check[key].as_str().expect("a text").to_owned();
+            let place = mek_runs::Place {
+                repository: REPOSITORY_ID,
+                commit: mek_runs::Commit::new(&text("head_sha")).expect("a commit"),
+                name: text("name"),
+            };
+            mek_runs::Posted::begin(&*self.posted, &place).await.expect("begin");
+        }
+        self.github.forget_checks();
     }
 
     fn deliver(&self, action: &str) {
@@ -212,7 +240,9 @@ async fn giving_up_covers_no_answer_that_it_cant_see() {
 async fn giving_up_just_after_another_mek_answered_puts_the_answer_back() {
     let app = app();
     app.github.lock_at(&sha(2), &lockfile("one"));
-    let other = app.another();
+    let mut other = app.another();
+    // One of a version that kept no record of its checks.
+    other.worker.posted = None;
     other.deliver("opened");
     other.work().await;
     let answer = app.github.checks().remove(0);
@@ -495,6 +525,14 @@ impl crate::Machines for NeverCounted {
     }
 }
 
+/// Waits on the real clock until `check` holds. The paused clock stands still meanwhile, as tokio doesn't move it while a
+/// blocking task runs.
+#[expect(clippy::disallowed_methods, reason = "the event may come from another thread, with nothing to signal it")]
+async fn until(what: &'static str, mut check: impl FnMut() -> bool + Send + 'static) {
+    let wait = move || until_blocking(&System, std::thread::sleep, what, Budget::TEST, || check().then_some(()));
+    tokio::task::spawn_blocking(wait).await.expect("no panic").expect(what);
+}
+
 /// A newer delivery for a pull request whose run waits on a machine stops that run and looks again at once,
 /// rather than wait for the older run's machines.
 #[tokio::test(start_paused = true)]
@@ -635,6 +673,49 @@ async fn a_pipeline_gives_each_job_a_check_and_mek_the_verdict() {
     assert!(app.summary("mek").starts_with("Passed: "), "{}", app.summary("mek"));
 }
 
+/// The check's link opens its run in the app, where the whole log is; without the app, or with an address that GitHub
+/// would refuse the check for, there is none.
+#[tokio::test]
+async fn a_verdict_links_to_its_run_in_the_app() {
+    for (address, base) in [
+        (Some("https://mek.example/"), Some("https://mek.example/app")),
+        (Some("http://localhost:8080"), Some("http://localhost:8080/app")),
+        (Some("mek.example"), None),
+        (Some("ftp://mek.example"), None),
+        (Some("https://"), None),
+        (Some("https://mek.example:80a"), None),
+        (Some("https://mek.example:99999"), None),
+        (Some("https://user:secret@mek.example"), None),
+        (Some("https://mek.example/#x"), None),
+        (None, None),
+    ] {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut app = pipeline_app("await lockRules();", &lockfile("three"));
+        app.worker = app.worker.with_runs(store);
+        if let Some(address) = address {
+            app.worker = app.worker.with_app(address);
+        }
+        app.deliver("opened");
+        app.work().await;
+        let run = run_of(&app, &sha(9), &sha(2)).await.id;
+        let check = app.github.checks().last().cloned().expect("the verdict");
+        let page = base.map(|base| format!("{base}/{}/runs/{run}", crate::fake::REPOSITORY));
+        assert_eq!(check["details_url"].as_str(), page.as_deref(), "{address:?}");
+    }
+}
+
+/// The check matters more than its link.
+#[tokio::test]
+async fn a_check_whose_link_is_refused_is_posted_without_it() {
+    let mut app = pipeline_app("await lockRules();", &lockfile("three"));
+    app.worker = app.worker.with_app("https://mek.example");
+    app.github.refuse_links();
+    app.deliver("opened");
+    app.work().await;
+    assert_eq!(app.named(), ["mek / lockRules success", "mek success"]);
+    assert!(app.github.checks().iter().all(|check| check["details_url"].is_null()));
+}
+
 /// `actions()` starts the repository's workflow at the merge from the default branch, waits for the run, and
 /// the run's conclusion is the job's.
 #[tokio::test]
@@ -643,10 +724,7 @@ async fn actions_starts_a_workflow_at_the_merge_and_takes_its_conclusion() {
     let app = pipeline_app(program, &lockfile("three"));
     app.deliver("opened");
     app.work().await;
-    assert_eq!(
-        app.named(),
-        [r#"mek / actions [{"inputs":{"jobs":"windows","workflow":"ci"},"workflow":"ci-dispatch.yml"}] success"#, "mek success"]
-    );
+    assert_eq!(app.named(), ["mek / actions workflow=ci-dispatch.yml success", "mek success"]);
     let dispatched = app.github.dispatches();
     assert_eq!(dispatched.len(), 1);
     assert_eq!(dispatched[0]["workflow"], "ci-dispatch.yml");
@@ -718,11 +796,7 @@ async fn actions_starts_nothing_for_a_fork() {
     app.deliver("opened");
     app.work().await;
     assert_eq!(app.github.dispatches(), Vec::<serde_json::Value>::new());
-    assert!(
-        app.summary(r#"mek / actions [{"workflow":"ci.yml"}]"#).contains("not a fork's"),
-        "{}",
-        app.summary(r#"mek / actions [{"workflow":"ci.yml"}]"#)
-    );
+    assert!(app.summary("mek / actions workflow=ci.yml").contains("not a fork's"), "{}", app.summary("mek / actions workflow=ci.yml"));
 }
 
 /// A repository whose tree lists longer than any other answer mek reads (auto-mobile-oss/simee's is 4.3 MB) is
@@ -812,9 +886,9 @@ impl crate::Machines for Machined {
 async fn test_runs_on_a_machine_and_its_report_is_the_check() {
     use mek_machines::job::Ending;
     for (ending, check, verdict) in [
-        (Some(Ending::Passed), "mek / test [{\"workspace\":\"crates/a\"}] success", "mek success"),
-        (Some(Ending::Failed), "mek / test [{\"workspace\":\"crates/a\"}] failure", "mek failure"),
-        (None, "mek / test [{\"workspace\":\"crates/a\"}] failure", "mek failure"),
+        (Some(Ending::Passed), "mek / test workspace=crates/a success", "mek success"),
+        (Some(Ending::Failed), "mek / test workspace=crates/a failure", "mek failure"),
+        (None, "mek / test workspace=crates/a failure", "mek failure"),
     ] {
         let mut app = pipeline_app("await test({ workspace: \"crates/a\" });", &lockfile("three"));
         let machines = Arc::new(Machined { ending, specs: std::sync::Mutex::default() });
@@ -837,6 +911,8 @@ async fn test_runs_on_a_machine_and_its_report_is_the_check() {
 struct Scripted {
     ending: fn(&mek_machines::job::Spec) -> Option<mek_machines::job::Ending>,
     specs: std::sync::Mutex<Vec<mek_machines::job::Spec>>,
+    /// The warm slot each of `specs` may take.
+    pools: std::sync::Mutex<Vec<Option<mek_machines::provider::Pool>>>,
     /// Once set, every machine fails with a log of 100,000 bytes.
     loud: std::sync::atomic::AtomicBool,
 }
@@ -845,11 +921,12 @@ impl crate::Machines for Scripted {
     fn run(
         &self,
         _tenant: String,
-        _pool: Option<mek_machines::provider::Pool>,
+        pool: Option<mek_machines::provider::Pool>,
         _job: String,
         _size: mek_machines::Size,
         spec: mek_machines::job::Spec,
     ) -> crate::Running {
+        mek_core::clock::lock(&self.pools).push(pool);
         let loud = self.loud.load(std::sync::atomic::Ordering::SeqCst);
         let ending = if loud { Some(mek_machines::job::Ending::Failed) } else { (self.ending)(&spec) };
         mek_core::clock::lock(&self.specs).push(spec);
@@ -903,7 +980,8 @@ fn archiving_app(
         };
         app.worker.fetch_cache = Some(Arc::new(mek_machines::store::Bucket::from_env(env).expect("a bucket")));
     }
-    let machines = Arc::new(Scripted { ending, specs: std::sync::Mutex::default(), loud: false.into() });
+    let machines =
+        Arc::new(Scripted { ending, specs: std::sync::Mutex::default(), pools: std::sync::Mutex::default(), loud: false.into() });
     app.worker.machines = Some(machines.clone());
     (app, machines)
 }
@@ -924,6 +1002,11 @@ async fn a_partitioned_test_builds_once_and_its_shares_run_from_the_archive() {
     let put = specs[0].handoff.as_ref().and_then(|h| h.put.as_deref()).expect("the build puts the archive");
     assert!(put.contains(&format!("/handoff/octo/repo/{}/", sha(9))), "{put}");
     assert!(specs[0].handoff.as_ref().is_some_and(|h| h.get.is_none() && h.path == "mek-tests.tar.zst"));
+    assert!(specs.iter().all(|s| s.handoff.as_ref().is_some_and(|h| h.root.as_deref() == Some("/cache"))), "one place on every machine");
+    let pools = mek_core::clock::lock(&machines.pools).clone();
+    let kind = pools[0].as_ref().map(|p| (p.repo.as_str(), p.kind.as_str()));
+    assert_eq!(kind, Some(("octo/repo", "test")), "the build takes the slot a whole `test()` keeps warm");
+    assert_eq!(pools[1..], [None, None], "a share takes no slot");
     assert!(specs[0].argv.windows(2).any(|w| w == ["--archive-file", "~/mek-tests.tar.zst"]), "{:?}", specs[0].argv);
     let mut shares = Vec::new();
     for run in &specs[1..] {
@@ -1236,8 +1319,12 @@ async fn a_fork_or_a_merge_group_gets_no_archive_build_and_no_share() {
     assert!(app.named().contains(&"mek failure".to_owned()), "{:?}", app.named());
     let mut app = group_app(&lockfile("three"));
     app.github.file_at(&sha(3), crate::pipeline::FILE, TWO_SHARES);
-    let machines =
-        Arc::new(Scripted { ending: |_| Some(mek_machines::job::Ending::Passed), specs: std::sync::Mutex::default(), loud: false.into() });
+    let machines = Arc::new(Scripted {
+        ending: |_| Some(mek_machines::job::Ending::Passed),
+        specs: std::sync::Mutex::default(),
+        pools: std::sync::Mutex::default(),
+        loud: false.into(),
+    });
     app.worker.machines = Some(machines.clone());
     app.worker.fetch_cache = Some(Arc::new(
         mek_machines::store::Bucket::from_env(|n| {
@@ -1513,7 +1600,7 @@ async fn a_push_to_another_branch_runs_nothing() {
 }
 
 /// A restart in the middle of main's run continues it, when the branch is still at its commit, and ends it when
-/// the branch has moved on: the newest commit is run instead. Merge groups' runs are left alone.
+/// the branch has moved on: the newest commit is run instead. Merge groups' runs aren't gone on with: they end.
 #[tokio::test]
 async fn a_main_run_left_open_is_continued_or_ended_at_start() {
     for (open_at, expected) in [(3, [(3, "Passed")].as_slice()), (1, [(1, "Cancelled"), (3, "Passed")].as_slice())] {
@@ -1528,7 +1615,7 @@ async fn a_main_run_left_open_is_continued_or_ended_at_start() {
             round,
         };
         assert!(matches!(store.open(earlier, &about(open_at, mek_runs::PUSH_ROUND)).await, Ok(Opened::New(_))));
-        // A merge group's run is not main's push, and stays as it was.
+        // A merge group's run, as an older mek had them, is not main's push.
         assert!(matches!(store.open(earlier, &about(0x30, 1)).await, Ok(Opened::New(_))));
         let App { worker, .. } = app;
         worker.run(std::future::ready(())).await;
@@ -1545,8 +1632,7 @@ async fn a_main_run_left_open_is_continued_or_ended_at_start() {
         assert_eq!(runs, expected, "open at {open_at}");
         assert_eq!(mek_core::clock::lock(&machines.specs).len(), 1, "one machine in all");
         let later = store.boot().await.expect("a boot");
-        let left: Vec<_> = store.take_over(later).await.expect("found").runs.iter().map(|(_, r)| r.about.round).collect();
-        assert_eq!(left, [1], "only the merge group's run is open");
+        assert_eq!(store.take_over(later).await.expect("found").runs, [], "nothing is left open");
     }
 }
 
@@ -1790,7 +1876,7 @@ async fn checks_carry_when_they_began_and_ended() {
     github.lock_at(&sha(2), &lockfile("two"));
     github.lock_at(&sha(3), &lockfile("three"));
     github.pull(5, &sha(2), &sha(3), &sha(1));
-    let app = app_at(github, pem, clock);
+    let app = app_at(github, pem, clock, Arc::default());
     app.github.file_at(&sha(9), crate::pipeline::FILE, "await lockRules();");
     app.github.lock_at(&sha(9), &lockfile("three"));
     app.github.merge(5, &sha(9));
@@ -1814,7 +1900,7 @@ async fn a_check_github_wont_time_is_posted_without_a_time() {
     github.lock_at(&sha(1), &lockfile("one"));
     github.lock_at(&sha(2), &lockfile("two"));
     github.pull(5, &sha(2), &sha(3), &sha(1));
-    let app = app_at(github, pem, Arc::new(ahead));
+    let app = app_at(github, pem, Arc::new(ahead), Arc::default());
     app.deliver("opened");
     app.work().await;
     assert_eq!(app.checks(), [expected(2, "failure", 1)], "posted once");
@@ -2265,7 +2351,7 @@ async fn a_later_mek_posts_an_ended_run_without_running_it() {
     app.deliver("opened");
     app.work().await;
     let first = app.github.checks();
-    app.github.forget_checks();
+    app.never_posted().await;
 
     let mut later = app.another();
     later.worker = later.worker.with_runs(store);
@@ -2375,6 +2461,8 @@ async fn a_merge_into_a_commit_off_the_target_is_not_tested() {
     app.work().await;
     assert!(app.worker.retry.sleeper().recorded().len() >= MERGE_POLLS as usize, "it waited for GitHub's merge");
     assert!(!app.named().contains(&"mek success".to_owned()), "{:?}", app.named());
+    let early = app.github.reads().iter().filter(|r| **r == format!("{}@{}", crate::pipeline::FILE, sha(9))).count();
+    assert_eq!(early, 4, "that merge's pipeline is read once an attempt, not on each poll");
 }
 
 /// The pin of a repository without a pipeline: even with GitHub's merge made, the one check on `Cargo.lock`,
@@ -2505,6 +2593,7 @@ async fn a_push_to_verdict_is_timed_and_measured() {
         worker: worker.with_runs(store.clone()).with_metrics(metrics.clone()),
         pem,
         clock: clock.clone(),
+        posted: Arc::default(),
     };
 
     // Push at T; the delivery is accepted 300 ms later; the run takes 400 ms: 700 ms, under a second.
@@ -2553,8 +2642,14 @@ async fn push_to_verdict_parts_are_observed_by_name() {
     let (receiver, worker) = start(settings, github.clone(), clock.clone(), Instant::default());
     let store: Arc<dyn Store> = Arc::new(MemStore::default());
     let metrics = Arc::new(Metrics::new("mek", "test"));
-    let app =
-        App { github: github.clone(), receiver, worker: worker.with_runs(store).with_metrics(metrics.clone()), pem, clock: clock.clone() };
+    let app = App {
+        github: github.clone(),
+        receiver,
+        worker: worker.with_runs(store).with_metrics(metrics.clone()),
+        pem,
+        clock: clock.clone(),
+        posted: Arc::default(),
+    };
     app.deliver_at("opened", "2023-11-14T22:13:20Z");
     // The delivery waits 1.5 s in the queue before the worker takes it up.
     fake.advance(Duration::from_millis(1500));
@@ -2665,7 +2760,7 @@ async fn an_advisory_failure_leaves_the_verdict_green() {
     assert_eq!((verdict["name"].clone(), verdict["conclusion"].clone()), (json!(VERDICT), json!("success")), "{:?}", app.named());
     assert_eq!(verdict["output"]["title"], "Passed, 1 advisory job failed");
     let summary = verdict["output"]["summary"].as_str().unwrap_or_default();
-    assert!(summary.contains("| `lockRules [{\"advisory\":true}]` | advisory: failed | Advisory: 1 problem |"), "{summary}");
+    assert!(summary.contains("| `lockRules` | advisory: failed | Advisory: 1 problem |"), "{summary}");
     let jobs = jobs_of(&app, 5, &sha(9), &sha(2)).await;
     let job = job_of(&jobs, "lockRules");
     assert!(job.advisory());
@@ -2830,24 +2925,34 @@ async fn nagz_lints_the_merge_from_the_mirror() {
     let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
     store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
 
-    let mut app = app();
-    app.github.pull(5, &sha(2), &base, &base);
-    app.github.file_at(&merge, crate::pipeline::FILE, "await nagz(); await nagz({ allowWarnings: true });");
-    app.github.merge(5, &merge);
-    app.worker = app.worker.with_mirror(store);
-    app.deliver("opened");
-    app.work().await;
-    let named = app.named();
-    assert!(
-        named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz [{\"allowWarnings\":true}] success".to_owned()),
-        "{named:?}"
-    );
-    let found = app.started("mek / nagz").2;
-    assert!(found.contains("src/lib.rs:2:5") && found.contains("clippy::needless_return"), "{found}");
-    let reads = app.github.reads();
-    let from_api: Vec<&String> =
-        reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
-    assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
+    let pipeline = "await nagz(); await nagz({ allowWarnings: true });";
+    for fork in [false, true] {
+        let mut app = app();
+        app.github.pull(5, &sha(2), &base, &base);
+        if fork {
+            app.github.fork(5);
+        }
+        app.github.file_at(&merge, crate::pipeline::FILE, pipeline);
+        app.github.file_at(&base, crate::pipeline::FILE, pipeline);
+        app.github.merge(5, &merge);
+        app.worker = app.worker.with_mirror(store.clone());
+        app.deliver("opened");
+        app.work().await;
+        let named = app.named();
+        assert!(
+            named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz allowWarnings success".to_owned()),
+            "{named:?}"
+        );
+        let found = app.started("mek / nagz").2;
+        assert!(found.contains("src/lib.rs:2:5") && found.contains("clippy::needless_return"), "{found}");
+        let reads = app.github.reads();
+        let from_api: Vec<&String> =
+            reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
+        assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
+        let kept = app.worker.nagz.get(crate::fake::REPOSITORY).await;
+        let empty = nagz::Cache::from_bytes(&kept).is_empty();
+        assert_eq!(empty, fork, "what it found is kept for the next one, but never from a fork");
+    }
 }
 
 /// Without a mirror, `nagz()` is skipped: it never reads a tree file by file through GitHub's API.
@@ -3568,6 +3673,24 @@ async fn the_real_pipeline_holds_repo_rules_and_gates_lockrules_on_rust() {
     assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
 }
 
+/// The first pipeline that README.md shows passes as it is written there, with its jobs skipped for a change to docs alone.
+#[tokio::test]
+async fn the_readmes_first_pipeline_runs() {
+    let readme = include_str!("../../mek-README");
+    let (_, section) = readme.split_once("## A first pipeline\n").expect("README has the section");
+    let (_, after) = section.split_once("```js\n").expect("the section has a pipeline");
+    let (pipeline, _) = after.split_once("```").expect("the pipeline ends");
+    for (changed, lock_rules) in [("docs/guide.md", "neutral"), ("Cargo.lock", "success"), (crate::pipeline::FILE, "success")] {
+        let app = pipeline_app(pipeline, &lockfile("three"));
+        app.github.changed(5, &[(changed, None)]);
+        app.deliver("opened");
+        app.work().await;
+        let (_, result, text) = app.started("mek / lockRules");
+        assert_eq!(result, lock_rules, "{changed}: {text}");
+        assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{changed}: {:?}", app.named());
+    }
+}
+
 /// Places this repository's `repo-rules.toml`, and the files that satisfy it, at the fake's commits.
 fn this_repository_rules(github: &FakeGithub) {
     github.file_at(&sha(9), "repo-rules.toml", include_str!("../../repo-rules.toml"));
@@ -3911,7 +4034,13 @@ const ALL_MACHINES: &str = "await Promise.all([format(), goFormat(), goTest(), s
 /// Pull request 5 judged on `sha(9)` with `program`, on machines that pass it, and the queue's group `sha(0x30)` of it
 /// alone on main at `sha(3)`, which has the tree of the tested merge. Returns what the pull request started.
 async fn queued_app(program: &str) -> (App, Arc<Scripted>) {
-    let (app, machines) = archiving_app(program, false, |_| Some(mek_machines::job::Ending::Passed));
+    queued_app_on(program, Arc::new(MemStore::default())).await
+}
+
+/// [`queued_app`] whose runs are in `runs`.
+async fn queued_app_on(program: &str, runs: Arc<MemStore>) -> (App, Arc<Scripted>) {
+    let (mut app, machines) = archiving_app(program, false, |_| Some(mek_machines::job::Ending::Passed));
+    app.worker.runs = runs;
     app.github.file_at(&sha(3), crate::pipeline::FILE, program);
     app.github.main_line(&[sha(3), sha(0x30)]);
     app.github.lock_at(&sha(0x30), &lockfile("three"));
@@ -4209,7 +4338,7 @@ async fn a_merge_group_verdict_is_timed_and_its_github_requests_counted() {
     let store: Arc<dyn Store> = Arc::new(MemStore::default());
     let metrics = Arc::new(Metrics::new("mek", "test"));
     let worker = worker.with_runs(store.clone()).with_metrics(metrics.clone());
-    let app = App { github: github.clone(), receiver, worker, pem, clock: clock.clone() };
+    let app = App { github: github.clone(), receiver, worker, pem, clock: clock.clone(), posted: Arc::default() };
 
     // The queue makes the group at T; mek has it 200 ms later; its run takes 300 ms.
     fake.advance(Duration::from_millis(200));
@@ -4239,4 +4368,44 @@ async fn a_merge_group_verdict_is_timed_and_its_github_requests_counted() {
     assert!(text.contains("mek_queue_verdict_seconds_count 1"), "{text}");
     assert!(text.contains("mek_push_to_verdict_seconds_count 0"), "a group is not a pull request's push: {text}");
     assert!(text.contains(r#"mek_github_api_calls_count{kind="group"} 1"#), "{text}");
+}
+
+/// A run that mek keeps mirrors for, but has none of this repository's yet, reads through the API and says so: on its
+/// check and in its trace (#542).
+#[tokio::test]
+async fn a_run_that_read_from_the_api_says_so() {
+    let scratch = mek_testkit::Scratch::new("run-no-mirror");
+    let mut app = app();
+    app.github.file_at(&sha(9), crate::pipeline::FILE, "await lockRules();");
+    app.github.merge(5, &sha(9));
+    app.github.lock_at(&sha(9), &lockfile("three"));
+    app.worker = app.worker.with_mirror(mek_git::Store::new(scratch.join("mirror")));
+    app.deliver("opened");
+    app.work().await;
+    let summary = app.github.checks().pop().expect("a check")["output"]["summary"].as_str().unwrap_or_default().to_owned();
+    assert!(summary.starts_with("mek has no git mirror of this repository yet"), "{summary}");
+    let traces = app.worker.runs.traces(1).await.expect("traces");
+    let noted = traces.iter().flat_map(mek_runs::Trace::spans).find_map(|(_, s)| s.attributes.get(crate::MIRROR_FALLBACK));
+    assert!(noted.is_some_and(|why| summary.starts_with(why.as_str())), "{noted:?}");
+}
+
+/// A fetch's retries are one failure in a row, and a token that can't be had is one too (#542).
+#[tokio::test]
+async fn a_fetch_with_no_token_counts_once_however_often_it_is_tried() {
+    let scratch = mek_testkit::Scratch::new("mirror-no-token");
+    let store = mek_git::Store::new(scratch.join("mirror"));
+    let watch = store.watch().clone();
+    let mut app = app();
+    app.worker = app.worker.with_mirror(store);
+    let repository = app.worker.repositories[0].clone();
+    let name = mek_git::Name::parse(&repository.to_string()).expect("a name");
+    app.github.refuse(false, 0, usize::MAX);
+    for failures in 1..=mek_git::status::ALERT_AFTER {
+        app.worker.queue.push(Job { repository: repository.clone(), kind: Kind::Mirror, installation: 1 });
+        app.work().await;
+        let status = watch.status(&name);
+        assert_eq!((status.failed_in_a_row, status.current), (failures, Some(false)));
+        assert!(status.fetched.and_then(|f| f.error).is_some_and(|e| e.starts_with("no token: ")));
+    }
+    assert!(watch.failed() >= u64::from(mek_git::status::ALERT_AFTER), "every try is counted in the metric");
 }
