@@ -37,9 +37,10 @@ rust_binary(
 rust_test(
     name = "unit",
     size = "small",
-    # `mek tool clippy`'s tests run cargo and clippy, and `go-test`'s run Go, which a remote machine doesn't have.
+    # `mek tool clippy`'s tests run cargo and clippy, those of a job's crates run cargo, and `go-test`'s run Go, which a remote machine doesn't have.
     # `cargo t` runs them.
     args = [
+        "--skip=cmd::job::muztazh::tests::with_cargo_",
         "--skip=cmd::tool::cfgflags::tests::",
         "--skip=cmd::tool::clippy::tests::leftovers::with_cargo_",
         "--skip=cmd::tool::clippy::tests::reuse::with_cargo_",

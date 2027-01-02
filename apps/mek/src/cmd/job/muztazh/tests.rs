@@ -11,6 +11,13 @@ use mek_testkit::Scratch;
 use super::*;
 use crate::cmd::job::{Host, Mek};
 
+/// The cargo that built these tests. The tests that name `with_cargo_` run it: Bazel, whose build has none, skips them
+/// (`BUILD.bazel`).
+const CARGO: &str = match option_env!("CARGO") {
+    Some(cargo) => cargo,
+    None => "cargo",
+};
+
 const HEX: &str = "00112233445566778899aabbccddeeff0123456789abcdeffedcba9876543210";
 
 fn token() -> String {
@@ -162,9 +169,9 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[tokio::test]
-async fn cargo_gets_its_crates_through_muztazh_and_leaves_no_token() {
+async fn with_cargo_cargo_gets_its_crates_through_muztazh_and_leaves_no_token() {
     let world = world("muztazh-through").await;
-    let (through, done, log) = world.fetch(env!("CARGO")).await;
+    let (through, done, log) = world.fetch(CARGO).await;
     done.unwrap_or_else(|e| panic!("{e:#}\n{log}"));
     assert!(through.may_keep() && log.contains("every crate came through muztazh"), "{log}");
     let asked = lock(&world.muztazh.asked).clone();
@@ -181,7 +188,7 @@ async fn cargo_gets_its_crates_through_muztazh_and_leaves_no_token() {
 
     // The job's own commands, in the repository: no token, no network, and the same crates.
     lock(&world.muztazh.files).clear();
-    let fetch: Vec<String> = [env!("CARGO"), "fetch", "--locked", "--offline"].map(str::to_owned).to_vec();
+    let fetch: Vec<String> = [CARGO, "fetch", "--locked", "--offline"].map(str::to_owned).to_vec();
     let limit = Duration::from_mins(1);
     let (none, home) = (BTreeMap::new(), world.home());
     let flush = crate::cmd::job::Flush::Later;
@@ -191,21 +198,21 @@ async fn cargo_gets_its_crates_through_muztazh_and_leaves_no_token() {
 
 /// What a restore brought is enough: muztazh isn't asked, nor mek.
 #[tokio::test]
-async fn crates_that_are_here_need_no_token() {
+async fn with_cargo_crates_that_are_here_need_no_token() {
     let world = world("muztazh-here").await;
-    world.fetch(env!("CARGO")).await.1.expect("fetched");
+    world.fetch(CARGO).await.1.expect("fetched");
     std::fs::remove_file(world.home().join(".cargo/config.toml")).expect("the settings");
     lock(&world.muztazh.asked).clear();
-    let (_, done, log) = world.fetch(env!("CARGO")).await;
+    let (_, done, log) = world.fetch(CARGO).await;
     done.expect("there already");
     assert!(lock(&world.muztazh.asked).is_empty(), "{log}");
 }
 
 /// A restored index that names another place for the files doesn't send the token there.
 #[tokio::test]
-async fn a_restored_address_gets_no_token() {
+async fn with_cargo_a_restored_address_gets_no_token() {
     let (world, other) = (world("muztazh-address").await, world("muztazh-elsewhere").await);
-    world.fetch(env!("CARGO")).await.1.expect("fetched");
+    world.fetch(CARGO).await.1.expect("fetched");
     std::fs::remove_dir_all(world.home().join(".cargo/registry/cache")).expect("the crates");
     std::fs::remove_dir_all(world.home().join(".cargo/registry/src")).expect("the crates");
     std::fs::remove_file(world.home().join(".cargo/config.toml")).expect("the settings");
@@ -215,14 +222,14 @@ async fn a_restored_address_gets_no_token() {
     assert!(text.contains(ours), "{text}");
     std::fs::write(&kept, text.replace(ours, theirs)).expect("changed");
     *lock(&world.muztazh.given) = Some(Answer::Token { token: token() });
-    world.fetch(env!("CARGO")).await.1.expect("fetched");
+    world.fetch(CARGO).await.1.expect("fetched");
     assert!(lock(&other.muztazh.asked).is_empty(), "{:?}", lock(&other.muztazh.asked));
 }
 
 /// What cargo prints of a manifest or a lockfile that it can't read goes through the mask too.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_manifest_that_cargo_cant_read_shows_no_token() {
+async fn with_cargo_a_manifest_that_cargo_cant_read_shows_no_token() {
     for linked in ["Cargo.toml", "Cargo.lock"] {
         let world = world("muztazh-unreadable").await;
         let environ = if cfg!(target_os = "linux") {
@@ -234,7 +241,7 @@ async fn a_manifest_that_cargo_cant_read_shows_no_token() {
         };
         std::fs::remove_file(world.repo().join(linked)).expect("gone");
         std::os::unix::fs::symlink(environ, world.repo().join(linked)).expect("a link");
-        let (through, done, log) = world.fetch(env!("CARGO")).await;
+        let (through, done, log) = world.fetch(CARGO).await;
         let why = done.expect_err("no manifest");
         assert!(fails_the_check(&why) && !through.fell_back, "{why:#}");
         assert!(log.contains("CARGO_HOME=") && log.contains("(masked)"), "{linked}: cargo printed the line, or this tests nothing: {log}");
@@ -243,11 +250,11 @@ async fn a_manifest_that_cargo_cant_read_shows_no_token() {
 
 /// Cargo's own words for a version that is held, and for one that the index leaves out.
 #[tokio::test]
-async fn a_held_version_fails_the_job_and_the_check_names_it() {
+async fn with_cargo_a_held_version_fails_the_job_and_the_check_names_it() {
     let world = world("muztazh-held").await;
     let held = "muztazh-held: tiny 1.0.0 was published at 2027-01-01T10:00:00Z, and muztazh lets this one through at 2027-01-04T10:00:00Z";
     world.muztazh.put("files/tiny/1.0.0", 403, held);
-    let (through, done, log) = world.fetch(env!("CARGO")).await;
+    let (through, done, log) = world.fetch(CARGO).await;
     let why = done.expect_err("held");
     assert!(fails_the_check(&why) && is_sure(&why) && !through.fell_back, "{why:#}");
     let why = why.to_string();
@@ -259,7 +266,7 @@ async fn a_held_version_fails_the_job_and_the_check_names_it() {
         200,
         format!(r#"{{"name":"tiny","vers":"0.9.0","deps":[],"cksum":"{HEX}","features":{{}},"yanked":false}}"#),
     );
-    let (through, done, _) = world.fetch(env!("CARGO")).await;
+    let (through, done, _) = world.fetch(CARGO).await;
     let why = done.expect_err("no such version");
     assert!(fails_the_check(&why) && !is_sure(&why) && !through.fell_back, "{why:#}");
     assert!(why.to_string().contains("no matching version, muztazh may be holding"), "{why}");
@@ -307,13 +314,14 @@ async fn a_token_that_isnt_good_is_a_setup_error_and_falls_back() {
 }
 
 /// What mek says instead of a token.
+#[cfg(unix)]
 #[tokio::test]
 async fn without_a_token_the_job_does_as_mek_says() {
     let down = |setup| Some(Answer::Down { why: "no answer".to_owned(), setup });
     for (given, says) in [(down(false), "MUZTAZH IS DOWN: no answer"), (down(true), "MUZTAZH ISN'T SET UP RIGHT")] {
         let world = world("muztazh-no-token").await;
         *lock(&world.muztazh.given) = given;
-        let (through, done, log) = world.fetch(env!("CARGO")).await;
+        let (through, done, log) = world.fetch(&world.failing("", "exit 101")).await;
         done.expect("crates.io stands in");
         assert!(through.fell_back && log.contains(says), "{log}");
         assert!(lock(&world.muztazh.asked).is_empty());
@@ -321,12 +329,12 @@ async fn without_a_token_the_job_does_as_mek_says() {
     // Given out already: that is no outage of muztazh's.
     let spent = self::world("muztazh-spent").await;
     *lock(&spent.muztazh.given) = None;
-    let (through, done, _) = spent.fetch(env!("CARGO")).await;
+    let (through, done, _) = spent.fetch(&spent.failing("", "exit 101")).await;
     let why = done.expect_err("no token");
     assert!(!through.fell_back && !fails_the_check(&why) && why.to_string().contains("out already"), "{why:#}");
     let world = world("muztazh-refused").await;
     *lock(&world.muztazh.given) = Some(Answer::Refused { why: "no line for octo/repo".to_owned() });
-    let why = world.fetch(env!("CARGO")).await.1.expect_err("refused");
+    let why = world.fetch(&world.failing("", "exit 101")).await.1.expect_err("refused");
     assert!(is_sure(&why) && why.to_string() == "no line for octo/repo", "{why:#}");
 }
 
