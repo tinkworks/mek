@@ -1883,7 +1883,7 @@ impl Context<'_> {
 
     /// A machine function's spec, from its command: the merge's tarball, in the call's workspace. A command whose
     /// `prepare` downloads what the crates don't name (`commands::kept`: cargo-xwin's SDK) keeps it in the fetch cache.
-    fn spec(&self, function: &str, arguments: &Value, command: commands::Command) -> Spec {
+    pub(crate) fn spec(&self, function: &str, arguments: &Value, command: commands::Command) -> Spec {
         // What mek's own tools download is kept like any other fetch cache, never at a level that every run reads and any
         // run writes: a pull request's job reads main's and writes its own, and only main's run, made clean, writes
         // main's (docs/design.md, "Who may write the cache").
@@ -1944,7 +1944,7 @@ impl Context<'_> {
             let at = spec.argv.iter().position(|a| a == "--").unwrap_or(spec.argv.len());
             spec.argv.splice(at..at, mek_machines::grotz::bazel_flags(remote));
         }
-        spec.fetch = fetch::Fetch { downloads: planned.downloads, cache, remote_cache };
+        spec.fetch = fetch::Fetch { downloads: planned.downloads, cache, remote_cache, built: None };
         Ok(spec)
     }
 

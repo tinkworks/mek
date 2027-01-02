@@ -2,8 +2,8 @@
 
 use super::crate_cache::Says;
 use super::{App, Machined, lockfile, main_app, main_jobs, passing};
-use crate::fake::sha;
-use mek_machines::built::{Built, Files, Made, Manifest, PartOf, blob_id};
+use crate::fake::{blob_id, sha};
+use mek_machines::built::{Built, Files, Made, Manifest, PartOf};
 use mek_machines::job::{Ending, Spec};
 use std::sync::Arc;
 

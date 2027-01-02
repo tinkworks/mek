@@ -598,6 +598,74 @@ With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch
 machine. To do so, name a repository, let a run of main save, and compare the log's "took" of `cargo fetch` plus "cache restored from level 0 … in … ms", on
 the longest job of a check, with the same before.
 
+### Compiled dependencies
+
+A trial, off unless `MEK_BUILT_DEPS_TRIAL` names the repository ([hosting.md](hosting.md)). Main keeps what cargo compiled of the
+dependencies, a *set*, and no check uses one yet: a pull request's job runs as it does today and counts, and then runs once more with main's set.
+mek logs what differs and posts nothing (`crates/mek-github/src/built_deps.rs`, `crates/mek-machines/src/built.rs`,
+`apps/mek/src/cmd/job/built.rs`). `coverage()` alone for now, on mek's own machines.
+
+- **What is kept:** of `target/`, what cargo built of the packages that `Cargo.lock` takes from a registry or from git, build scripts'
+  output and proc macros too. At most 600 MB packed and 3 GB unpacked, in up to 8 parts that are downloaded and unpacked side by side. Jobs have no
+  secret in their environment, so none gets into a build script's output.
+- **What isn't:** the repository's own crates, those at another path, incremental state, and anything with a link in it. A `[patch]` to a local path is
+  the repository's own code: `Cargo.lock` gives it no source. Cargo compiles it in each job, and then the dependencies that use it.
+- **Who writes it:** main's own run alone, when its set is of other files or another image. Its job compiles and runs nothing, takes no slot, starts with no
+  `target/` at all (it doesn't build on the set before), and saves after the command passed. Its answer is neutral and never reused. When it fails, mek
+  tries again for other files or after its next start. Jobs of pull requests and merge groups have no URL that writes.
+
+The name picks the set, the manifest says what it was made of, and then cargo decides for each crate. A wrong hit would be something that changes what is
+compiled and that neither sees. Cargo sees the version of rustc, features, profile, `RUSTFLAGS`, target, the graph of the dependencies, and what a build script declares. So the
+name and the manifest have the rest, and much of that again:
+
+- **The name** is a hash of the workspace and of the command that only compiles: packages, features, profile, every `runs`. What changes nothing of the
+  build (`filter`, `ignored`, `threads`, `floor`) is left out. There is one set of each name, main's newest: nothing piles up.
+- **The manifest** has a line for each of these. A job compares them with its own before it takes anything, and one difference is a miss, which the log names:
+
+| Line | What it is | Why |
+| --- | --- | --- |
+| the format | a version number of mek's own | raising it drops every set at once |
+| `config` | every `rust-toolchain(.toml)` and `.cargo/config(.toml)` of the repository, by git's blob ids | `native` in one means no set, neither saved nor taken |
+| `lock` | every `Cargo.lock` and `Cargo.toml`, the same way | with its checksums, patches and profiles |
+| `image` | the Dockerfile, the pinned tools (cargo-llvm-cov, nextest), toolchains and packages, and the packages the job sees | mek's server can tell it before a machine starts |
+| `system` | the machine's own list of installed packages and their versions (`dpkg`'s) | the image's recipe pins no version of the C compiler, linker, libc, cmake or pkg-config, and `ring` compiles C |
+| `compiler` | `rustc -vV` and `cargo -vV`, which name their commits | a channel such as `stable` moves |
+| `place` | the whole environment of the command, and the path of `target/` | build scripts read `CC` or `CFLAGS` without saying so, and write paths down. mek clears the environment and sets the same for both jobs; `CARGO_HOME`, `HOME` and the checkout are in it |
+| `cpu` | the architecture, and the processor's model and flags from `/proc/cpuinfo` | a build script can look at the machine, and Fly's hosts differ. How often that is a miss, the trial shows |
+
+- **Another `Cargo.lock`:** `lock` is a line of its own, so taking main's newest set for another lockfile would change who takes a set and not what is stored. It is a
+  second step behind its own switch, and isn't built.
+- **What the wrapper does:** clippy's driver comes with the compiler's commit. `cargo llvm-cov` is pinned in the image, and its `llvm-cov-target` is part of the
+  paths in the set. The same `mek tool` command compiles in both jobs.
+
+Restoring, beside the source and the fetch phase:
+
+- Each part's SHA-256 (of the tar in it) is in the manifest, as is the job that made it, so parts of two sets never mix. The parts are unpacked as they arrive, by the job's user, into a
+  directory of their own. Nothing of them is used until every hash, every length and every line agrees. Hashing before unpacking would need the whole set on the disk twice.
+- Only plain files and directories that are a dependency's may be in it: a link, a path outside `target/` or a crate of the repository refuses all of it. Then the
+  directory becomes `target/` by one rename. Whatever fails, all that came is deleted.
+- The download ends after 4 s plus a second for each 20 MB.
+
+**The trial** runs for the first attempt of a pull request's own job, after it, one at a time, on a clean machine, and costs about that job's price again. Without a
+set that fits it runs nothing. It compares the end and the exit code, each test's name and result, warnings and errors, and the repository's own crates
+compiled. To measure it, name a repository, let main's run save and read "compiled dependencies tried" in mek's log: the times of both, the set's download, and how
+many crates from elsewhere cargo still compiled, which is 0 when it took the whole set.
+
+Once sets count for checks, a comparison stays on: a proposal is the first job that takes each new set, and one job a day for each repository. A wrong set would show at its first use, and
+what depends on the machine only now and then. That comes with the change that makes sets count.
+
+Measured on GitHub's `ubuntu-24.04` (4 cores), 2027-01-01, three rounds: dependencies fetched anew into an empty cargo home and git checkouts made anew before
+each. The command only compiled. The download isn't in it, and unpacking was one stream, not 8 parts.
+
+| | Packed | Empty `target/` | Unpack | With the set | Crates from elsewhere compiled |
+| --- | --- | --- | --- | --- | --- |
+| erk, coverage | 34 MB | 18.9 to 19.6 s | 0.2 s | 10.4 s | 0 |
+| erk, clippy (two feature sets) | 22 MB | 20.9 to 21.1 s | 0.2 s | 8.4 to 8.8 s | 0 |
+| erk, test | 34 MB | 25.5 to 25.7 s | 0.2 s | 11.6 to 11.7 s | 0 |
+| spectra's `desktop`, test | 441 MB | 146 to 149 s | 5.5 to 6.8 s | 40.5 to 41.3 s | 0 |
+
+Not measured: a machine of mek's.
+
 ### The remote cache
 
 A Bazel job's command has no network, so it reaches grotz (tinkworks/grotz) through `mek job`
