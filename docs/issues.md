@@ -68,9 +68,11 @@ Proposed, beyond those decisions:
   is, has the bare address. mek writes these itself, and reads them to know which change names an issue.
   A title is escaped, and left out where people who may not read the item would see it.
 - **Addresses tell the two apart as well**: GitHub's are `/app/o/r/issues/gh-12` and `/app/o/r/pulls/gh-12`, and
-  mek's `/app/o/r/issues/12` and `/app/o/r/crs/12`, each of which leads to the other when 12 is the other kind. Today the bare ones show GitHub's. That changes in step 1 below, and until mek has
-  an item 12 of its own the bare address leads to `gh-12`. Once it has, a saved address opens mek's, so the screen
-  links to `gh-12` too if there is one.
+  mek's `/app/o/r/issues/12` and `/app/o/r/crs/12`, each of which leads to the other when 12 is the other kind.
+- **Links already in use** have the bare number and mean GitHub's: the app has served `/app/o/r/issues/12` and
+  `/app/o/r/pulls/12` so far. From step 1 below mek writes only the new ones, and an old one leads to `gh-12` for as
+  long as mek has no item 12 of its own. After that `/issues/12` opens mek's, with a link to `gh-12` if there is
+  one. `/pulls/12` always leads to `gh-12`: mek's CRs are never under `/pulls/`.
 - **Milestones** have numbers of their own, on GitHub and in mek, so they are never named by number alone: "milestone
   `gh-3`" is GitHub's and "milestone 3" mek's, at `/app/o/r/milestones/gh-3` and `/milestones/3`.
 
