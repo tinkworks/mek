@@ -1389,6 +1389,9 @@ impl Host {
     }
 }
 
+/// A program with its arguments, and the only variables it starts with.
+type Start = (Vec<String>, Vec<(String, OsString)>);
+
 /// A command of the job's, and what this program runs before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Wrapped {
@@ -1402,7 +1405,7 @@ struct Wrapped {
 impl Wrapped {
     /// What to start, and with which variables. `vars` ([`environment`]) are for `argv` alone: what comes `before` it has
     /// this program's own `PATH` and nothing else, and `env` sets them once all of that is done.
-    fn start(&self, vars: Vec<(String, String)>, home: &Path) -> anyhow::Result<(Vec<String>, Vec<(String, OsString)>)> {
+    fn start(&self, vars: Vec<(String, String)>, home: &Path) -> anyhow::Result<Start> {
         let argv = self.argv.iter().map(|a| expand(a, home));
         let program = self.argv.first().context("an empty command")?;
         if self.before.is_empty() {
