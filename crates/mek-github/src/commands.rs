@@ -347,9 +347,13 @@ pub(crate) fn is_machine(function: &str) -> bool {
 /// Offline, then with the network. A download under 1 MB/s for 10 s is dropped, and cargo tries it again on a new
 /// connection; the last try has no such limit. One connection to GitHub in some hundred crawls at about 300 kB/s: the
 /// 311 MB of simee's one git dependency then took 1,000 s, not 40 (2026-12-26).
-const FETCH: &str = "cargo fetch --locked --offline 2>/dev/null \
-    || CARGO_HTTP_LOW_SPEED_LIMIT=1000000 CARGO_HTTP_TIMEOUT=10 cargo fetch --locked \
-    || cargo fetch --locked";
+///
+/// Each try says how long it took and its exit code, as the first one's errors aren't shown. `date` knows `%N` on Linux and
+/// macOS alike.
+const FETCH: &str = "try() { t=$(date +%s%N); \"$@\"; s=$?; echo \"$* took $((($(date +%s%N) - t) / 1000000)) ms, exit $s\"; return $s; }; \
+    try cargo fetch --locked --offline 2>/dev/null \
+    || try env CARGO_HTTP_LOW_SPEED_LIMIT=1000000 CARGO_HTTP_TIMEOUT=10 cargo fetch --locked \
+    || try cargo fetch --locked";
 
 /// `cargo fetch --locked`, once per lockfile on a warm slot (`mek tool once`, its stamp in `CARGO_HOME`): with the
 /// same `Cargo.lock` and toolchain, everything it names is in the slot's cargo home already. Even offline, the fetch
@@ -1145,6 +1149,35 @@ mod tests {
 
     fn argv(function: &str, options: Value) -> String {
         run(function, options).expect("a command").argv.join(" ")
+    }
+
+    /// The first try's errors aren't shown, so what the tries say of themselves is all there is to tell them apart.
+    #[cfg(unix)]
+    #[test]
+    fn each_try_of_the_fetch_says_how_it_ended() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = mek_testkit::Scratch::new("fetch-tries");
+        let cargo = scratch.path().join("cargo");
+        // A cargo that has nothing offline, and drops a slow connection until nothing tells it to.
+        std::fs::write(&cargo, "#!/bin/sh\necho why >&2\ncase \"$*$CARGO_HTTP_TIMEOUT\" in *--offline) exit 101;; *10) exit 7;; esac\n")
+            .expect("a script");
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        let path = format!("{}:/usr/bin:/bin", scratch.path().display());
+        let ran = std::process::Command::new("/bin/sh").args(["-c", FETCH]).env("PATH", path).output().expect("sh");
+        assert!(ran.status.success(), "{ran:?}");
+        let said = String::from_utf8(ran.stdout).expect("text");
+        let tries: Vec<(&str, &str)> = said
+            .lines()
+            .map(|line| {
+                let (tried, rest) = line.split_once(" took ").expect("its time");
+                let (ms, exit) = rest.split_once(" ms, ").expect("milliseconds");
+                assert!(ms.parse::<u32>().is_ok(), "{line}");
+                (tried, exit)
+            })
+            .collect();
+        let dropped = "env CARGO_HTTP_LOW_SPEED_LIMIT=1000000 CARGO_HTTP_TIMEOUT=10 cargo fetch --locked";
+        assert_eq!(tries, [("cargo fetch --locked --offline", "exit 101"), (dropped, "exit 7"), ("cargo fetch --locked", "exit 0")]);
+        assert_eq!(String::from_utf8_lossy(&ran.stderr).lines().count(), 2, "the offline try's errors are no news");
     }
 
     /// `options` with `archive: true`, which a repository says to build once.
