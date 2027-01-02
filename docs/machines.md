@@ -625,6 +625,58 @@ None of these is worth a second, so none was done:
 
 The log says how long each try of the fetch took and how it ended.
 
+### Crates through muztazh
+
+[muztazh](https://github.com/tinkworks/muztazh) is a registry in front of crates.io that holds back a version that is too new or known to
+be bad ([#704](https://github.com/tinkworks/mek/issues/704)). Off unless `MEK_MUZTAZH_SECRET` is set and `MEK_MUZTAZH_REPOSITORIES` names the
+repository ([hosting.md](hosting.md)). Then a job on a clean machine fetches its crates there (`apps/mek/src/cmd/job/muztazh.rs`), before
+`prepare`, whose own `cargo fetch` finds them all.
+
+**Never** for a fork's change, and never on a warm slot: an earlier job could have changed cargo or its home there, and cargo has the
+token in its environment. Nor for what fetches more than the crates of the job's own workspace (`sets` with another
+`workspace`, the checks of a `together`) or without a source of its own workspace, `check({ locked: true })`: those go to crates.io as before.
+
+What each rule is for: the repository may be hostile, and a token reads every crate muztazh has for 15 minutes.
+
+- **mek's server asks** for the token when it starts the machine, with its own secret, and gives it to the machine once (`POST
+  /machine/jobs/{id}/crates-token`). The spec says only that there is one.
+- **The machine asks mek** only after `cargo fetch --offline` failed: when the restored crates are all there is to get, no token is used.
+- **`cargo fetch` runs** before any command of the spec and after every process of the job's user was ended, and again so after it. Its folder
+  is empty and the job's user can't write there, so cargo reads no configuration of the repository's and rustup no toolchain file.
+  `mek job` reads the toolchain file, and names the toolchain. One with a `path` fails the job. The source, its
+  index and the credential provider come by `--config`, the token by cargo's variable for it. None of the spec's variables is set.
+- **The log** never has the token. Cargo prints a line of a manifest, a lockfile or a git dependency's manifest that it can't read, and one that
+  is a link to `/proc/self/environ` is the token's line. Cargo also cuts long lines. So of all that it prints, a line ends where `mzj_`
+  begins, or 8 characters in a row of the token's secret part.
+- **Afterwards** `CARGO_HOME/config.toml` names the source and its index, without a token, so that the job's commands look for the
+  crates where they are. A repository whose own `.cargo/config.toml` replaces crates.io wins over that.
+
+**crates.io stands in** only when muztazh can't be reached, or answers 401 or a 5xx whose text doesn't have `muztazh-held:`. `mek job` asks muztazh itself to
+know: what cargo prints is the repository's to shape. The log says so in capitals, and a 401 as a setup error. Every other failure fails the
+job: a held version with its name, when it may pass and what to do; "no matching version" with the remark that one may be held.
+
+**With the crate cache** a repository that is on has a copy of its own in the cache, as cargo names its directories by the index. Main's next run writes it.
+After crates.io stood in, nothing is saved. A version that was let through and is found bad later still comes out of the copy.
+
+**Compiled dependencies** depend on that directory too: cargo builds them again when the source changes. Measured on a busy Mac,
+2027-01-01, cargo 1.101.0 with 8 jobs, `cargo check --locked --offline --workspace --all-targets` of erk at 0fa0117 in one target directory,
+against a stand-in for muztazh on localhost:
+
+| | Crates checked | Seconds |
+| --- | --- | --- |
+| From crates.io, empty | 50 | 11.56 |
+| Again | 0 | 0.05 |
+| From muztazh | 49 | 9.59 |
+| Again | 0 | 0.05 |
+| From crates.io again | 49 | 9.75 |
+
+Nothing is thrown away by it today: a clean machine has no compiled state, and a warm slot stays with crates.io. Compiled dependencies kept for clean machines
+have to name the source in their key.
+
+**The time it adds** is in the log of each job: the whole, and the part that went on the token. The `--offline` try is 0.04 s without
+crates and 0.14 to 0.28 s with them (same Mac, day and erk, 3 runs each). The token is asked for while the machine starts, so a
+job waits for one request to mek. Not measured yet: that request and muztazh's own speed, from a machine.
+
 ### The remote cache
 
 A Bazel job's command has no network, so it reaches grotz (tinkworks/grotz) through `mek job`

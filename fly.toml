@@ -33,6 +33,10 @@ MEK_GITHUB_REPOSITORIES = "tinkworks/mek"
 # Clean machines of this repository restore the crates main downloaded (docs/machines.md, "Crates and git dependencies").
 MEK_CRATE_CACHE = "tinkworks/erk"
 
+# Clean machines of this repository get their crates through muztazh, once MEK_MUZTAZH_SECRET is set (docs/machines.md,
+# "Crates through muztazh").
+MEK_MUZTAZH_REPOSITORIES = "tinkworks/erk"
+
 # Where the git mirrors live: the machine's own disk, filled from MEK_GIT_BUCKET at start. Unset, mek keeps none.
 MEK_GIT_DIR = "/data/git"
 
