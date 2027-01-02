@@ -2291,6 +2291,111 @@ async fn mek_job_with_a_damaged_kept_clone_fetches_it_afresh() {
     server.shutdown().await;
 }
 
+/// Compiled dependencies (`mek_machines::built`), with the real cargo: main's job saves them, and another with its own
+/// clone and a new cargo home compiles none of them again, build script and all. Were the set ignored, the count would say
+/// so. A set that isn't exactly the one this job needs, or isn't whole, leaves the job with nothing run and no `target/`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(clippy::disallowed_methods, reason = "git and cargo make the dependency and its lockfile, and tar a hostile part")]
+async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
+    use mek_machines::built::{Built, NO_SET, PARTS};
+    use mek_machines::fetch::{Fetch, Object};
+    use mek_machines::job::{Ending, Report};
+    let scratch = mek_testkit::Scratch::new("mek-job-built");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let shell = |script: &str| {
+        let out = std::process::Command::new("sh").args(["-c", script]).current_dir(scratch.path()).env("ROOT", scratch.path()).output();
+        let out = out.expect("sh");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    shell(
+        "set -e; mkdir -p dep/src user/src; cd dep
+        echo 'pub fn a() -> &'\\''static str { include_str!(concat!(env!(\"OUT_DIR\"), \"/made\")) }' > src/lib.rs
+        echo made > input; echo 'fn main() { println!(\"cargo::rerun-if-changed=input\");
+        std::fs::copy(\"input\", format!(\"{}/made\", std::env::var(\"OUT_DIR\").unwrap())).unwrap(); }' > build.rs
+        printf '[package]\\nname = \"dep\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n' > Cargo.toml
+        git init -q; git add .; git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm one
+        cd ../user; echo 'fn main() { print!(\"{}\", dep::a()); }' > src/main.rs
+        printf '[package]\\nname = \"user\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n[dependencies]\\ndep = { git = \"file://%s/dep\" }\\n' \"$ROOT\" > Cargo.toml
+        CARGO_HOME=\"$ROOT/other\" cargo generate-lockfile",
+    );
+    let level = || Object {
+        manifest: server.url("http", "/bucket/set.manifest"),
+        parts: (0..PARTS).map(|n| server.url("http", &format!("/bucket/set.{n}"))).collect(),
+    };
+    // One directory for them all, as on a machine: where `target/` is counts.
+    let run = async |id: &str, main: bool, image: &str, more: &str| -> (Report, String) {
+        let built = Built { name: "n".to_owned(), image: image.to_owned(), get: (!main).then(level), put: main.then(level) };
+        let source = format!("cp -R '{}/.' . && {more} cargo fetch --locked", scratch.join("user").display());
+        let posted = board.post(mek_machines::job::Spec {
+            fetch: Fetch { built: Some(built), ..Fetch::default() },
+            prepare: vec![vec!["sh".to_owned(), "-c".to_owned(), source]],
+            ..job_spec(&server, id, &["cargo", "run", "--locked", "--offline"], 120)
+        });
+        let mut command = job_command(&server, &scratch.join("work"), id, &posted.token, None);
+        command.arg("--clean");
+        tokio::task::spawn_blocking(move || command.output().expect("mek job")).await.expect("join");
+        let report = posted.report(Duration::from_secs(60)).await.expect("a report");
+        (report, String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned())
+    };
+    let (report, log) = run("bbbbbb01", true, "i", "").await;
+    assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
+    assert!(log.contains("compiled dependencies saved: ") && log.contains("cargo compiled 1 crates that aren't"), "{log}");
+    let saved = mek_core::clock::lock(&objects).clone();
+    assert!(saved.contains_key("set.manifest") && saved.len() > 2, "{:?}", saved.keys());
+
+    let (report, log) = run("bbbbbb02", false, "i", "").await;
+    assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
+    assert!(log.contains("main's compiled dependencies are in target/: ") && log.contains("made\n"), "{log}");
+    assert!(log.contains("cargo compiled 0 crates that aren't the repository's own"), "the set was ignored: {log}");
+    assert!(log.contains("Compiling user "), "the repository's own crates are in no set: {log}");
+    assert_eq!(*mek_core::clock::lock(&objects), saved, "a job that takes a set writes none");
+
+    let refused = async |id: &str, image: &str, more: &str, why: &str| {
+        let (report, log) = run(id, false, image, more).await;
+        assert!(report.ending == Ending::Broken && report.summary.contains(NO_SET), "{why}: {report:?}\n{log}");
+        assert!(report.summary.contains(why), "{why}: {report:?}");
+        assert!(!log.contains("Compiling") && !scratch.join("work/src/target").exists(), "{why}: {log}");
+        assert!(!scratch.join("work.built").exists(), "{why}: what came is gone");
+    };
+    refused("bbbbbb03", "other", "", "the machine's image").await;
+    refused("bbbbbb04", "i", "echo '# more' >> Cargo.toml &&", "Cargo.lock or a manifest").await;
+    refused("bbbbbb05", "i", "mkdir -p .cargo && echo '# more' > .cargo/config.toml &&", "cargo's configuration").await;
+
+    let bad = |name: &str, bytes: Vec<u8>| {
+        let mut all = mek_core::clock::lock(&objects);
+        all.clone_from(&saved);
+        all.insert(name.to_owned(), bytes::Bytes::from(bytes));
+    };
+    bad("set.manifest", b"mek cache 2\n5\n".to_vec());
+    refused("bbbbbb06", "i", "", "the manifest").await;
+    bad("set.1", saved["set.1"][..saved["set.1"].len() / 2].to_vec());
+    refused("bbbbbb07", "i", "", "part 1").await;
+    // Parts of a set made of the same by another job.
+    let text = String::from_utf8(saved["set.manifest"].to_vec()).expect("text");
+    bad("set.manifest", text.replace("by bbbbbb01", "by bbbbbb99").into_bytes());
+    refused("bbbbbb08", "i", "", "another set's").await;
+    // A part with a link in it, and one with a file that is no dependency's, both of the right length.
+    for (id, plant, why) in [
+        ("bbbbbb09", "ln -s /etc/hosts target/link", "is a link or no file"),
+        ("bbbbbb10", "mkdir -p target/debug/build/user && echo x > target/debug/build/user/x", "isn't a dependency's"),
+    ] {
+        std::fs::write(scratch.join("part.zst"), &saved["set.0"]).expect("a part");
+        shell(&format!(
+            "set -e; rm -rf planted; mkdir planted; cd planted; zstd -dqc ../part.zst | tar -xf -; {plant}
+            COPYFILE_DISABLE=1 tar -cf ../new.tar *; zstd -qf ../new.tar -o ../new.zst"
+        ));
+        let (packed, unpacked) = (std::fs::read(scratch.join("new.zst")).expect("packed"), scratch.join("new.tar"));
+        let length = std::fs::metadata(unpacked).expect("a tar").len();
+        let first = text.lines().find(|line| line.starts_with("part ")).expect("a part");
+        bad("set.0", packed.clone());
+        let manifest = text.replacen(first, &format!("part {} {length}", packed.len()), 1);
+        mek_core::clock::lock(&objects).insert("set.manifest".to_owned(), bytes::Bytes::from(manifest));
+        refused(id, "i", "", why).await;
+    }
+    server.shutdown().await;
+}
+
 /// A handoff (#407): the job that builds a file puts it after its command passed, and a job that needs it has it in
 /// its home before its command. A command that fails, or passes without writing the file, puts nothing and the report
 /// says so.

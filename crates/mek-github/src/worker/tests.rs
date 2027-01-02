@@ -12,6 +12,7 @@ use mek_core::retry::Instant;
 use mek_core::wait::{Budget, until_blocking};
 
 mod amounts;
+mod built_deps;
 mod crate_cache;
 mod group_reach;
 mod left_open;

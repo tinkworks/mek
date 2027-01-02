@@ -97,8 +97,8 @@ impl Context<'_> {
         })
     }
 
-    /// The trial to follow `job`, whose answer counts: for a pull request's own job with no set yet to its name, when main
-    /// has the set it would take. `None` for every other.
+    /// The trial to follow `job`, whose answer counts: for the first attempt of a pull request's own job that main's
+    /// run would make a set for. `None` for every other.
     pub(crate) fn trial(&self, job: &Job, machines: &Arc<dyn Machines>, tenant: &str) -> Option<Trial> {
         let deps = self.built_deps.as_ref().filter(|_| self.own && !self.push && !self.unpushed)?;
         self.change.get("number").and_then(Value::as_u64)?;

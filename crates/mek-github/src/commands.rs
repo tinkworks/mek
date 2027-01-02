@@ -238,16 +238,15 @@ pub(crate) struct Command {
 /// The command that compiles what `function` with `options` would and runs none of it, for the functions whose compiled
 /// dependencies are kept (`built_deps`). Options that change nothing of what is compiled are not in it, so calls that differ
 /// in them share a set. `coverage` alone for now: of the jobs measured it is the longest whose set is small.
-pub(crate) fn compiles(function: &str, options: &Value) -> Option<Command> {
+pub(crate) fn compiles(function: &str, options: Option<&Map<String, Value>>) -> Option<Command> {
     if function != "coverage" {
         return None;
     }
-    let mut options = options.clone();
+    let mut fields = options?.clone();
     let runs_nothing = |fields: &mut Map<String, Value>| fields.retain(|key, _| !["filter", "ignored", "threads"].contains(&key.as_str()));
-    let fields = options.as_object_mut()?;
-    runs_nothing(fields);
+    runs_nothing(&mut fields);
     fields.get_mut("runs").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut).for_each(runs_nothing);
-    let mut command = command(function, &options).ok()?;
+    let mut command = command(function, Some(&fields)).ok()?;
     let floor = command.argv.iter().position(|arg| arg == "--floor")?;
     command.argv.splice(floor..floor.saturating_add(2), ["--build-only".to_owned()]);
     Some(command)
@@ -1452,14 +1451,14 @@ mod tests {
 
     #[test]
     fn a_coverage_that_only_compiles_has_every_option_that_changes_the_build() {
-        let of = |options: Value| compiles("coverage", &options).map(|c| c.argv.join(" "));
+        let of = |options: Value| compiles("coverage", options.as_object()).map(|c| c.argv.join(" "));
         let whole = json!({"floor": 72, "features": ["a/b"], "profile": "ci", "filter": "test(x)", "ignored": "only", "threads": 2});
         let argv = r#"mek tool coverage --build-only --run ["--workspace","--features","a/b","--cargo-profile","ci"]"#;
         assert_eq!(of(whole).as_deref(), Some(argv));
         let runs = json!({"floor": 1, "runs": [{"features": ["a/b"], "profile": "ci", "filter": "test(x)"}]});
         assert_eq!(of(runs).as_deref(), Some(argv));
         assert_ne!(of(json!({"floor": 72, "features": ["a/b"]})).as_deref(), Some(argv));
-        assert!(compiles("test", &json!({})).is_none());
+        assert!(compiles("test", json!({}).as_object()).is_none());
     }
 
     #[test]
