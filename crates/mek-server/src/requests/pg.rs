@@ -1,8 +1,8 @@
 //! Postgres [`Requests`], over `mek-db`'s pool (migration `000012_stranger_requests`). An add takes an
-//! advisory lock for its tenant, so dropping the tenant's expired requests, the counts against
-//! its [`Caps`] and the insert happen as one.
+//! advisory lock for its tenant, so the counts against its [`Caps`] and the insert
+//! happen as one. A deletion is skipped unless its transaction asks for it (migration `000049_requests_kept`).
 
-use super::{Caps, MAX_LIST, NewRequest, Request, Requests, StoreError, kept_since};
+use super::{Caps, MAX_LIST, NewRequest, Request, Requests, StoreError};
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
 use mek_settings::store::Scope;
@@ -39,14 +39,11 @@ impl Requests for PgRequests {
         Box::pin(async move {
             let (tenant, repository) = names(&request.scope);
             let at_ms = i64::try_from(request.at_ms).map_err(store)?;
-            let since = i64::try_from(kept_since(request.at_ms)).map_err(store)?;
             let per_repository = i64::try_from(self.caps.per_repository).map_err(store)?;
             let per_tenant = i64::try_from(self.caps.per_tenant).map_err(store)?;
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
             tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &tenant]).await.map_err(store)?;
-            // Expired requests go when the tenant's next one is kept: never on a timer (docs/hosting.md).
-            tx.execute("DELETE FROM mek_stranger_request WHERE tenant = $1 AND at_ms < $2", &[&tenant, &since]).await.map_err(store)?;
             let row = tx
                 .query_one(
                     "SELECT count(*), count(*) FILTER (WHERE repository = $2) FROM mek_stranger_request WHERE tenant = $1",
@@ -75,17 +72,16 @@ impl Requests for PgRequests {
         self.caps
     }
 
-    fn list<'a>(&'a self, scope: &'a Scope, limit: usize, now_ms: u64) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {
+    fn list<'a>(&'a self, scope: &'a Scope, limit: usize) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {
         Box::pin(async move {
             let (tenant, repository) = names(scope);
             let limit = i64::try_from(limit.min(MAX_LIST)).map_err(store)?;
-            let since = i64::try_from(kept_since(now_ms)).map_err(store)?;
             let client = self.pool.get().await.map_err(store)?;
             let rows = client
                 .query(
-                    "SELECT id, at_ms, title, body FROM mek_stranger_request WHERE tenant = $1 AND repository = $2 AND at_ms >= $3 \
-                     ORDER BY id DESC LIMIT $4",
-                    &[&tenant, &repository, &since, &limit],
+                    "SELECT id, at_ms, title, body FROM mek_stranger_request WHERE tenant = $1 AND repository = $2 \
+                     ORDER BY id DESC LIMIT $3",
+                    &[&tenant, &repository, &limit],
                 )
                 .await
                 .map_err(store)?;

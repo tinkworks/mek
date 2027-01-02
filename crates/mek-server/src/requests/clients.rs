@@ -4,10 +4,10 @@
 //! A client has two keys: its own (IPv4 whole, IPv6 by its /64, what one subscriber is given) and its
 //! network's (IPv4 /24, IPv6 /48), so rotating addresses within one network meets the network's looser
 //! limits. Each key has a token bucket and, per repository, the times of the requests it had kept in the
-//! last [`KEEP_FOR_MS`](super::KEEP_FOR_MS), capped. No address is written anywhere: the map is lost at a
+//! last [`SHARE_FOR_MS`](super::SHARE_FOR_MS), capped. No address is written anywhere: the map is lost at a
 //! restart, and so are the counts.
 
-use super::kept_since;
+use super::shared_since;
 use mek_core::clock::{SharedClock, lock};
 use mek_settings::store::Scope;
 use std::collections::{BTreeMap, HashMap};
@@ -61,7 +61,7 @@ impl Client {
 }
 
 /// The limits of one tier: a bucket refilling `rate` a second up to `burst`, and at most `keep`
-/// unexpired requests kept per repository.
+/// requests kept per repository in [`SHARE_FOR_MS`](super::SHARE_FOR_MS).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tier {
     pub(crate) rate: f64,
@@ -141,11 +141,11 @@ impl Clients {
     }
 
     /// Counts `client`'s request to `scope` at `at_ms` as kept, unless one of its keys has its tier's
-    /// `keep` unexpired there already: then it counts nothing and answers false.
+    /// `keep` there already: then it counts nothing and answers false.
     pub(crate) fn keep(&self, client: Client, scope: &Scope, at_ms: u64) -> bool {
         let now = self.clock.now();
         let keys = client.keys();
-        let since = kept_since(at_ms);
+        let since = shared_since(at_ms);
         let mut entries = lock(&self.entries);
         for &key in &keys {
             let cap = self.tier(key).keep;
@@ -266,8 +266,8 @@ mod tests {
         assert!(!clients.keep(v4(0x0a00_0004), &widgets(), 3), "the /24's cap");
         clients.unkeep(v4(0x0a00_0003), &widgets(), 3);
         assert!(clients.keep(v4(0x0a00_0004), &widgets(), 3), "taken back");
-        let later = super::super::KEEP_FOR_MS.saturating_add(3);
-        assert!(clients.keep(v4(0x0a00_0001), &widgets(), later), "its first ones expired");
+        let later = super::super::SHARE_FOR_MS.saturating_add(3);
+        assert!(clients.keep(v4(0x0a00_0001), &widgets(), later), "its first ones no longer count");
     }
 
     #[test]
