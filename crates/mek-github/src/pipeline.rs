@@ -2277,7 +2277,11 @@ impl Context<'_> {
         match function {
             _ if when_false_args(arguments) => Ok(Ok(None)),
             "bazel" => Ok(self.bazel_spec(arguments).await.map(Some)),
-            crate::pgmig_lint::NAME if !self.left_out(function, arguments) => Ok(self.pgmig_spec(arguments).await?.map(Some)),
+            crate::pgmig_lint::NAME if !self.left_out(function, arguments) => match self.pgmig_spec(arguments).await {
+                // Another attempt finds the same.
+                Err(error @ Error::TooManyFiles(_)) => Ok(Err(format!("{function}: {error}"))),
+                spec => Ok(spec?.map(Some)),
+            },
             _ => Ok(Ok(None)),
         }
     }
