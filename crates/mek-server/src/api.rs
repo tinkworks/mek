@@ -588,14 +588,15 @@ async fn observe(State(s): State<AppState>, matched: Option<MatchedPath>, req: R
 /// Body of `/healthz`.
 #[derive(Serialize)]
 struct HealthStatus {
-    /// Always `ok`: a process that can't say so doesn't answer.
+    /// `ok`, or `warming` while the mek before still acts and this one isn't ready to follow it.
     status: &'static str,
 }
 
 /// The process is up and answering. It asks nothing else, on purpose: Fly calls this every few
 /// seconds, and a query would keep Neon's compute from ever suspending.
-async fn healthz() -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Json(HealthStatus { status: "ok" })).into_response()
+async fn healthz(State(s): State<AppState>) -> Response {
+    let (code, status) = if s.is_warming() { (StatusCode::SERVICE_UNAVAILABLE, "warming") } else { (StatusCode::OK, "ok") };
+    (code, [(header::CACHE_CONTROL, "no-store")], Json(HealthStatus { status })).into_response()
 }
 
 /// Body of `/github/webhook`'s good answers.
@@ -1054,6 +1055,17 @@ mod tests {
         assert_eq!(ping(internal_router(AppState::new(Config::default()))).await.0, StatusCode::NOT_FOUND, "no runner, no route");
         let _ = stop.send(());
         tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("stops").expect("joins");
+    }
+
+    /// Fly stops the mek before once this one is healthy, so it isn't while it can't act yet. It answers all the same.
+    #[tokio::test]
+    async fn healthz_fails_while_warming() {
+        let state = AppState::new(Config::default());
+        state.set_warming(true);
+        assert_eq!(status(router(state.clone()), "GET", "/healthz").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status(router(state.clone()), "GET", "/").await, StatusCode::OK);
+        state.set_warming(false);
+        assert_eq!(status(router(state), "GET", "/healthz").await, StatusCode::OK);
     }
 
     /// The health check leaves the database alone; only `/readyz`, on the internal listener, asks.

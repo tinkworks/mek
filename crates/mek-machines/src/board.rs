@@ -54,6 +54,7 @@ struct Entry {
     /// What comes next may begin in the middle of a line whose start no mek has any more: it is left out to the line's end.
     amid: bool,
     report: watch::Sender<Option<Report>>,
+    unwanted: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for Board {
@@ -67,12 +68,31 @@ pub struct Posted {
     /// The token to start the machine with, as `MEK_JOB_TOKEN`.
     pub token: String,
     report: watch::Receiver<Option<Report>>,
+    unwanted: watch::Receiver<bool>,
 }
 
 impl Posted {
     /// Whether the report has come.
     pub(crate) fn reported(&self) -> bool {
         self.report.borrow().is_some()
+    }
+
+    /// [`Posted::report`], or `None` as soon as nobody wants it ([`Board::unwant`]). A report that came counts all the same.
+    pub(crate) async fn wanted_report(self, id: &str, limit: Duration) -> Option<Report> {
+        let mut unwanted = self.unwanted();
+        tokio::select! {
+            biased;
+            report = self.report(limit) => report,
+            Ok(_) = unwanted.wait_for(|unwanted| *unwanted) => {
+                tracing::info!(booking = id, "a job's run has ended: its machine is stopped");
+                None
+            }
+        }
+    }
+
+    /// Turns true once nobody wants the job ([`Board::unwant`]).
+    pub(crate) fn unwanted(&self) -> watch::Receiver<bool> {
+        self.unwanted.clone()
     }
 
     /// The report, or `None` when `limit` passes first or the job is forgotten.
@@ -115,6 +135,7 @@ impl Board {
     fn posted(&self, spec: Spec, again: bool) -> Posted {
         let token = job::token(&self.secret, &spec.id);
         let (tx, rx) = watch::channel(None);
+        let (unwanted, is_unwanted) = watch::channel(false);
         let kept = self.take_kept(&spec.id);
         let mut jobs = lock(&self.jobs);
         let handed = lock(&self.handed).remove(&spec.id);
@@ -124,9 +145,9 @@ impl Board {
             (None, Some(left)) => (left.log, left.dropped),
             (None, None) => (Vec::new(), 0),
         };
-        jobs.insert(spec.id.clone(), Entry { spec, log, dropped, amid, report: tx });
+        jobs.insert(spec.id.clone(), Entry { spec, log, dropped, amid, report: tx, unwanted });
         drop(jobs);
-        Posted { token, report: rx }
+        Posted { token, report: rx, unwanted: is_unwanted }
     }
 
     /// Keeps `log`, what an earlier mek had of job `id`'s, for when the job is posted here: what its machine sends next
@@ -197,10 +218,11 @@ impl Board {
 
     /// The jobs whose logs the next mek needs, with each log's length, the shortest first: those here without a report,
     /// and those an earlier mek handed over whose run hasn't asked for them yet. No box run: it hands over its own. Nor a
+    /// job whose run has ended, as no later mek posts it. Nor a
     /// job whose log is still amid a line: without one the next mek leaves out the rest of that line, as this one would.
     pub(crate) fn going_on(&self) -> Vec<(String, usize)> {
         let jobs = lock(&self.jobs);
-        let here = jobs.iter().filter(|(_, e)| e.report.borrow().is_none() && e.spec.function != BOX && !e.amid);
+        let here = jobs.iter().filter(|(_, e)| e.report.borrow().is_none() && !*e.unwanted.borrow() && e.spec.function != BOX && !e.amid);
         let mut all: Vec<(String, usize)> = here.map(|(id, e)| (id.clone(), e.log.len())).collect();
         all.extend(lock(&self.handed).iter().map(|(id, left)| (id.clone(), left.log.len())));
         all.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
@@ -266,6 +288,13 @@ impl Board {
     /// Job `id`'s log so far, and how many bytes past [`MAX_LOG`] were dropped.
     pub fn log(&self, id: &str) -> Option<(Vec<u8>, usize)> {
         lock(&self.jobs).get(id).map(|e| (e.log.clone(), e.dropped))
+    }
+
+    /// Notes that nobody waits for job `id`'s answer any more: its run has ended.
+    pub(crate) fn unwant(&self, id: &str) {
+        if let Some(e) = lock(&self.jobs).get(id) {
+            e.unwanted.send_replace(true);
+        }
     }
 
     /// Forgets job `id`: its machine's later calls are refused, and a machine seated for it is no longer.

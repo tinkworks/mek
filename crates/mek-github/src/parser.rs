@@ -269,19 +269,26 @@ fn serve(from: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
     for path in paths {
         files.push((path, receive(from)?));
     }
+    let mut cache = Vec::new();
     let judged = if let Some(root) = question["root"].as_str() {
         rune(root, files)
     } else {
+        if question["cache"] == true {
+            cache = receive(from)?;
+        }
         let merge =
             Merge { files, held: list(&question, "held")?, links: list(&question, "links")?, submodules: list(&question, "submodules")? };
         let mut load = |paths: &[String]| ask_for(paths, from, out).map_err(|error| format!("mek's parse lost the server: {error}"));
-        nagz_here(merge, &mut load, question["allowWarnings"] == true)
+        nagz_here(merge, &mut load, question["allowWarnings"] == true, &mut cache)
     };
-    let said = match judged {
+    let said = match &judged {
         Ok(answer) => json!({"outcome": answer.outcome.as_str(), "value": answer.value, "summary": answer.summary}),
         Err(why) => json!({"refused": why}),
     };
     send_json(out, &said)?;
+    if question["cache"] == true && judged.is_ok() {
+        send(out, &cache)?;
+    }
     out.flush()
 }
 
@@ -292,17 +299,22 @@ fn ask_for(paths: &[String], from: &mut impl Read, out: &mut impl Write) -> io::
     paths.iter().map(|_| receive(from)).collect()
 }
 
-/// The server's side: sends `question` with its `files`, and gives `load` what is asked for until the answer comes.
+/// The server's side: sends `question` with its `files`, and gives `load` what is asked for until the answer comes. A
+/// `cache`, when there is one, goes with the files, and the answer's takes its place.
 fn ask(
     from: &mut impl Read,
     out: &mut impl Write,
     question: &Value,
     files: impl Iterator<Item = Vec<u8>>,
     load: &mut Load<'_>,
+    cache: Option<&mut Vec<u8>>,
 ) -> Result<Answer, Stopped> {
     send_json(out, question)?;
     // Each file is dropped here once the process has it.
     files.into_iter().try_for_each(|bytes| send(out, &bytes))?;
+    if let Some(cache) = &cache {
+        send(out, cache)?;
+    }
     out.flush()?;
     loop {
         let said = receive_json(from)?;
@@ -321,7 +333,11 @@ fn ask(
         }
         let outcome = Outcome::ALL.iter().find(|outcome| said["outcome"] == outcome.as_str());
         let (Some(outcome), Some(summary)) = (outcome, said["summary"].as_str()) else { return Err(wrong("no answer").into()) };
-        return Answer::new(*outcome, said["value"].clone(), summary).map_err(|error| Stopped::Said(error.to_string()));
+        let answer = Answer::new(*outcome, said["value"].clone(), summary).map_err(|error| Stopped::Said(error.to_string()))?;
+        if let Some(cache) = cache {
+            *cache = receive(from)?;
+        }
+        return Ok(answer);
     }
 }
 
@@ -466,6 +482,7 @@ fn ask_process(
     question: &Value,
     files: impl Iterator<Item = Vec<u8>>,
     load: &mut Load<'_>,
+    cache: Option<&mut Vec<u8>>,
 ) -> Result<Answer, Unjudged> {
     #[expect(clippy::disallowed_methods, reason = "only a process can be bounded and ended, whatever it parses")]
     let mut command = Command::new(program);
@@ -479,7 +496,7 @@ fn ask_process(
     let bytes = std::cell::Cell::new(0usize);
     let sent = |file: &Vec<u8>| bytes.set(bytes.get().saturating_add(file.len()));
     let mut load = |paths: &[String]| load(paths).inspect(|files| files.iter().for_each(sent));
-    let asked = ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files.inspect(sent), &mut load);
+    let asked = ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files.inspect(sent), &mut load, cache);
     let (status, worked) = process.end();
     match asked {
         Ok(answer) => {
@@ -512,9 +529,12 @@ fn ask_process(
     }
 }
 
-fn nagz_here(merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, String> {
+/// `cache` is replaced by what nagz kept this time.
+fn nagz_here(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, cache: &mut Vec<u8>) -> Result<Answer, String> {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let linted = crate::nagz::lint(merge, load, allow_warnings, threads)?;
+    let mut kept = nagz::Cache::from_bytes(cache);
+    let linted = crate::nagz::lint_with(merge, load, allow_warnings, threads, &mut kept)?;
+    *cache = kept.to_bytes();
     crate::nagz::answer(&linted).map_err(|error| error.to_string())
 }
 
@@ -533,11 +553,19 @@ fn nagz_question(merge: Merge, allow_warnings: bool) -> (Value, impl Iterator<It
     (question, bytes.into_iter())
 }
 
-/// `nagz()`'s answer for `merge`, within the limits. Blocks.
-pub(crate) fn nagz(running: &Running, merge: Merge, load: &mut Load<'_>, allow_warnings: bool) -> Result<Answer, Unjudged> {
-    let Some(program) = PROGRAM.get() else { return nagz_here(merge, load, allow_warnings).map_err(Unjudged::Files) };
-    let (question, files) = nagz_question(merge, allow_warnings);
-    ask_process((program, LIMITS, running), &question, files, load)
+/// `nagz()`'s answer for `merge`, within the limits. What `cache` has isn't parsed again, and an answer leaves in it what the
+/// next call needs. Blocks.
+pub(crate) fn nagz(
+    running: &Running,
+    merge: Merge,
+    load: &mut Load<'_>,
+    allow_warnings: bool,
+    cache: &mut Vec<u8>,
+) -> Result<Answer, Unjudged> {
+    let Some(program) = PROGRAM.get() else { return nagz_here(merge, load, allow_warnings, cache).map_err(Unjudged::Files) };
+    let (mut question, files) = nagz_question(merge, allow_warnings);
+    question["cache"] = json!(true);
+    ask_process((program, LIMITS, running), &question, files, load, Some(cache))
 }
 
 /// `a11yLint()`'s answer for `files`, each with its path from `root`, within the limits. Blocks.
@@ -545,7 +573,7 @@ pub(crate) fn a11y(running: &Running, root: &str, files: Vec<(String, Vec<u8>)>)
     let Some(program) = PROGRAM.get() else { return rune(root, files).map_err(Unjudged::Files) };
     let (paths, bytes): (Vec<String>, Vec<Vec<u8>>) = files.into_iter().unzip();
     let none = &mut |_: &[String]| Err("a11yLint asks for no file".to_owned());
-    ask_process((program, LIMITS, running), &json!({"root": root, "files": paths}), bytes.into_iter(), none)
+    ask_process((program, LIMITS, running), &json!({"root": root, "files": paths}), bytes.into_iter(), none, None)
 }
 
 /// `nagz()`'s answer for `files` from a process of `program` with `limits`, for the e2e suite, which has the binary.
@@ -560,7 +588,7 @@ pub fn nagz_by(program: &Path, limits: Limits, files: Vec<(String, Vec<u8>)>) ->
 pub fn nagz_sent(program: &Path, limits: Limits, paths: &[String], bytes: impl Iterator<Item = Vec<u8>>) -> Result<Answer, Unjudged> {
     let question = json!({"files": paths, "held": [], "links": [], "submodules": [], "allowWarnings": false});
     let none = &mut |_: &[String]| Err("nothing is held".to_owned());
-    ask_process((program, limits, &Running::default()), &question, bytes, none)
+    ask_process((program, limits, &Running::default()), &question, bytes, none, None)
 }
 
 #[cfg(test)]
@@ -589,7 +617,7 @@ mod tests {
         let ((mut theirs, mut out), (mut from, mut back)) = (io::pipe().expect("a pipe"), io::pipe().expect("a pipe"));
         std::thread::scope(|scope| {
             scope.spawn(move || serve(&mut theirs, &mut back));
-            let answer = ask(&mut from, &mut out, question, files.into_iter(), load);
+            let answer = ask(&mut from, &mut out, question, files.into_iter(), load, None);
             drop(out);
             answer
         })
@@ -599,9 +627,34 @@ mod tests {
     fn the_answer_through_the_frames_is_the_one_without_them() {
         let (question, files) = nagz_question(merge(), false);
         let Ok(there) = asked(&question, files.collect(), &mut |paths: &[String]| Ok(held(paths))) else { panic!("no answer") };
-        let here = nagz_here(merge(), &mut |paths: &[String]| Ok(held(paths)), false).expect("an answer");
+        let here = nagz_here(merge(), &mut |paths: &[String]| Ok(held(paths)), false, &mut Vec::new()).expect("an answer");
         assert_eq!((there.outcome, &there.value, &there.summary), (here.outcome, &here.value, &here.summary));
         assert_eq!((there.outcome, &there.value["findings"]), (Outcome::Failed, &json!(2)), "{}", there.summary);
+    }
+
+    #[test]
+    fn the_cache_comes_back_with_the_answer_and_spares_the_next_parse() {
+        let lint = |cache: &mut Vec<u8>| {
+            let (mut question, files) = nagz_question(merge(), false);
+            question["cache"] = json!(true);
+            let ((mut theirs, mut out), (mut from, mut back)) = (io::pipe().expect("a pipe"), io::pipe().expect("a pipe"));
+            std::thread::scope(|scope| {
+                scope.spawn(move || serve(&mut theirs, &mut back));
+                let answer = ask(&mut from, &mut out, &question, files, &mut |paths: &[String]| Ok(held(paths)), Some(cache));
+                drop(out);
+                let Ok(answer) = answer else { panic!("no answer") };
+                (answer.outcome, answer.value, answer.summary)
+            })
+        };
+        let mut cache = Vec::new();
+        let cold = lint(&mut cache);
+        assert_eq!(nagz::Cache::from_bytes(&cache).len(), 2, "both files' findings");
+        let kept = cache.clone();
+        assert_eq!(lint(&mut cache), cold);
+        assert_eq!(cache, kept);
+        let mut nonsense = b"{".to_vec();
+        assert_eq!(lint(&mut nonsense), cold, "what isn't a cache is none");
+        assert_eq!(nonsense, kept);
     }
 
     #[test]
@@ -621,7 +674,7 @@ mod tests {
     #[test]
     fn a_process_that_ends_early_or_sends_nonsense_has_no_answer() {
         let nonsense = |bytes: &[u8]| {
-            let said = ask(&mut &bytes[..], &mut io::sink(), &json!({}), std::iter::empty(), &mut |paths: &[String]| Ok(held(paths)));
+            let said = ask(&mut &bytes[..], &mut io::sink(), &json!({}), std::iter::empty(), &mut |paths: &[String]| Ok(held(paths)), None);
             assert!(matches!(said, Err(Stopped::Broke(_))), "{bytes:?}");
         };
         let frame = |text: &str| {

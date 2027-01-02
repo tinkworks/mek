@@ -93,6 +93,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         crates_tried: crate::crate_cache::Tried::default(),
         presence: None,
         grotz: None,
+        nagz: Arc::default(),
         trust: None,
         packages: None,
         reruns: crate::rerun::Reruns::default(),
@@ -158,6 +159,8 @@ pub struct Worker<S> {
     crates_tried: crate::crate_cache::Tried,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
+    /// What `nagz()` found before, for each repository.
+    nagz: Arc<crate::nagz_cache::NagzCache>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
@@ -335,6 +338,13 @@ impl<S: Sleeper> Worker<S> {
         self
     }
 
+    /// Keeps what `nagz()` found where `cache` says; in memory only without this.
+    #[must_use]
+    pub fn with_nagz_cache(mut self, cache: crate::nagz_cache::NagzCache) -> Self {
+        self.nagz = Arc::new(cache);
+        self
+    }
+
     /// Keeps what cargo downloads for these repositories (`crate_cache::parse`) in the fetch cache's bucket too.
     #[must_use]
     pub fn with_crate_cache(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
@@ -455,8 +465,8 @@ impl<S: Sleeper> Worker<S> {
                 () = &mut sweeps => {}
                 () = self.queue.added() => {
                     // A newer push answers for the pull request: the run on its older head stops rather than make
-                    // the new one wait for its machines. Its jobs' machines end on their own limits. The next look ends
-                    // the run in the store, unless it goes on with it.
+                    // the new one wait for its machines. The next look ends the run in the store, and with it its jobs'
+                    // machines, unless it goes on with it.
                     for (job, handle) in busy.iter().zip(&handles) {
                         if matches!(job.kind, Kind::Pull(_)) && self.queue.has(job) && !handle.is_aborted() {
                             tracing::info!(repository = %job.repository, "a newer delivery for a pull request stops its older run");
@@ -714,6 +724,7 @@ impl<S: Sleeper> Worker<S> {
             for about in &left {
                 if let Opened::Mine(held) = self.runs.open(boot, about).await? {
                     self.end_left(held, why).await;
+                    self.sweeping.nobody_waits();
                 }
             }
             Ok::<_, mek_runs::Error>(())
@@ -737,6 +748,7 @@ impl<S: Sleeper> Worker<S> {
                 for run in runs {
                     tracing::info!(%repository, %scope, run, why, "ended a run nobody waits for");
                     self.run_ended(run);
+                    self.sweeping.nobody_waits();
                 }
             }
             Err(error) => tracing::warn!(%repository, %scope, %error, "couldn't end the runs nobody waits for"),
@@ -1055,6 +1067,7 @@ impl<S: Sleeper> Worker<S> {
                 .contains(&job.repository.to_string().to_ascii_lowercase())
                 .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
             grotz: self.grotz.clone(),
+            nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),
             firsts: self.firsts.clone(),

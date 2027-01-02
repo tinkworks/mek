@@ -483,7 +483,12 @@ impl Store for MemStore {
 
     fn runs_of<'a>(&'a self, jobs: &'a [JobId]) -> BoxFut<'a, Result<BTreeMap<JobId, RunOf>, Error>> {
         let inner = self.inner();
-        let of = |row: &Row| RunOf { run: row.run.id, open: row.run.outcome.is_none(), ended_ms: row.times.ended_ms };
+        let of = |row: &Row| RunOf {
+            run: row.run.id,
+            main: row.run.about.scope == Scope::Main,
+            open: row.run.outcome.is_none(),
+            ended_ms: row.times.ended_ms,
+        };
         let found = inner.runs.values().flat_map(|row| row.jobs.iter().map(move |e| (e.job.id, of(row))));
         ready(Ok(found.filter(|(id, _)| jobs.contains(id)).collect()))
     }

@@ -745,6 +745,8 @@ pub struct Listed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunOf {
     pub run: RunId,
+    /// Whether it is about main's files ([`Scope::Main`]).
+    pub main: bool,
     pub open: bool,
     /// When it ended, in milliseconds since the Unix epoch, if it has and the store keeps time.
     pub ended_ms: Option<i64>,

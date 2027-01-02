@@ -912,10 +912,14 @@ pub async fn a_job_names_its_run_and_whether_it_goes_on(s: &dyn Store) {
     s.finish(open, lint, 1, &answer(Outcome::Passed)).await.expect("finish");
     s.end(ended, Ending::Cancelled, "").await.expect("end");
     let found = s.runs_of(&[test, lint, gone, JobId::MAX]).await.expect("runs");
-    let goes_on = crate::RunOf { run: open.run(), open: true, ended_ms: None };
+    let goes_on = crate::RunOf { run: open.run(), main: false, open: true, ended_ms: None };
     assert_eq!(found.len(), 3, "{found:?}");
     assert_eq!((found[&test], found[&lint]), (goes_on, goes_on));
     assert_eq!((found[&gone].run, found[&gone].open), (ended.run(), false));
+    let main = opened(s, &about("conformance/runs-of", Scope::Main, 3)).await;
+    let its = s.call(main, &call("test", true, None)).await.expect("call").id;
+    assert!(s.runs_of(&[its]).await.expect("runs")[&its].main);
+    s.end(main, Ending::Done, "").await.expect("end");
     let listed = s.at_head("conformance/runs-of", &commit(0xee)).await.expect("listed");
     let times = listed.iter().find(|l| l.run.id == ended.run()).expect("the run").times;
     assert_eq!(found[&gone].ended_ms, times.ended_ms);

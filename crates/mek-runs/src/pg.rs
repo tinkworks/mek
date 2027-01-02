@@ -642,12 +642,13 @@ impl Store for PgStore {
     fn runs_of<'a>(&'a self, jobs: &'a [JobId]) -> BoxFut<'a, Result<std::collections::BTreeMap<JobId, RunOf>, Error>> {
         Box::pin(async move {
             let of = format!(
-                "SELECT j.id, j.run_id, r.ended_at IS NULL AS open, {} FROM mek_run_job j JOIN mek_run r ON r.id = j.run_id
+                "SELECT j.id, j.run_id, r.scope = 'main' AS main, r.ended_at IS NULL AS open, {} FROM mek_run_job j JOIN mek_run r ON r.id = j.run_id
                  WHERE j.id = ANY($1)",
                 times_of("r")
             );
             let rows = self.client().await?.query(&of, &[&jobs]).await.map_err(err)?;
-            let run = |row: &Row| RunOf { run: row.get("run_id"), open: row.get("open"), ended_ms: times(row).ended_ms };
+            let run =
+                |row: &Row| RunOf { run: row.get("run_id"), main: row.get("main"), open: row.get("open"), ended_ms: times(row).ended_ms };
             Ok(rows.iter().map(|row| (row.get("id"), run(row))).collect())
         })
     }

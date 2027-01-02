@@ -2683,13 +2683,46 @@ fn the_shares_of_an_archive_run_every_test_once() {
     assert!(failed.lines().any(|l| l.contains("FAIL") && l.trim_end().ends_with("kinds cargo")), "{failed}");
 }
 
+/// A fourth crate in [`write_archive_fixture`]'s workspace, a proc macro with a test of its own, which links `libstd`
+/// dynamically.
+#[cfg(unix)]
+fn write_proc_macro_crate(built: &std::path::Path) {
+    let p = built.join("p");
+    std::fs::create_dir_all(p.join("src")).expect("src");
+    let manifest = "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n";
+    std::fs::write(p.join("Cargo.toml"), manifest).expect("manifest");
+    let lib = "#[proc_macro]\npub fn same(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }\n#[test]\nfn t1() {}\n";
+    std::fs::write(p.join("src/lib.rs"), lib).expect("lib");
+    std::fs::write(built.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\", \"p\"]\n").expect("workspace");
+}
+
+/// The toolchain in `sysroot` as one in `rustup`, a `RUSTUP_HOME`: cargo itself, the libraries, and a rustc that says its
+/// libraries are there.
+#[cfg(unix)]
+fn slots_toolchain(rustup: &std::path::Path, sysroot: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = rustup.join(FIXTURE_TOOLCHAIN);
+    let here = bin.parent().expect("the toolchain");
+    std::fs::create_dir_all(&bin).expect("toolchain");
+    std::fs::copy(sysroot.join("bin/cargo"), bin.join("cargo")).expect("the toolchain's cargo");
+    std::os::unix::fs::symlink(sysroot.join("lib"), here.join("lib")).expect("the toolchain's libraries");
+    let (from, rustc) = (sysroot.display(), bin.join("rustc"));
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*'--print target-libdir'*) '{from}/bin/rustc' \"$@\" | sed 's|^{from}|{}|' ;;\n\
+         *) exec '{from}/bin/rustc' \"$@\" ;;\nesac\n",
+        here.display()
+    );
+    std::fs::write(&rustc, script).expect("rustc");
+    std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).expect("executable");
+}
+
 /// `mek job` unpacks a share's archive beside its source and nextest runs from that: every test, those that read a
-/// compiled-in path too. An archive that isn't whole, or none, runs nothing and leaves nothing in cargo's target directory;
-/// neither does a source that fails.
+/// compiled-in path or load the toolchain's libraries too. A source that fails runs nothing. What a bad archive does:
+/// `beside`'s own tests, which don't wait for the second try.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mek_job_runs_a_share_from_an_archive_unpacked_beside_its_source() {
-    use mek_machines::job::{Ending, HANDOFF_FAILED, Handoff, Source};
+    use mek_machines::job::{Ending, Handoff, Source};
     let scratch = mek_testkit::Scratch::new("mek-job-beside");
     let (server, board, objects) = job_server_with_bucket(&scratch).await;
     let (cache, moved, home) = (scratch.join("cache"), scratch.join("build-machine"), scratch.join("home"));
@@ -2697,6 +2730,16 @@ async fn mek_job_runs_a_share_from_an_archive_unpacked_beside_its_source() {
         std::fs::create_dir_all(dir).expect("dir");
     }
     write_archive_fixture(&cache.join("src"));
+    write_proc_macro_crate(&cache.join("src"));
+    // The toolchain's own programs: the job's home has no rustup.
+    #[expect(clippy::disallowed_methods, reason = "asks rustc where its toolchain is")]
+    let sysroot = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    let sysroot = std::path::PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
+    // The build's toolchain is where a slot has it, and a share finds the image's there.
+    slots_toolchain(&cache.join("rustup"), &sysroot);
+    let (image, bare) = (scratch.join("image-rustup"), scratch.join("image-without"));
+    slots_toolchain(&image, &sysroot);
+    std::fs::create_dir_all(&bare).expect("an image with no toolchain");
     let options = serde_json::json!({"partition": "1/1", "archive": true});
     let [build, run, _] = mek_github::archive_commands(options.as_object().expect("an object")).expect("partitioned");
     for command in [to_strings(&["cargo", "generate-lockfile", "--offline"]), build] {
@@ -2706,16 +2749,10 @@ async fn mek_job_runs_a_share_from_an_archive_unpacked_beside_its_source() {
     std::fs::rename(&cache, &moved).expect("the build machine's directories move away");
     std::fs::remove_dir_all(moved.join("target")).expect("its target goes");
     let whole = std::fs::read(home.join("mek-tests.tar.zst")).expect("the archive");
-    // The toolchain's own programs: the job's home has no rustup.
-    #[expect(clippy::disallowed_methods, reason = "asks rustc where its toolchain is")]
-    let sysroot = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
-    let path = format!("{}/bin:{}", String::from_utf8_lossy(&sysroot.stdout).trim(), std::env::var("PATH").expect("PATH"));
+    let path = format!("{}/bin:{}", sysroot.display(), std::env::var("PATH").expect("PATH"));
     let source = format!("cp -R '{}/src/.' .", moved.display());
-    let share = async |id: &str, archive: Option<&[u8]>, tarball: &str| {
-        objects_clear(&objects);
-        if let Some(archive) = archive {
-            mek_core::clock::lock(&objects).insert("handoff".to_owned(), bytes::Bytes::copy_from_slice(archive));
-        }
+    mek_core::clock::lock(&objects).insert("handoff".to_owned(), bytes::Bytes::copy_from_slice(&whole));
+    let share = async |id: &str, tarball: &str, toolchains: &std::path::Path| {
         let _ = std::fs::remove_dir_all(&cache);
         let mut spec = job_spec(&server, id, &[], 120);
         spec.argv = run.iter().map(|a| if a == mek_machines::slots::MOUNT { cache.display().to_string() } else { a.clone() }).collect();
@@ -2733,6 +2770,7 @@ async fn mek_job_runs_a_share_from_an_archive_unpacked_beside_its_source() {
         });
         let posted = board.post(spec);
         let mut command = job_command(&server, &scratch.join(format!("work-{id}")), id, &posted.token.clone(), None);
+        command.env("RUSTUP_HOME", toolchains);
         // Not the outer nextest's.
         for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
             command.env_remove(name);
@@ -2744,16 +2782,14 @@ async fn mek_job_runs_a_share_from_an_archive_unpacked_beside_its_source() {
         assert!(!cache.join("mek-unpacking").exists() && !scratch.join(format!("work-{id}/home/mek-tests.tar.zst")).exists());
         (report, log)
     };
-    let (report, log) = share("ccccccc1", Some(&whole), "/tarball").await;
+    let (report, log) = share("ccccccc1", "/tarball", &image).await;
     assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
     assert!(log.contains(&format!("beside the source: {} bytes", whole.len())) && !log.contains("/bucket/"), "{log}");
-    assert!(log.contains("17 tests run: 17 passed") && !log.contains("Compiling"), "{log}");
-    for (id, archive) in [("ccccccc2", Some(&whole[..whole.len() / 2])), ("ccccccc3", Some(&b"no archive"[..])), ("ccccccc4", None)] {
-        let (report, log) = share(id, archive, "/tarball").await;
-        assert!(report.ending == Ending::Broken && report.summary.starts_with(HANDOFF_FAILED), "{report:?}\n{log}");
-        assert!(!log.contains("tests run") && !cache.join("target").exists(), "{log}");
-    }
-    let (report, log) = share("ccccccc5", Some(&whole), "/bucket/no-source").await;
+    assert!(log.contains("18 tests run: 18 passed") && !log.contains("Compiling"), "{log}");
+    // The proc macro's own test loads the toolchain's `libstd`: with no toolchain at the slot's path it can't.
+    let (report, log) = share("ccccccc6", "/tarball", &bare).await;
+    assert!(report.ending == Ending::Failed && log.contains("libstd"), "{report:?}\n{log}");
+    let (report, log) = share("ccccccc5", "/bucket/no-source", &image).await;
     assert!(report.ending == Ending::Broken && report.summary.starts_with("the source didn't fetch"), "{report:?}\n{log}");
     assert!(!log.contains("tests run"), "{log}");
     server.shutdown().await;
@@ -7155,7 +7191,9 @@ async fn handover(db: Option<&TestDb>) {
         Some(db) => match *db {},
     };
     // The seeded row has no holder: what runs beside a version that never writes it takes at once.
+    assert_eq!(holder.another("new").await, Ok(false), "nobody holds");
     assert_eq!(holder.take("old").await, Ok(true));
+    assert_eq!((holder.another("new").await, holder.another("old").await), (Ok(true), Ok(false)));
     assert_eq!(holder.take("new").await, Ok(false), "held");
     assert_eq!(holder.take("old").await, Ok(true), "the same machine again");
     assert_eq!(holder.release("new").await, Ok(false), "only the holder releases");
@@ -7187,6 +7225,7 @@ async fn handover(db: Option<&TestDb>) {
     // Still the old mek's run: its write is taken, not refused as lost.
     store.end(held, Ending::Done, "done").await.expect("the old mek's last write");
     assert_eq!(holder.release("old").await, Ok(true));
+    assert_eq!(holder.another("new").await, Ok(false), "released");
     polls.go.add_permits(1);
     assert_eq!(new.await.expect("joined"), (Some(Took::Free), 0), "nothing was left to take over");
     assert_eq!(holder.take("old").await, Ok(false), "the new mek holds");

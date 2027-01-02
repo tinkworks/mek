@@ -27,6 +27,8 @@ pub trait Holder: Send + Sync {
     fn take<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>>;
     /// Makes `me` the holder whoever holds.
     fn seize<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<(), Error>>;
+    /// Whether a mek other than `me` holds and hasn't released. Writes nothing.
+    fn another<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>>;
     /// Releases the row, if `me` still holds it.
     fn release<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>>;
 }
@@ -128,6 +130,13 @@ impl Holder for MemHolder {
         })
     }
 
+    fn another<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>> {
+        Box::pin(async move {
+            let row = lock(&self.row);
+            Ok(!row.1 && row.0 != me)
+        })
+    }
+
     fn release<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>> {
         Box::pin(async move {
             let mut row = lock(&self.row);
@@ -163,8 +172,8 @@ mod pg {
             PgHolder { pool }
         }
 
-        /// Runs `statement` with `me` as `$1`, and says how many rows it wrote.
-        async fn write(&self, statement: &str, me: &str) -> Result<u64, Error> {
+        /// Runs `statement` with `me` as `$1`, and says how many rows it wrote or found.
+        async fn run(&self, statement: &str, me: &str) -> Result<u64, Error> {
             let failed = |e: &dyn std::fmt::Display| Error::Store(e.to_string());
             let client = mek_db::pg::client(&self.pool).await.map_err(|e| failed(&e))?;
             let params: [&(dyn ToSql + Sync); 1] = [&me];
@@ -180,18 +189,23 @@ mod pg {
     impl Holder for PgHolder {
         fn take<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>> {
             let take = "UPDATE mek_holder SET holder = $1, released = FALSE WHERE id = 1 AND (released OR holder = $1)";
-            Box::pin(async move { Ok(self.write(take, me).await? > 0) })
+            Box::pin(async move { Ok(self.run(take, me).await? > 0) })
         }
 
         fn seize<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<(), Error>> {
             let seize = "INSERT INTO mek_holder (id, holder, released) VALUES (1, $1, FALSE)
                          ON CONFLICT (id) DO UPDATE SET holder = $1, released = FALSE";
-            Box::pin(async move { self.write(seize, me).await.map(drop) })
+            Box::pin(async move { self.run(seize, me).await.map(drop) })
+        }
+
+        fn another<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>> {
+            let another = "SELECT 1 FROM mek_holder WHERE id = 1 AND NOT released AND holder <> $1";
+            Box::pin(async move { Ok(self.run(another, me).await? > 0) })
         }
 
         fn release<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>> {
             let release = "UPDATE mek_holder SET released = TRUE WHERE id = 1 AND holder = $1";
-            Box::pin(async move { Ok(self.write(release, me).await? > 0) })
+            Box::pin(async move { Ok(self.run(release, me).await? > 0) })
         }
     }
 }
@@ -309,6 +323,13 @@ mod tests {
             Box::pin(async move {
                 self.fail()?;
                 self.row.seize(me).await
+            })
+        }
+
+        fn another<'a>(&'a self, me: &'a str) -> BoxFut<'a, Result<bool, Error>> {
+            Box::pin(async move {
+                self.fail()?;
+                self.row.another(me).await
             })
         }
 

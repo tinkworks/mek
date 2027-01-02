@@ -3,7 +3,8 @@
 //! when one of those runs ends for which a booking was left. A booking that can't be told yet, as its machine may still be
 //! on its way, is looked at again when the next run of any kind ends after that time; what a failed sweep or a start with no
 //! clear answer left, when the next run ends; what a job's own end left, as it says so ([`Machines::left`]), since its run
-//! can be over by then. Never on a timer.
+//! can be over by then. And at once when a run ends that nobody waits for, such as one a newer push supersedes: its jobs
+//! may still be on machines ([`Sweeping::nobody_waits`]). Never on a timer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -31,6 +32,8 @@ struct Seen {
     waited: BTreeSet<RunId>,
     /// The runs that ended while it went on: it may have read them as open.
     ended: BTreeSet<RunId>,
+    /// A run that nobody waits for ended while it went on.
+    again: bool,
     /// From when on a sweep can tell more ([`Swept::later`]), since the Unix epoch.
     later: Option<Duration>,
 }
@@ -47,6 +50,16 @@ impl Sweeping {
         }
     }
 
+    /// A run was ended in the middle: the sweep tells its jobs' machines to stop.
+    pub(crate) fn nobody_waits(&self) {
+        let mut seen = lock(&self.seen);
+        if seen.swept {
+            self.due.notify_one();
+        } else {
+            seen.again = true;
+        }
+    }
+
     /// Sweeps now, and after each [`Sweeping::ended`] that may leave more to do. Never returns.
     pub(crate) async fn run<S: Sleeper>(&self, machines: Option<&dyn Machines>, runs: &dyn Store, retry: &Executor<S>, apart: &Apart) {
         let Some(machines) = machines else {
@@ -59,7 +72,9 @@ impl Sweeping {
             let again = {
                 let mut seen = lock(&self.seen);
                 let ended = std::mem::take(&mut seen.ended);
-                let again = waited.iter().any(|run| ended.contains(run)) || (machines.unsettled() && !ended.is_empty());
+                let again = std::mem::take(&mut seen.again)
+                    || waited.iter().any(|run| ended.contains(run))
+                    || (machines.unsettled() && !ended.is_empty());
                 (seen.waited, seen.later) = (waited, later);
                 seen.waited.retain(|run| !ended.contains(run));
                 seen.swept = !again;
@@ -107,7 +122,11 @@ async fn states(runs: &dyn Store, jobs: Vec<String>) -> Result<BTreeMap<String, 
     }
     let found = runs.runs_of(&ids).await.map_err(|e| e.to_string())?;
     let at = |ms: i64| u64::try_from(ms).ok().map(Duration::from_millis);
-    let state = |of: mek_runs::RunOf| if of.open { RunState::Open(of.run) } else { RunState::Ended(of.ended_ms.and_then(at)) };
+    let state = |of: mek_runs::RunOf| match (of.open, of.main) {
+        (true, _) => RunState::Open(of.run),
+        (false, false) => RunState::Ended(of.ended_ms.and_then(at)),
+        (false, true) => RunState::EndedMain(of.ended_ms.and_then(at)),
+    };
     Ok(found.into_iter().map(|(id, of)| (id.to_string(), state(of))).collect())
 }
 
@@ -163,6 +182,23 @@ mod tests {
 
     fn apart() -> Apart {
         Apart { clock: std::sync::Arc::new(mek_core::clock::Fake::default()), metrics: None }
+    }
+
+    #[test]
+    fn a_run_nobody_waits_for_is_swept_at_once_and_once() {
+        let (sweeping, machines, runs) = (Sweeping::default(), Counted::default(), mek_runs::MemStore::default());
+        let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
+        let count = || machines.0.load(std::sync::atomic::Ordering::Relaxed);
+        let apart = apart();
+        // Before the first sweep is over: one more after it.
+        sweeping.nobody_waits();
+        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry, &apart));
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 2);
+        sweeping.nobody_waits();
+        assert!(run.as_mut().now_or_never().is_none());
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 3);
     }
 
     #[test]

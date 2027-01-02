@@ -184,6 +184,13 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let github_worker = github_worker.map(|worker| match mek_machines::store::Bucket::from_env(|name| std::env::var(name).ok()) {
         Ok(bucket) => {
             tracing::info!(?bucket, "bazel()'s fetch phase keeps its cache in this bucket");
+            let worker = match mek_github::nagz_cache::NagzCache::over_https(bucket.clone(), clock.clone()) {
+                Ok(cache) => worker.with_nagz_cache(cache),
+                Err(error) => {
+                    tracing::warn!(%error, "no client for the bucket: what nagz() found is kept until mek stops");
+                    worker
+                }
+            };
             let worker = worker.with_fetch_cache(bucket);
             match std::env::var("MEK_CRATE_CACHE").ok().map(|list| mek_github::crate_cache::parse(&list)) {
                 Some(Ok(repositories)) => {
@@ -430,12 +437,17 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     // only the local disk is written.
     let warm_mirrors = mirrors.filter(|_| !served.is_empty()).map(|remote| (remote, served.clone()));
     let place = Arc::new(Place::new(crate::backend::holder(&a.db)?, std::env::var("FLY_MACHINE_ID").ok()));
+    // Fly stops the mek before as soon as this one is healthy. So while another holds, this one isn't before its mirrors
+    // are filled: nobody would act until they are. With no other mek, deliveries have nowhere else to go.
+    state.set_warming(warm_mirrors.is_some() && place.another_holds().await);
+    let warming = state.clone();
     let taking = tokio::spawn({
         let (place, stop, warm_stop, job_logs) = (place.clone(), stopped(), stopped(), job_logs.clone());
         async move {
             if let Some((remote, repositories)) = warm_mirrors {
                 fill_mirrors(remote, repositories, warm_stop).await;
             }
+            warming.set_warming(false);
             // Before anything acts: the mek before has stopped appending by now, and no job is booked before the
             // volumes are.
             let before = async {
@@ -533,8 +545,9 @@ async fn take_job_logs(board: &mek_server::machine_jobs::Board, logs: &dyn mek_m
     }
 }
 
-/// The longest a boot waits for the mirrors to fill from object storage before it takes over anyway.
-const WARM_LIMIT: Duration = Duration::from_mins(3);
+/// The longest a boot waits for the mirrors to fill from object storage before it is healthy and takes over anyway. With
+/// Fly's check every 15 s it has to stay well below fly.toml's `wait_timeout`, or the deploy fails.
+const WARM_LIMIT: Duration = Duration::from_secs(75);
 
 /// Where logs are kept (docs/hosting.md, "Logs"): the fetch cache's bucket, when its variables are there. Otherwise
 /// `None`, and mek's log names what is missing: Postgres then keeps them.
