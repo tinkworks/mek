@@ -3224,6 +3224,21 @@ fn unanswered(title: &str, why: &str) -> Result<Answer, Error> {
     Answer::new(Outcome::NoAnswer, value, &findings(&[("Why", &[why.to_owned()])])).map_err(Error::Runs)
 }
 
+/// A tree as repo-rules takes it, and its symbolic links apart, by path with the id of the blob that holds the target.
+fn entries_and_links(listed: Vec<TreeEntry>) -> (Vec<(String, repo_rules::Entry)>, BTreeMap<String, String>) {
+    let (mut entries, mut links) = (Vec::with_capacity(listed.len()), BTreeMap::new());
+    for entry in listed {
+        match entry.kind {
+            Kind::File | Kind::Executable => entries.push((entry.path, repo_rules::Entry::File)),
+            Kind::Submodule => entries.push((entry.path, repo_rules::Entry::Submodule)),
+            Kind::Link => {
+                links.insert(entry.path, entry.sha);
+            }
+        }
+    }
+    (entries, links)
+}
+
 /// Runs repo-rules' check on a blocking thread, whose synchronous reads this worker — async, holding
 /// GitHub's token — answers one by one over a channel, with the sizes bounded. The thread is one
 /// `spawn_blocking`, so the check itself needs no thread of its own per file and no runtime is nested
@@ -3267,17 +3282,7 @@ async fn repo_check(
             .map_err(anyhow::Error::msg)
         };
         let base = repo_rules::Base { rev: &base_rev, read: &mut at_base };
-        let mut links = BTreeMap::new();
-        let mut entries = Vec::with_capacity(listed.len());
-        for entry in listed {
-            match entry.kind {
-                Kind::File | Kind::Executable => entries.push((entry.path, repo_rules::Entry::File)),
-                Kind::Submodule => entries.push((entry.path, repo_rules::Entry::Submodule)),
-                Kind::Link => {
-                    links.insert(entry.path, entry.sha);
-                }
-            }
-        }
+        let (entries, links) = entries_and_links(listed);
         let mut link_cache = BTreeMap::new();
         let tree = repo_rules::Tree::new(entries).asking(|path| {
             // The link there, or one below: a folder that holds only links is a folder too.

@@ -1405,11 +1405,6 @@ impl State {
         if let Some(answered) = self.git_object(path) {
             return answered;
         }
-        if let Some(id) = path.strip_prefix("/git/blobs/") {
-            self.reads.push(format!("blob@{id}"));
-            let found = self.files.values().find(|bytes| blob_id(bytes) == id);
-            return found.map_or_else(missing, |bytes| (StatusCode::OK, HeaderMap::new(), bytes.clone()));
-        }
         if let Some(tree) = path.strip_prefix("/git/trees/").and_then(|p| p.strip_suffix("?recursive=1")) {
             self.reads.push(format!("tree@{tree}"));
             // A commit that has the tree of another lists its files.
@@ -1481,12 +1476,16 @@ impl State {
         self.check_runs(path)
     }
 
-    /// `/git/ref/tags/{tag}` and `/git/commits/{sha}`.
+    /// `/git/ref/tags/{tag}`, `/git/blobs/{id}` and `/git/commits/{sha}`.
     fn git_object(&self, path: &str) -> Option<Answered> {
         let missing = || refused(StatusCode::NOT_FOUND);
         if let Some(tag) = path.strip_prefix("/git/ref/tags/") {
             let tag = decoded(tag);
             return Some(if self.tags.contains(&tag) { ok(&json!({"ref": format!("refs/tags/{tag}")})) } else { missing() });
+        }
+        if let Some(id) = path.strip_prefix("/git/blobs/") {
+            let found = self.files.values().find(|bytes| blob_id(bytes) == id);
+            return Some(found.map_or_else(missing, |bytes| (StatusCode::OK, HeaderMap::new(), bytes.clone())));
         }
         let at = path.strip_prefix("/git/commits/")?;
         Some(self.parents.get(at).map_or_else(missing, |parents| {
