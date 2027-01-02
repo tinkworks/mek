@@ -1517,15 +1517,19 @@ fn repo_rules_has_a_size_and_a_time_limit() {
     let long = format!("[[forbid]]\nid = \"no\"\nwhy = \"{}\"\nfiles = [\"*.md\"]\npattern = \"x\"\n", "w".repeat(4 << 10));
     let looping = format!("l{}", "/y".repeat(63));
     let (small, short) = (Limits { mib: 64, ..LIMITS }, Limits { work: Duration::from_millis(60), ..LIMITS });
+    // Under what the problems that repo-rules keeps take, which is at most 16 MiB of text, and once more to report them.
+    let tiny = Limits { mib: 16, ..LIMITS };
+    let paths: Vec<String> = (0..20_000).map(|n| format!("{n}.md")).collect();
+    // Long reasons: repo-rules keeps only the first problems and counts the rest, which stays within the memory.
+    let mut give = |_: &str| "x\nx\nx\nx\n".to_owned();
+    let many = rules_by(&mek_bin(), small, &long, &paths, &[], &mut give).expect("an answer");
+    assert_eq!((many.outcome, many.value["title"].as_str()), (mek_runs::Outcome::Failed, Some("80000 problems")), "{}", many.summary);
     let cases = [
-        // Long reasons.
-        (long.as_str(), "x\nx\nx\nx\n".to_owned(), String::new(), small, "more than 64 MiB"),
         // Long targets.
-        (links, "[a](l) [b](l) [c](l) [d](l)\n".to_owned(), "y".repeat(4_000), small, "more than 64 MiB"),
+        (links, "[a](l) [b](l) [c](l) [d](l)\n".to_owned(), "y".repeat(4_000), tiny, "more than 16 MiB"),
         // Links that lead back to themselves.
         (links, "[a](l)\n".repeat(50), looping, short, "more than 0.06 s of processor time"),
     ];
-    let paths: Vec<String> = (0..20_000).map(|n| format!("{n}.md")).collect();
     for (rules, text, target, limits, says) in cases {
         let links: &[(&str, String)] = if target.is_empty() { &[] } else { &[("l", target)] };
         let mut given = 0;
