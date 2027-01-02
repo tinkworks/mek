@@ -294,10 +294,8 @@ mod tests {
                 let text = String::from_utf8_lossy(&bytes);
                 if Path::new(path).extension().is_some_and(|e| e == "rs") {
                     text.lines().any(|line| loom_attribute(line) || loom_use(line))
-                } else if path.ends_with("Cargo.toml") {
-                    text.lines().any(loom_section)
                 } else {
-                    false
+                    path.ends_with("Cargo.toml") && text.lines().any(loom_section)
                 }
             })
             .collect();
