@@ -561,8 +561,10 @@ report's `restore_ms`, `download_ms` and `save_ms` carry them.
 
 ### Crates and git dependencies
 
-A trial, off unless `MEK_CRATE_CACHE` names the repository ([hosting.md](hosting.md)). It is removed if it saves less than about 3 s on
-the longest job of a check on a real machine. Before naming a repository, check that its copy fits the 6 s limit (spectra's `desktop`, 268 MB,
+Off unless `MEK_CRATE_CACHE` names the repository ([hosting.md](hosting.md)). On tinkworks/erk it took 3.1 to 4.6 s off the fetch phase of
+each of the eight jobs that fetch crates, and 4.1 s off the longest (11.72 to 7.65 s): the `Time:` lines of one check without it
+(erk#225, 2027-01-02 00:06 UTC) and one with it (erk#227, 00:54 UTC).
+Before naming a repository, check that its copy fits the 6 s limit (spectra's `desktop`, 268 MB,
 needs about 45 MB/s) and that it uses no registry with a git index, as `tidy` checks only `git/db`. With it a job on a clean machine restores what cargo downloaded
 for main before its `cargo fetch`, and downloads the difference only (`crates/mek-github/src/crate_cache.rs`,
 `apps/mek/src/cmd/job/crates.rs`). A warm slot has a cargo home of its own and restores nothing. Nor do a Windows
@@ -600,9 +602,28 @@ runs each. The download from the bucket isn't in it.
 | spectra | 56 MB | 8.2 to 11.5 s | 3.5 to 4.8 s |
 | spectra's `desktop` | 268 MB | 22.5 to 26.5 s | 6.4 to 9.3 s |
 
-With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch took 1.8 and 2.0 s, against 5.6 and 5.7 s. Not measured: a
-machine. To do so, name a repository, let a run of main save, and compare the log's "took" of `cargo fetch` plus "cache restored from level 0 … in … ms", on
-the longest job of a check, with the same before.
+With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch took 1.8 and 2.0 s, against 5.6 and 5.7 s.
+
+**What is left of `cargo fetch`** after a restore, 2.3 to 2.5 s on erk's machines (erk#227), is no download: its log
+names none. It is unpacking the crates of every target and checking out the git dependencies; on a Mac the offline try, the first, passes. Measured on a busy Mac on 2027-01-01 with cargo 1.101.0, erk
+at 30d044f, `cargo fetch --locked --offline` in a new `CARGO_HOME` that holds what is kept, 3 runs each:
+
+| | Seconds |
+| --- | --- |
+| With what is kept | 1.75, 1.81, 2.50 |
+| And `registry/src` there | 0.65, 0.72, 1.17 |
+| And `git/checkouts` there | 1.14, 1.16, 1.26 |
+| And both there | 0.17, 0.17, 0.19 |
+
+None of these is worth a second, so none was done:
+
+- **Keep what is unpacked.** The copy grows from 35.3 to 63.5 MB, and unpacking it took 1.5 to 4.8 s, not 0.1 to 0.2 s. Nothing
+  would check it either: cargo reads `registry/src` and `git/checkouts` as they are.
+- **Fetch for Linux alone** (`--target x86_64-unknown-linux-gnu`): 0.6 to 1.0 s less (1.16 to 2.00 s against 1.74 to 3.00 s in the same rounds), and a command that
+  reads every target's crates, as `cargo metadata` does, then unpacks the rest.
+- **Unpack the crates side by side**, outside cargo: `tar` took 0.3 to 0.6 s for 8 at once and 1.0 to 1.7 s for one after another.
+
+The log says how long each try of the fetch took and how it ended.
 
 ### The remote cache
 
