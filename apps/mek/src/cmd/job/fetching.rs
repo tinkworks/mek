@@ -751,7 +751,7 @@ mod tests {
             (read_manifest(&url, scratch.path(), ""), part, put(&url, &file, scratch.path(), ""), get(&url, &scratch.path().join("got")))
         };
         let (manifest, part, saved, got) = all(200);
-        assert_eq!((manifest.expect("read"), part.expect("copied")), ("moved".to_owned(), 5));
+        assert_eq!((manifest.expect("read"), part.expect("copied")), ("moved".to_owned(), (5, None)));
         saved.expect("saved");
         got.expect("fetched");
         assert_eq!(std::fs::read_to_string(scratch.path().join("got")).expect("there"), "moved");
