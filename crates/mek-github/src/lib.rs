@@ -41,6 +41,7 @@ mod machines;
 mod mirrored;
 mod missed;
 mod nagz;
+pub mod nagz_cache;
 pub mod packages;
 pub mod parser;
 pub mod person;

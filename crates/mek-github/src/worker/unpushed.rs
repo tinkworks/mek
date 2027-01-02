@@ -184,6 +184,7 @@ impl<S: Sleeper> Worker<S> {
             fetch_cache: None,
             crates: None,
             grotz: None,
+            nagz: self.nagz.clone(),
             presence: Arc::new(crate::archive::HttpPresence(read_only.github.http.clone())),
             mint: Arc::new(|| Box::pin(std::future::ready(Err("no machine runs work that isn't pushed".to_owned())))),
             firsts: Arc::new(mek_runs::MemFirsts::default()),

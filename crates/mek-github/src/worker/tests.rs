@@ -2924,24 +2924,34 @@ async fn nagz_lints_the_merge_from_the_mirror() {
     let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
     store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
 
-    let mut app = app();
-    app.github.pull(5, &sha(2), &base, &base);
-    app.github.file_at(&merge, crate::pipeline::FILE, "await nagz(); await nagz({ allowWarnings: true });");
-    app.github.merge(5, &merge);
-    app.worker = app.worker.with_mirror(store);
-    app.deliver("opened");
-    app.work().await;
-    let named = app.named();
-    assert!(
-        named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz allowWarnings success".to_owned()),
-        "{named:?}"
-    );
-    let found = app.started("mek / nagz").2;
-    assert!(found.contains("src/lib.rs:2:5") && found.contains("clippy::needless_return"), "{found}");
-    let reads = app.github.reads();
-    let from_api: Vec<&String> =
-        reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
-    assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
+    let pipeline = "await nagz(); await nagz({ allowWarnings: true });";
+    for fork in [false, true] {
+        let mut app = app();
+        app.github.pull(5, &sha(2), &base, &base);
+        if fork {
+            app.github.fork(5);
+        }
+        app.github.file_at(&merge, crate::pipeline::FILE, pipeline);
+        app.github.file_at(&base, crate::pipeline::FILE, pipeline);
+        app.github.merge(5, &merge);
+        app.worker = app.worker.with_mirror(store.clone());
+        app.deliver("opened");
+        app.work().await;
+        let named = app.named();
+        assert!(
+            named.contains(&"mek / nagz failure".to_owned()) && named.contains(&"mek / nagz allowWarnings success".to_owned()),
+            "{named:?}"
+        );
+        let found = app.started("mek / nagz").2;
+        assert!(found.contains("src/lib.rs:2:5") && found.contains("clippy::needless_return"), "{found}");
+        let reads = app.github.reads();
+        let from_api: Vec<&String> =
+            reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
+        assert!(from_api.is_empty(), "nothing of the merge but the pipeline from the API: {from_api:?}");
+        let kept = app.worker.nagz.get(crate::fake::REPOSITORY).await;
+        let empty = nagz::Cache::from_bytes(&kept).is_empty();
+        assert_eq!(empty, fork, "what it found is kept for the next one, but never from a fork");
+    }
 }
 
 /// Without a mirror, `nagz()` is skipped: it never reads a tree file by file through GitHub's API.
