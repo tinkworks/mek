@@ -13,8 +13,12 @@ use std::sync::atomic::AtomicBool;
 impl<S: Sleeper> Worker<S> {
     /// Records a run of the repository's default branch, if this run is on it, and logs what came of it. One that
     /// ended red starts its bisect; the end of a test of a bisect goes on with that one, and is recorded nowhere.
+    /// With checks off it is recorded and no more: a bisect starts runs and posts a check.
     pub(super) async fn look_run(&self, job: &Job, run: &RunEvent) {
         if let Some(red) = run.bisects {
+            if !self.checks {
+                return;
+            }
             return self.look_bisect(job, red, Some(run.run)).await;
         }
         let result =
@@ -22,7 +26,7 @@ impl<S: Sleeper> Worker<S> {
         match result {
             Ok(recorded) => {
                 tracing::info!(repository = %job.repository, run = run.run, recorded, "looked at a run");
-                if recorded && matches!(run.conclusion, Some(RunConclusion::Failure | RunConclusion::TimedOut)) {
+                if self.checks && recorded && matches!(run.conclusion, Some(RunConclusion::Failure | RunConclusion::TimedOut)) {
                     self.look_bisect(job, run.run, None).await;
                 }
             }
@@ -233,6 +237,24 @@ mod tests {
             assert!(row.contains(&sha(at)) && row.contains(result), "{row}");
         }
         assert_eq!(main.tested().len(), 2, "an answer starts nothing");
+    }
+
+    /// `MEK_CHECKS=off`: a red main is recorded, and starts, posts and reports nothing; nor does a bisect go on.
+    #[tokio::test]
+    async fn with_checks_off_a_red_main_is_only_recorded() {
+        let mut main = Main::green(4).await;
+        main.worker.checks = false;
+        main.ends(2, 4, "failure").await;
+        let recorded = main.store.run(crate::fake::REPOSITORY_ID, 2).await.expect("the store").expect("recorded");
+        assert_eq!(recorded.conclusion, Some(RunConclusion::Failure));
+        assert_eq!((main.tested().len(), main.github.checks().len()), (0, 0));
+
+        main.worker.checks = true;
+        main.ends(3, 4, "failure").await;
+        assert_eq!(main.tested(), [sha(3)], "a bisect under way");
+        main.worker.checks = false;
+        main.test_ends("failure").await;
+        assert_eq!((main.tested().len(), main.github.checks().len()), (1, 0));
     }
 
     #[tokio::test]

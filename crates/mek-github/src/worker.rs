@@ -73,6 +73,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let firsts = Arc::new(mek_runs::MemFirsts::new(clock.clone(), runs.clone()));
     let worker = Worker {
         queue,
+        checks: settings.checks,
         repositories: settings.repositories,
         github,
         retry: Executor::new(policy, sleeper),
@@ -126,6 +127,8 @@ pub struct Worker<S> {
     /// Where the app is served, for the link in a check: `https://<host>/app`.
     app: Option<String>,
     queue: Arc<Queue>,
+    /// Whether mek judges changes ([`Settings::checks`]): without, no run is resumed and no red main is bisected.
+    checks: bool,
     /// The repositories mek acts on: a run left open by an earlier start is resumed only for these.
     repositories: Vec<crate::settings::Repository>,
     github: Arc<Github>,
@@ -523,6 +526,10 @@ impl<S: Sleeper> Worker<S> {
                     continue;
                 }
             };
+            if !self.checks {
+                self.end_left(held, "mek's checks were turned off before the run's end.").await;
+                continue;
+            }
             let Some(repository) = self.repositories.iter().find(|r| r.is(&run.about.repository.name)) else {
                 self.end_left(held, "mek no longer acts on this repository.").await;
                 continue;

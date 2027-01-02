@@ -103,7 +103,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             let repositories: Vec<String> = settings.repositories().iter().map(ToString::to_string).collect();
             tracing::info!(?repositories, "GitHub App: taking deliveries at /github/webhook");
             if !settings.checks() {
-                tracing::warn!("MEK_CHECKS=off: no pull request, merge group or push to main gets a check");
+                tracing::warn!("MEK_CHECKS=off: no pull request, merge group or push to main gets a check, and no red main is bisected");
             }
             let (mut receiver, mut worker) = github_worker(settings, &a.db, runs.clone(), settings_store.clone(), &clock, metrics.clone())?;
             if let Some(address) = a.app_dir.as_ref().and_then(|_| public_url()) {
