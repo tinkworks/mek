@@ -29,7 +29,7 @@ the cheap checks first:
 | erk can't scan it | 503 `scan_failed`; nothing is kept |
 | mek doesn't serve the repository | 202 `received`; nothing is kept |
 | the client had 20 requests kept in this repository in 30 days, or its network 100 | 429 `too_many`; nothing is kept |
-| the repository keeps 1,000 requests, or its tenant 3,000 | 429 `full`; nothing is kept |
+| the repository keeps 1,000 requests, or its tenant 3,000 ([deleted ones](#deleting-them) aside) | 429 `full`; nothing is kept |
 
 64 KiB holds a title and body at their longest with every character escaped as a surrogate pair
 (two `\u` escapes of four hex digits, 12 bytes), as Python's `json.dumps` writes an emoji.
@@ -80,10 +80,12 @@ the limits above (docs/hosting.md, "How often it asks the database").
 
 ## Reading them
 
-`GET /api/repos/{owner}/{repo}/requests` (`?limit=`, at most 100), newest first, to a token of
+`GET /api/repos/{owner}/{repo}/requests` (`?limit=`, at most 100), newest first, without the deleted ones. `next` in
+the answer is the `?before=` of the next page, and null on the last one. It answers a token of
 `MEK_API_TOKENS` whose principal is a person (`user:`) with `maintain` or `admin` in the tenant.
 `settings::allows` says no for every agent grant, and the route refuses an agent's principal before it
-asks: both answer 403.
+asks: both answer 403. An admin also gets `room`: how many requests the repository and its owner keep and how many
+deleted ones they have, each beside its limit, and `nearly_full` from 80% of one on.
 
 No command or MCP tool reads them: `mek-cli`, which makes both from one table of operations, does not
 depend on `mek-server` and never names the route. The e2e suite checks that, and asks every public
@@ -95,13 +97,35 @@ environment) can ask the route as that person.
 
 ## How long they are kept
 
-For good: the owner's decision (2027-01-01). What mek makes of it, such as how requests are deleted,
-is in [issues.md](issues.md#requests): deleting one will hide it, not remove it, and isn't built yet. Nothing expires,
-and none is dropped to make room, so until deleting is built a full repository stays full and refuses new ones with `full`.
+For good: the owner's decision (2027-01-01). What mek makes of it is in [issues.md](issues.md#requests). Nothing expires,
+and none is dropped to make room: a full repository refuses new ones with `full` until a maintainer deletes some.
 
 The version before migration `000050_requests_kept` deleted requests over 30 days old. A deploy can roll back to it, so
 a trigger skips every deletion whose transaction hasn't said `set_config('mek.delete_requests', 'on', true)`. After a
 rollback that version doesn't show the old requests, but counts them, so it can answer `full` while it shows few.
+
+## Deleting them
+
+Deleting hides a request and can always be undone; its row stays (migration `000051_requests_deleted`). These routes are
+for the same people as the list, and every refusal there holds here.
+
+| `/api/repos/{owner}/{repo}/requests` and | Does | Who |
+| --- | --- | --- |
+| `POST /delete` with `{"ids": [1, 2]}`, `{"before_ms": N}` or `{"all": true}` | deletes nothing: answers how many there are, the question to show, and a `confirm` | `maintain` or `admin` |
+| the same with `confirm` | deletes exactly the requests counted, or nothing and a 409 `changed` when they are no longer the same. One that arrived since stays | the same |
+| `GET /deleted` | lists deleted ones, paged as above, each with who deleted it, when, and until when they can take it back | an admin: all. A maintainer: their own, until then |
+| `POST /deletions/{id}/undo` | restores all that entry `id` of the action log hid, or hides again what it restored | an admin always. Who did it: a deletion for 7 days, a restoring at any time |
+| `POST /deletions/{id}/skip` | ends those 7 days now | an admin |
+
+- The 7 days are `MEK_REQUEST_UNDO_DAYS` ([hosting.md](hosting.md)). Nothing runs when they end: each read compares them with the clock.
+- A deletion that the person asking may not see gets the 404 of one that isn't there.
+- Each deletion, undo and skip is an entry in the action log (`request.delete`, `request.skip`) with who and how many, never
+  a word of a request, in one transaction with the rows. Only this store writes those verbs.
+- An undo is by entry, so a request deleted again since then stays with the later deletion.
+- Up to 5,000 deleted requests in a repository and 15,000 in a tenant take no room from new ones. Past that a deletion
+  still hides, makes no room, and its answer has a `note` that says so. Restoring is never refused, also into a full repository.
+- After a rollback to the version before, which doesn't know that they are deleted, maintainers see them again, and they
+  count towards `full`.
 
 ## Not here yet
 
@@ -109,5 +133,6 @@ What is decided for these, and how a request becomes an issue: [issues.md](issue
 
 - Who sent it. mek has no sign-in yet, so a request is anonymous: a maintainer can't reply, promote
   the person or block them until a stranger signs in with GitHub.
-- Deleting them, which hides them: by a maintainer, or by who sent them.
+- Deleting one's own request, as who sent it.
+- mek's operators reading and restoring deleted requests, and removing the text of one for a secret or a legal demand.
 - A maintainer's view in the app and a person-only command; the inbox item a new request makes.

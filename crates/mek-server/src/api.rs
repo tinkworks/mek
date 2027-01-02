@@ -278,6 +278,8 @@ fn compression() -> CompressionLayer<impl Predicate> {
 ///   the trust ladder and vouches, only when `MEK_API_TOKENS` is set (`people`)
 /// - `POST /api/repos/{owner}/{repo}/requests` takes a stranger's request with no token, for a tenant
 ///   `MEK_API_TOKENS` names; `GET` lists them to its maintainers, never to an agent (`requests`)
+/// - `POST .../requests/delete` hides them, `GET .../requests/deleted` lists those to who may restore them, and
+///   `POST .../requests/deletions/{id}/undo` and `.../skip` do that and end the wait (`requests::delete`)
 /// - `/api/repos/{owner}/{repo}/agents/...` takes and reads what agents say of a repository, only when
 ///   `MEK_API_TOKENS` is set (`agent_api`)
 /// - `GET /api/sessions`, `GET` and `PUT /api/sessions/{id}`: the app's sessions of the person holding
@@ -412,7 +414,12 @@ pub fn router(state: AppState) -> Router {
         app = people_routes(app);
     }
     if state.0.requests.is_some() {
-        app = app.route("/api/repos/{owner}/{repo}/requests", get(requests::list).post(requests::submit));
+        app = app
+            .route("/api/repos/{owner}/{repo}/requests", get(requests::list).post(requests::submit))
+            .route("/api/repos/{owner}/{repo}/requests/delete", post(requests::delete::delete))
+            .route("/api/repos/{owner}/{repo}/requests/deleted", get(requests::delete::deleted))
+            .route("/api/repos/{owner}/{repo}/requests/deletions/{id}/skip", post(requests::delete::skip))
+            .route("/api/repos/{owner}/{repo}/requests/deletions/{id}/undo", post(requests::delete::undo));
     }
     if state.0.sessions.is_some() {
         app = app.route("/api/sessions", get(sessions::list)).route("/api/sessions/{id}", get(sessions::get).put(sessions::put));

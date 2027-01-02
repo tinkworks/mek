@@ -36,7 +36,7 @@ use std::sync::Mutex;
 #[cfg(feature = "postgres")]
 pub(crate) mod pg;
 #[cfg(feature = "postgres")]
-pub use pg::PgStore;
+pub use pg::{PgStore, append_in, get_in};
 
 /// The most entries one read returns.
 pub const MAX_LOG: usize = 100;
@@ -226,7 +226,7 @@ fn irreversible_verb(what: &str) -> bool {
 
 /// Verbs only their domain's store writes, each with the change it records in one transaction or
 /// under one lock: [`Store::append`] refuses them, and so an undo of one (which copies its `what`).
-const RESERVED_PREFIXES: &[&str] = &["trust.", "vouch."];
+const RESERVED_PREFIXES: &[&str] = &["request.", "trust.", "vouch."];
 
 fn reserved_verb(what: &str) -> bool {
     RESERVED_PREFIXES.iter().any(|p| what.starts_with(p))
@@ -491,8 +491,9 @@ pub trait Store: Send + Sync {
     /// with the store's clock read once the action is locked: the check and the append are one, so two
     /// steps on one action never both pass. An action that follows a step this build doesn't know
     /// (written by a newer mek) is not judged: that is an [`AppendError::Store`]. A verb its own
-    /// domain's store writes (`trust.*`, [`crate::trust`]) is refused ([`Refused::Reserved`]), and so is
-    /// any step that follows one, an undo included.
+    /// domain's store writes (`trust.*`, [`crate::trust`]; `request.*`, the requests' store in
+    /// `mek-server`) is refused ([`Refused::Reserved`]), and so is any step that follows one, an undo
+    /// included.
     fn append<'a>(&'a self, action: &'a Action) -> BoxFut<'a, Result<Entry, AppendError>>;
 
     /// Entry `id`, if there is one this build can read. (Unlike [`Store::state`], `get` and `log` skip
@@ -526,8 +527,8 @@ impl MemStore {
     }
 
     /// [`Store::append`] without a future, so a domain store ([`crate::trust`]) can append under its
-    /// own lock: its change and its entry are one.
-    pub(crate) fn append_now(&self, action: &Action) -> Result<Entry, AppendError> {
+    /// own lock: its change and its entry are one. It allows a reserved verb: only a domain store calls it.
+    pub fn append_now(&self, action: &Action) -> Result<Entry, AppendError> {
         action.check().map_err(Refused::from)?;
         let mut log = self.entries();
         let now_ms = at_ms(self.clock.as_ref()).map_err(AppendError::Store)?;
@@ -542,7 +543,7 @@ impl MemStore {
     }
 
     /// [`Store::get`] without a future.
-    pub(crate) fn get_now(&self, id: u64) -> Option<Entry> {
+    pub fn get_now(&self, id: u64) -> Option<Entry> {
         find(&self.entries(), id).cloned()
     }
 
