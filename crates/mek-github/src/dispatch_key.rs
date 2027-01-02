@@ -52,6 +52,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         prepare,
         fetch,
         git,
+        tree,
         packages,
         argv,
         env,
@@ -143,6 +144,11 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
             });
             h.u64(u64::from(*stage));
         });
+    }
+    // Only when it is named, as above. A machine that an earlier mek started compares no files, and is never taken for this.
+    if let Some(tree) = tree {
+        hash.str("tree");
+        hash.str(tree);
     }
     format!("v2:{}", hash.finish())
 }
@@ -269,6 +275,7 @@ mod tests {
                 ..Fetch::default()
             },
             git: false,
+            tree: None,
             packages: None,
             argv: vec!["cargo".to_owned(), "clippy".to_owned()],
             env: BTreeMap::new(),
@@ -354,6 +361,7 @@ mod tests {
             ("cache clean", with(&|s| s.fetch.cache.as_mut().expect("a cache").clean = true)),
             ("cache crates", with(&|s| s.fetch.cache.as_mut().expect("a cache").crates = true)),
             ("git", with(&|s| s.git = true)),
+            ("tree", with(&|s| s.tree = Some("def".to_owned()))),
             ("no packages", with(&|s| s.packages = Some(Vec::new()))),
             ("packages", with(&|s| s.packages = Some(vec!["nasm".to_owned()]))),
             ("argv", with(&|s| s.argv.push("--all".to_owned()))),

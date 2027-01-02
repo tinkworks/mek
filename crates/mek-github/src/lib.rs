@@ -67,6 +67,7 @@ mod summary;
 mod sweep;
 mod time;
 mod together;
+mod trees;
 pub mod trust;
 mod turns;
 pub mod unpushed;

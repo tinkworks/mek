@@ -18,7 +18,7 @@ use mek_machines::plain_tar::Seen;
 
 use super::beside::{Stop, Whole, hashed, only_files, unpack_into};
 use super::fetching::{CRATES_MANIFEST, config, heard, listen, mb, put, read_manifest, say};
-use super::{Host, Tools, environment, make_private, remove_any};
+use super::{Tools, environment, make_private, remove_any};
 
 /// How long a set may take, from the start of its download: this and [`SLOWEST`]'s time for its bytes. One that takes longer
 /// costs more than it saves.
@@ -47,11 +47,11 @@ struct Came {
     took: Duration,
 }
 
-/// Starts to download and unpack the set that `spec` asks for, for a job that works in `work`.
-pub(super) fn coming(spec: &Spec, work: &Path, scratch: &Path, host: &Host) -> Option<Coming> {
+/// Starts to download and unpack the set that `spec` asks for, beside the job's directory, which its home is in.
+pub(super) fn coming(spec: &Spec, t: &Tools<'_>) -> Option<Coming> {
     let level = spec.fetch.built.as_ref()?.get.clone()?;
-    let (dir, stop, scratch) = (work.with_extension("built"), Stop::default(), scratch.join("built"));
-    let (as_job, tar) = (host.switches_user(), host.as_job(&["tar", "-xf", "-", "--no-same-owner", "-C"].map(str::to_owned)));
+    let (dir, stop, scratch) = (t.home.parent()?.with_extension("built"), Stop::default(), t.scratch.join("built"));
+    let (as_job, tar) = (t.host.switches_user(), t.host.as_job(&["tar", "-xf", "-", "--no-same-owner", "-C"].map(str::to_owned)));
     let (to, stopped) = (dir.clone(), stop.clone());
     let task = tokio::task::spawn_blocking(move || {
         let began = Instant::now();

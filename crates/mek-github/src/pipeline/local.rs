@@ -6,13 +6,14 @@
 //! is skipped. So a pipeline that goes on only when a job passed may call for more at the push.
 
 use super::{
-    FILE, Kind, MAX_MANIFESTS, MAX_SOURCE, MAX_TEXT, ProgramOptions, Request, Runtime, Sha, TreeEntry, arguments, commands, digest,
-    function, limits, neutral_facts, options_for, options_of, package_name, place, plan_config, plan_reach, platforms_value, reach_value,
+    FILE, Kind, MAX_MANIFESTS, MAX_SOURCE, MAX_TEXT, ProgramOptions, Request, Runtime, Sha, arguments, commands, digest_of, function,
+    limits, neutral_facts, options_for, options_of, package_name, place, plan_config, plan_reach, platforms_value, reach_value,
     shell_inputs, shell_kept, take_report, together, together_function, validate_call, when_false_args, without_advisory, workspace,
     workspace_manifests,
 };
 use crate::mirrored::Mirror;
 use crate::repo_toml;
+use crate::trees::Tree;
 use mek_core::packages::Package;
 use mek_runs::JobId;
 use psychoscript::HostValue;
@@ -75,7 +76,7 @@ fn pinned(name: &'static str) -> Result<Need, String> {
 /// Names what this mek's tools come from: two meks with the same one give a job the same inputs.
 #[must_use]
 pub fn tools() -> String {
-    format!("{}/{}", super::MEK_VERSION, super::machine_tools())
+    format!("{}/{}/{}", super::MEK_VERSION, super::SOURCE_RULES, super::machine_tools())
 }
 
 /// What the pipeline of the commit `merge` calls for, `merge` being the change's merge into `base`. Both are in the
@@ -93,7 +94,7 @@ pub async fn plan(
     let sha = |id: &str| mek_runs::Commit::new(id).map(|id| Sha::of(&id)).ok_or_else(|| format!("{id:.80} isn't a commit's id"));
     let files = Files { mirror: Mirror::new(Arc::new(store), name), base: sha(base)?, merge: sha(merge)? };
     let Some(source) = files.text(FILE, MAX_SOURCE).await? else { return Ok(None) };
-    let entries = files.mirror.tree(&files.merge).await.map_err(|e| e.to_string())?;
+    let entries = files.mirror.tree(&Arc::default(), "", &files.merge).await.map_err(|e| e.to_string())?;
     let mut calls = Calls { files: &files, facts: neutral_facts(packages), entries, values: Vec::new(), planned: Planned::default() };
     calls.run(&source).await;
     Ok(Some(calls.planned))
@@ -123,7 +124,7 @@ struct Calls<'a> {
     files: &'a Files,
     /// What the answers depend on beside the files.
     facts: Vec<(String, String)>,
-    entries: Vec<TreeEntry>,
+    entries: Tree,
     values: Vec<Value>,
     planned: Planned,
 }
@@ -226,7 +227,7 @@ impl Calls<'_> {
         if plan_reach(args) {
             let mut all = Vec::new();
             for manifest in workspace_manifests(&self.entries).into_iter().take(MAX_MANIFESTS) {
-                let text = self.files.text(&manifest.path, MAX_TEXT).await?.unwrap_or_default();
+                let text = self.files.text(manifest.path, MAX_TEXT).await?.unwrap_or_default();
                 repo_toml::check(&text).map_err(|why| format!("{} can't be read: {why}", manifest.path))?;
                 all.extend(package_name(&text));
             }
@@ -244,13 +245,9 @@ impl Calls<'_> {
         let command = commands::command(function, options_of(args))?;
         let workspace = workspace(args)?;
         let on_mek = place(args)?.is_none();
-        let entries = if function == "shellLint" && on_mek && !self.shell_widens().await? {
-            shell_kept(self.entries.clone())
-        } else {
-            self.entries.clone()
-        };
-        let files: Vec<(String, Kind, String)> = entries.iter().map(|e| (e.path.clone(), e.kind, e.sha.clone())).collect();
-        let inputs = digest(function, args, &self.facts, &files).digest();
+        let entries =
+            if function == "shellLint" && on_mek && !self.shell_widens().await? { shell_kept(&self.entries) } else { self.entries.clone() };
+        let inputs = digest_of(function, args, &self.facts, entries.iter()).digest();
         let (needs, refused) = match self.needs(function, args, &workspace).await {
             Ok(needs) => (needs, self.folded()),
             Err(why) => (Vec::new(), Some(why)),
@@ -262,7 +259,7 @@ impl Calls<'_> {
 
     /// Whether `shellLint` reads every file, as `Context::shell_inputs` decides it.
     async fn shell_widens(&self) -> Result<bool, String> {
-        if self.entries.iter().any(|entry| entry.kind == Kind::Link && shell_inputs::link_widens(&entry.path)) {
+        if self.entries.iter().any(|entry| entry.kind == Kind::Link && shell_inputs::link_widens(entry.path)) {
             return Ok(true);
         }
         for config in shell_inputs::YAMLLINT_CONFIGS {

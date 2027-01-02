@@ -99,6 +99,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         presence: None,
         grotz: None,
         nagz: Arc::default(),
+        trees: Arc::default(),
         trust: None,
         packages: None,
         reruns: crate::rerun::Reruns::default(),
@@ -171,6 +172,8 @@ pub struct Worker<S> {
     presence: Option<Arc<dyn crate::archive::Presence>>,
     /// What `nagz()` found before, for each repository.
     nagz: Arc<crate::nagz_cache::NagzCache>,
+    /// The files of the commits its runs look at.
+    trees: Arc<crate::trees::Trees>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
@@ -1004,6 +1007,12 @@ impl<S: Sleeper> Worker<S> {
         })
     }
 
+    /// The compiled dependencies of one run, when main keeps those of a job's repository.
+    fn built_deps_of(&self, job: &Job) -> Option<crate::built_deps::BuiltDeps> {
+        let named = self.built_deps.contains(&job.repository.to_string().to_ascii_lowercase());
+        named.then(|| crate::built_deps::BuiltDeps::new(self.built_known.clone()))
+    }
+
     /// How long run `id` took by the store's times: one that an earlier start of mek left open began then, not when this
     /// start queued it again.
     async fn took(&self, id: RunId) -> Option<i64> {
@@ -1011,16 +1020,10 @@ impl<S: Sleeper> Worker<S> {
         Some(times.ended_ms?.saturating_sub(times.started_ms?))
     }
 
-    /// The crate cache of one run, when `repository` has one.
-    fn crates_of(&self, repository: &crate::Repository) -> Option<crate::crate_cache::Crates> {
-        let named = self.crate_cache.contains(&repository.to_string().to_ascii_lowercase());
-        named.then(|| crate::crate_cache::Crates::new(self.crates_tried.clone()))
-    }
-
-    /// The compiled dependencies of one run, when main keeps `repository`'s.
-    fn built_deps_of(&self, repository: &crate::Repository) -> Option<crate::built_deps::BuiltDeps> {
-        let named = self.built_deps.contains(&repository.to_string().to_ascii_lowercase());
-        named.then(|| crate::built_deps::BuiltDeps::new(self.built_known.clone()))
+    /// The cache of crates of a job's repository, where it has one.
+    fn crates_of(&self, job: &Job) -> Option<crate::crate_cache::Crates> {
+        let has = self.crate_cache.contains(&job.repository.to_string().to_ascii_lowercase());
+        has.then(|| crate::crate_cache::Crates::new(self.crates_tried.clone()))
     }
 
     /// Whether a job of `subject` may take a local answer: the repository's `trust` says so, and it is a pull request's own run
@@ -1108,8 +1111,10 @@ impl<S: Sleeper> Worker<S> {
             merge: &files.merge,
             head: subject.head,
             change: subject.change.clone(),
-            trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            trees: self.trees.clone(),
+            unlisted: std::sync::Mutex::default(),
             rules_file: std::sync::Mutex::new(None),
+            tree: std::sync::OnceLock::new(),
             released: crate::release::Gathered::default(),
             changed: std::sync::Mutex::new(subject.part.map(|part| part.changed.clone())),
             push_time,
@@ -1121,9 +1126,9 @@ impl<S: Sleeper> Worker<S> {
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
-            crates: self.crates_of(&job.repository),
-            built_deps: self.built_deps_of(&job.repository),
+            crates: self.crates_of(job),
             grotz: self.grotz.clone(),
+            built_deps: self.built_deps_of(job),
             nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),

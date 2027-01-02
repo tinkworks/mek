@@ -685,6 +685,7 @@ mod tests {
             phases: crate::job::Phases { fetch_ms: 2_000, run_ms: 23_000, ..crate::job::Phases::default() },
             parts: None,
             output_base: None,
+            compared: true,
         };
         assert!(board.finish(&got.id, report.clone()));
         let done = running.await.expect("join").expect("done");
@@ -721,6 +722,7 @@ mod tests {
             phases: crate::job::Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         };
         assert!(board.finish(&id, report.clone()));
         assert_eq!(resumed.await.expect("joined").expect("adopted").report, Some(report.clone()));
@@ -763,6 +765,7 @@ mod tests {
             time_limit_secs: 60,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: crate::job::Network::None,
             handoff: None,
@@ -796,6 +799,7 @@ mod tests {
             phases: crate::job::Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         };
         board.finish(&got.id, report.clone());
         let done = running.await.expect("join").expect("done");

@@ -20,11 +20,12 @@ use mek_machines::{Size, fetch};
 use mek_runs::Job;
 use serde_json::Value;
 
-use crate::api::{Sha, TreeEntry};
+use crate::api::Sha;
 use crate::archive::{self, Mint};
 use crate::commands::{self, Command};
 use crate::machines::Machines;
 use crate::pipeline::{Context, HEAD_LIFE, options_of, place, workspace};
+use crate::trees::{Listing, Trees};
 
 /// What this mek knows of sets across runs.
 #[derive(Default)]
@@ -123,14 +124,15 @@ impl Context<'_> {
             spec,
             mint: self.mint.clone(),
             presence: self.presence.clone(),
-            listed: self.listed(self.merge),
-            tree: self.mirror.clone().map(|mirror| (mirror, self.merge.clone())),
+            trees: self.trees.clone(),
+            mirror: self.mirror.clone(),
+            merge: self.merge.clone(),
         })
     }
 
     async fn built_files(&self) -> Result<Files, String> {
         let entries = self.tree_entries(self.merge).await.map_err(|e| e.to_string())?;
-        Ok(files_of(entries))
+        Ok(files_of(&entries))
     }
 
     /// Whether main's set `name` is whole, and of `files` and this image. What only a machine can tell isn't asked.
@@ -157,8 +159,8 @@ impl Context<'_> {
     }
 }
 
-fn files_of(entries: Vec<TreeEntry>) -> Files {
-    Files::of(entries.into_iter().map(|entry| (entry.path, entry.sha)))
+fn files_of(entries: &Listing) -> Files {
+    Files::of(entries.iter().map(|entry| (entry.path.to_owned(), entry.sha.to_owned())))
 }
 
 /// A second run of a job whose answer counts, with main's compiled dependencies. It posts nothing and answers nothing.
@@ -172,9 +174,10 @@ pub(crate) struct Trial {
     spec: Spec,
     mint: Mint,
     presence: Arc<dyn archive::Presence>,
-    /// The job's files, when the run listed them, and where to list them from when it didn't.
-    listed: Option<Vec<TreeEntry>>,
-    tree: Option<(crate::mirrored::Mirror, Sha)>,
+    /// Where the files of `merge`, the job's, are once it starts, and where to list them from when they aren't there.
+    trees: Arc<Trees>,
+    mirror: Option<crate::mirrored::Mirror>,
+    merge: Sha,
 }
 
 /// Ends the one trial at a time.
@@ -205,12 +208,13 @@ impl Trial {
         let built = self.spec.fetch.built.as_ref().ok_or("its job has no set")?;
         let manifest = built.get.as_ref().map_or_default(|get| get.manifest.clone());
         let set = Manifest::read(&self.presence.text(manifest).await?.ok_or("main has no set")?)?;
-        let listed = match (self.listed, self.tree) {
-            (None, Some((mirror, at))) => mirror.tree(&at).await.ok(),
-            (listed, _) => listed,
+        let files = match &self.mirror {
+            Some(mirror) => mirror.tree(&self.trees, &self.repository, &self.merge).await.ok(),
+            None => self.trees.get(&self.repository, self.merge.as_str()),
         };
+        let files = files.map_or_else(|| set.made.files.clone(), |tree| files_of(&tree));
         // The rest only a machine can tell, and the files too when they couldn't be listed.
-        let mine = Made { files: listed.map_or_else(|| set.made.files.clone(), files_of), image: built.image.clone(), ..set.made.clone() };
+        let mine = Made { files, image: built.image.clone(), ..set.made.clone() };
         let differs = mine.differs(&set.made);
         if !differs.is_empty() {
             return Err(format!("main's is for another: {}", differs.join(", ")));
@@ -352,6 +356,7 @@ mod tests {
             phases: Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         };
         Done {
             id: "1".to_owned(),

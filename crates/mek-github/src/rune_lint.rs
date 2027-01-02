@@ -206,9 +206,9 @@ impl Context<'_> {
         let slots: Vec<(String, Kind, String)> = self
             .tree_entries(self.merge)
             .await?
-            .into_iter()
-            .filter(|entry| read_at(&root, &entry.path).is_some())
-            .map(|entry| (entry.path, entry.kind, entry.sha))
+            .iter()
+            .filter(|entry| read_at(&root, entry.path).is_some())
+            .map(|entry| (entry.path.to_owned(), entry.kind, entry.sha.to_owned()))
             .collect();
         Ok(Some(digest("a11yLint", arguments, &named, &slots)))
     }
@@ -221,11 +221,11 @@ impl Context<'_> {
         } else if let Some(mirror) = self.mirror.clone() {
             let mut wanted = Vec::new();
             let mut link = None;
-            for entry in self.tree_entries(self.merge).await? {
-                let Some(below) = read_at(&root, &entry.path) else { continue };
+            for entry in self.tree_entries(self.merge).await?.iter() {
+                let Some(below) = read_at(&root, entry.path) else { continue };
                 match entry.kind {
-                    Kind::File | Kind::Executable => wanted.push((below.to_owned(), entry.sha)),
-                    Kind::Link => link = Some(entry.path),
+                    Kind::File | Kind::Executable => wanted.push((below.to_owned(), entry.sha.to_owned())),
+                    Kind::Link => link = Some(entry.path.to_owned()),
                     Kind::Submodule => {}
                 }
             }

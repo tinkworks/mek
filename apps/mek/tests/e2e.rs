@@ -1619,6 +1619,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         time_limit_secs: limit,
         overlay: Vec::new(),
         git: false,
+        tree: None,
         packages: None,
         network: mek_machines::job::Network::None,
         handoff: None,
@@ -1659,6 +1660,33 @@ async fn run_job_on(
     let mut command = job_command(server, &scratch.join(format!("work-{id}")), id, token, slot);
     let run = move || command.output().expect("mek job");
     tokio::task::spawn_blocking(run).await.expect("join")
+}
+
+/// The id of the tree that [`job_server`]'s tarball has, as `git write-tree` gives it.
+const TARBALL_TREE: &str = "ad254b773bf3f0f32c6bee629a9744fae9c46122";
+
+/// A job whose spec names its commit's tree runs on those files, and its report says so; on others nothing of it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_compares_its_source_with_the_tree_before_anything_runs() {
+    use mek_machines::job::Ending;
+    let scratch = mek_testkit::Scratch::new("mek-job-tree");
+    let (server, board) = job_server(&scratch).await;
+    for (id, tree, ending) in
+        [("eeeeeee1", TARBALL_TREE, Ending::Passed), ("eeeeeee2", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", Ending::Broken)]
+    {
+        let ran = scratch.join(format!("ran-{id}"));
+        let mut spec = job_spec(&server, id, &["cat", "hello.txt"], 60);
+        spec.prepare = vec![vec!["touch".to_owned(), ran.display().to_string()]];
+        spec.tree = Some(tree.to_owned());
+        let posted = board.post(spec);
+        let out = run_job(&server, &scratch, id, &posted.token).await;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let passed = ending == Ending::Passed;
+        assert_eq!((report.ending, report.compared, ran.exists()), (ending, passed, passed), "{report:?}");
+        // The server isn't GitHub, where the machine would get the commit with git.
+        assert!(passed || report.summary.contains("files come by git"), "{report:?}");
+    }
 }
 
 /// A job stopped as rustc was compiling leaves its slot to the next job (#576), which passes there. So does one that finds
@@ -2265,8 +2293,9 @@ async fn mek_job_keeps_mains_crates_and_a_pull_request_only_reads_them() {
     let saved = mek_core::clock::lock(&objects).clone();
     let manifest = String::from_utf8_lossy(&saved["main.manifest"]).into_owned();
     let digest = lock_digest(CARGO_LOCK.as_bytes());
-    assert_eq!(manifest_lock(&manifest), Some(digest.as_str()));
     let part = format!("main.{}", &digest[..1]);
+    let sha256 = lock_digest(&saved[&part]);
+    assert_eq!(manifest_lock(&manifest), Some((digest.as_str(), sha256.as_str())));
     assert!(saved.len() == 2 && saved.contains_key(&part), "the part is named by its lockfile: {:?}", saved.keys());
 
     let has = "cd ~/.cargo && test -f registry/cache/r/one-1.0.0.crate && test -f registry/index/r/i && test -f git/db/d/o \
@@ -2284,9 +2313,25 @@ async fn mek_job_keeps_mains_crates_and_a_pull_request_only_reads_them() {
     let log = run(job("aaaaaae5", false, refuses, "true"), None).await;
     assert!(log.contains("once more, without the restored crates"), "{log}");
 
+    // Another archive, whole and of the same length: only its SHA-256 tells, and nothing of it is used.
+    let other = manifest.replace(&sha256, &lock_digest(b"another"));
+    mek_core::clock::lock(&objects).insert("main.manifest".to_owned(), other.into());
+    let log = run(job("aaaaaae6", false, "test ! -e ~/.cargo/registry/cache/r/one-1.0.0.crate", "true"), None).await;
+    assert!(log.contains("part 0 hasn't the manifest's SHA-256") && !log.contains("once more"), "{log}");
+    mek_core::clock::lock(&objects).insert("main.manifest".to_owned(), manifest.into());
+
     mek_core::clock::lock(&objects).insert(part, bytes::Bytes::from_static(b"half"));
     let log = run(job("aaaaaae4", false, "mkdir -p ~/.cargo/registry/cache/r", "true"), None).await;
     assert!(log.contains("cache level 0: ") && !log.contains("cache saved"), "{log}");
+
+    // A store that fails at the part leaves no manifest that names one: main would take it for whole and never store again.
+    let mut fails = job("aaaaaae7", true, fetch, "true");
+    let put = fails.fetch.cache.as_mut().and_then(|cache| cache.put.as_mut()).expect("main writes");
+    put.parts.iter_mut().for_each(|part| *part = server.url("http", "/no-bucket/part"));
+    let log = run(fails, None).await;
+    assert!(log.contains("cache not saved"), "{log}");
+    let manifest = String::from_utf8_lossy(&mek_core::clock::lock(&objects)["main.manifest"]).into_owned();
+    assert_eq!(manifest_lock(&manifest), None, "{manifest}");
     server.shutdown().await;
 }
 
