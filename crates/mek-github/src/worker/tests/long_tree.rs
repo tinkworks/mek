@@ -21,6 +21,8 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
     };
     git(&["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(source.join("Cargo.lock"), lockfile("three")).expect("write");
+    let rules = "[[forbid]]\nid = \"no\"\nwhy = \"w\"\nfiles = [\"*.md\"]\npattern = \"x\"\n";
+    std::fs::write(source.join("repo-rules.toml"), rules).expect("write");
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "base"]);
     let base = git(&["rev-parse", "HEAD"]);
@@ -30,8 +32,10 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
         std::fs::write(&input, (0..10).map(|n| format!("{entry}\t{n}\n")).collect::<String>()).expect("write");
         entry = format!("040000 tree {}", git(&["mktree"]));
     }
-    let tree = entry.trim_start_matches("040000 tree ");
-    let merge = git(&["commit-tree", tree, "-p", &base, "-m", "merge"]);
+    let rules = git(&["rev-parse", "HEAD:repo-rules.toml"]);
+    std::fs::write(&input, format!("{entry}\tfiles\n100644 blob {rules}\trepo-rules.toml\n")).expect("write");
+    let tree = git(&["mktree"]);
+    let merge = git(&["commit-tree", &tree, "-p", &base, "-m", "merge"]);
     git(&["update-ref", "refs/heads/topic", &merge]);
 
     let store = mek_git::Store::new(scratch.join("mirror"));
@@ -39,7 +43,7 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
     store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
     let mut app = app();
     app.github.pull(5, &sha(2), &base, &base);
-    let program = "await Promise.all([nagz(), plan({ check: { a: { paths: ['**'] } } })]);";
+    let program = "await Promise.all([nagz(), repoRules(), plan({ check: { a: { paths: ['**'] } } })]);";
     app.github.file_at(&merge, crate::pipeline::FILE, program);
     app.github.merge(5, &merge);
     app.worker = app.worker.with_mirror(store);
@@ -48,7 +52,7 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
 
     let why = "couldn't check: the tree has more than 100000 files";
     let jobs = jobs_of(&app, 5, &merge, &sha(2)).await;
-    for function in ["nagz", "plan"] {
+    for function in ["nagz", "repoRules", "plan"] {
         let job = job_of(&jobs, function);
         assert_eq!(job.answer.as_ref().map(|answer| answer.outcome), Some(Outcome::Failed), "{function}");
         assert_eq!(job.attempt, 1, "{function}: another attempt finds the same");

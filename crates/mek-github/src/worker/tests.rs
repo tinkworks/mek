@@ -17,6 +17,7 @@ mod group_reach;
 mod left_open;
 mod local;
 mod long_tree;
+mod many_trees;
 mod mask;
 mod merge_queue;
 mod posted;

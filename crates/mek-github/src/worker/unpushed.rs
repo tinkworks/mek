@@ -145,8 +145,6 @@ impl<S: Sleeper> Worker<S> {
             Opened::Known(_) => return Ok(Looked::Known),
         };
         *lock(open) = Some(held);
-        // As its push's run reads it: the setting is one of a job's inputs.
-        let packages = self.named_packages(job).await?;
         let context = pipeline::Context {
             github: &github,
             workflows: None,
@@ -162,7 +160,8 @@ impl<S: Sleeper> Worker<S> {
             change: json!({ "number": null, "labels": [], "unpushed": true }),
             trust_local: false,
             local: pipeline::AgainstLocal::default(),
-            packages,
+            // As its push's run reads it: the setting is one of a job's inputs.
+            packages: self.named_packages(job).await?,
             own: true,
             push: false,
             unpushed: true,
@@ -170,7 +169,8 @@ impl<S: Sleeper> Worker<S> {
             fresh: false,
             below: None,
             proof: None,
-            trees: Mutex::default(),
+            trees: self.trees.clone(),
+            unlisted: Mutex::default(),
             rules_file: Mutex::default(),
             released: crate::release::Gathered::default(),
             changed: Mutex::default(),
