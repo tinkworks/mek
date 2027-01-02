@@ -173,7 +173,11 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   counted in the 10 above. When a slot is short of room its directory goes before anything else, for every job, and
   `releaseCheck()` itself asks for a fifth of the volume free and not for a build's 16 GiB. When its build fills the
   volume only that directory is dropped for the second try, and another cargo command's loses it first, and the rest of
-  `target/` only when that leaves less than 16 GiB free. ROOM_MEASURED
+  `target/` only when that leaves less than 16 GiB free. mek's own 60.5 MiB binary took
+  1.7 GiB there, 0.8 of it incremental state, and 3.2 GiB with its tests (one check). The build took 273 s cold, 0.4 s with
+  nothing changed and 4.7 s after adding an unused function to `mek-github`; the first check 489 s more to compile the tests, and
+  1.3 s the next time (2027-01-01, a Mac at a load of 21 to 47, 2 cores granted: `mek tool release-check --profile release
+  --args '["-p","mek"]'`, with `--check` for the last two). Not measured on a slot, nor for simee.
 - **Docs:** `docs()` on a slot starts without the pages earlier ones left (`target/doc`, `target/<triple>/doc`). rustdoc
   merges each crate into files that all crates share, under one lock, so on a kept directory each run took longer than
   the last: on simee a slot's `cargo doc` took 218 s at the median and up to 900 s, a clean machine's 80 s (162 and 68
