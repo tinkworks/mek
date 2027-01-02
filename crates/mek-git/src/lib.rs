@@ -374,8 +374,7 @@ impl Store {
     /// The paths that `head` changed since it and `base` met (`base...head`), a rename under both names, as
     /// GitHub's compare lists them. One `git diff`.
     ///
-    /// git holds every name before it prints the first, unlike in [`Store::tree`]: a caller that doesn't know `head` lists
-    /// its tree first, which bounds both.
+    /// A caller that hasn't listed `head`'s tree does that first ([`Store::tree`]).
     ///
     /// # Errors
     /// [`Error`] if git couldn't run or failed; [`Error::TooMany`] for more paths than mek reads, where git is stopped.

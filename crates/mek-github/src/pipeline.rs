@@ -2541,7 +2541,7 @@ impl Context<'_> {
     /// The files that differ between the target's newest commit and the merge.
     async fn compared(&self) -> Result<Vec<String>, Error> {
         if self.mirror.is_some() {
-            // First, as `mek_git::Store::changed` asks: git compares only trees of a length mek reads.
+            // First, as `mek_git::Store::changed` asks.
             match self.tree_entries(self.merge).await {
                 Err(error @ Error::TooManyFiles(_)) => return Err(error),
                 Ok(_) | Err(_) => {}
