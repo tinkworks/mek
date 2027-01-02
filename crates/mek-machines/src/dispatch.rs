@@ -88,18 +88,33 @@ pub struct Done {
 }
 
 /// mek's side of a job's time, in milliseconds: with the machine's phases, every millisecond from dispatch to
-/// answer is attributed.
+/// answer is attributed, but for a job that was [taken over](TakenOver).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
     /// Booking the job and starting its machine: the provider's calls (for Fly, a slot's update and start).
     pub start_ms: u64,
     /// Of `start_ms`, the provider's calls by kind ([`crate::provider::steps_text`]); empty when it made none it timed.
     pub start_steps: String,
-    /// From the machine's start to its report: its boot, then the phases it reports, then the report's way back.
+    /// From the machine's start to its report: its boot, then the phases it reports, then the report's way back. Of a job
+    /// that was [taken over](TakenOver), its start too, or only a part.
     pub report_ms: u64,
     /// Stopping the machine, asking what it cost and settling the booking; 0 when the answer didn't wait for it
     /// ([`Request::reported`]).
     pub settle_ms: u64,
+    /// Whether an earlier start of mek began the job, and what `report_ms` is then.
+    pub taken_over: Option<TakenOver>,
+}
+
+/// What [`Timing::report_ms`] counts from for a job that runs over a restart of mek. Its `start_ms` is 0: how long
+/// the start took went with the mek that made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TakenOver {
+    /// Its booking: the start is in `report_ms`.
+    Booked,
+    /// The takeover, as nothing says when it began: the job took longer than `report_ms`, which is at least what the
+    /// machine says of its own phases.
+    Unknown,
 }
 
 /// Why a job got no machine.
@@ -152,6 +167,8 @@ struct Started {
     over: Option<Over>,
     start_ms: u64,
     start_steps: String,
+    /// For a job an earlier start of mek began: when it was booked, if that is known.
+    taken_over: Option<Option<Duration>>,
     reported: Option<oneshot::Sender<Done>>,
 }
 
@@ -248,7 +265,7 @@ impl<P: List> Dispatcher<P> {
                 Some(booked) if !booked.closed => {
                     if let Some(machine) = booked.machine.map(MachineId) {
                         if matches!(self.provider.look(&machine, &id).await, Ok(Work::Going { stopping: false })) {
-                            return Ok(self.adopt(id, machine, request, limit).await);
+                            return Ok(self.adopt(id, machine, request, limit, booked.at).await);
                         }
                         // What can't be told costs the most it could, so the limit holds.
                         let cost = match (self.ended(&id, &machine, booked.most).await, self.others(&id, &machine).await) {
@@ -259,7 +276,7 @@ impl<P: List> Dispatcher<P> {
                             self.leave_to_sweep();
                         }
                     } else if booked.size == request.size.name && request.size.cost(limit).is_some_and(|most| most <= booked.most) {
-                        return self.again(id, request, limit).await;
+                        return self.again(id, request, limit, booked.at).await;
                     }
                     // Booked for less than this attempt may cost: it stays open for the sweep, and this one books anew.
                 }
@@ -303,7 +320,7 @@ impl<P: List> Dispatcher<P> {
         };
         for machine in &made {
             if matches!(self.look_again(machine, &id).await?, Some(Work::Going { stopping: false })) {
-                return Ok(self.adopt(id, machine.clone(), request, limit).await);
+                return Ok(self.adopt(id, machine.clone(), request, limit, booked.at).await);
             }
         }
         if made.is_empty() {
@@ -379,12 +396,12 @@ impl<P: List> Dispatcher<P> {
     }
 
     /// Another attempt at job `id`, whose open booking names no machine.
-    async fn again(&self, id: String, request: Request, limit: Duration) -> Result<Done, DispatchError> {
+    async fn again(&self, id: String, request: Request, limit: Duration, booked: Option<Duration>) -> Result<Done, DispatchError> {
         // Without this list mek can't tell whether the job runs already, so it starts nothing.
         for machine in self.provider.made_for(&id).await.map_err(DispatchError::Start)? {
             // For whom, not only that it runs: a slot can have gone on to another job since the list.
             match self.provider.look(&machine, &id).await {
-                Ok(Work::Going { stopping: false }) => return Ok(self.adopt(id, machine, request, limit).await),
+                Ok(Work::Going { stopping: false }) => return Ok(self.adopt(id, machine, request, limit, booked).await),
                 Ok(_) | Err(ProviderError::Unknown(_)) => {}
                 Err(error) => return Err(DispatchError::Start(error)),
             }
@@ -393,8 +410,8 @@ impl<P: List> Dispatcher<P> {
     }
 
     /// Waits for the report of job `id` on `machine`, which an earlier attempt started and which works for it as of now:
-    /// the seat is taken before anything else is waited for.
-    async fn adopt(&self, id: String, machine: MachineId, request: Request, limit: Duration) -> Done {
+    /// the seat is taken before anything else is waited for. `booked`: when its booking was made.
+    async fn adopt(&self, id: String, machine: MachineId, request: Request, limit: Duration, booked: Option<Duration>) -> Done {
         let posted = self.board.post_again(Spec { id: id.clone(), ..request.spec });
         // A reused machine that asks again after the restart finds its job.
         self.board.seat(&machine.0, &id);
@@ -409,6 +426,7 @@ impl<P: List> Dispatcher<P> {
             over: None,
             start_ms: 0,
             start_steps: String::new(),
+            taken_over: Some(booked),
             reported: request.reported,
         })
         .await
@@ -511,7 +529,9 @@ impl<P: List> Dispatcher<P> {
         let start_ms = ms(self.clock.now().saturating_duration_since(starting));
         let start_steps = crate::provider::steps_text(&steps);
         let (size, reported) = (request.size, request.reported);
-        Ok(self.finish(Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, reported }).await)
+        Ok(self
+            .finish(Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, taken_over: None, reported })
+            .await)
     }
 
     /// Closes booking `id` at `cost`; false when that write failed, and the next sweep has it to do.
@@ -529,19 +549,24 @@ impl<P: List> Dispatcher<P> {
     /// The job stays on the board until then: the sweep leaves its booking alone, and a job with its key doesn't take its
     /// machine for one that still works.
     async fn finish(&self, job: Started) -> Done {
-        let Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, reported } = job;
-        let started = self.clock.unix();
+        let Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, taken_over, reported } = job;
+        let started = taken_over.flatten().unwrap_or_else(|| self.clock.unix());
         let waiting = self.clock.now();
         // A job whose run has ended is stopped now, not at its end, so that its machine is free for others. Not on a slot,
         // whose volume the next jobs read, nor on a machine an earlier start made, which may be one.
         let stops = attempt != Attempt::Adopted && !self.provider.keeps_volume(&machine);
         let report = if stops { posted.wanted_report(&id, limit).await } else { posted.report(limit).await };
-        let report_ms = ms(self.clock.now().saturating_duration_since(waiting));
+        let waited = self.clock.now().saturating_duration_since(waiting);
+        let (report_ms, taken_over) = match taken_over {
+            None => (ms(waited), None),
+            Some(Some(booked)) => (ms(self.clock.unix().saturating_sub(booked).max(waited)), Some(TakenOver::Booked)),
+            Some(None) => (ms(waited).max(report.as_ref().map_or(0, |r| r.phases.on_machine_ms())), Some(TakenOver::Unknown)),
+        };
         let settling = self.clock.now();
         let (log, dropped) = self.board.log(&id).unwrap_or_default();
         // The price for the time mek saw it run, which is no less than it ran.
         let seen = || size.cost(self.clock.unix().saturating_sub(started)).unwrap_or(Cents(u64::MAX));
-        let timing = Timing { start_ms, start_steps, report_ms, settle_ms: 0 };
+        let timing = Timing { start_ms, start_steps, report_ms, settle_ms: 0, taken_over };
         let mut done = Done { id, machine, report, log, dropped, cost: seen(), over, timing };
         let answered = done.report.is_some() && reported.is_some_and(|reported| reported.send(done.clone()).is_ok());
         let (id, machine) = (&done.id, &done.machine);
@@ -955,6 +980,7 @@ pub(crate) mod tests {
         assert_eq!(job, stable_id("tinkworks", "run1-test-1"));
         // mek restarts: the first run is gone, and with it the board in memory.
         first.abort();
+        w.clock.advance(Duration::from_secs(13));
         let board = Arc::new(Board::new(b"a secret of thirty-two characters".to_vec()));
         let ids: Arc<dyn IdGen> = Arc::new(Sequence::new("job"));
         let again = Arc::new(Dispatcher::new(
@@ -969,11 +995,14 @@ pub(crate) mod tests {
         while board.spec(&job).is_none() {
             tokio::task::yield_now().await;
         }
+        w.clock.advance(Duration::from_secs(20));
         assert!(board.append(&job, b"half a line\ntests\n"));
         assert!(board.finish(&job, passed()));
         let done = run.await.expect("joined").expect("adopted");
         assert_eq!(done.log, b"tests\n", "from the first whole line on, as the log's start is lost");
         assert_eq!((done.id.as_str(), done.report), (job.as_str(), Some(passed())));
+        let counted = Timing { report_ms: 33_000, taken_over: Some(TakenOver::Booked), ..Timing::default() };
+        assert_eq!(done.timing, counted, "from its booking, not from the restart");
         assert_eq!(w.provider.list().await.expect("list").len(), 1, "no second machine");
         assert!(w.bookings.get(&job).await.expect("store").expect("booked").closed);
         // The same key once its booking is closed: a new job.
@@ -1070,6 +1099,28 @@ pub(crate) mod tests {
         assert_eq!((done.id.as_str(), done.report, done.log), (id.as_str(), Some(passed()), b"before\nafter\n".to_vec()));
         assert_eq!(w.provider.list().await.expect("list").len(), 1, "no second machine");
         assert!(w.bookings.get(&id).await.expect("store").expect("booked").closed);
+    }
+
+    /// The price a run's answer carries is settled later: until then it is for the whole job, not for what this mek saw.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_taken_over_is_priced_from_its_booking_before_it_is_settled() {
+        let w = world(100).await;
+        let id = left_running(&w, "k").await;
+        w.clock.advance(Duration::from_mins(59));
+        let (board, next) = next_mek(&w);
+        let (reported, early) = oneshot::channel();
+        let run = tokio::spawn({
+            let id = id.clone();
+            async move { next.resume(id, Request { reported: Some(reported), ..request(3_600) }, false).await }
+        });
+        while !board.has(&id) {
+            tokio::task::yield_now().await;
+        }
+        w.clock.advance(Duration::from_mins(1));
+        assert!(board.finish(&id, passed()));
+        let early = early.await.expect("told");
+        assert_eq!((early.cost, early.timing.report_ms), (Cents(9), 3_600_000));
+        assert_eq!(run.await.expect("joined").expect("resumed").cost, Cents(9));
     }
 
     #[tokio::test(start_paused = true)]

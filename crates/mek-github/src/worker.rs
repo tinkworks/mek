@@ -992,6 +992,7 @@ impl<S: Sleeper> Worker<S> {
         let head = if subject.part.is_some() { None } else { Some(commit(subject.head)?) };
         let mut about = NewRun { repository, scope: subject.scope, files: commit(&files.merge)?, head, round };
         let (opened, again) = self.open_round(boot, &job.repository.to_string(), subject, &mut about).await?;
+        let began_here = matches!(opened, Opened::New(_));
         let held = match opened {
             Opened::New(held) | Opened::Mine(held) => held,
             // An earlier start of mek stopped in the middle of it, or it has ended.
@@ -1078,7 +1079,15 @@ impl<S: Sleeper> Worker<S> {
         let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
-        ran.map(|(run, timing)| (run.id, Some(timing), fell_back))
+        let (run, mut timing) = ran?;
+        // A run that an earlier start of mek left open began when the store says, not when this start queued it again.
+        if !began_here
+            && let Ok(Some(mek_runs::Listed { times: mek_runs::Times { started_ms: Some(from), ended_ms: Some(to) }, .. })) =
+                self.runs.one(run.id).await
+        {
+            timing.run_ms = timing.run_ms.max(to.saturating_sub(from));
+        }
+        Ok((run.id, Some(timing), fell_back))
     }
 }
 
