@@ -1498,10 +1498,22 @@ pub(crate) struct Context<'a> {
     pub(crate) firsts: Arc<dyn mek_runs::Firsts>,
     /// GitHub's number for the repository.
     pub(crate) repository_id: u64,
-    /// The runs whose local answers this one's failures contradicted ([`Context::contradicting`]).
-    pub(crate) contradicted: Mutex<Vec<mek_runs::RunId>>,
+    pub(crate) local: AgainstLocal,
+}
+
+/// What a run has to do with local answers that other runs took (#431).
+#[derive(Default)]
+pub(crate) struct AgainstLocal {
     /// The inputs its jobs may have, in a run that checks local answers: a job with others would compare nothing. Empty: any.
     pub(crate) only: Vec<Inputs>,
+    /// The runs whose local answers this one's failures contradicted ([`Context::contradicting`]).
+    contradicted: Mutex<Vec<mek_runs::RunId>>,
+}
+
+impl AgainstLocal {
+    pub(crate) fn only(only: Vec<Inputs>) -> AgainstLocal {
+        AgainstLocal { only, ..AgainstLocal::default() }
+    }
 }
 
 /// How long the signed `HEAD` that asks for a partitioned `test()`'s archive is good: it is used at once.
@@ -2202,7 +2214,7 @@ impl Context<'_> {
         };
         let call = match checked {
             Ok(args) => match self.inputs_of(function, &args).await {
-                Ok(inputs) if !self.only.is_empty() && !inputs.is_some_and(|inputs| self.only.contains(&inputs)) => {
+                Ok(inputs) if !self.local.only.is_empty() && !inputs.is_some_and(|inputs| self.local.only.contains(&inputs)) => {
                     Err(format!("{NOT_CHECKED} mek's tools or the repository's `packages` changed since the local answer was taken."))
                 }
                 Ok(inputs) => Call::new(function, args, commands::is_machine(function), inputs)
@@ -2364,7 +2376,7 @@ impl Context<'_> {
                 return answer;
             }
         };
-        lock(&self.contradicted).extend(found.runs);
+        lock(&self.local.contradicted).extend(found.runs);
         if found.signers.is_empty() {
             return answer;
         }
@@ -2386,7 +2398,7 @@ impl Context<'_> {
 
     /// The runs that [`Self::contradicting`] found, once.
     pub(crate) fn contradicted_runs(&self) -> Vec<mek_runs::RunId> {
-        let mut runs = std::mem::take(&mut *lock(&self.contradicted));
+        let mut runs = std::mem::take(&mut *lock(&self.local.contradicted));
         runs.sort_unstable();
         runs.dedup();
         runs

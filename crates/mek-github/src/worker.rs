@@ -990,6 +990,20 @@ impl<S: Sleeper> Worker<S> {
         Some(times.ended_ms?.saturating_sub(times.started_ms?))
     }
 
+    /// Whether a job of `subject` may take a local answer: the repository's `trust` says so, and it is a pull request's own run
+    /// of a change from the repository itself.
+    async fn trusts_local(&self, job: &Job, subject: &Subject<'_>) -> bool {
+        match &self.trust {
+            Some(trust) if subject.own && matches!(subject.scope, Scope::Pull(_)) && subject.part.is_none() => {
+                span::traced("settings.trust", trust.local(&job.repository.to_string())).await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read the trust setting: no local answer counts");
+                    false
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
     /// recorded when it first ended, or can't be measured. Last, why it read from GitHub's API although mek keeps
@@ -1038,15 +1052,7 @@ impl<S: Sleeper> Worker<S> {
             own: subject.own,
             nap: &nap,
         };
-        let trust_local = match &self.trust {
-            Some(trust) if subject.own && matches!(subject.scope, Scope::Pull(_)) && subject.part.is_none() => {
-                span::traced("settings.trust", trust.local(&job.repository.to_string())).await.unwrap_or_else(|error| {
-                    tracing::warn!(%error, "could not read the trust setting: no local answer counts");
-                    false
-                })
-            }
-            _ => false,
-        };
+        let trust_local = self.trusts_local(job, subject).await;
         let packages = self.named_packages(job).await?;
         let context = pipeline::Context {
             trust_local,
@@ -1092,8 +1098,7 @@ impl<S: Sleeper> Worker<S> {
             mint: self.mint_for(job),
             firsts: self.firsts.clone(),
             repository_id: subject.repository_id,
-            contradicted: std::sync::Mutex::default(),
-            only: subject.part.map_or_else(Vec::new, |part| part.only.clone()),
+            local: pipeline::AgainstLocal::only(subject.part.map_or_else(Vec::new, |part| part.only.clone())),
         };
         stages.planned(&*self.clock);
         let ran = Box::pin(context.run(&files.source)).await;
