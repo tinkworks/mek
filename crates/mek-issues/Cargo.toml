@@ -14,7 +14,7 @@ publish.workspace = true
 doctest = false
 
 [features]
-# `PgStore`, issues on Postgres (migrations 000041_issues and 000054_issue_home).
+# `PgStore`, issues on Postgres (migrations 000041_issues and 000055_issue_home).
 postgres = ["dep:mek-db", "mek-db/postgres"]
 # `conformance`: the Store contract suite, for running against other stores (e2e).
 conformance = []

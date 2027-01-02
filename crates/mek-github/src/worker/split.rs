@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 /// answer on the pull request, whose next group may be another, and nothing would turn a red one green.
 const CHECK: &str = "mek: merge queue";
 
-/// What the runs of a group's parts have in common.
+/// What the runs of a group's parts have in common; also of the run that checks local answers ([`super::local`]).
 pub(super) struct Part {
     /// The round of these runs, which no other has: two groups can share a part and change different files.
     pub(super) round: i32,
@@ -27,6 +27,8 @@ pub(super) struct Part {
     pub(super) fresh: bool,
     /// What the whole group changes.
     pub(super) changed: Vec<String>,
+    /// The inputs its jobs may have; empty: any.
+    pub(super) only: Vec<mek_runs::Inputs>,
 }
 
 /// How long a split may take in all, its retries included, before no further part is judged: it keeps a place that other
@@ -119,8 +121,8 @@ impl<S: Sleeper> Worker<S> {
             repository_id: repository.id,
             line: &line,
             source,
-            part: Part { round, fresh: false, changed: changed.clone() },
-            again: Part { round: second, fresh: true, changed },
+            part: Part { round, fresh: false, changed: changed.clone(), only: Vec::new() },
+            again: Part { round: second, fresh: true, changed, only: Vec::new() },
             jobs: BTreeMap::from([(several, jobs.clone())]),
             jobs_again: BTreeMap::new(),
             until,

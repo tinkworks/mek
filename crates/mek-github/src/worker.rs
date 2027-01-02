@@ -26,6 +26,7 @@ use std::time::Duration;
 
 mod files;
 mod group;
+mod local;
 mod main_runs;
 mod mirror;
 mod post;
@@ -232,7 +233,8 @@ struct Subject<'a> {
     /// Whether this is a push to the default branch, main's own run, not a merge group's (a group has `Scope::Group`):
     /// only then may a job write main's level of the fetch cache, and nothing is posted on the commit.
     push: bool,
-    /// Whether this is a part of a red group, run to find who broke it ([`split`]): nothing is posted on the commit.
+    /// Whether this is a part of a red group, run to find who broke it ([`split`]), or a pull request's jobs that had local
+    /// answers ([`local`]): nothing is posted on the commit.
     part: Option<&'a split::Part>,
 }
 
@@ -548,7 +550,11 @@ impl<S: Sleeper> Worker<S> {
                 }
                 None => continue,
             };
-            let kind = if number == PUSH { Kind::Push } else { Kind::Pull(PullJob { number, push_time: None, receipt }) };
+            let kind = match run.about.checks() {
+                Some(checked) => Kind::Local(checked),
+                None if number == PUSH => Kind::Push,
+                None => Kind::Pull(PullJob { number, push_time: None, receipt }),
+            };
             let queued = self.queue.push(Job { repository: repository.clone(), kind, installation });
             tracing::info!(%repository, number, run = run.id, queued, "resuming a run an earlier start left open");
             if !queued {
@@ -585,6 +591,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Mirror => return self.look_apart("mirror", job, stop).await,
             Kind::Rerun(_) => return self.look_apart("re-run", job, stop).await,
             Kind::Unpushed(_) => return self.look_apart("unpushed", job, stop).await,
+            Kind::Local(_) => return self.look_apart("local answers", job, stop).await,
         };
         let stages = Arc::new(Stages::picked(root, receipt(job), &*self.clock));
         // Boxed by the scope: a look is a large future, and this one is a part of others.
@@ -618,6 +625,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Push => self.look_push(job, stages).await,
             Kind::Rerun(rerun) => self.look_rerun(job, rerun).await,
             Kind::Unpushed(unpushed) => self.look_unpushed(job, unpushed).await,
+            Kind::Local(run) => self.look_local(job, *run).await,
         }
     }
 
@@ -687,6 +695,7 @@ impl<S: Sleeper> Worker<S> {
             Kind::Push => self.end_others(repository, Scope::Main, None, GAVE_UP).await,
             Kind::Group(group) => self.end_group(repository, &group.candidate.head, GAVE_UP).await,
             Kind::Unpushed(unpushed) => self.end_others(repository, unpushed.change.scope(), None, GAVE_UP).await,
+            Kind::Local(run) => self.end_check(*run, GAVE_UP).await,
             Kind::Run(_) | Kind::Mirror | Kind::Rerun(_) => {}
         }
     }
@@ -913,8 +922,9 @@ impl<S: Sleeper> Worker<S> {
         let (mut run_id, mut timing, mut fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
         let (mut run, mut jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         // A run that a deploy interrupted can end with the old judge's answer. Its verdict isn't posted, not even for a
-        // moment, as a green one could merge the pull request: the round that judges again comes first.
-        let stale = jobs.iter().any(crate::rerun::judged_by_another);
+        // moment, as a green one could merge the pull request: the round that judges again comes first. The same where a
+        // local answer was taken back meanwhile.
+        let stale = jobs.iter().any(crate::rerun::outdated);
         if stale && run.outcome.is_some() && matches!(subject.scope, Scope::Pull(_)) {
             (run_id, timing, fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
             (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
@@ -935,7 +945,9 @@ impl<S: Sleeper> Worker<S> {
         let id = crate::rerun::with_round(&id, run.about.round);
         stages.opened(run_id);
         stages.answered(&*self.clock);
-        self.post(github, job, on, &id, &verdict).await?;
+        // Beside each other: the verdict doesn't wait for the store.
+        let (posted, ()) = tokio::join!(self.post(github, job, on, &id, &verdict), self.check_later(job, &run, &jobs));
+        posted?;
         let traced = stages.finish(&*self.clock);
         if let Some(mut timing) = timing {
             timing.api_calls = Some(i64::try_from(github.calls()).unwrap_or(i64::MAX));
@@ -978,6 +990,20 @@ impl<S: Sleeper> Worker<S> {
         Some(times.ended_ms?.saturating_sub(times.started_ms?))
     }
 
+    /// Whether a job of `subject` may take a local answer: the repository's `trust` says so, and it is a pull request's own run
+    /// of a change from the repository itself.
+    async fn trusts_local(&self, job: &Job, subject: &Subject<'_>) -> bool {
+        match &self.trust {
+            Some(trust) if subject.own && matches!(subject.scope, Scope::Pull(_)) && subject.part.is_none() => {
+                span::traced("settings.trust", trust.local(&job.repository.to_string())).await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read the trust setting: no local answer counts");
+                    false
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
     /// recorded when it first ended, or can't be measured. Last, why it read from GitHub's API although mek keeps
@@ -995,7 +1021,7 @@ impl<S: Sleeper> Worker<S> {
         let commit = |sha: &Sha| mek_runs::Commit::new(sha.as_str()).ok_or(Error::Answer { what: "reading the pull request" });
         let repository = mek_runs::Repository { id: subject.repository_id, name: job.repository.to_string() };
         let round = subject.round();
-        // A part of a group gets no checks.
+        // A part gets no checks.
         let head = if subject.part.is_some() { None } else { Some(commit(subject.head)?) };
         let mut about = NewRun { repository, scope: subject.scope, files: commit(&files.merge)?, head, round };
         let (opened, again) = self.open_round(boot, &job.repository.to_string(), subject, &mut about).await?;
@@ -1010,13 +1036,13 @@ impl<S: Sleeper> Worker<S> {
             }
         };
         stages.opened(held.run());
-        if let Scope::Pull(_) = subject.scope {
+        if matches!(subject.scope, Scope::Pull(_)) && subject.part.is_none() {
             self.show_running(github, subject.head, (held.run(), &about), shown, receipt(job)).await?;
         }
         let (push_time, receipt) = match &job.kind {
             Kind::Pull(pull) => (pull.push_time, pull.receipt),
             Kind::Group(group) => (group.candidate.made, group.receipt),
-            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => (None, 0),
+            Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) | Kind::Local(_) => (None, 0),
         };
         let nap = |wait| -> futures_util::future::BoxFuture<'_, ()> { Box::pin(self.retry.sleeper().sleep(wait)) };
         let workflows = crate::actions::Workflows {
@@ -1026,15 +1052,7 @@ impl<S: Sleeper> Worker<S> {
             own: subject.own,
             nap: &nap,
         };
-        let trust_local = match &self.trust {
-            Some(trust) if subject.own && matches!(subject.scope, Scope::Pull(_)) => {
-                span::traced("settings.trust", trust.local(&job.repository.to_string())).await.unwrap_or_else(|error| {
-                    tracing::warn!(%error, "could not read the trust setting: no local answer counts");
-                    false
-                })
-            }
-            _ => false,
-        };
+        let trust_local = self.trusts_local(job, subject).await;
         let packages = self.named_packages(job).await?;
         let context = pipeline::Context {
             trust_local,
@@ -1080,9 +1098,14 @@ impl<S: Sleeper> Worker<S> {
             mint: self.mint_for(job),
             firsts: self.firsts.clone(),
             repository_id: subject.repository_id,
+            local: pipeline::AgainstLocal::only(subject.part.map_or_else(Vec::new, |part| part.only.clone())),
         };
         stages.planned(&*self.clock);
         let ran = Box::pin(context.run(&files.source)).await;
+        // The run that this one checks is looked at by whoever checks it.
+        for run in context.contradicted_runs().into_iter().filter(|run| about.checks() != Some(*run)) {
+            self.look_at_local(job, run);
+        }
         let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
@@ -1110,6 +1133,6 @@ fn receipt(job: &Job) -> Option<i64> {
     match &job.kind {
         Kind::Pull(pull) => Some(pull.receipt),
         Kind::Group(group) => Some(group.receipt),
-        Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => None,
+        Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) | Kind::Local(_) => None,
     }
 }

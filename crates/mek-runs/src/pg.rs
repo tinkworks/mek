@@ -2,9 +2,10 @@
 //! another mek has it.
 
 use crate::{
-    Answer, Below, Boot, Call, Commit, Dated, Ending, Error, Found, Held, Inputs, Job, JobId, Listed, LocalAnswer, LocalId, Log,
-    MAX_AT_HEAD, MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NewRun, Opened, Outcome, Repository, Run, RunId, RunOf, Scope, Seen,
-    Store, Times, Timing, Trace, check_note, is_advisory, no_such_job, no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
+    Answer, Below, Boot, CHECK_ROUNDS, Call, Commit, Contradicted, Dated, Disagreements, Ending, Error, Found, Held, Inputs, Job, JobId,
+    Listed, LocalAnswer, LocalId, Log, MAX_AT_HEAD, MAX_ATTEMPTS, MAX_JOBS, MAX_RECENT, MAX_REPOSITORIES, NO_NAME, NewRun, Opened, Outcome,
+    Repository, Run, RunId, RunOf, Scope, Seen, Store, Times, Timing, Trace, cant_contradict, check_note, is_advisory, no_such_job,
+    no_such_run, nothing_to_take_back, shown, stored_trace, verdict,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::tokio_postgres::types::ToSql;
@@ -149,16 +150,33 @@ async fn proved(tx: &Transaction<'_>, run: RunId, proof: RunId, call: &Call) -> 
     Ok(row.map(|row| row.get(0)))
 }
 
+/// That a machine's own answer for the inputs of the local answer `d` passed, in its repository.
+const CONFIRMED: &str = "EXISTS (
+    SELECT 1 FROM mek_run_job j JOIN mek_run r ON r.id = j.run_id
+    WHERE j.inputs = d.inputs AND j.outcome = 'passed' AND j.answer_from IS NULL AND j.taken_back_at IS NULL
+      AND j.local_from IS NULL AND j.machine AND r.repository = d.repository)";
+
+/// That the local answer `d` was contradicted ([`Store::contradict`]), and is still not [`CONFIRMED`]: where there was such a
+/// pass already, nothing is contradicted.
+fn stands() -> String {
+    format!("d.contradicted_by IS NOT NULL AND NOT {CONFIRMED}")
+}
+
 /// The newest local answer that passed and that a job of the run may use: one of its own pull request. Locked like
-/// [`earlier`]'s.
+/// [`earlier`]'s. None of a signer that was wrong about these inputs ([`stands`]).
 async fn local(tx: &Transaction<'_>, run: RunId, inputs: &[u8]) -> Result<Option<LocalId>, Error> {
     let row = tx
         .query_opt(
-            "SELECT l.id FROM mek_run_local l
-             JOIN mek_run mine ON mine.id = $1
-             WHERE l.inputs = $2 AND l.outcome = 'passed' AND l.taken_back_at IS NULL AND l.pull_signature IS NOT NULL
-               AND l.repository = mine.repository AND l.scope = mine.scope AND mine.scope <> 'main'
-             ORDER BY l.id DESC LIMIT 1 FOR SHARE OF l",
+            &format!(
+                "SELECT l.id FROM mek_run_local l
+                 JOIN mek_run mine ON mine.id = $1
+                 WHERE l.inputs = $2 AND l.outcome = 'passed' AND l.taken_back_at IS NULL AND l.pull_signature IS NOT NULL
+                   AND l.repository = mine.repository AND l.scope = mine.scope AND mine.scope <> 'main'
+                   AND NOT EXISTS (SELECT 1 FROM mek_run_local d
+                       WHERE d.repository = l.repository AND d.inputs = l.inputs AND d.signer = l.signer AND {})
+                 ORDER BY l.id DESC LIMIT 1 FOR SHARE OF l",
+                stands()
+            ),
             &[&run, &inputs],
         )
         .await
@@ -346,7 +364,10 @@ impl PgStore {
     }
 
     async fn end_other_runs(&self, boot: Boot, name: &str, scope: Scope, current: Option<&Commit>, why: &str) -> Result<Vec<RunId>, Error> {
-        let left = "ended_at IS NULL AND epoch <= $1 AND lower(name) = lower($2) AND scope = $3 AND ($4::text IS NULL OR files <> $4)";
+        let left = format!(
+            "ended_at IS NULL AND epoch <= $1 AND lower(name) = lower($2) AND scope = $3 AND ($4::text IS NULL OR files <> $4)
+             AND NOT (scope LIKE 'pull/%' AND round >= {CHECK_ROUNDS})"
+        );
         let (scope, current) = (scope.to_string(), current.map(Commit::as_str));
         let which: [&(dyn ToSql + Sync); 4] = [&boot.0, &name, &scope, &current];
         let mut c = self.client().await?;
@@ -435,6 +456,47 @@ impl PgStore {
         let runs = tx.query(runs, &[&first]).await.map_err(err)?;
         tx.commit().await.map_err(err)?;
         Ok(runs.iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn contradict_with(&self, job: JobId) -> Result<Contradicted, Error> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(err)?;
+        let about = "SELECT r.repository, r.scope, j.inputs FROM mek_run_job j JOIN mek_run r ON r.id = j.run_id
+                     WHERE j.id = $1 AND j.inputs IS NOT NULL AND j.machine AND j.answer_from IS NULL AND j.local_from IS NULL
+                       AND j.outcome IS DISTINCT FROM 'passed'";
+        let about = tx.query_opt(about, &[&job]).await.map_err(err)?.ok_or_else(|| cant_contradict(job))?;
+        let (repository, scope, inputs): (i64, &str, &[u8]) = (about.get(0), about.get(1), about.get(2));
+        // The local answers first, as `take_back_answer` does.
+        let wrong = format!(
+            "UPDATE mek_run_local d SET taken_back_at = now(), contradicted_by = $1
+             WHERE d.repository = $2 AND d.inputs = $3 AND d.outcome = 'passed' AND d.taken_back_at IS NULL AND NOT {CONFIRMED}"
+        );
+        tx.execute(&wrong, &[&job, &repository, &inputs]).await.map_err(err)?;
+        // Found by their inputs, for which there is an index.
+        let of = "local_from IN (SELECT id FROM mek_run_local WHERE inputs = $2 AND contradicted_by = $1)";
+        let mark = format!("UPDATE mek_run_job SET taken_back_at = coalesce(taken_back_at, now()) WHERE {of}");
+        tx.execute(&mark, &[&job, &inputs]).await.map_err(err)?;
+        let runs = format!("SELECT DISTINCT run_id FROM mek_run_job WHERE {of} ORDER BY run_id");
+        let runs = tx.query(&runs, &[&job, &inputs]).await.map_err(err)?;
+        let signers = "SELECT DISTINCT coalesce(value->>'signer', $4) FROM mek_run_local
+                       WHERE repository = $1 AND inputs = $2 AND scope = $3 AND contradicted_by IS NOT NULL ORDER BY 1";
+        let signers = tx.query(signers, &[&repository, &inputs, &scope, &NO_NAME]).await.map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        let signers = signers.iter().map(|row| row.get(0)).collect();
+        Ok(Contradicted { signers, runs: runs.iter().map(|row| row.get(0)).collect() })
+    }
+
+    async fn all_disagreements(&self) -> Result<Vec<Disagreements>, Error> {
+        let all = format!(
+            "SELECT d.signer, (array_agg(coalesce(d.value->>'signer', $1) ORDER BY d.id DESC))[1],
+                 count(DISTINCT (d.repository, d.inputs)) AS inputs
+             FROM mek_run_local d WHERE {} GROUP BY d.signer ORDER BY inputs DESC, d.signer",
+            stands()
+        );
+        let rows = self.client().await?.query(&all, &[&NO_NAME]).await.map_err(err)?;
+        let one =
+            |row: &Row| Ok(Disagreements { signer: row.get::<_, &[u8]>(0).try_into().map_err(err)?, name: row.get(1), inputs: row.get(2) });
+        rows.iter().map(one).collect()
     }
 
     async fn revoke_signers_but(&self, keep: &[[u8; 32]]) -> Result<Vec<RunId>, Error> {
@@ -618,6 +680,14 @@ impl Store for PgStore {
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
         Box::pin(self.take_back_answer(job))
+    }
+
+    fn contradict(&self, job: JobId) -> BoxFut<'_, Result<Contradicted, Error>> {
+        Box::pin(self.contradict_with(job))
+    }
+
+    fn disagreements(&self) -> BoxFut<'_, Result<Vec<Disagreements>, Error>> {
+        Box::pin(self.all_disagreements())
     }
 
     fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> BoxFut<'a, Result<Vec<RunId>, Error>> {

@@ -1,4 +1,4 @@
-//! Postgres [`Store`], over `mek-db`'s pool (migrations `000041_issues` and `000054_issue_home`). An import moves its
+//! Postgres [`Store`], over `mek-db`'s pool (migrations `000041_issues` and `000055_issue_home`). An import moves its
 //! repository's row of `mek_issue_sync` from where it asked, and writes its issues in the same transaction: of two at
 //! once, the second waits for that row, finds it moved and writes nothing. An import and a change of
 //! `follows_github` take the repository's advisory lock first, so no import writes after a repository stopped.

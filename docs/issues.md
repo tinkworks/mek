@@ -286,7 +286,7 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 - Requests: sending, limits, keeping them for good, the maintainers' route, and deleting and restoring
   ([requests.md](requests.md)).
 - `mek_issue_home`, and an import that leaves alone a repository that stopped following GitHub (migration
-  `000054_issue_home`). No server can stop one yet.
+  `000055_issue_home`). No server can stop one yet.
 - Agents' claims and events (`crates/mek-agents`, migration `000038_agents`).
 
 ## Next
@@ -312,7 +312,7 @@ One pull request each, in this order. Each works without the ones after it.
    the `/repos/…` routes, which are GitHub's own shape; the numbers in JSON (`--json`, the app's API, a review's
    `pull`); what mek writes to GitHub, where `#12` is GitHub's; the action log's `owner/name#12`; and the commands
    that aren't built.
-4. (Built, migration `000054_issue_home`.) `mek_issue_home`, and an import that leaves alone a repository that stopped
+4. (Built, migration `000055_issue_home`.) `mek_issue_home`, and an import that leaves alone a repository that stopped
    following. It has to be deployed before step 9. The store can stop a repository and follow it again, for its tests:
    nothing in the server does either, and the numbers and the closing rule aren't read yet.
 5. Writes to mek's own fields (blockers, route, decisions), with links in their table.
