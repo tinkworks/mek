@@ -258,13 +258,13 @@ pub(crate) fn box_runs(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_server::
 
 /// Where strangers' requests are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on a
 /// restart). It connects only when a request is sent or read.
-pub(crate) fn requests_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_server::requests::Requests>> {
+pub(crate) fn requests_store(a: &DbArgs, clock: SharedClock) -> anyhow::Result<Arc<dyn mek_server::requests::Requests>> {
     require_postgres(a)?;
     #[cfg(feature = "postgres")]
     if let Some(p) = pool(a)? {
-        return Ok(Arc::new(mek_server::requests::PgRequests::new(p)));
+        return Ok(Arc::new(mek_server::requests::PgRequests::new(p, clock)));
     }
-    Ok(Arc::new(mek_server::requests::MemRequests::new()))
+    Ok(Arc::new(mek_server::requests::MemRequests::new(clock)))
 }
 
 pub(crate) fn migrator(a: &DbArgs, fake: bool) -> anyhow::Result<Box<dyn Migrator>> {

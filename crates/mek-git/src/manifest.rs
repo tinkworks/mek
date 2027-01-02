@@ -21,6 +21,17 @@ pub struct Pack {
     pub size: u64,
 }
 
+/// A pack's index, kept beside it so that filling a mirror needn't build it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackIndex {
+    /// The pack's SHA-256.
+    pub pack: String,
+    /// The index's, which names it in object storage.
+    pub sha256: String,
+    /// The index's length in bytes.
+    pub size: u64,
+}
+
 /// A repository's row. The packs, all together, hold every object the refs reach.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -30,6 +41,8 @@ pub struct Row {
     pub refs: Vec<Ref>,
     /// The packs, oldest first.
     pub packs: Vec<Pack>,
+    /// The indexes of those packs that have one stored. A pack may have none: its index is then built.
+    pub indexes: Vec<PackIndex>,
 }
 
 /// Why the manifest couldn't be read or written.
@@ -50,6 +63,10 @@ pub trait Manifest: Send + Sync {
     /// Stores `row` if the stored row's generation is `expected` (`None`: there is none) and `row`'s is
     /// the one after. Whether it did: `false` means someone else changed it first.
     fn swap<'a>(&'a self, repository: &'a str, expected: Option<u64>, row: &'a Row) -> BoxFut<'a, Result<bool, ManifestError>>;
+    /// Replaces the indexes of the row that is still at `generation`, which stays as it is: they change
+    /// nothing of what the row holds. Whether it did.
+    fn set_indexes<'a>(&'a self, repository: &'a str, generation: u64, indexes: &'a [PackIndex])
+    -> BoxFut<'a, Result<bool, ManifestError>>;
 }
 
 /// The generation after `expected`, which `row` must carry.
@@ -76,6 +93,20 @@ impl Manifest for MemManifest {
                 rows.insert(repository.to_owned(), row.clone());
             }
             Ok(won)
+        })
+    }
+
+    fn set_indexes<'a>(
+        &'a self,
+        repository: &'a str,
+        generation: u64,
+        indexes: &'a [PackIndex],
+    ) -> BoxFut<'a, Result<bool, ManifestError>> {
+        Box::pin(async move {
+            let mut rows = lock(&self.rows);
+            let Some(row) = rows.get_mut(repository).filter(|row| row.generation == generation) else { return Ok(false) };
+            row.indexes = indexes.to_vec();
+            Ok(true)
         })
     }
 }
@@ -121,12 +152,38 @@ fn read_packs(text: &str) -> Result<Vec<Pack>, ManifestError> {
     Ok(packs)
 }
 
+#[cfg(any(test, feature = "postgres"))]
+/// Indexes as `<pack sha256> <index sha256> <size>` lines.
+fn indexes_text(indexes: &[PackIndex]) -> String {
+    indexes.iter().map(|i| format!("{} {} {}\n", i.pack, i.sha256, i.size)).collect()
+}
+
+#[cfg(any(test, feature = "postgres"))]
+/// The lines that read. One that doesn't is left out, not an error: its pack is indexed again.
+fn read_indexes(text: &str) -> Vec<PackIndex> {
+    text.lines()
+        .take(MAX_PACKS_READ)
+        .filter_map(|line| {
+            let mut parts = line.split(' ');
+            let (pack, sha256, size) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
+            let reads = |sha256: &str| crate::remote::pack_reads(&Pack { sha256: sha256.to_owned(), size });
+            (parts.next().is_none() && reads(pack) && reads(sha256)).then(|| PackIndex {
+                pack: pack.to_owned(),
+                sha256: sha256.to_owned(),
+                size,
+            })
+        })
+        .collect()
+}
+
 #[cfg(feature = "postgres")]
 pub use pg::PgManifest;
 
 #[cfg(feature = "postgres")]
 mod pg {
-    use super::{BoxFut, Manifest, ManifestError, Row, follows, packs_text, read_packs, read_refs, refs_text};
+    use super::{
+        BoxFut, Manifest, ManifestError, PackIndex, Row, follows, indexes_text, packs_text, read_indexes, read_packs, read_refs, refs_text,
+    };
     use mek_db::pg::Pool;
     use std::time::Duration;
 
@@ -161,13 +218,14 @@ mod pg {
         fn read<'a>(&'a self, repository: &'a str) -> BoxFut<'a, Result<Option<Row>, ManifestError>> {
             Box::pin(async move {
                 let client = timed(self.pool.get()).await?;
-                let query = "SELECT generation, refs, packs FROM mek_git_manifest WHERE repository = $1";
+                let query = "SELECT generation, refs, packs, indexes FROM mek_git_manifest WHERE repository = $1";
                 let Some(row) = timed(client.query_opt(query, &[&repository])).await? else { return Ok(None) };
                 let generation: i64 = row.try_get(0).map_err(store)?;
                 let generation = u64::try_from(generation).map_err(|_| ManifestError::Row("a generation"))?;
                 let refs: String = row.try_get(1).map_err(store)?;
                 let packs: String = row.try_get(2).map_err(store)?;
-                Ok(Some(Row { generation, refs: read_refs(&refs)?, packs: read_packs(&packs)? }))
+                let indexes: String = row.try_get(3).map_err(store)?;
+                Ok(Some(Row { generation, refs: read_refs(&refs)?, packs: read_packs(&packs)?, indexes: read_indexes(&indexes) }))
             })
         }
 
@@ -177,22 +235,37 @@ mod pg {
                     return Ok(false);
                 }
                 let generation = i64::try_from(row.generation).map_err(|_| ManifestError::Row("a generation"))?;
-                let (refs, packs) = (refs_text(&row.refs), packs_text(&row.packs));
+                let (refs, packs, indexes) = (refs_text(&row.refs), packs_text(&row.packs), indexes_text(&row.indexes));
                 let client = timed(self.pool.get()).await?;
                 let written = match expected {
                     None => {
-                        let insert = "INSERT INTO mek_git_manifest (repository, generation, refs, packs) VALUES ($1, $2, $3, $4)
-                                      ON CONFLICT (repository) DO NOTHING";
-                        timed(client.execute(insert, &[&repository, &generation, &refs, &packs])).await?
+                        let insert = "INSERT INTO mek_git_manifest (repository, generation, refs, packs, indexes)
+                                      VALUES ($1, $2, $3, $4, $5) ON CONFLICT (repository) DO NOTHING";
+                        timed(client.execute(insert, &[&repository, &generation, &refs, &packs, &indexes])).await?
                     }
                     Some(expected) => {
                         let expected = i64::try_from(expected).map_err(|_| ManifestError::Row("a generation"))?;
-                        let update = "UPDATE mek_git_manifest SET generation = $2, refs = $3, packs = $4
-                                      WHERE repository = $1 AND generation = $5";
-                        timed(client.execute(update, &[&repository, &generation, &refs, &packs, &expected])).await?
+                        let update = "UPDATE mek_git_manifest SET generation = $2, refs = $3, packs = $4, indexes = $5
+                                      WHERE repository = $1 AND generation = $6";
+                        timed(client.execute(update, &[&repository, &generation, &refs, &packs, &indexes, &expected])).await?
                     }
                 };
                 Ok(written > 0)
+            })
+        }
+
+        fn set_indexes<'a>(
+            &'a self,
+            repository: &'a str,
+            generation: u64,
+            indexes: &'a [PackIndex],
+        ) -> BoxFut<'a, Result<bool, ManifestError>> {
+            Box::pin(async move {
+                let generation = i64::try_from(generation).map_err(|_| ManifestError::Row("a generation"))?;
+                let indexes = indexes_text(indexes);
+                let client = timed(self.pool.get()).await?;
+                let update = "UPDATE mek_git_manifest SET indexes = $2 WHERE repository = $1 AND generation = $3";
+                Ok(timed(client.execute(update, &[&repository, &indexes, &generation])).await? > 0)
             })
         }
     }
@@ -208,6 +281,7 @@ pub async fn conformance(manifest: &dyn Manifest) {
         generation,
         refs: vec![Ref { name: "refs/heads/main".to_owned(), object: commit.repeat(40) }],
         packs: vec![Pack { sha256: "a".repeat(64), size: 7 }],
+        indexes: Vec::new(),
     };
     let repository = "conformance/manifest";
     assert_eq!(manifest.read(repository).await.expect("read"), None, "none yet");
@@ -220,10 +294,17 @@ pub async fn conformance(manifest: &dyn Manifest) {
     assert!(manifest.swap(repository, Some(1), &row(2, "2")).await.expect("swap"));
     assert!(!manifest.swap(repository, Some(1), &row(2, "3")).await.expect("swap"), "a stale writer loses");
     assert_eq!(manifest.read(repository).await.expect("read"), Some(row(2, "2")));
-    let empty = Row { generation: 1, refs: Vec::new(), packs: Vec::new() };
+    let indexes = vec![PackIndex { pack: "a".repeat(64), sha256: "b".repeat(64), size: 9 }];
+    assert!(!manifest.set_indexes(repository, 1, &indexes).await.expect("set"), "a stale generation");
+    assert!(!manifest.set_indexes("conformance/none", 1, &indexes).await.expect("set"), "no row");
+    assert!(manifest.set_indexes(repository, 2, &indexes).await.expect("set"));
+    assert_eq!(manifest.read(repository).await.expect("read"), Some(Row { indexes: indexes.clone(), ..row(2, "2") }));
+    assert!(manifest.swap(repository, Some(2), &Row { indexes, ..row(3, "2") }).await.expect("swap"), "the generation stayed");
+    assert!(manifest.swap(repository, Some(3), &row(4, "2")).await.expect("swap"));
+    let empty = Row { generation: 1, refs: Vec::new(), packs: Vec::new(), indexes: Vec::new() };
     assert!(manifest.swap("conformance/empty", None, &empty).await.expect("swap"), "a repository each");
     assert_eq!(manifest.read("conformance/empty").await.expect("read"), Some(empty));
-    assert_eq!(manifest.read(repository).await.expect("read"), Some(row(2, "2")));
+    assert_eq!(manifest.read(repository).await.expect("read"), Some(row(4, "2")));
 }
 
 #[cfg(test)]
@@ -249,5 +330,8 @@ mod tests {
             assert!(read_packs(bad).is_err(), "{bad}");
         }
         assert!(read_packs(&format!("{} {}", "b".repeat(64), u64::MAX)).is_err(), "over the largest pack");
+        let indexes = vec![PackIndex { pack: "b".repeat(64), sha256: "c".repeat(64), size: 2 }];
+        let bad = format!("x\n{} ../ 1\n{}", "b".repeat(64), indexes_text(&indexes));
+        assert_eq!(read_indexes(&bad), indexes, "a line that doesn't read is left out");
     }
 }
