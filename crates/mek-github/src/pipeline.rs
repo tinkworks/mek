@@ -446,13 +446,13 @@ fn kept_time(job: &Job) -> Option<(dispatch::Timing, Option<machine::Phases>)> {
 }
 
 /// How long a machine job took this run, start to settle, for the verdict's table: the job's own section can be cut
-/// past GitHub's limit, the table never is. `None` as for [`kept_time`].
+/// past GitHub's limit, the table never is. `None` as for `kept_time`.
 fn job_time(job: &Job) -> Option<String> {
     kept_time(job).map(|(timing, _)| whole(&timing))
 }
 
 /// Where a machine job's time went this run, as its check's `Time:` line says, read back from its answer: for
-/// the runs page, which shows it for a job that passed as for one that failed. `None` as for [`kept_time`], and for an
+/// the runs page, which shows it for a job that passed as for one that failed. `None` as for the table, and for an
 /// answer kept from an earlier round (its time isn't this round's).
 pub fn job_time_line(job: &Job) -> Option<String> {
     if job.answer.as_ref()?.summary.starts_with(KEPT) {
