@@ -547,7 +547,7 @@ impl MemStore {
         Ok(entry)
     }
 
-    /// [`MemStore::append_now`] for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
+    /// `append_now` for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
     pub fn append_request_now(&self, action: &Action) -> Result<Entry, AppendError> {
         check_request(action)?;
         self.append_now(action)

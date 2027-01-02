@@ -194,7 +194,7 @@ pub(crate) async fn append_in(tx: &impl GenericClient, clock: &dyn Clock, action
     Ok(Entry { id, at_ms: now_ms, action: action.clone() })
 }
 
-/// [`append_in`] for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
+/// `append_in` for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
 pub async fn append_request_in(tx: &impl GenericClient, clock: &dyn Clock, action: &Action) -> Result<Entry, AppendError> {
     super::check_request(action)?;
     append_in(tx, clock, action).await
