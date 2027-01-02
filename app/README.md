@@ -90,8 +90,8 @@ Until the backend is served, an action only says which `mek` command would run.
 
 ## Build
 
-Rust 1.100.1, the root `rust-toolchain.toml` version, because `mek-ux` declares
-`rust-version = "1.100"`.
+Rust 1.101.0, the root `rust-toolchain.toml` version, because `mek-ux` declares
+`rust-version = "1.101"`.
 
 ```bash
 cd app

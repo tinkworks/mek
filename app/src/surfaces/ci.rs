@@ -66,7 +66,7 @@ const JOBS: &[Job] = &[
 
 /// Jobs that passed or were reused: name, how, from, inputs, machine time, price.
 const PASSED: &[(&str, &str, &str, &str, &str, &str)] = &[
-    ("build", "reused", "run 8790 · 7c1e9a4", "src/** 4be1…09, Cargo.lock 77a2…c1, toolchain 1.100.1", "0s", "$0.000"),
+    ("build", "reused", "run 8790 · 7c1e9a4", "src/** 4be1…09, Cargo.lock 77a2…c1, toolchain 1.101.0", "0s", "$0.000"),
     ("test-unit", "reused", "run 8790 · 7c1e9a4", "src/** 4be1…09, tests/unit 1f0c…3e", "0s", "$0.000"),
     ("deny", "reused", "run 8790 · 7c1e9a4", "Cargo.lock 77a2…c1, deny.toml 0a9e…44", "0s", "$0.000"),
     ("index", "reused", "run 8790 · 7c1e9a4", "src/** 4be1…09", "0s", "$0.000"),

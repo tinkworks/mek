@@ -74,7 +74,11 @@ pub(super) fn tree(local: &Local, timing: &Value) -> Span {
     ]);
     let machine = Span::leaf("machine", n(timing, "report_ms"))
         .with(vec![Span::leaf("spec", n(phases, "spec_ms")), fetch, Span::leaf("command", n(phases, "run_ms"))])
-        .noted("its boot and the report's way back are unattributed");
+        .noted(match timing.get("taken_over").and_then(Value::as_str) {
+            None => "its boot and the report's way back are unattributed",
+            Some("booked") => "an earlier attempt began it: its start is in here, unattributed, as its boot is",
+            Some(_) => "an earlier attempt began it: how long its start and boot took isn't known",
+        });
     let steps = timing.get("start_steps").and_then(Value::as_str).unwrap_or_default();
     let wait = local.wall.saturating_sub(local.asked);
     let first = local.first_output.map_or_else(|| "no output".to_owned(), |d| format!("first output at {} ms", ms(d)));
@@ -159,6 +163,17 @@ mod tests {
         let text = render(&root);
         assert!(text.contains("overlay") && text.contains("update 0.4 s, start 0.8 s"), "{text}");
         assert_eq!(text.lines().filter(|l| l.contains("unattributed  ")).count(), 5, "{text}");
+    }
+
+    #[test]
+    fn a_run_mek_restarted_under_says_what_its_start_is_in() {
+        let mut timing = timing();
+        (timing["start_ms"], timing["taken_over"]) = (json!(0), json!("booked"));
+        assert!(render(&tree(&local(), &timing)).contains("its start is in here"));
+        timing["taken_over"] = json!("unknown");
+        assert!(render(&tree(&local(), &timing)).contains("isn't known"));
+        timing["taken_over"] = Value::Null;
+        assert!(!render(&tree(&local(), &timing)).contains("earlier attempt"));
     }
 
     #[test]

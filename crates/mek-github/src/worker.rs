@@ -983,6 +983,13 @@ impl<S: Sleeper> Worker<S> {
         })
     }
 
+    /// How long run `id` took by the store's times: one that an earlier start of mek left open began then, not when this
+    /// start queued it again.
+    async fn took(&self, id: RunId) -> Option<i64> {
+        let times = self.runs.one(id).await.ok()??.times;
+        Some(times.ended_ms?.saturating_sub(times.started_ms?))
+    }
+
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
     /// recorded when it first ended, or can't be measured. Last, why it read from GitHub's API although mek keeps
@@ -1004,6 +1011,7 @@ impl<S: Sleeper> Worker<S> {
         let head = if subject.part.is_some() { None } else { Some(commit(subject.head)?) };
         let mut about = NewRun { repository, scope: subject.scope, files: commit(&files.merge)?, head, round };
         let (opened, again) = self.open_round(boot, &job.repository.to_string(), subject, &mut about).await?;
+        let began_here = matches!(opened, Opened::New(_));
         let held = match opened {
             Opened::New(held) | Opened::Mine(held) => held,
             // An earlier start of mek stopped in the middle of it, or it has ended.
@@ -1088,7 +1096,7 @@ impl<S: Sleeper> Worker<S> {
             only: subject.part.map_or_else(Vec::new, |part| part.only.clone()),
         };
         stages.planned(&*self.clock);
-        let ran = context.run(&files.source).await;
+        let ran = Box::pin(context.run(&files.source)).await;
         // The run that this one checks is looked at by whoever checks it.
         for run in context.contradicted_runs().into_iter().filter(|run| about.checks() != Some(*run)) {
             self.look_at_local(job, run);
@@ -1096,7 +1104,11 @@ impl<S: Sleeper> Worker<S> {
         let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
-        ran.map(|(run, timing)| (run.id, Some(timing), fell_back))
+        let (run, mut timing) = ran?;
+        if !began_here {
+            timing.run_ms = timing.run_ms.max(self.took(run.id).await.unwrap_or(0));
+        }
+        Ok((run.id, Some(timing), fell_back))
     }
 }
 

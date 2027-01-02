@@ -30,7 +30,7 @@ const ABOUT: &[(&str, &str, &str)] = &[
     ("plan", "mek/pull-request.js", "Ran without a machine: named 11 jobs."),
     ("lock-rules", "Cargo.lock, both versions", "Ran without a machine: no denied crate added."),
     ("repo-rules", "repo-rules.toml", "Ran without a machine: every rule holds."),
-    ("build", "src/**, Cargo.lock, toolchain 1.100.1", "Reused from run 8790 at 7c1e9a4: the same inputs passed."),
+    ("build", "src/**, Cargo.lock, toolchain 1.101.0", "Reused from run 8790 at 7c1e9a4: the same inputs passed."),
     ("deny", "Cargo.lock, deny.toml", "Reused from run 8790 at 7c1e9a4."),
     ("docs", "docs/**", "Reused from run 8781 at 2d4410b."),
     ("lint", "src/**, clippy.toml", "Fails as it does on main since #409: needless borrow at src/billing/period.rs:41."),

@@ -3,7 +3,7 @@ name = "mek-app"
 description = "mek's app on the web and the desktop, built with Rune: every surface and action of mek-ux."
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "FSL-1.1-ALv2"
 publish = false
 
