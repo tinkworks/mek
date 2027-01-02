@@ -307,7 +307,8 @@ pub struct Phases {
     /// Of `fetch_ms`, handing the files to the job's user and readying a slot's cache.
     #[serde(default)]
     pub ready_ms: u64,
-    /// Of `fetch_ms`, restoring the cache, whether it was there or not, and fetching a [`Handoff`] file.
+    /// Of `fetch_ms`, restoring the cache, whether it was there or not, and fetching a [`Handoff`] file: of one that comes
+    /// beside the source, the time after it.
     #[serde(default)]
     pub restore_ms: u64,
     /// Of `fetch_ms`, the pinned downloads.

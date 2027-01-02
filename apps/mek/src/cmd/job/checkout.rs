@@ -52,13 +52,16 @@ pub(super) fn checkout(cache: &Path, owner: &str, name: &str, token: &str, commi
 /// every later checkout too. The new one takes its place only when it has the commit, so that a network that is down costs
 /// the slot nothing, and the work tree starts empty: with no index, git can't say what is in the old one.
 fn on_slot(cache: &Path, url: &str, token: &str, commit: &str, kind: &str, trusted: impl Fn(&Path) -> bool) -> anyhow::Result<Moved> {
-    let (git_dir, src) = (cache.join("git"), cache.join("src"));
+    let (git_dir, src, new) = (cache.join("git"), cache.join("src"), cache.join("git.new"));
+    // Left by a machine that was stopped in the middle of the fetch below. Nothing else would ever free its room.
+    if let Err(e) = remove(&new) {
+        tracing::warn!(error = %format!("{e:#}"), "what an earlier checkout left stays on the slot's volume");
+    }
     if trusted(&git_dir) {
         let moved = make_root_only(&git_dir).and_then(|()| move_to(&git_dir, &src, token, commit, kind));
         let Err(e) = moved else { return moved };
         tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: once more with a new repository");
     }
-    let new = cache.join("git.new");
     remove(&new)?;
     make_root_only(&new)?;
     let fetched = new_repository(&new, url, token)
@@ -630,6 +633,8 @@ mod tests {
 
         // A commit that can't be had is no reason to lose what the slot has.
         assert!(to(&format!("{url}-gone"), &"b".repeat(40)).is_err());
+        // Nor does what a machine stopped in such a fetch left stay, though the slot's repository is good.
+        std::fs::create_dir_all(cache.join("git.new/objects")).expect("a start of a new repository");
         assert_eq!(to(&url, &commit).expect("as it was").rewritten, 0);
         good();
 
