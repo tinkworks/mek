@@ -6,6 +6,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -403,16 +404,17 @@ fn pack_set(dir: &Path, mut set: Manifest, pack: &Path) -> anyhow::Result<(Manif
 /// second (tar's pax format), as cargo compares them.
 #[expect(clippy::disallowed_methods, reason = "once per part of a saved set: tar and zstd pack it")]
 fn pack_part(dir: &Path, said: &str, of: &str, paths: &[PathBuf], pack: &Path) -> anyhow::Result<(PartOf, PathBuf)> {
-    std::fs::write(pack.join(said), of)?;
+    // Beside what it goes with, as the two tars there are agree on no order of options that takes files from two places.
+    // `create_new`: the command could have left a link of this name.
+    let beside = dir.join(said);
+    let file = std::fs::File::options().write(true).create_new(true).open(&beside);
+    file.and_then(|mut file| file.write_all(of.as_bytes())).with_context(|| format!("writing {}", beside.display()))?;
     let (archive, list) = (pack.join(format!("{said}.tar.zst")), pack.join(format!("{said}.list")));
     // A list and not arguments: there can be thousands. Every name is cargo's own, with no line's end in it.
     let names: Vec<_> = paths.iter().map(|path| path.to_str().context("a name that isn't text")).collect::<anyhow::Result<_>>()?;
-    std::fs::write(&list, names.join("\n") + "\n")?;
+    std::fs::write(&list, format!("{said}\n{}\n", names.join("\n")))?;
     let mut tar = Command::new("tar")
         .args(["--format=pax", "-cf", "-", "-C"])
-        .arg(pack)
-        .arg(said)
-        .arg("-C")
         .arg(dir)
         .arg("-T")
         .arg(&list)
@@ -439,6 +441,7 @@ fn pack_part(dir: &Path, said: &str, of: &str, paths: &[PathBuf], pack: &Path) -
     anyhow::ensure!(tar.success(), "tar failed: {}", heard(heard_tar));
     anyhow::ensure!(zstd.success(), "zstd failed: {}", heard(heard_zstd));
     let (unpacked, sha256) = copied?;
+    std::fs::remove_file(&beside)?;
     Ok((PartOf { packed: std::fs::metadata(&archive)?.len(), unpacked, sha256 }, archive))
 }
 

@@ -703,7 +703,8 @@ Once sets count for checks, a comparison stays on: a proposal is the first job t
 what depends on the machine only now and then. For a job of a minute and a set a day that is about 2 machine minutes a day for each repository. That comes with the change that makes sets count.
 
 Measured on GitHub's `ubuntu-24.04` (4 cores), 2027-01-01, three rounds: dependencies fetched anew into an empty cargo home and git checkouts made anew before
-each. The command only compiled. The download isn't in it, and unpacking was one stream, not 8 parts.
+each. The command only compiled: `cargo llvm-cov nextest --no-report --workspace -E 'none()' --no-tests pass`, `cargo nextest run --workspace --cargo-profile ci` with the
+same `-E`, and `cargo clippy --workspace --all-targets --profile ci`, without and with `--all-features`. The download isn't in it, and unpacking was one stream, not 8 parts.
 
 | | Packed | Empty `target/` | Unpack | With the set | Crates from elsewhere compiled |
 | --- | --- | --- | --- | --- | --- |
