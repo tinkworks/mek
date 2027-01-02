@@ -2246,6 +2246,15 @@ async fn mek_job_keeps_mains_crates_and_a_pull_request_only_reads_them() {
     mek_core::clock::lock(&objects).insert(part, bytes::Bytes::from_static(b"half"));
     let log = run(job("aaaaaae4", false, "mkdir -p ~/.cargo/registry/cache/r", "true"), None).await;
     assert!(log.contains("cache level 0: ") && !log.contains("cache saved"), "{log}");
+
+    // A store that fails at the part leaves no manifest that names one: main would take it for whole and never store again.
+    let mut fails = job("aaaaaae7", true, fetch, "true");
+    let put = fails.fetch.cache.as_mut().and_then(|cache| cache.put.as_mut()).expect("main writes");
+    put.parts.iter_mut().for_each(|part| *part = server.url("http", "/no-bucket/part"));
+    let log = run(fails, None).await;
+    assert!(log.contains("cache not saved"), "{log}");
+    let manifest = String::from_utf8_lossy(&mek_core::clock::lock(&objects)["main.manifest"]).into_owned();
+    assert_eq!(manifest_lock(&manifest), None, "{manifest}");
     server.shutdown().await;
 }
 

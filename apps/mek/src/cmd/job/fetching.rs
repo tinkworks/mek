@@ -115,14 +115,29 @@ pub(super) async fn restore(cache: &Cache, t: &Tools<'_>) -> anyhow::Result<Opti
                 return Ok(Some(i));
             }
             Err(why) => {
-                for p in cache.paths.iter().filter(|p| inside(p)) {
-                    let _ = std::fs::remove_dir_all(t.home.join(p));
+                if cache.crates {
+                    drop_crates(&cache.paths, t.home)?;
+                } else {
+                    for p in cache.paths.iter().filter(|p| inside(p)) {
+                        let _ = std::fs::remove_dir_all(t.home.join(p));
+                    }
                 }
                 say(t, format!("mek job: cache level {i}: {why}\n")).await;
             }
         }
     }
     Ok(None)
+}
+
+/// Removes what a broken level of crates left at `paths` in `home`. When one of them can't be removed all of cargo's home goes.
+///
+/// # Errors
+/// When that can't be removed either: no cargo may use such a home.
+fn drop_crates(paths: &[String], home: &Path) -> anyhow::Result<()> {
+    if paths.iter().filter(|p| inside(p)).try_for_each(|p| super::remove_any(&home.join(p))).is_ok() {
+        return Ok(());
+    }
+    super::remove_any(&home.join(".cargo")).context("a broken copy of crates is left in the job's home")
 }
 
 /// Reads a level's manifest, then streams its parts in order into one `tar`.
@@ -147,7 +162,7 @@ fn restore_level(level: &Object, cache: &Cache, t: &Tools<'_>) -> Result<(u64, u
     for (n, url) in level.parts.iter().take(lengths.len()).enumerate() {
         configs.push(config_with(t.scratch, &format!("restore-{n}"), url, &to_part).map_err(Missed::Broken)?);
     }
-    let got = unpack_home(&cache.paths, t.home, |dir| unpack_from(&configs, &lengths, sha256, dir));
+    let got = unpack_home(&cache.paths, t.home, cache.crates, |dir| unpack_from(&configs, &lengths, sha256, dir));
     for c in &configs {
         let _ = std::fs::remove_file(c);
     }
@@ -159,12 +174,18 @@ fn restore_level(level: &Object, cache: &Cache, t: &Tools<'_>) -> Result<(u64, u
 /// On a warm slot `~/.cache` is a link to the slot's volume, and tar unpacks nothing through a link that leads out of
 /// its directory (Ubuntu's 1.35: "Cannot mkdir: Invalid cross-device link", for each file). So there a level is unpacked
 /// beside where the link leads, on the volume, and each of its directories is then moved into place.
-fn unpack_home(paths: &[String], home: &Path, unpack: impl FnOnce(&Path) -> Result<u64, Missed>) -> Result<u64, Missed> {
+///
+/// With `apart` a level is unpacked beside its place on a clean machine too: nothing of it is in `home` before all of it came
+/// as its manifest says, and then `paths` alone.
+fn unpack_home(paths: &[String], home: &Path, apart: bool, unpack: impl FnOnce(&Path) -> Result<u64, Missed>) -> Result<u64, Missed> {
     let link = home.join(".cache");
-    if !std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+    let dir = if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(&link).context("the slot's ~/.cache").map_err(Missed::Broken)?.join(RESTORING)
+    } else if apart {
+        home.join(RESTORING)
+    } else {
         return unpack(home);
-    }
-    let dir = std::fs::canonicalize(&link).context("the slot's ~/.cache").map_err(Missed::Broken)?.join(RESTORING);
+    };
     // What a job that was cut off partway left.
     super::remove_any(&dir).and_then(|()| super::make_private(&dir)).map_err(Missed::Broken)?;
     let got = unpack(&dir)
@@ -497,12 +518,18 @@ fn pack_and_put(
         (Some(lock), Some((part, _))) => Some((lock, sha256(part)?.0)),
         _ => None,
     };
+    let manifest_file = dir.join("manifest");
+    if of_lock.is_some() {
+        // The part may take the place of one that a manifest names. Should this job end before it writes its own, there is
+        // no copy, which main sees and stores again: a part that its manifest doesn't fit looks whole to main.
+        std::fs::write(&manifest_file, manifest(&[]))?;
+        put(&level.manifest, &manifest_file, t.scratch, limits).context("the manifest")?;
+    }
     for (n, ((part, _), url)) in parts.iter().zip(&level.parts).enumerate() {
         put(url, part, t.scratch, limits).with_context(|| format!("part {n}"))?;
         let _ = std::fs::remove_file(part);
     }
     let lengths: Vec<u64> = parts.iter().map(|(_, len)| *len).collect();
-    let manifest_file = dir.join("manifest");
     std::fs::write(&manifest_file, of_lock.map_or_else(|| manifest(&lengths), |(lock, sha256)| manifest_of_lock(bytes, lock, &sha256)))?;
     put(&level.manifest, &manifest_file, t.scratch, limits).context("the manifest")?;
     Ok((bytes, parts.len()))
@@ -588,6 +615,40 @@ pub(super) async fn say(t: &Tools<'_>, line: String) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_level_of_crates_gives_the_home_its_own_directories_and_only_when_whole() {
+        let scratch = mek_testkit::Scratch::new("job-fetch-apart");
+        let home = scratch.path().join("home");
+        let paths = mek_machines::fetch::CRATE_PATHS.map(str::to_owned);
+        let unpacked = |dir: &Path| {
+            for file in [".cargo/registry/cache/r/a.crate", ".cargo/config.toml", ".bashrc"] {
+                let at = dir.join(file);
+                std::fs::create_dir_all(at.parent().expect("a parent")).expect("dirs");
+                std::fs::write(at, "x").expect("a file");
+            }
+        };
+        let left = || std::fs::read_dir(&home).expect("read").map(|f| f.expect("a file").file_name()).collect::<Vec<_>>();
+        std::fs::create_dir_all(&home).expect("dirs");
+        let broken = unpack_home(&paths, &home, true, |dir| {
+            unpacked(dir);
+            Err(Missed::Broken(anyhow::anyhow!("another SHA-256")))
+        });
+        assert!(broken.is_err() && left().is_empty(), "{:?}", left());
+        let whole = unpack_home(&paths, &home, true, |dir| {
+            unpacked(dir);
+            Ok(1)
+        });
+        assert!(whole.is_ok() && home.join(".cargo/registry/cache/r/a.crate").is_file());
+        assert!(!home.join(".cargo/config.toml").exists() && left() == [".cargo"], "{:?}", left());
+        // What can't be removed path by path (here `.cargo` is a file) takes all of cargo's home with it.
+        drop_crates(&paths, &home).expect("removed");
+        assert!(!home.join(".cargo/registry/cache").exists() && home.join(".cargo").exists());
+        std::fs::remove_dir_all(home.join(".cargo")).expect("gone");
+        std::fs::write(home.join(".cargo"), "x").expect("a file");
+        drop_crates(&paths, &home).expect("removed");
+        assert!(left().is_empty(), "{:?}", left());
+    }
+
     /// spectra's `desktop` is 179 MB, which 6 s would often cut off (docs/machines.md has how fast caches came).
     #[test]
     fn a_large_copy_of_crates_has_longer_to_come() {
@@ -661,7 +722,7 @@ mod tests {
             write(dir.join(".cache/bazel-repo/file"), "restored");
             write(dir.join("bin/tool"), "restored");
         };
-        let got = unpack_home(&paths, &home, |dir| {
+        let got = unpack_home(&paths, &home, false, |dir| {
             level(dir);
             Ok(7)
         });
@@ -670,7 +731,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(home.join("bin/tool")).expect("in the home"), "restored");
         assert!(!volume.join("bazel-repo/half").exists() && !volume.join(RESTORING).exists());
         assert!(volume.join("bazel/output").is_file() && home.join(".cache").is_symlink());
-        let broke = unpack_home(&paths, &home, |dir| {
+        let broke = unpack_home(&paths, &home, false, |dir| {
             level(dir);
             Err(Missed::Missing(404))
         });
