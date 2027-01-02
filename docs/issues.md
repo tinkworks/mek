@@ -5,7 +5,7 @@ stays planned at very low priority; nothing here waits for it or depends on it. 
 items and mek's are numbered apart: GitHub's issues and pull requests are `gh-12` in mek, and mek's own issues and
 change requests have normal numbers.
 
-The owner accepted this design on 2027-01-01, except the one point in [Open](#open). What is built is in [Built](#built), and the rest is in the order of
+The owner accepted this design on 2027-01-01. What is built is in [Built](#built), and the rest is in the order of
 [Next](#next). A choice marked "mek's addition" is part of the design but wasn't put to the owner by itself.
 
 ## Two stores
@@ -78,7 +78,7 @@ And with them:
 - **Addresses tell the two apart as well**: GitHub's are `/app/o/r/issues/gh-12` and `/app/o/r/pulls/gh-12`, and
   mek's `/app/o/r/issues/12` and `/app/o/r/crs/12`, each of which leads to the other when 12 is the other kind.
 - **Links already in use** have the bare number and mean GitHub's: the app has served `/app/o/r/issues/12` and
-  `/app/o/r/pulls/12` so far. From step 2 below mek writes only the new ones, and an old one leads to `gh-12` for as
+  `/app/o/r/pulls/12` so far. From step 3 below mek writes only the new ones, and an old one leads to `gh-12` for as
   long as mek has no item 12 of its own. After that `/issues/12` opens mek's, with a link to `gh-12` if there is
   one. `/pulls/12` and everything under it always lead to `gh-12`: mek's CRs are never under `/pulls/`. A saved
   `/milestones/3` is treated as `/issues/12` is.
@@ -165,6 +165,7 @@ run of one, the issue stays open and says which it waits for.
 | `decided_by`, `decided_ms` | the maintainer, and when |
 | `issue` | the number of the mek issue it became |
 | `removal_key` | a digest of the key its sender can remove it with |
+| `delete_action`, `delete_due_ms` | while its deletion waits: the action log's entry, and when the wait ends |
 
 **From a request to an issue.** A maintainer writes the issue in their own words, with the request beside the
 form. The form starts empty and mek copies nothing: the author is the maintainer, so agents may read it. That is
@@ -175,8 +176,8 @@ request's text gets this case too.
 a signed-in sender.
 
 **Kept until deleted.** The owner's decision (2027-01-01): a request is kept "until you delete it". Nothing expires, and mek
-never drops a kept one to make room. The rest of this section, the limits, the ways to delete and the sender's own
-deletion, is mek's addition.
+never drops a kept one to make room. The owner also decided that a maintainer's deletion has a short wait that can be skipped, and that a
+sender's own takes effect at once. The rest of this section, such as the limits and the ways to delete, is mek's addition.
 
 **When there is no room.** The limits keep strangers from filling the store:
 
@@ -198,13 +199,23 @@ those are picked by hand or by date.
 
 - Every deletion is asked a second time, with the number, and covers exactly the requests counted then: one that
   arrives in between stays.
-- It can't be undone, and the question says so: an undo would have to keep the text. That makes it a new exception to
-  "as reversible as possible" ([platform.md](platform.md)), which the owner has to approve ([Open](#open)).
+- **Then it waits 7 days**, and until they are over a maintainer can take it back. The question says so. An admin can
+  skip the wait when the text must go now. The length is mek's pick and can be configured; the owner said "short".
+- **While it waits** the request is in no list. Only the maintainers see it, in a view of waiting deletions, because they
+  may take it back. Agents never see a request, waiting or not. It still counts towards the limits, as its text is
+  still stored: room comes when the wait ends or is skipped.
+- **When the wait is over** it can't be taken back and nobody sees it. The row itself goes at the next read or write of any
+  request in mek, which first clears everything that is due, in every tenant. No timer does it, as that would wake the
+  database. So with no such read or write, the text can stay in the database for longer than 7 days, out of reach of every
+  route. A skipped wait removes the rows at once.
+- This is a fourth exception to "as reversible as possible" ([platform.md](platform.md)), approved by the owner. It has
+  the steps the action log already has for those: asked, confirmed, then skipped, taken back or completed. Completing
+  is recorded with the removal, for the person who confirmed.
 - The rows are deleted, replies with them, in one transaction. The action log says who deleted, when and how many. For
-  a sender's own deletion it says only that the sender did it. That needs a new kind of entry in the action log, with
-  its own verb and an actor without a name. The ids are in a table of their own, `mek_request_deleted`. Neither has a
-  word of a request, and neither does mek's own log.
-- Afterwards no answer of mek has the text. The database's provider can still restore an earlier state for as long as
+  a sender's own deletion it says only that the sender did it, which needs a new kind of entry: an actor without a
+  name, and no wait. The ids of what was removed are in a table of their own, `mek_request_deleted`. Neither has a word
+  of a request, and neither does mek's own log.
+- Once the rows are gone, no answer of mek has the text. The database's provider can still restore an earlier state for as long as
   its history goes back, and `docs/hosting.md` is to say how long that is. After such a restore the ids in
   `mek_request_deleted`, saved before restoring, are deleted again before mek serves, and the
   counter for new ids is moved past the highest of them, so that none is used twice.
@@ -212,10 +223,11 @@ those are picked by hand or by date.
   maintainer wrote into it are theirs to remove, and removing them takes them out of `mek_issue_text` as well.
 
 **A sender's own request.** Who sent a request may have it removed, whatever a maintainer decided on it, without
-giving a reason:
+giving a reason. It goes at once, also when a maintainer's deletion of it is still waiting:
 
-- **Signed in**, they see their requests and delete them, one or all. Deleting the account first deletes
-  them the same way, in the same transaction, so their ids are recorded too.
+- **Signed in**, they see their requests and delete them, one or all. Everything kept for an
+  account goes when the account is deleted ([accounts.md](accounts.md)), and so do these, in the same transaction and
+  with their ids recorded.
 - **Anonymous**, they get a key with the answer to sending, shown once. Whoever has the key can delete that request
   and do nothing else. mek stores only the key's digest. Every 202 has a key, also where nothing was kept, and
   using a key always gets the same answer, so neither tells what mek keeps.
@@ -232,9 +244,10 @@ A repository that is removed takes its requests with it when it is purged, and i
 | open an issue, comment, edit one's own text | vetted |
 | label, assign, link, close, reopen | collaborator |
 | accept outside text, decide or delete requests, edit another's text | maintainer |
+| skip the wait of a deletion | admin |
 | stop following GitHub's issues, follow them again | the repository's owner |
 
-An agent may do what its grant names, never more than its person, and never the last two rows. Until mek has
+An agent may do what its grant names, never more than its person, and never the last three rows. Until mek has
 per-repository readers, every route is for admins signed in through Cloudflare Access, as now.
 
 ## Built
@@ -248,47 +261,30 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 
 One pull request each, in this order. Each works without the ones after it.
 
-1. Requests that never expire, both refusals, and the maintainers' route: paged, so that every kept request can be read,
-   and deleting one, those picked, those older than a date, or all. All of it ships together, after the owner's answer
-   in [Open](#open): without deleting, a full repository would stay full.
-   - First, and live before 2027-01-17: the version that runs today deletes a request older than 30 days when the
-     tenant's next one is kept, and the oldest can be from 2026-12-18. If there is
-     no answer in time, the part that ends expiry ships alone before that date.
+1. Requests that never expire, and both refusals. Live before 2027-01-17: the version that runs today deletes a request
+   older than 30 days when the tenant's next one is kept, and the oldest can be from 2026-12-18.
    - Its migration adds a trigger that skips every deletion whose transaction hasn't set `mek.delete_requests`, which
-     only the new code does. So a rollback keeps the old requests. The old version doesn't show them, but counts them,
-     so it can answer `full` while it shows few.
+     only step 2 does. So a rollback keeps the old requests. The old version doesn't show them, but counts them, so it
+     can answer `full` while it shows few.
    - The down migration drops the trigger and its function. So does the step that adds `sender_account`, as the
      version before it no longer deletes anything by age.
-2. `gh-12` for GitHub's issues and pull requests, and its milestones, in the CLI, the routes, the app's addresses,
+2. The maintainers' route, paged, so that every kept request can be read, and deleting one, those picked, those older
+   than a date, or all, with the wait. Right after step 1: until then a full repository stays full.
+3. `gh-12` for GitHub's issues and pull requests, and its milestones, in the CLI, the routes, the app's addresses,
    agents' claims and the `/runs/` page. The app's screens have it already for issues and pull requests.
-3. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 8.
-4. Writes to mek's own fields (blockers, route, decisions), with links in their table.
-5. Working out who is outside, and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.
-6. Comments, labels, milestones, sub-issues and GitHub's blocked-by in the import and the store. Milestones are then
+4. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 9.
+5. Writes to mek's own fields (blockers, route, decisions), with links in their table.
+6. Working out who is outside, and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.
+7. Comments, labels, milestones, sub-issues and GitHub's blocked-by in the import and the store. Milestones are then
    read from the store.
-7. mek's own issues: `mek_native_issue`, opening, editing and closing, with history and undo. mek's own
+8. mek's own issues: `mek_native_issue`, opening, editing and closing, with history and undo. mek's own
    repository goes first.
-8. Stopping following GitHub's issues: the last import, edits of `gh-12`, the export.
-9. The "ready" view, acceptance checks and closing.
-10. Requests in the app, deciding them (and deleting all declined ones), from a request to an issue, and the key an
+9. Stopping following GitHub's issues: the last import, edits of `gh-12`, the export.
+10. The "ready" view, acceptance checks and closing.
+11. Requests in the app, deciding them (and deleting all declined ones), from a request to an issue, and the key an
     anonymous sender removes one with. Replies, a sender's own list and deleting by sender follow once strangers
     sign in.
 
 **Very low priority: syncing both ways.** Nothing above rules it out: issues keep GitHub's shape, and imported
 issues and comments keep GitHub's ids. It would still need writes to GitHub, a rule for two edits of one field,
 and a record of which `gh-` number each of mek's issues has there.
-
-## Open
-
-For the owner: **may deleting a request be final at once?** This page assumes yes, after the second question.
-[platform.md](platform.md) asks for the owner's direct approval of each new kind of irreversible action, and for a
-waiting period, which an admin can override to act at once. So there are three answers:
-
-- no wait;
-- a wait that an admin can skip;
-- a wait that nobody can skip.
-
-During a wait the deletion can be taken back, and the text is still in the database.
-
-A wait would be for what a maintainer deletes. A sender's own request, and those of a deleted account, would still go
-at once: nobody else should be able to keep them. The answer is needed before 2027-01-17 ([Next](#next), step 1).
