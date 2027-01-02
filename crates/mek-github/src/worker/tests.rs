@@ -17,6 +17,7 @@ mod group_reach;
 mod left_open;
 mod local;
 mod long_tree;
+mod many_trees;
 mod mask;
 mod merge_queue;
 mod posted;
@@ -63,6 +64,22 @@ struct App {
 /// A `Cargo.lock` with one published package. A change of only its checksum is a problem.
 fn lockfile(checksum: &str) -> String {
     format!("version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\nchecksum = \"{checksum}\"\n")
+}
+
+/// What git says in `dir` to `args`, with `input` to read and no configuration but the repository's.
+#[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
+fn git(dir: &std::path::Path, input: &str, args: &[&str]) -> String {
+    use std::io::Write as _;
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("git");
+    // Closed once written. A command that reads nothing may have ended before.
+    let _ = child.stdin.take().expect("a pipe").write_all(input.as_bytes());
+    let output = child.wait_with_output().expect("git");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 /// An App whose GitHub has pull request 5, from `sha(1)` on main to `sha(2)`, which changes a checksum
