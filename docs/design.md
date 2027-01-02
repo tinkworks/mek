@@ -1243,7 +1243,7 @@ logic of the first four is already separate and pure. Read at each `main` on 202
 | | `judge(&Plan, &BTreeMap<String, Job>)` | `(bool, String)`: green, and the summary | making a `Job` from code |
 | lock-rules | `compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind])` | `Report`: `changes`, `warnings`, `problems` | |
 | | `stale(lock: &Lock, with: &Lock, with_name: &str)` | crates compared, and the problems | |
-| repo-rules | `Rules::parse(&str)`, `Rules::check(&self, only, paths, tree, read, base)`; `tree` is what git lists, `read` gives a file's text | `Checked`: `problems`, `notes` | reading a `Problem`'s place, rule and message |
+| repo-rules | `Rules::parse(&str)`, `Rules::check(&self, only, paths, tree, read, base)`; `tree` is what git lists, `read` gives a file's text | `Checked`: `problems`, `notes`, and how many of each were left out | reading a `Problem`'s place, rule and message |
 | release-plan | `decide(&Version, &Event, Option<&Changelog>)`, `manifest::version(&str)` | `Decision`: `mode`, `why`, `version` | reading a `Decision`'s fields |
 | one-unit | `test(dir, &Unit, name, extra)`, `affected(dir, base, options)`, `walk(dir, &Unit, name, &Range)` | `Verdict`, and the output | a directory as input (it uses the current one), and output that is returned |
 | ci-setup | `ready(&Code, &[Want], &dyn Cache)` | for each part `hit`, `partial`, `miss` or a `Failure` | a cache that isn't GitHub's, which only Actions can reach, and no GitHub outputs |

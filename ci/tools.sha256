@@ -6,9 +6,9 @@ ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491  shellcheck-v0.
 325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6  actionlint_1.7.12_linux_arm64.tar.gz
 5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644  actionlint_1.7.12_darwin_amd64.tar.gz
 aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f  actionlint_1.7.12_darwin_arm64.tar.gz
-4cfcc02942f913c8d62bbe9cfc3e278382bed7c05fd35242aa69779ff475ea2c  repo-rules-x86_64-unknown-linux-musl-v0.5.3.tar.gz
-70db4673fcc6a7fa25d291b06621fddec0375ba0f6d36ccec3864e8270e92f25  repo-rules-aarch64-unknown-linux-musl-v0.5.3.tar.gz
-ba1dd737e81e22209108e454285296a3695eb32a5af6b98cf659e88c19852a3a  repo-rules-aarch64-apple-darwin-v0.5.3.tar.gz
+20361a430dfb0bcf2fdbb9ad41c0fbc49eee7633c63c56f577ddc11fe8741d9b  repo-rules-x86_64-unknown-linux-musl-v0.6.0.tar.gz
+fedfc586c2579d275b18e5fe1db008f89526abc9112a34e98757ef9a2ed6d9f3  repo-rules-aarch64-unknown-linux-musl-v0.6.0.tar.gz
+baa88871e7c033bc0a04ac1879bcd26c11cfb2f622c68c9714deef92e851dbf3  repo-rules-aarch64-apple-darwin-v0.6.0.tar.gz
 38ffc17c6ca455c54d9766a28cf8864d66647d5a8f8ac1ed0b768d55320389fd  lock-rules-x86_64-unknown-linux-musl-v0.5.5.tar.gz
 55ee9221579f1ce4b1f26122ebd0aa2dfb533f970e9f1d1057034dce199fc527  lock-rules-aarch64-unknown-linux-musl-v0.5.5.tar.gz
 cc3dfa7219f9f84f3dd8ca9bf72818529b8760b96aad6c8109371f40dc1107e5  lock-rules-aarch64-apple-darwin-v0.5.5.tar.gz

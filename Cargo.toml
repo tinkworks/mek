@@ -93,7 +93,7 @@ release-plan = { version = "=0.5.1", default-features = false }
 # Finds accessibility mistakes in Rune views (mek-github's `a11yLint()`). It has no release, so by commit.
 rune-a11y-lint = { git = "https://github.com/tinkworks/rune-a11y-lint", rev = "b530e694da4a7293e065baf666b47d4e0f35004d", default-features = false }
 # Checks repo-rules.toml (mek-github's `repoRules()`). Without `cli`, as lock-rules.
-repo-rules = { version = "=0.5.3", default-features = false }
+repo-rules = { version = "=0.6.0", default-features = false }
 # Secret scanning and redaction before content leaves a machine (mek-cli) and after it arrives
 # (mek-server). Pinned exactly: the report shape is the cross-repo contract. No features, so the
 # `default-features = false` is a statement, not a change.
