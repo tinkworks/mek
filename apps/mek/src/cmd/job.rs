@@ -1954,10 +1954,10 @@ mod tests {
         }
         script(own.join("ip"), "case \"$*\" in *del*) exit 1;; esac\necho ip ${MARK-none}");
         script(own.join("mek"), "while [ \"$1\" != --ready ]; do shift; done\n: > \"$2\"");
-        for tool in ["unshare", "setpriv", "sh", "env", "sleep", "id", "ip", "true"] {
+        for tool in ["unshare", "setpriv", "sh", "env", "sleep", "id", "ip"] {
             script(other.join(tool), &format!("echo other {tool}"));
         }
-        script(other.join("cargo"), "echo cargo $MARK $1\ntrue");
+        script(other.join("cargo"), "echo cargo $MARK $1\nid");
         Host { path: Some(own.into()), linux_root: true, unshare: true, ip: true, setpriv: true, job_user: true, ..Host::default() }
     }
 
@@ -1972,7 +1972,7 @@ mod tests {
         let cmd = argv(&["cargo", "~/x"]);
         let mark = BTreeMap::from([("MARK".to_owned(), "the job's".to_owned())]);
         let listed = host.proxied(&cmd, &own.join("mek"), &scratch.join("socket"), &scratch.join("ready")).expect("runs").0;
-        let end = format!("setpriv none\ncargo the job's {}/x\nother true\n", home.display());
+        let end = format!("setpriv none\ncargo the job's {}/x\nother id\n", home.display());
         for (wrapped, first) in [
             (host.as_job(&cmd), ""),
             (host.jailed(&cmd).0, "unshare none\nip none\n"),
