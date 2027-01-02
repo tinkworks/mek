@@ -42,6 +42,7 @@ pub(crate) const MACHINE: &[(&str, &[&str])] = &[
     ("goFormat", &["workspace"]),
     ("goTest", &["workspace"]),
     ("lint", &["cfg", "env", "features", "incremental", "noDefaultFeatures", "packages", "profile", "target", "workspace", "xwin"]),
+    ("pgmigLint", &["dir"]),
     ("pythonLint", &["tools", "workspace"]),
     ("pythonTest", &["paths"]),
     ("releaseCheck", &["checks", "env", "features", "noDefaultFeatures", "package", "profile", "workspace"]),
@@ -203,6 +204,11 @@ const MAX_FILTER: usize = 8 << 10;
 
 /// Coverage builds everything instrumented and runs every test: longer.
 const COVERAGE_LIMIT_SECS: u64 = 60 * 60;
+
+/// How long `pgmigLint`'s pgmig may take, and the job around it: what `mek job` stops at its limit says nothing of what it
+/// was doing.
+const PGMIG_SECS: u64 = 10 * 60;
+const PGMIG_LIMIT_SECS: u64 = 15 * 60;
 
 /// Environment names a pipeline may not set: they would change the tools rather than the build.
 const FORBIDDEN_ENV: &[&str] =
@@ -563,6 +569,7 @@ pub(crate) fn command(function: &str, options: Option<&Map<String, Value>>) -> R
             env.extend(steps.env);
             (steps.prepare, steps.argv, LIMIT_SECS)
         }
+        "pgmigLint" => (Vec::new(), o.pgmig_lint()?, PGMIG_LIMIT_SECS),
         "pythonLint" => (vec![words(UV_SYNC)], o.tools("python-lint", PYTHON_TOOLS)?, LIMIT_SECS),
         "pythonTest" => {
             let paths = o.paths("paths")?;
@@ -862,6 +869,14 @@ impl Options<'_> {
             argv.push(Value::from(self.nextest(fields)?).to_string());
         }
         Ok(argv)
+    }
+
+    /// `pgmigLint`'s argv, less the `--base` that only the repository's trees say ([`crate::pgmig_lint`]): without it the
+    /// tool fails.
+    fn pgmig_lint(&self) -> Result<Vec<String>, String> {
+        let dir = self.path("dir")?.filter(|dir| !dir.contains('*'));
+        let dir = dir.ok_or_else(|| self.refuse("`dir` is the path of the migrations' directory in the repository"))?;
+        Ok(words(&["mek", "tool", "pgmig-lint", "--dir", &dir, "--limit-secs", &PGMIG_SECS.to_string()]))
     }
 
     /// `releaseCheck`'s argv: the build's options as cargo and nextest both take them, the profile that the check's own
@@ -1323,6 +1338,7 @@ mod tests {
             let got = run(function, json!({}));
             match *function {
                 "coverage" => assert!(got.expect_err("floor").contains("floor")),
+                "pgmigLint" => assert!(got.expect_err("dir").contains("dir")),
                 "pythonTest" => assert!(got.expect_err("paths").contains("paths")),
                 "bazel" => assert!(got.expect_err("targets").contains("targets")),
                 "features" => assert!(got.expect_err("runs").contains("runs")),
@@ -1331,6 +1347,14 @@ mod tests {
                 "verify" => assert!(got.expect_err("check").contains("check")),
                 _ => assert!(got.is_ok(), "{function}: {got:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_pgmig_lint_names_one_directory() {
+        assert_eq!(argv("pgmigLint", json!({"dir": "db/m"})), "mek tool pgmig-lint --dir db/m --limit-secs 600");
+        for refused in ["", "/db", "../db", "db/*", "-db", "db m", "."] {
+            assert!(run("pgmigLint", json!({"dir": refused})).is_err(), "{refused}");
         }
     }
 
@@ -1909,6 +1933,7 @@ mod tests {
             ("clippySets", json!([{"name": "a"}, {"name": "b", "target": "aarch64-apple-darwin"}])),
             ("target", json!("wasm32-unknown-unknown")),
             ("targets", json!(["//b"])),
+            ("dir", json!("db/migrations")),
             ("threads", json!(4)),
             ("tools", json!(["shfmt"])),
             ("textTools", json!(["typos"])),
@@ -1924,6 +1949,8 @@ mod tests {
                 }
                 let base = if *function == "coverage" {
                     json!({"floor": 1})
+                } else if *function == "pgmigLint" {
+                    json!({"dir": "m"})
                 } else if *function == "pythonTest" {
                     json!({"paths": ["u"]})
                 } else if *function == "bazel" {

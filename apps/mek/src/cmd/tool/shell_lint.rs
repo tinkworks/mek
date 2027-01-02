@@ -41,7 +41,6 @@ impl Drop for View {
 impl View {
     /// The copy of `root`, or `None` where the tools take the whole tree: a link or a configuration may send one to a file
     /// that would be left out. mek decides the same, from the same files, when it names the job's inputs.
-    #[expect(clippy::disallowed_methods, reason = "a scratch directory with an unguessable name, removed on drop")]
     fn of(root: &Path) -> anyhow::Result<Option<View>> {
         let mut entries = Entries::default();
         entries.read(root, Path::new(""))?;
@@ -54,10 +53,7 @@ impl View {
         if entries.links.iter().any(|link| link_widens(&name(link))) {
             return Ok(None);
         }
-        let unguessable: [u8; 16] =
-            ring::rand::generate(&ring::rand::SystemRandom::new()).map_err(|_| anyhow::anyhow!("no random bytes"))?.expose();
-        let suffix: String = unguessable.iter().map(|b| format!("{b:02x}")).collect();
-        let view = View { dir: std::env::temp_dir().join(format!("mek-shell-lint-{suffix}")) };
+        let view = View { dir: super::scratch_path("mek-shell-lint")? };
         std::fs::create_dir_all(&view.dir).with_context(|| format!("making {}", view.dir.display()))?;
         for file in entries.files.iter().filter(|file| !is_left_out(&name(file))) {
             let (from, to) = (root.join(file), view.place(file)?);

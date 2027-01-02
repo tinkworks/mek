@@ -32,7 +32,7 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
     store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
     let mut app = app();
     app.github.pull(5, &sha(2), &base, &base);
-    let program = "await Promise.all([nagz(), repoRules(), plan({ check: { a: { paths: ['**'] } } })]);";
+    let program = "await Promise.all([nagz(), repoRules(), plan({ check: { a: { paths: ['**'] } } })]); await pgmigLint({ dir: '0' });";
     app.github.file_at(&merge, crate::pipeline::FILE, program);
     app.github.merge(5, &merge);
     app.worker = app.worker.with_mirror(store);
@@ -48,6 +48,7 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
         assert!(job.answer.as_ref().is_some_and(|answer| answer.summary.contains(why)), "{function}: {:?}", job.answer);
     }
     assert!(app.named().iter().any(|check| check == "mek failure"), "{:?}", app.named());
+    assert!(app.summary("mek").contains(&format!("pgmigLint: {why}")), "refused, with no job: {}", app.summary("mek"));
     let reads = app.github.reads();
     assert!(!reads.iter().any(|read| read.contains("tree") || read.contains("compare")), "the API isn't asked instead: {reads:?}");
 }

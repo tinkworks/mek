@@ -135,6 +135,16 @@ jobs:
           PINNED_DIR: ${{ runner.temp }}/tools
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
+      # The tests that need pgmig, already built with the others: what a hostile migration can do, above all (docs/design.md,
+      # "Are a change's migrations safe").
+      - name: pgmigLint() with the real pgmig
+        if: matrix.half == 1 && steps.plan.outputs.rust == 'true' && !inputs.test
+        run: |
+          pgmig=$(scripts/ci/pinned-binary.sh tinkworks/pgmig)
+          PGMIG="$pgmig" cargo nextest run --locked --workspace --features mek/full --cargo-profile ci --profile ci \
+            --run-ignored only -E 'binary(e2e) & test(/^mek_tool_pgmig_lint_/)'
+        env:
+          PINNED_DIR: ${{ runner.temp }}/tools
       # app/ is a workspace of its own, so the steps above don't reach it. Its tests are halved like the others. It builds into
       # target/, which the first half saves below.
       - name: The app's tests

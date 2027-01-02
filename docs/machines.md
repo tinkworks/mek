@@ -289,6 +289,7 @@ now almost all before the command: the push reaching mek, the machine's start an
 - repo-rules at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own after jq: a
   repository's tests of its own rules run it (simee's `scripts/test-repo-rules.sh`), and a job has no network.
 - tlala at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, for `verify({ check: "tla" })`.
+- pgmig, likewise, for `pgmigLint()`, which limits its memory with util-linux's `prlimit`.
 - Go at `ci/tools.txt`'s version, checked against `ci/tools.sha256`, in a layer of its own near the end, for `goFormat`
   and `goTest`: 195 MB without its own tests and documentation (276 MB with; 70 MB to download; unpacked on a Mac,
   2026-12-28, `du -sh`). `go` is on every job's `PATH`.

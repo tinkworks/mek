@@ -21,6 +21,7 @@ mod long_tree;
 mod many_trees;
 mod mask;
 mod merge_queue;
+mod pgmig_lint;
 mod posted;
 mod release;
 mod release_check;

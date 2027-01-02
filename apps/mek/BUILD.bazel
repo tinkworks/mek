@@ -58,7 +58,7 @@ rust_test(
     name = "e2e",
     size = "medium",
     # The license test reads git's file list, and the rustdoc, release check, archive, stopped-job and compiled-dependencies tests run
-    # cargo, which a remote machine doesn't have. `cargo t` runs them.
+    # cargo, which a remote machine doesn't have. `cargo t` runs them. The pgmig lint's are ignored without pgmig (docs/development.md).
     args = [
         "--skip=cargo_metadata_agrees_",
         "--skip=license_is_one_choice_",

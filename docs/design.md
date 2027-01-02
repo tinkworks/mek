@@ -492,6 +492,7 @@ Of the table's functions, `checkUnsafe`, `dependencyPolicy`, `unusedDependencies
 | `docs({ features, ... })` | rustdoc, broken links fail, with the `cfg` the call names (rustdoc gets them in `RUSTDOCFLAGS`, not only the compiler); takes the build options below | the toolchain |
 | `test({ features, packages, env, incremental, profile, threads, ignored, filter, partition, archive, workspace })` | the tests; `ignored` is `"only"` or `"include"`, `filter` a nextest filterset (up to 8 KiB), `threads` 1 to 64, `partition` `"m/n"` runs every n-th test from the m-th (nextest's `count:`), so n machines share one build's tests; with `archive: true` and a store, one machine, on a warm slot when one is free, builds an archive (`cargo nextest archive`) and each share runs from it with no build ([machines.md](machines.md#a-partitioned-test-builds-once)) | nextest |
 | `coverage({ floor, runs, ... })` | line coverage of the tests, failing under `floor` percent; takes `test`'s options, or `runs`, a list of up to 8 objects of a run's own (`features`, `packages`, `profile`, `threads`, `ignored`, `filter`, `noDefaultFeatures`) whose coverage is merged into one report | cargo-llvm-cov and nextest, pinned in mek's image |
+| `pgmigLint({ dir })` | whether the SQL migrations directly in `dir` that the change adds run after the merged ones, and keep to [pgmig](https://github.com/tinkworks/pgmig)'s lint rules at the levels of the base branch's `pgmig.toml`: a finding at `error` fails, one at `warn` is a warning shown, and `-- pgmig:nolint` fails unless that file allows it ([below](#are-a-changes-migrations-safe)) | pinned in mek's image |
 | `releaseCheck({ package, checks, features, noDefaultFeatures, env, profile, workspace })` | whether `package`'s release build still works: its binaries under `profile` (`release` by default) without LTO, then each of `checks`, and their size against main's ([below](#does-the-release-build-still-work)) | the toolchain and nextest |
 | `rustdoc({ runs, packages, features, ... })` | the lints of `cargo doc --no-deps`, for the `packages` given (`plan`'s `reach.crates`), with none of its output: each crate's rustdoc writes nothing, so none waits for another's `target/doc/.lock`; both lint sets in one pass (as cargo asks and with `--document-private-items`, each diagnostic once); a crate that passed is not linted again while every file of its package (tracked or untracked, not ignored: [rustdoc.md](rustdoc.md#what-it-does)), its flags (`cfg` included, which rustdoc gets), dependencies and the toolchain are the same. `packages` takes up to 512 names and refuses more rather than check some. `runs` is up to 8 objects (`target`, `cfg`, `env`, `features`, `noDefaultFeatures`, `packages`, `profile`) over the call's own options, so the host and the cross targets are one call. Needs no `RUSTDOCFLAGS`: those are the tool's. [Measured](rustdoc.md) | the toolchain |
 | `features({ runs, incremental })` | whether 2 to 8 runs, each a call of `lint`, `check`, `docs`, `rustdoc` or `test` with its `features`, `noDefaultFeatures`, `packages` and `profile`, build every registry dependency with the same features: one that differs is rebuilt, with all above it, by the next command on one target directory. Reads each command's unit graph, compiles nothing | the toolchain |
@@ -671,6 +672,47 @@ await releaseCheck({
   failed on the release build` or `Check 2 of 3 matched no test`, then the job's log.
 - **Where it builds, and the room it takes:** [machines.md](machines.md#warm-slots), "Release check".
 - **Not built:** the profile as written, LTO on, apart from merges. mek starts no run on a schedule or for a tag.
+
+### Are a change's migrations safe
+
+*Built (#570).* `pgmigLint({ dir: "db/migrations", when: changed })` runs `pgmig migrate lint` on a machine, never in mek's
+own process: pgmig runs the change's SQL in the Postgres model in its binary. That model's `COPY` reads and writes
+the files the process can, and it has no limit of its own.
+
+- **Red:** a `-- pgmig:nolint` that the base doesn't allow (below); a finding at `error`, by default a table that the change drops, an edit to a merged migration, and a new one that
+  sorts before a merged one; a merged migration that is gone, renamed ones included; and a migration that can't be run. The check's title says which, with file and line, and the
+  log has pgmig's words, without control characters. A `dir` that isn't there, or has no `.sql` file but
+  `.down.sql`, is refused. pgmig ignores the `.down.sql` beside an `.up.sql`.
+- **A warning:** a finding at `warn`, and a `.sql` file, in any case, that pgmig passes over: `.1_a.sql`, `1_a.SQL`, a
+  `.down.sql` with no `.up.sql` or `.sql` of its name, and any in a subdirectory of `dir`. With one, the title starts
+  `Passed with warnings`.
+- **What is compared.** A machine has the merge's files and nothing of the base. mek reads both trees and sends the names
+  of the migrations that are new, edited and gone, with the base's `pgmig.toml` and the git id of each of the merge's. The tool lints exactly those files: one that is missing,
+  another or has other bytes fails. It makes a repository of its own
+  whose one commit has the base's names, as pgmig 0.2.1 tells new from merged with git and reads of the base only names and
+  which files differ. So the levels are the base's: a change can't turn a rule off for itself in `pgmig.toml`. An invalid
+  `pgmig.toml` at the base fails every call until it is fixed.
+- **`-- pgmig:nolint` is refused.** A new or edited migration with the words `pgmig:nolint` fails, unless the base branch's
+  `pgmig.toml` allows it with pgmig's own `force` setting:
+
+  ```toml
+  [lint.rules]
+  "*" = { force = false }
+  ```
+
+  pgmig takes that line as it takes no line at all, so it is a permission for mek alone. Only `force = false` on `"*"` counts:
+  a missing or unreadable file, another key or an `[env]` section allows nothing. A rule that the base forces (`force = true`)
+  stays forced. The change's own `pgmig.toml` is never asked. Where it is allowed, the title of a check that passes says how
+  many of the new and edited migrations have one, with a warning or without.
+- **What a hostile migration can do.** It runs as the job's user on a machine with no other job, without network. It can read what that
+  user can (the change's own files, `/etc/passwd`) and show it in the log, and write files up to 64 MiB each. It finds no secret: pgmig's
+  environment is `PATH` and two settings of git's, and the job's tokens are in the environment of `mek job`, which is root's. It can't
+  write itself a pass: only one whole report that agrees with pgmig's exit code counts, and a pass whose log lost its end, where its warnings are, fails. pgmig is stopped after 10 minutes, and may
+  map 4 GiB. A fork's pull request gets no machine.
+- **Inputs:** the blob ids of the migrations in `dir`, and of the `.sql` files pgmig passes over, at the base and at the merge, the base's `pgmig.toml`, the pinned tools, and the versions of the function's
+  own rules and of those by which a machine gets its files ([machines.md](machines.md#the-commits-own-files)).
+  An answer counts again for the same pull request alone, as any machine's.
+- **Not covered:** rows, triggers, grants and locks that block a busy table ([ci.md](ci.md), "Migrations", has pgmig's limits).
 
 ### `clippy()`
 
