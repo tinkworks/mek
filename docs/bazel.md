@@ -67,7 +67,10 @@ required `ci` check. A run outside Fly pays $0.02 per GB it downloads from grotz
 own machines ([#59](https://github.com/tinkworks/mek/issues/59)); `--remote_download_minimal` keeps that small.
 
 Main keeps in GitHub's cache what Bazel fetches before it can start (the rules, the crates' sources, the Rust
-toolchain), about 700 MB, and every run starts from it. The job also hides the runner's Swift compiler, which a rule
+toolchain), about 430 MB, and every run starts from it. Bazel itself is downloaded and started meanwhile. rules_rust's second
+Rust toolchain, which it runs only to work out the crates again, is kept by itself: a run that changes `Cargo.lock`,
+`MODULE.bazel`, `.bazelversion` or a patch restores that too. Measured 2027-01-02 on GitHub's runners, five runs each, with everything already on grotz: from the
+first step to the end of `bazel test --config=rbe --config=clippy //...` took a median 49.2 s before and 30.4 s with both. The job also hides the runner's Swift compiler, which a rule
 nothing here uses asks about for 23 s.
 
 Crates, rules and modules that aren't there Bazel gets through [muztazh](https://github.com/tinkworks/muztazh), our cache

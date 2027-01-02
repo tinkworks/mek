@@ -47,6 +47,11 @@ jobs:
             printf 'build:rbe --remote_executor=grpcs://%s.fly.dev\n' "$GROTZ_APP"
           } > user.bazelrc
           echo "config=--config=rbe" >> "$GITHUB_OUTPUT"
+      # Downloading Bazel and starting its server need nothing from the steps below, so they run beside them. If this
+      # fails, `bazel test` does it again and says why.
+      - run: |
+          env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            nohup bazel version > "$RUNNER_TEMP/bazel-version.log" 2>&1 < /dev/null &
       # Bazel downloads through muztazh (tinkworks/muztazh), our cache of the public registries, with a token of this job's
       # own, good for 6 hours. Without one, as for a fork, or while muztazh is down now, Bazel asks the registries.
       - env:
@@ -56,7 +61,7 @@ jobs:
           muztazh=$(scripts/ci/pinned-binary.sh tinkworks/muztazh) && "$muztazh" setup bazel ||
             echo "::warning title=muztazh::it couldn't be set up, so Bazel asks the public registries. The log says why"
       # What Bazel fetches before it can start: the rules, the crates' sources and the Rust toolchain, unpacked, and
-      # MODULE.bazel.lock, which says what each needs (git ignores it). A toolchain with no `sha256s` in MODULE.bazel
+      # MODULE.bazel.lock, which says what each needs (git ignores it). The small files are modules' own. A toolchain with no `sha256s` in MODULE.bazel
       # isn't kept. Only a push to main saves it; a pull request that changes one of these files starts from
       # main's and fetches the rest.
       - id: fetched
@@ -64,21 +69,59 @@ jobs:
         with:
           path: |
             ~/.cache/bazel-repos/contents
+            ~/.cache/bazel-repos/content_addressable
             MODULE.bazel.lock
           key: bazel-repos-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'Cargo.lock', 'bazel/*.patch') }}
           restore-keys: ${{ github.event_name == 'pull_request' && 'bazel-repos-' || '' }}
+      # rules_rust has a second whole Rust toolchain, 861 MB unpacked, which it runs only to work out the crates again
+      # after one of those files changed. So it is kept by itself, and only such a run restores it.
+      - id: host-rust
+        if: steps.fetched.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/bazel-host-rust
+          key: bazel-host-rust-${{ hashFiles('.bazelversion', 'MODULE.bazel') }}
+          restore-keys: ${{ github.event_name == 'pull_request' && 'bazel-host-rust-' || '' }}
       - env:
           CONFIG: ${{ steps.grotz.outputs.config }}
         run: |
+          for kept in "$HOME"/.cache/bazel-host-rust/*; do
+            [ -d "$kept" ] || continue
+            mkdir -p "$HOME/.cache/bazel-repos/contents"
+            mv -n "$kept" "$HOME/.cache/bazel-repos/contents/"
+          done
           # rules_swift, which nothing here builds with, asks the runner's Swift compiler what it can do: 23 s.
           sudo rm -f /usr/local/bin/swiftc
           # muztazh has its proof. Rules see Bazel's whole environment, and need none for anybody else.
           env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
             bazel test --repository_cache="$HOME/.cache/bazel-repos" ${CONFIG:+"$CONFIG"} --config=clippy //...
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fetched.outputs.cache-hit != 'true'
+      # The downloads themselves aren't needed beside what was unpacked from them.
+      - id: keep
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fetched.outputs.cache-hit != 'true'
+        run: |
+          bazel shutdown
+          cd ~/.cache
+          find bazel-repos/content_addressable -type f -size +200k -delete
+          rm -rf bazel-host-rust
+          mkdir bazel-host-rust
+          find bazel-repos/contents -mindepth 2 -maxdepth 3 -name '*rust_host_tools' | cut -d/ -f3 | sort -u |
+            while read -r kept; do mv "bazel-repos/contents/$kept" bazel-host-rust/; done
+          du -sh bazel-repos/* bazel-host-rust
+          if [ -n "$(ls bazel-host-rust)" ]; then
+            echo "host-rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=bazel::rules_rust's second toolchain wasn't found, so every run restores it"
+          fi
+      - if: steps.keep.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/bazel-repos/contents
+            ~/.cache/bazel-repos/content_addressable
             MODULE.bazel.lock
           key: ${{ steps.fetched.outputs.cache-primary-key }}
+      - if: steps.keep.outputs.host-rust == 'true' && steps.host-rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/bazel-host-rust
+          key: ${{ steps.host-rust.outputs.cache-primary-key }}
