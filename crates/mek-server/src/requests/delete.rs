@@ -9,7 +9,7 @@
 //! - `POST .../requests/deletions/{id}/undo` restores what entry `id` of the action log hid, or hides again what it
 //!   restored. `POST .../requests/deletions/{id}/skip` ends what is left of the wait.
 //!
-//! No row is removed. What someone may not see is answered like what isn't there.
+//! No row is removed here ([`super::remove`] does that). What someone may not see is answered like what isn't there.
 
 use super::{Asked, MAX_KEPT, Page, Request, StoreError, asked, refuse, store_failed};
 use crate::state::AppState;
@@ -141,6 +141,9 @@ impl Hide {
     }
 }
 
+/// The action log's `what` for an operator's look at deleted requests.
+const LOOK: &str = "request.look";
+
 /// The action log's target for `scope`'s requests.
 pub(super) fn target(scope: &Scope) -> String {
     format!("requests/{scope}")
@@ -164,6 +167,12 @@ pub(super) fn undoing(scope: &Scope, entry: u64, who: &Who, hidden: bool, count:
         action::Action { principal: action::Principal::person(who.name.clone()), what: DELETE.to_owned(), target: target(scope), step };
     action.check()?;
     Ok(action)
+}
+
+/// The entry for a look that showed `count` deleted requests.
+pub(super) fn looking(scope: &Scope, who: &Who, count: usize) -> Result<action::Action, InvalidAction> {
+    let undo = format!("nothing to undo: it showed {}", requests(u64::try_from(count).unwrap_or(u64::MAX)));
+    action::Action::done(action::Principal::person(who.name.clone()), LOOK, &target(scope), &undo)
 }
 
 /// The entry for ending the wait of deletion `entry`.

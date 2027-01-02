@@ -36,7 +36,7 @@ use std::sync::Mutex;
 #[cfg(feature = "postgres")]
 pub(crate) mod pg;
 #[cfg(feature = "postgres")]
-pub use pg::{PgStore, append_request_in};
+pub use pg::{PgStore, append_request_in, get_request_in};
 
 /// The most entries one read returns.
 pub const MAX_LOG: usize = 100;
@@ -232,14 +232,21 @@ fn reserved_verb(what: &str) -> bool {
     RESERVED_PREFIXES.iter().any(|p| what.starts_with(p))
 }
 
-/// What [`Store::append`] refuses beyond [`Action::check`]: a verb its own domain's store writes.
-fn check_open(action: &Action) -> Result<(), Refused> {
-    if reserved_verb(&action.what) { Err(Refused::Reserved(action.what.clone())) } else { Ok(()) }
+/// Whether `action` removes the text of a stranger's request: a secret purge or a legal takedown on a target of the
+/// requests' store. Its completion is the removal, so only that store writes any step of it.
+fn removes_a_request(action: &Action) -> bool {
+    let removal = [Exception::SecretPurge, Exception::LegalTakedown].iter().any(|e| e.verb() == action.what);
+    removal && action.target.starts_with("requests/")
 }
 
-/// What the requests' store may append: its own verbs, and no other domain's.
+/// What [`Store::append`] refuses beyond [`Action::check`]: what its own domain's store writes.
+fn check_open(action: &Action) -> Result<(), Refused> {
+    if reserved_verb(&action.what) || removes_a_request(action) { Err(Refused::Reserved(action.what.clone())) } else { Ok(()) }
+}
+
+/// What the requests' store may append: its own verbs and the removal of a request, and no other domain's.
 fn check_request(action: &Action) -> Result<(), Refused> {
-    if action.what.starts_with("request.") { Ok(()) } else { Err(Refused::Reserved(action.what.clone())) }
+    if action.what.starts_with("request.") || removes_a_request(action) { Ok(()) } else { Err(Refused::Reserved(action.what.clone())) }
 }
 
 /// An action to append, checked: a principal, what (a verb such as `settings.set`), on what (a
@@ -547,7 +554,7 @@ impl MemStore {
         Ok(entry)
     }
 
-    /// `append_now` for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
+    /// `append_now` for the store of strangers' requests, in `mek-server`: `request.*` verbs and the removal of one.
     pub fn append_request_now(&self, action: &Action) -> Result<Entry, AppendError> {
         check_request(action)?;
         self.append_now(action)

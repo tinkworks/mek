@@ -127,6 +127,31 @@ for the same people as the list, and every refusal there holds here.
 - After a rollback to the version before, which doesn't know that they are deleted, maintainers see them again, and they
   count towards `full`.
 
+## mek's operator
+
+Where the server runs (`fly ssh console`), with its database: `mek requests deleted OWNER/REPO` (`--before NEXT`)
+shows a repository's deleted requests with their text, and `mek requests restore OWNER/REPO ENTRY` takes back a
+deletion. Each look is an entry in the action log (`request.look`, with how many it showed), in one transaction with the
+read, and each restoring is the entry an undo always is; all under `operator`. No API route and no MCP tool does this.
+mek's public log of operator actions (docs/platform.md) isn't built, so these are in the action log only.
+
+## Removing a request's text
+
+For a secret or a legal demand, through the irreversible actions `secret.purge` and `legal.takedown`
+(docs/platform.md; migration `000053_requests_removed`). A hidden request and one that isn't can both be removed.
+
+1. **Ask**: `POST .../requests/{id}/removal` with `{"exception": "secret-purge"}` or `"legal-takedown"`, by an admin; or
+   `mek requests remove OWNER/REPO ID --why secret-purge`, by the operator. It answers the removal's number.
+2. **Confirm**: `POST .../requests/removals/{removal}/confirm`, or `mek requests confirm`, by who asked. The wait starts:
+   24 hours, or `MEK_REQUEST_REMOVAL_WAIT_HOURS` (1 to 720).
+3. **Complete**: `.../complete` once the wait is over, which removes the row. Nothing runs by itself: someone calls it.
+   `.../override` by any admin or the operator ends the wait, and `.../cancel` drops the removal until it is completed.
+
+Each step is an entry in the action log on `requests/OWNER/NAME/ID`, never a word of the request. A removal hides
+nothing while it waits: delete the request too if maintainers shouldn't read it until then. The id stays in
+`mek_request_deleted`, with when and which removal. The database's provider can still restore an earlier state, which
+holds the text: [hosting.md](hosting.md) says what to do then.
+
 ## Not here yet
 
 What is decided for these, and how a request becomes an issue: [issues.md](issues.md#requests).
@@ -134,5 +159,4 @@ What is decided for these, and how a request becomes an issue: [issues.md](issue
 - Who sent it. mek has no sign-in yet, so a request is anonymous: a maintainer can't reply, promote
   the person or block them until a stranger signs in with GitHub.
 - Deleting one's own request, as who sent it.
-- mek's operators reading and restoring deleted requests, and removing the text of one for a secret or a legal demand.
 - A maintainer's view in the app and a person-only command; the inbox item a new request makes.
