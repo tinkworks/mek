@@ -262,15 +262,15 @@ pub(super) fn hashed(from: &mut impl std::io::Read, to: &mut impl std::io::Write
 /// isn't a plain file or directory of a set ([`Plain`]).
 fn copied_whole(mut from: impl std::io::Read, to: impl std::io::Write, whole: &Whole<'_>) -> Result<(), String> {
     let mut to = Plain::new(to, whole.seen.clone());
-    let copied = hashed(&mut std::io::Read::take(&mut from, whole.bytes), &mut to);
+    // What was refused, before how much more there was: the rest of a refused one is still to be read.
+    let (bytes, sha256) = hashed(&mut std::io::Read::take(&mut from, whole.bytes), &mut to).map_err(|e| format!("unpacking it: {e}"))?;
     if matches!(from.read(&mut [0u8; 1]), Ok(n) if n > 0) {
         return Err("it unpacks to more than it may".to_owned());
     }
-    match copied {
-        Ok((bytes, sha256)) if bytes == whole.bytes && sha256 == whole.sha256 => to.ended(),
-        Ok((bytes, _)) => Err(format!("its {bytes} unpacked bytes aren't the ones that were packed")),
-        Err(e) => Err(format!("unpacking it: {e}")),
+    if bytes != whole.bytes || sha256 != whole.sha256 {
+        return Err(format!("its {bytes} unpacked bytes aren't the ones that were packed"));
     }
+    to.ended()
 }
 
 /// The pipes that `child` writes to.

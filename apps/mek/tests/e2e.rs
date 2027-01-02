@@ -2446,7 +2446,7 @@ async fn mek_job_takes_mains_compiled_dependencies_only_as_its_own_would_be() {
     // Each can change what is compiled and neither cargo nor the manifest would see it.
     for (id, config) in [
         ("bbbbbb06", "[source.x]\\ndirectory = \\\"vendor\\\""),
-        ("bbbbbb07", "include = \\\"other.toml\\\""),
+        ("bbbbbb07", "include = [\\\"other.toml\\\"]"),
         ("bbbbbb08", "[env]\\nA = { value = \\\"a\\\", relative = true }"),
     ] {
         let more = format!("mkdir -p .cargo ../none && touch .cargo/other.toml && printf \"{config}\\n\" > .cargo/config.toml &&");
