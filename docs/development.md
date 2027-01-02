@@ -60,6 +60,14 @@ a CPU and fork burner, so load-only failures show up on purpose. CI does not ret
 heavy test joins a nextest test group (`.config/nextest.toml`) with a reason; a slow test gets an
 override with a reason, never a global timeout bump.
 
+## Tests that need pgmig
+
+Ignored in `cargo t`: `mek tool pgmig-lint`'s, as `pgmigLint()` runs it. CI's `rust` runs them with the pinned pgmig, and so does this:
+
+```bash
+PGMIG="$PWD/$(scripts/ci/pinned-binary.sh tinkworks/pgmig)" cargo nextest run -p mek --test e2e --run-ignored only -E 'test(/^mek_tool_pgmig_lint_/)'
+```
+
 ## Property and model tests
 
 Code whose correctness is a rule over every input, or over every sequence of actions, gets a

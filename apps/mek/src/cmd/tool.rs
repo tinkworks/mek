@@ -14,6 +14,7 @@ use anyhow::{Context as _, bail};
 mod cfgflags;
 mod clippy;
 mod go;
+mod pgmig_lint;
 mod python_lint;
 mod release_check;
 mod rustdoc;
@@ -100,6 +101,17 @@ pub(crate) enum Command {
     Features {
         #[arg(long = "run", required = true, num_args = 1)]
         runs: Vec<String>,
+    },
+    /// The migrations directly in `--dir` by pgmig's lint rules, in the Postgres model in its binary, for at most
+    /// `--limit-secs`. `--base` is what the change is compared with, as JSON: the base's `pgmig.toml` (`config`), and the
+    /// names of the migrations that are `new`, `edited` and `gone`. The last line says what it came to.
+    PgmigLint {
+        #[arg(long)]
+        dir: String,
+        #[arg(long)]
+        limit_secs: u64,
+        #[arg(long)]
+        base: String,
     },
     /// Whether a package's release build works: its binaries built under `--profile` with no LTO, incrementally and in a
     /// directory of their own, then each `--check`'s tests under that profile. `--args` is a JSON list of the options that
@@ -193,6 +205,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
             let dir = stamp.and_then(std::env::var_os).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-clippy"));
             clippy::clippy(Path::new("."), &sets, &packages, dir.as_deref())?
         }
+        Command::PgmigLint { dir, limit_secs, base } => pgmig_lint::run(Path::new("."), &dir, Duration::from_secs(limit_secs), &base)?,
         Command::ReleaseCheck { profile, args, checks } => release_check::run(Path::new("."), &profile, &args, &checks)?,
         Command::Rustdoc { runs } => rustdoc::lint(&runs)?,
         Command::WithCfg { cfg, target, argv } => cfgflags::run(&cfg, target.as_deref(), &argv)?,

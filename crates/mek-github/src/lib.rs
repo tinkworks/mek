@@ -45,6 +45,7 @@ pub mod nagz_cache;
 pub mod packages;
 pub mod parser;
 pub mod person;
+pub mod pgmig_lint;
 mod pipeline;
 mod provenance;
 pub mod pulls;

@@ -951,6 +951,7 @@ fn tool_pins_have_their_checksums() {
         assert!(dockerfile.lines().any(|l| l == format!("ARG {arg}={pinned}")), "ci/machine/Dockerfile has another {tool}");
         wants.push(file.replace("{}", &pinned));
     };
+    in_the_image("pgmig", "PGMIG", "pgmig-v{}-x86_64-unknown-linux-musl.tar.gz");
     in_the_image("go", "GO", "go{}.linux-amd64.tar.gz");
     in_the_image("tlala", "TLALA", "tlala-x86_64-unknown-linux-musl-v{}.tar.gz");
     in_the_image("uv", "UV", "uv-{}-x86_64-unknown-linux-gnu.tar.gz");
@@ -6619,6 +6620,147 @@ fn mek_tool_release_check_fails_what_only_a_release_build_breaks() {
     write("tests/app.rs", "#[test]\nfn starts() {}\n");
     let (code, built, text) = check(&["test(starts)"]);
     assert_eq!((code, built.broken, built.binaries.len()), (Some(1), false, 0), "a package with no binary: {text}");
+}
+
+/// `pgmigLint()`'s command on a merge whose `m/` holds `files`, against `base`, with the real pgmig, which `PGMIG` names: how
+/// it ended, what its last line says and all it wrote.
+#[cfg(unix)]
+fn mek_pgmig_lint(
+    files: &[(&str, &str)],
+    base: &mek_github::pgmig_lint::Base,
+    limit_secs: u64,
+) -> (Option<i32>, mek_github::pgmig_lint::Said, String) {
+    let scratch = mek_testkit::Scratch::new("pgmig-lint");
+    let (source, tmp, bin) = (scratch.join("source"), scratch.join("tmp"), scratch.join("bin"));
+    for dir in [&source.join("m"), &tmp, &bin] {
+        std::fs::create_dir_all(dir).expect("a directory");
+    }
+    let pgmig = std::env::var_os("PGMIG").expect("PGMIG names the pgmig to lint with");
+    std::os::unix::fs::symlink(pgmig, bin.join("pgmig")).expect("a link");
+    for (name, text) in files {
+        std::fs::write(source.join("m").join(name), text).expect("a migration");
+    }
+    // The change's own configuration, which would turn every rule off.
+    std::fs::write(source.join("pgmig.toml"), PGMIG_RULES_OFF).expect("a file");
+    let mut path = vec![bin];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").expect("PATH")));
+    #[expect(clippy::disallowed_methods, reason = "runs the built `mek tool pgmig-lint`, which runs pgmig, as a machine would")]
+    let mut mek = std::process::Command::new(mek_bin());
+    mek.args(["tool", "pgmig-lint", "--dir", "m", "--limit-secs", &limit_secs.to_string(), "--base"]);
+    mek.arg(serde_json::json!(base).to_string()).current_dir(&source);
+    mek.env("PATH", std::env::join_paths(path).expect("a PATH")).env("TMPDIR", &tmp).env("MEK_JOB_TOKEN", "not-for-the-sql");
+    let out = mek.output().expect("mek tool pgmig-lint");
+    let text = text_of(&out);
+    let last = String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default().to_owned();
+    let said = last.strip_prefix("mek pgmig-lint: ").unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(std::fs::read_dir(&tmp).expect("tmp").count(), 0, "nothing is left behind: {text}");
+    (out.status.code(), serde_json::from_str(said).expect("JSON"), text)
+}
+
+#[cfg(unix)]
+const PGMIG_RULES_OFF: &str = "[lint.rules]\n\"destructive/drop-table\" = \"off\"\n\"history/non-linear\" = \"off\"\n";
+
+/// A base without configuration, whose names differ from the merge's by these.
+#[cfg(unix)]
+fn pgmig_base(new: &[&str], edited: &[&str]) -> mek_github::pgmig_lint::Base {
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    mek_github::pgmig_lint::Base { config: None, new: names(new), edited: names(edited), gone: Vec::new() }
+}
+
+/// The rules, at the base's levels: what a change says of them in its own `pgmig.toml` counts for nothing.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs pgmig: docs/development.md#tests-that-need-pgmig"]
+fn mek_tool_pgmig_lint_judges_new_migrations_at_the_bases_levels() {
+    const A: (&str, &str) = ("1_a.up.sql", "CREATE TABLE a (x int);\n");
+    const C: (&str, &str) = ("3_c.up.sql", "CREATE TABLE c (x int);\n");
+    const DROPS: (&str, &str) = ("4_d.up.sql", "CREATE TABLE d (x int);\nDROP TABLE a;\n");
+    // A down is no migration: this one doesn't even parse.
+    const DOWN: (&str, &str) = ("4_d.down.sql", "not SQL");
+    let lint = |files: &[(&str, &str)], base: &mek_github::pgmig_lint::Base| {
+        let (code, said, text) = mek_pgmig_lint(files, base, 60);
+        (code, said.title, said.warning, text)
+    };
+
+    let (code, title, warning, text) = lint(&[A, C, ("4_d.up.sql", "CREATE TABLE d (x int);"), DOWN], &pgmig_base(&["4_d.up.sql"], &[]));
+    assert_eq!((code, title.as_str(), warning), (Some(0), "Passed: 1 new migration", None), "{text}");
+
+    let (code, title, _, text) = lint(&[A, C, DROPS, DOWN], &pgmig_base(&["4_d.up.sql"], &[]));
+    assert_eq!((code, title.as_str()), (Some(1), "destructive/drop-table at m/4_d.up.sql:2:1"), "{text}");
+    let warns = Some("[lint.rules]\n\"destructive/drop-table\" = \"warn\"\n".to_owned());
+    let (code, title, warning, text) =
+        lint(&[A, C, DROPS], &mek_github::pgmig_lint::Base { config: warns, ..pgmig_base(&["4_d.up.sql"], &[]) });
+    let warned = Some("destructive/drop-table at m/4_d.up.sql:2:1".to_owned());
+    assert_eq!((code, title.as_str(), warning), (Some(0), "Passed: 1 new migration", warned), "{text}");
+    let unknown = Some("[lint.rules]\n\"no/rule\" = \"warn\"\n".to_owned());
+    let (code, title, _, text) = lint(&[A], &mek_github::pgmig_lint::Base { config: unknown, ..pgmig_base(&[], &[]) });
+    assert_eq!((code, title.as_str()), (Some(1), "The base branch's pgmig.toml isn't valid"), "{text}");
+
+    let (code, title, _, text) = lint(&[A, C], &pgmig_base(&[], &["1_a.up.sql"]));
+    assert!(code == Some(1) && title.starts_with("history/non-linear at m/1_a.up.sql"), "an edited merged one: {text}");
+    let (code, title, _, text) = lint(&[A, ("2_b.up.sql", "CREATE TABLE b (x int);"), C], &pgmig_base(&["2_b.up.sql"], &[]));
+    assert!(code == Some(1) && title.starts_with("history/non-linear at m/2_b.up.sql"), "one before a merged one: {text}");
+
+    let (code, title, _, text) = lint(&[A, ("2_b.up.sql", "SELECT 1;\nDROP TABLE nothing;")], &pgmig_base(&["2_b.up.sql"], &[]));
+    assert_eq!((code, title.as_str()), (Some(1), "A migration can't be run: m/2_b.up.sql:2:1 (SQLSTATE 42P01)"), "{text}");
+}
+
+/// What a hostile migration reaches: the files the job's user can read, and of this process's environment nothing but
+/// `PATH`. It can't write itself a pass, and can't run longer, or take more memory, than the limits.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs pgmig: docs/development.md#tests-that-need-pgmig"]
+fn mek_tool_pgmig_lint_holds_a_hostile_migration() {
+    let lint = |sql: &str, limit_secs| {
+        let (code, said, text) = mek_pgmig_lint(&[("1_a.sql", sql)], &pgmig_base(&["1_a.sql"], &[]), limit_secs);
+        assert!(!text.contains("not-for-the-sql"), "{text}");
+        (code, said.title, text)
+    };
+    // `COPY` reads what the user can: here it is a fact, which the job's user, network and environment make harmless.
+    let (code, _, text) = lint("CREATE TABLE t (x text);\nCOPY t FROM '/etc/passwd';", 60);
+    assert_eq!(code, Some(0), "{text}");
+    if cfg!(target_os = "linux") {
+        let environment = "CREATE TABLE t (x text);\nCOPY t FROM '/proc/self/environ' WITH (FORMAT csv, DELIMITER E'\\x01', QUOTE E'\\x02');\n\
+            DO $$ BEGIN RAISE EXCEPTION 'read: %', (SELECT string_agg(x, ' ') FROM t); END $$;";
+        let (code, title, text) = lint(environment, 60);
+        assert!(code == Some(1) && title.starts_with("A migration can't be run"), "{text}");
+        let (code, title, text) =
+            lint("CREATE TABLE t (x text);\nINSERT INTO t SELECT repeat('x', 1000000) || i FROM generate_series(1, 100000) i;", 60);
+        assert!(code == Some(1) && !title.starts_with("Passed"), "{title}: {text}");
+    }
+    let forged = "COPY (SELECT '{\"findings\":[],\"errors\":0,\"warnings\":0}') TO '/dev/stdout';\n";
+    for sql in [forged.to_owned(), format!("{forged}DROP TABLE nothing;")] {
+        let (code, title, text) = lint(&sql, 60);
+        assert!(code == Some(1) && !title.starts_with("Passed"), "{title}: {text}");
+    }
+    let (code, title, text) = lint("DO $$ BEGIN LOOP END LOOP; END $$;", 2);
+    assert_eq!((code, title.as_str()), (Some(1), "Stopped after 2 s: the migrations didn't end"), "{text}");
+}
+
+/// The oldest of mek's own pairs: pgmig takes each up and ignores the down beside it. Not all of them: its time grows with
+/// the square of their number.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs pgmig: docs/development.md#tests-that-need-pgmig"]
+fn mek_tool_pgmig_lint_takes_meks_own_pairs() {
+    let dir = repo_root().join("crates/mek-db/migrations");
+    let mut files: Vec<(String, String)> = std::fs::read_dir(dir)
+        .expect("the migrations")
+        .map(|entry| entry.expect("an entry"))
+        .map(|entry| (entry.file_name().into_string().expect("a name"), std::fs::read_to_string(entry.path()).expect("SQL")))
+        .collect();
+    files.sort();
+    files.truncate(16);
+    let down = files.iter().filter(|(name, _)| name.ends_with(".down.sql")).count();
+    assert!(down > 0 && down * 2 == files.len(), "pairs");
+    let base = mek_github::pgmig_lint::Base {
+        new: files.iter().map(|(name, _)| name.clone()).filter(|name| !name.ends_with(".down.sql")).collect(),
+        config: Some("[lint.rules]\n\"destructive/drop-table\" = \"warn\"\n".to_owned()),
+        ..pgmig_base(&[], &[])
+    };
+    let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+    let (code, said, text) = mek_pgmig_lint(&files, &base, 600);
+    assert_eq!((code, said.title.as_str()), (Some(0), format!("Passed: {down} new migrations").as_str()), "{text}");
 }
 
 /// `cargo doc` over `packages` as `docs()` runs it (`flags` is its `RUSTDOCFLAGS`), on the target directory

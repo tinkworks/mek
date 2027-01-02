@@ -58,7 +58,7 @@ type Polling<'a> = std::pin::Pin<Box<dyn Future<Output = (JobId, Instant, Result
 const SLOW: &[&str] = &["a11yLint", "actions", "nagz"];
 
 /// mek's version, one of a job's inputs: its tools, and the words of its answers, are fixed by it.
-const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
 /// (`Cargo.lock` has it; a test compares them).
@@ -1305,6 +1305,7 @@ pub(crate) fn machine_tools() -> String {
             include_bytes!("../machine/go.rs"),
             include_bytes!("../machine/listed-packages.txt"),
             include_bytes!("../machine/packages.txt"),
+            include_bytes!("../machine/pgmig_lint.rs"),
             include_bytes!("../machine/shell_inputs.rs"),
             include_bytes!("../machine/shell_lint.rs"),
             include_bytes!("../machine/toolchains.txt"),
@@ -1835,7 +1836,7 @@ impl Context<'_> {
 
     /// A machine function's spec, from its command: the merge's tarball, in the call's workspace. A command whose
     /// `prepare` downloads what the crates don't name (`commands::kept`: cargo-xwin's SDK) keeps it in the fetch cache.
-    fn spec(&self, function: &str, arguments: &Value, command: commands::Command) -> Spec {
+    pub(crate) fn spec(&self, function: &str, arguments: &Value, command: commands::Command) -> Spec {
         // What mek's own tools download is kept like any other fetch cache, never at a level that every run reads and any
         // run writes: a pull request's job reads main's and writes its own, and only main's run, made clean, writes
         // main's (docs/design.md, "Who may write the cache").
@@ -1991,7 +1992,11 @@ impl Context<'_> {
     /// What a machine's end means for `job`.
     async fn machine_answered(&self, job: &Job, done: Result<Done, String>) -> Result<Answer, Error> {
         let said = (job.function == crate::release_check::NAME).then(|| crate::release_check::said(&done));
+        let linted = (job.function == crate::pgmig_lint::NAME).then(|| crate::pgmig_lint::said(&done));
         let answer = masked_answer(&job.function, done).await.map_err(Error::Runs)?;
+        if let Some(linted) = linted {
+            return Ok(crate::pgmig_lint::told(answer, linted));
+        }
         match said {
             Some(said) => self.release_checked(job, answer, said).await.map_err(Error::Runs),
             None => Ok(answer),
@@ -2118,6 +2123,18 @@ impl Context<'_> {
         self.dispatch(job, prepared, &mut ran.builds)
     }
 
+    /// The spec of a call whose command isn't in its options alone: `bazel()`'s reads the repository's module files, and
+    /// `pgmigLint()`'s looks for the migrations. A call mek can't run is refused here, where the verdict says why: that is the
+    /// inner error.
+    async fn prepared(&self, function: &str, arguments: &Value) -> Result<Result<Option<Spec>, String>, Error> {
+        match function {
+            _ if when_false_args(arguments) => Ok(Ok(None)),
+            "bazel" => Ok(self.bazel_spec(arguments).await.map(Some)),
+            crate::pgmig_lint::NAME if !self.left_out(function, arguments) => Ok(self.pgmig_spec(arguments).await?.map(Some)),
+            _ => Ok(Ok(None)),
+        }
+    }
+
     /// Makes the job of a call and starts its machine, unless `gather` takes the job to start with others.
     async fn start(&self, function: &str, given: Option<Value>, gather: Option<&mut Vec<Job>>, ran: &mut Ran) -> Result<JobId, String> {
         let options = options_for(function);
@@ -2129,15 +2146,19 @@ impl Context<'_> {
             }
             Err(refused) => (Err(refused), None),
         };
-        // `bazel()`'s spec reads the repository's module files: a call mek can't run is refused here, where the
-        // verdict says why.
         let mut prepared = None;
         let checked = match checked {
-            Ok(args) if function == "bazel" && !when_false_args(&args) => self.bazel_spec(&args).await.map(|spec| {
-                prepared = Some(spec);
-                args
-            }),
-            other => other,
+            Ok(args) => match self.prepared(function, &args).await {
+                Ok(spec) => spec.map(|spec| {
+                    prepared = spec;
+                    args
+                }),
+                Err(error) => {
+                    ran.failure.get_or_insert(error);
+                    return Err(MEK_FAILED.to_owned());
+                }
+            },
+            refused => refused,
         };
         let call = match checked {
             Ok(args) => match self.inputs_of(function, &args).await {
@@ -2346,6 +2367,7 @@ impl Context<'_> {
             "a11yLint" => self.a11y_inputs(arguments).await,
             "nagz" => self.nagz_inputs(arguments).await,
             "release" => self.release_inputs(arguments).await,
+            crate::pgmig_lint::NAME => self.pgmig_inputs(arguments).await,
             // `plan`'s answer is ci-verdict on its config (already in the arguments) and the pull request's
             // changed files, which are names only. They are facts here: `changed_files` bounds them (100
             // pages of 100, each page within the largest answer mek reads), and the digest streams them.

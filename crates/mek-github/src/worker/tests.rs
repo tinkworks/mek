@@ -17,6 +17,7 @@ mod group_reach;
 mod left_open;
 mod mask;
 mod merge_queue;
+mod pgmig_lint;
 mod posted;
 mod release;
 mod release_check;

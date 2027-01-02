@@ -1,0 +1,238 @@
+//! `pgmigLint()` (#570): whether a change's new SQL migrations load and keep to pgmig's lint rules, on a machine and never
+//! here: pgmig runs the change's SQL in an embedded Postgres model, whose `COPY` reads and writes the process's files and
+//! which has no limit of its own.
+//!
+//! A machine has the merge's files and nothing of the base. So mek names what differs ([`Base`]) from the two trees' blob
+//! ids, and sends the base's `pgmig.toml`: a change can't turn off a rule for itself. `mek tool pgmig-lint` does the rest,
+//! its exit code alone decides, and its last log line ([`Said`]) makes the check's title.
+
+use std::collections::BTreeMap;
+
+use mek_machines::dispatch::Done;
+use mek_machines::job::{Ending, Spec};
+use mek_runs::{Answer, Inputs, Kind, Outcome};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::api::{Error, File, TreeEntry};
+use crate::commands;
+use crate::pipeline::{Context, MEK_VERSION, digest, machine_tools, options_of, place};
+use crate::scrub::scrub;
+use crate::summary::small;
+
+pub(crate) const NAME: &str = "pgmigLint";
+
+/// pgmig's own configuration, at the repository's root.
+pub const CONFIG: &str = "pgmig.toml";
+
+/// The most of it that mek reads.
+const MAX_CONFIG: usize = 32 << 10;
+
+/// The most of [`Base`] as JSON: Linux takes at most 128 KiB in one argument.
+const MAX_BASE: usize = 96 << 10;
+
+/// How the last line of the machine's log starts; [`Said`] as JSON follows.
+const MARK: &str = "mek pgmig-lint: ";
+
+/// The longest title and warning that a check shows.
+const MAX_SAID: usize = 300;
+
+/// What the base has that the merge's files don't say. The names are of files directly in the directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Base {
+    /// The base's `pgmig.toml`; `None` when it has none.
+    pub config: Option<String>,
+    /// The migrations only the merge has, those whose contents differ, and those only the base has.
+    pub new: Vec<String>,
+    pub edited: Vec<String>,
+    pub gone: Vec<String>,
+}
+
+impl Base {
+    fn between(base: &[(&str, &TreeEntry)], merge: &[(&str, &TreeEntry)], config: Option<String>) -> Base {
+        let at = |entries: &[(&str, &TreeEntry)]| -> BTreeMap<String, String> {
+            entries.iter().map(|(name, entry)| ((*name).to_owned(), entry.sha.clone())).collect()
+        };
+        let (old, now) = (at(base), at(merge));
+        Base {
+            config,
+            new: now.keys().filter(|name| !old.contains_key(*name)).cloned().collect(),
+            edited: now.iter().filter(|(name, id)| old.get(*name).is_some_and(|was| was != *id)).map(|(name, _)| name.clone()).collect(),
+            gone: old.keys().filter(|name| !now.contains_key(*name)).cloned().collect(),
+        }
+    }
+}
+
+/// Whether pgmig reads a file of this name as a migration: it ignores the `.down.sql` beside an `.up.sql`.
+#[must_use]
+#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "pgmig compares them so")]
+pub fn is_migration(name: &str) -> bool {
+    name.ends_with(".sql") && !name.ends_with(".down.sql")
+}
+
+/// The migrations directly in `dir`, by name.
+fn migrations<'a>(entries: &'a [TreeEntry], dir: &str) -> Vec<(&'a str, &'a TreeEntry)> {
+    let in_dir = |path: &'a str| path.strip_prefix(dir)?.strip_prefix('/').filter(|name| !name.contains('/') && is_migration(name));
+    entries.iter().filter_map(|entry| Some((in_dir(&entry.path)?, entry))).collect()
+}
+
+/// What `mek tool pgmig-lint` got to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    pub title: String,
+    /// What a check that passed still warns of.
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+impl Said {
+    /// The last line of the machine's log.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!("{MARK}{}", json!(self))
+    }
+
+    /// What a job's log ends with. `mek job` may add lines of its own after the command's.
+    fn read(log: &[u8]) -> Option<Said> {
+        let end = log.get(log.len().saturating_sub(16 << 10)..).unwrap_or(log);
+        let end = String::from_utf8_lossy(end);
+        let said: Said = serde_json::from_str(end.lines().rev().find_map(|line| line.strip_prefix(MARK))?).ok()?;
+        let shown = |text: &str| scrub(&plain(text)).ok().map(|text| small(text.trim(), MAX_SAID)).filter(|text| !text.is_empty());
+        Some(Said { title: shown(&said.title)?, warning: said.warning.as_deref().and_then(shown) })
+    }
+}
+
+/// `text` of a stranger's, such as a file's name, for a check's title: no control character, and nothing that Markdown,
+/// HTML or a mention is made of.
+#[must_use]
+pub fn plain(text: &str) -> String {
+    let kept = |c: char| c.is_ascii_alphanumeric() || " .,:;/_-()'".contains(c);
+    text.chars().map(|c| if kept(c) { c } else { '?' }).collect()
+}
+
+/// What the machine said, before [`Done`] is turned into an answer.
+pub(crate) fn said(done: &Result<Done, String>) -> (Option<Ending>, Option<Said>) {
+    done.as_ref().map_or((None, None), |done| (done.report.as_ref().map(|r| r.ending), Said::read(&done.log)))
+}
+
+/// `answer`, the machine's, with what the tool `said` in its title and value.
+pub(crate) fn told(mut answer: Answer, (ending, said): (Option<Ending>, Option<Said>)) -> Answer {
+    // Out of time, or no answer: the machine's own words say so.
+    let (Some(Ending::Passed | Ending::Failed), Some(said)) = (ending, said) else { return answer };
+    answer.value["title"] = said.title.into();
+    if let Some(warning) = said.warning.filter(|_| answer.outcome == Outcome::Passed) {
+        answer.value["title"] = format!("Passed with warnings: {warning}").into();
+        answer.value["warning"] = warning.into();
+    }
+    answer
+}
+
+/// The call's `dir`, which `commands` has checked.
+fn dir_of(arguments: &Value) -> &str {
+    options_of(arguments).and_then(|options| options.get("dir")?.as_str()).unwrap_or_default()
+}
+
+impl Context<'_> {
+    /// The spec of a `pgmigLint()`: its command with what differs from the base. The inner error is a refusal, which the
+    /// verdict shows: a directory without migrations is no pass, and a base mek can't pass on is none either.
+    pub(crate) async fn pgmig_spec(&self, arguments: &Value) -> Result<Result<Spec, String>, Error> {
+        if place(arguments).is_ok_and(|on| on.is_some()) {
+            return Ok(Err(format!("{NAME}: runs on mek's own machines only, as it runs the change's SQL")));
+        }
+        let mut command = match commands::command(NAME, options_of(arguments)) {
+            Ok(command) => command,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        let dir = dir_of(arguments);
+        let (old, now) = (self.tree_entries(self.base).await?, self.tree_entries(self.merge).await?);
+        let merge = migrations(&now, dir);
+        if merge.is_empty() {
+            return Ok(Err(format!("{NAME}: `{dir}` has no `.sql` migration, or isn't there")));
+        }
+        let config = match self.file("reading the base's pgmig.toml", self.base, CONFIG, MAX_CONFIG).await? {
+            File::Missing => None,
+            File::TooLarge => return Ok(Err(format!("{NAME}: the base's {CONFIG} is over {} KiB", MAX_CONFIG >> 10))),
+            File::Bytes(bytes) => match String::from_utf8(bytes.into()) {
+                Ok(text) => Some(text),
+                Err(_) => return Ok(Err(format!("{NAME}: the base's {CONFIG} isn't UTF-8"))),
+            },
+        };
+        let base = json!(Base::between(&migrations(&old, dir), &merge, config)).to_string();
+        if base.len() > MAX_BASE {
+            return Ok(Err(format!("{NAME}: too many migrations differ from the base's to name them in {} KiB", MAX_BASE >> 10)));
+        }
+        command.argv.extend(["--base".to_owned(), base]);
+        Ok(Ok(self.spec(NAME, arguments, command)))
+    }
+
+    /// What a `pgmigLint()`'s answer depends on: the migrations at the base and at the merge, the base's configuration, and
+    /// the tools. Not the base's commit: a merge of something else changes nothing here.
+    pub(crate) async fn pgmig_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
+        let dir = dir_of(arguments);
+        let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
+        let mut slots: Vec<(String, Kind, String)> = Vec::new();
+        for (slot, at) in [("base", self.base), ("merge", self.merge)] {
+            let entries = self.tree_entries(at).await?;
+            slots.extend(migrations(&entries, dir).iter().map(|(_, e)| (format!("{slot}:{}", e.path), e.kind, e.sha.clone())));
+            if slot == "base" {
+                match entries.iter().find(|entry| entry.path == CONFIG) {
+                    Some(entry) => slots.push((format!("base:{CONFIG}"), entry.kind, entry.sha.clone())),
+                    None => facts.push((format!("base:{CONFIG}"), "missing".to_owned())),
+                }
+            }
+        }
+        Ok(Some(digest(NAME, arguments, &facts, &slots)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, sha: &str) -> TreeEntry {
+        TreeEntry { path: path.to_owned(), kind: Kind::File, sha: sha.to_owned() }
+    }
+
+    #[test]
+    fn the_base_is_what_differs_directly_in_the_directory() {
+        let base = [entry("m/1_a.up.sql", "1"), entry("m/1_a.down.sql", "2"), entry("m/2_b.sql", "3"), entry("m/3_c.sql", "4")];
+        let merge = [
+            entry("m/1_a.up.sql", "1"),
+            entry("m/1_a.down.sql", "9"),
+            entry("m/2_b.sql", "8"),
+            entry("m/4_d.sql", "5"),
+            entry("m/x/5_e.sql", "6"),
+            entry("mm/6_f.sql", "7"),
+            entry("m/README.md", "8"),
+        ];
+        let differs = Base::between(&migrations(&base, "m"), &migrations(&merge, "m"), None);
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(differs, Base { config: None, new: names(&["4_d.sql"]), edited: names(&["2_b.sql"]), gone: names(&["3_c.sql"]) });
+    }
+
+    #[test]
+    fn what_a_log_says_is_cleaned_before_it_is_shown() {
+        let said = Said { title: "a `b`\n@c <i>[x](y)".to_owned(), warning: Some("w".repeat(1_000)) };
+        let log = format!("{MARK}{{}}\n{}\nmek job: disk after the command\n", said.line());
+        let read = Said::read(log.as_bytes()).expect("the line");
+        assert_eq!(read.title, "a ?b???c ?i??x?(y)");
+        assert_eq!(read.warning.map(|w| w.len()), Some(MAX_SAID));
+        for none in ["", "mek pgmig-lint: {", "x mek pgmig-lint: {\"title\":\"a\"}", "mek pgmig-lint: {\"title\":\" \"}"] {
+            assert_eq!(Said::read(none.as_bytes()), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_title_never_changes_what_the_exit_code_decided() {
+        let answer = |outcome| Answer::new(outcome, json!({"title": "machine's"}), "said").expect("an answer");
+        let said = || Said { title: "Passed: 1 new migration".to_owned(), warning: Some("2 warnings".to_owned()) };
+        let passed = told(answer(Outcome::Passed), (Some(Ending::Passed), Some(said())));
+        assert_eq!(passed.value, json!({"title": "Passed with warnings: 2 warnings", "warning": "2 warnings"}));
+        let failed = told(answer(Outcome::Failed), (Some(Ending::Failed), Some(said())));
+        assert_eq!((failed.outcome, failed.value), (Outcome::Failed, json!({"title": "Passed: 1 new migration"})));
+        for (ending, said) in [(Some(Ending::TimedOut), Some(said())), (None, Some(said())), (Some(Ending::Failed), None)] {
+            assert_eq!(told(answer(Outcome::Failed), (ending, said)).value["title"], "machine's");
+        }
+    }
+}

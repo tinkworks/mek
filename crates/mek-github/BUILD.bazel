@@ -12,6 +12,7 @@ mek_library(
         "machine/go.rs",
         "machine/listed-packages.txt",
         "machine/packages.txt",
+        "machine/pgmig_lint.rs",
         "machine/shell_inputs.rs",
         "machine/shell_lint.rs",
         "machine/tool.rs",

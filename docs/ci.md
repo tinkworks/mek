@@ -92,7 +92,7 @@ What it doesn't see, with pgmig 0.2.1:
   its own too, where it works;
 - a new `CHECK` or unique index that the version before, or the rows already there, don't meet.
 
-`migrate lint` isn't used: of the rules above it has only the dropped table, the
+`migrate lint` isn't used here (`pgmigLint()` is it, for a pipeline: [design.md](design.md#are-a-changes-migrations-safe)): of the rules above it has only the dropped table, the
 number and the edited up, where it refuses a reworded comment too, and it took 26 s for one
 new migration where `schema diff` took 3 s. The whole script took 6 s for one migration, and 100 s of CPU time for all 32
 (`scripts/ci/migrations.sh --all`), which all pass: on an Apple silicon Mac, 2026-12-29, pgmig 0.2.1.
