@@ -72,7 +72,7 @@ impl Verdict {
 /// Names what [`compare_with`] knows: change it with lock-rules' version, or with what mek adds. It is part of each
 /// check's identity and in each answer of `lockRules()`: when it changes, an open pull request's lockfile is judged
 /// again at its next event, also when its pipeline's run has ended (`rerun::judged_by_another`).
-pub(crate) const JUDGE: &str = "lock-rules-0.5.4 and git 4";
+pub(crate) const JUDGE: &str = "lock-rules-0.5.5 and git 4";
 
 /// What [`compare_with`] found, as lines for people. Each can start with a package's name, which the pull
 /// request's author chose.
@@ -82,7 +82,7 @@ pub(crate) struct Report {
     pub(crate) warnings: Vec<String>,
     pub(crate) problems: Vec<String>,
     /// What [`moved`] found. lock-rules doesn't compare commits: it lists such a package as
-    /// `~ b 1.0.0 -> 1.0.0` at most.
+    /// `~ b 1.0.0 from git+...#<commit> -> 1.0.0 from git+...#<commit>` at most.
     pub(crate) commits: Vec<String>,
     /// Whether any package comes from git.
     pub(crate) git: bool,
@@ -827,7 +827,7 @@ mod tests {
             (lockfile(&[(&longest, "1.0.0", "aa")]), Conclusion::Success, "No problems", "+ bbb"),
             (lockfile(&[(&longer, "1.0.0", "aa")]), failure, cannot, "a package's name has 129 bytes, more than 128"),
             (lockfile(&[("b", &long_version, "aa")]), failure, cannot, "a package's version has 129 bytes, more than 128"),
-            (many, failure, cannot, " bytes of text, more than 4000000"),
+            (many, failure, cannot, "the answer has more than 4000000 bytes of text"),
         ] {
             let verdict = judged(&Judge::with(compare, LONG), text(&lockfile(&[])), text(&new)).await;
             assert_eq!((verdict.conclusion, verdict.title.as_str()), (conclusion, title));

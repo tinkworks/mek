@@ -1235,14 +1235,14 @@ logic of the first four is already separate and pure. Read at each `main` on 202
 | | `judge(&Plan, &BTreeMap<String, Job>)` | `(bool, String)`: green, and the summary | making a `Job` from code |
 | lock-rules | `compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind])` | `Report`: `changes`, `warnings`, `problems` | |
 | | `stale(lock: &Lock, with: &Lock, with_name: &str)` | crates compared, and the problems | |
-| repo-rules | `Rules::parse(&str)`, `Rules::check(&self, only, paths, read, base)`; `read` gives a file's text | `Checked`: `problems`, `notes` | reading a `Problem`'s place, rule and message |
+| repo-rules | `Rules::parse(&str)`, `Rules::check(&self, only, paths, tree, read, base)`; `tree` is what git lists, `read` gives a file's text | `Checked`: `problems`, `notes` | reading a `Problem`'s place, rule and message |
 | release-plan | `decide(&Version, &Event, Option<&Changelog>)`, `manifest::version(&str)` | `Decision`: `mode`, `why`, `version` | reading a `Decision`'s fields |
 | one-unit | `test(dir, &Unit, name, extra)`, `affected(dir, base, options)`, `walk(dir, &Unit, name, &Range)` | `Verdict`, and the output | a directory as input (it uses the current one), and output that is returned |
 | ci-setup | `ready(&Code, &[Want], &dyn Cache)` | for each part `hit`, `partial`, `miss` or a `Failure` | a cache that isn't GitHub's, which only Actions can reach, and no GitHub outputs |
 
 ## What psychoscript costs
 
-mek uses version 0.9.0 without its locale tables. It brings 43 crates, 15 of them its JavaScript
+mek uses version 0.10.3 without its locale tables. It brings 43 crates, 15 of them its JavaScript
 parser. Today it is only a test's dependency, so the server doesn't carry it yet.
 
 | In the server | Without | With |
@@ -1251,7 +1251,7 @@ parser. Today it is only a test's dependency, so the server doesn't carry it yet
 | Release build from nothing | 157 CPU seconds | 300 |
 | `cargo check` from nothing | 46 CPU seconds | 66 |
 
-Medians of 3 runs on an Apple M3 Max, busy with other builds, 2026-12-13, in a copy of mek whose
+Medians of 3 runs with version 0.9.0 on an Apple M3 Max, busy with other builds, 2026-12-13, in a copy of mek whose
 `main` runs a program: `cargo build --release -p mek --features postgres`, `cargo check` likewise.
 
 Against this repository's rules:
