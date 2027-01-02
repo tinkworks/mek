@@ -2915,15 +2915,15 @@ async fn nagz_lints_the_merge_from_the_mirror() {
     let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
     store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
 
-    const PIPELINE: &str = "await nagz(); await nagz({ allowWarnings: true });";
+    let pipeline = "await nagz(); await nagz({ allowWarnings: true });";
     for fork in [false, true] {
         let mut app = app();
         app.github.pull(5, &sha(2), &base, &base);
         if fork {
             app.github.fork(5);
         }
-        app.github.file_at(&merge, crate::pipeline::FILE, PIPELINE);
-        app.github.file_at(&base, crate::pipeline::FILE, PIPELINE);
+        app.github.file_at(&merge, crate::pipeline::FILE, pipeline);
+        app.github.file_at(&base, crate::pipeline::FILE, pipeline);
         app.github.merge(5, &merge);
         app.worker = app.worker.with_mirror(store.clone());
         app.deliver("opened");
