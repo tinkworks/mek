@@ -190,7 +190,7 @@ RUN --mount=type=bind,source=ci/tools.sha256,target=/tmp/tools.sha256 cd /tmp \
     && curl -fsSL -o "$f" "https://github.com/tinkworks/pgmig/releases/download/v${PGMIG}/$f" \
     && sum="$(grep " $f\$" tools.sha256 | cut -d' ' -f1)" && [ -n "$sum" ] && echo "$sum  $f" | sha256sum -c - \
     && tar xzf "$f" -C /usr/local/bin --strip-components=1 "$d/pgmig" && rm "$f" \
-    && [ "$(pgmig --version)" = "pgmig ${PGMIG}" ] && command -v prlimit git
+    && [ "$(pgmig --version)" = "pgmig ${PGMIG}" ] && command -v prlimit && command -v git
 
 COPY --from=binary /mek /usr/local/bin/mek
 RUN mkdir /work

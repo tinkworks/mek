@@ -33,7 +33,11 @@ impl Lints {
         assert!(pool.is_none() && !spec.git && spec.prepare.is_empty(), "a clean machine, and no step with the network");
         let [command @ .., base] = &spec.argv[..] else { panic!("no argv") };
         assert_eq!(command.join(" "), "mek tool pgmig-lint --dir db --limit-secs 600 --base");
-        serde_json::from_str(base).expect("the base")
+        let mut base: Base = serde_json::from_str(base).expect("the base");
+        // By the fake's own ids.
+        assert!(base.files.contains_key("2_b.sql") && base.files.values().all(|id| !id.is_empty()), "{base:?}");
+        base.files.clear();
+        base
     }
 }
 
@@ -94,9 +98,17 @@ async fn a_machine_is_told_what_differs_and_the_bases_configuration() {
     app.github.file_at(&sha(9), "pgmig.toml", "# the change's");
     app.github.file_at(&sha(9), "db/1_a.sql", "CREATE TABLE a (y int);");
     app.github.file_at(&sha(3), "db/0_z.sql", "SELECT 1;");
+    app.github.file_at(&sha(9), "db/.3_c.sql", "SELECT 1;");
     pull(&app).await;
     let names = |name: &str| vec![name.to_owned()];
-    let base = Base { config: Some("# the base's".to_owned()), new: names("2_b.sql"), edited: names("1_a.sql"), gone: names("0_z.sql") };
+    let base = Base {
+        config: Some("# the base's".to_owned()),
+        new: names("2_b.sql"),
+        edited: names("1_a.sql"),
+        gone: names("0_z.sql"),
+        ignored: names(".3_c.sql"),
+        ..Base::default()
+    };
     assert_eq!(lints.base(), base);
 }
 
@@ -116,11 +128,13 @@ async fn a_directory_without_migrations_and_a_mac_are_refused() {
     for (call, why) in [
         ("pgmigLint({ dir: \"nowhere\" })", "`nowhere` has no `.sql` migration, or isn't there"),
         ("pgmigLint({ dir: \"downs\" })", "`downs` has no `.sql` migration, or isn't there"),
+        ("pgmigLint({ dir: \"odd\" })", "`1_?.sql` in `odd` is no regular file with a UTF-8 name"),
         ("pgmigLint({ dir: \"db\", on: \"mac\" })", "mek's own machines only"),
         ("pgmigLint({})", "`dir` is the path"),
     ] {
         let app = lint_app(&lints);
         app.github.file_at(&sha(9), "downs/1_a.down.sql", "SELECT 1;");
+        app.github.file_at(&sha(9), "odd/1_\u{fffd}.sql", "SELECT 1;");
         app.github.file_at(&sha(9), crate::pipeline::FILE, &format!("await {call};"));
         pull(&app).await;
         assert_eq!(app.named(), ["mek failure"], "{call}");

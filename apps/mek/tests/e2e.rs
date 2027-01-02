@@ -6640,6 +6640,11 @@ fn mek_pgmig_lint(
     for (name, text) in files {
         std::fs::write(source.join("m").join(name), text).expect("a migration");
     }
+    let mut base = base.clone();
+    if base.files.is_empty() {
+        let migrations = files.iter().filter(|(name, _)| mek_github::pgmig_lint::is_migration(name));
+        base.files = migrations.map(|(name, text)| ((*name).to_owned(), mek_github::pgmig_lint::git_id(text.as_bytes()))).collect();
+    }
     // The change's own configuration, which would turn every rule off.
     std::fs::write(source.join("pgmig.toml"), PGMIG_RULES_OFF).expect("a file");
     let mut path = vec![bin];
@@ -6664,7 +6669,7 @@ const PGMIG_RULES_OFF: &str = "[lint.rules]\n\"destructive/drop-table\" = \"off\
 #[cfg(unix)]
 fn pgmig_base(new: &[&str], edited: &[&str]) -> mek_github::pgmig_lint::Base {
     let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
-    mek_github::pgmig_lint::Base { config: None, new: names(new), edited: names(edited), gone: Vec::new() }
+    mek_github::pgmig_lint::Base { new: names(new), edited: names(edited), ..Default::default() }
 }
 
 /// The rules, at the base's levels: what a change says of them in its own `pgmig.toml` counts for nothing.
@@ -6703,6 +6708,27 @@ fn mek_tool_pgmig_lint_judges_new_migrations_at_the_bases_levels() {
 
     let (code, title, _, text) = lint(&[A, ("2_b.up.sql", "SELECT 1;\nDROP TABLE nothing;")], &pgmig_base(&["2_b.up.sql"], &[]));
     assert_eq!((code, title.as_str()), (Some(1), "A migration can't be run: m/2_b.up.sql:2:1 (SQLSTATE 42P01)"), "{text}");
+}
+
+/// Only the merge's own files are linted: one that is missing on the machine, or has other bytes, is no pass.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs pgmig: docs/development.md#tests-that-need-pgmig"]
+fn mek_tool_pgmig_lint_takes_only_the_merges_files() {
+    const A: (&str, &str) = ("1_a.sql", "CREATE TABLE a (x int);");
+    let id = |text: &str| mek_github::pgmig_lint::git_id(text.as_bytes());
+    let sent = |b: &str| mek_github::pgmig_lint::Base {
+        files: [("1_a.sql".to_owned(), id(A.1)), ("2_b.sql".to_owned(), id(b))].into(),
+        ..pgmig_base(&["2_b.sql"], &[])
+    };
+    let b = "CREATE TABLE b (x int);";
+    for (files, base, code) in
+        [(&[A, ("2_b.sql", b)][..], sent(b), 0), (&[A], sent(b), 1), (&[A, ("2_b.sql", b)], sent("DROP TABLE a;"), 1)]
+    {
+        let (got, said, text) = mek_pgmig_lint(files, &base, 60);
+        assert_eq!(got, Some(code), "{text}");
+        assert_eq!(said.title == "The migrations here aren't the merge's: 2_b.sql", code == 1, "{text}");
+    }
 }
 
 /// What a hostile migration reaches: the files the job's user can read, and of this process's environment nothing but

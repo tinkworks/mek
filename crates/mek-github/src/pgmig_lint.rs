@@ -31,6 +31,10 @@ const MAX_CONFIG: usize = 32 << 10;
 /// The most of [`Base`] as JSON: Linux takes at most 128 KiB in one argument.
 const MAX_BASE: usize = 96 << 10;
 
+/// The version of what decides an answer here and in `commands`, a part of its inputs as mek's own version stays 0.1.0: raise
+/// it with any change to [`Base`], [`is_migration`], a limit or what fails.
+const RULES: &str = "1";
+
 /// How the last line of the machine's log starts; [`Said`] as JSON follows.
 const MARK: &str = "mek pgmig-lint: ";
 
@@ -43,14 +47,18 @@ const MAX_SAID: usize = 300;
 pub struct Base {
     /// The base's `pgmig.toml`; `None` when it has none.
     pub config: Option<String>,
+    /// Git's id of each of the merge's migrations, by name: the machine lints these and no others.
+    pub files: BTreeMap<String, String>,
     /// The migrations only the merge has, those whose contents differ, and those only the base has.
     pub new: Vec<String>,
     pub edited: Vec<String>,
     pub gone: Vec<String>,
+    /// The merge's `.sql` files that pgmig passes over.
+    pub ignored: Vec<String>,
 }
 
 impl Base {
-    fn between(base: &[(&str, &TreeEntry)], merge: &[(&str, &TreeEntry)], config: Option<String>) -> Base {
+    fn between(base: &[(&str, &TreeEntry)], merge: &[(&str, &TreeEntry)], ignored: Vec<String>, config: Option<String>) -> Base {
         let at = |entries: &[(&str, &TreeEntry)]| -> BTreeMap<String, String> {
             entries.iter().map(|(name, entry)| ((*name).to_owned(), entry.sha.clone())).collect()
         };
@@ -60,20 +68,43 @@ impl Base {
             new: now.keys().filter(|name| !old.contains_key(*name)).cloned().collect(),
             edited: now.iter().filter(|(name, id)| old.get(*name).is_some_and(|was| was != *id)).map(|(name, _)| name.clone()).collect(),
             gone: old.keys().filter(|name| !now.contains_key(*name)).cloned().collect(),
+            files: now,
+            ignored,
         }
     }
 }
 
-/// Whether pgmig reads a file of this name as a migration: it ignores the `.down.sql` beside an `.up.sql`.
+/// Whether pgmig reads a file of this name as a migration: it passes over the `.down.sql` beside an `.up.sql`, a name that
+/// starts with a dot, and `.SQL`.
 #[must_use]
 #[expect(clippy::case_sensitive_file_extension_comparisons, reason = "pgmig compares them so")]
 pub fn is_migration(name: &str) -> bool {
-    name.ends_with(".sql") && !name.ends_with(".down.sql")
+    name.ends_with(".sql") && !name.ends_with(".down.sql") && !name.starts_with('.')
+}
+
+/// Whether a file of this name looks like a migration and isn't one to pgmig.
+#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "as `is_migration`; only the case of `.sql` is open here")]
+fn is_ignored(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".sql") && !is_migration(name) && !name.ends_with(".down.sql")
+}
+
+/// Git's id of a file with these bytes.
+#[must_use]
+pub fn git_id(bytes: &[u8]) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    context.update(format!("blob {}\0", bytes.len()).as_bytes());
+    context.update(bytes);
+    context.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The migrations directly in `dir`, by name.
 fn migrations<'a>(entries: &'a [TreeEntry], dir: &str) -> Vec<(&'a str, &'a TreeEntry)> {
-    let in_dir = |path: &'a str| path.strip_prefix(dir)?.strip_prefix('/').filter(|name| !name.contains('/') && is_migration(name));
+    named(entries, dir, is_migration)
+}
+
+/// The entries directly in `dir` whose name `wanted` says yes to.
+fn named<'a>(entries: &'a [TreeEntry], dir: &str, wanted: fn(&str) -> bool) -> Vec<(&'a str, &'a TreeEntry)> {
+    let in_dir = |path: &'a str| path.strip_prefix(dir)?.strip_prefix('/').filter(|name| !name.contains('/') && wanted(name));
     entries.iter().filter_map(|entry| Some((in_dir(&entry.path)?, entry))).collect()
 }
 
@@ -128,6 +159,10 @@ pub(crate) fn told(mut answer: Answer, (ending, said): (Option<Ending>, Option<S
     answer
 }
 
+fn is_file(kind: Kind) -> bool {
+    matches!(kind, Kind::File | Kind::Executable)
+}
+
 /// The call's `dir`, which `commands` has checked.
 fn dir_of(arguments: &Value) -> &str {
     options_of(arguments).and_then(|options| options.get("dir")?.as_str()).unwrap_or_default()
@@ -150,6 +185,15 @@ impl Context<'_> {
         if merge.is_empty() {
             return Ok(Err(format!("{NAME}: `{dir}` has no `.sql` migration, or isn't there")));
         }
+        let odd = |(name, entry): &&(&str, &TreeEntry)| {
+            !is_file(entry.kind) || name.contains(|c: char| c == char::REPLACEMENT_CHARACTER || c.is_control())
+        };
+        if let Some((name, _)) = merge.iter().find(odd) {
+            return Ok(Err(format!("{NAME}: `{}` in `{dir}` is no regular file with a UTF-8 name", plain(name))));
+        }
+        if old.iter().any(|entry| entry.path == CONFIG && !is_file(entry.kind)) {
+            return Ok(Err(format!("{NAME}: the base's {CONFIG} is no regular file")));
+        }
         let config = match self.file("reading the base's pgmig.toml", self.base, CONFIG, MAX_CONFIG).await? {
             File::Missing => None,
             File::TooLarge => return Ok(Err(format!("{NAME}: the base's {CONFIG} is over {} KiB", MAX_CONFIG >> 10))),
@@ -158,9 +202,10 @@ impl Context<'_> {
                 Err(_) => return Ok(Err(format!("{NAME}: the base's {CONFIG} isn't UTF-8"))),
             },
         };
-        let base = json!(Base::between(&migrations(&old, dir), &merge, config)).to_string();
+        let ignored = named(&now, dir, is_ignored).into_iter().map(|(name, _)| name.to_owned()).collect();
+        let base = json!(Base::between(&migrations(&old, dir), &merge, ignored, config)).to_string();
         if base.len() > MAX_BASE {
-            return Ok(Err(format!("{NAME}: too many migrations differ from the base's to name them in {} KiB", MAX_BASE >> 10)));
+            return Ok(Err(format!("{NAME}: too many migrations to name them in {} KiB", MAX_BASE >> 10)));
         }
         command.argv.extend(["--base".to_owned(), base]);
         Ok(Ok(self.spec(NAME, arguments, command)))
@@ -170,11 +215,16 @@ impl Context<'_> {
     /// the tools. Not the base's commit: a merge of something else changes nothing here.
     pub(crate) async fn pgmig_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
         let dir = dir_of(arguments);
-        let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
+        let mut facts =
+            vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("rules".to_owned(), RULES.to_owned()), ("tools".to_owned(), machine_tools())];
         let mut slots: Vec<(String, Kind, String)> = Vec::new();
         for (slot, at) in [("base", self.base), ("merge", self.merge)] {
             let entries = self.tree_entries(at).await?;
-            slots.extend(migrations(&entries, dir).iter().map(|(_, e)| (format!("{slot}:{}", e.path), e.kind, e.sha.clone())));
+            slots.extend(
+                named(&entries, dir, |name| is_migration(name) || is_ignored(name))
+                    .iter()
+                    .map(|(_, e)| (format!("{slot}:{}", e.path), e.kind, e.sha.clone())),
+            );
             if slot == "base" {
                 match entries.iter().find(|entry| entry.path == CONFIG) {
                     Some(entry) => slots.push((format!("base:{CONFIG}"), entry.kind, entry.sha.clone())),
@@ -206,9 +256,33 @@ mod tests {
             entry("mm/6_f.sql", "7"),
             entry("m/README.md", "8"),
         ];
-        let differs = Base::between(&migrations(&base, "m"), &migrations(&merge, "m"), None);
+        let differs = Base::between(&migrations(&base, "m"), &migrations(&merge, "m"), Vec::new(), None);
         let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-        assert_eq!(differs, Base { config: None, new: names(&["4_d.sql"]), edited: names(&["2_b.sql"]), gone: names(&["3_c.sql"]) });
+        let files = [("1_a.up.sql", "1"), ("2_b.sql", "8"), ("4_d.sql", "5")].map(|(name, id)| (name.to_owned(), id.to_owned())).into();
+        assert_eq!(
+            differs,
+            Base { files, new: names(&["4_d.sql"]), edited: names(&["2_b.sql"]), gone: names(&["3_c.sql"]), ..Base::default() }
+        );
+    }
+
+    #[test]
+    fn what_pgmig_passes_over_is_known() {
+        for (name, migration, ignored) in [
+            ("1_a.sql", true, false),
+            ("1_a.up.sql", true, false),
+            ("1_a.down.sql", false, false),
+            (".1_a.sql", false, true),
+            ("1_a.SQL", false, true),
+            ("README.md", false, false),
+        ] {
+            assert_eq!((is_migration(name), is_ignored(name)), (migration, ignored), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_files_id_is_gits() {
+        assert_eq!(git_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        assert_eq!(git_id(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use mek_github::pgmig_lint::{Base, CONFIG, Said, is_migration, plain};
+use mek_github::pgmig_lint::{Base, CONFIG, Said, git_id, is_migration, plain};
 use serde_json::Value;
 
 use super::process;
@@ -77,13 +77,13 @@ impl Scratch {
     }
 }
 
-/// The migrations directly in `dir`, by name and in order.
+/// The migrations directly in `dir`, by name and in order. A name that isn't UTF-8 is none that mek sends ([`differs`]).
 fn migrations(dir: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     let mut found = Vec::new();
     let mut left = MAX_SQL;
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
         if !is_migration(&name) {
             continue;
         }
@@ -96,6 +96,13 @@ fn migrations(dir: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     }
     found.sort();
     Ok(found)
+}
+
+/// The first file that isn't the merge's as mek sent them: one of another name or other bytes, or one that is missing here.
+fn differs<'a>(files: &'a [(String, Vec<u8>)], base: &'a Base) -> Option<&'a str> {
+    let here = |name: &String| files.iter().any(|(other, _)| other == name);
+    let other = files.iter().find(|(name, text)| base.files.get(name) != Some(&git_id(text))).map(|(name, _)| name);
+    other.or_else(|| base.files.keys().chain(&base.new).chain(&base.edited).find(|name| !here(name))).map(String::as_str)
 }
 
 /// Makes the repository: the base's names in its commit, and the change's migrations in its files.
@@ -252,6 +259,14 @@ fn judged(findings: &[Place], base: &Base, silenced: usize) -> (Said, bool) {
     if let Some(title) = first_of(&errors, "error") {
         return (Said { title, warning: None }, false);
     }
+    // pgmig doesn't look at these: one that was renamed could be edited with it.
+    if let Some(first) = base.gone.first() {
+        let more = match base.gone.len().saturating_sub(1) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        return (Said { title: format!("A merged migration is gone: {}{more}", plain(first)), warning: None }, false);
+    }
     let mut title = match base.new.len() {
         0 => "Passed: no new migration".to_owned(),
         new => format!("Passed: {}", count(new, "new migration")),
@@ -259,12 +274,11 @@ fn judged(findings: &[Place], base: &Base, silenced: usize) -> (Said, bool) {
     if silenced > 0 {
         title.push_str(&format!(", {silenced} with pgmig:nolint"));
     }
-    // pgmig doesn't look at these.
-    let gone = base.gone.first().map(|first| match base.gone.len() {
-        1 => format!("the merged migration {} is gone", plain(first)),
-        n => format!("{n} merged migrations are gone, {} first", plain(first)),
+    let ignored = base.ignored.first().map(|first| match base.ignored.len() {
+        1 => format!("pgmig doesn't read {}", plain(first)),
+        n => format!("pgmig doesn't read {n} files, {} first", plain(first)),
     });
-    let warning: Vec<String> = first_of(&warnings, "warning").into_iter().chain(gone).collect();
+    let warning: Vec<String> = first_of(&warnings, "warning").into_iter().chain(ignored).collect();
     (Said { title, warning: (!warning.is_empty()).then(|| warning.join("; ")) }, true)
 }
 
@@ -283,6 +297,10 @@ fn failed(code: &str, sqlstate: Option<&str>, place: &Place, dir: &str) -> Strin
 pub(super) fn run(root: &Path, dir: &str, limit: Duration, base: &str) -> anyhow::Result<i32> {
     let base: Base = serde_json::from_str(base).context("--base is not what the base has")?;
     let files = migrations(&root.join(dir))?;
+    if let Some(name) = differs(&files, &base) {
+        println!("{}", Said { title: format!("The migrations here aren't the merge's: {}", plain(name)), warning: None }.line());
+        return Ok(1);
+    }
     if files.is_empty() {
         bail!("{dir} has no migration");
     }
@@ -362,6 +380,30 @@ mod tests {
     }
 
     #[test]
+    fn only_the_merges_own_files_are_linted() {
+        let files = |files: &[(&str, &str)]| -> Vec<(String, Vec<u8>)> {
+            files.iter().map(|(name, text)| ((*name).to_owned(), text.as_bytes().to_vec())).collect()
+        };
+        let sent = files(&[("1_a.sql", "a"), ("2_b.sql", "b")]);
+        let base = Base {
+            files: sent.iter().map(|(name, text)| (name.clone(), git_id(text))).collect(),
+            new: vec!["2_b.sql".to_owned()],
+            ..Base::default()
+        };
+        assert_eq!(differs(&sent, &base), None);
+        for (here, name) in [
+            (files(&[("1_a.sql", "a")]), "2_b.sql"),
+            (files(&[("1_a.sql", "a"), ("2_b.sql", "B")]), "2_b.sql"),
+            (files(&[("1_a.sql", "a"), ("2_b.sql", "b"), ("3_\u{fffd}.sql", "c")]), "3_\u{fffd}.sql"),
+            (Vec::new(), "1_a.sql"),
+        ] {
+            assert_eq!(differs(&here, &base), Some(name));
+        }
+        let unnamed = Base { new: vec!["9_z.sql".to_owned()], ..base };
+        assert_eq!(differs(&sent, &unnamed), Some("9_z.sql"));
+    }
+
+    #[test]
     fn a_title_says_what_and_where() {
         let places = |levels: &[&str]| -> Vec<Place> {
             levels.iter().map(|level| Place::of(&serde_json::from_str(&finding(level)).expect("JSON"))).collect()
@@ -376,10 +418,9 @@ mod tests {
         assert_eq!(said(&["warn"], &base, 0), (passed.clone(), Some("a/b at m/2_b.sql:3:1".to_owned()), true));
         assert_eq!(said(&[], &base, 1), (format!("{passed}, 1 with pgmig:nolint"), None, true));
         let gone = Base { gone: vec!["1_a.sql".to_owned()], ..Base::default() };
-        assert_eq!(
-            said(&[], &gone, 0),
-            ("Passed: no new migration".to_owned(), Some("the merged migration 1_a.sql is gone".to_owned()), true)
-        );
+        assert_eq!(said(&["warn"], &gone, 0), ("A merged migration is gone: 1_a.sql".to_owned(), None, false));
+        let ignored = Base { ignored: vec![".1_a.sql".to_owned()], ..Base::default() };
+        assert_eq!(said(&[], &ignored, 0).1, Some("pgmig doesn't read .1_a.sql".to_owned()));
         assert_eq!(places(&["warn"])[0].message, "x y");
         let place = |file: &str| Place { at: file.to_owned(), what: String::new(), message: String::new(), is_error: true };
         assert_eq!(failed("load", Some("42P01"), &place("m/2_b.sql:1:1"), "m"), "A migration can't be run: m/2_b.sql:1:1 (SQLSTATE 42P01)");
