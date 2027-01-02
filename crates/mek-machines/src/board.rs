@@ -14,6 +14,7 @@ use mek_core::clock::lock;
 use tokio::sync::watch;
 
 use crate::job::{self, MAX_LOG, Report, Spec};
+use crate::muztazh::{Answer, Muztazh};
 
 /// Jobs waiting for a machine or running on one.
 pub struct Board {
@@ -32,6 +33,15 @@ pub struct Board {
     closed: AtomicBool,
     /// Told whenever a job's log grows or its report comes, for a reader that follows a log (a box run, #279).
     changed: tokio::sync::Notify,
+    /// Gives the tokens that jobs fetch their crates with.
+    muztazh: Option<std::sync::Arc<Muztazh>>,
+}
+
+/// A job's token for muztazh. It is never in the job's [`Spec`].
+enum Crates {
+    NotAsked,
+    Coming(tokio::task::JoinHandle<Answer>),
+    Given,
 }
 
 /// The function of a box run's job.
@@ -55,6 +65,7 @@ struct Entry {
     amid: bool,
     report: watch::Sender<Option<Report>>,
     unwanted: watch::Sender<bool>,
+    crates: Crates,
 }
 
 impl std::fmt::Debug for Board {
@@ -117,7 +128,45 @@ impl Board {
             handed: Mutex::default(),
             closed: AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
+            muztazh: None,
         }
+    }
+
+    /// Asks `muztazh` for the tokens of the jobs whose crates come through it.
+    #[must_use]
+    pub fn with_muztazh(mut self, muztazh: Muztazh) -> Self {
+        self.muztazh = Some(std::sync::Arc::new(muztazh));
+        self
+    }
+
+    /// Asks for job `id`'s token while its machine starts, if its crates come through muztazh.
+    pub(crate) fn ask_ahead(&self, id: &str) {
+        if let Some(e) = lock(&self.jobs).get_mut(id)
+            && matches!(e.crates, Crates::NotAsked)
+            && let Some(coming) = self.asking(&e.spec)
+        {
+            e.crates = Crates::Coming(coming);
+        }
+    }
+
+    fn asking(&self, spec: &Spec) -> Option<tokio::task::JoinHandle<Answer>> {
+        let (muztazh, crates) = (self.muztazh.clone()?, spec.fetch.muztazh.clone()?);
+        Some(tokio::spawn(async move { muztazh.ask(&crates.repository).await }))
+    }
+
+    /// Job `id`'s token for muztazh, or why it has none, for its machine. Given once: what runs on the machine after the
+    /// fetch gets none, whatever it learned. `None` then, and for a job whose crates don't come through muztazh.
+    pub async fn crates_answer(&self, id: &str) -> Option<Answer> {
+        let coming = {
+            let mut jobs = lock(&self.jobs);
+            let e = jobs.get_mut(id)?;
+            match std::mem::replace(&mut e.crates, Crates::Given) {
+                Crates::Given => None,
+                Crates::Coming(coming) => Some(coming),
+                Crates::NotAsked => self.asking(&e.spec),
+            }
+        }?;
+        Some(coming.await.unwrap_or_else(|_| Answer::Down { why: "mek's own question to it broke off".to_owned(), setup: false }))
     }
 
     /// Posts `spec` for a machine to take, replacing a job with the same id.
@@ -145,7 +194,7 @@ impl Board {
             (None, Some(left)) => (left.log, left.dropped),
             (None, None) => (Vec::new(), 0),
         };
-        jobs.insert(spec.id.clone(), Entry { spec, log, dropped, amid, report: tx, unwanted });
+        jobs.insert(spec.id.clone(), Entry { spec, log, dropped, amid, report: tx, unwanted, crates: Crates::NotAsked });
         drop(jobs);
         Posted { token, report: rx, unwanted: is_unwanted }
     }

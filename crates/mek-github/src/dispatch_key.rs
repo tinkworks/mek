@@ -61,7 +61,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         parts,
     } = spec;
     let Source::Tarball { url, token: _, commit } = source;
-    let Fetch { downloads, cache, remote_cache } = fetch;
+    let Fetch { downloads, cache, remote_cache, muztazh } = fetch;
     let mut hash = Hash::new();
     hash.str(place);
     hash.str(size.name);
@@ -108,6 +108,11 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         let RemoteCache { upstream: _, headers: _, action_results } = remote;
         h.flag(*action_results);
     });
+    // Only when set: every other job keeps the key it had.
+    if let Some(crates) = muztazh {
+        hash.str("muztazh");
+        hash.str(&crates.index);
+    }
     // The archive a job builds or runs from is part of what it is: shares of other builds have the same command.
     hash.option(handoff.as_ref(), |h, handoff| {
         let Handoff { key, path, root, get: _, put: _, split: _, record: _ } = handoff;

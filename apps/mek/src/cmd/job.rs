@@ -40,6 +40,7 @@ mod fetching;
 mod handoff;
 mod incremental;
 mod memory;
+mod muztazh;
 mod overlay;
 mod packages;
 mod parts;
@@ -146,7 +147,11 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            return mek.report(&broken(format!("{e:#}"), phases, &spec, &host)).await;
+            let mut report = broken(format!("{e:#}"), phases, &spec, &host);
+            if muztazh::fails_the_check(&e) {
+                report.ending = Ending::Failed;
+            }
+            return mek.report(&report).await;
         }
     };
 
@@ -628,6 +633,28 @@ impl Mek {
         asked.await?
     }
 
+    /// What mek got for this job's crates from muztazh. It says so once.
+    async fn crates_token(&self) -> anyhow::Result<mek_machines::muztazh::Answer> {
+        let url = format!("{}/crates-token", self.base);
+        let asked = across_handover(&mek_core::clock::System, &mek_client::TokioSleeper, async || {
+            let r = match self.http.send(Method::POST, &url, &[(header::AUTHORIZATION, self.auth.clone())], None).await {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(anyhow::Error::from(e))),
+            };
+            if r.status == StatusCode::GONE {
+                let why = "mek gave this job's token out already, or has none for it".to_owned();
+                return Ok(Ok(mek_machines::muztazh::Answer::Down { why, setup: false }));
+            }
+            if not_yet(r.status) {
+                return Ok(Err(anyhow::anyhow!("mek answered {} for the crates' token", r.status)));
+            }
+            anyhow::ensure!(r.status.is_success(), "mek answered {} for the crates' token", r.status);
+            // Not the error's text: it could have a piece of the body.
+            Ok(Ok(r.json().map_err(|_| anyhow::anyhow!("mek's answer with the crates' token can't be read"))?))
+        });
+        asked.await?
+    }
+
     /// Posts a piece of the log. `Ok(false)`: mek doesn't know this job (404), as after a restart that lost it.
     async fn log(&self, piece: Bytes) -> anyhow::Result<bool> {
         let url = format!("{}/log", self.base);
@@ -940,14 +967,16 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         handoff::restore(h, t).await?;
         phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
     }
-    let prepared = prepare(spec, dir, t.home, t.host, t.mek).await;
+    let mut through = muztazh::Through::default();
+    let prepared = through.prepare(spec, dir, t).await;
     match prepared {
-        Err(why) if restored.is_some() && cache.is_some_and(|c| c.crates) => {
+        // A version that is held back is so without the restored crates, too.
+        Err(why) if restored.is_some() && cache.is_some_and(|c| c.crates) && !muztazh::is_sure(&why) => {
             fetching::say(t, format!("mek job: {why:#}\nmek job: once more, without the restored crates\n")).await;
             // All of cargo's home: what it unpacked from them, and the stamps that say the fetch is done.
             t.host.end_job_processes();
             remove_any(&t.home.join(".cargo"))?;
-            prepare(spec, dir, t.home, t.host, t.mek).await?;
+            through.prepare(spec, dir, t).await?;
         }
         prepared => prepared?,
     }
@@ -959,7 +988,7 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
             Some(Kept::Other) => cache.put.as_ref().is_some_and(|level| !fetching::has(level, t)),
             _ => restored.is_none(),
         };
-        if save {
+        if save && through.may_keep() {
             fetching::save(cache, dir, t).await;
         }
         keep(cache, t.home);

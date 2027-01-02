@@ -47,6 +47,19 @@ pub(crate) async fn spec(State(state): State<AppState>, Path(id): Path<String>, 
     }
 }
 
+/// `POST /machine/jobs/{id}/crates-token`: what the job's crates are fetched with through muztazh
+/// ([`Board::crates_answer`]), once; a 410 after that, and for a job that has none.
+pub(crate) async fn crates_token(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let Some(board) = board(&state) else { return refused() };
+    if !known(board, &id, &headers) {
+        return refused();
+    }
+    match board.crates_answer(&id).await {
+        Some(answer) => ([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response(),
+        None => StatusCode::GONE.into_response(),
+    }
+}
+
 /// `GET /machine/seats/{machine}`: which job reused machine `machine` was started for, with that job's token and
 /// spec, for the machine's own token ([`Board::seated`]). A machine this mek started for no job is told so with a
 /// 410. Anything else is refused as an unknown job is: a machine then asks again, as this mek may not know its job
@@ -277,5 +290,17 @@ mod tests {
         let app = crate::api::router(AppState::new(Config::default()));
         let r = app.oneshot(req("GET", "/machine/jobs/aaaaaaa1", Some("x"), Body::empty())).await.expect("call");
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Without muztazh there is none for any job, and a stranger learns no more than of the other routes.
+    #[tokio::test]
+    async fn a_jobs_crates_token_is_for_its_own_token_only() {
+        let board = Arc::new(Board::new(b"secret".to_vec()));
+        let posted = board.post(spec("aaaaaaa1"));
+        let app = app(board);
+        for (token, status) in [(None, 404), (Some("nope"), 404), (Some(posted.token.as_str()), 410)] {
+            let r = app.clone().oneshot(req("POST", "/machine/jobs/aaaaaaa1/crates-token", token, Body::empty())).await.expect("call");
+            assert_eq!(r.status().as_u16(), status, "{token:?}");
+        }
     }
 }

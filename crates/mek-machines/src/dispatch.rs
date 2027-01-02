@@ -502,6 +502,10 @@ impl<P: List> Dispatcher<P> {
         let mut spec = request.spec;
         spec.id.clone_from(&id);
         let posted = self.board.post(spec);
+        if request.pool.is_none() {
+            // A warm slot's job gets none (docs/machines.md), and one that finds no slot free asks for its own.
+            self.board.ask_ahead(&id);
+        }
         let env = vec![("MEK_URL".to_owned(), self.server.clone()), ("MEK_JOB_TOKEN".to_owned(), posted.token.clone())];
         let job = Job { id: id.clone(), size: request.size, time_limit: limit, env, pool: request.pool };
         let (started, steps) = crate::provider::START_STEPS

@@ -115,6 +115,12 @@ pub(crate) fn fetches_crates(prepare: &[Vec<String>]) -> bool {
     prepare.contains(&fetch_locked())
 }
 
+/// Whether the crates of the job's own workspace are all that `prepare` has cargo fetch.
+pub(crate) fn fetches_only_its_crates(prepare: &[Vec<String>]) -> bool {
+    let own = fetch_locked();
+    fetches_crates(prepare) && !prepare.iter().any(|argv| *argv != own && argv.join(" ").contains("cargo fetch"))
+}
+
 /// Where a partitioned test's archive is in the job's home: the build writes it, each runner reads it
 /// (`mek_machines::job::Handoff`).
 pub(crate) const ARCHIVE: &str = "mek-tests.tar.zst";

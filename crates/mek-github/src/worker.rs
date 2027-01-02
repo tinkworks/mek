@@ -91,6 +91,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         fetch_cache: None,
         crate_cache: std::collections::BTreeSet::new(),
         crates_tried: crate::crate_cache::Tried::default(),
+        muztazh: std::collections::BTreeSet::new(),
         presence: None,
         grotz: None,
         nagz: Arc::default(),
@@ -157,6 +158,8 @@ pub struct Worker<S> {
     /// The repositories whose crates and git dependencies are kept there, `owner/name` in lower case.
     crate_cache: std::collections::BTreeSet<String>,
     crates_tried: crate::crate_cache::Tried,
+    /// The repositories whose crates come through muztazh, `owner/name` in lower case.
+    muztazh: std::collections::BTreeSet<String>,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
     /// What `nagz()` found before, for each repository.
@@ -349,6 +352,14 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_crate_cache(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
         self.crate_cache = repositories;
+        self
+    }
+
+    /// Has the jobs of these repositories (`crate_cache::parse`) fetch their crates through muztazh. The board their machines
+    /// ask needs mek's secret for it (`Board::with_muztazh`).
+    #[must_use]
+    pub fn with_muztazh(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
+        self.muztazh = repositories;
         self
     }
 
@@ -1074,6 +1085,7 @@ impl<S: Sleeper> Worker<S> {
                 .crate_cache
                 .contains(&job.repository.to_string().to_ascii_lowercase())
                 .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
+            muztazh: self.muztazh.contains(&job.repository.to_string().to_ascii_lowercase()),
             grotz: self.grotz.clone(),
             nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),

@@ -17,6 +17,7 @@ mod group_reach;
 mod left_open;
 mod mask;
 mod merge_queue;
+mod muztazh;
 mod posted;
 mod release;
 mod release_check;

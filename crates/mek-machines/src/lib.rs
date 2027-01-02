@@ -36,6 +36,7 @@ pub mod handover;
 pub mod job;
 pub mod ledger;
 pub mod money;
+pub mod muztazh;
 pub mod net;
 pub mod provider;
 pub mod runner;

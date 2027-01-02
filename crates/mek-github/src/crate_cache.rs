@@ -73,10 +73,19 @@ impl Context<'_> {
             bucket,
             &self.repository,
             &workspace(arguments).ok()?,
+            self.through_muztazh(arguments, command).map(|crates| crates.index).as_deref(),
             self.push && may_write(function),
             self.clock.unix(),
             life,
         ))
+    }
+
+    /// How a job of `command` gets its crates through muztazh (`mek_machines::muztazh`): for the repositories
+    /// `MEK_MUZTAZH_REPOSITORIES` names, never for a fork's change. One that fetches another workspace's crates too goes on with
+    /// crates.io, as `mek job` fetches the job's own alone.
+    pub(crate) fn through_muztazh(&self, arguments: &Value, command: &Command) -> Option<mek_machines::muztazh::Crates> {
+        let fits = self.muztazh && self.own && matches!(place(arguments), Ok(None)) && commands::fetches_only_its_crates(&command.prepare);
+        fits.then(|| mek_machines::muztazh::Crates::at(mek_machines::muztazh::URL, &self.repository))
     }
 
     /// Whether main's own run has this call write its workspace's crates: the first call of the run that could.

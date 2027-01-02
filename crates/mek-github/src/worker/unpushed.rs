@@ -183,6 +183,7 @@ impl<S: Sleeper> Worker<S> {
             places: std::collections::BTreeMap::new(),
             fetch_cache: None,
             crates: None,
+            muztazh: false,
             grotz: None,
             nagz: self.nagz.clone(),
             presence: Arc::new(crate::archive::HttpPresence(read_only.github.http.clone())),

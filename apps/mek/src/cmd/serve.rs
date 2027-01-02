@@ -139,10 +139,19 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         tracing::info!("MEK_DAEMON_TOKEN is not set: the daemon routes are off, and answer 404");
         None
     };
+    let (mut muztazh, through_muztazh) = muztazh(|name| std::env::var(name).ok()).unzip();
+    let github_worker = match (github_worker, through_muztazh) {
+        (Some(worker), Some(repositories)) => Some(worker.with_muztazh(repositories)),
+        (worker, _) => worker,
+    };
     let machine_jobs = match std::env::var("MEK_MACHINE_SECRET").ok().map(|v| v.trim().to_owned()) {
         Some(secret) if secret.len() >= 32 => {
             tracing::info!("machine job routes on /machine/jobs/*, tokens signed with MEK_MACHINE_SECRET");
-            Some(Arc::new(mek_server::machine_jobs::Board::new(secret.into_bytes())))
+            let board = mek_server::machine_jobs::Board::new(secret.into_bytes());
+            Some(Arc::new(match muztazh.take() {
+                Some(muztazh) => board.with_muztazh(muztazh),
+                None => board,
+            }))
         }
         Some(_) => {
             tracing::warn!("MEK_MACHINE_SECRET is shorter than 32 characters: the machine job routes are off, and answer 404");
@@ -881,6 +890,22 @@ async fn serve_internal(listener: tokio::net::TcpListener, state: mek_server::Ap
     }
 }
 
+/// What asks muztazh for jobs' tokens, and the repositories whose crates come through it: `MEK_MUZTAZH_SECRET` and
+/// `MEK_MUZTAZH_REPOSITORIES`, both needed.
+fn muztazh(get: impl Fn(&str) -> Option<String>) -> Option<(mek_machines::muztazh::Muztazh, std::collections::BTreeSet<String>)> {
+    use mek_machines::muztazh::{Muztazh, SECRET_ENV, URL};
+    let off = |variable: &str| {
+        tracing::info!(variable, "no crates through muztazh: not set or malformed");
+        None
+    };
+    let Some(repositories) = get("MEK_MUZTAZH_REPOSITORIES").and_then(|list| mek_github::crate_cache::parse(&list).ok()) else {
+        return off("MEK_MUZTAZH_REPOSITORIES");
+    };
+    let Some(muztazh) = get(SECRET_ENV).and_then(|secret| Muztazh::new(URL, secret.trim())) else { return off(SECRET_ENV) };
+    tracing::info!(?repositories, "the crates of these repositories' jobs come through muztazh, on clean machines");
+    Some((muztazh, repositories))
+}
+
 /// The provenance intake, when `MEK_PROVENANCE_KEY` holds the log's key (base64 PKCS#8 Ed25519, as
 /// `mek hook keygen` writes it). Without it, or with a malformed one, the routes are off and the log
 /// says which variable. `MEK_PROVENANCE_NOTARIES` (comma-separated hex public keys) names the notaries
@@ -1350,5 +1375,27 @@ mod signer_tests {
     fn a_signer_list_that_is_not_utf8_is_unreadable() {
         use std::os::unix::ffi::OsStrExt as _;
         assert_eq!(read_signers(Some(std::ffi::OsStr::from_bytes(b"owner=\xff"))), None);
+    }
+}
+
+#[cfg(test)]
+mod muztazh_tests {
+    #[test]
+    fn crates_come_through_muztazh_only_with_a_list_and_a_secret_that_can_be_one() {
+        let on = |list: Option<&str>, secret: Option<&str>| {
+            super::muztazh(|name| match name {
+                "MEK_MUZTAZH_REPOSITORIES" => list.map(str::to_owned),
+                "MEK_MUZTAZH_SECRET" => secret.map(str::to_owned),
+                other => panic!("{other}"),
+            })
+            .map(|(_, repositories)| repositories)
+        };
+        let secret = format!("mzt_{}\n", "0".repeat(64));
+        assert_eq!(on(Some("Octo/Repo"), Some(&secret)), Some(std::collections::BTreeSet::from(["octo/repo".to_owned()])));
+        for (list, secret) in
+            [(None, Some(&*secret)), (Some("octo"), Some(&*secret)), (Some("octo/repo"), None), (Some("octo/repo"), Some("x"))]
+        {
+            assert_eq!(on(list, secret), None, "{list:?}");
+        }
     }
 }
