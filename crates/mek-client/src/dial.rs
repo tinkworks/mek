@@ -3,7 +3,8 @@
 //! hyper's pool dials for every request that finds no connection. Over TLS it learns only from ALPN that
 //! one would have done for all, so a burst of N requests costs N TCP and TLS handshakes; with prior
 //! knowledge its check has a gap in which a second dial starts. Here the first request to an origin leads:
-//! the others wait until its connection is in the pool, or get the error of its dial.
+//! the others wait until its connection is in the pool, or get the error of its dial. That dial runs in a
+//! task of its own, so it goes on while the caller of the first request doesn't poll it.
 
 use crate::Error;
 use http::uri::{Authority, Scheme};

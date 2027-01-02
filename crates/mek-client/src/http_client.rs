@@ -145,34 +145,20 @@ impl HttpClient {
         };
         match lead {
             None => Ok(self.inner.request(req).await?),
-            Some(lead) => self.dial(req, lead).await,
-        }
-    }
-
-    /// Sends the request that dials, and tells those that wait how the dial ended.
-    async fn dial(&self, mut req: Request<Full<Bytes>>, lead: Lead) -> Result<http::Response<Incoming>, Error> {
-        let mut captured = capture_connection(&mut req);
-        let mut answer = self.inner.request(req);
-        let early = tokio::select! {
-            biased;
-            answer = &mut answer => Some(answer),
-            _ = captured.wait_for_connection_metadata() => None,
-        };
-        // The pool tells of the connection once it can give it to others too. Told of none: the dial failed.
-        if let Some(Err(error)) = early {
-            let error = Error::Request(error);
-            if captured.connection_metadata().is_some() {
-                lead.end(Ok(()));
-                return Err(error);
+            Some(lead) => {
+                // In a task of its own: the others wait for this dial, also while nobody polls this request.
+                let dial = tracing::Instrument::in_current_span(dial(self.inner.clone(), req, lead));
+                let task = tokio::spawn(dial);
+                let _given_up = AbortOnDrop(task.abort_handle());
+                match task.await {
+                    Ok(answer) => answer,
+                    Err(ended) => match ended.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        // The runtime is shutting down.
+                        Err(ended) => Err(Error::Io(ended.into())),
+                    },
+                }
             }
-            let error = Arc::new(error);
-            lead.end(Err(error.clone()));
-            return Err(Error::Dial(error));
-        }
-        lead.end(Ok(()));
-        match early {
-            Some(Ok(answer)) => Ok(answer),
-            _ => Ok(answer.await?),
         }
     }
 
@@ -219,6 +205,46 @@ impl HttpClient {
         let json = Bytes::from(serde_json::to_vec(body)?);
         let ct = [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))];
         self.send(Method::POST, url, &ct, Some(json)).await?.error_for_status()?.json()
+    }
+}
+
+/// Ends a task when the future that waits for it is dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Sends the request that dials, and tells those that wait how the dial ended.
+async fn dial(
+    client: Client<Connector, Full<Bytes>>,
+    mut req: Request<Full<Bytes>>,
+    lead: Lead,
+) -> Result<http::Response<Incoming>, Error> {
+    let mut captured = capture_connection(&mut req);
+    let mut answer = client.request(req);
+    let early = tokio::select! {
+        biased;
+        answer = &mut answer => Some(answer),
+        _ = captured.wait_for_connection_metadata() => None,
+    };
+    // The pool tells of the connection once it can give it to others too. Told of none: the dial failed.
+    if let Some(Err(error)) = early {
+        let error = Error::Request(error);
+        if captured.connection_metadata().is_some() {
+            lead.end(Ok(()));
+            return Err(error);
+        }
+        let error = Arc::new(error);
+        lead.end(Err(error.clone()));
+        return Err(Error::Dial(error));
+    }
+    lead.end(Ok(()));
+    match early {
+        Some(Ok(answer)) => Ok(answer),
+        _ => Ok(answer.await?),
     }
 }
 
@@ -369,6 +395,21 @@ mod tests {
         let (answers, ()) = tokio::join!(others, given_up);
         assert!(answers.iter().all(Result::is_ok), "{answers:?}");
         assert_eq!(server.accepted(), 2);
+    }
+
+    /// A caller can keep a request and not poll it, as `select!` does while one of its arms runs.
+    #[tokio::test]
+    async fn the_others_get_their_answer_while_nobody_polls_the_request_that_dials() {
+        for alpn in [Some(mek_tls::ALPN_H2), None] {
+            let server = Server::start(alpn, SENDERS, 1, &[Then::Serve]).await;
+            let mut first = Box::pin(server.get());
+            assert!(std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx).is_pending())).await);
+            for answer in join_all((1..SENDERS).map(|_| server.get())).await {
+                answer.expect("an answer, with the first request unpolled");
+            }
+            first.await.expect("an answer");
+            assert_eq!(server.accepted(), 1, "connections, ALPN {alpn:?}");
+        }
     }
 
     /// HTTP/1.1 gives no answer here until both requests are there, each on its own connection.
