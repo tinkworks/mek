@@ -83,7 +83,6 @@ pub fn is_migration(name: &str) -> bool {
 }
 
 /// Whether a file of this name looks like a migration and isn't one to pgmig.
-#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "as `is_migration`; only the case of `.sql` is open here")]
 fn is_ignored(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".sql") && !is_migration(name) && !name.ends_with(".down.sql")
 }

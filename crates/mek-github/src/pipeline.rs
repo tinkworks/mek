@@ -2300,9 +2300,12 @@ impl Context<'_> {
     }
 
     /// The spec of a call whose command isn't in its options alone: `bazel()`'s reads the repository's module files, and
-    /// `pgmigLint()`'s looks for the migrations. A call mek can't run is refused here, where the verdict says why: that is the
-    /// inner error.
+    /// `pgmigLint()`'s looks for the migrations. A call mek can't run is refused here, where the verdict says why: that is
+    /// the inner error. First, the merge's tree for a machine's job ([`Self::learn_tree`]).
     async fn prepared(&self, function: &str, arguments: &Value) -> Result<Result<Option<Spec>, String>, Error> {
+        if self.own && commands::is_machine(function) && !when_false_args(arguments) && !self.left_out(function, arguments) {
+            self.learn_tree().await;
+        }
         match function {
             _ if when_false_args(arguments) => Ok(Ok(None)),
             "bazel" => Ok(self.bazel_spec(arguments).await.map(Some)),
@@ -2326,12 +2329,6 @@ impl Context<'_> {
             }
             Err(refused) => (Err(refused), None),
         };
-        if self.own
-            && commands::is_machine(function)
-            && checked.as_ref().is_ok_and(|args| !when_false_args(args) && !self.left_out(function, args))
-        {
-            self.learn_tree().await;
-        }
         let mut prepared = None;
         let checked = match checked {
             Ok(args) => match self.prepared(function, &args).await {
