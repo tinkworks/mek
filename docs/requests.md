@@ -38,12 +38,13 @@ Text is cleaned as `mek_core::text` cleans what strangers write everywhere: no t
 sequences, no control characters but the newline and the tab, nothing invisible or that reorders a
 line. It answers 202 `{"status": "received"}` and nothing else: no id, nothing of what is kept.
 
-**Which repositories take requests.** Those mek acts on, `MEK_GITHUB_REPOSITORIES`, whose tenant a token
-in `MEK_API_TOKENS` names, so someone can read them. Both are read at boot, so the check asks nothing.
-A request to any other repository is answered like a kept one, after the same checks and the same rate
-limits, and dropped. Residuals: `full` and `too_many` come only from a repository mek serves, so a patient stranger
-can tell which those are, accepted so that nobody is told a request arrived when it wasn't kept; and a kept request takes a database round trip that a
-dropped one doesn't.
+**Which repositories take requests.** Those mek acts on, `MEK_GITHUB_REPOSITORIES`, whose tenant a
+token in `MEK_API_TOKENS` names, so someone can read them. Both are read at boot, so the check asks
+nothing. A request to any other repository is answered like a kept one, after the same checks and
+the same rate limits, and dropped. Residuals: `full` and `too_many` come only from a repository mek
+serves, so a patient stranger can tell which those are, accepted so that who writes to one learns
+that a request wasn't kept; and a kept request takes a database round trip that a dropped one
+doesn't.
 
 **Rate limits and shares.** A client is its address: IPv4 whole, IPv6 by its /64; its network is the
 IPv4 /24 or IPv6 /48 around it, so rotating addresses in one network meets the network's limits. On Fly
@@ -61,13 +62,14 @@ Before relying on the per-client limit, check it on the deployed app: send reque
 every deploy and restart. People behind one carrier-grade NAT share an address, so they share one
 client's limit and share; past it their requests are refused, and the answer says so.
 
-Each client and network also has a share of each repository: 20 and 100 requests kept in 30 days. Past
-it the request is refused with `too_many`, so one address can't fill a repository quickly. The shares and buckets are in memory only, never written with an address,
-and start again at a restart. The limiter remembers 4,096 keys (clients and networks); when full it
-forgets first those whose bucket has refilled and that hold no kept request, then the one seen
-longest ago, with its counts. The client's and network's buckets are asked before everyone's, so a
-limited client spends nothing of everyone's. A malformed body spends no token: it costs a parse of
-at most 64 KiB and never reaches the database, and the sender can still send it right.
+Each client and network also has a share of each repository: 20 and 100 requests kept in 30 days.
+Past it the request is refused with `too_many`, so one address can't fill a repository quickly. The
+shares and buckets are in memory only, never written with an address, and start again at a restart.
+The limiter remembers 4,096 keys (clients and networks); when full it forgets first those whose
+bucket has refilled and that hold no kept request, then the one seen longest ago, with its counts.
+The client's and network's buckets are asked before everyone's, so a limited client spends nothing
+of everyone's. A malformed body spends no token: it costs a parse of at most 64 KiB and never
+reaches the database, and the sender can still send it right.
 
 Residual: many networks together (or one that makes the limiter forget its counts by sending from
 4,096 others) can still fill a repository; the global limit and the tenant's cap bound what it costs.

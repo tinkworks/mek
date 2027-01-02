@@ -493,7 +493,7 @@ fn now_ms(s: &AppState) -> u64 {
 /// parse of at most [`MAX_JSON`] bytes and nothing else, and a stranger who gets its shape wrong can
 /// still send it right. Up to there a repository mek serves and one it doesn't are answered
 /// alike. The last two refusals come only from one it serves, which a patient stranger can tell by them: accepted,
-/// so that nobody is told a request arrived when it wasn't kept (docs/requests.md).
+/// so that who writes to a repository mek serves learns that a request wasn't kept (docs/requests.md).
 pub(crate) async fn submit(State(s): State<AppState>, Path((owner, repo)): Path<(String, String)>, request: HttpRequest) -> Response {
     let Some(api) = &s.0.requests else { return ApiError::not_found().into_response() };
     let (parts, body) = request.into_parts();
