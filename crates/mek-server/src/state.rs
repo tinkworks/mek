@@ -161,6 +161,7 @@ pub(crate) struct Inner {
     pub runners: Option<Arc<crate::runners::Runners>>,
     pub boxes: Option<Arc<crate::boxes::BoxApi>>,
     pub shutting_down: AtomicBool,
+    pub warming: AtomicBool,
     pub probe_timeout: Duration,
     pub request_timeout: Duration,
 }
@@ -200,6 +201,7 @@ impl AppState {
             runners: cfg.runners,
             boxes: cfg.boxes,
             shutting_down: AtomicBool::new(false),
+            warming: AtomicBool::new(false),
             probe_timeout: cfg.probe_timeout,
             request_timeout: cfg.request_timeout,
         }))
@@ -212,6 +214,15 @@ impl AppState {
 
     pub fn is_shutting_down(&self) -> bool {
         self.0.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// While set, `/healthz` fails: another mek acts until this one is healthy, and this one isn't ready to follow it.
+    pub fn set_warming(&self, warming: bool) {
+        self.0.warming.store(warming, Ordering::SeqCst);
+    }
+
+    pub fn is_warming(&self) -> bool {
+        self.0.warming.load(Ordering::SeqCst)
     }
 
     pub fn metrics(&self) -> &Arc<Metrics> {

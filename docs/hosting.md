@@ -9,7 +9,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | Machine image | [ci/machine/Dockerfile](../ci/machine/Dockerfile): what `mek job` runs a job on ([machines.md](machines.md)); built on Fly's builder by each deploy and pushed to the app's registry as `machine-<commit>` |
 | Database | Neon Postgres in AWS us-east-1, next to `iad`. No Fly Postgres |
 | Git mirrors | bare repositories under `MEK_GIT_DIR` on the machine's own disk, a cache of [what is kept in object storage](#the-mirrors-in-object-storage) (`MEK_GIT_BUCKET`) ([below](#git-mirrors)); no volume |
-| Health | Fly asks `/healthz` every 15 s. It answers without asking the database |
+| Health | Fly asks `/healthz` every 15 s. It answers without asking the database; [503 while it warms up](#handover) |
 | Deploys | [deploy.yml](../.github/workflows/deploy.yml), after CI passes on a push to main |
 
 ## What a stranger can reach
@@ -92,7 +92,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 ## Handover
 
 While a deploy has a new machine serving beside the old one, one row of the database (`mek_holder`) says which
-of the two acts. The new one listens, passes `/healthz` and queues deliveries at once, and starts the GitHub worker,
+of the two acts. The new one listens and queues deliveries at once, and starts the GitHub worker,
 the machines' reconcile and prewarm, box runs (a 503 until then) and background jobs only once the old one has released:
 after `SIGTERM`, when its worker, machine dispatch and jobs have stopped writing. Without a database there is no row
 and no wait.
@@ -122,8 +122,17 @@ before it releases, and the new one goes on with them when it holds ([boxes.md](
 run has 1.5 s for masking, then 0.75 s to reach [the logs' bucket](#logs), side by side; a log that isn't there by then goes
 to Postgres in the rest.
 
-Before it asks to hold, a new machine fills its git mirrors from object storage, for at most 3 minutes, when
-[they are kept there](#the-mirrors-in-object-storage): that writes only its own disk.
+Before it asks to hold, a new machine fills its git mirrors from object storage, for at most 75 s, when
+[they are kept there](#the-mirrors-in-object-storage): that writes only its own disk. Until then its `/healthz` says
+`warming` with a 503 if another machine holds, so Fly keeps the old one, which goes on acting. Once the new one is healthy
+Fly still takes 20 s to stop the old one (10 s before it stops sending it requests, 10 s more before `SIGTERM`), and what
+the new one gets in that time waits in its queue.
+
+- Before this, `/healthz` passed at once, and nobody acted from the old one's end until the mirrors were filled: 35 s in
+  the deploy of 2027-01-01 23:31 UTC (`fly logs`: released 23:32:11, holds 23:32:46; the fill took 56 s), and a pull
+  request's check waited 52 s in the queue after the one at 22:59.
+- A machine that restarts, or one that finds no holder, is healthy at once: no other could take its requests. A new machine
+  beside a holder that crashed refuses them for those 75 s at most, and asks GitHub for them again once it holds.
 
 ## Settings
 
@@ -723,7 +732,7 @@ So each full repack leaves the packs before it behind, and storage grows by abou
 **Filling** a mirror: the machine downloads the row's packs it lacks, checks each one's length and SHA-256,
 indexes it, checks that everything the refs reach is there, then moves the refs. A mirror that wasn't there is
 built beside its place and renamed into it, so a half-filled one is never read. A machine does this at start,
-before it takes over ([Handover](#handover)), while the one before still serves; after 3 minutes it takes over
+before it takes over ([Handover](#handover)), while the one before still serves; after 75 s it takes over
 anyway and the rest goes on. A pack that is missing or wrong is logged as a warning, the repository is
 fetched from GitHub, and all its packs are published anew.
 
