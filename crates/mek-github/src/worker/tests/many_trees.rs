@@ -10,17 +10,7 @@ const RULES_FILE: &str = "[[forbid]]\nid = \"no\"\nwhy = \"w\"\nfiles = [\"Cargo
 fn with_trees(scratch: &mek_testkit::Scratch, pulls: std::ops::Range<u8>) -> App {
     let source = scratch.join("remote");
     std::fs::create_dir(&source).expect("dir");
-    let input = scratch.join("input");
-    let git = |given: &str, args: &[&str]| {
-        std::fs::write(&input, given).expect("write");
-        #[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
-        let mut command = std::process::Command::new("git");
-        command.arg("-C").arg(&source).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
-        command.stdin(std::fs::File::open(&input).expect("open"));
-        let output = command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().expect("git");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
-    };
+    let git = |given: &str, args: &[&str]| git(&source, given, args);
     git("", &["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(source.join("Cargo.lock"), lockfile("three")).expect("write");
     std::fs::write(source.join("repo-rules.toml"), RULES_FILE).expect("write");
