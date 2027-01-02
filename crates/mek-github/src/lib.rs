@@ -24,6 +24,7 @@ mod api;
 mod archive;
 mod bisect;
 pub mod boxes;
+pub(crate) mod built_deps;
 mod commands;
 pub mod crate_cache;
 mod dispatch_key;

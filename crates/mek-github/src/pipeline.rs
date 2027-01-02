@@ -1315,14 +1315,35 @@ pub(crate) fn machine_tools() -> String {
             include_bytes!("../machine/tool.rs"),
             include_bytes!("../machine/unnamed-package.sh"),
         ];
-        let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-        for part in parts {
-            context.update(&(part.len() as u64).to_be_bytes());
-            context.update(part);
-        }
-        context.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+        digest_of(parts)
     });
     TOOLS.clone()
+}
+
+/// SHA-256 of what the machine image and its pinned tools are made from, without `mek tool`'s code: what a compiled
+/// dependency can depend on, which most changes of mek leave as it is.
+pub(crate) fn machine_image() -> String {
+    static IMAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        digest_of(&[
+            include_bytes!("../machine/tools.txt"),
+            include_bytes!("../machine/tools.sha256"),
+            include_bytes!("../machine/Dockerfile"),
+            include_bytes!("../machine/listed-packages.txt"),
+            include_bytes!("../machine/packages.txt"),
+            include_bytes!("../machine/toolchains.txt"),
+            include_bytes!("../machine/unnamed-package.sh"),
+        ])
+    });
+    IMAGE.clone()
+}
+
+fn digest_of(parts: &[&[u8]]) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        context.update(&(part.len() as u64).to_be_bytes());
+        context.update(part);
+    }
+    context.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What a [neutral](commands::is_neutral) function's answer depends on beside the files, where jobs see `packages`.
@@ -1438,6 +1459,8 @@ pub(crate) struct Context<'a> {
     pub(crate) fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
     /// What cargo downloads is kept in `fetch_cache` for this repository (`MEK_CRATE_CACHE`); `None`: every job fetches it.
     pub(crate) crates: Option<crate::crate_cache::Crates>,
+    /// Main keeps the dependencies it compiles in `fetch_cache`, and pull requests' jobs try them (`MEK_BUILT_DEPS_TRIAL`).
+    pub(crate) built_deps: Option<crate::built_deps::BuiltDeps>,
     /// grotz, `bazel()`'s remote cache (#59); `None`: Bazel jobs build without one.
     pub(crate) grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// What nagz found before in this repository's files.
@@ -1649,7 +1672,11 @@ impl Context<'_> {
     /// Whether main's own run leaves this call out: it writes nothing a pull request reads. `plan` runs, with every
     /// file as changed, so that what it gates (a `when` on a job that writes) opens.
     fn left_out(&self, function: &str, arguments: &Value) -> bool {
-        (self.push && function != "plan" && !writes_for_pulls(function, arguments) && !self.writes_crates(function, arguments))
+        (self.push
+            && function != "plan"
+            && !writes_for_pulls(function, arguments)
+            && !self.writes_crates(function, arguments)
+            && !self.writes_built(function, arguments))
             || (self.unpushed && crate::unpushed::waits_for_push(function))
     }
 
@@ -1668,6 +1695,13 @@ impl Context<'_> {
             return !self.records(job, &archived).await;
         }
         let Some(bucket) = self.fetch_cache.as_deref().filter(|_| self.push) else { return false };
+        let writes_built = self.writes_built(&job.function, &job.arguments);
+        if writes_built && !self.built_kept(&job.function, &job.arguments).await {
+            return false;
+        }
+        if writes_built && !self.writes_crates(&job.function, &job.arguments) {
+            return true;
+        }
         let made = || {
             let command = commands::command(&job.function, options_of(&job.arguments)).ok()?;
             Some(self.spec(&job.function, &job.arguments, command))
@@ -1760,15 +1794,25 @@ impl Context<'_> {
         {
             return archive::dispatch(builds, &machines, &self.presence, tenant, job.id.to_string(), size, plan);
         }
-        let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
+        let trial = self.trial(job, &machines, &tenant);
+        let spec = prepared
+            .or_else(|| self.built_writer(&job.function, &job.arguments))
+            .unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
         // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
         // commit with a `.git`, `Spec::git`), takes a spare or a clean machine and leaves the slots free.
-        // Main's job that keeps the crates uses nothing of a slot, so it leaves them free too.
+        // Main's job that keeps the crates or compiled dependencies uses nothing of a slot, so it leaves them free too.
         let pool = pool_for(&self.repository, &job.function, &job.arguments)
-            .filter(|_| !spec.fetch.cache.as_ref().is_some_and(|cache| cache.crates && cache.clean));
+            .filter(|_| spec.fetch.built.is_none() && !spec.fetch.cache.as_ref().is_some_and(|cache| cache.crates && cache.clean));
         let (mint, id) = (self.mint.clone(), job.id.to_string());
         // A token made now: the run's own may be near its end, and a second attempt's spec is the first's.
-        tokio::spawn(async move { crate::machines::answer(&*machines, tenant, pool, id, size, archive::minted(spec, &mint).await?).await })
+        tokio::spawn(async move {
+            let done = crate::machines::answer(&*machines, tenant, pool, id, size, archive::minted(spec, &mint).await?).await?;
+            // After the one that counts, which neither waits for it nor learns what it says.
+            if let Some(trial) = trial {
+                tokio::spawn(trial.run(done.clone()));
+            }
+            Ok(done)
+        })
     }
 
     /// A partitioned `test()` call as a build its shares take between them and its own run from the archive; `None`
@@ -1994,6 +2038,15 @@ impl Context<'_> {
 
     /// What a machine's end means for `job`.
     async fn machine_answered(&self, job: &Job, done: Result<Done, String>) -> Result<Answer, Error> {
+        if self.writes_built(&job.function, &job.arguments) {
+            // It compiled and ran nothing: no word on the code, whether it passed or not.
+            let value = json!({"skipped": true, "conclusion": "neutral", "title": "Compiled for other jobs"});
+            let why = match done.as_ref().map(|done| done.report.as_ref().map(|r| r.ending)) {
+                Ok(Some(machine::Ending::Passed)) => "Main's run compiled this call's dependencies for other jobs, and ran nothing.",
+                _ => "Main's run didn't get to compile this call's dependencies for other jobs, which then do so themselves.",
+            };
+            return Answer::new(Outcome::Skipped, value, why).map_err(Error::Runs);
+        }
         let said = (job.function == crate::release_check::NAME).then(|| crate::release_check::said(&done));
         let answer = masked_answer(&job.function, done).await.map_err(Error::Runs)?;
         match said {
@@ -2338,7 +2391,8 @@ impl Context<'_> {
     /// call, or rules that cannot be read as rules): then nothing is reused. Naming them reads trees and,
     /// for `repoRules`, the rules file — never the contents a reused answer would have made work.
     async fn inputs(&self, function: &str, arguments: &Value) -> Result<Option<Inputs>, Error> {
-        if when_false_args(arguments) || self.left_out(function, arguments) {
+        // Main's job that only compiles isn't this call's answer, nor is another's answer a set.
+        if when_false_args(arguments) || self.left_out(function, arguments) || self.writes_built(function, arguments) {
             return Ok(None);
         }
         // `advisory` changes what the verdict counts, not what the job does: an advisory call and the same call
