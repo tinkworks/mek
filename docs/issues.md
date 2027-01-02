@@ -332,11 +332,12 @@ One pull request each, in this order. Each works without the ones after it.
    `POST .../issues/{number}/accept` and `.../accept/{entry}/undo`, in the action log as `issue.accept`. And `mek issue
    list` and `view` in the CLI and MCP, with the routes they ask, `/api/repos/{owner}/{repo}/issues`. The app marks what is
    outside; its button for accepting comes with the forms of step 8, and has to show the text as it is, not rendered: Markdown
-   hides comments and the addresses of links.
+   hides comments and the addresses of links. Undoing an acceptance puts back the one before it, so if the issue has that
+   earlier text again, agents can read it again: the button for undoing has to say so.
 7. Comments, labels, milestones, sub-issues and GitHub's blocked-by in the import and the store. Milestones are then
    read from the store.
 8. mek's own issues: `mek_native_issue`, opening, editing and closing, with history and undo. mek's own
-   repository goes first.
+   repository goes first. With its forms, the app's buttons for accepting and for undoing that, as step 6 says.
 9. Stopping following GitHub's issues: the last import, edits of `gh-12`, the export.
 10. The "ready" view, acceptance checks and closing.
 11. Requests in the app, deciding them (and deleting all declined ones), from a request to an issue, and the key an

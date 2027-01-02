@@ -248,8 +248,10 @@ chosen, that is an error. mek's server is mek's however it is named: `--host 127
 `-R 127.0.0.1:4000/OWNER/NAME`, `GH_HOST` or a remote on it, with `MEK_URL=http://127.0.0.1:4000`, all
 mean mek. Hosts are compared lowercase, without a final dot and without the scheme's own port, so
 `MEK_URL=https://mek.example:443` and `GH_HOST=mek.example` are one server; `localhost` and `127.0.0.1`
-are still two names. `mek repo view`, `mek settings`, `mek transfer`, `mek trust` and `mek vouch` ask mek's server whatever the repository's host, so it needs no
-GitHub token; `mek mcp` still needs one for the host it asks, settings tools included.
+are still two names. `mek repo view`, `mek issue`, `mek settings`, `mek transfer`, `mek trust` and `mek vouch` ask mek's
+server whatever the repository's host, so they need no GitHub token. `mek mcp` has one host for all its tools and needs that
+host's token, also for the tools that ask mek's server: without a GitHub token, start it as `mek mcp --host mek` to use
+`issue_list`, `issue_view` and the settings tools.
 
 What a backend can't do is an error that names the backend, the operation and the reason, with exit
 code 7. An empty list only ever means that there is nothing.

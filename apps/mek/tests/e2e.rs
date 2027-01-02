@@ -6698,18 +6698,44 @@ async fn no_agent_gets_an_issue_from_outside_from_a_command() {
         let Value::Object(args) = args else { panic!("arguments are an object") };
         operation.call(&ctx, args).await.map(|answer| answer.text(0)).map_err(|e| e.to_string())
     };
-    let agent = |args: &[&str], token: &str| {
+    // Nothing of who runs the tests: no token or host of GitHub's in the environment, and a `PATH` without `gh`, which
+    // could hand out a stored one, and without `git`, whose remotes name a host.
+    let empty = mek_testkit::Scratch::new("issue-agent");
+    let asks = |args: &[&str], token: &str, input: &str| {
+        let message = empty.path().join("input");
+        std::fs::write(&message, input).expect("the input");
         let run = std::process::Command::new(mek_bin())
             .args(args)
             .args(["--repo", "octo/repo"])
+            .env_clear()
+            .env("PATH", empty.path())
+            .env("HOME", empty.path())
             .env("MEK_URL", &server)
             .env("MEK_TOKEN", token)
-            .stdin(std::process::Stdio::null())
+            .current_dir(empty.path())
+            .stdin(std::fs::File::open(&message).expect("the input"))
             .output()
             .expect("mek runs");
         let said = String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
         (run.status.success(), said)
     };
+    let agent = |args: &[&str], token: &str| asks(args, token, "");
+    // `mek mcp` has one host for all its tools: mek's has to be named, or it wants a token for GitHub.
+    let tools = |args: &[&str]| {
+        let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "a client", "version": "1"}});
+        let call = |id: u64, tool: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": arguments}});
+        let messages = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            call(2, "issue_list", json!({})),
+            call(3, "issue_view", json!({"number": "gh-1"})),
+        ];
+        asks(args, ISSUE_PERSON, &messages.map(|message| format!("{message}\n")).concat()).1
+    };
+    let told = tools(&["mcp", "--host", "mek"]);
+    assert_eq!(told.matches("withheld").count(), 3, "both issues of the list and the one: {told}");
+    assert!(told.contains("a member's") && !told.contains(STRANGER_MARK), "{told}");
+    assert!(tools(&["mcp"]).contains("not signed in to github.com"));
     let listed = person(("issue", "list"), json!({})).await.expect("the list");
     assert!(listed.contains("gh-2") && listed.contains(&format!("[outside] {STRANGER_MARK}")), "{listed}");
     let viewed = person(("issue", "view"), json!({"number": "gh-1"})).await.expect("the issue");

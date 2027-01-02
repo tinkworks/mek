@@ -634,6 +634,11 @@ pub struct Issues {
     pub sync: IssueSync,
 }
 
+/// Nobody said that an issue isn't from outside.
+fn unsaid() -> bool {
+    true
+}
+
 /// An issue as a list has it: GitHub's fields, then mek's own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
@@ -662,8 +667,8 @@ pub struct Issue {
     /// How many of its decisions have no answer.
     pub undecided: usize,
     /// Whether its words are an outsider's that no maintainer accepted. In a milestone, which is read from GitHub and not
-    /// from mek's copy, also where one did.
-    #[serde(default)]
+    /// from mek's copy, also where one did. Missing, as from a server that doesn't say, is outside.
+    #[serde(default = "unsaid")]
     pub outside: bool,
     /// Whether an agent asked and was therefore told only its number, state, author and that it is `outside`: every
     /// other field is empty.
@@ -1031,6 +1036,19 @@ pub struct Thread {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that doesn't say whether an issue is from outside gets no word of it to an agent.
+    #[test]
+    fn an_issue_is_outside_unless_it_says_otherwise() {
+        let mut sent = serde_json::to_value(Issue { title: "a title".into(), ..Issue::default() }).expect("json");
+        let read = |sent: &serde_json::Value| serde_json::from_value::<Issue>(sent.clone()).expect("an issue");
+        assert!(!read(&sent).outside);
+        assert_eq!(read(&sent).for_agent().title, "a title");
+        sent.as_object_mut().expect("an object").remove("outside");
+        assert!(read(&sent).outside);
+        let told = read(&sent).for_agent();
+        assert!(told.withheld && told.title.is_empty());
+    }
 
     #[test]
     fn paths_name_what_they_read() {
