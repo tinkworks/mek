@@ -663,16 +663,16 @@ be bad ([#704](https://github.com/tinkworks/mek/issues/704)). Off unless `MEK_MU
 repository ([hosting.md](hosting.md)). Then a job on a clean machine fetches its crates there (`apps/mek/src/cmd/job/muztazh.rs`), before
 `prepare`, whose own `cargo fetch` finds them all.
 
-**Never** for a fork's change, and never on a warm slot, where an earlier job could have
-changed cargo or its home. Nor for what fetches more than the crates of the job's own workspace (`sets` with another
+**Never** for a fork's change, and never on a warm slot, which keeps cargo and its home
+between jobs. Nor for what fetches more than the crates of the job's own workspace (`sets` with another
 `workspace`, the checks of a `together`) or without a source of its own workspace, `check({ locked: true })`: those go to crates.io as before.
 
-What each rule is for: a token reads every crate muztazh has for 15 minutes, and the repository isn't trusted with it.
+What each rule is for: a token reads every crate muztazh has for 15 minutes, and it is for the fetch alone.
 
 - **mek's server asks** for the token when it starts the machine, with its own secret, and gives it to the machine once (`POST
   /machine/jobs/{id}/crates-token`). The spec says only that there is one. A job that turns out to need none says so before
-  `prepare` (`DELETE`, the same route), and mek gives none out after that. It gives them to the jobs it
-  starts: one that asks first after mek restarted ends as one the machine couldn't run.
+  `prepare` (`DELETE`, the same route), and mek gives none out after that. A job that was already on its machine when
+  posted gets none: one that then asks ends as one the machine couldn't run.
 - **The machine asks mek** only after `cargo fetch --offline` failed: when the restored crates are all there is to get, no token is used.
 - **No token after `prepare` began.** A fetch that fails with restored crates is tried again without them before it. When
   `prepare` itself fails, a job whose crates came through muztazh ends.

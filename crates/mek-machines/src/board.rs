@@ -41,7 +41,7 @@ pub struct Board {
 enum Crates {
     NotAsked,
     Coming(tokio::task::JoinHandle<Answer>),
-    /// Or not needed, or the job was started by an earlier mek ([`Board::post_again`]).
+    /// Or not needed, or the job was already on its machine when posted ([`Board::post_again`]).
     Given,
 }
 
@@ -189,7 +189,7 @@ impl Board {
     /// one that crashed doesn't, the log here begins with the next whole line. Unless the machine first asks for the spec
     /// here ([`Board::ask`]), as it does before it logs anything: then it is the whole log.
     ///
-    /// It gets no token for muztazh here: a mek gives them to the jobs it starts.
+    /// It gets no token for muztazh: it was already on its machine when posted.
     pub(crate) fn post_again(&self, spec: Spec) -> Posted {
         self.posted(spec, true)
     }

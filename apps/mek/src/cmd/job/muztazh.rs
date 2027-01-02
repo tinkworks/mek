@@ -1,7 +1,7 @@
 //! A job's crates through muztazh (`mek_machines::muztazh`, docs/machines.md, "Crates through muztazh"): a `cargo fetch` of
 //! its own before `prepare`, which then finds every crate there.
 //!
-//! cargo has the token, and the repository isn't trusted with it. So:
+//! cargo has the token, which is for the fetch alone. So:
 //!
 //! - Only on a clean machine, where no earlier job could write to cargo or its home ([`not_here`]).
 //! - Before anything of the repository's ran, and never after ([`ready`]), in an empty folder that the job can't write to ([`Cargo::new`]): cargo reads no
@@ -134,7 +134,7 @@ impl Through {
             say(t, &format!("mek job: {why}: its crates come from crates.io, not through muztazh\n"));
             return Ok(());
         }
-        // Nothing that could read the environment of a process of this user's.
+        // The fetch runs with no other process of this user's.
         t.host.end_job_processes();
         let limit = Duration::from_secs(spec.time_limit_secs);
         let toolchain = toolchain(dir, &spec.workspace)?;
@@ -227,7 +227,7 @@ const FAILED: &str = "`cargo fetch` through muztazh failed, as the log shows. If
 /// Why a job on this machine gets no token, if it gets none.
 fn not_here(slot: bool, switches_user: bool) -> Option<&'static str> {
     if slot {
-        return Some("this is a warm slot, whose cargo an earlier job could have changed");
+        return Some("this is a warm slot, which keeps its cargo between jobs");
     }
     (!switches_user).then_some("no user of its own runs this job's commands")
 }
