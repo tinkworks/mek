@@ -1,0 +1,22 @@
+# A measurement on a branch of its own, never merged: what compiled dependencies save a job of erk on Linux.
+name: measure
+on:
+  push:
+    branches: [work/built-deps-measure]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [clippy, test, coverage]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: measure/run.sh "$KIND"
+        env:
+          KIND: ${{ matrix.kind }}
